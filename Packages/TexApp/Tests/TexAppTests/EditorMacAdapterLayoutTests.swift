@@ -244,6 +244,69 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testEditorLayoutAppliesTabWidthToTabStopsAndOutdent() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: "\tx\n      y"))
+        let textView = adapter.textView
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        scroll.documentView = textView
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let space = (" " as NSString).size(withAttributes: [.font: font]).width
+
+        adapter.applyEditorLayout(tabWidth: 2, wrapsLines: true, font: font)
+
+        XCTAssertEqual(try XCTUnwrap(textView.defaultParagraphStyle).defaultTabInterval, space * 2, accuracy: 0.01)
+        let typing = try XCTUnwrap(textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle)
+        XCTAssertEqual(typing.defaultTabInterval, space * 2, accuracy: 0.01)
+        let layout = try XCTUnwrap(textView.layoutManager)
+        let container = try XCTUnwrap(textView.textContainer)
+        layout.ensureLayout(for: container)
+        let afterTab = layout.location(forGlyphAt: layout.glyphIndexForCharacter(at: 1)).x - container.lineFragmentPadding
+        XCTAssertEqual(afterTab, space * 2, accuracy: 0.5, "A tab must advance to the tabWidth stop")
+
+        textView.setSelectedRange(NSRange(location: 4, length: 0))
+        textView.insertBacktab(nil)
+        XCTAssertEqual(textView.string, "\tx\n    y", "Shift-Tab removes tabWidth spaces, not a fixed 4")
+    }
+
+    @MainActor
+    func testEditorLayoutTogglesSoftWrapAndShrinksBackToTheViewWidth() async throws {
+        let line = String(repeating: "wide ", count: 200)
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: line))
+        let textView = adapter.textView
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        scroll.hasVerticalScroller = true
+        scroll.documentView = textView
+        let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = scroll
+        defer { window.orderOut(nil) }
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let container = try XCTUnwrap(textView.textContainer)
+        let layout = try XCTUnwrap(textView.layoutManager)
+
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        layout.ensureLayout(for: container)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertFalse(container.widthTracksTextView)
+        XCTAssertTrue(scroll.hasHorizontalScroller)
+        XCTAssertGreaterThan(textView.frame.width, scroll.contentSize.width, "An unwrapped long line widens the document")
+        let unwrappedHeight = layout.usedRect(for: container).height
+
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        layout.ensureLayout(for: container)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(container.widthTracksTextView)
+        XCTAssertFalse(scroll.hasHorizontalScroller)
+        XCTAssertLessThanOrEqual(textView.frame.width, scroll.contentSize.width, "Wrap on must shrink the view back")
+        XCTAssertLessThanOrEqual(container.size.width, scroll.contentSize.width)
+        XCTAssertGreaterThan(layout.usedRect(for: container).height, unwrappedHeight * 3, "Wrap on soft-wraps again")
+    }
+
     /// scrollToLine's cached line-start table must land on exactly the index
     /// the old from-scratch lineRange walk produced, for every line and any
     /// line break flavor (NSString counts CR, CRLF, U+2028 and U+2029).

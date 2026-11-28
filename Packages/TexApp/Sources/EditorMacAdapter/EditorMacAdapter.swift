@@ -8,6 +8,7 @@ import AppKit
 @MainActor
 private final class SessionTextView: NSTextView {
     var findController: EditorFindController?
+    var tabWidth = 4
     /// Applied when the find bar is created, which is lazy on the first find.
     private var findHighlightPalette: (@MainActor () -> (NSColor, NSColor))?
 
@@ -132,7 +133,7 @@ private final class SessionTextView: NSTextView {
     }
 
     private func shiftSelectedLines(outdent: Bool) {
-        let edit = EditorText.lineIndentEdit(text: string, selection: selectedRange(), outdent: outdent)
+        let edit = EditorText.lineIndentEdit(text: string, selection: selectedRange(), outdent: outdent, tabWidth: tabWidth)
         if edit.replacement != (string as NSString).substring(with: edit.range) {
             guard shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
             replaceCharacters(in: edit.range, with: edit.replacement)
@@ -230,6 +231,36 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
 
     public func refreshFindHighlights() {
         sessionTextView.findController?.noteAppearanceChanged()
+    }
+
+    /// Tab stops every `tabWidth` spaces of `font`, outdent by `tabWidth`
+    /// spaces, and soft wrap at the view width or none with a horizontal
+    /// scroller. Call after anything that resets `typingAttributes`.
+    public func applyEditorLayout(tabWidth: Int, wrapsLines: Bool, font: NSFont) {
+        let style = NSMutableParagraphStyle()
+        style.tabStops = []
+        style.defaultTabInterval = (" " as NSString).size(withAttributes: [.font: font]).width * CGFloat(max(tabWidth, 1))
+        textView.defaultParagraphStyle = style
+        textView.typingAttributes[.paragraphStyle] = style
+        if let storage = textView.textStorage {
+            storage.beginEditing()
+            storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
+            storage.endEditing()
+        }
+        sessionTextView.tabWidth = tabWidth
+
+        guard let container = textView.textContainer else { return }
+        let unbounded = CGFloat.greatestFiniteMagnitude
+        textView.enclosingScrollView?.hasHorizontalScroller = !wrapsLines
+        textView.isHorizontallyResizable = !wrapsLines
+        container.widthTracksTextView = wrapsLines
+        if !wrapsLines {
+            container.containerSize = NSSize(width: unbounded, height: unbounded)
+        } else if let width = textView.enclosingScrollView?.contentSize.width, width > 0 {
+            // A view widened while unwrapped keeps its width unless shrunk back explicitly.
+            textView.setFrameSize(NSSize(width: width, height: textView.frame.height))
+            container.containerSize = NSSize(width: max(width - 2 * textView.textContainerInset.width, 0), height: unbounded)
+        }
     }
 
     public var text: String { textView.string }
@@ -677,8 +708,8 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     }
 
     /// Tab / Shift+Tab on the lines touched by `selection`; see `EditorText.lineIndentEdit`.
-    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool) -> LineIndentEdit {
-        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent)
+    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4) -> LineIndentEdit {
+        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent, tabWidth: tabWidth)
     }
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
@@ -701,8 +732,8 @@ public final class EditorMacAdapter {
     }
 
     /// Tab / Shift+Tab on the lines touched by `selection`; see `EditorText.lineIndentEdit`.
-    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool) -> LineIndentEdit {
-        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent)
+    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4) -> LineIndentEdit {
+        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent, tabWidth: tabWidth)
     }
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {

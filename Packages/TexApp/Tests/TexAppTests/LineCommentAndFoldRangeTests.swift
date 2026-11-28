@@ -62,6 +62,15 @@ final class LineCommentAndFoldRangeTests: XCTestCase {
         XCTAssertEqual(edit.replacement, "  x\ny\n")
     }
 
+    func testShiftTabRemovesUpToTabWidthSpaces() {
+        let text = "          x\n   y"
+        let all = NSRange(location: 0, length: (text as NSString).length)
+        XCTAssertEqual(EditorMacAdapter.lineIndentEdit(text: text, selection: all, outdent: true, tabWidth: 2).replacement,
+                       "        x\n y")
+        XCTAssertEqual(EditorMacAdapter.lineIndentEdit(text: text, selection: all, outdent: true, tabWidth: 8).replacement,
+                       "  x\ny")
+    }
+
     func testShiftTabOnACaretOutdentsItsLineAndKeepsTheCaretOnTheText() {
         let text = "a\n\t\tbody\nz"
         let edit = EditorMacAdapter.lineIndentEdit(text: text, selection: NSRange(location: 6, length: 0), outdent: true)
