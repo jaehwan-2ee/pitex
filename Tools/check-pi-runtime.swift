@@ -257,6 +257,36 @@ import BuildCore
             && withPinned.environment["PATH"]!.hasPrefix(PinnedNode.binDirectory.path), "The pinned Node must replace a too-old one")
         try files.removeItem(at: PinnedNode.directory)
         print("PASS too-old Node is replaced by the pinned Node"); fflush(nil)
+        let probeHome = root.appendingPathComponent("probe-once")
+        let probeCount = probeHome.appendingPathComponent("probes")
+        let shellOnly = probeHome.appendingPathComponent("shell-only/bin")
+        try files.createDirectory(at: shellOnly, withIntermediateDirectories: true)
+        try script(probeHome.appendingPathComponent("counting-shell"),
+            "#!/bin/sh\necho x >> \"$COUNTER\"\n/bin/sleep 0.2\nprintf '\\0%s\\n' \"$PROBE_PATH\"\n")
+        try script(probeHome.appendingPathComponent("pi"), "#!/bin/sh\n")
+        var probeEnvironment = base.merging(["PATH": "/nonexistent", "SHELL": probeHome.appendingPathComponent("counting-shell").path,
+            "COUNTER": probeCount.path, "PROBE_PATH": shellOnly.path, "PI_AGENT_PATH": probeHome.appendingPathComponent("pi").path]) { _, b in b }
+        func probes() -> Int { ((try? String(contentsOf: probeCount, encoding: .utf8)) ?? "").split(separator: "\n").count }
+        for _ in 0..<2 {
+            let missing = await PiToolchain.discover(environment: probeEnvironment, home: probeHome, systemDirectories: [])
+            precondition(missing.bun == nil && missing.node == nil, "The probe fixture must start without a runtime")
+        }
+        precondition(probes() == 2, "A missing runtime must probe the login shell again: \(probes())")
+        try script(shellOnly.appendingPathComponent("bun"), "#!/bin/sh\n")
+        let installed = await PiToolchain.discover(environment: probeEnvironment, home: probeHome, systemDirectories: [])
+        precondition(installed.bun?.path == shellOnly.appendingPathComponent("bun").path && probes() == 3,
+            "A runtime installed into the shell-only PATH must be found on the next try")
+        let probeStart = Date()
+        for _ in 0..<5 {
+            let tools = await PiToolchain.discover(environment: probeEnvironment, home: probeHome, systemDirectories: [])
+            precondition(tools.bun?.path == shellOnly.appendingPathComponent("bun").path && tools.environment["PATH"]!.hasPrefix(shellOnly.path))
+        }
+        print("5 discovers after a successful one: \(String(format: "%.3f", Date().timeIntervalSince(probeStart))) s, \(probes() - 3) probes"); fflush(nil)
+        precondition(probes() == 3, "A found toolchain must reuse the login-shell PATH: \(probes())")
+        probeEnvironment["OTHER"] = "1"
+        _ = await PiToolchain.discover(environment: probeEnvironment, home: probeHome, systemDirectories: [])
+        precondition(probes() == 4, "Different inputs must probe again: \(probes())")
+        print("PASS login-shell PATH probed once per input until a tool is missing"); fflush(nil)
         var selected: PiToolchain?
         if mode == "bun" {
             for layout in ["opt/homebrew/bin", "usr/local/bin", ".bun/bin", ".npm-global/bin"] {
