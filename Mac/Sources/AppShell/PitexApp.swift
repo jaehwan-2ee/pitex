@@ -461,6 +461,9 @@ final class WorkspaceModel: ObservableObject {
     /// `buildIssues`, which a build clears.
     @Published private(set) var staticIssues: [BuildIssueRecord] = []
     private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
+    /// Unsaved text of open tabs other than the active one, by canonical
+    /// URL, gathered at each structure refresh for the project index.
+    private var openBufferTexts: [URL: String] = [:]
 
     /// Build issues followed by static ones — what the Issues pane, the
     /// gutter and Next/Previous Issue show.
@@ -1640,6 +1643,7 @@ final class WorkspaceModel: ObservableObject {
         labelItems = []
         staticIssues = []
         bibtexSnapshotCache = [:]
+        openBufferTexts = [:]
         bibliographyItems = []
         todoItems = []
         gitStatus = nil
@@ -2306,6 +2310,17 @@ final class WorkspaceModel: ObservableObject {
             guard let self, projectURL == root,
                   documentSnapshot?.documentID == snapshot?.documentID,
                   documentSnapshot?.revision == snapshot?.revision else { return }
+            var buffers: [URL: String] = [:]
+            if let root {
+                for session in registeredSessions {
+                    let open = await session.snapshot()
+                    guard open.saveState != .clean, open.documentID != snapshot?.documentID else { continue }
+                    let url = root.appendingPathComponent(open.path.rawValue)
+                    buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
+                }
+            }
+            guard projectURL == root, documentSnapshot?.revision == snapshot?.revision else { return }
+            openBufferTexts = buffers
             if wordCount != count { wordCount = count }
             // Outline, labels and static issues come from the project index
             // built alongside the bibliography list.
@@ -2407,7 +2422,7 @@ final class WorkspaceModel: ObservableObject {
     /// Publishes the project index as the outline, the labels list and the
     /// static issues. Index IDs are canonical paths; rows carry the
     /// project's own URL form so a click activates the file like a tab.
-    private func applyLanguageIndex(_ indexed: (index: ProjectLanguageIndex, root: String)?) {
+    private func applyLanguageIndex(_ indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?) {
         guard let indexed, let projectURL else {
             if !outlineItems.isEmpty { outlineItems = [] }
             if !labelItems.isEmpty { labelItems = [] }
@@ -2458,10 +2473,14 @@ final class WorkspaceModel: ObservableObject {
         }
         for diagnostic in index.diagnostics {
             switch diagnostic {
-            case let .missingLabel(key, use):
+            // Indexed alone, the active file cannot see labels and
+            // bibliographies elsewhere in the project.
+            case let .missingLabel(key, use) where indexed.isProject:
                 add("issues.undefined_reference", key, sourceID: use.sourceID, utf8Offset: use.range.utf8Offset)
-            case let .missingCitation(key, use):
+            case let .missingCitation(key, use) where indexed.isProject:
                 add("issues.undefined_citation", key, sourceID: use.sourceID, utf8Offset: use.range.utf8Offset)
+            case .missingLabel, .missingCitation:
+                continue
             case let .duplicateLabel(key, definitions):
                 for definition in definitions {
                     add("issues.duplicate_label", key, sourceID: definition.sourceID, utf8Offset: definition.range.utf8Offset)
@@ -2503,7 +2522,14 @@ final class WorkspaceModel: ObservableObject {
     /// that follows (precedes) the active document's issues in list order,
     /// wrapping around.
     func goToIssue(forward: Bool) async {
-        let issues = allIssues.filter(\.isClickable)
+        // Only issues that can be opened: a file outside the project's file
+        // list would never activate, and stepping would stall on it.
+        let openable = Set(projectFiles.map(\.standardizedFileURL))
+        let issues = allIssues.filter { issue in
+            guard issue.isClickable, let file = issue.file, let root = projectURL else { return false }
+            let url = root.appendingPathComponent(file).standardizedFileURL
+            return openable.contains(url) || url == activeDocumentURL?.standardizedFileURL
+        }
         guard !issues.isEmpty else { return }
         let active = activeDocumentURL.flatMap { url in projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } }
         var caret = (0, 0)
@@ -2541,6 +2567,7 @@ final class WorkspaceModel: ObservableObject {
         let project = resolver.documentProject(active: activeDocumentURL, main: automaticBuildTarget,
                                                root: projectURL, files: projectFiles)
         if documentProject != project { documentProject = project }
+        resolver.bufferTexts = openBufferTexts
         let indexed = resolver.languageIndex(main: buildSourceURL(), active: activeDocumentURL,
                                              bibliographies: files, bibtexCache: &bibtexSnapshotCache)
         resolverDiskCache = resolver.diskCache
