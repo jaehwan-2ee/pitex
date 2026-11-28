@@ -416,9 +416,9 @@ struct ProjectSidebarView: View {
                 .controlSize(.small)
             }
             List {
-                ForEach(workspace.projectSearchResults) { file in
+                ForEach(shownSearchResults, id: \.file.id) { file, shown in
                     Section {
-                        ForEach(file.matches, id: \.self) { match in
+                        ForEach(shown, id: \.self) { match in
                             searchRow(file, match)
                         }
                     } header: {
@@ -453,6 +453,20 @@ struct ProjectSidebarView: View {
             .accessibilityLabel(Text(help))
     }
 
+    /// Rows built for the result list, like the GTK port; Replace all still
+    /// covers every hit.
+    private static let searchRowCap = 2000
+
+    private var shownSearchResults: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] {
+        var left = Self.searchRowCap
+        var shown: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] = []
+        for file in workspace.projectSearchResults where left > 0 {
+            shown.append((file, file.matches.prefix(left)))
+            left -= min(left, file.matches.count)
+        }
+        return shown
+    }
+
     private var searchStatus: String {
         var lines = workspace.projectSearchNote.map { [$0] } ?? []
         if workspace.projectSearchInvalid {
@@ -469,6 +483,9 @@ struct ProjectSidebarView: View {
                 if !workspace.projectReplaceSkipped.isEmpty {
                     lines.append(String(format: String(localized: "search.project.skipped"), workspace.projectReplaceSkipped.count))
                 }
+            }
+            if matches > Self.searchRowCap {
+                lines.append(String(format: String(localized: "search.project.truncated"), Self.searchRowCap))
             }
         }
         return lines.joined(separator: "\n")

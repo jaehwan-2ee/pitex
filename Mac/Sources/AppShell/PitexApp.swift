@@ -422,7 +422,9 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var projectReplaceSkipped: Set<URL> = []
     /// The last Replace all summary, kept until the query changes.
     @Published var projectSearchNote: String?
-    private var projectSearchGeneration = 0
+    /// Options of the newest search or preview; an older scan finishing
+    /// later is dropped unless it ran with the same options.
+    private var projectSearchRequest: SearchOptions?
     @Published var sidebarVisible = true
     @Published var bottomPanelVisible = false
     @Published var inspectorVisible = true
@@ -2973,7 +2975,7 @@ final class WorkspaceModel: ObservableObject {
     /// the live text view for the active one, otherwise the session text
     /// while it holds unsaved edits (`nil` reads the disk).
     private func liveText(_ url: URL) async -> String? {
-        if url == activeDocumentURL, let textView = environment?.editor.textView { return textView.string }
+        if isActiveDocument(url), let textView = environment?.editor.textView { return textView.string }
         guard let root = projectURL,
               let relative = try? Self.relativePath(for: url, root: root),
               let session = registeredSessions.first(where: { $0.path == relative }) else { return nil }
@@ -2981,23 +2983,19 @@ final class WorkspaceModel: ObservableObject {
         return snapshot.saveState == .clean ? nil : snapshot.text
     }
 
-    /// Scans the project off the main actor; a newer search wins over a
-    /// slower older one.
-    func searchProject(_ options: SearchOptions) async {
-        projectSearchGeneration += 1
-        let generation = projectSearchGeneration
-        projectReplacePreview = nil
-        guard !options.query.isEmpty else {
-            projectSearchOptions = nil
-            projectSearchResults = []
-            projectSearchInvalid = false
-            return
-        }
+    /// Same file as the active editor, however the path is spelled.
+    private func isActiveDocument(_ url: URL) -> Bool {
+        activeDocumentURL?.resolvingSymlinksInPath() == url.resolvingSymlinksInPath()
+    }
+
+    /// Searches every source file off the main actor; open documents
+    /// contribute their live text.
+    private func scanProject(_ options: SearchOptions) async -> Result<[ProjectSearchFile], Error> {
         var inputs: [(URL, String?)] = []
         for url in projectFiles where Self.isSourceFile(url) {
             inputs.append((url, await liveText(url)))
         }
-        let result = await Task.detached(priority: .userInitiated) { () -> Result<[ProjectSearchFile], Error> in
+        return await Task.detached(priority: .userInitiated) { () -> Result<[ProjectSearchFile], Error> in
             Result {
                 try inputs.compactMap { url, text in
                     guard let text = text ?? (try? WorkspaceModel.readExactUTF8(url)) else { return nil }
@@ -3006,25 +3004,49 @@ final class WorkspaceModel: ObservableObject {
                 }
             }
         }.value
-        guard generation == projectSearchGeneration else { return }
+    }
+
+    private func applyProjectSearch(_ options: SearchOptions, _ result: Result<[ProjectSearchFile], Error>) {
         projectSearchOptions = options
         projectSearchResults = (try? result.get()) ?? []
         projectSearchInvalid = (try? result.get()) == nil
     }
 
-    /// Replace all, step one: search again and show every hit with its
-    /// replacement plus the files that will be skipped.
+    /// A search with the options already shown keeps a pending preview, so
+    /// the debounced search landing after Replace All does not cancel it.
+    func searchProject(_ options: SearchOptions) async {
+        projectSearchRequest = options
+        if options != projectSearchOptions { projectReplacePreview = nil }
+        guard !options.query.isEmpty else {
+            projectSearchOptions = nil
+            projectSearchResults = []
+            projectSearchInvalid = false
+            return
+        }
+        let result = await scanProject(options)
+        guard projectSearchRequest == options else { return }
+        applyProjectSearch(options, result)
+    }
+
+    /// Replace all, step one: search with exactly these options and show
+    /// every hit with its replacement plus the files that will be skipped.
     func previewProjectReplace(_ options: SearchOptions, with replacement: String) async {
         projectSearchNote = nil
-        await searchProject(options)
-        guard projectSearchOptions == options, !projectSearchResults.isEmpty else { return }
+        projectSearchRequest = options
+        projectReplacePreview = nil
+        guard !options.query.isEmpty else { return }
+        let result = await scanProject(options)
+        guard projectSearchRequest == options else { return }
+        applyProjectSearch(options, result)
+        guard !projectSearchResults.isEmpty else { return }
         var skipped: Set<URL> = []
-        for file in projectSearchResults where file.url != activeDocumentURL {
+        for file in projectSearchResults where !isActiveDocument(file.url) {
             if let root = projectURL, let relative = try? Self.relativePath(for: file.url, root: root),
                await !todoSessionIsClean(relative: relative) {
                 skipped.insert(file.url)
             }
         }
+        guard projectSearchRequest == options else { return }
         projectReplaceSkipped = skipped
         projectReplacePreview = replacement
     }
@@ -3042,7 +3064,7 @@ final class WorkspaceModel: ObservableObject {
         projectReplacePreview = nil
         var files = 0, matches = 0, skipped = 0
         for file in projectSearchResults {
-            if file.url == activeDocumentURL {
+            if isActiveDocument(file.url) {
                 guard let textView = environment?.editor.textView,
                       let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
                       replaced.count > 0 else { continue }
@@ -3083,10 +3105,10 @@ final class WorkspaceModel: ObservableObject {
     /// Click-to-jump: activate the hit's file when needed, then put the
     /// caret on the match.
     func openSearchMatch(_ url: URL, _ match: SearchMatch) async {
-        if url != activeDocumentURL {
+        if !isActiveDocument(url) {
             await activateDocument(url)
         }
-        guard url == activeDocumentURL else { return }
+        guard isActiveDocument(url) else { return }
         jumpTo(line: match.line, column: match.column)
     }
 
