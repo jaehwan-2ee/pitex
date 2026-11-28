@@ -206,7 +206,7 @@ type LoginShellPaths =
 /// `PiToolchain` — an app launched from a desktop session misses the PATH
 /// entries shell startup files and version managers add. Discover once per
 /// operation, then reuse the same PATH for installation, RPC and
-/// authentication. The login-shell PATH is probed once per process (see
+/// authentication. The login-shell PATH is cached per input (see
 /// `LOGIN_SHELL_PATHS`). `discover` blocks (shell probe + npm prefix probe),
 /// so it always runs on a worker thread, never the GTK main loop.
 #[derive(Clone, Debug)]

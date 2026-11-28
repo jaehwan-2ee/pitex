@@ -71,7 +71,7 @@ private actor LoginShellPATH {
 
 /// Finder's PATH omits shell/version-manager installs. Discover once per
 /// operation, then use the same PATH for installation, RPC and authentication.
-/// The login-shell PATH is probed once per process (see `LoginShellPATH`).
+/// The login-shell PATH is cached per input (see `LoginShellPATH`).
 struct PiToolchain: Sendable {
     var environment: [String: String]
     var bun: URL?
