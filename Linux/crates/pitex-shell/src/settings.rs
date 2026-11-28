@@ -319,6 +319,21 @@ impl SettingsStore {
     pub fn set_code_folding(&mut self, v: bool) {
         self.prefs.set("pitex.pref.editor.codeFolding", v);
     }
+    /// `pitex.pref.editor.spellCheck` — underline misspelled prose, default on.
+    pub fn spell_check(&self) -> bool {
+        self.prefs.bool("pitex.pref.editor.spellCheck").unwrap_or(true)
+    }
+    pub fn set_spell_check(&mut self, v: bool) {
+        self.prefs.set("pitex.pref.editor.spellCheck", v);
+    }
+    /// `pitex.pref.editor.spellCheckLanguage` — a dictionary tag, or ""
+    /// (the default) to follow the system language.
+    pub fn spell_check_language(&self) -> String {
+        self.prefs.string("pitex.pref.editor.spellCheckLanguage").unwrap_or_default()
+    }
+    pub fn set_spell_check_language(&mut self, v: &str) {
+        self.prefs.set("pitex.pref.editor.spellCheckLanguage", v);
+    }
     pub fn minimap(&self) -> bool {
         self.prefs.bool("pitex.pref.editor.minimap").unwrap_or(true)
     }
@@ -1134,6 +1149,26 @@ mod tests {
         });
         assert!(store.inverse_sync_highlight());
         assert!(store.forward_sync_highlight());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Spell check is a flat key outside `PersistedSettings`, so stores
+    /// saved before it existed still decode: on, automatic language.
+    #[test]
+    fn spell_check_preferences_default_on_automatic_and_persist() {
+        let path = std::env::temp_dir().join(format!("pitex-prefs-spell-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = SettingsStore::new(Preferences { values: BTreeMap::new(), path: path.clone() });
+        assert!(store.spell_check());
+        assert_eq!(store.spell_check_language(), "");
+        store.set_spell_check(false);
+        store.set_spell_check_language("en_GB");
+        let values: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(values["pitex.pref.editor.spellCheck"], serde_json::json!(false));
+        let store = SettingsStore::new(Preferences { values, path: path.clone() });
+        assert!(!store.spell_check());
+        assert_eq!(store.spell_check_language(), "en_GB");
         let _ = std::fs::remove_file(&path);
     }
 

@@ -2486,6 +2486,57 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     editing.add(&folding_row);
+    // Enchant is loaded at runtime; without it or a dictionary the rows
+    // stay visible but disabled with the reason.
+    let languages = crate::spell::available_languages().unwrap_or_default();
+    let (spell_row, spell) = compat::switch_row(&tr(lang, "settings.editor.spellcheck"));
+    let spell_language = adw::ComboRow::new();
+    spell_language.set_title(&tr(lang, "settings.editor.spellcheck_language"));
+    let stored_language = state.borrow().store.spell_check_language();
+    let mut tags = languages.clone();
+    if !stored_language.is_empty() && !tags.contains(&stored_language) {
+        tags.push(stored_language.clone());
+    }
+    let mut items = vec![tr(lang, "settings.editor.spellcheck_automatic")];
+    items.extend(tags.iter().cloned());
+    let item_strs: Vec<&str> = items.iter().map(String::as_str).collect();
+    spell_language.set_model(Some(&gtk4::StringList::new(&item_strs)));
+    spell_language.set_selected(tags.iter().position(|t| *t == stored_language).map_or(0, |i| i as u32 + 1));
+    let spell_available = !languages.is_empty();
+    let note_availability = {
+        let spell_row = spell_row.clone();
+        let unavailable = tr(lang, "settings.editor.spellcheck_unavailable");
+        move |language: &str| {
+            let ok = spell_available && crate::spell::dictionary_available(language);
+            spell_row.set_subtitle(if ok { "" } else { &unavailable });
+        }
+    };
+    note_availability(&stored_language);
+    spell.set_active(state.borrow().store.spell_check());
+    spell.set_sensitive(spell_available);
+    spell_language.set_sensitive(spell_available && spell.is_active());
+    {
+        let state = state.clone();
+        let spell_language = spell_language.clone();
+        spell.connect_active_notify(move |r| {
+            spell_language.set_sensitive(spell_available && r.is_active());
+            let Ok(mut s) = state.try_borrow_mut() else { return };
+            s.store.set_spell_check(r.is_active());
+            s.rehighlight();
+        });
+    }
+    {
+        let state = state.clone();
+        spell_language.connect_selected_notify(move |r| {
+            let tag = (r.selected() as usize).checked_sub(1).and_then(|i| tags.get(i)).cloned().unwrap_or_default();
+            note_availability(&tag);
+            let Ok(mut s) = state.try_borrow_mut() else { return };
+            s.store.set_spell_check_language(&tag);
+            s.rehighlight();
+        });
+    }
+    editing.add(&spell_row);
+    editing.add(&spell_language);
     let (minimap_row, minimap) = compat::switch_row(&tr(lang, "settings.editor.minimap"));
     minimap.set_active(state.borrow().store.minimap());
     {

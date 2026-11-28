@@ -404,6 +404,10 @@
 "settings.editor.confirm_overwrite" = "외부 변경 사항을 덮어쓰기 전에 확인";
 "settings.editor.autocomplete" = "자동 완성";
 "settings.editor.folding" = "코드 접기";
+"settings.editor.spellcheck" = "맞춤법 검사";
+"settings.editor.spellcheck_language" = "맞춤법 검사 언어";
+"settings.editor.spellcheck_automatic" = "자동";
+"settings.editor.spellcheck_unavailable" = "사용할 수 없음: Enchant 2와 Hunspell 사전을 설치하세요";
 "settings.editor.minimap" = "미니맵";
 "settings.editor.session" = "세션";
 "settings.editor.restore" = "시작 시 마지막 프로젝트 다시 열기";

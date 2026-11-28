@@ -34,6 +34,7 @@ pub mod remote;
 mod search;
 mod ssh_ui;
 pub mod settings;
+pub mod spell;
 pub mod synctex;
 #[cfg(not(feature = "vte"))]
 pub mod terminal;

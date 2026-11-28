@@ -404,6 +404,10 @@
 "settings.editor.confirm_overwrite" = "Xác nhận trước khi ghi đè thay đổi bên ngoài";
 "settings.editor.autocomplete" = "Tự động hoàn thành";
 "settings.editor.folding" = "Thu gọn mã";
+"settings.editor.spellcheck" = "Kiểm tra chính tả";
+"settings.editor.spellcheck_language" = "Ngôn ngữ kiểm tra chính tả";
+"settings.editor.spellcheck_automatic" = "Tự động";
+"settings.editor.spellcheck_unavailable" = "Không khả dụng: hãy cài Enchant 2 và một từ điển Hunspell";
 "settings.editor.minimap" = "Minimap";
 "settings.editor.session" = "Phiên";
 "settings.editor.restore" = "Mở lại dự án gần nhất khi khởi động";
