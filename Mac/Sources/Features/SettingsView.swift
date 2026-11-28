@@ -63,6 +63,11 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var settings: PersistedSettings {
         didSet { persist() }
     }
+    /// Shown in red on the Editor and Compile tabs.
+    @Published private(set) var settingsError: String?
+    /// The stored blob failed to decode: keep it on disk instead of letting
+    /// the next change overwrite it with defaults.
+    private var storedSettingsUnreadable = false
     @Published var customShellExecutable: String {
         didSet { UserDefaults.standard.set(customShellExecutable, forKey: "customShellExecutable") }
     }
@@ -311,9 +316,16 @@ final class SettingsStore: ObservableObject {
     /// Re-read every key from UserDefaults — used after a settings import
     /// wrote new values behind the store's back.
     func reload() {
-        if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
-           let decoded = try? JSONDecoder().decode(PersistedSettings.self, from: data) {
-            settings = decoded
+        if let data = UserDefaults.standard.data(forKey: Self.settingsKey) {
+            do {
+                let decoded = try JSONDecoder().decode(PersistedSettings.self, from: data)
+                storedSettingsUnreadable = false
+                settingsError = nil
+                settings = decoded
+            } catch {
+                storedSettingsUnreadable = true
+                settingsError = String(localized: "settings.error.unreadable")
+            }
         }
         let defaults = UserDefaults.standard
         customShellExecutable = defaults.string(forKey: "customShellExecutable") ?? "/bin/zsh"
@@ -398,29 +410,42 @@ final class SettingsStore: ObservableObject {
         settings = try transform(settings)
     }
 
-    func updateBuild(_ transform: (PersistedSettings) throws -> BuildPreferences) rethrows {
+    /// A rejected value keeps the previous settings and shows settingsError.
+    func updateBuild(_ transform: (PersistedSettings) throws -> BuildPreferences) {
         let current = settings
-        settings = PersistedSettings(
-            editor: current.editor,
-            build: try transform(current),
-            pdf: current.pdf,
-            diagnosticsConsent: current.diagnosticsConsent,
-            project: current.project
-        )
+        do {
+            settings = PersistedSettings(
+                editor: current.editor,
+                build: try transform(current),
+                pdf: current.pdf,
+                diagnosticsConsent: current.diagnosticsConsent,
+                project: current.project
+            )
+            if !storedSettingsUnreadable { settingsError = nil }
+        } catch {
+            settingsError = String(localized: "settings.error.not_saved")
+        }
     }
 
-    func updateEditor(_ transform: (PersistedSettings) throws -> EditorPreferences) rethrows {
+    /// A rejected value keeps the previous settings and shows settingsError.
+    func updateEditor(_ transform: (PersistedSettings) throws -> EditorPreferences) {
         let current = settings
-        settings = PersistedSettings(
-            editor: try transform(current),
-            build: current.build,
-            pdf: current.pdf,
-            diagnosticsConsent: current.diagnosticsConsent,
-            project: current.project
-        )
+        do {
+            settings = PersistedSettings(
+                editor: try transform(current),
+                build: current.build,
+                pdf: current.pdf,
+                diagnosticsConsent: current.diagnosticsConsent,
+                project: current.project
+            )
+            if !storedSettingsUnreadable { settingsError = nil }
+        } catch {
+            settingsError = String(localized: "settings.error.not_saved")
+        }
     }
 
     private func persist() {
+        guard !storedSettingsUnreadable else { return }
         if let data = try? JSONEncoder().encode(settings) {
             UserDefaults.standard.set(data, forKey: Self.settingsKey)
         }
@@ -565,6 +590,14 @@ struct SettingsView: View {
 
     private var compileTab: some View {
         Form {
+            if let settingsError = store.settingsError {
+                Section {
+                    Text(verbatim: settingsError)
+                        .font(.caption)
+                        .foregroundStyle(Color.red)
+                        .textSelection(.enabled)
+                }
+            }
             Section("settings.compile.presets") {
                 HStack(spacing: 8) {
                     ForEach(buildCommandPresets, id: \.command) { preset in
@@ -701,6 +734,14 @@ struct SettingsView: View {
 
     private var editorTab: some View {
         Form {
+            if let settingsError = store.settingsError {
+                Section {
+                    Text(verbatim: settingsError)
+                        .font(.caption)
+                        .foregroundStyle(Color.red)
+                        .textSelection(.enabled)
+                }
+            }
             Section("settings.editor.autosave") {
                 Toggle("settings.editor.autosave", isOn: $store.autoSave)
                     .disabled(workspace.remote != nil)
@@ -1377,27 +1418,7 @@ struct SettingsView: View {
         Binding(
             get: { store.settings.editor.completesDelimiters },
             set: { newValue in
-                store.updateEditor { try! EditorPreferences(
-                    fontSize: $0.editor.fontSize,
-                    tabWidth: $0.editor.tabWidth,
-                    wrapsLines: $0.editor.wrapsLines,
-                    completesDelimiters: newValue
-                ) }
-            }
-        )
-    }
-
-    private var engineBinding: Binding<TeXEnginePreference> {
-        Binding(
-            get: { store.settings.build.engine },
-            set: { newValue in
-                store.updateBuild { try! BuildPreferences(
-                    engine: newValue,
-                    maximumPasses: $0.build.maximumPasses,
-                    stopsAfterFirstError: $0.build.stopsAfterFirstError,
-                    shellExecution: $0.build.shellExecution,
-                    customShellAcknowledged: $0.build.customShellAcknowledged
-                ) }
+                store.updateEditor { try $0.editor.with(completesDelimiters: newValue) }
             }
         )
     }
@@ -1406,13 +1427,7 @@ struct SettingsView: View {
         Binding(
             get: { Int(store.settings.build.maximumPasses) },
             set: { newValue in
-                store.updateBuild { try! BuildPreferences(
-                    engine: $0.build.engine,
-                    maximumPasses: UInt8(clamping: newValue),
-                    stopsAfterFirstError: $0.build.stopsAfterFirstError,
-                    shellExecution: $0.build.shellExecution,
-                    customShellAcknowledged: $0.build.customShellAcknowledged
-                ) }
+                store.updateBuild { try $0.build.with(maximumPasses: UInt8(clamping: newValue)) }
             }
         )
     }
@@ -1421,13 +1436,7 @@ struct SettingsView: View {
         Binding(
             get: { store.settings.build.stopsAfterFirstError },
             set: { newValue in
-                store.updateBuild { try! BuildPreferences(
-                    engine: $0.build.engine,
-                    maximumPasses: $0.build.maximumPasses,
-                    stopsAfterFirstError: newValue,
-                    shellExecution: $0.build.shellExecution,
-                    customShellAcknowledged: $0.build.customShellAcknowledged
-                ) }
+                store.updateBuild { try $0.build.with(stopsAfterFirstError: newValue) }
             }
         )
     }
@@ -1449,32 +1458,7 @@ struct SettingsView: View {
         Binding(
             get: { store.settings.build.customShellAcknowledged },
             set: { newValue in
-                store.updateBuild {
-                    if newValue {
-                        return try! $0.build.acknowledgingCustomShell()
-                    }
-                    return try! BuildPreferences(
-                        engine: $0.build.engine,
-                        maximumPasses: $0.build.maximumPasses,
-                        stopsAfterFirstError: $0.build.stopsAfterFirstError,
-                        shellExecution: $0.build.shellExecution,
-                        customShellAcknowledged: false
-                    )
-                }
-            }
-        )
-    }
-
-    private var fontSizeBinding: Binding<Int> {
-        Binding(
-            get: { Int(store.settings.editor.fontSize) },
-            set: { newValue in
-                store.updateEditor { try! EditorPreferences(
-                    fontSize: UInt8(clamping: newValue),
-                    tabWidth: $0.editor.tabWidth,
-                    wrapsLines: $0.editor.wrapsLines,
-                    completesDelimiters: $0.editor.completesDelimiters
-                ) }
+                store.updateBuild { try $0.build.with(customShellAcknowledged: newValue) }
             }
         )
     }
@@ -1483,12 +1467,7 @@ struct SettingsView: View {
         Binding(
             get: { Int(store.settings.editor.tabWidth) },
             set: { newValue in
-                store.updateEditor { try! EditorPreferences(
-                    fontSize: $0.editor.fontSize,
-                    tabWidth: UInt8(clamping: newValue),
-                    wrapsLines: $0.editor.wrapsLines,
-                    completesDelimiters: $0.editor.completesDelimiters
-                ) }
+                store.updateEditor { try $0.editor.with(tabWidth: UInt8(clamping: newValue)) }
             }
         )
     }
@@ -1497,12 +1476,7 @@ struct SettingsView: View {
         Binding(
             get: { store.settings.editor.wrapsLines },
             set: { newValue in
-                store.updateEditor { try! EditorPreferences(
-                    fontSize: $0.editor.fontSize,
-                    tabWidth: $0.editor.tabWidth,
-                    wrapsLines: newValue,
-                    completesDelimiters: $0.editor.completesDelimiters
-                ) }
+                store.updateEditor { try $0.editor.with(wrapsLines: newValue) }
             }
         )
     }
@@ -1724,6 +1698,16 @@ enum SettingsBackup {
                           userInfo: [NSLocalizedDescriptionKey: "Not a settings file"])
         }
         let preferences = (root["preferences"] as? [String: Any]) ?? root
+        // Check the settings blob before any key is written, so a bad backup
+        // neither replaces the stored settings nor reports success.
+        if let blob = preferences["dev.pitex.settings"], !(blob is NSNull) {
+            guard JSONSerialization.isValidJSONObject(blob),
+                  let data = try? JSONSerialization.data(withJSONObject: blob),
+                  (try? JSONDecoder().decode(PersistedSettings.self, from: data)) != nil else {
+                throw NSError(domain: "SettingsBackup", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Invalid settings in backup"])
+            }
+        }
         var applied = 0
         let defaults = UserDefaults.standard
         for (key, value) in preferences where includes(key) {

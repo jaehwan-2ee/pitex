@@ -55,7 +55,22 @@ final class SettingsValidationTests: XCTestCase {
         }
     }
 
+    /// SettingsView and BuildSupport are macOS-only; this keeps the trap sites
+    /// from coming back even though Linux cannot compile them.
+    func testMacSettingsPathsHaveNoForceTry() throws {
+        for path in ["Mac/Sources/Features/SettingsView.swift", "Mac/Sources/Features/BuildSupport.swift"] {
+            let source = try String(contentsOf: repositoryRoot.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertFalse(source.contains("try!"), path)
+        }
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         try JSONDecoder().decode(type, from: Data(json.utf8))
+    }
+
+    private var repositoryRoot: URL {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        return url
     }
 }
