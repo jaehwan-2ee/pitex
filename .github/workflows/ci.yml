@@ -459,6 +459,9 @@ jobs:
       - name: Completion context from a window before the caret
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib completion::tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: BibTeX filter resets with the project
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib the_bibliography_filter_resets_when_the_project_changes_or_closes -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
