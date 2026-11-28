@@ -1645,14 +1645,22 @@ pub mod remote_scripts {
         )
     }
 
-    /// `hash  ./path` for every mirrored file under $1. A file missing here
-    /// is only a deletion candidate (`probe` decides).
-    pub fn hash_tree() -> String {
+    /// The device clock (`date +%s`), then `size mtime ctime inode ./path`
+    /// for every mirrored file under $1 (GNU/busybox `stat -c`, else BSD
+    /// `stat -f`; `/dev/null` keeps an empty tree from failing). Names
+    /// holding a newline are left out. A file missing here is only a
+    /// deletion candidate (`probe` decides).
+    pub fn stat_tree() -> String {
         format!(
-            "cd -- \"$1\" || exit 3; {HASH_COMMAND}; find . {} -o -type f -size -{}c -print0 | xargs -0 $h",
+            "cd -- \"$1\" || exit 3; date +%s; if stat -c %s . >/dev/null 2>&1; then o=-c; m='%s %Y %Z %i %n'; else o=-f; m='%z %m %c %i %N'; fi; n=$(printf '\\nx'); n=${{n%x}}; find . {} -o -path \"*$n*\" -o -type f -size -{}c -print0 | xargs -0 stat \"$o\" \"$m\" /dev/null",
             prune(),
             RemoteSyncRules::MAXIMUM_FILE_SIZE
         )
+    }
+
+    /// `hash  ./path` for each newline-separated `./path` on stdin.
+    pub fn hash_paths() -> String {
+        format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; tr '\\n' '\\0' | xargs -0 $h")
     }
 
     /// For each newline-separated relative path on stdin: `H<hash>/path`,
@@ -1769,6 +1777,35 @@ pub mod remote_scripts {
         hashes
     }
 
+    /// Parses `stat_tree` output into the device clock (None when `date`
+    /// printed nothing usable) and relative path → (stat key, newest of
+    /// mtime and ctime). Unsafe paths and `/dev/null` drop.
+    pub fn parse_stats(output: &str) -> (Option<i64>, HashMap<String, (String, i64)>) {
+        let mut lines = output.split('\n').peekable();
+        let now = lines.peek().and_then(|line| line.parse::<i64>().ok());
+        if now.is_some() {
+            lines.next();
+        }
+        let mut stats = HashMap::new();
+        for line in lines {
+            let fields: Vec<&str> = line.splitn(5, ' ').collect();
+            let [size, mtime, ctime, inode, path] = fields[..] else { continue };
+            let (Some(path), Ok(_), Ok(mtime), Ok(ctime), Ok(_)) = (
+                path.strip_prefix("./"),
+                size.parse::<u64>(),
+                mtime.parse::<i64>(),
+                ctime.parse::<i64>(),
+                inode.parse::<u64>(),
+            ) else {
+                continue;
+            };
+            if RemoteSyncRules::is_safe_relative_path(path) {
+                stats.insert(path.to_string(), (format!("{size} {mtime} {ctime} {inode}"), mtime.max(ctime)));
+            }
+        }
+        (now, stats)
+    }
+
     pub fn parse_probe(output: &str) -> HashMap<String, super::RemoteFileState> {
         use super::RemoteFileState;
         let mut states = HashMap::new();
@@ -1841,7 +1878,15 @@ struct SyncInner {
     /// Never conflicts — they can never be settled by picking a side.
     #[cfg(windows)]
     clashing: HashSet<String>,
+    /// Device path → (stat key, hash) from the last pull, trusted only
+    /// while size, mtime, ctime and inode all still match.
+    remote_stats: HashMap<String, (String, String)>,
 }
+
+/// A device file changed less than this many seconds before the pull read
+/// the device clock can change again within the same timestamp tick, so
+/// its stat is not trusted to stand for its bytes (the racy-clean rule).
+const RACY_SECONDS: i64 = 2;
 
 #[derive(Clone)]
 struct LocalCacheEntry {
@@ -1886,6 +1931,7 @@ impl RemoteSync {
                 conflicts: BTreeSet::new(),
                 #[cfg(windows)]
                 clashing: HashSet::new(),
+                remote_stats: HashMap::new(),
             }),
             local_cache: Mutex::new(HashMap::new()),
         }
@@ -1956,13 +2002,7 @@ impl RemoteSync {
         inner
             .conflicts
             .retain(|path| !RemoteSyncRules::is_excluded_path(path));
-        let listing = self.client.run_checked(
-            &remote_scripts::hash_tree(),
-            &[self.remote_root().to_string()],
-            None,
-            None,
-        )?;
-        let remote = remote_scripts::parse_hashes(&listing.stdout_text());
+        let remote = self.remote_hashes(&mut inner)?;
         let mut local: HashMap<String, String> = HashMap::new();
         let candidates: BTreeSet<String> = remote
             .keys()
@@ -2058,6 +2098,7 @@ impl RemoteSync {
                 // Bytes that differ from the listing were rewritten or torn
                 // while tar read them: the next pull takes the settled file.
                 if remote.get(path) != Some(&file.hash) {
+                    inner.remote_stats.remove(path);
                     continue;
                 }
                 // Re-check under the gate: an edit saved while the download
@@ -2669,6 +2710,37 @@ impl RemoteSync {
             }
         }
         Ok(outcomes)
+    }
+
+    /// Path → hash of every mirrored device file. Only files whose stat
+    /// moved since the last pull are read again on the device.
+    fn remote_hashes(&self, inner: &mut SyncInner) -> Result<HashMap<String, String>, SshError> {
+        let root = [self.remote_root().to_string()];
+        let listing = self.client.run_checked(&remote_scripts::stat_tree(), &root, None, None)?;
+        let (now, stats) = remote_scripts::parse_stats(&listing.stdout_text());
+        let mut remote = HashMap::new();
+        let mut stale = String::new();
+        for (path, (key, _)) in &stats {
+            match inner.remote_stats.get(path) {
+                Some((cached, hash)) if cached == key => {
+                    remote.insert(path.clone(), hash.clone());
+                }
+                _ => stale.push_str(&format!("./{path}\n")),
+            }
+        }
+        if !stale.is_empty() {
+            let hashed = self.client.run_checked(&remote_scripts::hash_paths(), &root, Some(stale.as_bytes()), None)?;
+            remote.extend(remote_scripts::parse_hashes(&hashed.stdout_text()));
+        }
+        inner.remote_stats = stats
+            .into_iter()
+            .filter(|(_, (_, newest))| now.is_some_and(|now| *newest < now - RACY_SECONDS))
+            .filter_map(|(path, (key, _))| {
+                let hash = remote.get(&path)?.clone();
+                Some((path, (key, hash)))
+            })
+            .collect();
+        Ok(remote)
     }
 
     fn probe(&self, paths: &[String]) -> Result<HashMap<String, RemoteFileState>, SshError> {

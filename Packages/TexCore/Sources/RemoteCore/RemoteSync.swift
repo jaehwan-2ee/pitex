@@ -281,11 +281,19 @@ enum RemoteScripts {
         #"cd -- "$1" || exit 3; shift; "# + ancestry
         + #"; for p in "$@"; do case $p in ''|..|../*|*/../*|*/..|/*|./*|*/./*|*/.|.) printf 'R/%s\n' "$p"; exit 1 ;; esac; a "$p" || [ $? = 2 ] || { printf 'R/%s\n' "$p"; exit 1; }; [ -L "$p" ] && { printf 'R/%s\n' "$p"; exit 1; }; mkdir -p -- "$p" 2>/dev/null || { printf 'R/%s\n' "$p"; exit 1; }; printf 'D/%s\n' "$p"; done"#
 
-    /// `hash  ./path` for every mirrored file under $1. A file missing here
-    /// is only a deletion candidate (`probe` decides).
-    static var hashTree: String {
-        #"cd -- "$1" || exit 3; "# + hashCommand
-            + "; find . \(prune) -o -type f -size -\(RemoteSyncRules.maximumFileSize)c -print0 | xargs -0 $h"
+    /// The device clock (`date +%s`), then `size mtime ctime inode ./path`
+    /// for every mirrored file under $1 (GNU/busybox `stat -c`, else BSD
+    /// `stat -f`; `/dev/null` keeps an empty tree from failing). Names
+    /// holding a newline are left out. A file missing here is only a
+    /// deletion candidate (`probe` decides).
+    static var statTree: String {
+        #"cd -- "$1" || exit 3; date +%s; if stat -c %s . >/dev/null 2>&1; then o=-c; m='%s %Y %Z %i %n'; else o=-f; m='%z %m %c %i %N'; fi; n=$(printf '\nx'); n=${n%x}; find . "#
+            + prune + #" -o -path "*$n*" -o -type f -size -\#(RemoteSyncRules.maximumFileSize)c -print0 | xargs -0 stat "$o" "$m" /dev/null"#
+    }
+
+    /// `hash  ./path` for each newline-separated `./path` on stdin.
+    static var hashPaths: String {
+        #"cd -- "$1" || exit 3; "# + hashCommand + #"; tr '\n' '\0' | xargs -0 $h"#
     }
 
     /// For each newline-separated relative path on stdin: `H<hash>/path`,
@@ -390,6 +398,25 @@ enum RemoteScripts {
         return hashes
     }
 
+    /// Parses `statTree` output into the device clock (nil when `date`
+    /// printed nothing usable) and relative path → (stat key, newest of
+    /// mtime and ctime). Unsafe paths and `/dev/null` drop.
+    static func parseStats(_ output: String) -> (now: Int?, stats: [String: (key: String, newest: Int)]) {
+        var lines = output.split(separator: "\n", omittingEmptySubsequences: false)[...]
+        let now = lines.first.flatMap { Int($0) }
+        if now != nil { lines = lines.dropFirst() }
+        var stats: [String: (key: String, newest: Int)] = [:]
+        for line in lines {
+            let fields = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false)
+            guard fields.count == 5, UInt64(fields[0]) != nil, let mtime = Int(fields[1]), let ctime = Int(fields[2]),
+                  UInt64(fields[3]) != nil, fields[4].hasPrefix("./") else { continue }
+            let path = String(fields[4].dropFirst(2))
+            guard RemoteSyncRules.isSafeRelativePath(path) else { continue }
+            stats[path] = (fields[0...3].joined(separator: " "), max(mtime, ctime))
+        }
+        return (now, stats)
+    }
+
     static func parseProbe(_ output: String) -> [String: RemoteFileState] {
         var states: [String: RemoteFileState] = [:]
         for line in output.split(separator: "\n") {
@@ -466,6 +493,14 @@ public actor RemoteSync {
     /// Local hash cache keyed by (size, mtime) so a push does not re-hash
     /// every file in the mirror.
     private var localCache: [String: (size: Int, modified: Date, hash: String)] = [:]
+    /// Device path → (stat key, hash) from the last pull, trusted only
+    /// while size, mtime, ctime and inode all still match.
+    private var remoteStats: [String: (key: String, hash: String)] = [:]
+    /// A device file changed less than this many seconds before the pull
+    /// read the device clock can change again within the same timestamp
+    /// tick, so its stat is not trusted to stand for its bytes (the
+    /// racy-clean rule).
+    private static let racySeconds = 2
     /// Pull/push/fetch/resolve run one at a time — they read and write the
     /// manifest and the staging area across suspension points.
     private var busy = false
@@ -534,8 +569,7 @@ public actor RemoteSync {
         // not delete, upload or conflict with them.
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0) }
-        let listing = try await client.runChecked(RemoteScripts.hashTree, arguments: [remoteRoot])
-        let remote = RemoteScripts.parseHashes(listing.stdoutText)
+        let remote = try await remoteHashes()
         var local: [String: String] = [:]
         for path in Set(remote.keys).union(manifest.keys).union(conflicts) {
             if let hash = localHash(path) { local[path] = hash }
@@ -559,7 +593,8 @@ public actor RemoteSync {
             for path in plan.download {
                 // Bytes that differ from the listing were rewritten or torn
                 // while tar read them: the next pull takes the settled file.
-                guard let file = staged[path], file.hash == remote[path] else { continue }
+                guard let file = staged[path] else { continue }
+                guard file.hash == remote[path] else { remoteStats[path] = nil; continue }
                 // Re-check under the gate: an edit saved while the download
                 // ran makes this a conflict instead of a loss. The bytes are
                 // rehashed: an edit can keep the cached size and mtime.
@@ -911,6 +946,33 @@ public actor RemoteSync {
             }
         }
         return outcomes
+    }
+
+    /// Path → hash of every mirrored device file. Only files whose stat
+    /// moved since the last pull are read again on the device.
+    private func remoteHashes() async throws -> [String: String] {
+        let listing = try await client.runChecked(RemoteScripts.statTree, arguments: [remoteRoot])
+        let (now, stats) = RemoteScripts.parseStats(listing.stdoutText)
+        var remote: [String: String] = [:]
+        var stale = ""
+        for (path, stat) in stats {
+            if let cached = remoteStats[path], cached.key == stat.key {
+                remote[path] = cached.hash
+            } else {
+                stale += "./\(path)\n"
+            }
+        }
+        if !stale.isEmpty {
+            let hashed = try await client.runChecked(RemoteScripts.hashPaths, arguments: [remoteRoot], input: Data(stale.utf8))
+            remote.merge(RemoteScripts.parseHashes(hashed.stdoutText)) { $1 }
+        }
+        remoteStats = [:]
+        for (path, stat) in stats {
+            if let now, stat.newest < now - Self.racySeconds, let hash = remote[path] {
+                remoteStats[path] = (stat.key, hash)
+            }
+        }
+        return remote
     }
 
     private func probe(_ paths: [String]) async throws -> [String: RemoteFileState] {
