@@ -19,6 +19,7 @@ final class EditorAnalysis {
     /// .latex by FoldEngine — a single-slot cache thrashed between the two.
     private var cachedTokens: [TeXDialect: [LanguageToken]] = [:]
     private var cachedStarts: [Int]?
+    private var cachedProse: [NSRange]?
     nonisolated(unsafe) private var observer: NSObjectProtocol?
 
     private init(_ storage: NSTextStorage) {
@@ -30,6 +31,7 @@ final class EditorAnalysis {
                       storage.editedMask.contains(.editedCharacters) else { return }
                 self?.cachedTokens.removeAll()
                 self?.cachedStarts = nil
+                self?.cachedProse = nil
             }
         }
     }
@@ -40,6 +42,36 @@ final class EditorAnalysis {
         let tokens = DeterministicTeXLexer.tokenize(storage?.string ?? "", dialect: dialect)
         cachedTokens[dialect] = tokens
         return tokens
+    }
+    /// Whether `range` (UTF-16) lies inside one `ProseText` range.
+    func isProse(_ range: NSRange) -> Bool {
+        let prose = proseRanges
+        var low = 0, high = prose.count
+        while low < high {
+            let mid = (low + high) / 2
+            if prose[mid].location <= range.location { low = mid + 1 } else { high = mid }
+        }
+        return low > 0 && NSMaxRange(range) <= NSMaxRange(prose[low - 1])
+    }
+    private var proseRanges: [NSRange] {
+        if let cachedProse { return cachedProse }
+        var text = storage?.string ?? ""
+        text.makeContiguousUTF8()
+        var scalars = text.unicodeScalars.makeIterator()
+        var utf8Offset = 0, utf16Offset = 0
+        func utf16(_ offset: Int) -> Int {
+            while utf8Offset < offset, let scalar = scalars.next() {
+                utf8Offset += scalar.utf8.count
+                utf16Offset += scalar.utf16.count
+            }
+            return utf16Offset
+        }
+        let prose = ProseText.ranges(tokens: tokens(for: .latex), source: text).map { range in
+            let start = utf16(range.utf8Offset)
+            return NSRange(location: start, length: utf16(range.endUTF8Offset) - start)
+        }
+        cachedProse = prose
+        return prose
     }
     var lineStarts: [Int] {
         if let cachedStarts { return cachedStarts }
@@ -74,6 +106,17 @@ final class SyntaxHighlighter {
         let ext = fileExtension.lowercased()
         lexes = ext != "md" && ext != "markdown"
         dialect = ext == "bib" ? .bibtex : .latex
+        // Markdown is all prose; TeX limits marks to ProseText; .bib has none.
+        if !lexes {
+            adapter.spellingAllowed = nil
+        } else if dialect == .bibtex {
+            adapter.spellingAllowed = { _ in false }
+        } else {
+            adapter.spellingAllowed = { [weak adapter] range in
+                guard let storage = adapter?.textView.textStorage else { return true }
+                return EditorAnalysis.shared(for: storage).isProse(range)
+            }
+        }
         adapter.onTextDidChange = { [weak self] in
             self?.scheduleHighlight()
         }
@@ -82,6 +125,7 @@ final class SyntaxHighlighter {
 
     func detach() {
         adapter?.onTextDidChange = nil
+        adapter?.spellingAllowed = nil
         pendingTask?.cancel()
         adapter = nil
     }

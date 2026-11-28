@@ -284,6 +284,10 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// popup closed — the data source stays outside this adapter.
     public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [String])?)?
 
+    /// Whether a misspelling mark may cover this UTF-16 range. Nil allows
+    /// every mark; the app limits marks to TeX prose through it.
+    public var spellingAllowed: (@MainActor (NSRange) -> Bool)?
+
     private let session: any DocumentSessionPort
     private let sessionTextView: SessionTextView
     private var committed: DocumentSnapshot
@@ -471,6 +475,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
                          replacementString: String?) -> Bool {
         sessionTextView.findController?.finder.noteClientStringWillChange()
         return true
+    }
+
+    public func textView(_ textView: NSTextView, shouldSetSpellingState value: Int,
+                         range affectedCharRange: NSRange) -> Int {
+        spellingAllowed?(affectedCharRange) == false ? 0 : value
     }
 
     public func textDidChange(_ notification: Notification) {
