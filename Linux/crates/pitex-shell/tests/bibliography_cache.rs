@@ -100,3 +100,55 @@ fn bibliography_cache_reuses_unchanged_files_and_tracks_disk_and_live_edits() {
     assert!(model.citation_keys.contains("recovered"));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn bibliography_skips_special_entries_and_keeps_an_unclosed_last_entry() {
+    let root = std::env::temp_dir().join(format!(
+        "pitex-bib-special-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let bib = root.join("refs.bib");
+    fs::write(
+        &bib,
+        "@string{jacm = \"J. ACM\"}\n@comment{old}\n@preamble{\"\\newcommand{\\x}{y}\"}\n% @misc{commented, title={No}}\n\n@book(knuth84, title={The {\\TeX}book}, author=\"Knuth, Donald\", year=1984)\n",
+    )
+    .unwrap();
+
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = vec![bib.clone()];
+    model.refresh_structure();
+    let keys: Vec<&str> = model.bibliography_items.iter().map(|i| i.entry.key.as_str()).collect();
+    assert_eq!(keys, ["knuth84"]);
+    let item = &model.bibliography_items[0];
+    assert_eq!((item.line, item.url.as_path(), item.file.as_str()), (6, bib.as_path(), "refs.bib"));
+    assert_eq!(item.entry.title.as_deref(), Some("The \\TeXbook"));
+    assert_eq!(item.entry.author.as_deref(), Some("Knuth, Donald"));
+    assert_eq!(item.entry.year.as_deref(), Some("1984"));
+    assert!(item.entry.matches("texbook 1984"));
+    for special in ["jacm", "old", "commented"] {
+        assert!(!model.citation_keys.contains(special), "{special} offered as a citation");
+    }
+
+    // The entry being typed at the end of an open .bib stays completable.
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("refs").unwrap(),
+        path: NormalizedRelativePath::new("refs.bib").unwrap(),
+    };
+    model.active_document_url = Some(bib.clone());
+    model.document_snapshot = Some(
+        DocumentSession::new(&file, "@article{done, title={A}}\n@article{typing, title={Half".into(), None)
+            .snapshot(),
+    );
+    model.refresh_structure();
+    assert!(model.citation_keys.contains("done"));
+    assert!(model.citation_keys.contains("typing"));
+
+    model.close();
+    let _ = fs::remove_dir_all(&root);
+}

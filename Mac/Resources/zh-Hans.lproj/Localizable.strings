@@ -179,6 +179,10 @@
 "sidebar.no_labels_detail" = "添加 \\label 命令即可在此处查看。";
 "sidebar.no_bib" = "没有参考文献";
 "sidebar.no_bib_detail" = "打开 .bib 文件以查看其条目。";
+"sidebar.bib_filter" = "按键名、标题、作者、年份筛选";
+"sidebar.bib_no_match" = "没有与筛选条件匹配的条目。";
+"sidebar.bib_insert_cite" = "插入 \\cite";
+"sidebar.bib_open_entry" = "在 .bib 文件中打开";
 "sidebar.rescan_help" = "重新扫描项目文件";
 "sidebar.scan_limited" = "此文件夹太大，无法完整列出。请打开较小的文件夹以查看所有文件。";
 "sidebar.pin_help" = "固定为构建目标";

@@ -30,8 +30,8 @@ use document_session_core::{
 };
 use git_core::{GitCommit, GitStatus};
 use language_core::{
-    LanguageDiagnostic, LanguageFileSnapshot, LanguageTokenKind, ProjectLanguageIndex, ReferenceKind,
-    SourceLocation, TeXDialect,
+    BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex, LanguageTokenKind,
+    ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
 };
 use project_core::ProjectFile;
 use tex_domain::NormalizedRelativePath;
@@ -220,9 +220,12 @@ pub struct DocumentLabelItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BibliographyItem {
-    pub key: String,
-    pub kind: String,
+    pub entry: BibTeXEntry,
+    /// Project-relative path for display.
     pub file: String,
+    pub url: PathBuf,
+    /// 1-based line of the entry's `@`.
+    pub line: usize,
 }
 
 /// `DocumentTodoItem` — one `% TODO:`/`% DONE:` comment collected from the
@@ -2885,7 +2888,7 @@ impl WorkspaceModel {
         self.citation_keys = self
             .bibliography_items
             .iter()
-            .map(|item| item.key.clone())
+            .map(|item| item.entry.key.clone())
             .chain(self.indexed_bibitems.iter().cloned())
             .collect();
         // An open .bib contributes its unsaved buffer keys too — parity
@@ -3585,7 +3588,6 @@ impl WorkspaceModel {
         }
     }
 
-    /// `@([A-Za-z]+)\s*\{\s*([^,\s]+)`
     pub fn parse_bibliography(files: &[PathBuf], root: Option<&Path>) -> Vec<BibliographyItem> {
         Self::read_bibliography(files, root).0
     }
@@ -3609,11 +3611,16 @@ impl WorkspaceModel {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default()
                 });
-            for (kind, key) in Self::parse_bibliography_entries(&text) {
+            let (mut line, mut counted) = (1, 0);
+            for entry in LanguageIndex::bibliography_entries(&text) {
+                let offset = entry.range.utf8_offset as usize;
+                line += text.as_bytes()[counted..offset].iter().filter(|&&b| b == b'\n').count();
+                counted = offset;
                 items.push(BibliographyItem {
-                    key,
-                    kind,
+                    entry,
                     file: name.clone(),
+                    url: file.clone(),
+                    line,
                 });
             }
         }
@@ -3623,48 +3630,10 @@ impl WorkspaceModel {
     /// Citation keys in a .bib buffer — the active document's unsaved
     /// bibliography feeds `\cite` completion the same way disk items do.
     pub fn parse_bibliography_keys(text: &str) -> BTreeSet<String> {
-        Self::parse_bibliography_entries(text)
+        LanguageIndex::bibliography_entries(text)
             .into_iter()
-            .map(|(_, key)| key)
+            .map(|entry| entry.key)
             .collect()
-    }
-
-    /// `(lowercased kind, key)` entry pairs — shared by the file scan and
-    /// the active-buffer merge so both paths parse identically.
-    fn parse_bibliography_entries(text: &str) -> Vec<(String, String)> {
-        let mut entries = Vec::new();
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'@' {
-                i += 1;
-                let type_start = i;
-                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                let kind = &text[type_start..i];
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < bytes.len() && bytes[i] == b'{' && !kind.is_empty() {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    let key_start = i;
-                    while i < bytes.len() && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    let key = &text[key_start..i];
-                    if !key.is_empty() {
-                        entries.push((kind.to_lowercase(), key.to_string()));
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
-        entries
     }
 
     // ── SyncTeX ──

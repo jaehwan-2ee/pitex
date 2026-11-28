@@ -160,6 +160,10 @@
 "sidebar.no_labels_detail" = "\\label コマンドを追加するとここに表示されます。";
 "sidebar.no_bib" = "参考文献なし";
 "sidebar.no_bib_detail" = ".bib ファイルを開くと項目が表示されます。";
+"sidebar.bib_filter" = "キー・タイトル・著者・年で絞り込む";
+"sidebar.bib_no_match" = "条件に一致する項目はありません。";
+"sidebar.bib_insert_cite" = "\\cite を挿入";
+"sidebar.bib_open_entry" = ".bib ファイルで開く";
 "sidebar.rescan_help" = "プロジェクトファイルを再スキャン";
 "sidebar.scan_limited" = "このフォルダは大きすぎてすべてを表示できません。すべてのファイルを見るには、より小さなフォルダを開いてください。";
 "sidebar.pin_help" = "ビルド対象に固定";
