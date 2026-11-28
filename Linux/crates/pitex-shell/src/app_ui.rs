@@ -10079,11 +10079,11 @@ mod symbol_insert_tests {
     }
 
     fn first_glyph(column: &gtk4::Widget) -> gtk4::Button {
-        let menu = find_named(column, "pitex.toolbar.symbols")
+        let menu = find_named(column, concat!("pitex.toolbar", ".symbols"))
             .and_then(|w| w.downcast::<gtk4::MenuButton>().ok())
             .expect("symbols menu button");
         let palette = menu.popover().expect("symbols popover").upcast::<gtk4::Widget>();
-        first_button(&find_named(&palette, "pitex.symbols.palette").unwrap()
+        first_button(&find_named(&palette, concat!("pitex.symbols", ".palette")).unwrap()
             .last_child().unwrap())
             .expect("first glyph button")
     }
