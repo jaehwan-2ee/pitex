@@ -312,11 +312,16 @@ impl Session {
                 self.snapshot_directory(&path, seen)?;
             } else if path.is_file() {
                 seen.insert(relative.clone());
-                let canonical_relative = canonical(&path).ok().and_then(|path| {
-                    path.strip_prefix(&self.cfg.root)
-                        .ok()
-                        .map(Path::to_path_buf)
-                });
+                // Under the canonical root only a symlink can resolve elsewhere.
+                let canonical_relative = kind
+                    .is_symlink()
+                    .then(|| canonical(&path).ok())
+                    .flatten()
+                    .and_then(|path| {
+                        path.strip_prefix(&self.cfg.root)
+                            .ok()
+                            .map(Path::to_path_buf)
+                    });
                 let override_text = self.overrides.get(&relative).or_else(|| {
                     canonical_relative
                         .as_ref()
