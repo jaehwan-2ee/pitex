@@ -412,9 +412,15 @@ impl Session {
     /// `name` searches the source snapshot first, then the distribution
     /// (trailing separator). No original source is overwritten, even if an
     /// unsaved include is compiled.
-    fn search_path(&self, command: &mut Command, name: &str) {
+    fn search_path(&self, command: &mut Command, name: &str, from_build: bool) {
         let separator = if cfg!(windows) { ";" } else { ":" };
-        let source_search = self.work.to_string_lossy().replace('\\', "/");
+        // Windows BibTeX reads the variable in the ANSI code page, so the
+        // tools in the build directory get the ASCII path to its sibling.
+        let source_search = if from_build {
+            format!("../{}", self.work.file_name().unwrap().to_string_lossy())
+        } else {
+            self.work.to_string_lossy().replace('\\', "/")
+        };
         command.env(
             name,
             format!(
@@ -458,8 +464,8 @@ impl Session {
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
-        self.search_path(&mut command, "BIBINPUTS");
-        self.search_path(&mut command, "BSTINPUTS");
+        self.search_path(&mut command, "BIBINPUTS", true);
+        self.search_path(&mut command, "BSTINPUTS", true);
         self.spawn(command, 2, true, total_started)
     }
 
@@ -479,7 +485,7 @@ impl Session {
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
-        self.search_path(&mut command, "TEXINPUTS");
+        self.search_path(&mut command, "TEXINPUTS", false);
         self.spawn(command, pass, false, total_started)
     }
 

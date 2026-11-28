@@ -589,7 +589,10 @@ fn real_tex_pdflatex_bibliography() {
     let published = peer.published(1);
     let log = fs::read_to_string(published["log"].as_str().unwrap()).unwrap();
     assert!(log.starts_with("This is pdfTeX"), "{log}");
-    assert!(!log.contains("undefined"), "{log}");
+    let build = peer.out.join("build");
+    let tool = fs::read_to_string(build.join("bibliography-output.log")).unwrap_or_default();
+    let blg = fs::read_to_string(build.join("main.blg")).unwrap_or_default();
+    assert!(!log.contains("undefined"), "{log}\n--- bibtex\n{tool}\n--- blg\n{blg}");
     assert_eq!(published["errors"], 0, "{published}");
     assert!(!root.join("refs.bib").exists());
     peer.quit();
