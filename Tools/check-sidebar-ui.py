@@ -122,12 +122,12 @@ struct SidebarHeaderProbe: NSViewRepresentable {
             ? NSColor(srgbRed: 0.55, green: 0.67, blue: 0.93, alpha: 1)
             : NSColor(srgbRed: 0.84, green: 0.23, blue: 0.29, alpha: 1)
         let host = NSHostingView(rootView: HStack(alignment: .top) {
-            ProjectSidebarView(workspace: workspace).frame(width: 280, height: 650)
+            ProjectSidebarView(workspace: workspace).frame(width: 330, height: 650)
             SymbolsPaletteView(onPick: { _ in }).frame(width: 320, height: 320)
         }.padding(10).background(Color(nsColor: .windowBackgroundColor))
             .tint(Color(nsColor: tint))
             .environment(\.locale, Locale(identifier: language)))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 700),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 700),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
@@ -183,6 +183,20 @@ struct SidebarHeaderProbe: NSViewRepresentable {
         let navTitles = ["sidebar.workspace", "sidebar.project", "sidebar.todos", "sidebar.search"].map {
             Bundle.main.localizedString(forKey: $0, value: nil, table: nil)
         }
+        // Narrower than the four segments, ViewThatFits swaps in a menu picker
+        // drawn by SwiftUI with no AppKit control to drive or tint-check, so
+        // the hosts are sized for the segmented navigator and say so if not.
+        func navigatorControl(in view: NSView) -> NSSegmentedControl {
+            let controls = descendants(view).compactMap { $0 as? NSSegmentedControl }
+            guard let nav = controls.first(where: { control in
+                control.segmentCount == navTitles.count
+                    && (0..<navTitles.count).allSatisfy { control.label(forSegment: $0) == navTitles[$0] }
+            }) else {
+                let found = controls.map { control in (0..<control.segmentCount).map { control.label(forSegment: $0) ?? "" } }
+                preconditionFailure("segmented navigator \(navTitles) did not fit (menu fallback?); segmented controls: \(found)")
+            }
+            return nav
+        }
         func rawTokens(of view: NSView) throws -> [String] {
             let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
             view.cacheDisplay(in: view.bounds, to: bitmap)
@@ -226,11 +240,7 @@ struct SidebarHeaderProbe: NSViewRepresentable {
         if !geometryOnly {
             let upper = descendants(host).compactMap { $0 as? NSSegmentedControl }.first { $0.segmentCount == 3 }!
             let split = descendants(host).compactMap { $0 as? NSSplitView }.first { !$0.isVertical && $0.arrangedSubviews.count == 2 }!
-            let lower = descendants(host).compactMap { $0 as? NSSegmentedControl }.first { control in
-                control.segmentCount == 4 && (0..<4).allSatisfy { index in
-                    control.label(forSegment: index) == navTitles[index]
-                }
-            }!
+            let lower = navigatorControl(in: host)
             precondition(workspace.projectTree.first { $0.path == "main.tex" }?.name == "main.tex")
             precondition(workspace.documentProject.tree.first?.name == "main.tex (.)", "Project must retain duplicate-name context")
             upper.selectedSegment = 1
@@ -424,17 +434,13 @@ struct SidebarHeaderProbe: NSViewRepresentable {
             precondition(!emptyWorkspace.outlineItems.isEmpty, "empty project structure scan never ran")
             precondition(emptyWorkspace.todoItems.isEmpty, "empty project must have no TODOs")
             let emptyHost = NSHostingView(rootView: ProjectSidebarView(workspace: emptyWorkspace)
-                .frame(width: 280, height: 650)
+                .frame(width: 330, height: 650)
                 .environment(\.locale, Locale(identifier: language)))
             window.contentView = emptyHost
             window.makeKeyAndOrderFront(nil)
             try await settle(emptyHost)
             try await settle(emptyHost)
-            let nav = descendants(emptyHost).compactMap { $0 as? NSSegmentedControl }.first { control in
-                control.segmentCount == 4 && (0..<4).allSatisfy { index in
-                    control.label(forSegment: index) == navTitles[index]
-                }
-            }!
+            let nav = navigatorControl(in: emptyHost)
             let innerSplit = descendants(emptyHost).compactMap { $0 as? NSSplitView }
                 .first { !$0.isVertical && $0.arrangedSubviews.count == 2 }!
             if geometryOnly {
@@ -444,7 +450,10 @@ struct SidebarHeaderProbe: NSViewRepresentable {
             let initialInnerHeight = innerSplit.arrangedSubviews[0].frame.height
             func clickNav(_ key: String) async throws {
                 let title = Bundle.main.localizedString(forKey: key, value: nil, table: nil)
-                nav.selectedSegment = (0..<nav.segmentCount).first { nav.label(forSegment: $0) == title }!
+                guard let index = (0..<nav.segmentCount).first(where: { nav.label(forSegment: $0) == title }) else {
+                    preconditionFailure("Missing nav tab \(title): \(navTitles)")
+                }
+                nav.selectedSegment = index
                 precondition(nav.sendAction(nav.action, to: nav.target), "nav tab \(title) did not fire")
                 try await settle(emptyHost)
             }
