@@ -497,6 +497,13 @@ struct WorkspaceView: View {
                     .truncationMode(.head)
             }
             Spacer()
+            if let notice = workspace.inlineCompletionNotice, settingsStore.aiAutocompletion {
+                Label(String(localized: "editor.inline_completion_off"), systemImage: "exclamationmark.triangle")
+                    .lineLimit(1)
+                    .help(notice)
+                    .accessibilityLabel(notice)
+                    .accessibilityIdentifier("pitex.editor.inlineCompletionNotice")
+            }
             Text(verbatim: workspace.documentSaveState == nil
                  ? "— \(String(localized: "editor.words_unit"))"
                  : "\(workspace.wordCount) \(String(localized: "editor.words_unit"))")

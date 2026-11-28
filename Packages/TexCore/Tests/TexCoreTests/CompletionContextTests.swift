@@ -127,7 +127,7 @@ final class CompletionContextTests: XCTestCase {
             labels: [],
             citationKeys: []
         )
-        XCTAssertEqual(commands.map { $0.text }, ["\\subsection", "\\subsubsection"])
+        XCTAssertEqual(commands.map { $0.text }, ["\\subparagraph", "\\subsection", "\\subset", "\\subseteq", "\\subsubsection"])
         XCTAssertTrue(commands.allSatisfy { $0.kind == .command })
     }
 }

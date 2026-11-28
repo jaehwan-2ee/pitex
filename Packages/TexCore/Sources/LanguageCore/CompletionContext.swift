@@ -10,6 +10,8 @@ public enum CompletionContextKind: String, Hashable, Codable, Sendable {
     case citation
     /// Inside a `\ref{…}`-style group — candidates are project \label keys.
     case reference
+    /// Inside `\begin{…}` or `\end{…}` — candidates are environment names.
+    case environment
 }
 
 /// A detected completion context at the caret.
@@ -50,6 +52,39 @@ public enum CompletionContextDetector {
         "cref", "Cref", "vref", "Vref", "cpageref", "labelcref",
     ]
 
+    /// Commands whose `{…}` argument names an environment.
+    public static let environmentCommands: Set<String> = ["begin", "end"]
+
+    /// After an environment name is accepted in `\begin{name|`, the text
+    /// that closes the group and the environment: `}`, an empty body line
+    /// at the current indent, and `\end{name}`. Returns the UTF-16 range to
+    /// replace (the caret plus an existing `}`), the replacement and the
+    /// caret's new offset. Nil outside `\begin{…}` or when the rest of the
+    /// line holds anything but an optional `}` and whitespace.
+    public static func environmentClosure(
+        in source: String,
+        caretUTF16Offset: Int
+    ) -> (range: NSRange, text: String, caretUTF16Offset: Int)? {
+        let units = source as NSString
+        let caret = min(max(caretUTF16Offset, 0), units.length)
+        guard let context = context(in: source, caretUTF16Offset: caret),
+              context.kind == .environment, !context.prefix.isEmpty,
+              commandName(before: context.prefixUTF16Offset - 1, units: units) == "begin" else { return nil }
+        var end = caret
+        if end < units.length, units.character(at: end) == 125 { end += 1 }
+        var rest = end
+        while rest < units.length, units.character(at: rest) == 32 || units.character(at: rest) == 9 { rest += 1 }
+        guard rest == units.length || units.character(at: rest) == 10 || units.character(at: rest) == 13 else { return nil }
+        var lineStart = context.prefixUTF16Offset
+        while lineStart > 0, units.character(at: lineStart - 1) != 10, units.character(at: lineStart - 1) != 13 { lineStart -= 1 }
+        var indentEnd = lineStart
+        while indentEnd < units.length, units.character(at: indentEnd) == 32 || units.character(at: indentEnd) == 9 { indentEnd += 1 }
+        let indent = units.substring(with: NSRange(location: lineStart, length: indentEnd - lineStart))
+        let head = "}\n" + indent
+        let text = head + "\n" + indent + "\\end{" + context.prefix + "}"
+        return (NSRange(location: caret, length: end - caret), text, caret + (head as NSString).length)
+    }
+
     /// Detects the completion context at `caretUTF16Offset` in `source`.
     /// Returns nil in plain text, inside unrecognised `\cmd{…}` groups, and
     /// after an escaped `\\`. Only looks backwards from the caret, so an
@@ -74,7 +109,8 @@ public enum CompletionContextDetector {
             if let command = commandName(before: scan - 1, units: units) {
                 let kind: CompletionContextKind? =
                     citationCommands.contains(command) ? .citation :
-                    referenceCommands.contains(command) ? .reference : nil
+                    referenceCommands.contains(command) ? .reference :
+                    environmentCommands.contains(command) && scan == prefixStart ? .environment : nil
                 if let kind {
                     let prefix = units.substring(with: NSRange(location: prefixStart, length: caret - prefixStart))
                     return CompletionContext(kind: kind, prefix: prefix, prefixUTF16Offset: prefixStart)
@@ -129,9 +165,10 @@ public enum CompletionContextDetector {
         return units.substring(with: NSRange(location: index, length: nameEnd - index))
     }
 
-    /// Letters, digits and the punctuation a BibTeX/label key may contain.
+    /// Letters, digits and the punctuation a BibTeX/label key or an
+    /// environment name (`align*`) may contain.
     private static func isKeyChar(_ unit: UInt16) -> Bool {
-        isLetter(unit)
+        isLetter(unit) || unit == 42
             || (unit >= 48 && unit <= 57)
             || unit == 58 || unit == 95 || unit == 45 || unit == 46 || unit == 47
     }
@@ -153,11 +190,17 @@ extension LanguageIndex {
     public static func completions(
         for context: CompletionContext,
         labels: Set<String>,
-        citationKeys: Set<String>
+        citationKeys: Set<String>,
+        vocabulary: CompletionVocabulary = CompletionVocabulary()
     ) -> [LanguageCompletion] {
         switch context.kind {
         case .command:
-            return commandCompletions(prefix: context.prefix)
+            return commandCompletions(prefix: context.prefix, vocabulary: vocabulary)
+        case .environment:
+            return CommandCatalogue.environments(for: vocabulary)
+                .filter { $0.hasPrefix(context.prefix) }
+                .sorted()
+                .map { LanguageCompletion(text: $0, kind: .environment) }
         case .citation:
             return citationKeys
                 .filter { $0.hasPrefix(context.prefix) }

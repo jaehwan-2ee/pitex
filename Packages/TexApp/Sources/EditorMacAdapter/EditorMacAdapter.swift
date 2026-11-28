@@ -106,10 +106,21 @@ private final class SessionTextView: NSTextView {
         interpretKeyEvents([event])
     }
 
+    /// Follow-up edit after an accepted candidate (e.g. `\end{…}` for a
+    /// `\begin{…}` environment): the UTF-16 range to replace, its text and
+    /// the caret's final offset. Nil leaves the completion as inserted.
+    var completionFollowUp: (@MainActor (String, Int) -> (range: NSRange, text: String, caretUTF16Offset: Int)?)?
+
     override func insertCompletion(_ word: String, forPartialWordRange charRange: NSRange,
                                    movement: Int, isFinal flag: Bool) {
         if isCompleting, flag { completionHandledInput = true }
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
+        guard flag, movement != NSTextMovement.cancel.rawValue, !hasMarkedText(),
+              let followUp = completionFollowUp?(string, selectedRange().location),
+              shouldChangeText(in: followUp.range, replacementString: followUp.text) else { return }
+        replaceCharacters(in: followUp.range, with: followUp.text)
+        didChangeText()
+        setSelectedRange(NSRange(location: followUp.caretUTF16Offset, length: 0))
     }
 
     override func doCommand(by selector: Selector) {
@@ -287,6 +298,13 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Whether a misspelling mark may cover this UTF-16 range. Nil allows
     /// every mark; the app limits marks to TeX prose through it.
     public var spellingAllowed: (@MainActor (NSRange) -> Bool)?
+
+    /// Runs after the user accepts a candidate, with the live text and
+    /// caret: returns a follow-up edit (range, text, final caret) or nil.
+    /// The app closes `\begin{name}` with `\end{name}` through it.
+    public var completionClosure: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, text: String, caretUTF16Offset: Int)?)? {
+        didSet { sessionTextView.completionFollowUp = completionClosure }
+    }
 
     private let session: any DocumentSessionPort
     private let sessionTextView: SessionTextView

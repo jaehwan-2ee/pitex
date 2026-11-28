@@ -14,6 +14,7 @@ use std::{cell::RefCell, rc::Rc, sync::{mpsc, Arc}, time::Duration};
 fn native_edits_highlighting_and_pdf_worker() {
     gtk4::init().unwrap();
     git_diff_surface_folds_and_expands();
+    completion_closes_begun_environment();
     #[cfg(unix)]
     for stop in [false, true] {
         let process = pitex_shell::agent::PiAgentProcess::start(
@@ -204,4 +205,25 @@ fn git_diff_surface_folds_and_expands() {
         rows: git_core::parse_file_diff(&patch),
     }])));
     assert_eq!(list.n_items(), 8 - 1 + 14);
+}
+
+/// Accepting an environment name in `\begin{…` on a real GTK buffer adds
+/// `}` and the matching `\end{…}` at the line indent, caret on the body line.
+fn completion_closes_begun_environment() {
+    let buffer = gtk4::TextBuffer::new(None);
+    buffer.set_text("😀\n  \\begin{itemize");
+    let caret = buffer.end_iter().offset();
+    pitex_shell::completion::close_environment(&buffer, caret);
+    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    assert_eq!(text.as_str(), "😀\n  \\begin{itemize}\n  \n  \\end{itemize}");
+    let insert = buffer.iter_at_mark(&buffer.get_insert());
+    assert_eq!((insert.line(), insert.line_offset()), (2, 2));
+
+    buffer.set_text("\\begin{itemize} trailing");
+    pitex_shell::completion::close_environment(&buffer, 14);
+    assert_eq!(
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).as_str(),
+        "\\begin{itemize} trailing",
+        "text after the group stays untouched"
+    );
 }

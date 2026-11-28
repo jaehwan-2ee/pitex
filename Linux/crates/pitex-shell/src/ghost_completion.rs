@@ -50,6 +50,15 @@ pub struct CompletionContext {
     pub editable: bool,
 }
 
+/// Why inline completion stopped for the attached document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionUnavailable {
+    /// No pi executable was found.
+    Missing,
+    /// pi was found but could not be launched; the error text.
+    Failed(String),
+}
+
 /// `GhostCompletionCoordinator` — owns the dedicated pi subprocess, the
 /// debounce/supersede state machine, and the ghost label's position. The
 /// label itself is created once in `build_editor_column` and hosted by the
@@ -72,7 +81,8 @@ pub struct GhostCompletionCoordinator {
     pending_root: RefCell<Option<PathBuf>>,
     /// Spawn/resolution failures latch here until the next `attach`, so a
     /// missing pi costs one probe per document — not one per idle pause.
-    pi_unavailable: Cell<bool>,
+    /// The shell footer reads it through `unavailable()`.
+    unavailable: RefCell<Option<CompletionUnavailable>>,
     /// The prompt staged while the subprocess is still starting.
     staged_prompt: RefCell<Option<String>>,
     /// The prompt id whose reply may produce a suggestion; a new request
@@ -108,7 +118,7 @@ impl GhostCompletionCoordinator {
             process: RefCell::new(None),
             toolchain_rx: RefCell::new(None),
             pending_root: RefCell::new(None),
-            pi_unavailable: Cell::new(false),
+            unavailable: RefCell::new(None),
             staged_prompt: RefCell::new(None),
             pending_request_id: RefCell::new(None),
             armed: Cell::new(false),
@@ -144,7 +154,7 @@ impl GhostCompletionCoordinator {
         self.supersede();
         self.dismiss();
         // A fresh document gets one more chance to find pi.
-        self.pi_unavailable.set(false);
+        *self.unavailable.borrow_mut() = None;
         self.install_hooks();
     }
 
@@ -284,7 +294,7 @@ impl GhostCompletionCoordinator {
     /// the subprocess.
     fn fire(&self) {
         let context = (self.context_provider.borrow())();
-        if !context.enabled || !context.is_tex || !context.editable || self.pi_unavailable.get() {
+        if !context.enabled || !context.is_tex || !context.editable || self.unavailable.borrow().is_some() {
             return;
         }
         let Some(root) = context.project_root.clone() else {
@@ -318,7 +328,7 @@ impl GhostCompletionCoordinator {
     }
 
     /// `prepareAgent`'s lazy counterpart — discovery runs off the UI
-    /// thread; resolution/spawn failures latch `pi_unavailable` silently.
+    /// thread; resolution/spawn failures latch `unavailable`.
     fn start_process(&self, root: &std::path::Path) {
         if self.toolchain_rx.borrow().is_some() {
             return;
@@ -338,6 +348,11 @@ impl GhostCompletionCoordinator {
         });
     }
 
+    /// Why completion stopped for this document, if it did.
+    pub fn unavailable(&self) -> Option<CompletionUnavailable> {
+        self.unavailable.borrow().clone()
+    }
+
     /// `poll_toolchain` — the event-driven completion of `start_process`.
     pub fn poll_toolchain(&self) {
         let rx = self.toolchain_rx.borrow_mut().take();
@@ -351,7 +366,7 @@ impl GhostCompletionCoordinator {
         };
         match executable {
             Some(executable) => self.spawn_with_tools(&executable, &root, &tools),
-            None => self.pi_unavailable.set(true),
+            None => *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Missing),
         }
     }
 
@@ -370,8 +385,8 @@ impl GhostCompletionCoordinator {
         ];
         let launch = match tools.launch(executable, &arguments) {
             Ok(launch) => launch,
-            Err(_) => {
-                self.pi_unavailable.set(true);
+            Err(error) => {
+                *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Failed(error));
                 return;
             }
         };
@@ -382,7 +397,10 @@ impl GhostCompletionCoordinator {
                 *self.process.borrow_mut() = Some(process);
                 self.send_staged();
             }
-            Err(_) => self.pi_unavailable.set(true),
+            Err(error) => {
+                *self.unavailable.borrow_mut() =
+                    Some(CompletionUnavailable::Failed(error.to_string()))
+            }
         }
     }
 
@@ -707,6 +725,41 @@ impl GhostCompletionCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing pi or a failed launch is reported, not swallowed; the next
+    /// probe after a resolution failure is skipped until re-attach.
+    #[test]
+    fn unavailable_pi_reports_why() {
+        let coordinator = GhostCompletionCoordinator::new();
+        assert_eq!(coordinator.unavailable(), None);
+        let tools = || PiToolchain {
+            environment: std::collections::HashMap::new(),
+            bun: None,
+            node: None,
+            npm: None,
+        };
+        for (executable, expected) in [
+            (None, CompletionUnavailable::Missing),
+            (
+                Some(PathBuf::from("/nonexistent/pitex-test-pi")),
+                CompletionUnavailable::Failed(String::new()),
+            ),
+        ] {
+            *coordinator.unavailable.borrow_mut() = None;
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((tools(), executable)).unwrap();
+            *coordinator.toolchain_rx.borrow_mut() = Some(rx);
+            *coordinator.pending_root.borrow_mut() = Some(std::env::temp_dir());
+            coordinator.poll_toolchain();
+            match (coordinator.unavailable(), expected) {
+                (Some(CompletionUnavailable::Missing), CompletionUnavailable::Missing) => {}
+                (Some(CompletionUnavailable::Failed(error)), CompletionUnavailable::Failed(_)) => {
+                    assert!(!error.is_empty(), "launch error text is kept")
+                }
+                (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
+            }
+        }
+    }
 
     #[test]
     fn prompt_caps_preserve_unicode_boundaries() {

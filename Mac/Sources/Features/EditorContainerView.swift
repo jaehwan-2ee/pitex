@@ -1014,8 +1014,9 @@ final class GhostCompletionOverlayView: NSView {
 /// prompts never touch the transcript or contend with a running chat
 /// request — answers ~50/20-line continuation prompts; the reply renders
 /// as translucent ghost text at the caret. Tab accepts, Esc/typing/caret
-/// moves dismiss. The whole feature is a silent no-op while the setting is
-/// off, the document is not `.tex`, or pi cannot be resolved.
+/// moves dismiss. The feature is a no-op while the setting is off or the
+/// document is not `.tex`; when pi cannot be resolved or started it stops
+/// and reports why through `onUnavailable`.
 @MainActor
 final class GhostCompletionCoordinator {
     /// Workspace state read at fire time so the setting toggle and document
@@ -1050,7 +1051,13 @@ final class GhostCompletionCoordinator {
     private var processEpoch = AgentProcessEpoch()
     /// Spawn/resolution failures latch here until the next `attach`, so a
     /// missing pi costs one probe per document — not one per idle pause.
-    private var piUnavailable = false
+    /// The reason is reported through `onUnavailable` for the footer.
+    private var unavailableReason: String? {
+        didSet { if unavailableReason != oldValue { onUnavailable?(unavailableReason) } }
+    }
+    private var piUnavailable: Bool { unavailableReason != nil }
+    /// Receives why inline completion stopped (nil once it may run again).
+    var onUnavailable: ((String?) -> Void)?
     /// The prompt staged while the subprocess is still starting.
     private var stagedPrompt: String?
     /// The prompt id whose reply may produce a suggestion; a new request
@@ -1088,7 +1095,7 @@ final class GhostCompletionCoordinator {
         supersede()
         dismiss()
         // A fresh document gets one more chance to find pi.
-        piUnavailable = false
+        unavailableReason = nil
     }
 
     /// Edits and caret moves both count as "the user kept typing": drop the
@@ -1144,7 +1151,7 @@ final class GhostCompletionCoordinator {
     }
 
     /// `prepareAgent`'s lazy counterpart: discovery runs off the main
-    /// actor; resolution/spawn failures latch `piUnavailable` silently.
+    /// actor; resolution/spawn failures latch `unavailableReason`.
     private func startProcess(root: URL) {
         guard prepareTask == nil else { return }
         prepareTask = Task { [weak self] in
@@ -1153,7 +1160,7 @@ final class GhostCompletionCoordinator {
             guard !Task.isCancelled, let self else { return }
             guard let executable = PiExecutableLocator.resolve(environment: tools.environment)
             else {
-                piUnavailable = true
+                unavailableReason = String(localized: "editor.inline_completion_missing")
                 return
             }
             do {
@@ -1184,7 +1191,9 @@ final class GhostCompletionCoordinator {
                 }
                 sendStaged()
             } catch {
-                piUnavailable = true
+                unavailableReason = String(
+                    format: String(localized: "editor.inline_completion_failed"),
+                    error.localizedDescription)
             }
         }
     }

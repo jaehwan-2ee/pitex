@@ -246,6 +246,9 @@
 "editor.disk_unchanged" = "Изменений на диске нет";
 "editor.minimap" = "Миникарта недоступна";
 "editor.words_unit" = "слов";
+"editor.inline_completion_off" = "ИИ-дополнение выкл.";
+"editor.inline_completion_missing" = "Встроенное ИИ-дополнение выключено: Pitex Agent не установлен.";
+"editor.inline_completion_failed" = "Встроенное ИИ-дополнение выключено: не удалось запустить Pitex Agent (%@).";
 "editor.symbols" = "Символы";
 "editor.completion" = "Дополнение";
 "editor.symbol_cat_greek" = "Греческие буквы";

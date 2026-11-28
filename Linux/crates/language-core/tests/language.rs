@@ -50,11 +50,14 @@ fn cross_file_definitions_uses_and_deterministic_completions() {
         .map(|c| c.text.clone())
         .collect();
     assert_eq!(completions, ["sec:intro"]);
-    let command_completions: Vec<String> = LanguageIndex::command_completions("\\sub")
+    let command_completions: Vec<String> = LanguageIndex::command_completions("\\subs", &CompletionVocabulary::default())
         .iter()
         .map(|c| c.text.clone())
         .collect();
-    assert_eq!(command_completions, ["\\subsection", "\\subsubsection"]);
+    assert_eq!(
+        command_completions,
+        ["\\subsection", "\\subset", "\\subseteq", "\\subsubsection"]
+    );
     assert_eq!(index.completions(""), index.completions(""));
 }
 

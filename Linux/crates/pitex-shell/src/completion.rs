@@ -206,6 +206,9 @@ mod provider_imp {
             buffer.begin_user_action();
             buffer.delete(&mut begin, &mut end);
             buffer.insert(&mut begin, &text);
+            if proposal.imp().kind.get() == CompletionKind::Environment {
+                close_environment(buffer.upcast_ref(), begin.offset());
+            }
             buffer.end_user_action();
         }
 
@@ -261,6 +264,29 @@ impl TexCompletionProvider {
         *obj.imp().title.borrow_mut() = title.to_string();
         obj
     }
+}
+
+/// After `\begin{name` was completed at `caret_char`, close the group and
+/// add the matching `\end{name}` (shared `environment_closure` rule),
+/// leaving the caret on the empty body line.
+pub fn close_environment(buffer: &gtk4::TextBuffer, caret_char: i32) {
+    let all = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let caret_utf16 = gtk_editor_adapter::char_offset_to_utf16(&all, caret_char.max(0) as usize);
+    let Some(closure) = CompletionContextDetector::environment_closure(&all, caret_utf16) else {
+        return;
+    };
+    let start = gtk_editor_adapter::utf16_offset_to_char_offset(&all, closure.replace_start_utf16);
+    let end = gtk_editor_adapter::utf16_offset_to_char_offset(&all, closure.replace_end_utf16);
+    let mut from = buffer.iter_at_offset(start as i32);
+    let mut to = buffer.iter_at_offset(end as i32);
+    buffer.delete(&mut from, &mut to);
+    buffer.insert(&mut from, &closure.text);
+    let caret = start
+        + gtk_editor_adapter::utf16_offset_to_char_offset(
+            &closure.text,
+            closure.caret_utf16 - closure.replace_start_utf16,
+        );
+    buffer.place_cursor(&buffer.iter_at_offset(caret as i32));
 }
 
 #[cfg(test)]

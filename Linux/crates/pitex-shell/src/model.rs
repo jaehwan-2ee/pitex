@@ -804,10 +804,17 @@ pub struct ActivatedDocument {
     pub built_pdf: Option<Vec<u8>>,
 }
 
-/// mtime-keyed per-file `\label` scan — populated off-thread on
-/// open/activate, incrementally maintained by `refresh_project_labels`.
-pub type LabelScanCache =
-    HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<String>)>;
+/// mtime-keyed per-file `\label` and completion-vocabulary scan —
+/// populated off-thread on open/activate, incrementally maintained by
+/// `refresh_project_labels`.
+pub type LabelScanCache = HashMap<
+    PathBuf,
+    (
+        Option<std::time::SystemTime>,
+        Vec<String>,
+        language_core::CompletionVocabulary,
+    ),
+>;
 
 /// Project identity plus file metadata; unchanged bibliographies need no reads.
 type BibliographyCacheKey = (
@@ -1456,6 +1463,9 @@ pub struct WorkspaceModel {
     pub project_label_keys: BTreeSet<String>,
     /// Merged `.bib` entry keys — feeds `\cite` completion candidates.
     pub citation_keys: BTreeSet<String>,
+    /// Merged project macros, environments and packages from every project
+    /// .tex plus the active document — feeds command/environment candidates.
+    pub project_vocabulary: language_core::CompletionVocabulary,
     /// Per-file `\label` scan cache keyed on mtime — a structure refresh
     /// re-reads only files that changed since the last scan.
     label_scan_cache: LabelScanCache,
@@ -1603,6 +1613,7 @@ impl WorkspaceModel {
             todo_cache: HashMap::new(),
             project_label_keys: BTreeSet::new(),
             citation_keys: BTreeSet::new(),
+            project_vocabulary: Default::default(),
             label_scan_cache: HashMap::new(),
             project_resolver: TeXProjectResolver::new(),
             bibliography_cache_key: None,
@@ -2532,6 +2543,7 @@ impl WorkspaceModel {
         self.todo_cache.clear();
         self.project_label_keys.clear();
         self.citation_keys.clear();
+        self.project_vocabulary = Default::default();
         self.label_scan_cache.clear();
         self.bibliography_cache_key = None;
         self.structure_revision += 1;
@@ -3438,21 +3450,26 @@ impl WorkspaceModel {
             if self
                 .label_scan_cache
                 .get(file)
-                .map(|(cached, _)| *cached != mtime)
+                .map(|(cached, _, _)| *cached != mtime)
                 .unwrap_or(true)
             {
-                let labels = read_text_capped(file)
-                    .map(|text| Self::label_names(&text))
+                let (labels, vocabulary) = read_text_capped(file)
+                    .map(|text| Self::scan_completion_names(&text))
                     .unwrap_or_default();
-                self.label_scan_cache.insert(file.clone(), (mtime, labels));
+                self.label_scan_cache
+                    .insert(file.clone(), (mtime, labels, vocabulary));
             }
         }
         self.label_scan_cache.retain(|file, _| alive.contains(file));
         let mut keys: BTreeSet<String> = self
             .label_scan_cache
             .values()
-            .flat_map(|(_, labels)| labels.iter().cloned())
+            .flat_map(|(_, labels, _)| labels.iter().cloned())
             .collect();
+        let mut vocabulary = language_core::CompletionVocabulary::default();
+        for (_, _, file_vocabulary) in self.label_scan_cache.values() {
+            vocabulary.extend(file_vocabulary);
+        }
         let active_is_tex = self
             .active_document_url
             .as_ref()
@@ -3462,9 +3479,11 @@ impl WorkspaceModel {
         if active_is_tex {
             if let Some(text) = self.document_snapshot.as_ref().map(|s| s.text.as_str()) {
                 keys.extend(Self::label_names(text));
+                vocabulary.extend(&language_core::CompletionVocabulary::scan(text));
             }
         }
         self.project_label_keys = keys;
+        self.project_vocabulary = vocabulary;
     }
 
     /// Off-thread `\label` scan of every project .tex — returns the
@@ -3480,12 +3499,19 @@ impl WorkspaceModel {
                 continue;
             }
             let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-            let labels = read_text_capped(file)
-                .map(|text| Self::label_names(&text))
+            let (labels, vocabulary) = read_text_capped(file)
+                .map(|text| Self::scan_completion_names(&text))
                 .unwrap_or_default();
-            cache.insert(file.clone(), (mtime, labels));
+            cache.insert(file.clone(), (mtime, labels, vocabulary));
         }
         cache
+    }
+
+    fn scan_completion_names(text: &str) -> (Vec<String>, language_core::CompletionVocabulary) {
+        (
+            Self::label_names(text),
+            language_core::CompletionVocabulary::scan(text),
+        )
     }
 
     /// `\\label\{([^}]*)\}` — completion keys, comments included.
@@ -3512,6 +3538,7 @@ impl WorkspaceModel {
             context,
             &self.project_label_keys,
             &self.citation_keys,
+            &self.project_vocabulary,
         )
     }
 

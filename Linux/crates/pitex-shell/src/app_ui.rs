@@ -107,6 +107,8 @@ pub struct UiHandles {
     pub footer: RefCell<Option<gtk4::Box>>,
     pub footer_path: RefCell<Option<gtk4::Label>>,
     pub footer_words: RefCell<Option<gtk4::Label>>,
+    /// Shown when AI inline completion stopped; the tooltip says why.
+    pub footer_completion_notice: RefCell<Option<gtk4::Label>>,
     pub disk_status: RefCell<Option<gtk4::Button>>,
     pub conflict_banner: RefCell<Option<gtk4::Box>>,
     pub conflict_label: RefCell<Option<gtk4::Label>>,
@@ -3800,6 +3802,9 @@ impl AppState {
                         .unwrap_or_default(),
                 );
             }
+            if let Some(notice) = ui.footer_completion_notice.borrow().as_ref() {
+                self.update_completion_notice(notice);
+            }
             if let Some(words) = ui.footer_words.borrow().as_ref() {
                 words.set_text(&format!(
                     "{} {}",
@@ -5036,9 +5041,36 @@ impl AppState {
 
     /// The completion coordinator's event handler — toolchain await, event
     /// drain and exit detection, all interior-mutated so `&self` suffices.
+    /// Footer notice: visible while the AI completion setting is on but the
+    /// coordinator stopped, with the reason as its tooltip.
+    fn update_completion_notice(&self, notice: &gtk4::Label) {
+        let reason = self
+            .completion
+            .unavailable()
+            .filter(|_| self.store.ai_autocompletion())
+            .map(|reason| match reason {
+                crate::ghost_completion::CompletionUnavailable::Missing => {
+                    tr(self.language, "editor.inline_completion_missing")
+                }
+                crate::ghost_completion::CompletionUnavailable::Failed(error) => {
+                    tr1(self.language, "editor.inline_completion_failed", &error)
+                }
+            });
+        notice.set_tooltip_text(reason.as_deref());
+        notice.set_visible(reason.is_some());
+    }
+
     fn poll_completion(&self) {
         let completion = self.completion.clone();
+        let before = completion.unavailable();
         completion.poll_toolchain();
+        if completion.unavailable() != before {
+            UI.with(|ui| {
+                if let Some(notice) = ui.footer_completion_notice.borrow().as_ref() {
+                    self.update_completion_notice(notice);
+                }
+            });
+        }
         while let Some(event) = completion.poll_event() {
             completion.handle(&event);
         }
@@ -9180,6 +9212,16 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     path_label.add_css_class("dim-label");
     ui.footer_path.replace(Some(path_label.clone()));
     footer.append(&path_label);
+    let notice = gtk4::Label::new(Some(&format!(
+        "⚠ {}",
+        tr(state.borrow().language, "editor.inline_completion_off")
+    )));
+    notice.add_css_class("caption");
+    notice.add_css_class("warning");
+    notice.set_visible(false);
+    a11y(&notice, "pitex.editor.inlineCompletionNotice", "editor.inline_completion_off");
+    ui.footer_completion_notice.replace(Some(notice.clone()));
+    footer.append(&notice);
     let words = gtk4::Label::new(None);
     words.add_css_class("caption");
     words.add_css_class("dim-label");

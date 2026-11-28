@@ -5,9 +5,13 @@
 mod completion;
 mod prose;
 mod symbols;
+mod vocabulary;
 pub mod equation_preview;
 
-pub use completion::{CompletionContext, CompletionContextDetector, CompletionContextKind};
+pub use completion::{
+    CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
+};
+pub use vocabulary::{CommandCatalogue, CompletionVocabulary};
 pub use prose::ProseText;
 pub use symbols::{symbols_in, SymbolCategory, TexSymbol, TEX_SYMBOLS};
 
@@ -659,6 +663,7 @@ pub enum CompletionKind {
     Command,
     Label,
     Citation,
+    Environment,
 }
 
 impl CompletionKind {
@@ -667,6 +672,7 @@ impl CompletionKind {
             Self::Command => "command",
             Self::Label => "label",
             Self::Citation => "citation",
+            Self::Environment => "environment",
         }
     }
 }
@@ -946,7 +952,7 @@ impl ProjectLanguageIndex {
 
     pub fn completions(&self, prefix: &str) -> Vec<LanguageCompletion> {
         if prefix.starts_with('\\') {
-            return LanguageIndex::command_completions(prefix);
+            return LanguageIndex::command_completions(prefix, &CompletionVocabulary::default());
         }
         let mut values: Vec<LanguageCompletion> = Vec::new();
         let normalized = prefix;
@@ -1163,36 +1169,16 @@ impl ProjectLanguageIndex {
 pub struct LanguageIndex;
 
 impl LanguageIndex {
-    const COMMANDS: &'static [&'static str] = &[
-        "begin",
-        "bibliography",
-        "cite",
-        "documentclass",
-        "emph",
-        "end",
-        "include",
-        "input",
-        "item",
-        "label",
-        "paragraph",
-        "ref",
-        "section",
-        "subsection",
-        "subsubsection",
-        "textbf",
-        "textit",
-    ];
-
-    pub fn command_completions(prefix: &str) -> Vec<LanguageCompletion> {
+    /// Built-in, symbol, package and project commands matching `prefix`
+    /// (with or without its leading `\`), sorted, each with its `\`.
+    pub fn command_completions(
+        prefix: &str,
+        vocabulary: &CompletionVocabulary,
+    ) -> Vec<LanguageCompletion> {
         let normalized = prefix.strip_prefix('\\').unwrap_or(prefix);
-        let mut matches: Vec<&str> = Self::COMMANDS
-            .iter()
-            .copied()
-            .filter(|c| c.starts_with(normalized))
-            .collect();
-        matches.sort();
-        matches
+        CommandCatalogue::commands(vocabulary)
             .into_iter()
+            .filter(|c| c.starts_with(normalized))
             .map(|c| LanguageCompletion {
                 text: format!("\\{c}"),
                 kind: CompletionKind::Command,

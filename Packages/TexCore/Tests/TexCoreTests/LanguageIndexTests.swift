@@ -29,8 +29,8 @@ final class LanguageIndexTests: XCTestCase {
             ["sec:intro"]
         )
         XCTAssertEqual(
-            LanguageIndex.commandCompletions(prefix: "\\sub").map { $0.text },
-            ["\\subsection", "\\subsubsection"]
+            LanguageIndex.commandCompletions(prefix: "\\subs").map { $0.text },
+            ["\\subsection", "\\subset", "\\subseteq", "\\subsubsection"]
         )
         XCTAssertEqual(index.completions(), index.completions())
     }

@@ -227,6 +227,9 @@
 "editor.disk_unchanged" = "ディスクに変更はありません";
 "editor.minimap" = "ミニマップは利用できません";
 "editor.words_unit" = "語";
+"editor.inline_completion_off" = "AI 補完オフ";
+"editor.inline_completion_missing" = "AI インライン補完はオフです。Pitex Agent がインストールされていません。";
+"editor.inline_completion_failed" = "AI インライン補完はオフです。Pitex Agent を起動できませんでした（%@）。";
 "editor.symbols" = "記号";
 "editor.completion" = "補完";
 "editor.symbol_cat_greek" = "ギリシャ文字";
