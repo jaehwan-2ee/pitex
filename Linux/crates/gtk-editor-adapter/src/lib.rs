@@ -7,7 +7,7 @@
 //! All AppPorts/editor ranges are UTF-16 code units, like `NSRange`; GTK iters
 //! are unichar offsets, so every crossing is converted here.
 
-use app_ports::{DocumentMutation, DocumentMutationResult, DocumentSnapshot};
+use app_ports::{merge_pending_edit, DocumentMutation, DocumentMutationResult, DocumentSnapshot};
 use editor_feature::{EditorDecorationSnapshot, EditorTextRange};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -321,7 +321,7 @@ impl GtkEditorAdapter {
                 DocumentMutationResult::Applied(snapshot) => {
                     let was_same = *shared.desired_text.borrow() == submitted_text;
                     if was_same && snapshot.text != submitted_text {
-                        Self::apply_snapshot(&shared, buffer, Some(view), snapshot);
+                        Self::apply_snapshot(&shared, buffer, Some(view), snapshot, None);
                     } else {
                         shared.committed.replace(snapshot);
                     }
@@ -333,10 +333,15 @@ impl GtkEditorAdapter {
                         attempts += 1;
                         continue;
                     }
-                    // ponytail: the in-flight edit is dropped when the
-                    // session text really diverged (concurrent external or
-                    // agent write); a 3-way rebase is the upgrade path.
-                    Self::apply_snapshot(&shared, buffer, Some(view), current);
+                    // The session text moved (an external reload or agent
+                    // write): replay the pending text onto it; the next
+                    // submit sends it.
+                    let pending = merge_pending_edit(
+                        &shared.committed.borrow().text,
+                        &shared.desired_text.borrow(),
+                        &current.text,
+                    );
+                    Self::apply_snapshot(&shared, buffer, Some(view), current, Some(pending));
                     break;
                 }
             }
@@ -356,11 +361,14 @@ impl GtkEditorAdapter {
         buffer: &sourceview5::Buffer,
         view: Option<&sourceview5::View>,
         snapshot: DocumentSnapshot,
+        // Text the buffer keeps on top of the snapshot, still to be submitted.
+        pending: Option<String>,
     ) {
         let (s, e) = buffer.bounds();
         let current = buffer.text(&s, &e, true).to_string();
-        *shared.desired_text.borrow_mut() = snapshot.text.clone();
-        if current != snapshot.text {
+        let shown = pending.unwrap_or_else(|| snapshot.text.clone());
+        *shared.desired_text.borrow_mut() = shown.clone();
+        if current != shown {
             // Discard an in-flight IM composition first — replacing storage
             // under marked text makes the input method re-commit its preedit
             // at a stale range, duplicating it.
@@ -374,7 +382,7 @@ impl GtkEditorAdapter {
             buffer.begin_irreversible_action();
             // `DocumentMutation::between` hands back the UTF-16 span that
             // differs; the buffer edits just that range.
-            let mutation = DocumentMutation::between(&current, &snapshot.text, 0);
+            let mutation = DocumentMutation::between(&current, &shown, 0);
             let start_char =
                 utf16_offset_to_char_offset(&current, mutation.range.location.max(0) as usize);
             let end_char = utf16_offset_to_char_offset(
@@ -401,7 +409,7 @@ impl GtkEditorAdapter {
     /// `apply(_:)` — push a snapshot into the buffer, preserving a clamped
     /// selection like the Swift implementation.
     pub fn apply(&self, snapshot: DocumentSnapshot) {
-        Self::apply_snapshot(&self.shared, &self.buffer, Some(&self.view), snapshot);
+        Self::apply_snapshot(&self.shared, &self.buffer, Some(&self.view), snapshot, None);
     }
 
     /// Session-owned undo, matching `sessionUndoManager` + `allowsUndo`.

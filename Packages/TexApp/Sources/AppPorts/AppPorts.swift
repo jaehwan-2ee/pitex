@@ -283,6 +283,44 @@ public struct DocumentMutation: Equatable, Sendable {
     }
 }
 
+extension DocumentMutation {
+    /// Replays the editor's pending change (`base` → `mine`) onto text that
+    /// changed underneath it (`base` → `theirs`). Typed text and their text
+    /// both survive: where the two changes overlap, only the part of my
+    /// deletion that their change also touched is not applied.
+    public static func mergePendingEdit(base: String, mine: String, theirs: String) -> String {
+        let base = Array(base.utf16), mine = Array(mine.utf16), theirs = Array(theirs.utf16)
+        let my = changedSpan(base, mine), their = changedSpan(base, theirs)
+        func shift(_ offset: Int) -> Int { offset - their.end + their.newEnd }
+        let range: Range<Int>
+        if my.end <= their.start {
+            range = my.start ..< my.end
+        } else if my.start >= their.end {
+            range = shift(my.start) ..< shift(my.end)
+        } else if my.start < their.start {
+            range = my.start ..< their.start
+        } else {
+            range = their.newEnd ..< max(their.newEnd, shift(max(my.end, their.end)))
+        }
+        var merged = theirs
+        merged.replaceSubrange(range, with: mine[my.start ..< my.newEnd])
+        return String(decoding: merged, as: UTF16.self)
+    }
+
+    /// The UTF-16 span `before[start..<end]` that became
+    /// `after[start..<newEnd]`; a surrogate pair is never split.
+    private static func changedSpan(_ before: [UInt16], _ after: [UInt16]) -> (start: Int, end: Int, newEnd: Int) {
+        var prefix = 0
+        while prefix < before.count, prefix < after.count, before[prefix] == after[prefix] { prefix += 1 }
+        if prefix > 0, UTF16.isLeadSurrogate(before[prefix - 1]) { prefix -= 1 }
+        var suffix = 0
+        while suffix < before.count - prefix, suffix < after.count - prefix,
+              before[before.count - 1 - suffix] == after[after.count - 1 - suffix] { suffix += 1 }
+        if suffix > 0, UTF16.isTrailSurrogate(before[before.count - suffix]) { suffix -= 1 }
+        return (prefix, before.count - suffix, after.count - suffix)
+    }
+}
+
 public enum DocumentMutationResult: Equatable, Sendable {
     case applied(DocumentSnapshot)
     case rejected(current: DocumentSnapshot)
