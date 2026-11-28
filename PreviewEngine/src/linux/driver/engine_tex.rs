@@ -2518,6 +2518,16 @@ pub unsafe extern "C" fn txp_engine_fd(
     }
     return (*get_process(self_0 as *mut tex_engine)).fd;
 }
+// A query already read into the channel buffer leaves the socket unreadable, so poll() on
+// txp_engine_fd would sleep while the engine waits for the answer.
+#[no_mangle]
+pub unsafe extern "C" fn txp_engine_has_buffered_query(mut self_0: *mut tex_engine) -> bool {
+    if (*self_0).process_count == 0 as ::core::ffi::c_int {
+        return false;
+    }
+    let fd: ::core::ffi::c_int = (*get_process(self_0 as *mut tex_engine)).fd;
+    fd != -(1 as ::core::ffi::c_int) && channel_has_pending_query((*self_0).c, fd, 0 as ::core::ffi::c_int)
+}
 #[no_mangle]
 pub unsafe extern "C" fn txp_engine_idle_ms(
     mut self_0: *mut tex_engine,
