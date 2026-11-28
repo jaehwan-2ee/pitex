@@ -33,6 +33,10 @@ import SyncTeXCore
     static var calls: [(ObjectIdentifier, NSRange, Bool)] = []
 }
 
+@MainActor private enum HighlightRecorder {
+    static var pages: [Int] = []
+}
+
 @main struct Check {
     @MainActor static func main() {
         // A bundled launch through LaunchServices gives the checker a
@@ -592,6 +596,55 @@ import SyncTeXCore
         print("PASS detached preview: detach/reattach, minimized forward sync, inverse fronting, Cmd-W and teardown")
 
         await workspace.close()
+
+        // ── Cmd-click cost once bound ────────────────────────────────
+        // Every Cmd-click first ensures the lazy binding. Once bound, a
+        // click must cost the synctex query only: padding the PDF to
+        // ~48 MB must not slow clicks down (it once re-read the PDF twice
+        // and compared it with the retained bytes on the main actor).
+        let pdfURL = main.deletingPathExtension().appendingPathExtension("pdf")
+        let synctexGZ = main.deletingPathExtension().appendingPathExtension("synctex.gz")
+        let original = try Data(contentsOf: pdfURL)
+        defer { try? original.write(to: pdfURL) }
+        func clickMedianMS(_ stage: String) async throws -> Double {
+            let timed = WorkspaceModel()
+            await timed.open(main)
+            guard let bound = timed.syncTeXBinding else { fatalError("\(stage): open must bind SyncTeX") }
+            let source = bound.projectRoot.appendingPathComponent("main.tex")
+            let expected = try await timed.syncTeXRunner.forward(binding: bound, sourceURL: source, line: 105, column: 0)
+            HighlightRecorder.pages.removeAll()
+            let observer = NotificationCenter.default.addObserver(
+                forName: .syncTeXHighlightRequested, object: timed, queue: nil
+            ) { note in
+                let page = note.userInfo?["page"] as? Int ?? -1
+                MainActor.assumeIsolated { HighlightRecorder.pages.append(page) }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            var samples: [Double] = []
+            for _ in 0..<10 {
+                let start = ContinuousClock.now
+                await timed.syncForward(line: 105, column: 0)
+                let elapsed = ContinuousClock.now - start
+                samples.append(Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000)
+            }
+            require(timed.syncTeXBinding == bound, "\(stage): clicks must keep the existing binding")
+            require(HighlightRecorder.pages == Array(repeating: expected.pdf.page, count: 10),
+                    "\(stage): every click must land on page \(expected.pdf.page), got \(HighlightRecorder.pages)")
+            await timed.close()
+            let median = samples.sorted()[samples.count / 2]
+            print("[timing] \(stage): syncForward median \(String(format: "%.1f", median)) ms over 10 clicks; "
+                + "samples \(samples.map { String(format: "%.1f", $0) })")
+            fflush(nil)
+            return median
+        }
+        let small = try await clickMedianMS("\(original.count)-byte PDF")
+        try (original + Data(repeating: 0x20, count: 48_000_000 - original.count)).write(to: pdfURL)
+        // Keep the companion no older than the PDF so the restore binds it.
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: synctexGZ.path)
+        let large = try await clickMedianMS("48 MB PDF")
+        require(large < small * 1.5 + 3,
+                "A bound Cmd-click must not scale with PDF size: median \(large) ms vs \(small) ms")
+        print("PASS bound Cmd-click cost is independent of PDF size")
     }
 }
 '''
