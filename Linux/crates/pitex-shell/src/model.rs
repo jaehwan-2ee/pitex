@@ -16,7 +16,7 @@ use linux_platform::LinuxFileCapabilityBroker as PlatformFileCapabilityBroker;
 #[cfg(windows)]
 use windows_platform::WindowsFileCapabilityBroker as PlatformFileCapabilityBroker;
 use build_core::{
-    BuildEvent, BuildID, BuildIssueRecord, BuildLifecycle, BuildOrchestrator, BuildOutcome,
+    BuildEvent, BuildID, BuildIssueRecord, BuildIssueSeverity, BuildLifecycle, BuildOrchestrator, BuildOutcome,
     BuildPipeline, BuildTarget, BuildToolStage, LoginShellCommandPlan, ShellAuthority,
     ShellAuthoritySource, StreamingBuildExecutor, WorkingDirectoryPolicy,
 };
@@ -29,7 +29,10 @@ use document_session_core::{
     DocumentSnapshot,
 };
 use git_core::{GitCommit, GitStatus};
-use language_core::{LanguageFileSnapshot, LanguageTokenKind, TeXDialect};
+use language_core::{
+    LanguageDiagnostic, LanguageFileSnapshot, LanguageTokenKind, ProjectLanguageIndex, ReferenceKind,
+    SourceLocation, TeXDialect,
+};
 use project_core::ProjectFile;
 use tex_domain::NormalizedRelativePath;
 use settings_feature::TeXEnginePreference;
@@ -200,12 +203,18 @@ impl NewDocumentFormat {
 pub struct DocumentOutlineItem {
     pub title: String,
     pub level: usize,
+    /// Canonical path of the file the heading is in.
+    pub file: PathBuf,
+    /// 1-based.
     pub line: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DocumentLabelItem {
     pub name: String,
+    /// Canonical path of the file the `\label` is in.
+    pub file: PathBuf,
+    /// 1-based.
     pub line: usize,
 }
 
@@ -811,7 +820,9 @@ type BibliographyCacheKey = (
 /// Resolves ordinary TeX inclusion trees without executing TeX or guessing by
 /// basename. The existing language parser excludes comments/verbatim examples.
 pub struct TeXProjectResolver {
-    snapshots: HashMap<PathBuf, LanguageFileSnapshot>,
+    /// Parsed files with the disk stamp taken before the read (`None` for
+    /// `active_text`), so a long-lived resolver can keep unchanged ones.
+    snapshots: HashMap<PathBuf, (Option<FileStamp>, LanguageFileSnapshot)>,
     /// Unsaved text of the active document, so freshly typed root directives
     /// resolve before the session is persisted.
     pub active_text: Option<(PathBuf, String)>,
@@ -865,23 +876,35 @@ impl TeXProjectResolver {
     fn snapshot(&mut self, url: &Path) -> Option<&LanguageFileSnapshot> {
         let file = Self::canonical(url);
         if self.snapshots.contains_key(&file) {
-            return self.snapshots.get(&file);
+            return self.snapshots.get(&file).map(|(_, s)| s);
         }
-        let text = self
+        let active = self
             .active_text
             .as_ref()
             .filter(|(u, _)| Self::canonical(u) == file)
-            .map(|(_, t)| t.clone())
-            .or_else(|| read_text_capped(&file))?;
+            .map(|(_, t)| t.clone());
+        let stamp = if active.is_some() { None } else { file_stamp(&file) };
+        let text = active.or_else(|| read_text_capped(&file))?;
         let parsed = LanguageFileSnapshot::new(
-            &file.to_string_lossy(),
+            &index_source_id(&file),
             0,
             &text,
             Self::dialect_for(&file),
         )
         .ok()?;
-        self.snapshots.insert(file.clone(), parsed);
-        self.snapshots.get(&file)
+        self.snapshots.insert(file.clone(), (stamp, parsed));
+        self.snapshots.get(&file).map(|(_, s)| s)
+    }
+
+    /// Keeps the disk parses whose file stamp is unchanged and installs
+    /// `active_text`, which always re-parses — a debounced refresh re-reads
+    /// only the files that changed.
+    fn reuse_unchanged(&mut self, active_text: Option<(PathBuf, String)>) {
+        let active = active_text.as_ref().map(|(url, _)| Self::canonical(url));
+        self.snapshots.retain(|file, (stamp, _)| {
+            stamp.is_some() && Some(&*file) != active.as_ref() && *stamp == file_stamp(file)
+        });
+        self.active_text = active_text;
     }
 
     /// `captures` — every regex group-1 match, whitespace-trimmed.
@@ -1268,6 +1291,27 @@ fn is_readable_file(path: &Path) -> bool {
     std::fs::File::open(path).is_ok()
 }
 
+/// Modification time and size — the size also catches a rewrite within a
+/// coarse mtime tick.
+type FileStamp = (std::time::SystemTime, u64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// `ProjectLanguageIndex` source ID: '/'-separated with empty segments
+/// collapsed, the spelling the index itself gives a joined include target.
+fn index_source_id(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let joined = raw.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
+    if raw.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 // ─── WorkspaceModel ─────────────────────────────────────────────────────────
 
 pub struct WorkspaceModel {
@@ -1285,6 +1329,9 @@ pub struct WorkspaceModel {
     pub document_snapshot: Option<DocumentSnapshot>,
     pub build_log_text: String,
     pub build_issues: Vec<BuildIssueRecord>,
+    /// Project index diagnostics, listed after `build_issues` (which every
+    /// build replaces).
+    pub static_issues: Vec<BuildIssueRecord>,
     pub build_state: WorkspaceBuildState,
     pub synctex_state: WorkspaceSyncTeXState,
     pub showing_settings: bool,
@@ -1368,6 +1415,8 @@ pub struct WorkspaceModel {
 
     pub outline_items: Vec<DocumentOutlineItem>,
     pub label_items: Vec<DocumentLabelItem>,
+    /// Localization of the `static_issues` messages.
+    pub language: &'static str,
     pub bibliography_items: Vec<BibliographyItem>,
     pub todo_items: Vec<DocumentTodoItem>,
     /// Git Integration panel state (`gitStatus`/`gitCommits`/`gitBranches`
@@ -1410,6 +1459,8 @@ pub struct WorkspaceModel {
     /// Per-file `\label` scan cache keyed on mtime — a structure refresh
     /// re-reads only files that changed since the last scan.
     label_scan_cache: LabelScanCache,
+    /// Kept across structure refreshes so unchanged files are not re-read.
+    project_resolver: TeXProjectResolver,
     bibliography_cache_key: Option<BibliographyCacheKey>,
     /// Bumped by `refresh_structure_with` — the sidebar rebuilds its lists
     /// only when this changes instead of on every refresh_sidebar call.
@@ -1480,6 +1531,7 @@ impl WorkspaceModel {
             document_snapshot: None,
             build_log_text: String::new(),
             build_issues: Vec::new(),
+            static_issues: Vec::new(),
             build_state: WorkspaceBuildState::Unavailable(
                 WorkspaceBuildError::NoActiveDocument.to_string(),
             ),
@@ -1527,6 +1579,7 @@ impl WorkspaceModel {
             custom_command_text: String::new(),
             outline_items: Vec::new(),
             label_items: Vec::new(),
+            language: "en",
             bibliography_items: Vec::new(),
             todo_items: Vec::new(),
             git_status: None,
@@ -1550,6 +1603,7 @@ impl WorkspaceModel {
             project_label_keys: BTreeSet::new(),
             citation_keys: BTreeSet::new(),
             label_scan_cache: HashMap::new(),
+            project_resolver: TeXProjectResolver::new(),
             bibliography_cache_key: None,
             structure_revision: 0,
             cached_word_count: 0,
@@ -2449,6 +2503,8 @@ impl WorkspaceModel {
         self.open_documents.clear();
         self.outline_items.clear();
         self.label_items.clear();
+        self.static_issues.clear();
+        self.project_resolver = TeXProjectResolver::new();
         self.bibliography_items.clear();
         self.todo_items.clear();
         self.git_status = None;
@@ -2770,20 +2826,15 @@ impl WorkspaceModel {
     /// `bib` carries items already parsed off-thread; `None` reuses the
     /// cached bibliography unless the project's .bib files changed.
     fn refresh_structure_with(&mut self, bib: Option<Vec<BibliographyItem>>) {
-        // Parse from a borrow — cloning the whole document per refresh was
-        // an O(doc) alloc on every structure update.
-        let (outline, labels, count) = {
-            let text = self
-                .document_snapshot
-                .as_ref()
-                .map(|s| s.text.as_str())
-                .unwrap_or_default();
-            (Self::parse_outline(text), Self::parse_labels(text),
-             text.split(|c| c == ' ' || c == '\n' || c == '\t').filter(|w| !w.is_empty()).count())
-        };
-        self.cached_word_count = count;
-        self.outline_items = outline;
-        self.label_items = labels;
+        self.cached_word_count = self.document_snapshot.as_ref().map_or(0, |s| {
+            s.text.split(|c| c == ' ' || c == '\n' || c == '\t').filter(|w| !w.is_empty()).count()
+        });
+        let active_text = self
+            .active_document_url
+            .clone()
+            .zip(self.document_snapshot.as_ref().map(|s| s.text.clone()));
+        self.project_resolver.reuse_unchanged(active_text);
+        self.refresh_language_index();
         if let Some(items) = bib {
             self.bibliography_items = items;
             // Worker results may predate a disk edit. Establish the metadata
@@ -2818,27 +2869,157 @@ impl WorkspaceModel {
         }
     }
 
+    /// Outline, labels and static issues from the project index: the build
+    /// target with its .tex and .bib dependencies, the active buffer standing
+    /// in for its file. An active file the target does not reach is indexed
+    /// alone.
+    fn refresh_language_index(&mut self) {
+        self.outline_items.clear();
+        self.label_items.clear();
+        self.static_issues.clear();
+        let Some(active) = self.active_document_url.clone().map(standardize) else { return };
+        let target = self.build_source_url().map(standardize);
+        let mut files = target
+            .as_ref()
+            .map(|target| self.project_resolver.dependencies(target))
+            .unwrap_or_default();
+        let root = match target {
+            Some(target) if files.contains(&active) => target,
+            _ => {
+                files = HashSet::from([active.clone()]);
+                active
+            }
+        };
+        let mut paths = HashMap::new();
+        let mut snapshots = Vec::new();
+        for file in files {
+            if let Some(snapshot) = self.project_resolver.snapshot(&file) {
+                paths.insert(snapshot.source_id().to_string(), file);
+                snapshots.push(snapshot.clone());
+            }
+        }
+        let Ok(index) = ProjectLanguageIndex::new(snapshots) else { return };
+        let newlines: HashMap<&str, Vec<usize>> = index
+            .snapshots
+            .iter()
+            .map(|(id, s)| (id.as_str(), s.source.match_indices('\n').map(|(i, _)| i).collect()))
+            .collect();
+        // 1-based line and 0-based char column of a UTF-8 offset.
+        let position = |id: &str, offset: i64| {
+            let (offset, newlines) = (offset as usize, &newlines[id]);
+            let line = newlines.partition_point(|&i| i < offset);
+            let start = if line == 0 { 0 } else { newlines[line - 1] + 1 };
+            (line + 1, index.snapshots[id].source[start..offset].chars().count())
+        };
+        let relative = |id: &str| {
+            let path = &paths[id];
+            self.project_url
+                .as_deref()
+                .and_then(|root| Self::relative_path(path, root).ok())
+                .map(|p| p.raw_value().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+        };
+        self.outline_items = index
+            .recursive_outline(&index_source_id(&root))
+            .into_iter()
+            .map(|item| DocumentOutlineItem {
+                line: position(&item.source_id, item.record.range.utf8_offset).0,
+                file: paths[&item.source_id].clone(),
+                title: item.record.title,
+                level: item.record.depth as usize,
+            })
+            .collect();
+        self.label_items = index
+            .references()
+            .into_iter()
+            .filter(|(_, r)| r.kind == ReferenceKind::Label)
+            .map(|(id, r)| DocumentLabelItem {
+                line: position(&id, r.range.utf8_offset).0,
+                file: paths[&id].clone(),
+                name: r.key,
+            })
+            .collect();
+        let language = self.language;
+        let warning = |template: &str, key: &str, location: Option<&SourceLocation>| {
+            let at = location.map(|l| position(&l.source_id, l.range.utf8_offset));
+            BuildIssueRecord {
+                sequence: 0,
+                severity: BuildIssueSeverity::Warning,
+                message: crate::l10n::tr1(language, template, key),
+                file: location.map(|l| relative(&l.source_id)),
+                line: at.map(|(line, _)| line as i64),
+                column: at.map(|(_, column)| column as i64),
+            }
+        };
+        for diagnostic in index.diagnostics() {
+            match diagnostic {
+                LanguageDiagnostic::DuplicateLabel { key, definitions } => self.static_issues.extend(
+                    definitions.iter().map(|d| warning("issues.duplicate_label", &key, Some(d))),
+                ),
+                LanguageDiagnostic::DuplicateCitation { key, definitions } => self.static_issues.extend(
+                    definitions.iter().map(|d| warning("issues.duplicate_citation", &key, Some(d))),
+                ),
+                LanguageDiagnostic::MissingLabel { key, use_location } => self
+                    .static_issues
+                    .push(warning("issues.undefined_reference", &key, Some(&use_location))),
+                LanguageDiagnostic::MissingCitation { key, use_location } => self
+                    .static_issues
+                    .push(warning("issues.undefined_citation", &key, Some(&use_location))),
+                LanguageDiagnostic::IncludeCycle(ids) => {
+                    let files: Vec<String> = ids.iter().map(|id| relative(id)).collect();
+                    self.static_issues.push(BuildIssueRecord {
+                        file: files.first().cloned(),
+                        ..warning("issues.include_cycle", &files.join(" → "), None)
+                    });
+                }
+                LanguageDiagnostic::MalformedGroup { .. } => {}
+            }
+        }
+    }
+
+    /// The Issues pane list: build issues, then static diagnostics.
+    pub fn issues(&self) -> impl Iterator<Item = &BuildIssueRecord> {
+        self.build_issues.iter().chain(&self.static_issues)
+    }
+
+    /// Next/Previous Issue from `caret` (1-based line, char column) in the
+    /// active document: the nearest clickable issue after (before) it there;
+    /// past that document's last (first) issue in list order, the clickable
+    /// issue that follows (precedes) it, wrapping around the list.
+    pub fn step_issue(&self, caret: (i64, i64), forward: bool) -> Option<BuildIssueRecord> {
+        let issues: Vec<&BuildIssueRecord> = self.issues().filter(|i| i.is_clickable()).collect();
+        if issues.is_empty() {
+            return None;
+        }
+        let active = self.document_snapshot.as_ref().map(|s| s.path.raw_value());
+        let here: Vec<usize> = (0..issues.len()).filter(|&i| issues[i].file.as_deref() == active).collect();
+        let at = |i: usize| (issues[i].line.unwrap_or(0), issues[i].column.unwrap_or(0));
+        let nearest = if forward {
+            here.iter().copied().filter(|&i| at(i) > caret).min_by_key(|&i| at(i))
+        } else {
+            here.iter().copied().filter(|&i| at(i) < caret).max_by_key(|&i| at(i))
+        };
+        let count = issues.len();
+        let index = nearest.unwrap_or_else(|| {
+            if forward {
+                here.last().map_or(0, |&i| i + 1) % count
+            } else {
+                (here.first().map_or(0, |&i| i) + count - 1) % count
+            }
+        });
+        Some(issues[index].clone())
+    }
+
     fn refresh_bibliography(&mut self) {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone());
-        let mut resolver = TeXProjectResolver::new();
-        if let (Some(url), Some(snapshot)) = (&self.active_document_url, &self.document_snapshot) {
-            resolver.active_text = Some((url.clone(), snapshot.text.clone()));
-        }
-        let files = resolver.bibliography_files(main.as_deref(), &self.project_files);
-        let project = resolver.document_project(self.active_document_url.as_deref(), self.automatic_build_target.as_deref(),
-                                                self.project_url.as_deref(), &self.project_files);
+        let files = self.project_resolver.bibliography_files(main.as_deref(), &self.project_files);
+        let project = self.project_resolver.document_project(self.active_document_url.as_deref(), self.automatic_build_target.as_deref(),
+                                                             self.project_url.as_deref(), &self.project_files);
         if self.document_project != project {
             self.document_project = project;
             self.files_revision += 1;
         }
-        let metadata: Vec<_> = files.iter()
-            .map(|file| {
-                let stamp = std::fs::metadata(file).ok().and_then(|m| {
-                    m.modified().ok().map(|modified| (modified, m.len()))
-                });
-                (file.clone(), stamp)
-            })
-            .collect();
+        let metadata: Vec<_> = files.iter().map(|file| (file.clone(), file_stamp(file))).collect();
         let complete_metadata = metadata.iter().all(|(_, stamp)| stamp.is_some());
         let key = (self.project_url.clone(), metadata);
         if self.bibliography_cache_key.as_ref() == Some(&key) {
@@ -3068,12 +3249,12 @@ impl WorkspaceModel {
     /// SyncTeX mechanism) so `apply_activate` replays it once the owning
     /// document is live.
     pub fn open_todo(&mut self, item: &DocumentTodoItem, sink: Sender<WorkspaceMessage>) {
-        self.activate_document_at_line(item.url.clone(), item.line, sink);
+        self.activate_document_at_line(item.url.clone(), item.line, 0, sink);
     }
 
-    /// Shows `url` with the caret on `line` (1-based), deferring the jump
-    /// until a cross-file activation is live.
-    pub fn activate_document_at_line(&mut self, url: PathBuf, line: usize, sink: Sender<WorkspaceMessage>) {
+    /// Shows `url` with the caret on `line` (1-based) and char `column`,
+    /// deferring the jump until a cross-file activation is live.
+    pub fn activate_document_at_line(&mut self, url: PathBuf, line: usize, column: usize, sink: Sender<WorkspaceMessage>) {
         let already_active = self
             .active_document_url
             .as_ref()
@@ -3081,10 +3262,10 @@ impl WorkspaceModel {
             .unwrap_or(false);
         if already_active {
             if let Some(cb) = &mut self.on_jump_to {
-                cb(line.max(1), 0);
+                cb(line.max(1), column);
             }
         } else {
-            self.pending_jump = Some((line.max(1), 0));
+            self.pending_jump = Some((line.max(1), column));
             self.activate_document(url, sink);
         }
     }
@@ -3269,11 +3450,17 @@ impl WorkspaceModel {
         cache
     }
 
+    /// `\\label\{([^}]*)\}` — completion keys, comments included.
     fn label_names(text: &str) -> Vec<String> {
-        Self::parse_labels(text)
-            .into_iter()
-            .map(|label| label.name)
-            .collect()
+        let mut names = Vec::new();
+        let mut rest = text;
+        while let Some(pos) = rest.find("\\label{") {
+            rest = &rest[pos + 7..];
+            if let Some(close) = rest.find('}') {
+                names.push(rest[..close].to_string());
+            }
+        }
+        names
     }
 
     /// Completion candidates for a detected context — the data-source
@@ -3299,84 +3486,6 @@ impl WorkspaceModel {
             self.refresh_build_target();
             self.refresh_structure();
         }
-    }
-
-    /// `\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\{…\}`
-    /// — longest-name matching so `subsection` doesn't parse as `section`.
-    pub fn parse_outline(text: &str) -> Vec<DocumentOutlineItem> {
-        const NAMES: [(&str, usize); 6] = [
-            ("part", 0),
-            ("chapter", 1),
-            ("section", 2),
-            ("subsection", 3),
-            ("subsubsection", 4),
-            ("paragraph", 5),
-        ];
-        let mut items = Vec::new();
-        let bytes = text.as_bytes();
-        let mut i = 0;
-        // Line numbers accrue as the scan advances — recounting
-        // `text[..i]` per match made label/section-dense files quadratic.
-        let mut counted = 0usize;
-        let mut line = 1usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                let rest = &text[i + 1..];
-                let name_len: usize = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphabetic())
-                    .map(|c| c.len_utf8())
-                    .sum();
-                let name = &rest[..name_len];
-                if let Some((_, level)) = NAMES.iter().find(|(n, _)| *n == name) {
-                    let after_name = &rest[name_len..];
-                    let after_star = after_name.strip_prefix('*').unwrap_or(after_name);
-                    if let Some(body) = after_star.strip_prefix('{') {
-                        if let Some(close) = body.find('}') {
-                            line += text[counted..i]
-                                .bytes()
-                                .filter(|b| *b == b'\n')
-                                .count();
-                            counted = i;
-                            items.push(DocumentOutlineItem {
-                                title: body[..close].to_string(),
-                                level: *level,
-                                line,
-                            });
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        items
-    }
-
-    /// `\\label\{([^}]*)\}`
-    pub fn parse_labels(text: &str) -> Vec<DocumentLabelItem> {
-        let mut items = Vec::new();
-        let mut search = 0usize;
-        // Matches arrive in order — carry the line count forward instead
-        // of rescanning `text[..start]` per match (quadratic otherwise).
-        let mut counted = 0usize;
-        let mut line = 1usize;
-        while let Some(pos) = text[search..].find("\\label{") {
-            let start = search + pos;
-            let body = &text[start + 7..];
-            if let Some(close) = body.find('}') {
-                line += text[counted..start]
-                    .bytes()
-                    .filter(|b| *b == b'\n')
-                    .count();
-                counted = start;
-                items.push(DocumentLabelItem {
-                    name: body[..close].to_string(),
-                    line,
-                });
-            }
-            search = start + 7;
-        }
-        items
     }
 
     /// `@([A-Za-z]+)\s*\{\s*([^,\s]+)`
@@ -4001,6 +4110,8 @@ impl WorkspaceModel {
         self.files_revision += 1;
         self.refresh_build_target();
         self.restore_built_preview();
+        // The outline and static issues follow the build target.
+        self.refresh_structure();
     }
 
     /// The expensive half of `refresh_build_target`: lexes every project

@@ -475,6 +475,7 @@ impl AppState {
         model.load_recents(&store);
         let appearance = AppearanceSettings::new(store.prefs());
         let language = resolve_language(appearance.language);
+        model.language = language;
         let mut state = Self {
             model,
             store,
@@ -1290,6 +1291,13 @@ impl AppState {
             dialect,
             self.store.code_folding(),
         );
+        adapter.view().set_show_line_marks(true);
+        for (category, icon, priority) in ISSUE_MARKS {
+            let attributes = sourceview5::MarkAttributes::new();
+            attributes.set_icon_name(icon);
+            attributes.connect_query_tooltip_text(|_, mark| issue_mark_message(mark).unwrap_or_default());
+            adapter.view().set_mark_attributes(category, &attributes, priority);
+        }
         self.search = UI.with(|ui| ui.search_count.borrow().as_ref().map(|label| {
             let search = crate::search::EditorSearch::new(adapter.view(), adapter.buffer(), label);
             if ui.search_bar.borrow().as_ref().is_some_and(|bar| bar.is_search_mode()) {
@@ -1299,6 +1307,7 @@ impl AppState {
         }));
         self.editor = Some(adapter.clone());
         self.fold = Some(fold);
+        self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
         // FoldEngine — `completion.attach(to:)` in the Swift workspace.
         let ghost_label = UI.with(|ui| ui.ghost_label.borrow().clone());
@@ -1731,7 +1740,7 @@ impl AppState {
         let Some(url) = self.model.project_files.iter().find(|f| canonical(f) == file).cloned() else { return };
         match (line, self.tx.clone()) {
             (Some(line), Some(tx)) => {
-                self.model.activate_document_at_line(url, line, tx);
+                self.model.activate_document_at_line(url, line, 0, tx);
                 self.refresh_git_diff();
             }
             _ => self.activate_document(url),
@@ -2062,33 +2071,48 @@ impl AppState {
     }
 
     pub fn jump_to_issue(&mut self, index: usize) {
-        let issue = self.filtered_issues().get(index).cloned();
-        let Some(issue) = issue else { return };
-        let (Some(file), Some(line)) = (issue.file.clone(), issue.line) else {
-            return;
-        };
+        if let Some(issue) = self.filtered_issues().get(index).cloned() {
+            self.open_issue(&issue);
+        }
+    }
+
+    /// Next/Previous Issue from the caret — the rule is `WorkspaceModel::step_issue`.
+    pub fn step_issue_action(&mut self, forward: bool) {
+        let caret = self.editor.as_ref().map_or((0, 0), |editor| {
+            let buffer = editor.buffer();
+            let at = buffer.iter_at_mark(&buffer.get_insert());
+            (at.line() as i64 + 1, at.line_offset() as i64)
+        });
+        if let Some(issue) = self.model.step_issue(caret, forward) {
+            self.open_issue(&issue);
+        }
+    }
+
+    fn open_issue(&mut self, issue: &build_core::BuildIssueRecord) {
+        let (Some(file), Some(line)) = (&issue.file, issue.line) else { return };
         let path = self
             .model
             .project_url
             .as_ref()
-            .map(|root| root.join(&file))
-            .unwrap_or_else(|| PathBuf::from(&file));
-        self.activate_document(path);
-        let column = issue.column.unwrap_or(0) as usize;
-        self.jump_to(line.max(1) as usize, column, false);
+            .map(|root| root.join(file))
+            .unwrap_or_else(|| PathBuf::from(file));
+        self.open_at(path, line.max(1) as usize, issue.column.unwrap_or(0) as usize);
+    }
+
+    /// Caret to `line` (1-based) and char `column` of `path`, activating it
+    /// first when another document is active.
+    fn open_at(&mut self, path: PathBuf, line: usize, column: usize) {
+        if let Some(tx) = self.tx.clone() {
+            self.model.activate_document_at_line(path, line, column, tx);
+        }
+        self.refresh_git_diff();
+        self.drain_side_effects();
     }
 
     pub fn filtered_issues(&self) -> Vec<build_core::BuildIssueRecord> {
-        let mode = UI.with(|ui| {
-            ui.issue_filter
-                .borrow()
-                .as_ref()
-                .map(|d| d.selected())
-                .unwrap_or(0)
-        });
+        let mode = issue_filter_mode();
         self.model
-            .build_issues
-            .iter()
+            .issues()
             .filter(|i| match mode {
                 1 => i.severity == build_core::BuildIssueSeverity::Error,
                 2 => i.severity == build_core::BuildIssueSeverity::Warning,
@@ -3556,12 +3580,17 @@ impl AppState {
             if changed[1] {
             if let Some(list) = ui.labels_list.borrow().as_ref() {
                 clear_list(list);
-                for (i, item) in self.model.label_items.iter().enumerate() {
+                let items = &self.model.label_items;
+                let several_files = items.iter().any(|item| item.file != items[0].file);
+                for (i, item) in items.iter().enumerate() {
                     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                     let name = gtk4::Label::new(Some(&item.name));
                     name.set_xalign(0.0);
                     name.set_hexpand(true);
-                    let line = gtk4::Label::new(Some(&item.line.to_string()));
+                    let line = gtk4::Label::new(Some(&match item.file.file_name() {
+                        Some(file) if several_files => format!("{}:{}", file.to_string_lossy(), item.line),
+                        _ => item.line.to_string(),
+                    }));
                     line.add_css_class("dim-label");
                     row.append(&name);
                     row.append(&line);
@@ -3689,6 +3718,8 @@ impl AppState {
                 });
             }
         });
+        // Static issues come from the same structure refresh.
+        self.refresh_issues();
     }
 
     pub fn refresh_footer(&self) {
@@ -3939,8 +3970,9 @@ impl AppState {
     // ── refresh: issues / log / build ──────────────────────────────────────
 
     pub fn refresh_issues(&mut self) {
-        let key = view_key(&(self.language, &self.model.build_issues));
+        let key = view_key(&(self.language, issue_filter_mode(), &self.model.build_issues, &self.model.static_issues));
         if self.rendered_issues_key.replace(key) == key { return; }
+        self.refresh_issue_marks();
         let issues = self.filtered_issues();
         let lang = self.language;
         UI.with(|ui| {
@@ -3984,6 +4016,29 @@ impl AppState {
                 }
             }
         });
+    }
+
+    /// One gutter mark per issue in the active document, named after its
+    /// index in `model.issues()` so the tooltip can read the message back.
+    fn refresh_issue_marks(&self) {
+        let Some(editor) = &self.editor else { return };
+        let buffer = editor.buffer();
+        let (start, end) = buffer.bounds();
+        for (category, ..) in ISSUE_MARKS {
+            buffer.remove_source_marks(&start, &end, Some(category));
+        }
+        let active = self.model.document_snapshot.as_ref().map(|s| s.path.raw_value());
+        for (index, issue) in self.model.issues().enumerate() {
+            if issue.file.is_none() || issue.file.as_deref() != active {
+                continue;
+            }
+            let Some(at) = issue.line.and_then(|line| buffer.iter_at_line(line as i32 - 1)) else { continue };
+            let category = match issue.severity {
+                build_core::BuildIssueSeverity::Error => ISSUE_MARKS[0].0,
+                build_core::BuildIssueSeverity::Warning => ISSUE_MARKS[1].0,
+            };
+            buffer.create_source_mark(Some(&format!("{ISSUE_MARK_PREFIX}{index}")), category, &at);
+        }
     }
 
     /// `GitIntegrationView` body — repopulates the pane from `model.git_*`.
@@ -5780,6 +5835,26 @@ pub(crate) fn wake_agent() {
             }
         });
     });
+}
+
+/// Gutter mark category, icon and priority per issue severity.
+const ISSUE_MARKS: [(&str, &str, i32); 2] = [
+    ("pitex.issue.error", "dialog-error-symbolic", 1),
+    ("pitex.issue.warning", "dialog-warning-symbolic", 0),
+];
+const ISSUE_MARK_PREFIX: &str = "pitex-issue-";
+
+/// The Issues pane filter: 0 all, 1 errors, 2 warnings.
+fn issue_filter_mode() -> u32 {
+    UI.with(|ui| ui.issue_filter.borrow().as_ref().map(|d| d.selected()).unwrap_or(0))
+}
+
+fn issue_mark_message(mark: &sourceview5::Mark) -> Option<String> {
+    let index: usize = mark.name()?.strip_prefix(ISSUE_MARK_PREFIX)?.parse().ok()?;
+    let shared = STATE.with(|s| s.borrow().clone())?;
+    let state = shared.try_borrow().ok()?;
+    let message = state.model.issues().nth(index)?.message.clone();
+    Some(message)
 }
 
 fn view_key(value: &impl std::hash::Hash) -> u64 {
@@ -7771,6 +7846,8 @@ fn build_chrome(
         Some(&tr(lang, "command.sync_forward")),
         Some("win.syncforward"),
     );
+    build_section.append(Some(&tr(lang, "command.next_issue")), Some("win.nextissue"));
+    build_section.append(Some(&tr(lang, "command.previous_issue")), Some("win.previousissue"));
     #[cfg(feature = "equation-preview")]
     build_section.append(
         Some(&tr(lang, "command.exact_equation_preview")),
@@ -7916,6 +7993,9 @@ fn build_chrome(
     app.set_accels_for_action("win.cancelbuild", &["<Control>period"]);
     app.set_accels_for_action("win.runcustom", &["<Control><Alt>b"]);
     app.set_accels_for_action("win.syncforward", &["<Control><Shift>j"]);
+    // F8 / Shift+F8 also work on layouts where Shift changes the apostrophe key.
+    app.set_accels_for_action("win.nextissue", &["<Control>apostrophe", "F8"]);
+    app.set_accels_for_action("win.previousissue", &["<Control><Shift>apostrophe", "<Shift>F8"]);
     // ⌘⌥E on macOS: exact TeX render of the equation at the caret/pointer.
     #[cfg(feature = "equation-preview")]
     app.set_accels_for_action("win.exactequation", &["<Control><Alt>e"]);
@@ -8029,6 +8109,12 @@ fn build_chrome(
         sync_action.connect_activate(move |_, _| state.borrow_mut().sync_forward_action());
     }
     window.add_action(&sync_action);
+    for (name, forward) in [("nextissue", true), ("previousissue", false)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| state.borrow_mut().step_issue_action(forward));
+        window.add_action(&action);
+    }
     #[cfg(feature = "equation-preview")]
     {
         let exact_action = gio::SimpleAction::new("exactequation", None);
@@ -8400,12 +8486,12 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
                 let section = section.clone();
                 with_state_mut(&state, move |s| {
                     let target = match section.as_str() {
-                        "outline" => s.model.outline_items.get(idx).map(|i| (i.line, 0usize)),
-                        "labels" => s.model.label_items.get(idx).map(|i| (i.line, 0usize)),
+                        "outline" => s.model.outline_items.get(idx).map(|i| (i.file.clone(), i.line)),
+                        "labels" => s.model.label_items.get(idx).map(|i| (i.file.clone(), i.line)),
                         _ => None,
                     };
-                    if let Some((line, col)) = target {
-                        s.jump_to(line.max(1), col, false);
+                    if let Some((file, line)) = target {
+                        s.open_at(file, line, 0);
                     }
                 });
             });
@@ -10290,5 +10376,107 @@ mod remote_save_queue_tests {
         assert!(matches!(RemoteSaveAction::Save.queue_over(true), RemoteSaveAction::Build));
         assert!(matches!(RemoteSaveAction::Save.queue_over(false), RemoteSaveAction::Save));
         assert!(matches!(RemoteSaveAction::CloseProject.queue_over(true), RemoteSaveAction::CloseProject));
+    }
+}
+
+#[cfg(test)]
+mod issue_navigation_tests {
+    use super::*;
+
+    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Build and static issues in the active document get gutter marks on
+    /// their lines; Next/Previous Issue walk the combined list from the
+    /// caret, across files, wrapping around.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn issue_marks_and_next_issue_follow_the_issue_list() {
+        let root = std::env::temp_dir().join(format!("pitex-issue-nav-{}", std::process::id()));
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("chapters")).unwrap();
+        let main = project.join("main.tex");
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\begin{document}\nIntro \\ref{alpha}.\n\\input{chapters/a}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("chapters/a.tex"), "\\section{A}\nSee \\ref{beta}.\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.IssueNavigation").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "issue-navigation-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main);
+        drive_until("project opens with both undefined references", || {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready) && s.editor.is_some() && s.model.static_issues.len() == 2
+        });
+        {
+            let mut s = state.borrow_mut();
+            s.model.build_issues = vec![build_core::BuildIssueRecord {
+                sequence: 1,
+                severity: build_core::BuildIssueSeverity::Error,
+                message: "Undefined control sequence.".into(),
+                file: Some("main.tex".into()),
+                line: Some(1),
+                column: None,
+            }];
+            s.refresh_issues();
+        }
+
+        let editor = || state.borrow().editor.as_ref().unwrap().clone();
+        let marks = |line: i32, category: Option<&str>| editor().buffer().source_marks_at_line(line, category);
+        assert_eq!(marks(0, Some("pitex.issue.error")).len(), 1);
+        let warning = marks(2, Some("pitex.issue.warning"));
+        assert_eq!(warning.len(), 1);
+        let line_count = editor().buffer().line_count();
+        assert_eq!((0..line_count).map(|line| marks(line, None).len()).sum::<usize>(), 2, "only main.tex issues are marked");
+        let attributes = editor().view().mark_attributes("pitex.issue.warning", 0).unwrap();
+        assert!(attributes.tooltip_text(&warning[0]).contains("alpha"));
+
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let caret = || {
+            let buffer = editor().buffer().clone();
+            let at = buffer.iter_at_mark(&buffer.get_insert());
+            let file = state.borrow().model.document_snapshot.as_ref().unwrap().path.raw_value().to_string();
+            (file, at.line(), at.line_offset())
+        };
+        let step = |action: &str, file: &str, line: i32, column: i32| {
+            WidgetExt::activate_action(&window, action, None).unwrap();
+            drive_until(&format!("{action} reaches {file}:{line}:{column}"), || {
+                caret() == (file.to_string(), line, column)
+            });
+        };
+        editor().buffer().place_cursor(&editor().buffer().start_iter());
+        step("win.nextissue", "main.tex", 2, 6);
+        step("win.nextissue", "chapters/a.tex", 1, 4);
+        assert_eq!(marks(1, Some("pitex.issue.warning")).len(), 1, "the activated chapter shows its issue");
+        step("win.nextissue", "main.tex", 0, 0);
+        step("win.previousissue", "chapters/a.tex", 1, 4);
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
