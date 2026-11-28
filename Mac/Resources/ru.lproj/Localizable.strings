@@ -203,6 +203,7 @@
 "search.project.preview" = "Заменить совпадения (%1$ld) в файлах (%2$ld)?";
 "search.project.replaced" = "Заменено совпадений: %1$ld, файлов: %2$ld.";
 "search.project.skipped" = "Пропущено файлов: %ld (несохранённые изменения)";
+"search.project.truncated" = "Результаты сокращены (показано: %ld)";
 "search.project.unsaved" = "несохранённые изменения, будет пропущен";
 "todos.add_help" = "Добавить комментарий % TODO: в позиции курсора";
 "todos.rename" = "Переименовать";

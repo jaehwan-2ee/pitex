@@ -9431,6 +9431,9 @@ fn search_option_toggles(lang: &str, ids: [&str; 3]) -> [gtk4::ToggleButton; 3] 
     })
 }
 
+/// Result rows built on the main thread; Replace all still covers every hit.
+const PROJECT_SEARCH_ROW_CAP: usize = 2000;
+
 #[derive(Clone)]
 struct ProjectSearchWidgets {
     query: gtk4::SearchEntry,
@@ -9624,11 +9627,14 @@ impl AppState {
         let search = &self.project_search;
         clear_list(&widgets.results);
         let root = self.model.project_url.clone();
-        let (mut matches, mut skipped) = (0usize, 0usize);
+        let (mut matches, mut skipped, mut shown) = (0usize, 0usize, 0usize);
         for (file, (url, hits)) in search.results.iter().enumerate() {
             matches += hits.len();
             let unsaved = search.preview.is_some() && self.model.unsaved_in_background(url);
             skipped += usize::from(unsaved);
+            if shown == PROJECT_SEARCH_ROW_CAP {
+                continue;
+            }
             let relative = root
                 .as_ref()
                 .and_then(|r| url.strip_prefix(r).ok())
@@ -9648,7 +9654,8 @@ impl AppState {
             header_row.set_child(Some(&header));
             header_row.set_activatable(false);
             widgets.results.append(&header_row);
-            for (index, hit) in hits.iter().enumerate() {
+            for (index, hit) in hits.iter().enumerate().take(PROJECT_SEARCH_ROW_CAP - shown) {
+                shown += 1;
                 let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
                 body.set_widget_name(&format!("search-{file}-{index}"));
                 body.set_margin_start(12);
@@ -9686,6 +9693,9 @@ impl AppState {
             });
             if skipped > 0 {
                 status.push(trn(lang, "search.project.skipped", &[&skipped.to_string()]));
+            }
+            if matches > shown {
+                status.push(trn(lang, "search.project.truncated", &[&shown.to_string()]));
             }
         }
         widgets.status.set_text(&status.join("\n"));
@@ -11579,5 +11589,39 @@ mod recovery_tests {
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
         eprintln!("PASS: recovery phase {phase}");
+    }
+}
+
+#[cfg(test)]
+mod project_search_tests {
+    use super::*;
+
+    /// Thousands of hits must not become thousands of widgets on the main
+    /// thread; the status line says the list was cut.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn project_search_rows_are_capped_with_a_truncation_status() {
+        adw::init().unwrap();
+        UI.with(|ui| build_project_search_page(ui, "en"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        let hits = || (0..1500).map(|i| SearchMatch { line: i + 1, column: 0, range: 0..1, preview: "x".into() }).collect();
+        state.project_search.options = Some(SearchOptions { query: "x".into(), ..Default::default() });
+        state.project_search.results = vec![(PathBuf::from("/p/a.tex"), hits()), (PathBuf::from("/p/b.tex"), hits())];
+        state.render_project_search();
+        let widgets = AppState::project_search_widgets().unwrap();
+        let (mut shown, mut child) = (0, widgets.results.first_child());
+        while let Some(row) = child {
+            let name = row.downcast_ref::<gtk4::ListBoxRow>().and_then(|r| r.child()).map(|c| c.widget_name());
+            shown += usize::from(name.is_some_and(|n| n.starts_with("search-")));
+            child = row.next_sibling();
+        }
+        assert_eq!(shown, PROJECT_SEARCH_ROW_CAP);
+        let status = widgets.status.text();
+        assert!(status.contains("3000") && status.contains("2000"), "{status}");
     }
 }

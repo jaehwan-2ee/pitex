@@ -184,6 +184,7 @@
 "search.project.preview" = "%2$ld개 파일의 %1$ld개 항목을 바꾸시겠습니까?";
 "search.project.replaced" = "%2$ld개 파일에서 %1$ld개 항목을 바꿨습니다.";
 "search.project.skipped" = "%ld개 파일 건너뜀(저장하지 않은 변경 사항)";
+"search.project.truncated" = "결과 일부만 표시(표시됨: %ld개)";
 "search.project.unsaved" = "저장하지 않은 변경 사항, 건너뜀";
 "todos.add_help" = "커서에 % TODO: 주석 추가";
 "todos.rename" = "이름 바꾸기";

@@ -180,10 +180,11 @@
 "search.project.searching" = "Searching…";
 "search.project.none" = "No results";
 "search.project.invalid" = "Invalid regular expression";
-"search.project.results" = "%1$ld matches in %2$ld files";
-"search.project.preview" = "Replace %1$ld matches in %2$ld files?";
-"search.project.replaced" = "Replaced %1$ld matches in %2$ld files.";
-"search.project.skipped" = "%ld files skipped (unsaved changes)";
+"search.project.results" = "Matches: %1$ld · Files: %2$ld";
+"search.project.preview" = "Replace all? Matches: %1$ld · Files: %2$ld";
+"search.project.replaced" = "Replaced. Matches: %1$ld · Files: %2$ld";
+"search.project.skipped" = "Skipped (unsaved changes): %ld";
+"search.project.truncated" = "Results truncated (shown: %ld)";
 "search.project.unsaved" = "unsaved changes, will be skipped";
 "todos.add_help" = "Add a % TODO: comment at the caret";
 "todos.rename" = "Rename";

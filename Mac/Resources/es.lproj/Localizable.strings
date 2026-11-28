@@ -199,10 +199,11 @@
 "search.project.searching" = "Buscando…";
 "search.project.none" = "Sin resultados";
 "search.project.invalid" = "Expresión regular no válida";
-"search.project.results" = "%1$ld coincidencias en %2$ld archivos";
-"search.project.preview" = "¿Reemplazar %1$ld coincidencias en %2$ld archivos?";
-"search.project.replaced" = "Se reemplazaron %1$ld coincidencias en %2$ld archivos.";
-"search.project.skipped" = "%ld archivos omitidos (cambios sin guardar)";
+"search.project.results" = "Coincidencias: %1$ld · Archivos: %2$ld";
+"search.project.preview" = "¿Reemplazar todo? Coincidencias: %1$ld · Archivos: %2$ld";
+"search.project.replaced" = "Reemplazado. Coincidencias: %1$ld · Archivos: %2$ld";
+"search.project.skipped" = "Omitidos (cambios sin guardar): %ld";
+"search.project.truncated" = "Resultados truncados (mostrados: %ld)";
 "search.project.unsaved" = "cambios sin guardar, se omitirá";
 "todos.add_help" = "Añadir un comentario % TODO: en el cursor";
 "todos.rename" = "Renombrar";
