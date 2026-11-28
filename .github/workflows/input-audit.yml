@@ -82,10 +82,13 @@ jobs:
       - name: Compare forwarded and native key handling
         timeout-minutes: 8
         run: |
+          # Run every scenario, then fail if any session failed or reported
+          # failures (the audit exits non-zero when it finds any).
+          status=0
           for scenario in true:1 false:1 false:0; do
             forwarding=${scenario%:*}
             sync=${scenario#*:}
-            xvfb-run -a dbus-run-session -- bash -eu -s -- "$forwarding" "$sync" <<'SESSION' > "input-$forwarding-sync-$sync.log" 2>&1 || true
+            xvfb-run -a dbus-run-session -- bash -eu -s -- "$forwarding" "$sync" <<'SESSION' > "input-$forwarding-sync-$sync.log" 2>&1 || status=1
           gsettings set org.freedesktop.ibus.engine.hangul switch-keys Caps_Lock
           gsettings set org.freedesktop.ibus.engine.hangul use-event-forwarding "$1"
           gsettings list-recursively org.freedesktop.ibus.engine.hangul
@@ -96,8 +99,9 @@ jobs:
           GTK_IM_MODULE=ibus IBUS_ENABLE_SYNC_MODE="$2" GSK_RENDERER=cairo python3 Tools/audit-ibus-capslock.py
           SESSION
             cat "input-$forwarding-sync-$sync.log"
-            grep -q '^INPUT_AUDIT_SUMMARY ' "input-$forwarding-sync-$sync.log"
+            grep -q '^INPUT_AUDIT_SUMMARY ' "input-$forwarding-sync-$sync.log" || status=1
           done
+          exit $status
       - uses: actions/upload-artifact@v4
         if: always()
         with:

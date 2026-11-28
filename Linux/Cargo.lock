@@ -897,15 +897,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "parity-kit"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "tex-domain",
-]
-
-[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -963,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "pitex"
-version = "1.1.7"
+version = "1.2.0"
 dependencies = [
  "gio",
  "glib",

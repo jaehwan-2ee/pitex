@@ -76,12 +76,6 @@
     "TexDomain"
    ]
   },
-  "ParityKit": {
-   "package": "Packages/TexCore",
-   "dependencies": [
-    "TexDomain"
-   ]
-  },
   "AppPorts": {
    "package": "Packages/TexApp",
    "dependencies": [

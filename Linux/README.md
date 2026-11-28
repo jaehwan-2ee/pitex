@@ -90,5 +90,5 @@ to `~/.local/share/icons/hicolor/512x512/apps/dev.pitex.app.png`.
 
 ## Gate
 
-`node ../Tools/verify-linux.mjs` runs the full gate including
-`cargo test --workspace`; `--skeleton` runs the static checks only.
+CI runs `cargo test --workspace` here and the repository gates listed
+in `AGENTS.md` (the `gates` job in `.github/workflows/ci.yml`).

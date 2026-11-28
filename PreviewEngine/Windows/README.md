@@ -49,7 +49,7 @@ The runtime TeX distribution is installed separately, as for final builds.
 ```sh
 cargo build --release --locked --manifest-path PreviewEngine/Windows/Cargo.toml --bin pitex-preview
 cargo test --locked --manifest-path PreviewEngine/Windows/Cargo.toml
-# Requires xelatex on PATH (TeX Live/TinyTeX: xetex latex-bin cm).
+# Requires xelatex, pdflatex and bibtex on PATH (TeX Live/TinyTeX: xetex latex-bin cm bibtex).
 cargo test --locked --manifest-path PreviewEngine/Windows/Cargo.toml --test protocol real_tex -- --ignored
 ```
 
@@ -58,8 +58,11 @@ the real helper protocol, unsaved includes, buffer closure, filesystem
 changes/deletions, cancellation, bounded publication retention, failure
 recovery, Unicode paths, SyncTeX rewriting, and process-tree shutdown.
 
-`PITEX_PREVIEW_TEX_ENGINE` or `--engine` can select an alternative compatible
-XeLaTeX executable. `--cache` is accepted for protocol compatibility; the
+The engine follows the app: `PITEX_PREVIEW_PROGRAM` (`pdflatex` or `xelatex`,
+the build command's engine), else the main file's `% !TEX program` line, else
+XeLaTeX. `PITEX_PREVIEW_TEX_ENGINE` or `--engine` names an explicit executable
+instead. Citations run BibTeX (`\bibdata`) or Biber (a biblatex `.bcf`) between
+the first and second pass, searching the unsaved snapshot first. `--cache` is accepted for protocol compatibility; the
 installed TeX distribution owns its formats and package cache.
 
 ## Notices

@@ -39,6 +39,32 @@ public struct EditorPreferences: Codable, Equatable, Sendable {
     }
 
     public static var safeDefaults: Self { try! Self() }
+
+    /// Stored and imported blobs are clamped here, so a hand-edited or older
+    /// value loads in range instead of failing the next validated edit.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            fontSize: min(max(try c.decode(UInt8.self, forKey: .fontSize), 8), 72),
+            tabWidth: min(max(try c.decode(UInt8.self, forKey: .tabWidth), 1), 16),
+            wrapsLines: try c.decode(Bool.self, forKey: .wrapsLines),
+            completesDelimiters: try c.decode(Bool.self, forKey: .completesDelimiters)
+        )
+    }
+
+    public func with(
+        fontSize: UInt8? = nil,
+        tabWidth: UInt8? = nil,
+        wrapsLines: Bool? = nil,
+        completesDelimiters: Bool? = nil
+    ) throws -> Self {
+        try Self(
+            fontSize: fontSize ?? self.fontSize,
+            tabWidth: tabWidth ?? self.tabWidth,
+            wrapsLines: wrapsLines ?? self.wrapsLines,
+            completesDelimiters: completesDelimiters ?? self.completesDelimiters
+        )
+    }
 }
 
 public enum TeXEnginePreference: String, Codable, CaseIterable, Sendable {
@@ -82,6 +108,40 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
 
     public static var safeDefaults: Self { try! Self() }
 
+    /// Clamps the pass limit and turns an unusable custom shell off (and
+    /// unapproved) rather than rejecting the whole stored blob.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var shell = try c.decode(ShellExecutionPreference.self, forKey: .shellExecution)
+        var acknowledged = try c.decode(Bool.self, forKey: .customShellAcknowledged)
+        if case let .custom(command) = shell, command.isEmpty || command.contains("\0") {
+            shell = .disabled
+            acknowledged = false
+        }
+        try self.init(
+            engine: try c.decode(TeXEnginePreference.self, forKey: .engine),
+            maximumPasses: min(max(try c.decode(UInt8.self, forKey: .maximumPasses), 1), 10),
+            stopsAfterFirstError: try c.decode(Bool.self, forKey: .stopsAfterFirstError),
+            shellExecution: shell,
+            customShellAcknowledged: acknowledged
+        )
+    }
+
+    public func with(
+        engine: TeXEnginePreference? = nil,
+        maximumPasses: UInt8? = nil,
+        stopsAfterFirstError: Bool? = nil,
+        customShellAcknowledged: Bool? = nil
+    ) throws -> Self {
+        try Self(
+            engine: engine ?? self.engine,
+            maximumPasses: maximumPasses ?? self.maximumPasses,
+            stopsAfterFirstError: stopsAfterFirstError ?? self.stopsAfterFirstError,
+            shellExecution: shellExecution,
+            customShellAcknowledged: customShellAcknowledged ?? self.customShellAcknowledged
+        )
+    }
+
     public func selectingShellExecution(_ selection: ShellExecutionPreference) throws -> Self {
         try Self(
             engine: engine,
@@ -115,13 +175,7 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
     /// The approval covers every custom command run through the login shell
     /// (the console build command and ⌃⌘B), not only the fallback command.
     public func acknowledgingCustomShell() throws -> Self {
-        try Self(
-            engine: engine,
-            maximumPasses: maximumPasses,
-            stopsAfterFirstError: stopsAfterFirstError,
-            shellExecution: shellExecution,
-            customShellAcknowledged: true
-        )
+        try with(customShellAcknowledged: true)
     }
 }
 

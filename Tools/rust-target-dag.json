@@ -31,7 +31,6 @@
   "synctex-core": "SyncTeXCore",
   "ai-core": "AICore",
   "git-core": "GitCore",
-  "parity-kit": "ParityKit",
   "app-ports": "AppPorts",
   "project-feature": "ProjectFeature",
   "editor-feature": "EditorFeature",
@@ -84,11 +83,6 @@
   },
   "git-core": {
    "dependencies": []
-  },
-  "parity-kit": {
-   "dependencies": [
-    "tex-domain"
-   ]
   },
   "app-ports": {
    "dependencies": [

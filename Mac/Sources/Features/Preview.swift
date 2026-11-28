@@ -355,7 +355,11 @@ struct Preview: View {
         panel.nameFieldStringValue = exportName
         panel.allowedContentTypes = [.pdf]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        try? data.write(to: url)
+        do {
+            try data.write(to: url, options: .atomic)
+        } catch {
+            NSAlert(error: error).runModal()
+        }
     }
 
     private var syncTeXSymbol: String {

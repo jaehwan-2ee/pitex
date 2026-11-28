@@ -33,6 +33,7 @@ jobs:
         with:
           node-version: '24'
       - run: node Tools/verify-target-dag.mjs
+      - run: node Tools/check-mac-source-invariants.mjs
       - run: node Tools/verify-rust-dag.mjs
       - run: node Tools/validate-xcodeproj.mjs
       - run: node Tools/check-markdown-preview.mjs
@@ -179,10 +180,16 @@ jobs:
           trap 'if [ -n "$preview_sshd_pid" ]; then sudo kill "$preview_sshd_pid" || true; fi; hdiutil detach "$preview_ssh_dir/dmg" >/dev/null 2>&1 || true' EXIT
           # The frontend is built from this commit. Its embedded helper comes
           # from this repository's latest checksum-verified release.
-          if ! gh release view --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::warning::No published release yet; the SSH preview fixture needs one."
-            exit 0
-          fi
+          # Releases exist, so an unreadable one is an API or token failure,
+          # not a reason to skip the gate; retry transient errors.
+          for attempt in 1 2 3; do
+            gh release view --repo "$GITHUB_REPOSITORY" >/dev/null && break
+            if [ "$attempt" = 3 ]; then
+              echo "::error::Cannot read the latest release the SSH preview fixture needs."
+              exit 1
+            fi
+            sleep $((attempt * 15))
+          done
           gh release download --repo "$GITHUB_REPOSITORY" \
             --pattern 'Pitex-v*-macos-arm64.dmg' --pattern SHA256SUMS --dir "$preview_ssh_dir"
           preview_dmg=$(cd "$preview_ssh_dir" && ls Pitex-v*-macos-arm64.dmg)
@@ -573,7 +580,7 @@ jobs:
         shell: pwsh
         run: |
           tlmgr update --self
-          tlmgr install xetex latex-bin cm amsfonts synctex
+          tlmgr install xetex latex-bin cm amsfonts synctex bibtex
       - name: Equation context, profile, and preview contracts
         id: windows_exact
         continue-on-error: true

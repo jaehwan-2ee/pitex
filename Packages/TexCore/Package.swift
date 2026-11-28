@@ -16,8 +16,7 @@ let package = Package(
         .library(name: "SyncTeXCore", targets: ["SyncTeXCore"]),
         .library(name: "AICore", targets: ["AICore"]),
         .library(name: "GitCore", targets: ["GitCore"]),
-        .library(name: "RemoteCore", targets: ["RemoteCore"]),
-        .library(name: "ParityKit", targets: ["ParityKit"])
+        .library(name: "RemoteCore", targets: ["RemoteCore"])
     ],
     targets: [
         .target(name: "TexDomain"),
@@ -41,7 +40,6 @@ let package = Package(
         ),
         .target(name: "GitCore"),
         .target(name: "RemoteCore", dependencies: ["BuildCore", "TexDomain"]),
-        .target(name: "ParityKit", dependencies: ["TexDomain"]),
         .testTarget(
             name: "TexCoreTests",
             dependencies: [
@@ -53,7 +51,6 @@ let package = Package(
                 "SyncTeXCore",
                 "AICore",
                 "GitCore",
-                "ParityKit",
                 "RemoteCore"
             ]
         )

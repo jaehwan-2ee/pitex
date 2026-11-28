@@ -9,7 +9,6 @@ members = [
     "crates/build-core",
     "crates/synctex-core",
     "crates/ai-core",
-    "crates/parity-kit",
     "crates/app-ports",
     "crates/project-feature",
     "crates/editor-feature",
