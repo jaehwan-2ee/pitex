@@ -1,0 +1,126 @@
+//! Port of `Packages/TexCore/Tests/TexCoreTests/ProjectSearchTests.swift` —
+//! keep both suites aligned.
+
+use project_core::search::{replace_all, search, SearchOptions};
+
+fn opts(query: &str) -> SearchOptions {
+    SearchOptions { query: query.into(), case_sensitive: false, whole_word: false, regex: false }
+}
+
+fn ranges(text: &str, options: &SearchOptions) -> Vec<(usize, usize, usize)> {
+    search(text, options)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.line, m.range.start, m.range.end))
+        .collect()
+}
+
+#[test]
+fn literal_matches_every_occurrence_with_line_and_preview() {
+    let found = search("foo bar foo", &opts("foo")).unwrap();
+    assert_eq!(found.len(), 2);
+    assert_eq!((found[0].line, found[0].range.clone()), (1, 0..3));
+    assert_eq!((found[1].line, found[1].range.clone()), (1, 8..11));
+    assert_eq!(found[0].preview, "foo bar foo");
+}
+
+#[test]
+fn literal_query_escapes_regex_metacharacters() {
+    assert_eq!(ranges("a.b axb", &opts("a.b")), vec![(1, 0, 3)]);
+    assert_eq!(ranges("f(x)", &opts("(")), vec![(1, 1, 2)]);
+}
+
+#[test]
+fn case_sensitivity_toggle() {
+    assert_eq!(ranges("Foo foo FOO", &opts("foo")).len(), 3);
+    let sensitive = SearchOptions { case_sensitive: true, ..opts("foo") };
+    assert_eq!(ranges("Foo foo FOO", &sensitive), vec![(1, 4, 7)]);
+}
+
+#[test]
+fn whole_word_rejects_matches_inside_words() {
+    let whole = SearchOptions { whole_word: true, ..opts("cat") };
+    assert_eq!(ranges("cat concat cat_ cats cat.", &whole), vec![(1, 0, 3), (1, 21, 24)]);
+}
+
+#[test]
+fn whole_word_only_checks_word_character_edges() {
+    let whole = SearchOptions { whole_word: true, ..opts("\\section") };
+    assert_eq!(
+        ranges("\\section \\sections a\\section", &whole),
+        vec![(1, 0, 8), (1, 20, 28)]
+    );
+}
+
+#[test]
+fn matches_report_their_line_and_line_preview() {
+    let found = search("alpha\nbeta\ngamma beta", &opts("beta")).unwrap();
+    assert_eq!((found[0].line, found[0].range.clone()), (2, 6..10));
+    assert_eq!(found[0].preview, "beta");
+    assert_eq!((found[1].line, found[1].range.clone()), (3, 17..21));
+    assert_eq!(found[1].preview, "gamma beta");
+    let crlf = search("a\r\nb\r\n", &opts("b")).unwrap();
+    assert_eq!((crlf[0].line, crlf[0].preview.as_str()), (2, "b"));
+}
+
+#[test]
+fn regex_mode_matches_and_expands_capture_groups() {
+    let re = SearchOptions { regex: true, ..opts("[a-z](\\d+)") };
+    assert_eq!(ranges("x1 y22 z333", &re), vec![(1, 0, 2), (1, 3, 6), (1, 7, 11)]);
+    assert_eq!(replace_all("x1 y22 z333", &re, "$1-").unwrap(), ("1- 22- 333-".to_string(), 3));
+}
+
+#[test]
+fn regex_anchors_match_at_line_boundaries() {
+    let re = SearchOptions { regex: true, ..opts("^b\\w*$") };
+    assert_eq!(ranges("abc\nbeta\nb x", &re), vec![(2, 4, 8)]);
+}
+
+#[test]
+fn invalid_regex_is_an_error_for_search_and_replace() {
+    let re = SearchOptions { regex: true, ..opts("(") };
+    assert!(search("f(x)", &re).is_err());
+    assert!(replace_all("f(x)", &re, "y").is_err());
+}
+
+#[test]
+fn ranges_are_utf16_offsets_with_non_ascii_text() {
+    let found = search("é😀 foo\n😀foo", &opts("foo")).unwrap();
+    assert_eq!((found[0].line, found[0].range.clone()), (1, 4..7));
+    assert_eq!((found[1].line, found[1].range.clone()), (2, 10..13));
+    assert_eq!(found[1].preview, "😀foo");
+    assert_eq!(ranges("ÄRGER ärger", &opts("ärger")), vec![(1, 0, 5), (1, 6, 11)]);
+}
+
+#[test]
+fn zero_length_regex_matches_are_skipped_and_do_not_loop() {
+    let star = SearchOptions { regex: true, ..opts("x*") };
+    assert!(ranges("abc", &star).is_empty());
+    assert_eq!(replace_all("abc", &star, "-").unwrap(), ("abc".to_string(), 0));
+    let caret = SearchOptions { regex: true, ..opts("^") };
+    assert!(ranges("a\nb", &caret).is_empty());
+    let a_star = SearchOptions { regex: true, ..opts("a*") };
+    assert_eq!(ranges("baaac", &a_star), vec![(1, 1, 4)]);
+    assert_eq!(replace_all("baaac", &a_star, "-").unwrap(), ("b-c".to_string(), 1));
+}
+
+#[test]
+fn literal_mode_inserts_the_replacement_verbatim() {
+    assert_eq!(
+        replace_all("a a", &opts("a"), "$1\\").unwrap(),
+        ("$1\\ $1\\".to_string(), 2)
+    );
+}
+
+#[test]
+fn replace_honours_case_and_whole_word() {
+    assert_eq!(replace_all("Foo foo", &opts("foo"), "bar").unwrap(), ("bar bar".to_string(), 2));
+    let whole = SearchOptions { whole_word: true, ..opts("cat") };
+    assert_eq!(replace_all("cat concat", &whole, "dog").unwrap(), ("dog concat".to_string(), 1));
+}
+
+#[test]
+fn empty_query_finds_nothing() {
+    assert!(ranges("abc", &opts("")).is_empty());
+    assert_eq!(replace_all("abc", &opts(""), "x").unwrap(), ("abc".to_string(), 0));
+}
