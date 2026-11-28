@@ -2307,21 +2307,7 @@ impl AppState {
     pub fn todo_edit_action(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
         if let Some((range, replacement)) = self.model.edit_todo(item, edit) {
             if let Some(editor) = self.editor.clone() {
-                let text = editor.text();
-                let start_char =
-                    gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.start);
-                let end_char =
-                    gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.end);
-                let buffer = editor.buffer().clone();
-                buffer.begin_user_action();
-                let mut start = buffer.iter_at_offset(start_char as i32);
-                let mut end = buffer.iter_at_offset(end_char as i32);
-                buffer.delete(&mut start, &mut end);
-                if !replacement.is_empty() {
-                    let mut at = buffer.iter_at_offset(start_char as i32);
-                    buffer.insert(&mut at, &replacement);
-                }
-                buffer.end_user_action();
+                crate::search::apply_utf16_edit(editor.buffer(), range, &replacement);
             }
             self.refresh_after_document_change();
         } else {

@@ -146,6 +146,20 @@ impl EditorSearch {
     }
 }
 
+/// Replaces a UTF-16 range of `buffer` as one user action, so it undoes in
+/// one step.
+pub fn apply_utf16_edit(buffer: &sourceview5::Buffer, range: std::ops::Range<usize>, replacement: &str) {
+    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let start_char = gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.start) as i32;
+    let end_char = gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.end) as i32;
+    buffer.begin_user_action();
+    buffer.delete(&mut buffer.iter_at_offset(start_char), &mut buffer.iter_at_offset(end_char));
+    if !replacement.is_empty() {
+        buffer.insert(&mut buffer.iter_at_offset(start_char), replacement);
+    }
+    buffer.end_user_action();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

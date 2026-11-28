@@ -1,0 +1,118 @@
+//! Project-wide Replace all: closed files are rewritten on disk through the
+//! safe transform path, an open file with unsaved changes that is not the
+//! active editor is never written (and is reported), and the active file
+//! comes back as one editor edit that undoes in one step.
+
+use document_session_core::DocumentMutation;
+use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
+use project_core::search::SearchOptions;
+use std::path::PathBuf;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn activate(model: &mut WorkspaceModel, url: &PathBuf) {
+    let (tx, rx) = channel();
+    model.activate_document(url.clone(), tx);
+    match rx.recv_timeout(Duration::from_secs(10)).expect("activation reported back") {
+        WorkspaceMessage::ActivateFinished { generation, root, result } => {
+            assert!(model.finish_activate(generation, root, result).is_some());
+        }
+        other => panic!("expected ActivateFinished, got {other:?}"),
+    }
+}
+
+/// `active.tex` is the editor, `dirty.tex` is open with an unsaved draft,
+/// `closed.tex` is not open.
+fn project(tag: &str) -> (WorkspaceModel, TempDir, PathBuf, PathBuf, PathBuf) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pitex-replace-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let [active, dirty, closed] = ["active", "dirty", "closed"].map(|name| dir.join(format!("{name}.tex")));
+    std::fs::write(&active, "é cat\nkeep\ncat end\n").unwrap();
+    std::fs::write(&dirty, "cat on disk\n").unwrap();
+    std::fs::write(&closed, "a cat, a concat\n").unwrap();
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.clone());
+    model.project_files = vec![active.clone(), dirty.clone(), closed.clone()];
+    activate(&mut model, &dirty);
+    let session = model.registered_sessions[0].clone();
+    session.apply(DocumentMutation::ReplaceText("cat draft\n".into()), 0).unwrap();
+    activate(&mut model, &active);
+    (model, TempDir(dir), active, dirty, closed)
+}
+
+fn cat() -> SearchOptions {
+    SearchOptions { query: "cat".into(), whole_word: true, ..Default::default() }
+}
+
+#[test]
+fn search_reads_live_text_of_open_documents() {
+    let (model, _dir, active, dirty, closed) = project("search");
+    let results = WorkspaceModel::search_project_files(model.project_search_inputs(), &cat()).unwrap();
+    let lines: Vec<_> = results
+        .iter()
+        .map(|(url, matches)| (url.clone(), matches.iter().map(|m| (m.line, m.preview.clone())).collect::<Vec<_>>()))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            (active, vec![(1, "é cat".to_string()), (3, "cat end".to_string())]),
+            (dirty, vec![(1, "cat draft".to_string())]),
+            (closed, vec![(1, "a cat, a concat".to_string())]),
+        ]
+    );
+    let invalid = SearchOptions { query: "(".into(), regex: true, ..Default::default() };
+    assert!(WorkspaceModel::search_project_files(model.project_search_inputs(), &invalid).is_err());
+}
+
+#[test]
+fn replace_all_writes_closed_files_skips_unsaved_ones_and_edits_the_active_one() {
+    let (mut model, _dir, active, dirty, closed) = project("replace");
+    let files = vec![active.clone(), dirty.clone(), closed.clone()];
+    let done = model.replace_in_project(&files, &cat(), "dog").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&closed).unwrap(), "a dog, a concat\n");
+    assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "cat on disk\n", "unsaved file was written");
+    assert_eq!(done.skipped, vec![dirty.clone()]);
+    let draft = model.registered_sessions.iter().find(|s| s.path().raw_value() == "dirty.tex").unwrap();
+    assert_eq!(draft.snapshot().text, "cat draft\n", "unsaved draft was replaced");
+
+    // The active file is untouched on disk; its edit is the span between
+    // the first and last change, in UTF-16 units.
+    assert_eq!(std::fs::read_to_string(&active).unwrap(), "é cat\nkeep\ncat end\n");
+    assert_eq!(done.active_edit, Some((2..14, "dog\nkeep\ndog".to_string())));
+    assert_eq!((done.files, done.matches), (2, 3));
+}
+
+#[test]
+#[ignore = "requires GTK display; run alone"]
+fn active_file_replacement_is_one_undoable_buffer_edit() {
+    use gtk4::prelude::*;
+    gtk4::init().unwrap();
+    let (mut model, _dir, active, _, _) = project("undo");
+    let original = model.document_snapshot.as_ref().unwrap().text.clone();
+    let buffer = sourceview5::Buffer::new(None);
+    buffer.begin_irreversible_action();
+    buffer.set_text(&original);
+    buffer.end_irreversible_action();
+    assert!(!buffer.can_undo());
+    let done = model.replace_in_project(&[active], &cat(), "dog").unwrap();
+    let (range, replacement) = done.active_edit.unwrap();
+    pitex_shell::search::apply_utf16_edit(&buffer, range, &replacement);
+    let text = |b: &sourceview5::Buffer| b.text(&b.start_iter(), &b.end_iter(), true).to_string();
+    assert_eq!(text(&buffer), "é dog\nkeep\ndog end\n");
+    assert!(buffer.can_undo());
+    buffer.undo();
+    assert_eq!(text(&buffer), original);
+}
