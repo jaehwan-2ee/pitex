@@ -343,6 +343,8 @@
 "settings.general.note" = "Los ajustes de Pitex Agent no se incluyen en la copia.";
 "settings.general.exported" = "Ajustes exportados.";
 "settings.general.imported" = "%@ ajustes importados \U2014 reinicia Pitex para aplicarlos todos.";
+"settings.error.not_saved" = "No se pudo guardar este ajuste; se mantiene el valor anterior.";
+"settings.error.unreadable" = "No se pudieron leer los ajustes guardados. Se dejan intactos y los cambios aqu\U00ED no se guardar\U00E1n hasta que importes ajustes v\U00E1lidos.";
 "settings.compile.presets" = "Preajustes";
 "settings.compile.commands" = "Comandos";
 "settings.compile.build_command" = "Comando de compilación";

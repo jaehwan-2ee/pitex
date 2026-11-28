@@ -5983,7 +5983,6 @@ mod open_bounds {
     #[test]
     fn folder_walk_caps_are_declared_once() {
         let limits = FOLDER_SCAN_LIMITS_SWIFT;
-        let app = include_str!("../../../../Mac/Sources/AppShell/PitexApp.swift");
         for name in [
             "maxScanEntries",
             "maxScanDirectories",
@@ -5992,14 +5991,6 @@ mod open_bounds {
         ] {
             let needle = format!("static let {name} = ");
             assert_eq!(limits.matches(&needle).count(), 1, "{name}");
-            let duplicated = app
-                .split(&needle)
-                .nth(1)
-                .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
-            assert!(
-                !duplicated,
-                "{name} must stay a FolderScanLimits literal, not a second number in PitexApp"
-            );
         }
         assert_eq!(MAX_SCAN_ENTRIES, 50_000);
         assert_eq!(MAX_SCAN_DIRECTORIES, 2_000);

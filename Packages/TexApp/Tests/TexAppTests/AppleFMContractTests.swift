@@ -164,33 +164,12 @@ final class AppleFMContractTests: XCTestCase {
         XCTAssertTrue(epoch.isCurrent(replacement))
         XCTAssertFalse(epoch.isCurrent(live))
         XCTAssertEqual(deltaText(in: events(late, acceptedBy: epoch, token: replacement)), "lo")
-
-        let coordinator = try source("Mac/Sources/Features/AgentCoordinator.swift")
-        XCTAssertTrue(coordinator.contains("guard let self, self.processEpoch.isCurrent(token) else { return }"))
-        XCTAssertTrue(coordinator.contains("for await event in session.events"))
-        XCTAssertTrue(coordinator.contains("connect(session)"))
-        XCTAssertTrue(coordinator.contains("isRunning = false"))
-        XCTAssertTrue(coordinator.contains("process?.terminate()"))
     }
 
-    func testPickerSourcesGateAppleFMToTheMacApp() throws {
-        let settings = try source("Mac/Sources/Features/SettingsView.swift")
-        XCTAssertTrue(settings.contains("case appleFM = \"apple-fm\""))
-        XCTAssertTrue(settings.contains("settings.ai.backend_apple_fm"))
-        XCTAssertTrue(settings.contains("case .pi, .claude, .agy, .appleFM: true"))
-        XCTAssertTrue(settings.contains("AppleFMRuntime.availability()"))
-        XCTAssertTrue(settings.contains("ForEach(ShippedAgentProvider.selectableCases"))
-        let coordinator = try source("Mac/Sources/Features/AgentCoordinator.swift")
-        XCTAssertTrue(coordinator.contains("spawnAppleFM"))
+    /// The GTK shell shows the same sentence when a Mac-only preference is opened.
+    func testLinuxShellSharesTheAppleFMUnavailableMessage() throws {
         let rust = try source("Linux/crates/pitex-shell/src/settings.rs")
-        XCTAssertTrue(rust.contains("OnDevice"))
-        XCTAssertTrue(rust.contains("visible_agent_providers"))
-        XCTAssertFalse(rust.contains("fn selectable_providers"))
         XCTAssertTrue(rust.contains(AppleFMHost.unavailableMessage))
-        let panes = try source("Linux/crates/pitex-shell/src/panes.rs")
-        XCTAssertTrue(panes.contains("visible_agent_providers"))
-        XCTAssertFalse(panes.contains("selectable_providers"))
-        XCTAssertFalse(panes.contains("DropDown::from_strings(&label_refs)") && panes.contains("AGENT_PROVIDER_CHOICES\n        .iter()\n        .map(|choice| tr(lang, choice.label_key))"))
     }
 
     private func events(

@@ -121,12 +121,18 @@ jobs:
           done
           # W2 post-bundle: no helper links glib/gobject/gio/intl/pcre, and
           # every non-system dep is @loader_path-local.
+          # A missing or failing otool must fail the audit, not pass it.
+          command -v otool >/dev/null || { echo "otool not found" >&2; exit 1; }
           find "$APP/Contents/Helpers" -type f | while read -r bin; do
-            otool -L "$bin" 2>/dev/null | grep -qE 'glib|gobject|gio|intl|pcre' \
-              && { echo "forbidden lib in $bin" >&2; exit 1; } || true
-            otool -L "$bin" 2>/dev/null | awk 'NR>1{print $1}' \
-              | grep -vE '^/usr/lib|^/System|@loader_path' \
-              | grep -q . && { echo "non-loader_path dep in $bin" >&2; exit 1; } || true
+            file -b "$bin" | grep -q '^Mach-O' || continue
+            deps=$(otool -L "$bin") || { echo "otool -L failed on $bin" >&2; exit 1; }
+            if printf '%s\n' "$deps" | grep -qE 'glib|gobject|gio|intl|pcre'; then
+              echo "forbidden lib in $bin" >&2; exit 1
+            fi
+            if printf '%s\n' "$deps" | awk 'NR>1{print $1}' \
+              | grep -vE '^/usr/lib|^/System|@loader_path' | grep -q .; then
+              echo "non-loader_path dep in $bin" >&2; exit 1
+            fi
           done
           # Helper payload NAME sets (not a count — the CI build has no
           # glib/intl/pcre2). bin: the two helpers; lib: one dylib each.

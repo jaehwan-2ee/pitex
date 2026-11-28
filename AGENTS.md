@@ -18,15 +18,13 @@ Run from the repository root unless noted. CI uses rustup **stable** for `Linux/
 # Build and test the Ubuntu 24.04 workspace (CI rust job).
 cargo build --workspace --manifest-path Linux/Cargo.toml
 cargo test --workspace --manifest-path Linux/Cargo.toml
-
-# Static Linux gate. Does not run cargo test. Requires Node >= 24.
-node Tools/verify-linux.mjs --skeleton
 ```
 
 The CI `gates` job is the repository lint. It does not run `cargo fmt` or `cargo clippy`.
 
 ```sh
 node Tools/verify-target-dag.mjs
+node Tools/check-mac-source-invariants.mjs
 node Tools/verify-rust-dag.mjs
 node Tools/validate-xcodeproj.mjs
 node Tools/check-markdown-preview.mjs
