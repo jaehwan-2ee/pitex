@@ -1,7 +1,7 @@
 //! Port of `Packages/TexCore/Tests/TexCoreTests/ProjectSearchTests.swift` —
 //! keep both suites aligned.
 
-use project_core::search::{replace_all, search, SearchOptions};
+use project_core::search::{changed_span, replace_all, search, SearchOptions};
 
 fn opts(query: &str) -> SearchOptions {
     SearchOptions { query: query.into(), case_sensitive: false, whole_word: false, regex: false }
@@ -125,4 +125,17 @@ fn replace_honours_case_and_whole_word() {
 fn empty_query_finds_nothing() {
     assert!(ranges("abc", &opts("")).is_empty());
     assert_eq!(replace_all("abc", &opts(""), "x").unwrap(), ("abc".to_string(), 0));
+}
+
+#[test]
+fn changed_span_is_the_smallest_utf16_edit() {
+    assert_eq!(
+        changed_span("é cat\nkeep\ncat end\n", "é dog\nkeep\ndog end\n"),
+        (2..14, "dog\nkeep\ndog".to_string())
+    );
+    assert_eq!(changed_span("abc", "abc"), (3..3, String::new()));
+    assert_eq!(changed_span("ab", "aXb"), (1..1, "X".to_string()));
+    assert_eq!(changed_span("aa", "aaa"), (2..2, "a".to_string()));
+    assert_eq!(changed_span("😀a😀", "😀b😀"), (2..3, "b".to_string()));
+    assert_eq!(changed_span("e\u{301}", "\u{e9}"), (0..2, "\u{e9}".to_string()));
 }

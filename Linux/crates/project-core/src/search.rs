@@ -108,3 +108,26 @@ pub fn replace_all(
     out.push_str(&text[last..]);
     Ok((out, count))
 }
+
+/// The smallest UTF-16 range of `old` (and its replacement) that turns it
+/// into `new`, so an editor edit leaves the caret and folds outside it alone.
+pub fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
+    let prefix = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, a), b)| a != b)
+        .map(|((i, _), _)| i)
+        .unwrap_or(old.len().min(new.len()));
+    let suffix: usize = old[prefix..]
+        .chars()
+        .rev()
+        .zip(new[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    let start = old[..prefix].encode_utf16().count();
+    (
+        start..start + old[prefix..old.len() - suffix].encode_utf16().count(),
+        new[prefix..new.len() - suffix].to_string(),
+    )
+}

@@ -3409,7 +3409,7 @@ impl WorkspaceModel {
                 let Some(text) = self.live_text(url) else { continue };
                 let (new_text, count) = project_core::search::replace_all(&text, options, replacement)?;
                 if count > 0 {
-                    done.active_edit = Some(changed_span(&text, &new_text));
+                    done.active_edit = Some(project_core::search::changed_span(&text, &new_text));
                     done.files += 1;
                     done.matches += count;
                 }
@@ -6133,29 +6133,6 @@ fn take_number(it: &mut std::iter::Peekable<std::str::Chars>) -> u64 {
         it.next();
     }
     n
-}
-
-/// The smallest UTF-16 range of `old` (and its replacement) that turns it
-/// into `new`, so an editor edit leaves the caret and folds outside it alone.
-fn changed_span(old: &str, new: &str) -> (std::ops::Range<usize>, String) {
-    let prefix = old
-        .char_indices()
-        .zip(new.chars())
-        .find(|((_, a), b)| a != b)
-        .map(|((i, _), _)| i)
-        .unwrap_or(old.len().min(new.len()));
-    let suffix: usize = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    let start = utf16_len(&old[..prefix]);
-    (
-        start..start + utf16_len(&old[prefix..old.len() - suffix]),
-        new[prefix..new.len() - suffix].to_string(),
-    )
 }
 
 pub fn utf16_len(text: &str) -> usize {

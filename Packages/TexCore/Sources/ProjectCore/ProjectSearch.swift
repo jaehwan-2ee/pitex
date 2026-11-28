@@ -72,6 +72,25 @@ public enum ProjectSearch {
         return (output as String, count)
     }
 
+    /// The smallest UTF-16 range of `old` (and its replacement) that turns it
+    /// into `new`, so an editor edit leaves the caret and folds outside it alone.
+    /// Compares scalars, not `Character`s, which treat canonically equivalent
+    /// spellings of different UTF-16 length as equal.
+    public static func changedSpan(_ old: String, _ new: String) -> (range: Range<Int>, replacement: String) {
+        let o = Array(old.unicodeScalars), n = Array(new.unicodeScalars)
+        var prefix = 0
+        while prefix < o.count, prefix < n.count, o[prefix] == n[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < o.count - prefix, suffix < n.count - prefix, o[o.count - 1 - suffix] == n[n.count - 1 - suffix] {
+            suffix += 1
+        }
+        func utf16(_ scalars: ArraySlice<Unicode.Scalar>) -> Int { scalars.reduce(0) { $0 + UTF16.width($1) } }
+        let start = utf16(o[..<prefix])
+        var replacement = String.UnicodeScalarView()
+        replacement.append(contentsOf: n[prefix..<(n.count - suffix)])
+        return (start..<(start + utf16(o[prefix..<(o.count - suffix)])), String(replacement))
+    }
+
     /// `nil` for an empty query, which finds nothing.
     private static func compile(_ options: SearchOptions) throws -> NSRegularExpression? {
         guard !options.query.isEmpty else { return nil }

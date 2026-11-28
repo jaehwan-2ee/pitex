@@ -124,4 +124,17 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(unchanged.text, "abc")
         XCTAssertEqual(unchanged.count, 0)
     }
+
+    func testChangedSpanIsTheSmallestUTF16Edit() {
+        func span(_ old: String, _ new: String) -> [String] {
+            let result = ProjectSearch.changedSpan(old, new)
+            return ["\(result.range.lowerBound)..<\(result.range.upperBound)", result.replacement]
+        }
+        XCTAssertEqual(span("é cat\nkeep\ncat end\n", "é dog\nkeep\ndog end\n"), ["2..<14", "dog\nkeep\ndog"])
+        XCTAssertEqual(span("abc", "abc"), ["3..<3", ""])
+        XCTAssertEqual(span("ab", "aXb"), ["1..<1", "X"])
+        XCTAssertEqual(span("aa", "aaa"), ["2..<2", "a"])
+        XCTAssertEqual(span("😀a😀", "😀b😀"), ["2..<3", "b"])
+        XCTAssertEqual(span("e\u{301}", "\u{e9}"), ["0..<2", "\u{e9}"])
+    }
 }
