@@ -787,7 +787,7 @@ final class MinimapOverlayView: NSView {
         let glyphs = NSRange(location: 0, length: layout.numberOfGlyphs)
         var lastPixel = -1
         let pixelsPerPoint = window?.backingScaleFactor ?? 2
-        layout.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, range, _ in
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, used, _, range, _ in
             guard used.height > 0 else { return } // collapsed rows
             // Many document rows land on the same minimap pixel. Sample once
             // per pixel instead of resolving glyph bounds thousands of times.
@@ -800,7 +800,14 @@ final class MinimapOverlayView: NSView {
             let last = text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, options: .backwards, range: characters)
             let content = NSRange(location: first.location, length: NSMaxRange(last) - first.location)
             let contentGlyphs = layout.glyphRange(forCharacterRange: content, actualCharacterRange: nil)
-            let rect = layout.boundingRect(forGlyphRange: contentGlyphs, in: container)
+            // boundingRect(forGlyphRange:) costs ~50 µs per row right after
+            // an edit; the row's extent within its own fragment is enough.
+            let end = NSMaxRange(contentGlyphs)
+            let minX = fragment.minX + layout.location(forGlyphAt: contentGlyphs.location).x
+            let maxX = end < NSMaxRange(range)
+                ? fragment.minX + layout.location(forGlyphAt: end).x
+                : used.maxX - container.lineFragmentPadding
+            let rect = NSRect(x: minX, y: fragment.minY, width: maxX - minX, height: fragment.height)
             let color = storage.attribute(.foregroundColor, at: first.location, effectiveRange: nil) as? NSColor
                 ?? AppearanceSettings.shared.color(for: .bodyText)
             color.withAlphaComponent(0.85).setFill()
