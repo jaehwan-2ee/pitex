@@ -20,6 +20,8 @@ final class SymbolsPaletteSourceTests: XCTestCase {
         let start = try XCTUnwrap(app.range(of: "@discardableResult func insertAtCaret(_ text: String) -> Bool {"))
         let body = String(app[start.upperBound...].prefix(500))
         XCTAssertTrue(body.contains("gitDiff == nil"))
+        // closeDocument clears activeDocumentURL while environment still holds the closing tab's editor.
+        XCTAssertTrue(body.contains("activeDocumentURL != nil"))
         XCTAssertTrue(body.contains("textView.isEditable, !textView.hasMarkedText()"))
         XCTAssertTrue(body.contains("textView.shouldChangeText(in: range, replacementString: text)"))
         XCTAssertTrue(body.contains("textView.didChangeText()"))
