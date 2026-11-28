@@ -821,11 +821,11 @@ type BibliographyCacheKey = (
 /// basename. The existing language parser excludes comments/verbatim examples.
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
-    /// `active_text`), so a long-lived resolver can keep unchanged ones.
+    /// `open_texts`), so a long-lived resolver can keep unchanged ones.
     snapshots: HashMap<PathBuf, (Option<FileStamp>, LanguageFileSnapshot)>,
-    /// Unsaved text of the active document, so freshly typed root directives
-    /// resolve before the session is persisted.
-    pub active_text: Option<(PathBuf, String)>,
+    /// Unsaved text of open documents by canonical path, so freshly typed
+    /// directives resolve before the session is persisted.
+    pub open_texts: HashMap<PathBuf, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -853,7 +853,7 @@ impl TeXProjectResolver {
     pub fn new() -> Self {
         Self {
             snapshots: HashMap::new(),
-            active_text: None,
+            open_texts: HashMap::new(),
         }
     }
 
@@ -878,13 +878,9 @@ impl TeXProjectResolver {
         if self.snapshots.contains_key(&file) {
             return self.snapshots.get(&file).map(|(_, s)| s);
         }
-        let active = self
-            .active_text
-            .as_ref()
-            .filter(|(u, _)| Self::canonical(u) == file)
-            .map(|(_, t)| t.clone());
-        let stamp = if active.is_some() { None } else { file_stamp(&file) };
-        let text = active.or_else(|| read_text_capped(&file))?;
+        let open = self.open_texts.get(&file).cloned();
+        let stamp = if open.is_some() { None } else { file_stamp(&file) };
+        let text = open.or_else(|| read_text_capped(&file))?;
         let parsed = LanguageFileSnapshot::new(
             &index_source_id(&file),
             0,
@@ -897,14 +893,13 @@ impl TeXProjectResolver {
     }
 
     /// Keeps the disk parses whose file stamp is unchanged and installs
-    /// `active_text`, which always re-parses — a debounced refresh re-reads
+    /// `open_texts`, which always re-parse — a debounced refresh re-reads
     /// only the files that changed.
-    fn reuse_unchanged(&mut self, active_text: Option<(PathBuf, String)>) {
-        let active = active_text.as_ref().map(|(url, _)| Self::canonical(url));
+    fn reuse_unchanged(&mut self, open_texts: HashMap<PathBuf, String>) {
         self.snapshots.retain(|file, (stamp, _)| {
-            stamp.is_some() && Some(&*file) != active.as_ref() && *stamp == file_stamp(file)
+            stamp.is_some() && !open_texts.contains_key(file) && *stamp == file_stamp(file)
         });
-        self.active_text = active_text;
+        self.open_texts = open_texts;
     }
 
     /// `captures` — every regex group-1 match, whitespace-trimmed.
@@ -979,7 +974,7 @@ impl TeXProjectResolver {
     /// against the main document's directory first, then the including
     /// file's. Only existing files are returned, canonicalized.
     fn direct_links(&mut self, file: &Path, base: &Path, graphics_paths: Option<&[String]>) -> Vec<PathBuf> {
-        let Some(parsed) = self.snapshot(file).cloned() else {
+        let Some(parsed) = self.snapshot(file) else {
             return Vec::new();
         };
         let mut links: Vec<(String, &'static str)> = parsed
@@ -989,14 +984,16 @@ impl TeXProjectResolver {
             .collect();
         // Remove lexer-recognized comments before scanning the resource
         // commands not yet represented by LanguageFileSnapshot.includes.
-        let mut source = parsed.source.clone();
-        for token in parsed.tokens.iter().rev() {
+        let mut source = String::with_capacity(parsed.source.len());
+        let mut kept = 0;
+        for token in &parsed.tokens {
             if matches!(token.kind, LanguageTokenKind::Comment(_)) {
                 let start = token.range.utf8_offset.max(0) as usize;
-                let end = start + token.range.utf8_length.max(0) as usize;
-                source.replace_range(start..end, "");
+                source.push_str(&parsed.source[kept..start]);
+                kept = start + token.range.utf8_length.max(0) as usize;
             }
         }
+        source.push_str(&parsed.source[kept..]);
         links.extend(
             Self::captures(r"\\subfile\s*\{([^}]+)\}", &source)
                 .into_iter()
@@ -1016,21 +1013,7 @@ impl TeXProjectResolver {
         );
         let mut targets = Vec::new();
         for (name, ext) in links {
-            let path = if Path::new(&name).extension().is_none() {
-                format!("{name}.{ext}")
-            } else {
-                name
-            };
-            // TeX resolves nested \input paths from the main document's
-            // working directory. subfiles can additionally use local paths.
-            let candidates = [
-                base.join(&path),
-                file.parent()
-                    .map(|p| p.join(&path))
-                    .unwrap_or_default(),
-            ];
-            if let Some(target) = candidates.iter().find(|c| is_readable_file(c)) {
-                let target = Self::canonical(target);
+            if let Some(target) = Self::link_target(file, base, &name, ext) {
                 if !targets.contains(&target) {
                     targets.push(target);
                 }
@@ -1053,6 +1036,17 @@ impl TeXProjectResolver {
             }
         }
         targets
+    }
+
+    /// The canonical file `name` in `file` names (`.ext` added when it has
+    /// none). TeX resolves nested \input paths from the main document's
+    /// working directory `base`; subfiles can additionally use local paths.
+    fn link_target(file: &Path, base: &Path, name: &str, ext: &str) -> Option<PathBuf> {
+        let path = if Path::new(name).extension().is_none() { format!("{name}.{ext}") } else { name.to_string() };
+        [base.join(&path), file.parent().map(|p| p.join(&path)).unwrap_or_default()]
+            .iter()
+            .find(|c| is_readable_file(c))
+            .map(|c| Self::canonical(c))
     }
 
     fn graphic_paths(source: &str) -> Vec<String> {
@@ -1101,8 +1095,14 @@ impl TeXProjectResolver {
     }
 
     pub fn bibliography_files(&mut self, main: Option<&Path>, files: &[PathBuf]) -> Vec<PathBuf> {
-        let mut linked: Vec<_> = main.map(|m| self.dependencies(m)).unwrap_or_default().into_iter()
-            .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("bib")).unwrap_or(false)).collect();
+        let dependencies = main.map(|m| self.dependencies(m)).unwrap_or_default();
+        Self::linked_bibliography(main, &dependencies, files)
+    }
+
+    /// The .bib files among `main`'s `dependencies`, else those beside it.
+    fn linked_bibliography(main: Option<&Path>, dependencies: &HashSet<PathBuf>, files: &[PathBuf]) -> Vec<PathBuf> {
+        let mut linked: Vec<_> = dependencies.iter()
+            .filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("bib")).unwrap_or(false)).cloned().collect();
         if !linked.is_empty() { linked.sort(); return linked; }
         files.iter().filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("bib")).unwrap_or(false)
             && main.map(|m| m.parent() == p.parent()).unwrap_or(true)).cloned().collect()
@@ -1302,14 +1302,11 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 
 /// `ProjectLanguageIndex` source ID: '/'-separated with empty segments
 /// collapsed, the spelling the index itself gives a joined include target.
+/// Always rooted (`/C:/…` on Windows), so the index takes an ID used as an
+/// include target as absolute.
 fn index_source_id(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let joined = raw.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
-    if raw.starts_with('/') {
-        format!("/{joined}")
-    } else {
-        joined
-    }
+    format!("/{}", raw.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/"))
 }
 
 // ─── WorkspaceModel ─────────────────────────────────────────────────────────
@@ -1864,6 +1861,8 @@ impl WorkspaceModel {
     pub fn activate_document(&mut self, url: PathBuf, sink: Sender<WorkspaceMessage>) {
         self.activation_generation += 1;
         self.activating = None;
+        // A jump belongs to the activation that parked it, never to a later one.
+        self.pending_jump = None;
         if self.active_document_url.as_ref() == Some(&url) {
             return;
         }
@@ -2829,19 +2828,30 @@ impl WorkspaceModel {
         self.cached_word_count = self.document_snapshot.as_ref().map_or(0, |s| {
             s.text.split(|c| c == ' ' || c == '\n' || c == '\t').filter(|w| !w.is_empty()).count()
         });
-        let active_text = self
-            .active_document_url
-            .clone()
-            .zip(self.document_snapshot.as_ref().map(|s| s.text.clone()));
-        self.project_resolver.reuse_unchanged(active_text);
-        self.refresh_language_index();
+        // Every unsaved buffer stands in for its file; a clean one matches the disk.
+        let mut open_texts: HashMap<PathBuf, String> = HashMap::new();
+        if let Some(root) = &self.project_url {
+            for snapshot in self.registered_sessions.iter().map(|s| s.snapshot()) {
+                if snapshot.save_state != DocumentSaveState::Clean {
+                    open_texts.insert(standardize(root.join(snapshot.path.raw_value())), snapshot.text);
+                }
+            }
+        }
+        if let (Some(url), Some(snapshot)) = (&self.active_document_url, &self.document_snapshot) {
+            open_texts.insert(standardize(url.clone()), snapshot.text.clone());
+        }
+        self.project_resolver.reuse_unchanged(open_texts);
+        // One dependency walk feeds both the index and the bibliography.
+        let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize);
+        let dependencies = main.as_deref().map(|m| self.project_resolver.dependencies(m)).unwrap_or_default();
+        self.refresh_language_index(&dependencies);
         if let Some(items) = bib {
             self.bibliography_items = items;
             // Worker results may predate a disk edit. Establish the metadata
             // key on the next read rather than caching old items under it.
             self.bibliography_cache_key = None;
         } else {
-            self.refresh_bibliography();
+            self.refresh_bibliography(main.as_deref(), &dependencies);
         }
         self.refresh_todos();
         self.citation_keys = self
@@ -2870,33 +2880,37 @@ impl WorkspaceModel {
     }
 
     /// Outline, labels and static issues from the project index: the build
-    /// target with its .tex and .bib dependencies, the active buffer standing
-    /// in for its file. An active file the target does not reach is indexed
-    /// alone.
-    fn refresh_language_index(&mut self) {
+    /// target with its .tex and .bib `dependencies`, open buffers standing
+    /// in for their files. An active file the target does not reach is
+    /// indexed alone.
+    fn refresh_language_index(&mut self, dependencies: &HashSet<PathBuf>) {
         self.outline_items.clear();
         self.label_items.clear();
         self.static_issues.clear();
         let Some(active) = self.active_document_url.clone().map(standardize) else { return };
-        let target = self.build_source_url().map(standardize);
-        let mut files = target
-            .as_ref()
-            .map(|target| self.project_resolver.dependencies(target))
-            .unwrap_or_default();
-        let root = match target {
-            Some(target) if files.contains(&active) => target,
-            _ => {
-                files = HashSet::from([active.clone()]);
-                active
-            }
+        let (root, files, alone) = match self.build_source_url().map(standardize) {
+            Some(target) if dependencies.contains(&active) => (target, dependencies.clone(), false),
+            _ => (active.clone(), HashSet::from([active]), true),
         };
+        let base = root.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut paths = HashMap::new();
         let mut snapshots = Vec::new();
         for file in files {
-            if let Some(snapshot) = self.project_resolver.snapshot(&file) {
-                paths.insert(snapshot.source_id().to_string(), file);
-                snapshots.push(snapshot.clone());
+            let Some(mut snapshot) = self.project_resolver.snapshot(&file).cloned() else { continue };
+            // The index joins targets as written; name the file each one
+            // resolves to, which a symlink or a case variant would miss.
+            for include in &mut snapshot.includes {
+                if let Some(target) = TeXProjectResolver::link_target(&file, &base, &include.target, "tex") {
+                    include.target = index_source_id(&target);
+                }
             }
+            for resource in &mut snapshot.bibliography_resources {
+                if let Some(target) = TeXProjectResolver::link_target(&file, &base, resource, "bib") {
+                    *resource = index_source_id(&target);
+                }
+            }
+            paths.insert(snapshot.source_id().to_string(), file);
+            snapshots.push(snapshot);
         }
         let Ok(index) = ProjectLanguageIndex::new(snapshots) else { return };
         let newlines: HashMap<&str, Vec<usize>> = index
@@ -2953,6 +2967,8 @@ impl WorkspaceModel {
         };
         for diagnostic in index.diagnostics() {
             match diagnostic {
+                // Alone, the file's keys may be defined anywhere in its project.
+                LanguageDiagnostic::MissingLabel { .. } | LanguageDiagnostic::MissingCitation { .. } if alone => {}
                 LanguageDiagnostic::DuplicateLabel { key, definitions } => self.static_issues.extend(
                     definitions.iter().map(|d| warning("issues.duplicate_label", &key, Some(d))),
                 ),
@@ -2982,12 +2998,24 @@ impl WorkspaceModel {
         self.build_issues.iter().chain(&self.static_issues)
     }
 
+    /// The file an issue opens: its path under the project root.
+    pub fn issue_url(&self, issue: &BuildIssueRecord) -> Option<PathBuf> {
+        let file = issue.file.as_ref()?;
+        Some(self.project_url.as_ref().map_or_else(|| PathBuf::from(file), |root| root.join(file)))
+    }
+
     /// Next/Previous Issue from `caret` (1-based line, char column) in the
     /// active document: the nearest clickable issue after (before) it there;
     /// past that document's last (first) issue in list order, the clickable
     /// issue that follows (precedes) it, wrapping around the list.
     pub fn step_issue(&self, caret: (i64, i64), forward: bool) -> Option<BuildIssueRecord> {
-        let issues: Vec<&BuildIssueRecord> = self.issues().filter(|i| i.is_clickable()).collect();
+        let active_url = self.active_document_url.clone().map(standardize);
+        // An issue in a file that cannot be activated would hold the walk there.
+        let openable = |url: PathBuf| self.project_files.contains(&url) || Some(standardize(url)) == active_url;
+        let issues: Vec<&BuildIssueRecord> = self
+            .issues()
+            .filter(|i| i.is_clickable() && self.issue_url(i).is_some_and(openable))
+            .collect();
         if issues.is_empty() {
             return None;
         }
@@ -3010,9 +3038,8 @@ impl WorkspaceModel {
         Some(issues[index].clone())
     }
 
-    fn refresh_bibliography(&mut self) {
-        let main = self.build_source_url().or_else(|| self.active_document_url.clone());
-        let files = self.project_resolver.bibliography_files(main.as_deref(), &self.project_files);
+    fn refresh_bibliography(&mut self, main: Option<&Path>, dependencies: &HashSet<PathBuf>) {
+        let files = TeXProjectResolver::linked_bibliography(main, dependencies, &self.project_files);
         let project = self.project_resolver.document_project(self.active_document_url.as_deref(), self.automatic_build_target.as_deref(),
                                                              self.project_url.as_deref(), &self.project_files);
         if self.document_project != project {
@@ -3265,8 +3292,10 @@ impl WorkspaceModel {
                 cb(line.max(1), column);
             }
         } else {
-            self.pending_jump = Some((line.max(1), column));
             self.activate_document(url, sink);
+            if self.activating.is_some() {
+                self.pending_jump = Some((line.max(1), column));
+            }
         }
     }
 
@@ -4021,21 +4050,12 @@ impl WorkspaceModel {
                     sort_files(&mut self.project_files);
                     self.files_revision += 1;
                 }
-                let already_active = self
-                    .active_document_url
-                    .as_ref()
-                    .map(|a| standardize(a.clone()) == resolved)
-                    .unwrap_or(false);
-                if !already_active {
-                    // The jump lands in apply_activate once the doc is active.
-                    self.pending_jump = Some((
-                        m.source.line.max(1) as usize,
-                        m.source.column.max(0) as usize,
-                    ));
-                    self.activate_document(file_url, sink);
-                } else if let Some(cb) = &mut self.on_jump_to {
-                    cb(m.source.line.max(1) as usize, m.source.column.max(0) as usize);
-                }
+                self.activate_document_at_line(
+                    file_url,
+                    m.source.line.max(1) as usize,
+                    m.source.column.max(0) as usize,
+                    sink,
+                );
             }
             Err(e) => {
                 if e == "stale" {
@@ -4126,7 +4146,7 @@ impl WorkspaceModel {
     ) -> (Result<Option<PathBuf>, ResolutionError>, project_feature::DocumentProject) {
         let mut resolver = TeXProjectResolver::new();
         if let (Some(url), Some(text)) = (active_url, active_text) {
-            resolver.active_text = Some((url.to_path_buf(), text));
+            resolver.open_texts.insert(standardize(url.to_path_buf()), text);
         }
         let result = resolver.resolve(active_url, files, preferred);
         let project = resolver.document_project(active_url, result.as_ref().ok().and_then(|p| p.as_deref()), root, files);

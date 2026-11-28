@@ -2089,13 +2089,7 @@ impl AppState {
     }
 
     fn open_issue(&mut self, issue: &build_core::BuildIssueRecord) {
-        let (Some(file), Some(line)) = (&issue.file, issue.line) else { return };
-        let path = self
-            .model
-            .project_url
-            .as_ref()
-            .map(|root| root.join(file))
-            .unwrap_or_else(|| PathBuf::from(file));
+        let (Some(path), Some(line)) = (self.model.issue_url(issue), issue.line) else { return };
         self.open_at(path, line.max(1) as usize, issue.column.unwrap_or(0) as usize);
     }
 
@@ -5010,6 +5004,10 @@ impl AppState {
                             st.disk_pending.borrow_mut().remove(&p);
                             let confirm = st.store.confirm_overwrite();
                             st.model.process_disk_change(&p, confirm);
+                            // An unopened \input or .bib has no session to adopt the change.
+                            if WorkspaceModel::is_source_file(&p) {
+                                st.model.refresh_structure();
+                            }
                             if p == *st.model.active_document_url.as_ref().unwrap_or(&PathBuf::new()) {
                                 if let Some(editor) = &st.editor {
                                     editor.refresh_from_session();
@@ -5288,6 +5286,9 @@ impl AppState {
             WorkspaceMessage::DiskChanged(path) => {
                 let confirm = self.store.confirm_overwrite();
                 self.model.process_disk_change(&path, confirm);
+                if WorkspaceModel::is_source_file(&path) {
+                    self.model.refresh_structure();
+                }
                 self.refresh_after_document_change();
                 // External edits also move git status — refresh keeps the
                 // panel live like VSCode's filesystem watcher.
@@ -10431,6 +10432,11 @@ mod issue_navigation_tests {
         drive_until("project opens with both undefined references", || {
             let s = state.borrow();
             matches!(s.model.phase, WorkspacePhase::Ready) && s.editor.is_some() && s.model.static_issues.len() == 2
+        });
+        // An external edit to the unopened chapter reaches the outline.
+        std::fs::write(project.join("chapters/a.tex"), "\\section{A}\nSee \\ref{beta}.\n\\section{B}\n").unwrap();
+        drive_until("the watcher re-indexes the unopened chapter", || {
+            state.borrow().model.outline_items.iter().any(|item| item.title == "B")
         });
         {
             let mut s = state.borrow_mut();
