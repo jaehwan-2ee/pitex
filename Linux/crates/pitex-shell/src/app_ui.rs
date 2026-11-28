@@ -619,11 +619,11 @@ impl AppState {
         }));
         let feed = self.feed_queue.clone();
         self.model.on_terminal_feed = Some(Box::new(move |text| {
-            if let Ok(mut s) = feed.try_borrow_mut() { s.push(text); }
+            feed.borrow_mut().push(text);
         }));
         let send = self.send_queue.clone();
         self.model.on_terminal_send = Some(Box::new(move |cmd| {
-            if let Ok(mut s) = send.try_borrow_mut() { s.push(cmd); }
+            send.borrow_mut().push(cmd);
         }));
         let flag = self.snapshot_flag.clone();
         self.model.on_snapshot_changed = Some(Box::new(move |_| flag.set(true)));
@@ -1403,13 +1403,7 @@ impl AppState {
                 start.set_line_offset(0);
                 let col_text = view.buffer().text(&start, &iter, true);
                 let column = crate::model::utf16_len(col_text.as_str());
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut s) = state.try_borrow_mut() {
-                            s.sync_forward_at(line, column);
-                        }
-                    }
-                });
+                with_app_state_mut(move |s| s.sync_forward_at(line, column));
             }
         });
         editor.view().add_controller(click);
@@ -1427,21 +1421,16 @@ impl AppState {
             }
             glib::idle_add_local_once(|| {
                 SELECTION_SYNC_PENDING.with(|pending| pending.set(false));
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        let Ok(mut st) = state.try_borrow_mut() else { return };
-                        if let Some(range) =
-                            st.editor.as_ref().map(|e| e.selected_range())
-                        {
-                            st.model.editor_selection = (
-                                range.location.max(0) as usize,
-                                range.length.max(0) as usize,
-                            );
-                        }
-                        st.model.sync_selection_attachment();
-                        st.drain_side_effects();
-                        st.refresh_footer();
+                with_app_state_mut(|st| {
+                    if let Some(range) = st.editor.as_ref().map(|e| e.selected_range()) {
+                        st.model.editor_selection = (
+                            range.location.max(0) as usize,
+                            range.length.max(0) as usize,
+                        );
                     }
+                    st.model.sync_selection_attachment();
+                    st.drain_side_effects();
+                    st.refresh_footer();
                 });
             });
         });
@@ -1643,13 +1632,7 @@ impl AppState {
     /// submission), so it must not borrow it again.
     fn schedule_rehighlight(&self) {
         restart_timer(&HIGHLIGHT_SOURCE, ANALYSIS_DEBOUNCE, || {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(st) = state.try_borrow() {
-                        st.rehighlight();
-                    }
-                }
-            });
+            with_app_state_mut(|st| st.rehighlight());
         });
     }
 
@@ -1657,14 +1640,10 @@ impl AppState {
     /// typing pauses, on the same cadence as highlighting.
     fn schedule_structure_refresh(&self) {
         restart_timer(&STRUCTURE_SOURCE, ANALYSIS_DEBOUNCE, || {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        st.model.refresh_structure();
-                        st.refresh_sidebar();
-                        st.refresh_footer();
-                    }
-                }
+            with_app_state_mut(|st| {
+                st.model.refresh_structure();
+                st.refresh_sidebar();
+                st.refresh_footer();
             });
         });
     }
@@ -1810,11 +1789,7 @@ impl AppState {
             menu_state.popdown();
             let window = b.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
             compat::pick_source_file(window.as_ref(), "Open", |path| {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut s) = state.try_borrow_mut() { s.open_routed(path); }
-                    }
-                });
+                with_app_state_mut(move |s| s.open_routed(path));
             });
         });
         let menu_state = menu.clone();
@@ -1822,11 +1797,7 @@ impl AppState {
             menu_state.popdown();
             let window = b.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
             compat::pick_folder(window.as_ref(), "Open Project Folder", |path| {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut s) = state.try_borrow_mut() { s.open_routed(path); }
-                    }
-                });
+                with_app_state_mut(move |s| s.open_routed(path));
             });
         });
         vbox.append(&file_btn);
@@ -1886,21 +1857,18 @@ impl AppState {
             .as_ref()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         compat::save_file(Some(window.upcast_ref()), "Save As", name.as_deref(), |path| {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    let Ok(mut st) = state.try_borrow_mut() else { return };
-                    let save_remote = st.model.remote.is_some()
-                        && st.model.project_url.as_ref().is_some_and(|root| path.starts_with(root));
-                    if let Some(tx) = st.tx.clone() {
-                        if let Some(error) = st.model.save_as(path, tx) {
-                            st.toast(&error);
-                        } else if save_remote {
-                            let action = st.remote_save_action();
-                            st.begin_remote_save(action);
-                        }
+            with_app_state_mut(move |st| {
+                let save_remote = st.model.remote.is_some()
+                    && st.model.project_url.as_ref().is_some_and(|root| path.starts_with(root));
+                if let Some(tx) = st.tx.clone() {
+                    if let Some(error) = st.model.save_as(path, tx) {
+                        st.toast(&error);
+                    } else if save_remote {
+                        let action = st.remote_save_action();
+                        st.begin_remote_save(action);
                     }
-                    st.refresh_after_document_change();
                 }
+                st.refresh_after_document_change();
             });
         });
     }
@@ -2029,16 +1997,11 @@ impl AppState {
             };
             let states = vec![DocumentSaveState::Dirty; unsaved.len().max(1)];
             let step = close_step(&states, choice);
-            STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        match step {
-                            CloseStep::SaveThenClose => st.finish_local_close(target.clone(), true),
-                            CloseStep::Close => st.finish_local_close(target.clone(), false),
-                            CloseStep::Stay | CloseStep::Ask => {}
-                        }
-                    }
-                }
+            let target = target.clone();
+            with_app_state_mut(move |st| match step {
+                CloseStep::SaveThenClose => st.finish_local_close(target, true),
+                CloseStep::Close => st.finish_local_close(target, false),
+                CloseStep::Stay | CloseStep::Ask => {}
             });
             dialog.close();
         });
@@ -3223,37 +3186,33 @@ impl AppState {
         std::thread::spawn(move || {
             let result = crate::agent::pi_installer::authentication_script(logout);
             glib::idle_add_once(move || {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            match result {
-                                Ok(script) => {
-                                    // Shell-quote the path — `{:?}` debug
-                                    // format is NOT quoting: `$`, backticks
-                                    // and `\` stay live inside bash quotes.
-                                    #[cfg(unix)]
-                                    let command = format!(
-                                        "bash {} && exit",
-                                        crate::agent::pi_installer::shell_quote(
-                                            &script.display().to_string()
-                                        )
-                                    );
-                                    // The embedded shell (or the external
-                                    // `cmd /k` fallback) runs the .bat.
-                                    // `cmd /c` not bare `"path"`: under a
-                                    // configured PowerShell a quoted path is
-                                    // a string literal, not an invocation.
-                                    #[cfg(windows)]
-                                    let command =
-                                        format!("cmd /c \"{}\"", script.display());
-                                    st.model.console_section = ConsoleSection::Terminal;
-                                    st.model.bottom_panel_visible = true;
-                                    st.refresh_console_visibility();
-                                    st.terminal_send(&command);
-                                }
-                                Err(e) => st.toast(&e),
-                            }
+                with_app_state_mut(move |st| {
+                    match result {
+                        Ok(script) => {
+                            // Shell-quote the path — `{:?}` debug
+                            // format is NOT quoting: `$`, backticks
+                            // and `\` stay live inside bash quotes.
+                            #[cfg(unix)]
+                            let command = format!(
+                                "bash {} && exit",
+                                crate::agent::pi_installer::shell_quote(
+                                    &script.display().to_string()
+                                )
+                            );
+                            // The embedded shell (or the external
+                            // `cmd /k` fallback) runs the .bat.
+                            // `cmd /c` not bare `"path"`: under a
+                            // configured PowerShell a quoted path is
+                            // a string literal, not an invocation.
+                            #[cfg(windows)]
+                            let command =
+                                format!("cmd /c \"{}\"", script.display());
+                            st.model.console_section = ConsoleSection::Terminal;
+                            st.model.bottom_panel_visible = true;
+                            st.refresh_console_visibility();
+                            st.terminal_send(&command);
                         }
+                        Err(e) => st.toast(&e),
                     }
                 });
             });
@@ -3510,11 +3469,8 @@ impl AppState {
                 let url2 = url.clone();
                 let gesture = gtk4::GestureClick::new();
                 gesture.connect_released(move |_, _, _, _| {
-                    STATE.with(|s| {
-                        if let Some(state) = s.borrow().as_ref() {
-                            if let Ok(mut s) = state.try_borrow_mut() { s.activate_document(url2.clone()); }
-                        }
-                    });
+                    let url = url2.clone();
+                    with_app_state_mut(move |s| s.activate_document(url));
                 });
                 chip.add_controller(gesture);
                 let close = gtk4::Button::from_icon_name("window-close-symbolic");
@@ -3523,11 +3479,8 @@ impl AppState {
                 a11y(&close, "pitex.editor.tabClose", "editor.close");
                 let url3 = url.clone();
                 close.connect_clicked(move |_| {
-                    STATE.with(|s| {
-                        if let Some(state) = s.borrow().as_ref() {
-                            if let Ok(mut s) = state.try_borrow_mut() { s.close_document(url3.clone()); }
-                        }
-                    });
+                    let url = url3.clone();
+                    with_app_state_mut(move |s| s.close_document(url));
                 });
                 chip.append(&title);
                 chip.append(&close);
@@ -4196,13 +4149,9 @@ impl AppState {
             .add_css_class("destructive-action");
         dialog.connect_response(|d, response| {
             if response == gtk4::ResponseType::Accept {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            if let Some(change) = st.git_pending_discard.take() {
-                                st.git_discard(&change);
-                            }
-                        }
+                with_app_state_mut(|st| {
+                    if let Some(change) = st.git_pending_discard.take() {
+                        st.git_discard(&change);
                     }
                 });
             }
@@ -4243,13 +4192,7 @@ impl AppState {
             if response == gtk4::ResponseType::Accept {
                 let name = entry.text().to_string();
                 let at = at.clone();
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            st.git_create_branch(&name, at.as_deref());
-                        }
-                    }
-                });
+                with_app_state_mut(move |st| st.git_create_branch(&name, at.as_deref()));
             }
             d.close();
         });
@@ -5001,41 +4944,30 @@ impl AppState {
                     return;
                 }
                 let path = path.clone();
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        // Coalesce: one process_disk_change per file per 350ms.
-                        let Ok(st) = state.try_borrow_mut() else { return };
-                        if let Some(old) = st.disk_pending.borrow_mut().remove(&path) {
-                            old.remove();
-                        }
-                        let p = path.clone();
-                        let id = glib::timeout_add_local_once(
-                            Duration::from_millis(350),
-                            move || {
-                                STATE.with(|s| {
-                                    if let Some(state) = s.borrow().as_ref() {
-                                        let Ok(mut st) = state.try_borrow_mut() else { return };
-                                        st.disk_pending.borrow_mut().remove(&p);
-                                        let confirm = st.store.confirm_overwrite();
-                                        st.model.process_disk_change(&p, confirm);
-                                        if p == *st.model.active_document_url.as_ref().unwrap_or(&PathBuf::new()) {
-                                            if let Some(editor) = &st.editor {
-                                                editor.refresh_from_session();
-                                            }
-                                        }
-                                        st.refresh_after_document_change();
-                                        // TeX may have read it (an unopened
-                                        // \input, a figure, a .bib): the
-                                        // helper rescans what it read.
-                                        let st = &mut *st;
-                                        st.model.request_embedded_refresh_for_disk_change(&p, &st.store);
-                                        st.arm_embedded_timer();
-                                    }
-                                });
-                            },
-                        );
-                        st.disk_pending.borrow_mut().insert(path, id);
+                // Coalesce: one process_disk_change per file per 350ms.
+                with_app_state_mut(move |st| {
+                    if let Some(old) = st.disk_pending.borrow_mut().remove(&path) {
+                        old.remove();
                     }
+                    let p = path.clone();
+                    let id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                        with_app_state_mut(move |st| {
+                            st.disk_pending.borrow_mut().remove(&p);
+                            let confirm = st.store.confirm_overwrite();
+                            st.model.process_disk_change(&p, confirm);
+                            if p == *st.model.active_document_url.as_ref().unwrap_or(&PathBuf::new()) {
+                                if let Some(editor) = &st.editor {
+                                    editor.refresh_from_session();
+                                }
+                            }
+                            st.refresh_after_document_change();
+                            // TeX may have read it (an unopened \input, a
+                            // figure, a .bib): the helper rescans what it read.
+                            st.model.request_embedded_refresh_for_disk_change(&p, &st.store);
+                            st.arm_embedded_timer();
+                        });
+                    });
+                    st.disk_pending.borrow_mut().insert(path, id);
                 });
             });
             self.watchers.push(monitor);
@@ -5075,27 +5007,21 @@ impl AppState {
             if !matches!(name.as_str(), "auth.json" | "models.json" | "settings.json") {
                 return;
             }
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    let Ok(st) = state.try_borrow_mut() else { return };
-                    let generation = st.agent_config_generation.get() + 1;
-                    st.agent_config_generation.set(generation);
-                    glib::timeout_add_local_once(Duration::from_millis(500), move || {
-                        STATE.with(|s| {
-                            if let Some(state) = s.borrow().as_ref() {
-                                let Ok(mut st) = state.try_borrow_mut() else { return };
-                                if st.agent_config_generation.get() != generation {
-                                    return;
-                                }
-                                st.ensure_agent();
-                                if let Some(agent) = st.agent.as_mut() {
-                                    agent.restart();
-                                }
-                                st.refresh_assistant();
-                            }
-                        });
+            with_app_state_mut(|st| {
+                let generation = st.agent_config_generation.get() + 1;
+                st.agent_config_generation.set(generation);
+                glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                    with_app_state_mut(move |st| {
+                        if st.agent_config_generation.get() != generation {
+                            return;
+                        }
+                        st.ensure_agent();
+                        if let Some(agent) = st.agent.as_mut() {
+                            agent.restart();
+                        }
+                        st.refresh_assistant();
                     });
-                }
+                });
             });
         });
         self.agent_config_monitor = Some(monitor);
@@ -5884,13 +5810,9 @@ fn append_todo_row(list: &gtk4::ListBox, index: usize, item: &DocumentTodoItem, 
     check.set_active(item.done);
     compat::initial_tooltip(&check, &tr(lang, "todos.toggle_help"));
     check.connect_toggled(move |_| {
-        STATE.with(|s| {
-            if let Some(state) = s.borrow().as_ref() {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if let Some(item) = s.model.todo_items.get(index).cloned() {
-                        s.todo_edit_action(&item, TodoLineEdit::ToggleDone);
-                    }
-                }
+        with_app_state_mut(move |s| {
+            if let Some(item) = s.model.todo_items.get(index).cloned() {
+                s.todo_edit_action(&item, TodoLineEdit::ToggleDone);
             }
         });
     });
@@ -5922,27 +5844,16 @@ fn append_todo_row(list: &gtk4::ListBox, index: usize, item: &DocumentTodoItem, 
     compat::initial_tooltip(&rename, &tr(lang, "todos.rename"));
     {
         let body = body.clone();
+        let original = item.text.clone();
         rename.connect_clicked(move |_| {
             let entry = gtk4::Entry::new();
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(s) = state.try_borrow() {
-                        if let Some(item) = s.model.todo_items.get(index) {
-                            entry.set_text(&item.text);
-                        }
-                    }
-                }
-            });
+            entry.set_text(&original);
             entry.set_hexpand(true);
             entry.connect_activate(move |e| {
                 let new_text = e.text().to_string();
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut s) = state.try_borrow_mut() {
-                            if let Some(item) = s.model.todo_items.get(index).cloned() {
-                                s.todo_edit_action(&item, TodoLineEdit::Rename(new_text));
-                            }
-                        }
+                with_app_state_mut(move |s| {
+                    if let Some(item) = s.model.todo_items.get(index).cloned() {
+                        s.todo_edit_action(&item, TodoLineEdit::Rename(new_text));
                     }
                 });
             });
@@ -5959,13 +5870,9 @@ fn append_todo_row(list: &gtk4::ListBox, index: usize, item: &DocumentTodoItem, 
     delete.add_css_class("flat");
     compat::initial_tooltip(&delete, &tr(lang, "todos.delete"));
     delete.connect_clicked(move |_| {
-        STATE.with(|s| {
-            if let Some(state) = s.borrow().as_ref() {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if let Some(item) = s.model.todo_items.get(index).cloned() {
-                        s.todo_edit_action(&item, TodoLineEdit::Delete);
-                    }
-                }
+        with_app_state_mut(move |s| {
+            if let Some(item) = s.model.todo_items.get(index).cloned() {
+                s.todo_edit_action(&item, TodoLineEdit::Delete);
             }
         });
     });
@@ -6012,13 +5919,9 @@ fn append_project_node(
         gesture.connect_released(move |_, _, _, _| {
             let dir_path = dir_path.clone();
             glib::idle_add_local_once(move || {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut s) = state.try_borrow_mut() {
-                            s.model.toggle_project_dir(&dir_path);
-                            s.refresh_sidebar();
-                        }
-                    }
+                with_app_state_mut(move |s| {
+                    s.model.toggle_project_dir(&dir_path);
+                    s.refresh_sidebar();
                 });
             });
         });
@@ -6071,15 +5974,12 @@ fn append_project_node(
     }
     let gesture = gtk4::GestureClick::new();
     gesture.connect_released(move |_, _, _, _| {
-        STATE.with(|s| {
-            if let Some(state) = s.borrow().as_ref() {
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if WorkspaceModel::is_source_file(&url) {
-                        s.activate_document(url.clone());
-                    } else {
-                        s.open_external(&url);
-                    }
-                }
+        let url = url.clone();
+        with_app_state_mut(move |s| {
+            if WorkspaceModel::is_source_file(&url) {
+                s.activate_document(url);
+            } else {
+                s.open_external(&url);
             }
         });
     });
@@ -6539,12 +6439,12 @@ fn approval_action_label(lang: &str, action: &crate::agent::ApprovalAction) -> S
 /// run while `AppState` is borrowed). A card settled meanwhile is ignored.
 fn answer_approval_card(id: String, answer: crate::agent::ApprovalAnswer) {
     glib::idle_add_local_once(move || {
-        let Some(state) = STATE.with(|s| s.borrow().clone()) else { return };
-        let Ok(mut s) = state.try_borrow_mut() else { return };
-        if let Some(agent) = s.agent.as_mut() {
-            agent.answer_approval(&id, answer);
-        }
-        s.refresh_assistant();
+        with_app_state_mut(move |s| {
+            if let Some(agent) = s.agent.as_mut() {
+                agent.answer_approval(&id, answer);
+            }
+            s.refresh_assistant();
+        });
     });
 }
 
@@ -6918,10 +6818,10 @@ fn todo_activity_row(entry: &crate::agent::AgentTranscriptEntry, font_size: f64)
 /// Runs `f` on the app state after the current handler returns, then redraws the assistant.
 fn with_app(f: impl FnOnce(&mut AppState) + 'static) {
     glib::idle_add_local_once(move || {
-        let Some(state) = STATE.with(|s| s.borrow().clone()) else { return };
-        let Ok(mut state) = state.try_borrow_mut() else { return };
-        f(&mut state);
-        state.refresh_assistant();
+        with_app_state_mut(move |state| {
+            f(state);
+            state.refresh_assistant();
+        });
     });
 }
 
@@ -7235,17 +7135,17 @@ fn message_menu_button(menu: &MessageMenu) -> gtk4::Widget {
                 item.connect_clicked(move |_| {
                     popover.popdown();
                     glib::idle_add_local_once(move || {
-                        let Some(state) = STATE.with(|s| s.borrow().clone()) else { return };
-                        let Ok(mut s) = state.try_borrow_mut() else { return };
-                        let lang = s.language;
-                        if let Some(agent) = s.agent.as_mut() {
-                            if fork {
-                                agent.fork_from(index, lang);
-                            } else {
-                                agent.request_rewind(index, lang);
+                        with_app_state_mut(move |s| {
+                            let lang = s.language;
+                            if let Some(agent) = s.agent.as_mut() {
+                                if fork {
+                                    agent.fork_from(index, lang);
+                                } else {
+                                    agent.request_rewind(index, lang);
+                                }
                             }
-                        }
-                        s.refresh_assistant();
+                            s.refresh_assistant();
+                        });
                     });
                 });
             }
@@ -7380,15 +7280,15 @@ fn turn_summary_row(prompt: usize, prompt_text: &str, summary: &crate::turn_view
 /// Runs a rewind-card button on the next idle (the click may land mid-refresh).
 fn rewind_card_action(confirm: Option<bool>) {
     glib::idle_add_local_once(move || {
-        let Some(state) = STATE.with(|s| s.borrow().clone()) else { return };
-        let Ok(mut s) = state.try_borrow_mut() else { return };
-        if let Some(agent) = s.agent.as_mut() {
-            match confirm {
-                Some(files) => agent.confirm_rewind(files),
-                None => agent.cancel_rewind(),
+        with_app_state_mut(move |s| {
+            if let Some(agent) = s.agent.as_mut() {
+                match confirm {
+                    Some(files) => agent.confirm_rewind(files),
+                    None => agent.cancel_rewind(),
+                }
             }
-        }
-        s.refresh_assistant();
+            s.refresh_assistant();
+        });
     });
 }
 
@@ -7565,11 +7465,7 @@ fn turn_error_row(
         a11y(&button, "pitex.assistant.retry", "assistant.error.retry");
         button.connect_clicked(|_| {
             // Deferred: the click lands while a refresh may hold the state.
-            glib::idle_add_local_once(|| {
-                let Some(state) = STATE.with(|s| s.borrow().clone()) else { return };
-                let Ok(mut st) = state.try_borrow_mut() else { return };
-                st.retry_agent();
-            });
+            glib::idle_add_local_once(|| with_app_state_mut(|st| st.retry_agent()));
         });
         row.append(&button);
     }
@@ -7615,7 +7511,9 @@ pub fn run(app_version: &str) -> i32 {
         .build();
     app.connect_shutdown(|_| {
         crate::window_ipc::stop();
-        // Quitting right after a save must not cut the write short.
+        // Quitting right after a save must not cut the write short; a save
+        // still queued behind a busy callback runs first.
+        drain_deferred();
         STATE.with(|slot| {
             if let Some(state) = slot.borrow().as_ref() {
                 if let Ok(mut st) = state.try_borrow_mut() {
@@ -7655,13 +7553,7 @@ fn connect_workspace_open_events(app: &adw::Application, app_version: &str) {
         }
         for file in files {
             if let Some(path) = file.path() {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            st.open_routed(path.to_path_buf());
-                        }
-                    }
-                });
+                with_app_state_mut(move |st| st.open_routed(path));
             }
         }
     });
@@ -7697,9 +7589,7 @@ fn build_window(app: &adw::Application, app_version: &str) {
             // `invoke` needs `Send` — only the result crosses; the state is
             // reached through the main-thread-local `STATE` like elsewhere.
             gtk4::glib::MainContext::default().invoke(move || {
-                let Some(state) = STATE.with(|s| s.borrow().clone()) else { return };
-                let Ok(mut st) = state.try_borrow_mut() else { return };
-                match result {
+                with_app_state_mut(move |st| match result {
                     Ok(Some((info, outcome))) => match outcome {
                         crate::update::InstallOutcome::ExitRequested => {
                             st.leave_for_update();
@@ -7727,7 +7617,7 @@ fn build_window(app: &adw::Application, app_version: &str) {
                         "settings.updates.failed",
                         &e,
                     )),
-                }
+                });
             });
         });
     }
@@ -7748,8 +7638,13 @@ fn build_chrome(
     ui.window.replace(Some(window.clone()));
     {
         let state = state.clone();
-        window.connect_close_request(move |_| {
-            let Ok(mut st) = state.try_borrow_mut() else { return glib::Propagation::Stop };
+        window.connect_close_request(move |w| {
+            let Ok(mut st) = state.try_borrow_mut() else {
+                // Busy: ask again once the holder returns instead of ignoring the close.
+                let w = w.clone();
+                glib::idle_add_local_once(move || w.close());
+                return glib::Propagation::Stop;
+            };
             if st.allow_window_close {
                 return glib::Propagation::Proceed;
             }
@@ -7786,9 +7681,10 @@ fn build_chrome(
     {
         let state = state.clone();
         sidebar_toggle.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.sidebar_visible = !s.model.sidebar_visible;
-            s.refresh_console_visibility();
+            with_state_mut(&state, |s| {
+                s.model.sidebar_visible = !s.model.sidebar_visible;
+                s.refresh_console_visibility();
+            });
         });
     }
     header.pack_start(&sidebar_toggle);
@@ -7812,10 +7708,11 @@ fn build_chrome(
     {
         let state = state.clone();
         pdf_toggle.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            if s.model.git_diff.is_some() { return; }
-            s.model.inspector_visible = !s.model.inspector_visible;
-            s.refresh_console_visibility();
+            with_state_mut(&state, |s| {
+                if s.model.git_diff.is_some() { return; }
+                s.model.inspector_visible = !s.model.inspector_visible;
+                s.refresh_console_visibility();
+            });
         });
     }
     header.pack_end(&pdf_toggle);
@@ -7826,10 +7723,11 @@ fn build_chrome(
     {
         let state = state.clone();
         assistant_toggle.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.toggle_assistant();
-            s.refresh_console_visibility();
-            s.refresh_assistant();
+            with_state_mut(&state, |s| {
+                s.model.toggle_assistant();
+                s.refresh_console_visibility();
+                s.refresh_assistant();
+            });
         });
     }
     header.pack_end(&assistant_toggle);
@@ -8134,14 +8032,10 @@ fn build_chrome(
     #[cfg(feature = "equation-preview")]
     {
         let exact_action = gio::SimpleAction::new("exactequation", None);
-        let state = state.clone();
-        exact_action.connect_activate(move |_, _| {
-            // Clone out first: the request may re-enter state through GTK.
-            let host = state.try_borrow().ok().map(|s| s.equation_preview.clone());
-            if let Some(host) = host {
-                host.request_exact();
-            }
-        });
+        // Set once at construction; held outside the state because the
+        // request may re-enter it through GTK.
+        let host = state.borrow().equation_preview.clone();
+        exact_action.connect_activate(move |_, _| host.request_exact());
         window.add_action(&exact_action);
     }
     // Open Recent — the menu item carries the recents index as an int target.
@@ -8240,12 +8134,14 @@ fn build_chrome(
     // observation does. Under a pinned Force* scheme `dark` never fires.
     {
         let state = state.clone();
+        // Settings' theme preset emits this under its own borrow; queue then.
         adw::StyleManager::default().connect_dark_notify(move |_| {
-            let Ok(s) = state.try_borrow() else { return };
-            s.apply_theme();
-            s.rehighlight();
-            // A `system` Markdown theme tracks the app appearance.
-            s.render_markdown_now();
+            with_state_mut(&state, |s| {
+                s.apply_theme();
+                s.rehighlight();
+                // A `system` Markdown theme tracks the app appearance.
+                s.render_markdown_now();
+            });
         });
     }
     // Window came forward: pull when the last pull is over a minute old
@@ -8275,19 +8171,15 @@ fn install_agent_runtime() {
     std::thread::spawn(|| {
         let result = crate::agent::pi_installer::ensure_installed();
         glib::idle_add_once(move || {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        if st.agent.is_some() {
-                            if let Some(agent) = st.agent.as_mut().filter(|a| a.wants_connection) {
-                                match result {
-                                    Ok(_) => agent.prepare(),
-                                    Err(error) => agent.fail_connection(error),
-                                }
-                            }
-                            st.refresh_assistant();
+            with_app_state_mut(move |st| {
+                if st.agent.is_some() {
+                    if let Some(agent) = st.agent.as_mut().filter(|a| a.wants_connection) {
+                        match result {
+                            Ok(_) => agent.prepare(),
+                            Err(error) => agent.fail_connection(error),
                         }
                     }
+                    st.refresh_assistant();
                 }
             });
         });
@@ -8455,13 +8347,15 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     {
         let state = state.clone();
         sections.connect_selected_notify(move |dd| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.sidebar_section = match dd.selected() {
+            let section = match dd.selected() {
                 1 => SidebarSection::Labels,
                 2 => SidebarSection::BibTeX,
                 _ => SidebarSection::Outline,
             };
-            s.refresh_sidebar();
+            with_state_mut(&state, move |s| {
+                s.model.sidebar_section = section;
+                s.refresh_sidebar();
+            });
         });
     }
     ui.sidebar_section_dropdown.replace(Some(sections.clone()));
@@ -8494,7 +8388,6 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
             let state = state.clone();
             let section = name.to_string();
             list.connect_row_activated(move |_, row| {
-                let Ok(mut s) = state.try_borrow_mut() else { return };
                 let name = row
                     .child()
                     .map(|c| c.widget_name().to_string())
@@ -8504,14 +8397,17 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
                     .next()
                     .and_then(|n| n.parse::<usize>().ok())
                     .unwrap_or(0);
-                let target = match section.as_str() {
-                    "outline" => s.model.outline_items.get(idx).map(|i| (i.line, 0usize)),
-                    "labels" => s.model.label_items.get(idx).map(|i| (i.line, 0usize)),
-                    _ => None,
-                };
-                if let Some((line, col)) = target {
-                    s.jump_to(line.max(1), col, false);
-                }
+                let section = section.clone();
+                with_state_mut(&state, move |s| {
+                    let target = match section.as_str() {
+                        "outline" => s.model.outline_items.get(idx).map(|i| (i.line, 0usize)),
+                        "labels" => s.model.label_items.get(idx).map(|i| (i.line, 0usize)),
+                        _ => None,
+                    };
+                    if let Some((line, col)) = target {
+                        s.jump_to(line.max(1), col, false);
+                    }
+                });
             });
         }
         scroll.set_child(Some(&list));
@@ -8537,10 +8433,7 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     a11y(&todo_add, "pitex.sidebar.todos.add", "todos.add_help");
     {
         let state = state.clone();
-        todo_add.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.add_todo_action();
-        });
+        todo_add.connect_clicked(move |_| with_state_mut(&state, |s| s.add_todo_action()));
     }
     ui.todo_add_button.replace(Some(todo_add.clone()));
     todos_header.append(&todo_add);
@@ -8554,7 +8447,6 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     {
         let state = state.clone();
         todo_list.connect_row_activated(move |_, row| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
             let name = row
                 .child()
                 .map(|c| c.widget_name().to_string())
@@ -8564,9 +8456,11 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
                 .next()
                 .and_then(|n| n.parse::<usize>().ok())
                 .unwrap_or(0);
-            if let Some(item) = s.model.todo_items.get(idx).cloned() {
-                s.open_todo(&item);
-            }
+            with_state_mut(&state, move |s| {
+                if let Some(item) = s.model.todo_items.get(idx).cloned() {
+                    s.open_todo(&item);
+                }
+            });
         });
     }
     todos_scroll.set_child(Some(&todo_list));
@@ -8595,11 +8489,12 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     {
         let state = state.clone();
         rescan.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.rescan_project();
-            s.restart_embedded_preview();
-            s.refresh_sidebar();
-            s.install_watchers();
+            with_state_mut(&state, |s| {
+                s.model.rescan_project();
+                s.restart_embedded_preview();
+                s.refresh_sidebar();
+                s.install_watchers();
+            });
         });
     }
     header.append(&rescan);
@@ -8610,12 +8505,13 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     {
         let state = state.clone();
         pin.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.toggle_pinned_build_target();
-            s.restart_embedded_preview();
-            s.arm_embedded_timer();
-            s.refresh_sidebar();
-            s.refresh_pdf_ui();
+            with_state_mut(&state, |s| {
+                s.model.toggle_pinned_build_target();
+                s.restart_embedded_preview();
+                s.arm_embedded_timer();
+                s.refresh_sidebar();
+                s.refresh_pdf_ui();
+            });
         });
     }
     ui.pin_button.replace(Some(pin.clone()));
@@ -8775,9 +8671,11 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     {
         let state = state.clone();
         live_toggle.connect_toggled(move |b| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.store.set_live_compile_enabled(b.is_active());
-            s.apply_live_settings();
+            let on = b.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_live_compile_enabled(on);
+                s.apply_live_settings();
+            });
         });
     }
     ui.live_toggle.replace(Some(live_toggle.clone()));
@@ -9055,9 +8953,10 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     {
         let state = state.clone();
         sidebar_btn.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.sidebar_visible = !s.model.sidebar_visible;
-            s.refresh_console_visibility();
+            with_state_mut(&state, |s| {
+                s.model.sidebar_visible = !s.model.sidebar_visible;
+                s.refresh_console_visibility();
+            });
         });
     }
     footer.append(&sidebar_btn);
@@ -9066,9 +8965,10 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     {
         let state = state.clone();
         bottom_btn.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.model.bottom_panel_visible = !s.model.bottom_panel_visible;
-            s.refresh_console_visibility();
+            with_state_mut(&state, |s| {
+                s.model.bottom_panel_visible = !s.model.bottom_panel_visible;
+                s.refresh_console_visibility();
+            });
         });
     }
     footer.append(&bottom_btn);
@@ -9095,10 +8995,11 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     {
         let state = state.clone();
         inspector_btn.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            if s.model.git_diff.is_some() { return; }
-            s.model.inspector_visible = !s.model.inspector_visible;
-            s.refresh_console_visibility();
+            with_state_mut(&state, |s| {
+                if s.model.git_diff.is_some() { return; }
+                s.model.inspector_visible = !s.model.inspector_visible;
+                s.refresh_console_visibility();
+            });
         });
     }
     footer.append(&inspector_btn);
