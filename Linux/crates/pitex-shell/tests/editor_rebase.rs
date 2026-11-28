@@ -172,4 +172,64 @@ fn stale_base_rebase_and_caret_regressions() {
     assert_eq!(adapter.text(), "one!\nTWO changed\n");
     assert_eq!(session.snapshot().text, "one!\nTWO changed\n");
     assert_eq!(caret_offset(&buffer), 4);
+
+    // 5. selected_range stays exact in UTF-16 units across astral edits.
+    let utf16_caret = |adapter: &GtkEditorAdapter| adapter.selected_range().location;
+    let session = real_session("a😀b");
+    let adapter = GtkEditorAdapter::make(session_client(session.clone()));
+    let buffer = adapter.buffer();
+    buffer.place_cursor(&buffer.iter_at_offset(3));
+    assert_eq!(utf16_caret(&adapter), 4);
+    buffer.select_range(&buffer.iter_at_offset(1), &buffer.iter_at_offset(3));
+    assert_eq!((adapter.selected_range().location, adapter.selected_range().length), (1, 3));
+    let (mut s, mut e) = (buffer.iter_at_offset(1), buffer.iter_at_offset(2));
+    buffer.delete(&mut s, &mut e);
+    buffer.place_cursor(&buffer.iter_at_offset(2));
+    assert_eq!(utf16_caret(&adapter), 2);
+    let session = real_session("ab");
+    let adapter = GtkEditorAdapter::make(session_client(session.clone()));
+    let buffer = adapter.buffer();
+    buffer.place_cursor(&buffer.end_iter());
+    buffer.insert_at_cursor("é");
+    assert_eq!(utf16_caret(&adapter), 3);
+    buffer.insert_at_cursor("😀");
+    assert_eq!(utf16_caret(&adapter), 5);
+    adapter.apply(DocumentSnapshot { revision: session.snapshot().revision, text: "😀😀".into() });
+    buffer.place_cursor(&buffer.end_iter());
+    assert_eq!(utf16_caret(&adapter), 4);
+
+    // The change hook mirrors each edit into the submitted text instead of
+    // copying the buffer: multibyte inserts, deletes, a replace and undo
+    // must all reach the session intact.
+    let session = real_session("héllo wörld");
+    let adapter = GtkEditorAdapter::make(session_client(session.clone()));
+    let buffer = adapter.buffer();
+    let (mut s, mut e) = (buffer.iter_at_offset(1), buffer.iter_at_offset(7));
+    buffer.delete(&mut s, &mut e);
+    assert_eq!(session.snapshot().text, "hörld");
+    buffer.insert(&mut buffer.iter_at_offset(1), "€😀ü");
+    assert_eq!(session.snapshot().text, "h€😀üörld");
+    buffer.begin_user_action();
+    let (mut s, mut e) = (buffer.iter_at_offset(2), buffer.iter_at_offset(4));
+    buffer.delete(&mut s, &mut e);
+    buffer.insert(&mut s, "ç");
+    buffer.end_user_action();
+    assert_eq!(session.snapshot().text, "h€çörld");
+    buffer.undo();
+    assert_eq!(session.snapshot().text, "h€😀üörld");
+    assert_eq!(session.snapshot().text, adapter.text());
+
+    // 6. A caret move in a large document must not copy the text before
+    //    the caret: 500 reads at the end of 8 MB stay far under a copy each.
+    let session = real_session(&"x".repeat(8 << 20));
+    let adapter = GtkEditorAdapter::make(session_client(session.clone()));
+    let buffer = adapter.buffer();
+    buffer.place_cursor(&buffer.end_iter());
+    let started = std::time::Instant::now();
+    for _ in 0..500 {
+        assert_eq!(utf16_caret(&adapter), 8 << 20);
+    }
+    let elapsed = started.elapsed();
+    eprintln!("selected_range at 8 MB caret: {:.1} us/call", elapsed.as_secs_f64() * 1e6 / 500.0);
+    assert!(elapsed < std::time::Duration::from_millis(50), "500 selected_range calls took {elapsed:?}");
 }

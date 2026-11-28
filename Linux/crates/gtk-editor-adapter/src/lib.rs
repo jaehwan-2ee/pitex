@@ -49,6 +49,24 @@ struct Shared {
     /// Generation counter invalidating a pending find-indicator removal when
     /// a newer indicator arrives first (Swift cancels its scheduled task).
     find_indicator_generation: Cell<u64>,
+    /// The buffer may hold a character outside the BMP. While false, GTK
+    /// char offsets are UTF-16 offsets. Never cleared: a stale true only
+    /// costs the slow conversion.
+    has_astral: Cell<bool>,
+    /// The edit `insert-text`/`delete-range` is about to make: start and end
+    /// char, inserted text, buffer char count before it. The change hook
+    /// applies it to `desired_text` instead of copying the whole buffer.
+    pending_edit: RefCell<Option<(i32, i32, String, i32)>>,
+}
+
+/// A lead byte of 0xF0 or above starts a 4-byte UTF-8 sequence, which is
+/// exactly a character that takes two UTF-16 units.
+fn has_astral(text: &str) -> bool {
+    text.bytes().any(|b| b >= 0xF0)
+}
+
+fn byte_at(text: &str, char_offset: usize) -> usize {
+    text.char_indices().nth(char_offset).map_or(text.len(), |(byte, _)| byte)
 }
 
 /// The GTK editor adapter. Constructed on the main thread; all GTK objects are
@@ -115,6 +133,8 @@ impl GtkEditorAdapter {
             suppress_change: Cell::new(false),
             has_preedit: Cell::new(false),
             find_indicator_generation: Cell::new(0),
+            has_astral: Cell::new(has_astral(&snapshot.text)),
+            pending_edit: RefCell::new(None),
         });
 
         view.set_monospace(true);
@@ -173,8 +193,6 @@ impl GtkEditorAdapter {
 
     /// `textView.selectedRange()` in UTF-16 units.
     pub fn selected_range(&self) -> EditorTextRange {
-        // Only text up to the selection end is needed for the UTF-16
-        // conversion — copying the whole buffer per caret move was O(doc).
         let (start, end) = self
             .buffer
             .selection_bounds()
@@ -182,6 +200,12 @@ impl GtkEditorAdapter {
                 let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
                 (cursor, cursor)
             });
+        if !self.shared.has_astral.get() {
+            return EditorTextRange {
+                location: start.offset() as i64,
+                length: (end.offset() - start.offset()) as i64,
+            };
+        }
         let buf_start = self.buffer.start_iter();
         let text = self.buffer.text(&buf_start, &end, true).to_string();
         let location = char_offset_to_utf16(&text, start.offset() as usize);
@@ -273,14 +297,46 @@ impl GtkEditorAdapter {
         // Weak: the buffer owns this handler and the view owns the buffer,
         // so a strong view here kept every replaced editor alive.
         let view = self.view.downgrade();
+        // Runs before the default handler, so the iters are still valid and
+        // the buffer has not changed yet.
+        let pending = self.shared.clone();
+        self.buffer.connect_insert_text(move |buffer, at, text| {
+            if has_astral(text) {
+                pending.has_astral.set(true);
+            }
+            let offset = at.offset();
+            pending.pending_edit.replace(Some((offset, offset, text.to_owned(), buffer.char_count())));
+        });
+        let pending = self.shared.clone();
+        self.buffer.connect_delete_range(move |buffer, start, end| {
+            let (start, end) = (start.offset().min(end.offset()), start.offset().max(end.offset()));
+            pending.pending_edit.replace(Some((start, end, String::new(), buffer.char_count())));
+        });
         self.buffer.connect_changed(move |buffer| {
+            let edit = shared.pending_edit.take();
             if shared.suppress_change.get() {
                 return;
             }
             let Some(view) = view.upgrade() else { return };
-            let (start, end) = buffer.bounds();
-            let text = buffer.text(&start, &end, true).to_string();
-            *shared.desired_text.borrow_mut() = text;
+            // `desired_text` mirrors the buffer between changes, so the one
+            // edit just made is applied to it (O(edit offset)) instead of
+            // copying the whole buffer out of GTK. Any change the signals did
+            // not describe (the char count disagrees, or no edit was
+            // recorded) falls back to the full copy.
+            let applied = edit.is_some_and(|(start, end, text, before)| {
+                if buffer.char_count() != before - (end - start) + text.chars().count() as i32 {
+                    return false;
+                }
+                let mut desired = shared.desired_text.borrow_mut();
+                let from = byte_at(&desired, start as usize);
+                let to = from + byte_at(&desired[from..], (end - start) as usize);
+                desired.replace_range(from..to, &text);
+                true
+            });
+            if !applied {
+                let (start, end) = buffer.bounds();
+                *shared.desired_text.borrow_mut() = buffer.text(&start, &end, true).to_string();
+            }
             Self::submit_pending_change(session.as_ref(), shared.clone(), buffer, &view);
         });
     }
