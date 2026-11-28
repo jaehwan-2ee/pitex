@@ -3596,10 +3596,28 @@ impl WorkspaceModel {
             return;
         };
         let target = standardize(url.clone());
-        let is_active = |item: &BibliographyItem| standardize(item.url.clone()) == target;
-        let mut items = self.bibliography_disk.clone();
-        let at = items.iter().position(is_active).unwrap_or(items.len());
-        items.retain(|item| !is_active(item));
+        // One canonicalize per .bib file, not per row.
+        let mut files: Vec<(&Path, bool)> = Vec::new();
+        let active: Vec<bool> = self
+            .bibliography_disk
+            .iter()
+            .map(|item| match files.iter().find(|(p, _)| *p == item.url.as_path()) {
+                Some(&(_, hit)) => hit,
+                None => {
+                    let hit = standardize(item.url.clone()) == target;
+                    files.push((item.url.as_path(), hit));
+                    hit
+                }
+            })
+            .collect();
+        let at = active.iter().position(|&hit| hit).unwrap_or(active.len());
+        let mut items: Vec<BibliographyItem> = self
+            .bibliography_disk
+            .iter()
+            .zip(&active)
+            .filter(|(_, &hit)| !hit)
+            .map(|(item, _)| item.clone())
+            .collect();
         let name = Self::bibliography_display_name(url, self.project_url.as_deref());
         items.splice(at..at, Self::bibliography_items_in(&snapshot.text, url, &name));
         if self.bibliography_items != items {

@@ -2742,8 +2742,10 @@ final class WorkspaceModel: ObservableObject {
         // lines) in place of its disk entries.
         var items = cache.items
         if let url = activeDocumentURL, url.pathExtension.lowercased() == "bib", let text = documentSnapshot?.text {
-            let target = url.standardizedFileURL
-            let isActive = { (item: BibliographyItem) in item.url.standardizedFileURL == target }
+            // Resolve symlinks like the Linux shell, once per .bib file.
+            let target = url.resolvingSymlinksInPath()
+            let activeFiles = Set(items.map(\.url)).filter { $0.resolvingSymlinksInPath() == target }
+            let isActive = { (item: BibliographyItem) in activeFiles.contains(item.url) }
             let index = items.firstIndex(where: isActive) ?? items.count
             items.removeAll(where: isActive)
             items.insert(contentsOf: Self.parseBibliographyItems(in: text, url: url, root: projectURL), at: index)
