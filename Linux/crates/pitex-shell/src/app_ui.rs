@@ -4,7 +4,7 @@
 //! channel and are dispatched here.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -3798,10 +3798,6 @@ impl AppState {
 
     /// "Open via SSH…" — the menu/welcome entry point
     /// (`presentOpenViaSSH`); the sheet needs the window to attach to.
-    pub fn present_open_via_ssh(&mut self) {
-        crate::ssh_ui::present_open_via_ssh(self.language);
-    }
-
     fn finish_remote_build_wait(&mut self) {
         if self.remote_save_building && !self.model.is_building() {
             self.remote_save_building = false;
@@ -5517,6 +5513,85 @@ thread_local! {
     static SCHEME_PATH_ADDED: Cell<bool> = const { Cell::new(false) };
     /// A selection-sync idle is queued (caret moves set two marks).
     static SELECTION_SYNC_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// An action queued because the state was borrowed when its signal fired.
+struct Deferred {
+    busy: Box<dyn Fn() -> bool>,
+    run: Box<dyn FnOnce()>,
+}
+
+thread_local! {
+    static DEFERRED: RefCell<VecDeque<Deferred>> = const { RefCell::new(VecDeque::new()) };
+    static DRAIN_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run a user action on `cell` now, or, when a callback up the stack still
+/// holds it (a GTK setter emitting a signal under a borrow), right after
+/// that callback returns. Queued actions keep their order and later ones
+/// wait behind them, so nothing is dropped or reordered.
+pub(crate) fn with_state_mut<T: 'static>(cell: &Rc<RefCell<T>>, action: impl FnOnce(&mut T) + 'static) {
+    if DEFERRED.with(|q| q.borrow().is_empty()) {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            action(&mut st);
+            return;
+        }
+    }
+    let (probe, target) = (cell.clone(), cell.clone());
+    DEFERRED.with(|q| {
+        q.borrow_mut().push_back(Deferred {
+            busy: Box::new(move || probe.try_borrow_mut().is_err()),
+            run: Box::new(move || action(&mut target.borrow_mut())),
+        })
+    });
+    schedule_drain(false);
+}
+
+/// `with_state_mut` on the app state, for handlers that reach it via STATE.
+pub(crate) fn with_app_state_mut(action: impl FnOnce(&mut AppState) + 'static) {
+    if let Some(state) = STATE.with(|s| s.borrow().clone()) {
+        with_state_mut(&state, action);
+    }
+}
+
+fn schedule_drain(busy: bool) {
+    if DRAIN_SCHEDULED.with(|d| d.replace(true)) {
+        return;
+    }
+    let fire = || {
+        DRAIN_SCHEDULED.with(|d| d.set(false));
+        drain_deferred();
+        glib::ControlFlow::Break
+    };
+    let source = if busy {
+        // Still borrowed after a main-loop turn: poll without spinning.
+        glib::timeout_source_new(Duration::from_millis(10), None, glib::Priority::DEFAULT, fire)
+    } else {
+        // Ahead of input events, so a newer click cannot overtake a queued one.
+        glib::idle_source_new(None, glib::Priority::HIGH, fire)
+    };
+    source.attach(Some(&glib::MainContext::ref_thread_default()));
+}
+
+/// Run queued actions in order while their state is free. Shutdown calls it
+/// directly so a queued save still happens before exit.
+pub(crate) fn drain_deferred() {
+    loop {
+        let next = DEFERRED.with(|q| {
+            let mut q = q.borrow_mut();
+            match q.front() {
+                Some(d) if !(d.busy)() => q.pop_front(),
+                _ => None,
+            }
+        });
+        match next {
+            Some(d) => (d.run)(),
+            None => break,
+        }
+    }
+    if DEFERRED.with(|q| !q.borrow().is_empty()) {
+        schedule_drain(true);
+    }
 }
 
 /// Updater exits pass through the same forced SSH Save as window close.
@@ -8099,8 +8174,10 @@ fn build_chrome(
         let openssh_action = gio::SimpleAction::new("openssh", None);
         {
             let state = state.clone();
+            // The sheet reads saved devices through STATE; hold no borrow.
             openssh_action.connect_activate(move |_, _| {
-                state.borrow_mut().present_open_via_ssh();
+                let lang = state.borrow().language;
+                crate::ssh_ui::present_open_via_ssh(lang);
             });
         }
         window.add_action(&openssh_action);
@@ -9574,6 +9651,90 @@ mod routed_open_tests {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a edited\n");
         assert!(matches!(&state.model.phase, WorkspacePhase::Loading(path) if *path == b));
         state.shutdown_agent();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod state_borrow_tests {
+    use super::*;
+
+    fn pump(context: &glib::MainContext) {
+        for _ in 0..20 {
+            while context.pending() { context.iteration(false); }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn actions_fired_under_a_borrow_run_after_it_in_order() {
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| {
+            let log = Rc::new(RefCell::new(Vec::<u32>::new()));
+            {
+                let _held = log.borrow_mut();
+                with_state_mut(&log, |l| l.push(1));
+                with_state_mut(&log, |l| l.push(2));
+            }
+            // Free now, but it must not overtake the queued pair.
+            with_state_mut(&log, |l| l.push(3));
+            assert!(log.borrow().is_empty());
+            pump(&context);
+            assert_eq!(*log.borrow(), [1, 2, 3]);
+            // An idle queue runs immediately.
+            with_state_mut(&log, |l| l.push(4));
+            assert_eq!(*log.borrow(), [1, 2, 3, 4]);
+        }).unwrap();
+    }
+
+    #[test]
+    fn a_borrow_held_across_turns_delays_but_keeps_the_action() {
+        let context = glib::MainContext::new();
+        context.with_thread_default(|| {
+            let cell = Rc::new(RefCell::new(0));
+            let held = cell.borrow_mut();
+            with_state_mut(&cell, |n| *n += 1);
+            pump(&context);
+            drop(held);
+            pump(&context);
+            assert_eq!(*cell.borrow(), 1);
+            // Nested: an action that queues another runs both, in order.
+            let inner = cell.clone();
+            with_state_mut(&cell, move |n| {
+                *n *= 10;
+                with_state_mut(&inner, |n| *n += 5);
+            });
+            pump(&context);
+            assert_eq!(*cell.borrow(), 15);
+        }).unwrap();
+    }
+
+    /// "+" → Open via SSH… opened the sheet under the action's own
+    /// `borrow_mut`, and the sheet reads saved devices through STATE.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn open_via_ssh_menu_item_opens_the_sheet() {
+        let root = std::env::temp_dir().join(format!("pitex-openssh-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
+        std::env::set_var("PI_CODING_AGENT_DIR", root.join("pi"));
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.OpenSshTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "openssh-test");
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        window.present();
+        let before = gtk4::Window::list_toplevels().len();
+        gtk4::prelude::WidgetExt::activate_action(&window, "win.openssh", None).unwrap();
+        let context = glib::MainContext::default();
+        while context.pending() { context.iteration(false); }
+        let title = tr(STATE.with(|s| s.borrow().as_ref().unwrap().borrow().language), "ssh.open.title");
+        let sheet = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .find(|w| w.title().as_deref() == Some(title.as_str()));
+        assert!(gtk4::Window::list_toplevels().len() > before, "no sheet opened");
+        assert!(sheet.is_some(), "the Open via SSH sheet is not shown");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
