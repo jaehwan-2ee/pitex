@@ -777,7 +777,7 @@ struct SettingsView: View {
                 Toggle("settings.editor.spellcheck", isOn: $store.spellCheck)
                 Picker("settings.editor.spellcheck_language", selection: $store.spellCheckLanguage) {
                     Text("settings.editor.spellcheck_automatic").tag("")
-                    ForEach(NSSpellChecker.shared.availableLanguages, id: \.self) { code in
+                    ForEach(spellCheckLanguages, id: \.self) { code in
                         Text(Locale.current.localizedString(forIdentifier: code) ?? code).tag(code)
                     }
                 }
@@ -1431,6 +1431,13 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+
+    /// The stored code stays selectable when its dictionary is gone, like Linux.
+    private var spellCheckLanguages: [String] {
+        let available = NSSpellChecker.shared.availableLanguages
+        let stored = store.spellCheckLanguage
+        return stored.isEmpty || available.contains(stored) ? available : available + [stored]
     }
 
     private var completesDelimitersBinding: Binding<Bool> {
