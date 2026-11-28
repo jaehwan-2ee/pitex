@@ -837,7 +837,7 @@ extension WorkspaceModel {
                 shellExecutable: settings.customShellExecutable,
                 command: command,
                 workingDirectory: .projectRoot,
-                authority: try! ShellAuthority(
+                authority: try ShellAuthority(
                     source: .userConfiguration,
                     approvedByUser: true,
                     disclosure: "User-configured build command executed via a login shell."
