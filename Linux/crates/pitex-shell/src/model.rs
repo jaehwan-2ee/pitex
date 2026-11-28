@@ -1480,6 +1480,9 @@ pub struct WorkspaceModel {
     /// Kept across structure refreshes so unchanged files are not re-read.
     project_resolver: TeXProjectResolver,
     bibliography_cache_key: Option<BibliographyCacheKey>,
+    /// `.bib` items as read from disk; `bibliography_items` swaps in the
+    /// open .bib's buffer entries.
+    bibliography_disk: Vec<BibliographyItem>,
     /// Bumped by `refresh_structure_with` — the sidebar rebuilds its lists
     /// only when this changes instead of on every refresh_sidebar call.
     pub structure_revision: u64,
@@ -1627,6 +1630,7 @@ impl WorkspaceModel {
             label_scan_cache: HashMap::new(),
             project_resolver: TeXProjectResolver::new(),
             bibliography_cache_key: None,
+            bibliography_disk: Vec::new(),
             structure_revision: 0,
             cached_word_count: 0,
             files_revision: 0,
@@ -2530,6 +2534,7 @@ impl WorkspaceModel {
         self.static_issues.clear();
         self.project_resolver = TeXProjectResolver::new();
         self.bibliography_items.clear();
+        self.bibliography_disk.clear();
         self.todo_items.clear();
         self.git_status = None;
         self.git_commits.clear();
@@ -2877,13 +2882,14 @@ impl WorkspaceModel {
         let dependencies = main.as_deref().map(|m| self.project_resolver.dependencies(m)).unwrap_or_default();
         self.refresh_language_index(&dependencies);
         if let Some(items) = bib {
-            self.bibliography_items = items;
+            self.bibliography_disk = items;
             // Worker results may predate a disk edit. Establish the metadata
             // key on the next read rather than caching old items under it.
             self.bibliography_cache_key = None;
         } else {
             self.refresh_bibliography(main.as_deref(), &dependencies);
         }
+        self.apply_active_bibliography_buffer();
         self.refresh_todos();
         self.citation_keys = self
             .bibliography_items
@@ -2891,19 +2897,6 @@ impl WorkspaceModel {
             .map(|item| item.entry.key.clone())
             .chain(self.indexed_bibitems.iter().cloned())
             .collect();
-        // An open .bib contributes its unsaved buffer keys too — parity
-        // with `refreshCompletionKeys` on macOS.
-        if self
-            .active_document_url
-            .as_ref()
-            .and_then(|u| u.extension())
-            .map(|e| e.eq_ignore_ascii_case("bib"))
-            .unwrap_or(false)
-        {
-            if let Some(text) = self.document_snapshot.as_ref().map(|s| s.text.as_str()) {
-                self.citation_keys.extend(Self::parse_bibliography_keys(text));
-            }
-        }
         self.refresh_project_labels();
         self.structure_revision += 1;
         if let Some(cb) = &mut self.on_structure_changed {
@@ -3094,7 +3087,7 @@ impl WorkspaceModel {
             return;
         }
         let (items, complete) = Self::read_bibliography(&files, self.project_url.as_deref());
-        self.bibliography_items = items;
+        self.bibliography_disk = items;
         // Retry transient read/metadata errors on the next refresh.
         self.bibliography_cache_key = (complete && complete_metadata).then_some(key);
     }
@@ -3588,6 +3581,32 @@ impl WorkspaceModel {
         }
     }
 
+    /// The sidebar rows and `\cite` keys: the disk items, with an open .bib's
+    /// entries taken from its buffer (unsaved edits and current lines) —
+    /// parity with `refreshBibliography` on macOS.
+    fn apply_active_bibliography_buffer(&mut self) {
+        let active = self
+            .active_document_url
+            .as_ref()
+            .filter(|u| u.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")));
+        let (Some(url), Some(snapshot)) = (active, &self.document_snapshot) else {
+            if self.bibliography_items != self.bibliography_disk {
+                self.bibliography_items = self.bibliography_disk.clone();
+            }
+            return;
+        };
+        let target = standardize(url.clone());
+        let is_active = |item: &BibliographyItem| standardize(item.url.clone()) == target;
+        let mut items = self.bibliography_disk.clone();
+        let at = items.iter().position(is_active).unwrap_or(items.len());
+        items.retain(|item| !is_active(item));
+        let name = Self::bibliography_display_name(url, self.project_url.as_deref());
+        items.splice(at..at, Self::bibliography_items_in(&snapshot.text, url, &name));
+        if self.bibliography_items != items {
+            self.bibliography_items = items;
+        }
+    }
+
     pub fn parse_bibliography(files: &[PathBuf], root: Option<&Path>) -> Vec<BibliographyItem> {
         Self::read_bibliography(files, root).0
     }
@@ -3600,39 +3619,40 @@ impl WorkspaceModel {
                 complete = false;
                 continue;
             };
-            let name = root
-                .and_then(|r| {
-                    Self::relative_path(file, r)
-                        .ok()
-                        .map(|p| p.raw_value().to_string())
-                })
-                .unwrap_or_else(|| {
-                    file.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                });
-            let (mut line, mut counted) = (1, 0);
-            for entry in LanguageIndex::bibliography_entries(&text) {
-                let offset = entry.range.utf8_offset as usize;
-                line += text.as_bytes()[counted..offset].iter().filter(|&&b| b == b'\n').count();
-                counted = offset;
-                items.push(BibliographyItem {
-                    entry,
-                    file: name.clone(),
-                    url: file.clone(),
-                    line,
-                });
-            }
+            let name = Self::bibliography_display_name(file, root);
+            items.extend(Self::bibliography_items_in(&text, file, &name));
         }
         (items, complete)
     }
 
-    /// Citation keys in a .bib buffer — the active document's unsaved
-    /// bibliography feeds `\cite` completion the same way disk items do.
-    pub fn parse_bibliography_keys(text: &str) -> BTreeSet<String> {
+    fn bibliography_display_name(file: &Path, root: Option<&Path>) -> String {
+        root.and_then(|r| {
+            Self::relative_path(file, r)
+                .ok()
+                .map(|p| p.raw_value().to_string())
+        })
+        .unwrap_or_else(|| {
+            file.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    fn bibliography_items_in(text: &str, url: &Path, name: &str) -> Vec<BibliographyItem> {
+        let (mut line, mut counted) = (1, 0);
         LanguageIndex::bibliography_entries(text)
             .into_iter()
-            .map(|entry| entry.key)
+            .map(|entry| {
+                let offset = entry.range.utf8_offset as usize;
+                line += text.as_bytes()[counted..offset].iter().filter(|&&b| b == b'\n').count();
+                counted = offset;
+                BibliographyItem {
+                    entry,
+                    file: name.to_string(),
+                    url: url.to_path_buf(),
+                    line,
+                }
+            })
             .collect()
     }
 
