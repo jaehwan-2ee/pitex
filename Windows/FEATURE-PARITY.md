@@ -9,6 +9,7 @@ enables `markdown-preview`, `equation-preview`, and `embedded-preview`.
 |---|---|---|---|
 | Editor, completion, highlighting, folding, minimap | Shared implementation | Shared implementation | Shared implementation |
 | Workspace/project tree, dependency discovery, TODOs, symbols | Shared implementation | Shared implementation | Shared implementation |
+| TeX-aware spell check and word count | System Enchant 2 and dictionaries | System Enchant 2 and dictionaries | Bundled Enchant 2 with en_US |
 | Build targets, compiler profiles, final builds, cancellation | Shared scheduler | Shared scheduler | Shared scheduler; Windows process termination |
 | PDF viewing, detachable preview, forward/inverse SyncTeX | Poppler/GTK | Poppler/GTK | Poppler/GTK |
 | Pi assistant, models, attachments, inline suggestions | Shared implementation | Shared implementation | Shared implementation |

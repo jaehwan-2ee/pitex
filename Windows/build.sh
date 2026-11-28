@@ -143,6 +143,8 @@ NOTICES="$DIST/share/doc/$PITEX_BUNDLE"
 mkdir -p "$NOTICES/equation-preview/mathjax" "$NOTICES/equation-preview/mathjax-tex-font"
 cp "$HERE/../LICENSE" "$NOTICES/LICENSE"
 cp "$PREFIX/share/licenses/hunspell-en/Copyright_en_US" "$NOTICES/hunspell-en_US-COPYRIGHT"
+cp "$PREFIX/share/licenses/enchant/COPYING.LIB" "$NOTICES/enchant-COPYING.LIB"
+cp "$PREFIX/share/licenses/hunspell/COPYING.LESSER" "$NOTICES/hunspell-COPYING.LESSER"
 cp "$HERE/../PreviewEngine/Windows/README.md" "$NOTICES/editing-preview.md"
 cp "$HERE/../PreviewEngine/Windows/THIRD-PARTY-NOTICES.txt" "$NOTICES/editing-preview-THIRD-PARTY-NOTICES.txt"
 cp "$HERE/../PreviewEngine/licenses/Rust-MIT.txt" \
