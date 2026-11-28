@@ -154,7 +154,7 @@ struct BottomConsoleView: View {
     private var issueFilterChips: some View {
         HStack(spacing: 6) {
             ForEach(IssueFilter.allCases, id: \.self) { filter in
-                let count = filter.count(in: workspace.buildIssues)
+                let count = filter.count(in: workspace.allIssues)
                 Button {
                     issueFilter = filter
                 } label: {
@@ -197,7 +197,7 @@ struct BottomConsoleView: View {
     // MARK: - Issues
 
     private var issuesPane: some View {
-        let filtered = workspace.buildIssues.filter { issueFilter.matches($0) }
+        let filtered = workspace.allIssues.filter { issueFilter.matches($0) }
         return Group {
             if filtered.isEmpty {
                 ContentUnavailableView(
@@ -208,15 +208,7 @@ struct BottomConsoleView: View {
             } else {
                 List(filtered, id: \.self) { issue in
                     Button {
-                        if let file = issue.file, let root = workspace.projectURL {
-                            let url = root.appendingPathComponent(file)
-                            Task {
-                                await workspace.activateDocument(url)
-                                if let line = issue.line {
-                                    workspace.jumpTo(line: line, column: issue.column ?? 0)
-                                }
-                            }
-                        }
+                        Task { await workspace.open(issue) }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: issue.severity == .error ? "xmark.octagon" : "exclamationmark.triangle")

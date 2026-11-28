@@ -340,6 +340,49 @@ struct TeXProjectResolver {
             && (main == nil || $0.deletingLastPathComponent() == main?.deletingLastPathComponent()) }
     }
 
+    /// The language index behind the outline, labels and static
+    /// diagnostics: `main` and every .tex file it includes, plus
+    /// `bibliographies` parsed as BibTeX. When there is no main, or the
+    /// active .tex file is outside its tree, the active file alone is
+    /// indexed. `bibtexCache` keeps .bib parses across refreshes the way
+    /// `diskCache` keeps LaTeX ones. Returns the index and its root ID.
+    mutating func languageIndex(
+        main: URL?,
+        active: URL?,
+        bibliographies: [URL],
+        bibtexCache: inout [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+    ) -> (index: ProjectLanguageIndex, root: String)? {
+        let activeFile = active.map(canonical).flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
+        var root = main.map(canonical)
+        var files = root.map { dependencies(of: $0).filter { $0.pathExtension.lowercased() == "tex" } } ?? []
+        if let activeFile, !files.contains(activeFile) {
+            root = activeFile
+            files = [activeFile]
+        }
+        guard let root else { return nil }
+        var snapshots = files.sorted { $0.path < $1.path }.compactMap { snapshot($0) }
+        for bib in Set(bibliographies.map(canonical)).sorted(by: { $0.path < $1.path }) {
+            if let override = activeText, canonical(override.url) == bib {
+                if let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: override.text, dialect: .bibtex) {
+                    snapshots.append(parsed)
+                }
+                continue
+            }
+            guard let key = Self.diskKey(bib), key.size <= WorkspaceModel.maxTextBytes else { continue }
+            if let entry = bibtexCache[bib], entry.mtime == key.mtime, entry.size == key.size {
+                snapshots.append(entry.snapshot)
+                continue
+            }
+            guard let text = try? String(contentsOf: bib, encoding: .utf8),
+                  let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex)
+            else { continue }
+            bibtexCache[bib] = (key.mtime, key.size, parsed)
+            snapshots.append(parsed)
+        }
+        guard let index = try? ProjectLanguageIndex(snapshots: snapshots) else { return nil }
+        return (index, root.path)
+    }
+
     private mutating func dependencies(of main: URL) -> Set<URL> {
         let base = main.deletingLastPathComponent()
         var visited = Set<URL>()

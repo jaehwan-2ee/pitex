@@ -1,5 +1,6 @@
 import AppKit
 import AppPorts
+import BuildCore
 import EditorMacAdapter
 import LanguageCore
 import SwiftUI
@@ -38,6 +39,9 @@ struct EditorContainerView: NSViewRepresentable {
     /// The workspace's equation hover/caret preview — bound to this text
     /// view while it is mounted.
     var equationPreview: EquationPreviewController?
+    /// Build and static issues of this document by 0-based line, marked in
+    /// the gutter.
+    var issueLines: [Int: BuildIssueSeverity] = [:]
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = adapter.textView
@@ -224,6 +228,7 @@ struct EditorContainerView: NSViewRepresentable {
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible
+        context.coordinator.gutter?.issueLines = issueLines
         // `completion` is a value input — if it arrived after makeNSView
         // ran (e.g. a body re-eval mid-open), bind it on the update pass
         // rather than leaving the overlay orphaned for the session.
@@ -436,6 +441,11 @@ final class LineNumberGutterView: NSView {
     private weak var scrollView: NSScrollView?
     /// Supplies foldable regions; triangles are drawn for their header lines.
     weak var foldEngine: FoldEngine?
+    /// 0-based lines carrying a build or static issue, drawn as a dot
+    /// between the fold triangle and the number.
+    var issueLines: [Int: BuildIssueSeverity] = [:] {
+        didSet { if issueLines != oldValue { needsDisplay = true } }
+    }
     /// Triangle rects in view coordinates, rebuilt each draw for hit-testing.
     private var triangleRects: [(rect: NSRect, line: Int)] = []
     /// nonisolated(unsafe): removed once in deinit; tokens are only touched
@@ -603,6 +613,10 @@ final class LineNumberGutterView: NSView {
                     at: NSPoint(x: Self.width - size.width - 10, y: centredY),
                     withAttributes: attrs
                 )
+                if let severity = issueLines[lineIndex] {
+                    (severity == .error ? NSColor.systemRed : NSColor.systemOrange).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: 18, y: yPos + lineRect.height / 2 - 3, width: 6, height: 6)).fill()
+                }
                 if let region = foldEngine?.region(atLine: lineIndex) {
                     drawFoldTriangle(
                         centredOn: yPos + lineRect.height / 2,
