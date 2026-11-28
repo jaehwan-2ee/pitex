@@ -276,13 +276,20 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var environment: AppEnvironment? {
         didSet { observeEditorSelection() }
     }
-    @Published private(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
+    /// Replaced on every acknowledged keystroke, so not @Published: views
+    /// observe `documentSaveState`, and the Markdown preview `liveText`.
+    private(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
+            if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
+            liveText.text = documentSnapshot?.text ?? ""
             scheduleStructureRefresh()
             scheduleAutosave()
             noteLiveCompileEdit(oldValue: oldValue)
         }
     }
+    /// The active document's save state; nil while no document is open.
+    @Published private(set) var documentSaveState: DocumentSaveState?
+    let liveText = LiveDocumentText()
     @Published var buildLogText = ""
     /// Buffered build-log chunks; flushed into buildLogText on a ~100 ms
     /// cadence by BuildSupport.scheduleLogFlush.
@@ -3404,7 +3411,7 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.canSave)
             Button("command.save_as") { Task { await workspace.saveAs() } }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(workspace.documentSnapshot == nil)
+                .disabled(workspace.documentSaveState == nil)
             Button("command.save_all") { Task { await workspace.saveAll() } }
                 .keyboardShortcut("s", modifiers: [.command, .option])
                 .disabled(!workspace.hasProject)
@@ -3413,7 +3420,7 @@ private struct WorkspaceCommandContent: Commands {
             Divider()
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut("/", modifiers: [.command])
-                .disabled(workspace.documentSnapshot == nil)
+                .disabled(workspace.documentSaveState == nil)
             Divider()
             Button("command.send_selection_ai") { workspace.sendSelectionToAssistant() }
                 .keyboardShortcut("a", modifiers: [.command, .shift])

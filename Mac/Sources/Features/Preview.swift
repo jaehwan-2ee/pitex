@@ -62,9 +62,9 @@ struct Preview: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 Divider()
-                MarkdownPreviewView(
+                LiveTextObserver(live: workspace.liveText) { text in MarkdownPreviewView(
                     documentURL: url,
-                    text: workspace.documentSnapshot?.text ?? "",
+                    text: text,
                     fontSize: settings.markdownFontSize,
                     dark: MarkdownLinkPolicy.previewIsDark(
                         theme: settings.markdownTheme,
@@ -72,13 +72,13 @@ struct Preview: View {
                     ),
                     livePreview: settings.markdownLivePreview,
                     syncScroll: settings.markdownSyncScroll,
-                    documentClean: workspace.documentSnapshot?.saveState == .clean,
+                    documentClean: workspace.documentSaveState == .clean,
                     sync: workspace.markdownScrollSync,
                     exporter: markdownExport,
                     onBlockedLink: {
                         workspace.agent?.statusMessage = String(localized: "preview.markdown.blocked_link")
                     }
-                )
+                ) }
                 // A new documentURL rebuilds the web view; text/settings edits
                 // flow through updateNSView.
                 .id(url)
@@ -1205,4 +1205,18 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     ) {
         target?.userContentController(controller, didReceive: message)
     }
+}
+
+/// The active document's text, published apart from WorkspaceModel so a
+/// keystroke re-renders the Markdown preview and nothing else.
+@MainActor
+final class LiveDocumentText: ObservableObject {
+    @Published var text = ""
+}
+
+private struct LiveTextObserver<Content: View>: View {
+    @ObservedObject var live: LiveDocumentText
+    let content: (String) -> Content
+
+    var body: some View { content(live.text) }
 }
