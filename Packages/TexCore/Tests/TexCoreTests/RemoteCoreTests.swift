@@ -398,6 +398,82 @@ final class RemoteCoreTests: XCTestCase {
                          sshExecutable: executable, controlDirectory: nil)
     }
 
+    /// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right
+    /// before the next `tar` read, once per `arm` file: the archived bytes
+    /// no longer match the listing the pull planned from, as with a file
+    /// truncated or rewritten while tar read it.
+    private func tearingClient(in directory: URL, remote: URL, arm: URL) throws -> SSHClient {
+        let executable = directory.appendingPathComponent("ssh-tearing")
+        let armPath = SSHClient.quote(arm.path), file = SSHClient.quote(remote.appendingPathComponent("main.tex").path)
+        try """
+        #!/bin/sh
+        for argument do command=$argument; done
+        case "$command" in *'tar -cf'*) if [ -f \(armPath) ]; then rm \(armPath); printf torn > \(file); fi ;; esac
+        exec /bin/sh -c "$command"
+
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        return SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
+                         sshExecutable: executable, controlDirectory: nil)
+    }
+
+    private func tearingFixture(_ tag: String) throws -> (directory: URL, remote: URL, arm: URL, mirror: RemoteMirror, sync: RemoteSync) {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-\(tag)-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        try "base".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let arm = directory.appendingPathComponent("arm")
+        let client = try tearingClient(in: directory, remote: remote, arm: arm)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        return (directory, remote, arm, mirror, RemoteSync(mirror: mirror, client: client))
+    }
+
+    /// A download whose bytes differ from the listed hash is not the file
+    /// the pull planned for: it must not land in the mirror or become the
+    /// baseline.
+    func testPullSkipsDownloadThatDiffersFromTheListing() async throws {
+        let (directory, remote, arm, mirror, sync) = try tearingFixture("torn-pull")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = mirror.root.appendingPathComponent("main.tex")
+        try await sync.pull()
+        try "device".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        try Data().write(to: arm)
+        var report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, [])
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "base")
+        // The next pull plans from the device's current bytes and takes them.
+        report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, ["main.tex"])
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "torn")
+        let pushed = try await sync.push()
+        XCTAssertEqual(pushed.uploaded, [], "the baseline matches the device")
+    }
+
+    /// Taking the device's side of a conflict downloads after probing;
+    /// bytes that no longer match the probe must not replace the local copy.
+    func testResolveRefusesDownloadThatDiffersFromTheProbe() async throws {
+        let (directory, remote, arm, mirror, sync) = try tearingFixture("torn-resolve")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = mirror.root.appendingPathComponent("main.tex")
+        try await sync.pull()
+        try "mine".write(to: local, atomically: true, encoding: .utf8)
+        try "device".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let conflicts = try await sync.pull().conflicts
+        XCTAssertEqual(conflicts, ["main.tex"])
+        try Data().write(to: arm)
+        do {
+            _ = try await sync.resolve("main.tex", keepLocal: false)
+            XCTFail("a download that no longer matches the probe must not be taken")
+        } catch {}
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "mine")
+        let remaining = try await sync.resolve("main.tex", keepLocal: false)
+        XCTAssertEqual(remaining, [])
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "torn")
+    }
+
     /// R03: a mirror edit that keeps the file's size and modification time
     /// (a timestamp-preserving copy or restore) must still be compared by
     /// its bytes before a pull replaces or deletes it.

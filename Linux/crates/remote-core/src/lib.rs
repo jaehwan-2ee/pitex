@@ -2055,6 +2055,11 @@ impl RemoteSync {
         self.commit_locally(&mut inner, |sync, inner| {
             for path in &plan.download {
                 let Some(file) = staged.get(path) else { continue };
+                // Bytes that differ from the listing were rewritten or torn
+                // while tar read them: the next pull takes the settled file.
+                if remote.get(path) != Some(&file.hash) {
+                    continue;
+                }
                 // Re-check under the gate: an edit saved while the download
                 // ran makes this a conflict instead of a loss. The bytes are
                 // rehashed: an edit can keep the cached size and mtime.
@@ -2433,6 +2438,12 @@ impl RemoteSync {
                     message: format!("{path} could not be downloaded."),
                 });
             };
+            if state != RemoteFileState::File(file.hash.clone()) {
+                return Err(SshError::Remote {
+                    status: -1,
+                    message: format!("{path} changed on {} again — try again.", self.device_name()),
+                });
+            }
             self.commit_locally(&mut inner, |sync, inner| {
                 if sync.local_hash(path) != mine {
                     return Err(changed_here());
