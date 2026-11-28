@@ -151,7 +151,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "driver/engine_tex.h",
-   "sha256": "4f900363ab91b529ee00c4d790bcbabd22a955adc5906d889f4b9cf290c9e7ee",
+   "sha256": "5fe6f1c8dada7b0c37dea9da839ed8cb7a832d5087bef7fa185026daf4bc7b2c",
    "upstream_license": "MIT",
    "upstream_path": "src/frontend/engine.h",
    "upstream_sha256": "b29852b6e12ff23eb8acd4ed0faf2d9e5c7258e681d94e844c7785ccc3f543aa"
@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "09f313b971985c42bf6e97d24316a4570be184a0f19626be9fb7341e6979ae4b",
+   "sha256": "e39f88a0c8850cad91da127133b23a8331004e5daf6182d6bf261f5b89d57ab9",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -503,7 +503,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/main.rs",
-   "sha256": "0aacd12b8f8a3fe6340f483cf58a5b90c165c609c8cbcd686bd71e7e0e2ec42b",
+   "sha256": "254c0433f30b1f035cc7533a96b603626edc3afdafde02ea80b15b64508467f9",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "c487d79ab495e115cc3426272341e8c4d42164e8d40d22833407b40ff0d53dcb",
+   "sha256": "81870284a8496a4868693787846f62f8e6ee078e41d129e98b514c65758fe6d8",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1112,7 +1112,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/main.rs",
-   "sha256": "a9791c5dac71e63eb27c3cb65f50afd1035d095fb32ee7f0ba9c4b1a5a4ba571",
+   "sha256": "ec3bd0aabe38d9a22645434e4c1eb6b136881d73fced6e66e4f4df02d469e6bd",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",

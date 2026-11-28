@@ -71,6 +71,8 @@ tbuf *txp_engine_log(tex_engine *self);
 filesystem_t *txp_engine_fs(tex_engine *self);
 /* File descriptor of the running engine process, or -1. */
 int txp_engine_fd(tex_engine *self);
+/* A query is already buffered in the channel; poll() on the fd would not see it. */
+bool txp_engine_has_buffered_query(tex_engine *self);
 /* Milliseconds since the running process last sent a query. */
 int txp_engine_idle_ms(tex_engine *self);
 /* Kill the running process (watchdog / stuck detection). */

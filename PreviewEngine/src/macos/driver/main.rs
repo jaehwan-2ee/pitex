@@ -197,6 +197,7 @@ extern "C" {
     fn txp_engine_log(self_0: *mut tex_engine) -> *mut tbuf;
     fn txp_engine_fs(self_0: *mut tex_engine) -> *mut filesystem_t;
     fn txp_engine_fd(self_0: *mut tex_engine) -> ::core::ffi::c_int;
+    fn txp_engine_has_buffered_query(self_0: *mut tex_engine) -> bool;
     fn txp_engine_idle_ms(self_0: *mut tex_engine) -> ::core::ffi::c_int;
     fn txp_engine_kill_running(self_0: *mut tex_engine);
     fn txp_engine_restart(self_0: *mut tex_engine);
@@ -4059,7 +4060,9 @@ unsafe fn main_0(
         let mut r: ::core::ffi::c_int = poll(
             &raw mut fds as *mut pollfd,
             nfds as nfds_t,
-            if upd.valid as ::core::ffi::c_int != 0 {
+            if upd.valid as ::core::ffi::c_int != 0
+                || efd >= 0 as ::core::ffi::c_int && txp_engine_has_buffered_query(engine)
+            {
                 0 as ::core::ffi::c_int
             } else {
                 timeout
