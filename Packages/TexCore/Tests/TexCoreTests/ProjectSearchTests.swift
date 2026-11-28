@@ -68,6 +68,32 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(replaced.count, 3)
     }
 
+    /// Shared template rule (both ports): in regex mode `$N` and `${N}` insert
+    /// group N, `$$` inserts `$`; every other character, `\` included, is
+    /// literal. `$N` takes the longest digit run that names an existing group,
+    /// so `$1st` is group 1 then `st`; a missing group inserts nothing.
+    func testRegexReplacementTemplateKeepsBackslashesAndExpandsDollarGroups() throws {
+        func rep(_ text: String, _ query: String, _ template: String) throws -> String {
+            try ProjectSearch.replaceAll(text, options: opts(query, regex: true), with: template).text
+        }
+        let emph = "\\\\emph\\{([^}]*)\\}"
+        XCTAssertEqual(try rep("\\emph{a} \\emph{b}", emph, "\\textit{$1}"), "\\textit{a} \\textit{b}")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "$1x"), "ax")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "$1st"), "ast")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "${1}x"), "ax")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "$12"), "a2")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "$3|${3}"), "|")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "$$1 $x $"), "$1 $x $")
+        XCTAssertEqual(try rep("ab", "(a)(b)", "\\$2\\n"), "\\b\\n")
+        XCTAssertEqual(try rep("ab", "(a)|(z)", "[$2]"), "[]b")
+    }
+
+    func testRegexAnchorsMatchBeforeCRLF() throws {
+        let text = "foo\r\nbar foo\r\nfoo"
+        XCTAssertEqual(try ranges(text, opts("foo$", regex: true)), [[1, 0, 3], [2, 9, 12], [3, 14, 17]])
+        XCTAssertEqual(try ranges(text, opts("^bar", regex: true)), [[2, 5, 8]])
+    }
+
     func testRegexAnchorsMatchAtLineBoundaries() throws {
         XCTAssertEqual(try ranges("abc\nbeta\nb x", opts("^b\\w*$", regex: true)), [[2, 4, 8]])
     }

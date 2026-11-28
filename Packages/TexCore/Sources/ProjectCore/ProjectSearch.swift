@@ -55,16 +55,15 @@ public enum ProjectSearch {
         return found
     }
 
-    /// Regex mode expands `$1`-style groups; literal mode inserts `replacement` verbatim.
+    /// Regex mode expands the template with `expand`; literal mode inserts `replacement` verbatim.
     public static func replaceAll(_ text: String, options: SearchOptions, with replacement: String) throws -> (text: String, count: Int) {
         guard let regex = try compile(options) else { return (text, 0) }
         let ns = text as NSString
-        let template = options.regex ? replacement : NSRegularExpression.escapedTemplate(for: replacement)
         let output = NSMutableString(capacity: ns.length)
         var last = 0, count = 0
         for result in reportable(regex, ns, wholeWord: options.wholeWord) {
             output.append(ns.substring(with: NSRange(location: last, length: result.range.location - last)))
-            output.append(regex.replacementString(for: result, in: text, offset: 0, template: template))
+            output.append(options.regex ? expand(replacement, result, ns) : replacement)
             last = NSMaxRange(result.range)
             count += 1
         }
@@ -89,6 +88,56 @@ public enum ProjectSearch {
         var replacement = String.UnicodeScalarView()
         replacement.append(contentsOf: n[prefix..<(n.count - suffix)])
         return (start..<(start + utf16(o[prefix..<(o.count - suffix)])), String(replacement))
+    }
+
+    /// `$N`/`${N}` insert group N and `$$` a `$`; everything else, `\` included,
+    /// is literal. `$N` takes the longest digit run naming an existing group, like
+    /// ICU; a missing group inserts nothing. Hand-written rather than an ICU
+    /// template, where `\` escapes, to match the Rust port.
+    private static func expand(_ template: String, _ result: NSTextCheckingResult, _ ns: NSString) -> String {
+        let t = Array(template.utf16)
+        func digit(_ i: Int) -> Int? { i < t.count && (0x30...0x39).contains(t[i]) ? Int(t[i] - 0x30) : nil }
+        func group(_ n: Int) -> String {
+            guard n < result.numberOfRanges, result.range(at: n).location != NSNotFound else { return "" }
+            return ns.substring(with: result.range(at: n))
+        }
+        var out = "", literal = 0, i = 0
+        while i < t.count {
+            guard t[i] == 0x24 else {
+                i += 1
+                continue
+            }
+            out += String(decoding: t[literal..<i], as: UTF16.self)
+            i += 1
+            if i < t.count, t[i] == 0x24 {
+                out += "$"
+                i += 1
+            } else if i < t.count, t[i] == 0x7B, digit(i + 1) != nil {
+                var j = i + 1, n = 0
+                while let d = digit(j) {
+                    n = min(n, 1_000_000) * 10 + d
+                    j += 1
+                }
+                if j < t.count, t[j] == 0x7D {
+                    out += group(n)
+                    i = j + 1
+                } else {
+                    out += "$"
+                }
+            } else if let first = digit(i) {
+                var n = first
+                i += 1
+                while let d = digit(i), n * 10 + d < result.numberOfRanges {
+                    n = n * 10 + d
+                    i += 1
+                }
+                out += group(n)
+            } else {
+                out += "$"
+            }
+            literal = i
+        }
+        return out + String(decoding: t[literal...], as: UTF16.self)
     }
 
     /// `nil` for an empty query, which finds nothing.

@@ -36,6 +36,7 @@ fn compile(options: &SearchOptions) -> Result<Option<Regex>, InvalidPattern> {
     RegexBuilder::new(&pattern)
         .case_insensitive(!options.case_sensitive)
         .multi_line(true)
+        .crlf(true)
         .build()
         .map(Some)
         .map_err(|e| InvalidPattern(e.to_string()))
@@ -86,7 +87,7 @@ pub fn search(text: &str, options: &SearchOptions) -> Result<Vec<SearchMatch>, I
     Ok(found)
 }
 
-/// Regex mode expands `$1`-style groups; literal mode inserts `replacement` verbatim.
+/// Regex mode expands the template with [`expand`]; literal mode inserts `replacement` verbatim.
 pub fn replace_all(
     text: &str,
     options: &SearchOptions,
@@ -98,7 +99,7 @@ pub fn replace_all(
         let m = caps.get(0).expect("group 0");
         out.push_str(&text[last..m.start()]);
         if options.regex {
-            caps.expand(replacement, &mut out);
+            expand(replacement, &caps, &mut out);
         } else {
             out.push_str(replacement);
         }
@@ -107,6 +108,52 @@ pub fn replace_all(
     }
     out.push_str(&text[last..]);
     Ok((out, count))
+}
+
+/// `$N`/`${N}` insert group N and `$$` a `$`; everything else, `\` included,
+/// is literal. `$N` takes the longest digit run naming an existing group, like
+/// ICU; a missing group inserts nothing. Mirrored by hand in the Swift port.
+fn expand(template: &str, caps: &Captures, out: &mut String) {
+    let t = template.as_bytes();
+    let digit = |i: usize| t.get(i).filter(|b| b.is_ascii_digit()).map(|b| usize::from(b - b'0'));
+    let group = |n: usize| caps.get(n).map_or("", |m| m.as_str());
+    let (mut literal, mut i) = (0, 0);
+    while i < t.len() {
+        if t[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        out.push_str(&template[literal..i]);
+        i += 1;
+        if t.get(i) == Some(&b'$') {
+            out.push('$');
+            i += 1;
+        } else if t.get(i) == Some(&b'{') && digit(i + 1).is_some() {
+            let (mut j, mut n) = (i + 1, 0);
+            while let Some(d) = digit(j) {
+                n = n.min(1_000_000) * 10 + d;
+                j += 1;
+            }
+            if t.get(j) == Some(&b'}') {
+                out.push_str(group(n));
+                i = j + 1;
+            } else {
+                out.push('$');
+            }
+        } else if let Some(first) = digit(i) {
+            let mut n = first;
+            i += 1;
+            while let Some(d) = digit(i).filter(|&d| n * 10 + d < caps.len()) {
+                n = n * 10 + d;
+                i += 1;
+            }
+            out.push_str(group(n));
+        } else {
+            out.push('$');
+        }
+        literal = i;
+    }
+    out.push_str(&template[literal..]);
 }
 
 /// The smallest UTF-16 range of `old` (and its replacement) that turns it

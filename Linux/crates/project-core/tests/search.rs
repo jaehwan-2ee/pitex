@@ -71,6 +71,33 @@ fn regex_mode_matches_and_expands_capture_groups() {
     assert_eq!(replace_all("x1 y22 z333", &re, "$1-").unwrap(), ("1- 22- 333-".to_string(), 3));
 }
 
+/// Shared template rule (both ports): in regex mode `$N` and `${N}` insert
+/// group N, `$$` inserts `$`; every other character, `\` included, is
+/// literal. `$N` takes the longest digit run that names an existing group,
+/// so `$1st` is group 1 then `st`; a missing group inserts nothing.
+#[test]
+fn regex_replacement_template_keeps_backslashes_and_expands_dollar_groups() {
+    let re = |q: &str| SearchOptions { regex: true, ..opts(q) };
+    let rep = |text: &str, q: &str, template: &str| replace_all(text, &re(q), template).unwrap().0;
+    let emph = "\\\\emph\\{([^}]*)\\}";
+    assert_eq!(rep("\\emph{a} \\emph{b}", emph, "\\textit{$1}"), "\\textit{a} \\textit{b}");
+    assert_eq!(rep("ab", "(a)(b)", "$1x"), "ax");
+    assert_eq!(rep("ab", "(a)(b)", "$1st"), "ast");
+    assert_eq!(rep("ab", "(a)(b)", "${1}x"), "ax");
+    assert_eq!(rep("ab", "(a)(b)", "$12"), "a2");
+    assert_eq!(rep("ab", "(a)(b)", "$3|${3}"), "|");
+    assert_eq!(rep("ab", "(a)(b)", "$$1 $x $"), "$1 $x $");
+    assert_eq!(rep("ab", "(a)(b)", "\\$2\\n"), "\\b\\n");
+    assert_eq!(rep("ab", "(a)|(z)", "[$2]"), "[]b");
+}
+
+#[test]
+fn regex_anchors_match_before_crlf() {
+    let text = "foo\r\nbar foo\r\nfoo";
+    assert_eq!(ranges(text, &SearchOptions { regex: true, ..opts("foo$") }), vec![(1, 0, 3), (2, 9, 12), (3, 14, 17)]);
+    assert_eq!(ranges(text, &SearchOptions { regex: true, ..opts("^bar") }), vec![(2, 5, 8)]);
+}
+
 #[test]
 fn regex_anchors_match_at_line_boundaries() {
     let re = SearchOptions { regex: true, ..opts("^b\\w*$") };
