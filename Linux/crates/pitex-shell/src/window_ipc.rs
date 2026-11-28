@@ -31,13 +31,14 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 fn show_in_window(file: &Path) -> bool {
     let (reply, owned) = std::sync::mpsc::channel();
     let file = file.to_path_buf();
+    let deadline = std::time::Instant::now() + TIMEOUT;
     gtk4::glib::MainContext::default().invoke(move || {
-        let shown = crate::app_ui::STATE.with(|s| {
-            let slot = s.borrow();
-            let mut state = slot.as_ref()?.try_borrow_mut().ok()?;
-            Some(state.show_if_owned(&file))
+        // A busy state queues the check; no window drops the sender, a "no".
+        crate::app_ui::with_app_state_mut(move |state| {
+            // Past the deadline the asker has already opened the file itself.
+            let shown = std::time::Instant::now() < deadline && state.show_if_owned(&file);
+            let _ = reply.send(shown);
         });
-        let _ = reply.send(shown == Some(true));
     });
     owned.recv_timeout(TIMEOUT).unwrap_or(false)
 }

@@ -22,7 +22,7 @@ use windows_platform::{
     WindowsWorkspaceOpener as PlatformWorkspaceOpener,
 };
 
-use crate::app_ui::{a11y, AppState, UiHandles, STATE, UI};
+use crate::app_ui::{a11y, with_app_state_mut, with_state_mut, AppState, UiHandles, STATE, UI};
 use crate::compat;
 use crate::l10n::tr;
 use crate::model::{ConsoleSection, WorkspaceBuildState};
@@ -84,9 +84,7 @@ pub fn build_console(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
             s.model.build_command_text = e.text().to_string();
             s.persist_commands();
         });
-        build_entry.connect_activate(move |_| {
-            if let Ok(mut s) = state3.try_borrow_mut() { s.start_build_action(); }
-        });
+        build_entry.connect_activate(move |_| with_state_mut(&state3, |s| s.start_build_action()));
     }
     ui.build_command_entry.replace(Some(build_entry.clone()));
     header.append(&build_entry);
@@ -101,7 +99,7 @@ pub fn build_console(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
     a11y(&run_build, "pitex.console.build", "build.start");
     {
         let state = state.clone();
-        run_build.connect_clicked(move |_| state.borrow_mut().start_build_action());
+        run_build.connect_clicked(move |_| with_state_mut(&state, |s| s.start_build_action()));
     }
     ui.build_button.replace(Some(run_build.clone()));
     header.append(&run_build);
@@ -135,7 +133,7 @@ pub fn build_console(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
     a11y(&run_custom, "pitex.console.customRun", "command.run_custom");
     {
         let state = state.clone();
-        run_custom.connect_clicked(move |_| state.borrow_mut().run_custom_command_action());
+        run_custom.connect_clicked(move |_| with_state_mut(&state, |s| s.run_custom_command_action()));
     }
     header.append(&run_custom);
     root.append(&header);
@@ -172,9 +170,7 @@ fn build_terminal_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     // `terminal_running`) or exits.
     {
         let state = state.clone();
-        terminal.spawn_shell(dir.as_deref(), move |ok| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.terminal_running = ok; }
-        });
+        terminal.spawn_shell(dir.as_deref(), move |ok| with_state_mut(&state, move |s| s.terminal_running = ok));
     }
     terminal.connect_exited(|term| {
         term.feed("\r\n\x1b[90m(shell exited)\x1b[0m\r\n");
@@ -200,9 +196,7 @@ fn build_issues_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
     filter.set_halign(gtk4::Align::Start);
     {
         let state = state.clone();
-        filter.connect_selected_notify(move |_| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.refresh_issues(); }
-        });
+        filter.connect_selected_notify(move |_| with_state_mut(&state, |s| s.refresh_issues()));
     }
     ui.issue_filter.replace(Some(filter.clone()));
     root.append(&filter);
@@ -219,14 +213,13 @@ fn build_issues_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
     {
         let state = state.clone();
         list.connect_row_activated(move |_, row| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
             let index = row
                 .child()
                 .map(|c| c.widget_name().to_string())
                 .and_then(|n| n.strip_prefix("issue-").map(str::to_string))
                 .and_then(|n| n.parse::<usize>().ok());
             if let Some(index) = index {
-                s.jump_to_issue(index);
+                with_state_mut(&state, move |s| s.jump_to_issue(index));
             }
         });
     }
@@ -300,12 +293,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     a11y(&new_branch, "pitex.git.branchNew", "git.branch_new");
     {
         let state = state.clone();
-        new_branch.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else {
-                return;
-            };
-            s.git_new_branch_dialog(None);
-        });
+        new_branch.connect_clicked(move |_| with_state_mut(&state, |s| s.git_new_branch_dialog(None)));
     }
     header.append(&new_branch);
 
@@ -406,7 +394,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
         let model = changes_model.clone();
         changes_list.connect_activate(move |_, position| {
             if let Some(crate::git_list::Row::Change(change)) = model.row(position) {
-                if let Ok(mut s) = state.try_borrow_mut() { s.git_open_working_diff(&change); }
+                with_state_mut(&state, move |s| s.git_open_working_diff(&change));
             }
         });
     }
@@ -451,13 +439,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
                 && mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
                 && view.has_focus()
             {
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            st.git_commit();
-                        }
-                    }
-                });
+                with_app_state_mut(|st| st.git_commit());
                 return gtk4::glib::Propagation::Stop;
             }
             gtk4::glib::Propagation::Proceed
@@ -475,12 +457,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     a11y(&commit_button, "pitex.git.commit", "git.commit");
     {
         let state = state.clone();
-        commit_button.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else {
-                return;
-            };
-            s.git_commit();
-        });
+        commit_button.connect_clicked(move |_| with_state_mut(&state, |s| s.git_commit()));
     }
     ui.git_commit_button.replace(Some(commit_button.clone()));
     commit_row.append(&commit_button);
@@ -490,12 +467,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     a11y(&suggest_button, "pitex.git.suggest", "git.suggest");
     {
         let state = state.clone();
-        suggest_button.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else {
-                return;
-            };
-            s.git_suggest_message();
-        });
+        suggest_button.connect_clicked(move |_| with_state_mut(&state, |s| s.git_suggest_message()));
     }
     ui.git_suggest_button.replace(Some(suggest_button.clone()));
     commit_row.append(&suggest_button);
@@ -522,20 +494,21 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
         // `toggleGitCommit` — activation expands/collapses the file list.
         let state = state.clone();
         graph_list.connect_row_activated(move |_, row| {
-            let hash = row.widget_name();
-            let hash = hash.strip_prefix("pitex.git.commit.").unwrap_or(&hash);
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            let Some(commit) = s
-                .model
-                .git_commits
-                .iter()
-                .find(|c| c.hash == hash)
-                .cloned()
-            else {
-                return;
-            };
-            s.git_toggle_commit(&commit);
-            s.refresh_git_panel();
+            let name = row.widget_name();
+            let hash = name.strip_prefix("pitex.git.commit.").unwrap_or(&name).to_string();
+            with_state_mut(&state, move |s| {
+                let Some(commit) = s
+                    .model
+                    .git_commits
+                    .iter()
+                    .find(|c| c.hash == hash)
+                    .cloned()
+                else {
+                    return;
+                };
+                s.git_toggle_commit(&commit);
+                s.refresh_git_panel();
+            });
         });
     }
     graph_scroll.set_child(Some(&graph_list));
@@ -557,12 +530,7 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     a11y(&init, "pitex.git.init", "git.init");
     {
         let state = state.clone();
-        init.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else {
-                return;
-            };
-            s.git_init();
-        });
+        init.connect_clicked(move |_| with_state_mut(&state, |s| s.git_init()));
     }
     empty_box.append(&init);
     // `git_error` mirrored from the repo page — an unreachable device
@@ -604,12 +572,7 @@ fn git_tool_button(
     let button = gtk4::Button::from_icon_name(icon);
     compat::initial_tooltip(&button, &tr(lang, tip));
     let state = state.clone();
-    button.connect_clicked(move |_| {
-        let Ok(mut s) = state.try_borrow_mut() else {
-            return;
-        };
-        action(&mut s);
-    });
+    button.connect_clicked(move |_| with_state_mut(&state, action));
     button
 }
 
@@ -636,15 +599,7 @@ pub(crate) fn git_section_row(
     let button = gtk4::Button::from_icon_name(icon);
     compat::initial_tooltip(&button, tip);
     button.add_css_class("flat");
-    button.connect_clicked(move |_| {
-        STATE.with(|s| {
-            if let Some(state) = s.borrow().as_ref() {
-                if let Ok(mut st) = state.try_borrow_mut() {
-                    action(&mut st);
-                }
-            }
-        });
-    });
+    button.connect_clicked(move |_| with_app_state_mut(action));
     hbox.append(&button);
     hbox
 }
@@ -708,13 +663,8 @@ pub(crate) fn git_change_row(change: &GitChange, lang: &str) -> gtk4::Box {
         compat::initial_tooltip(&open, &tr(lang, "git.open_file"));
         open.add_css_class("flat");
         open.connect_clicked(move |_| {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        st.git_open_change(&change);
-                    }
-                }
-            });
+            let change = change.clone();
+            with_app_state_mut(move |st| st.git_open_change(&change));
         });
         hbox.append(&open);
     }
@@ -734,15 +684,12 @@ pub(crate) fn git_change_row(change: &GitChange, lang: &str) -> gtk4::Box {
         ));
         toggle.add_css_class("flat");
         toggle.connect_clicked(move |_| {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        if change.staged {
-                            st.git_unstage(&change);
-                        } else {
-                            st.git_stage(&change);
-                        }
-                    }
+            let change = change.clone();
+            with_app_state_mut(move |st| {
+                if change.staged {
+                    st.git_unstage(&change);
+                } else {
+                    st.git_stage(&change);
                 }
             });
         });
@@ -754,13 +701,10 @@ pub(crate) fn git_change_row(change: &GitChange, lang: &str) -> gtk4::Box {
         compat::initial_tooltip(&discard, &tr(lang, "git.discard"));
         discard.add_css_class("flat");
         discard.connect_clicked(move |_| {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        st.git_pending_discard = Some(change.clone());
-                        st.git_discard_dialog();
-                    }
-                }
+            let change = change.clone();
+            with_app_state_mut(move |st| {
+                st.git_pending_discard = Some(change);
+                st.git_discard_dialog();
             });
         });
         hbox.append(&discard);
@@ -903,13 +847,8 @@ fn commit_file_row(
         let commit = commit.clone();
         let file = file.clone();
         button.connect_clicked(move |_| {
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        st.git_open_commit_diff(&commit, file.clone());
-                    }
-                }
-            });
+            let (commit, file) = (commit.clone(), file.clone());
+            with_app_state_mut(move |st| st.git_open_commit_diff(&commit, file));
         });
     }
     button
@@ -939,13 +878,8 @@ fn attach_commit_menu(row: &gtk4::ListBoxRow, commit: &GitCommit, lang: &'static
             let popover = popover.clone();
             open.connect_clicked(move |_| {
                 popover.popdown();
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            st.git_open_commit_full_diff(&commit);
-                        }
-                    }
-                });
+                let commit = commit.clone();
+                with_app_state_mut(move |st| st.git_open_commit_full_diff(&commit));
             });
         }
         vbox.append(&open);
@@ -987,13 +921,7 @@ fn attach_commit_menu(row: &gtk4::ListBoxRow, commit: &GitCommit, lang: &'static
             branch.connect_clicked(move |_| {
                 popover.popdown();
                 let hash = hash.clone();
-                STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(mut st) = state.try_borrow_mut() {
-                            st.git_new_branch_dialog(Some(hash.clone()));
-                        }
-                    }
-                });
+                with_app_state_mut(move |st| st.git_new_branch_dialog(Some(hash)));
             });
         }
         vbox.append(&branch);
@@ -1149,13 +1077,12 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     a11y(&clear, "pitex.agent.newSession", "assistant.clear");
     {
         let state = state.clone();
-        clear.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
+        clear.connect_clicked(move |_| with_state_mut(&state, |s| {
             if let Some(agent) = s.agent.as_mut() {
                 agent.new_session();
             }
             s.refresh_assistant();
-        });
+        }));
     }
     controls.append(&clear);
 
@@ -1165,12 +1092,11 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     {
         let state = state.clone();
         // The popover opens from `refresh_assistant` once the list is fresh.
-        history.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
+        history.connect_clicked(move |_| with_state_mut(&state, |s| {
             let Some(agent) = s.agent.as_mut() else { return };
             agent.open_history();
             s.refresh_assistant();
-        });
+        }));
     }
     ui.agent_history_button.replace(Some(history.clone()));
     controls.append(&history);
@@ -1284,12 +1210,12 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     a11y(&chip_close, "pitex.assistant.selectionRemove", "assistant.selection_remove");
     {
         let state = state.clone();
-        chip_close.connect_clicked(move |_| {
-            if let Some(agent) = state.borrow_mut().agent.as_mut() {
+        chip_close.connect_clicked(move |_| with_state_mut(&state, |s| {
+            if let Some(agent) = s.agent.as_mut() {
                 agent.clear_selection_attachment();
             }
-            if let Ok(mut s) = state.try_borrow_mut() { s.refresh_selection_chip(); }
-        });
+            s.refresh_selection_chip();
+        }));
     }
     chip.append(&chip_label);
     chip.append(&chip_close);
@@ -1355,9 +1281,7 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         let state = state.clone();
         attach.connect_clicked(move |b| {
             let state2 = state.clone();
-            attach_files_dialog(b, move |paths| {
-                if let Ok(mut s) = state2.try_borrow_mut() { s.attach_files_action(paths); }
-            });
+            attach_files_dialog(b, move |paths| with_state_mut(&state2, move |s| s.attach_files_action(paths)));
         });
     }
     ui.agent_attach_button.replace(Some(attach.clone()));
@@ -1594,7 +1518,7 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
                 return gtk4::glib::Propagation::Proceed;
             }
             let now = mods.intersects(gtk4::gdk::ModifierType::CONTROL_MASK | gtk4::gdk::ModifierType::META_MASK);
-            if let Ok(mut s) = state.try_borrow_mut() { s.send_agent_draft(now); }
+            with_state_mut(&state, move |s| s.send_agent_draft(now));
             gtk4::glib::Propagation::Stop
         });
         entry.add_controller(keys);
@@ -1615,7 +1539,7 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
             clipboard.read_texture_async(gtk4::gio::Cancellable::NONE, move |result| {
                 if let Ok(Some(texture)) = result {
                     let bytes = texture.save_to_png_bytes();
-                    if let Ok(mut s) = state.try_borrow_mut() { s.attach_image_bytes("pasted.png", "image/png", &bytes); }
+                    with_state_mut(&state, move |s| s.attach_image_bytes("pasted.png", "image/png", &bytes));
                 }
             });
         });
@@ -1628,14 +1552,14 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         drop.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let state = state.clone();
         drop.connect_drop(move |_, value, _, _| {
-            let Ok(mut s) = state.try_borrow_mut() else { return false };
             if let Ok(texture) = value.get::<gtk4::gdk::Texture>() {
-                s.attach_image_bytes("dropped.png", "image/png", &texture.save_to_png_bytes());
+                let png = texture.save_to_png_bytes();
+                with_state_mut(&state, move |s| s.attach_image_bytes("dropped.png", "image/png", &png));
                 return true;
             }
             let Ok(files) = value.get::<gtk4::gdk::FileList>() else { return false };
             let paths: Vec<String> = files.files().iter().filter_map(|f| f.path()).map(|p| p.to_string_lossy().into_owned()).collect();
-            s.attach_files_action(paths);
+            with_state_mut(&state, move |s| s.attach_files_action(paths));
             true
         });
         composer.add_controller(drop);
@@ -1691,9 +1615,7 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     a11y(&send, "pitex.assistantSend", "assistant.send");
     {
         let state = state.clone();
-        send.connect_clicked(move |_| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.send_agent_draft(false); }
-        });
+        send.connect_clicked(move |_| with_state_mut(&state, |s| s.send_agent_draft(false)));
     }
     ui.agent_send_button.replace(Some(send.clone()));
     composer.append(&send);
@@ -1705,11 +1627,11 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     a11y(&stop, "pitex.assistantCancel", "assistant.stop");
     {
         let state = state.clone();
-        stop.connect_clicked(move |_| {
-            if let Some(agent) = state.borrow_mut().agent.as_mut() {
+        stop.connect_clicked(move |_| with_state_mut(&state, |s| {
+            if let Some(agent) = s.agent.as_mut() {
                 agent.stop();
             }
-        });
+        }));
     }
     ui.agent_stop_button.replace(Some(stop.clone()));
     composer.append(&stop);
@@ -1785,8 +1707,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     a11y(&external, "pitex.pdf.openExternal", "preview.open_external");
     {
         let state = state.clone();
-        external.connect_clicked(move |_| {
-            let Ok(s) = state.try_borrow() else { return };
+        external.connect_clicked(move |_| with_state_mut(&state, |s| {
             if let Some(binding) = &s.model.synctex_binding {
                 // `workspace.openDocument` — the Linux port opens through
                 // xdg-open; a raw "file://{path}" URI breaks on spaces/%s.
@@ -1795,7 +1716,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
                     &binding.pdf_url,
                 );
             }
-        });
+        }));
     }
     toolbar.append(&external);
     let download = gtk4::Button::from_icon_name("document-save-symbolic");
@@ -1804,28 +1725,17 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     {
         let state = state.clone();
         download.connect_clicked(move |b| {
-            let pdf = {
-                let Ok(s) = state.try_borrow() else { return };
-                match &s.model.build_state {
-                    WorkspaceBuildState::Succeeded { pdf, .. } => Some(pdf.clone()),
-                    _ => None,
-                }
-            };
-            if let Some(data) = pdf {
-                let name = {
-                    let Ok(s) = state.try_borrow() else { return };
-                    s.pdf_display_name()
-                };
-                let window = b.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-                let state = state.clone();
-                compat::save_file(window.as_ref(), "Save PDF", Some(name.as_str()), move |path| {
+            let window = b.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+            let state2 = state.clone();
+            with_state_mut(&state, move |s| {
+                let WorkspaceBuildState::Succeeded { pdf: data, .. } = &s.model.build_state else { return };
+                let data = data.clone();
+                compat::save_file(window.as_ref(), "Save PDF", Some(s.pdf_display_name().as_str()), move |path| {
                     if let Err(error) = document_session_core::AtomicDocumentStore::replace_bytes(&data, &path) {
-                        if let Ok(st) = state.try_borrow() {
-                            st.toast(&error);
-                        }
+                        with_state_mut(&state2, move |st| st.toast(&error));
                     }
                 });
-            }
+            });
         });
     }
     toolbar.append(&download);
@@ -1849,19 +1759,19 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     compat::initial_tooltip(&zoom_in, &tr(lang, "preview.zoom_in"));
     {
         let s = state.clone();
-        prev.connect_clicked(move |_| s.borrow_mut().pdf_prev_page());
+        prev.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_prev_page()));
     }
     {
         let s = state.clone();
-        next.connect_clicked(move |_| s.borrow_mut().pdf_next_page());
+        next.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_next_page()));
     }
     {
         let s = state.clone();
-        zoom_out.connect_clicked(move |_| s.borrow_mut().pdf_zoom(1.0 / 1.15));
+        zoom_out.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom(1.0 / 1.15)));
     }
     {
         let s = state.clone();
-        zoom_in.connect_clicked(move |_| s.borrow_mut().pdf_zoom(1.15));
+        zoom_in.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom(1.15)));
     }
     nav.append(&prev);
     nav.append(&next);
@@ -1905,18 +1815,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     }
     {
         let state = state.clone();
-        scroll.vadjustment().connect_value_changed(move |_| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.on_pdf_scrolled();
-            } else {
-                let state = state.clone();
-                gtk4::glib::idle_add_local_once(move || {
-                    if let Ok(mut s) = state.try_borrow_mut() {
-                        s.on_pdf_scrolled();
-                    }
-                });
-            }
-        });
+        scroll.vadjustment().connect_value_changed(move |_| with_state_mut(&state, |s| s.on_pdf_scrolled()));
     }
     // Highlight rectangle drawn on top after forward sync. Reparented onto
     // the destination page when a forward sync arrives.
@@ -2006,7 +1905,14 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
                 }
                 let Some(state) = state.upgrade() else { return };
                 let Ok(picture) = gesture.widget().downcast::<gtk4::Picture>() else { return };
-                if state.borrow_mut().pdf_pointer_drag_begin(page, &picture, x, y) {
+                // The claim is decided now, so a busy state denies instead of queueing.
+                let Ok(mut s) = state.try_borrow_mut() else {
+                    gesture.set_state(gtk4::EventSequenceState::Denied);
+                    return;
+                };
+                let claim = s.pdf_pointer_drag_begin(page, &picture, x, y);
+                drop(s);
+                if claim {
                     gesture.set_state(gtk4::EventSequenceState::Claimed);
                     gesture.widget().grab_focus();
                 }
@@ -2018,7 +1924,7 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
                 let Some((x, y)) = gesture.start_point() else { return };
                 let Some(state) = state.upgrade() else { return };
                 let Ok(picture) = gesture.widget().downcast::<gtk4::Picture>() else { return };
-                state.borrow_mut().pdf_pointer_drag_update(page, &picture, x + dx, y + dy, dx, dy);
+                with_state_mut(&state, move |s| s.pdf_pointer_drag_update(page, &picture, x + dx, y + dy, dx, dy));
             }
         });
         drag.connect_drag_end({
@@ -2027,7 +1933,9 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
                 let Some((x, y)) = gesture.start_point() else { return };
                 let Some(state) = state.upgrade() else { return };
                 let Ok(picture) = gesture.widget().downcast::<gtk4::Picture>() else { return };
-                state.borrow_mut().pdf_pointer_drag_end(page, &picture, x + dx, y + dy, dx, dy);
+                // Fires synchronously when a re-render removes the page mid-drag,
+                // under the renderer's own borrow; queue instead of panicking.
+                with_state_mut(&state, move |s| s.pdf_pointer_drag_end(page, &picture, x + dx, y + dy, dx, dy));
             }
         });
         picture.add_controller(drag);
@@ -2060,9 +1968,8 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
                     return;
                 }
                 let Some(state) = state.upgrade() else { return };
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    s.pdf_click(page, &picture_for_click, x, y);
-                };
+                let picture = picture_for_click.clone();
+                with_state_mut(&state, move |s| s.pdf_click(page, &picture, x, y));
             }
         });
         picture.add_controller(click);
@@ -2107,17 +2014,19 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         // `applyPreset` — the workspace command while a project is open,
         // `defaultBuildCommand` otherwise.
         apply.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            if s.model.has_project() {
-                s.model.build_command_text = cmd.clone();
-                s.persist_commands();
-                s.sync_build_entries();
-            } else {
-                s.store.set_default_build_command(&cmd);
-            }
-            if let Some(e) = build_cmd_cell.borrow().as_ref() {
-                e.set_text(&cmd);
-            }
+            let (cmd, build_cmd_cell) = (cmd.clone(), build_cmd_cell.clone());
+            with_state_mut(&state, move |s| {
+                if s.model.has_project() {
+                    s.model.build_command_text = cmd.clone();
+                    s.persist_commands();
+                    s.sync_build_entries();
+                } else {
+                    s.store.set_default_build_command(&cmd);
+                }
+                if let Some(e) = build_cmd_cell.borrow().as_ref() {
+                    e.set_text(&cmd);
+                }
+            });
         });
         row.add_suffix(&apply);
         presets_group.add(&row);
@@ -2168,14 +2077,16 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         custom_cmd.connect_changed(move |row| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            if s.model.has_project() {
-                s.model.custom_command_text = row.text().to_string();
-                s.persist_commands();
-                s.sync_build_entries();
-            } else {
-                s.store.set_default_custom_command(&row.text());
-            }
+            let text = row.text().to_string();
+            with_state_mut(&state, move |s| {
+                if s.model.has_project() {
+                    s.model.custom_command_text = text;
+                    s.persist_commands();
+                    s.sync_build_entries();
+                } else {
+                    s.store.set_default_custom_command(&text);
+                }
+            });
         });
     }
     commands.add(&custom_cmd_row);
@@ -2188,7 +2099,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         switch_pdf.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_switch_to_pdf_on_build(r.is_active()); }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_switch_to_pdf_on_build(on));
         });
     }
     behavior.add(&switch_pdf_row);
@@ -2197,7 +2109,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         jump.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_jump_to_cursor_after_build(r.is_active()); }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_jump_to_cursor_after_build(on));
         });
     }
     behavior.add(&jump_row);
@@ -2206,11 +2119,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         stop_err.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.update_build_prefs(|b| {
-                    b.stops_after_first_error = r.is_active();
-                });
-            }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.update_build_prefs(|b| b.stops_after_first_error = on));
         });
     }
     behavior.add(&stop_err_row);
@@ -2219,11 +2129,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         passes.connect_value_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.update_build_prefs(|b| {
-                    b.maximum_passes = r.value().clamp(1.0, 10.0) as u8;
-                });
-            }
+            let v = r.value().clamp(1.0, 10.0) as u8;
+            with_state_mut(&state, move |s| s.update_build_prefs(|b| b.maximum_passes = v));
         });
     }
     behavior.add(&passes_row);
@@ -2255,10 +2162,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         live_auto.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_live_compile_enabled(r.is_active());
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_live_compile_enabled(on);
                 s.apply_live_settings();
-            }
+            });
         });
     }
     live_group.add(&live_auto_row);
@@ -2268,10 +2176,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         live_delay.connect_value_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_live_compile_delay_milliseconds(r.value() as i64);
+            let v = r.value() as i64;
+            with_state_mut(&state, move |s| {
+                s.store.set_live_compile_delay_milliseconds(v);
                 s.apply_live_settings();
-            }
+            });
         });
     }
     live_group.add(&live_delay_row);
@@ -2281,9 +2190,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         live_follow.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_live_compile_follow_cursor(r.is_active());
-            }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_live_compile_follow_cursor(on));
         });
     }
     live_group.add(&live_follow_row);
@@ -2310,21 +2218,19 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let state = state.clone();
         let live_auto_row = live_auto_row.clone();
         live_backend.connect_selected_notify(move |r| {
-            if state.borrow().model.remote.is_some() { return; }
             let v = ["embedded", "compiler"]
                 .get(r.selected() as usize)
                 .copied()
                 .unwrap_or("embedded");
-            live_auto_row.set_subtitle(if v == "embedded" {
-                &live_auto_note_embedded
-            } else {
-                &live_auto_note_compiler
-            });
-            if let Ok(mut s) = state.try_borrow_mut() {
+            let note = if v == "embedded" { live_auto_note_embedded.clone() } else { live_auto_note_compiler.clone() };
+            let live_auto_row = live_auto_row.clone();
+            with_state_mut(&state, move |s| {
+                if s.model.remote.is_some() { return; }
+                live_auto_row.set_subtitle(&note);
                 s.store.set_live_preview_backend(v);
                 // Retires the other backend's session/runs immediately.
                 s.apply_live_settings();
-            }
+            });
         });
     }
     // Builds without the helper offer compiler previews for local projects;
@@ -2341,7 +2247,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         shell_path.connect_changed(move |row| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_custom_shell_executable(&row.text()); }
+            let t = row.text().to_string();
+            with_state_mut(&state, move |s| s.store.set_custom_shell_executable(&t));
         });
     }
     shell_group.add(&shell_path_row);
@@ -2350,7 +2257,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         ack.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.update_shell_acknowledgement(r.is_active()); }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.update_shell_acknowledgement(on));
         });
     }
     shell_group.add(&ack_row);
@@ -2364,9 +2272,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         fallback.connect_changed(move |row| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.set_shell_execution(&row.text());
-            }
+            let t = row.text().to_string();
+            with_state_mut(&state, move |s| s.set_shell_execution(&t));
         });
     }
     // `.help("settings.compile.fallback_help")`
@@ -2401,10 +2308,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         live.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_markdown_live_preview(r.is_active());
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_markdown_live_preview(on);
                 s.render_markdown_now();
-            }
+            });
         });
     }
     preview_group.add(&live_row);
@@ -2414,9 +2322,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         sync.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_markdown_sync_scroll(r.is_active());
-            }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_markdown_sync_scroll(on));
         });
     }
     preview_group.add(&sync_row);
@@ -2441,10 +2348,10 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 .get(r.selected() as usize)
                 .copied()
                 .unwrap_or("system");
-            if let Ok(mut s) = state.try_borrow_mut() {
+            with_state_mut(&state, move |s| {
                 s.store.set_markdown_theme(v);
                 s.render_markdown_now();
-            }
+            });
         });
     }
     preview_group.add(&theme);
@@ -2454,10 +2361,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         size.connect_value_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_markdown_font_size(r.value());
+            let v = r.value();
+            with_state_mut(&state, move |s| {
+                s.store.set_markdown_font_size(v);
                 s.render_markdown_now();
-            }
+            });
         });
     }
     preview_group.add(&size_row);
@@ -2506,10 +2414,9 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             if remote_project {
                 return;
             }
-            delay.set_sensitive(r.is_active());
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_auto_save(r.is_active());
-            }
+            let on = r.is_active();
+            delay.set_sensitive(on);
+            with_state_mut(&state, move |s| s.store.set_auto_save(on));
         });
     }
     let delay_items = [
@@ -2537,7 +2444,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 1 => 5,
                 _ => 10,
             };
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_auto_save_delay(v); }
+            with_state_mut(&state, move |s| s.store.set_auto_save_delay(v));
         });
     }
     autosave_group.add(&delay);
@@ -2550,7 +2457,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         confirm.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_confirm_overwrite(r.is_active()); }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_confirm_overwrite(on));
         });
     }
     editing.add(&confirm_row);
@@ -2560,10 +2468,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         autocomplete.connect_active_notify(move |r| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.update_editor_prefs(|e| {
-                e.completes_delimiters = r.is_active();
-            });
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.update_editor_prefs(|e| e.completes_delimiters = on));
         });
     }
     editing.add(&autocomplete_row);
@@ -2572,9 +2478,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         folding.connect_active_notify(move |r| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.store.set_code_folding(r.is_active());
-            s.apply_editor_preferences();
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_code_folding(on);
+                s.apply_editor_preferences();
+            });
         });
     }
     editing.add(&folding_row);
@@ -2583,9 +2491,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         minimap.connect_active_notify(move |r| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.store.set_minimap(r.is_active());
-            s.apply_editor_preferences();
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_minimap(on);
+                s.apply_editor_preferences();
+            });
         });
     }
     editing.add(&minimap_row);
@@ -2603,11 +2513,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         tab_width.connect_value_notify(move |r| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.update_editor_prefs(|e| {
-                e.tab_width = r.value().clamp(1.0, 16.0) as u8;
+            let w = r.value().clamp(1.0, 16.0) as u8;
+            with_state_mut(&state, move |s| {
+                s.update_editor_prefs(|e| e.tab_width = w);
+                s.apply_editor_preferences();
             });
-            s.apply_editor_preferences();
         });
     }
     session_group.add(&tab_width_row);
@@ -2616,11 +2526,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         wrap.connect_active_notify(move |r| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.update_editor_prefs(|e| {
-                e.wraps_lines = r.is_active();
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.update_editor_prefs(|e| e.wraps_lines = on);
+                s.apply_editor_preferences();
             });
-            s.apply_editor_preferences();
         });
     }
     session_group.add(&wrap_row);
@@ -2636,7 +2546,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         inverse_highlight.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_inverse_sync_highlight(r.is_active()); }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_inverse_sync_highlight(on));
         });
     }
     synctex_group.add(&inverse_highlight_row);
@@ -2646,14 +2557,15 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         forward_highlight.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_forward_sync_highlight(r.is_active());
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_forward_sync_highlight(on);
                 // `clearSyncHighlight()` when the preference turns off — the
                 // generation bump also cancels a pending auto-hide.
-                if !r.is_active() {
+                if !on {
                     s.clear_synctex_highlight();
                 }
-            }
+            });
         });
     }
     synctex_group.add(&forward_highlight_row);
@@ -2732,10 +2644,10 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let eq_delay = eq_delay.clone();
         eq_enabled.connect_active_notify(move |r| {
             let on = r.is_active();
-            if let Ok(mut s) = state.try_borrow_mut() {
+            with_state_mut(&state, move |s| {
                 s.store.set_equation_preview_enabled(on);
                 s.sync_equation_preview();
-            }
+            });
             eq_typing_row.set_sensitive(on);
             eq_placement.set_sensitive(on);
             eq_renderer.set_sensitive(on);
@@ -2745,30 +2657,31 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         eq_typing.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_equation_preview_while_typing(r.is_active());
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_equation_preview_while_typing(on);
                 s.sync_equation_preview();
-            }
+            });
         });
     }
     {
         let state = state.clone();
         eq_placement.connect_selected_notify(move |r| {
             let v = if r.selected() == 1 { "below" } else { "above" };
-            if let Ok(mut s) = state.try_borrow_mut() {
+            with_state_mut(&state, move |s| {
                 s.store.set_equation_preview_placement(v);
                 s.sync_equation_preview();
-            }
+            });
         });
     }
     {
         let state = state.clone();
         eq_renderer.connect_selected_notify(move |r| {
             let v = if r.selected() == 1 { "fastWithTeXFallback" } else { "fast" };
-            if let Ok(mut s) = state.try_borrow_mut() {
+            with_state_mut(&state, move |s| {
                 s.store.set_equation_preview_renderer(v);
                 s.sync_equation_preview();
-            }
+            });
         });
     }
     {
@@ -2779,10 +2692,10 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 2 => 150,
                 _ => 80,
             };
-            if let Ok(mut s) = state.try_borrow_mut() {
+            with_state_mut(&state, move |s| {
                 s.store.set_equation_preview_delay_milliseconds(v);
                 s.sync_equation_preview();
-            }
+            });
         });
     }
     // `Text("settings.synctex.highlight_note").font(.caption)` — a subtitle
@@ -2837,26 +2750,30 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let palette_refreshing = palette_refreshing.clone();
         preset.connect_selected_notify(move |r| {
             if let Some(p) = crate::settings::AppearanceThemePreset::ALL.get(r.selected() as usize) {
-                let Ok(mut s) = state.try_borrow_mut() else { return };
-                {
-                    let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
-                    appearance.apply_preset(store.prefs_mut(), *p);
-                }
-                s.apply_theme();
-                s.rehighlight();
-                palette_refreshing.set(true);
-                for (i, well) in color_wells.borrow().iter().enumerate() {
-                    let (r2, g, b, a) = s
-                        .appearance
-                        .color(s.store.prefs(), crate::settings::AppearanceColorRole::ALL[i]);
-                    well.set_rgba(&gtk4::gdk::RGBA::new(
-                        r2 as f32, g as f32, b as f32, a as f32,
-                    ));
-                }
-                palette_refreshing.set(false);
-                if let Some(l) = preview_label_cell.borrow().as_ref() {
-                    apply_syntax_preview(&s, l);
-                }
+                let p = *p;
+                let (color_wells, preview_label_cell, palette_refreshing) =
+                    (color_wells.clone(), preview_label_cell.clone(), palette_refreshing.clone());
+                with_state_mut(&state, move |s| {
+                    {
+                        let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
+                        appearance.apply_preset(store.prefs_mut(), p);
+                    }
+                    s.apply_theme();
+                    s.rehighlight();
+                    palette_refreshing.set(true);
+                    for (i, well) in color_wells.borrow().iter().enumerate() {
+                        let (r2, g, b, a) = s
+                            .appearance
+                            .color(s.store.prefs(), crate::settings::AppearanceColorRole::ALL[i]);
+                        well.set_rgba(&gtk4::gdk::RGBA::new(
+                            r2 as f32, g as f32, b as f32, a as f32,
+                        ));
+                    }
+                    palette_refreshing.set(false);
+                    if let Some(l) = preview_label_cell.borrow().as_ref() {
+                        apply_syntax_preview(s, l);
+                    }
+                });
             }
         });
     }
@@ -2895,7 +2812,6 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let state = state.clone();
         let restart_row = restart_row.clone();
         language_row.connect_selected_notify(move |r| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
             let lang = match r.selected() {
                 1 => crate::settings::AppLanguage::En,
                 2 => crate::settings::AppLanguage::Ko,
@@ -2906,9 +2822,12 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 7 => crate::settings::AppLanguage::Es,
                 _ => crate::settings::AppLanguage::System,
             };
-            let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
-            appearance.set_language(store.prefs_mut(), lang);
-            restart_row.set_visible(s.appearance.language_restart_pending());
+            let restart_row = restart_row.clone();
+            with_state_mut(&state, move |s| {
+                let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
+                appearance.set_language(store.prefs_mut(), lang);
+                restart_row.set_visible(s.appearance.language_restart_pending());
+            });
         });
     }
     theme_group.add(&language_row);
@@ -2937,18 +2856,20 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let preview_label = preview_label.clone();
         font_button.connect_changed(move |b| {
             if let Some(desc) = b.font_desc() {
-                let Ok(mut s) = state.try_borrow_mut() else { return };
                 let family = desc.family().map(|f| f.to_string()).unwrap_or_default();
                 // `Slider(value: $appearance.fontSize, in: 9...24, step: 1)`
                 let size = (desc.size() as f64 / gtk4::pango::SCALE as f64).clamp(9.0, 24.0);
-                let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
-                appearance.set_font(store.prefs_mut(), &family, size);
-                // The editor's font rides in the `.pitex-editor` display CSS —
-                // `apply_theme` regenerates it; `apply_editor_preferences`
-                // covers the terminal font.
-                s.apply_theme();
-                s.apply_editor_preferences();
-                apply_syntax_preview(&s, &preview_label);
+                let preview_label = preview_label.clone();
+                with_state_mut(&state, move |s| {
+                    let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
+                    appearance.set_font(store.prefs_mut(), &family, size);
+                    // The editor's font rides in the `.pitex-editor` display CSS —
+                    // `apply_theme` regenerates it; `apply_editor_preferences`
+                    // covers the terminal font.
+                    s.apply_theme();
+                    s.apply_editor_preferences();
+                    apply_syntax_preview(s, &preview_label);
+                });
             }
         });
     }
@@ -2973,43 +2894,45 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let term_font_picker_row = term_font_picker_row.clone();
         let term_font_button = term_font_button.clone_ref();
         term_font_switch.connect_active_notify(move |sw| {
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            if sw.is_active() {
-                // Seed with the editor font so the picker shows a real font.
-                let (family, size) = {
-                    let a = &s.appearance;
-                    (
-                        if a.font_family.is_empty() { "Monospace".to_string() } else { a.font_family.clone() },
-                        a.font_size,
-                    )
-                };
-                {
-                    let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
-                    appearance.set_terminal_font(store.prefs_mut(), &family, size);
+            let on = sw.is_active();
+            term_font_picker_row.set_sensitive(on);
+            let term_font_button = term_font_button.clone_ref();
+            with_state_mut(&state, move |s| {
+                if on {
+                    // Seed with the editor font so the picker shows a real font.
+                    let (family, size) = {
+                        let a = &s.appearance;
+                        (
+                            if a.font_family.is_empty() { "Monospace".to_string() } else { a.font_family.clone() },
+                            a.font_size,
+                        )
+                    };
+                    {
+                        let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
+                        appearance.set_terminal_font(store.prefs_mut(), &family, size);
+                    }
+                    term_font_button.set_font_desc(&s.terminal_font_desc());
+                } else {
+                    {
+                        let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
+                        appearance.set_terminal_font(store.prefs_mut(), "", 13.0);
+                    }
                 }
-                term_font_button.set_font_desc(&s.terminal_font_desc());
-            } else {
-                {
-                    let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
-                    appearance.set_terminal_font(store.prefs_mut(), "", 13.0);
-                }
-            }
-            term_font_picker_row.set_sensitive(sw.is_active());
-            s.apply_editor_preferences();
+                s.apply_editor_preferences();
+            });
         });
     }
     {
         let state = state.clone();
         term_font_button.connect_changed(move |b| {
             if let Some(desc) = b.font_desc() {
-                let Ok(mut s) = state.try_borrow_mut() else { return };
                 let family = desc.family().map(|f| f.to_string()).unwrap_or_default();
                 let size = (desc.size() as f64 / gtk4::pango::SCALE as f64).clamp(9.0, 24.0);
-                {
+                with_state_mut(&state, move |s| {
                     let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
                     appearance.set_terminal_font(store.prefs_mut(), &family, size);
-                }
-                s.apply_editor_preferences();
+                    s.apply_editor_preferences();
+                });
             }
         });
     }
@@ -3040,7 +2963,6 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 if palette_refreshing.get() {
                     return;
                 }
-                let Ok(mut s) = state.try_borrow_mut() else { return };
                 let rgba = w.rgba();
                 let hex = crate::settings::rgba_to_hex_string(
                     rgba.red() as f64,
@@ -3048,13 +2970,16 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                     rgba.blue() as f64,
                     rgba.alpha() as f64,
                 );
-                {
-                    let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
-                    appearance.set_color(store.prefs_mut(), role, &hex);
-                }
-                s.apply_theme();
-                s.rehighlight();
-                apply_syntax_preview(&s, &preview_label);
+                let preview_label = preview_label.clone();
+                with_state_mut(&state, move |s| {
+                    {
+                        let crate::app_ui::AppState { appearance, store, .. } = &mut *s;
+                        appearance.set_color(store.prefs_mut(), role, &hex);
+                    }
+                    s.apply_theme();
+                    s.rehighlight();
+                    apply_syntax_preview(s, &preview_label);
+                });
             });
         }
         row.add_suffix(well.widget());
@@ -3095,23 +3020,23 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let id = choice.id;
         let state = state.clone();
         toggle.connect_active_notify(move |toggle| {
-            let Ok(mut s) = state.try_borrow_mut() else {
-                return;
-            };
-            let offered = crate::catalog::gtk_offered();
-            let stored = s.store.disabled_backend_ids();
-            let current = crate::catalog::DisabledBackends::parse(stored.as_deref(), &offered);
-            let next = current.toggled(id, !toggle.is_active(), &offered);
-            if next.ids() == current.ids() {
-                return;
-            }
-            s.store.set_disabled_backend_ids(next.ids());
-            let lang = s.language;
-            let notice = tr(lang, "assistant.switched_backend");
-            let crate::app_ui::AppState { agent, store, .. } = &mut *s;
-            if let Some(agent) = agent.as_mut() {
-                agent.reconcile_enablement(store, &notice);
-            }
+            let enabled = toggle.is_active();
+            with_state_mut(&state, move |s| {
+                let offered = crate::catalog::gtk_offered();
+                let stored = s.store.disabled_backend_ids();
+                let current = crate::catalog::DisabledBackends::parse(stored.as_deref(), &offered);
+                let next = current.toggled(id, !enabled, &offered);
+                if next.ids() == current.ids() {
+                    return;
+                }
+                s.store.set_disabled_backend_ids(next.ids());
+                let lang = s.language;
+                let notice = tr(lang, "assistant.switched_backend");
+                let crate::app_ui::AppState { agent, store, .. } = &mut *s;
+                if let Some(agent) = agent.as_mut() {
+                    agent.reconcile_enablement(store, &notice);
+                }
+            });
         });
         agent_group.add(&row);
     }
@@ -3133,7 +3058,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         attach_default.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.store.set_ai_attach_default(r.is_active()); }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_ai_attach_default(on));
         });
     }
     agent_group.add(&attach_default_row);
@@ -3146,12 +3072,13 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         autocompletion.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_ai_autocompletion(r.is_active());
-                if !r.is_active() {
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_ai_autocompletion(on);
+                if !on {
                     s.completion.dismiss();
                 }
-            }
+            });
         });
     }
     agent_group.add(&autocompletion_row);
@@ -3190,10 +3117,10 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             let size = scale.value().round().clamp(10.0, 24.0);
             font_value.set_text(&format!("{} pt", size as i64));
             preview_label.set_attributes(Some(&crate::app_ui::font_attrs(size)));
-            if let Ok(mut s) = state.try_borrow_mut() {
+            with_state_mut(&state, move |s| {
                 s.store.set_ai_font_size(size);
                 s.refresh_assistant();
-            }
+            });
         });
     }
     agent_group.add(&preview_label);
@@ -3202,9 +3129,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     login.set_activatable(true);
     {
         let state = state.clone();
-        login.connect_activated(move |_| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.run_agent_auth_script(false); }
-        });
+        login.connect_activated(move |_| with_state_mut(&state, |s| s.run_agent_auth_script(false)));
     }
     agent_group.add(&login);
     let logout = adw::ActionRow::new();
@@ -3212,9 +3137,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     logout.set_activatable(true);
     {
         let state = state.clone();
-        logout.connect_activated(move |_| {
-            if let Ok(mut s) = state.try_borrow_mut() { s.run_agent_auth_script(true); }
-        });
+        logout.connect_activated(move |_| with_state_mut(&state, |s| s.run_agent_auth_script(true)));
     }
     agent_group.add(&logout);
     // `Button("settings.ai.custom_provider")` — opens models.json.
@@ -3266,13 +3189,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 // `invoke` needs `Send` — reach the state through the
                 // main-thread-local `STATE` inside the callback instead of
                 // capturing the `Rc` here.
-                gtk4::glib::MainContext::default().invoke(move || {
-                    STATE.with(|s| {
-                        if let Some(state) = s.borrow().as_ref() {
-                            if let Ok(s) = state.try_borrow_mut() { s.toast(&msg); }
-                        }
-                    });
-                });
+                gtk4::glib::MainContext::default().invoke(move || with_app_state_mut(move |s| s.toast(&msg)));
             });
         });
     }
@@ -3351,23 +3268,15 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 return;
             }
             install_entry.set_text("");
-            if let Ok(s) = state.try_borrow() {
-                s.toast(&tr(lang, "settings.ai.skill_installing"));
-            }
+            with_state_mut(&state, move |s| s.toast(&tr(lang, "settings.ai.skill_installing")));
             std::thread::spawn(move || {
                 let result = crate::agent::pi_installer::install_skill(&source);
                 gtk4::glib::MainContext::default().invoke(move || {
-                    STATE.with(|s| {
-                        if let Some(state) = s.borrow().as_ref() {
-                            if let Ok(st) = state.try_borrow() {
-                                let message = match &result {
-                                    Ok(()) => tr(lang, "settings.ai.skill_installed"),
-                                    Err(e) => tr1(lang, "settings.ai.skill_failed", e),
-                                };
-                                st.toast(&message);
-                            }
-                        }
-                    });
+                    let message = match &result {
+                        Ok(()) => tr(lang, "settings.ai.skill_installed"),
+                        Err(e) => tr1(lang, "settings.ai.skill_failed", e),
+                    };
+                    with_app_state_mut(move |st| st.toast(&message));
                     SKILLS_REBUILD.with(|t| {
                         if let Some(f) = t.borrow().as_ref() {
                             f();
@@ -3386,8 +3295,10 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         update_agent.connect_clicked(move |button| {
             let (Some(agent_group), Some(skills_group), Some(status)) =
                 (agent_group.upgrade(), skills_group.upgrade(), status.upgrade()) else { return };
-            {
-                let Ok(mut s) = state.try_borrow_mut() else { return };
+            let button = button.clone();
+            let state2 = state.clone();
+            // The checks gate the rest, so the whole tail runs in the action.
+            with_state_mut(&state, move |s| {
                 if crate::agent::pi_installer::installation_in_progress() {
                     s.toast(&tr(lang, "settings.ai.updating_agent"));
                     return;
@@ -3401,31 +3312,30 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                     agent.connection = crate::agent::Connection::Connecting;
                 }
                 s.refresh_assistant();
-            }
-            agent_group.set_sensitive(false);
-            skills_group.set_sensitive(false);
-            button.set_label(&tr(lang, "settings.ai.updating_agent"));
-            status.set_subtitle(&tr(lang, "settings.ai.updating_agent"));
-            let button = button.clone();
-            let state = state.clone();
-            gtk4::glib::MainContext::default().spawn_local(async move {
-                let result = gtk4::gio::spawn_blocking(crate::agent::pi_installer::update).await
-                    .unwrap_or_else(|_| Err("Agent update worker failed.".into()));
-                let message = match result {
-                    Ok(version) => tr1(lang, "settings.ai.agent_updated", &version),
-                    Err(error) => error,
-                };
-                button.set_label(&tr(lang, "settings.ai.update_agent"));
-                status.set_subtitle(&message);
-                agent_group.set_sensitive(true);
-                skills_group.set_sensitive(true);
-                if let Ok(mut s) = state.try_borrow_mut() {
-                    if let Some(agent) = s.agent.as_mut() { agent.restart(); }
-                    s.refresh_assistant();
-                    s.toast(&message);
-                }
-                SKILLS_REBUILD.with(|slot| {
-                    if let Some(rebuild) = slot.borrow().as_ref() { rebuild(); }
+                agent_group.set_sensitive(false);
+                skills_group.set_sensitive(false);
+                button.set_label(&tr(lang, "settings.ai.updating_agent"));
+                status.set_subtitle(&tr(lang, "settings.ai.updating_agent"));
+                let state = state2;
+                gtk4::glib::MainContext::default().spawn_local(async move {
+                    let result = gtk4::gio::spawn_blocking(crate::agent::pi_installer::update).await
+                        .unwrap_or_else(|_| Err("Agent update worker failed.".into()));
+                    let message = match result {
+                        Ok(version) => tr1(lang, "settings.ai.agent_updated", &version),
+                        Err(error) => error,
+                    };
+                    button.set_label(&tr(lang, "settings.ai.update_agent"));
+                    status.set_subtitle(&message);
+                    agent_group.set_sensitive(true);
+                    skills_group.set_sensitive(true);
+                    with_state_mut(&state, move |s| {
+                        if let Some(agent) = s.agent.as_mut() { agent.restart(); }
+                        s.refresh_assistant();
+                        s.toast(&message);
+                    });
+                    SKILLS_REBUILD.with(|slot| {
+                        if let Some(rebuild) = slot.borrow().as_ref() { rebuild(); }
+                    });
                 });
             });
         });
@@ -3574,14 +3484,16 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                         let rebuild = rebuild.clone();
                         let id = connection.id.clone();
                         remove.connect_clicked(move |_| {
-                            if let Ok(mut s) = state.try_borrow_mut() {
+                            let (id, rebuild) = (id.clone(), rebuild.borrow().clone());
+                            with_state_mut(&state, move |s| {
                                 let mut connections = s.store.ssh_connections();
                                 connections.retain(|c| c.id != id);
                                 s.store.set_ssh_connections(&connections);
-                            }
-                            if let Some(run) = rebuild.borrow().as_ref() {
-                                run();
-                            }
+                                // The rebuild reads the state, so it runs once this borrow ends.
+                                if let Some(run) = rebuild {
+                                    gtk4::glib::idle_add_local_once(move || run());
+                                }
+                            });
                         });
                     }
                     content.append(&remove);
@@ -3676,24 +3588,25 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 Some(&window),
                 &tr(lang, "settings.general.import"),
                 move |path| {
-                    let msg = match std::fs::read(&path) {
-                        Ok(data) => {
-                            let mut s = state.borrow_mut();
-                            // Bind first — a match scrutinee keeps its
-                            // temporaries (the prefs_mut borrow) alive for
-                            // the whole match.
-                            let result = s.store.prefs_mut().import_backup(&data);
-                            match result {
-                                Ok(count) => {
-                                    s.reload_imported_settings();
-                                    tr1(lang, "settings.general.imported", &count.to_string())
-                                }
-                                Err(e) => e,
-                            }
-                        }
-                        Err(e) => e.to_string(),
+                    let data = match std::fs::read(&path) {
+                        Ok(data) => data,
+                        Err(e) => return row.set_subtitle(&e.to_string()),
                     };
-                    row.set_subtitle(&msg);
+                    let row = row.clone();
+                    with_state_mut(&state, move |s| {
+                        // Bind first — a match scrutinee keeps its
+                        // temporaries (the prefs_mut borrow) alive for
+                        // the whole match.
+                        let result = s.store.prefs_mut().import_backup(&data);
+                        let msg = match result {
+                            Ok(count) => {
+                                s.reload_imported_settings();
+                                tr1(lang, "settings.general.imported", &count.to_string())
+                            }
+                            Err(e) => e,
+                        };
+                        row.set_subtitle(&msg);
+                    });
                 },
             );
         });
@@ -3847,9 +3760,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     {
         let state = state.clone();
         auto_switch.connect_active_notify(move |r| {
-            if let Ok(mut s) = state.try_borrow_mut() {
-                s.store.set_auto_install_updates(r.is_active());
-            }
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_auto_install_updates(on));
         });
     }
     update_group.add(&auto_row);
@@ -4052,6 +3964,51 @@ fn skill_frontmatter(path: &PathBuf) -> (Option<String>, String) {
     (name, description)
 }
 
+/// Handler checks that need an `AppState`, which only `app_ui` can build;
+/// its GTK test module calls these.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod busy_state_tests {
+    use super::*;
+
+    fn find(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
+        if root.widget_name() == name { return Some(root.clone()); }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find(&widget, name) { return Some(found); }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn pump() {
+        let context = gtk4::glib::MainContext::default();
+        for _ in 0..20 {
+            while context.pending() { context.iteration(false); }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    /// A settings switch flipped while a callback up the stack holds the
+    /// app state was dropped; it must land once that borrow ends.
+    pub(crate) fn settings_switch_flipped_under_a_borrow_is_saved(state: &Rc<RefCell<AppState>>) {
+        let parent = gtk4::Window::new();
+        show_settings(state, &parent);
+        let window = gtk4::Window::list_toplevels().into_iter()
+            .find_map(|w| w.downcast::<adw::PreferencesWindow>().ok()).unwrap();
+        let switch = find(window.upcast_ref(), "pitex.settings.synctex.inverseHighlight").unwrap()
+            .downcast::<gtk4::Switch>().unwrap();
+        let before = state.borrow().store.inverse_sync_highlight();
+        {
+            let _held = state.borrow_mut();
+            switch.set_active(!before);
+        }
+        pump();
+        assert_eq!(state.borrow().store.inverse_sync_highlight(), !before, "the flip was dropped");
+        window.close();
+    }
+}
+
 #[cfg(test)]
 mod skill_frontmatter_tests {
     use super::skill_frontmatter;
@@ -4150,16 +4107,12 @@ pub(crate) fn show_session_history(
                 return;
             };
             popover.popdown();
-            crate::app_ui::STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(mut st) = state.try_borrow_mut() {
-                        let crate::app_ui::AppState { agent, store, .. } = &mut *st;
-                        if let Some(agent) = agent.as_mut() {
-                            agent.open_session(&session, store, lang);
-                        }
-                        st.refresh_assistant();
-                    }
+            with_app_state_mut(move |st| {
+                let crate::app_ui::AppState { agent, store, .. } = &mut *st;
+                if let Some(agent) = agent.as_mut() {
+                    agent.open_session(&session, store, lang);
                 }
+                st.refresh_assistant();
             });
         });
     }

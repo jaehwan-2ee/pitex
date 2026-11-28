@@ -400,13 +400,8 @@ impl MarkdownPreview {
         let source = self.render_source.clone();
         let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
             source.borrow_mut().take();
-            crate::app_ui::STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(st) = state.try_borrow() {
-                        st.render_markdown_now();
-                    }
-                }
-            });
+            // Queued if busy: nothing re-arms this after the last keystroke.
+            crate::app_ui::with_app_state_mut(|st| st.render_markdown_now());
         });
         *self.render_source.borrow_mut() = Some(id);
     }
@@ -548,15 +543,7 @@ impl MarkdownPreview {
                     web.finish_load();
                 }
             }),
-            open_link: Rc::new(|uri| {
-                crate::app_ui::STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(st) = state.try_borrow() {
-                            st.open_preview_link(&uri);
-                        }
-                    }
-                });
-            }),
+            open_link: Rc::new(|uri| crate::app_ui::with_app_state_mut(move |st| st.open_preview_link(&uri))),
             scroll: Rc::new(|line| {
                 crate::app_ui::STATE.with(|s| {
                     if let Some(state) = s.borrow().as_ref() {
@@ -566,15 +553,7 @@ impl MarkdownPreview {
                     }
                 });
             }),
-            toast: Rc::new(|message| {
-                crate::app_ui::STATE.with(|s| {
-                    if let Some(state) = s.borrow().as_ref() {
-                        if let Ok(st) = state.try_borrow() {
-                            st.toast(&message);
-                        }
-                    }
-                });
-            }),
+            toast: Rc::new(|message| crate::app_ui::with_app_state_mut(move |st| st.toast(&message))),
         };
         *web.engine.borrow_mut() = Some(engine::Engine::create(&host, hooks)?);
         web.set_covered(self.overlays.get() > 0);
@@ -614,13 +593,7 @@ fn download_toolbar(name: &gtk4::Label, lang: &'static str) -> gtk4::Box {
             .root()
             .and_then(|r| r.downcast::<gtk4::Window>().ok());
         crate::compat::save_file(window.as_ref(), "Save PDF", pdf_name.as_deref(), |path| {
-            crate::app_ui::STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    if let Ok(st) = state.try_borrow() {
-                        st.markdown.export_pdf(&path);
-                    }
-                }
-            });
+            crate::app_ui::with_app_state_mut(move |st| st.markdown.export_pdf(&path));
         });
     });
     toolbar.append(&download);
