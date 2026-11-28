@@ -641,16 +641,21 @@ private enum LanguageParser {
                 continue
             }
             let end = balancedEnd(bytes, from: index + 1, opening: opening, closing: closing)
-            let range = try SourceRange(utf8Offset: start, utf8Length: (end ?? bytes.count) - start)
-            let fields = bibTeXFields(bytes, from: index + 1, stop: end.map { $0 - 1 } ?? bytes.count)
+            // An unclosed entry is usually the one being typed: it stays
+            // listed with a diagnostic, but ends at the next line starting
+            // with `@` so the entries after it keep their own fields.
+            let stop = end.map { $0 - 1 } ?? ((index + 1)..<bytes.count).first {
+                bytes[$0] == 64 && (bytes[$0 - 1] == 10 || bytes[$0 - 1] == 13)
+            } ?? bytes.count
+            let range = try SourceRange(utf8Offset: start, utf8Length: (end ?? stop) - start)
+            let fields = bibTeXFields(bytes, from: index + 1, stop: stop)
             result.bibliography.append(try BibTeXEntry(
                 type: type, key: key, range: range, title: fields.title, author: fields.author, year: fields.year
             ))
-            // An unclosed entry runs to the end of the file; it is usually the
-            // one being typed, so it stays listed alongside the diagnostic.
             guard let end else {
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: "@" + type, range: range))
-                break
+                index = stop
+                continue
             }
             result.minimap.append(MinimapRange(kind: .bibliography, range: range))
             index = end

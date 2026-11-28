@@ -1513,20 +1513,27 @@ mod language_parser {
                 continue;
             }
             let end = balanced_end(bytes, index + 1, opening, closing);
-            let range = SourceRange::new(start as i64, (end.unwrap_or(bytes.len()) - start) as i64)?;
+            // An unclosed entry is usually the one being typed: it stays
+            // listed with a diagnostic, but ends at the next line starting
+            // with `@` so the entries after it keep their own fields.
+            let unclosed_end = || {
+                (index + 1..bytes.len())
+                    .find(|&i| bytes[i] == b'@' && (bytes[i - 1] == b'\n' || bytes[i - 1] == b'\r'))
+                    .unwrap_or(bytes.len())
+            };
+            let stop = end.map_or_else(unclosed_end, |end| end - 1);
+            let range = SourceRange::new(start as i64, (end.unwrap_or(stop) - start) as i64)?;
             let mut entry = BibTeXEntry::new(entry_type.clone(), key, range)?;
-            (entry.title, entry.author, entry.year) =
-                bibtex_fields(bytes, index + 1, end.map_or(bytes.len(), |end| end - 1));
+            (entry.title, entry.author, entry.year) = bibtex_fields(bytes, index + 1, stop);
             result.bibliography.push(entry);
-            // An unclosed entry runs to the end of the file; it is usually the
-            // one being typed, so it stays listed alongside the diagnostic.
             let Some(end) = end else {
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
                     source_id: source_id.to_string(),
                     command: format!("@{entry_type}"),
                     range,
                 });
-                break;
+                index = stop;
+                continue;
             };
             result.minimap.push(MinimapRange {
                 kind: MinimapRangeKind::Bibliography,

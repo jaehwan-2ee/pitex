@@ -86,6 +86,19 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(snapshot.diagnostics.count, 1)
     }
 
+    func testBibTeXUnclosedEntryMidFileStopsAtTheNextEntryLine() throws {
+        let source = "@article{broken, title={Lost\n  author = {Nobody},\n@book{later, title={Later}, author={Kept}, year=2001}\n@misc{last, year=2002}\n"
+        let snapshot = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: source, dialect: .bibtex)
+        let entries = snapshot.bibliography
+        XCTAssertEqual(entries.map(\.key), ["broken", "later", "last"])
+        XCTAssertEqual(entries.map(\.title), ["Lost author = Nobody,", "Later", nil])
+        XCTAssertEqual(entries.map(\.author), [nil, "Kept", nil])
+        XCTAssertEqual(entries.map(\.year), [nil, "2001", "2002"])
+        XCTAssertEqual(entries.first?.range.utf8Length, source.components(separatedBy: "@book")[0].utf8.count)
+        XCTAssertEqual(snapshot.minimapRanges.count, 2)
+        XCTAssertEqual(snapshot.diagnostics.count, 1)
+    }
+
     func testBibTeXEntriesExposeTitleAuthorAndYear() throws {
         let source = "@string{jacm = \"J. ACM\"}\n@article{alpha,\n  Title = {A {Nested}\n    Title},\n  % note = {skipped},\n  author = \"Doe, Jane and {R\\\"o}ck, Bob\",\n  journal = jacm,\n  year = 2024,\n}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}"
         let entries = LanguageIndex.bibliographyEntries(in: source)

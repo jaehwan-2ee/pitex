@@ -145,6 +145,29 @@ fn bibtex_index_keeps_an_unclosed_last_entry_and_skips_comment_and_preamble() {
 }
 
 #[test]
+fn bibtex_unclosed_entry_mid_file_stops_at_the_next_entry_line() {
+    let source = "@article{broken, title={Lost\n  author = {Nobody},\n@book{later, title={Later}, author={Kept}, year=2001}\n@misc{last, year=2002}\n";
+    let snapshot = LanguageFileSnapshot::new("refs.bib", 1, source, TeXDialect::Bibtex).unwrap();
+    let fields: Vec<(&str, Option<&str>, Option<&str>, Option<&str>)> = snapshot
+        .bibliography
+        .iter()
+        .map(|e| (e.key.as_str(), e.title.as_deref(), e.author.as_deref(), e.year.as_deref()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("broken", Some("Lost author = Nobody,"), None, None),
+            ("later", Some("Later"), Some("Kept"), Some("2001")),
+            ("last", None, None, Some("2002")),
+        ]
+    );
+    let later = source.find("@book").unwrap() as i64;
+    assert_eq!(snapshot.bibliography[0].range.utf8_length, later);
+    assert_eq!(snapshot.minimap_ranges.len(), 2);
+    assert_eq!(snapshot.diagnostics.len(), 1);
+}
+
+#[test]
 fn bibtex_entries_expose_title_author_and_year() {
     let source = "@string{jacm = \"J. ACM\"}\n@article{alpha,\n  Title = {A {Nested}\n    Title},\n  % note = {skipped},\n  author = \"Doe, Jane and {R\\\"o}ck, Bob\",\n  journal = jacm,\n  year = 2024,\n}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}";
     let entries = LanguageIndex::bibliography_entries(source);
