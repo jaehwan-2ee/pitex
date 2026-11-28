@@ -124,6 +124,7 @@ pub struct UiHandles {
     pub outline_list: RefCell<Option<gtk4::ListBox>>,
     pub labels_list: RefCell<Option<gtk4::ListBox>>,
     pub bib_list: RefCell<Option<gtk4::ListBox>>,
+    pub bib_filter: RefCell<Option<gtk4::SearchEntry>>,
     pub todo_list: RefCell<Option<gtk4::ListBox>>,
     pub todo_add_button: RefCell<Option<gtk4::Button>>,
     pub workspace_list: RefCell<Option<gtk4::ListBox>>,
@@ -329,6 +330,8 @@ pub struct AppState {
     pub editor: Option<Rc<GtkEditorAdapter>>,
     /// BibTeX sidebar filter text (`BibTeXEntry::matches`).
     pub bibliography_filter: String,
+    /// The project `bibliography_filter` was typed for.
+    bibliography_filter_project: Option<PathBuf>,
     search: Option<crate::search::EditorSearch>,
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
@@ -531,6 +534,7 @@ impl AppState {
             terminal_running: false,
             editor: None,
             bibliography_filter: String::new(),
+            bibliography_filter_project: None,
             search: None,
             fold: None,
             completion: GhostCompletionCoordinator::new(),
@@ -3623,6 +3627,13 @@ impl AppState {
             if structure_dirty {
                 self.rendered_structure_revision.set(self.model.structure_revision);
             }
+            if self.bibliography_filter_project != self.model.project_url {
+                self.bibliography_filter_project = self.model.project_url.clone();
+                self.bibliography_filter.clear();
+                if let Some(entry) = ui.bib_filter.borrow().as_ref() {
+                    entry.set_text("");
+                }
+            }
             let filter_dirty =
                 *self.rendered_bibliography_filter.borrow() != self.bibliography_filter;
             if filter_dirty {
@@ -3723,7 +3734,9 @@ impl AppState {
                         continue;
                     }
                     shown += 1;
-                    let row = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                    body.set_hexpand(true);
                     let meta = [entry.author.as_deref(), entry.year.as_deref(), Some(item.file.as_str())]
                         .into_iter()
                         .flatten()
@@ -3738,8 +3751,27 @@ impl AppState {
                             label.add_css_class("dim-label");
                             label.add_css_class("caption");
                         }
-                        row.append(&label);
+                        body.append(&label);
                     }
+                    row.append(&body);
+                    // Activating the row cites the key in a .tex; this button
+                    // opens the entry and is the keyboard path to it.
+                    let open = gtk4::Button::from_icon_name("go-jump-symbolic");
+                    open.add_css_class("flat");
+                    open.set_valign(gtk4::Align::Center);
+                    let open_label = tr(lang, "sidebar.bib_open_entry");
+                    compat::initial_tooltip(&open, &open_label);
+                    open.update_property(&[gtk4::accessible::Property::Label(&open_label)]);
+                    open.connect_clicked(move |_| {
+                        STATE.with(|s| {
+                            if let Some(state) = s.borrow().as_ref() {
+                                if let Ok(mut s) = state.try_borrow_mut() {
+                                    s.bibliography_action(i, true);
+                                }
+                            }
+                        });
+                    });
+                    row.append(&open);
                     row.set_margin_start(8);
                     row.set_margin_end(8);
                     row.set_margin_top(3);
@@ -8678,25 +8710,6 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
             });
         }
         scroll.set_child(Some(&list));
-        if name == "bibtex" {
-            // Secondary click opens the entry in its .bib instead of citing it.
-            let click = gtk4::GestureClick::new();
-            click.set_button(gtk4::gdk::BUTTON_SECONDARY);
-            let state = state.clone();
-            let target = list.clone();
-            click.connect_pressed(move |_, _, _, y| {
-                let Some(index) = target
-                    .row_at_y(y as i32)
-                    .and_then(|row| row.child())
-                    .and_then(|child| child.widget_name().strip_prefix("bib-")?.parse::<usize>().ok())
-                else {
-                    return;
-                };
-                let Ok(mut s) = state.try_borrow_mut() else { return };
-                s.bibliography_action(index, true);
-            });
-            list.add_controller(click);
-        }
         handle.replace(Some(list));
         if name == "bibtex" {
             let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -8713,6 +8726,7 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
                 s.refresh_sidebar();
             });
             page.append(&filter);
+            ui.bib_filter.replace(Some(filter));
             page.append(&scroll);
             stack.add_named(&page, Some(name));
         } else {
@@ -10029,6 +10043,34 @@ mod state_borrow_tests {
         STATE.with(|s| s.borrow_mut().take());
         state.borrow_mut().shutdown_agent();
         let _ = std::fs::remove_dir_all(&root);
+mod bibliography_filter_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn the_bibliography_filter_resets_when_the_project_changes_or_closes() {
+        adw::init().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        state.model.project_url = Some(std::env::temp_dir().join("pitex-filter-a"));
+        state.refresh_sidebar();
+        state.bibliography_filter = "knuth".into();
+        state.refresh_sidebar();
+        assert_eq!(state.bibliography_filter, "knuth", "a refresh in the same project keeps the filter");
+
+        state.model.project_url = Some(std::env::temp_dir().join("pitex-filter-b"));
+        state.refresh_sidebar();
+        assert_eq!(state.bibliography_filter, "");
+
+        state.bibliography_filter = "lamport".into();
+        state.refresh_sidebar();
+        state.model.project_url = None;
+        state.refresh_sidebar();
+        assert_eq!(state.bibliography_filter, "");
     }
 }
 
