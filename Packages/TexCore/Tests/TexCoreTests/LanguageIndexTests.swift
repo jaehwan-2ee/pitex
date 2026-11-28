@@ -73,6 +73,47 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertTrue(snapshot.diagnostics.isEmpty)
     }
 
+    func testBibTeXIndexKeepsAnUnclosedLastEntryAndSkipsCommentAndPreamble() throws {
+        let snapshot = try LanguageFileSnapshot(
+            sourceID: "library.bib",
+            revision: 1,
+            source: "@comment{old, x}\n@preamble{\"p\"}\n@article{done, title={A}}\n@article{typing, title={Half",
+            dialect: .bibtex
+        )
+
+        XCTAssertEqual(snapshot.bibliography.map { $0.key }, ["done", "typing"])
+        XCTAssertEqual(snapshot.minimapRanges.count, 1)
+        XCTAssertEqual(snapshot.diagnostics.count, 1)
+    }
+
+    func testBibTeXEntriesExposeTitleAuthorAndYear() throws {
+        let source = "@string{jacm = \"J. ACM\"}\n@article{alpha,\n  Title = {A {Nested}\n    Title},\n  % note = {skipped},\n  author = \"Doe, Jane and {R\\\"o}ck, Bob\",\n  journal = jacm,\n  year = 2024,\n}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}"
+        let entries = LanguageIndex.bibliographyEntries(in: source)
+        let snapshot = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: source, dialect: .bibtex)
+        XCTAssertEqual(entries, snapshot.bibliography)
+
+        XCTAssertEqual(entries.map(\.key), ["alpha", "beta", "gamma"])
+        XCTAssertEqual(entries.map(\.title), ["A Nested Title", "Part Two", nil])
+        XCTAssertEqual(entries.map(\.author), ["Doe, Jane and R\\\"ock, Bob", nil, nil])
+        XCTAssertEqual(entries.map(\.year), ["2024", "1999", nil])
+
+        let alpha = entries[0]
+        XCTAssertTrue(alpha.matches(""))
+        XCTAssertTrue(alpha.matches("ALPHA"))
+        XCTAssertTrue(alpha.matches("nested doe"))
+        XCTAssertTrue(alpha.matches("  2024 "))
+        XCTAssertFalse(alpha.matches("nested 1999"))
+        XCTAssertFalse(alpha.matches("jacm"))
+
+        let json = try String(decoding: JSONEncoder().encode(entries[2]), as: UTF8.self)
+        XCTAssertFalse(json.contains("title"), json)
+        let decoded = try JSONDecoder().decode(
+            BibTeXEntry.self,
+            from: Data(#"{"type":"book","key":"old","range":{"utf8Offset":0,"utf8Length":1}}"#.utf8)
+        )
+        XCTAssertNil(decoded.title)
+    }
+
     func testCommentsVerbatimAndEscapedCommandsAreConservative() throws {
         let source = """
         % \\section{commented}
