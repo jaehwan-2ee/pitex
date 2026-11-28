@@ -50,4 +50,18 @@ final class ProseTextTests: XCTestCase {
         XCTAssertEqual(ProseText.wordCount(""), 0)
         XCTAssertEqual(ProseText.wordCount("plain words only"), 3)
     }
+
+    /// A skipped argument whose `}` never arrives (eaten by a `%` comment, or
+    /// still being typed) ends at that comment or at the next blank line.
+    func testUnclosedSkippedArgumentDoesNotHideTheRest() {
+        XCTAssertEqual(prose("\\url{http://x/a%20b} rest\nNext line words"), ["Next", "line", "words"])
+        XCTAssertEqual(prose("Typing \\cite{knu\n\nNew paragraph"), ["Typing", "New", "paragraph"])
+    }
+
+    func testEnvironmentOptionsAndDimensionsAreNotProse() {
+        let source = "\\begin{figure}[htbp] Caption \\end{figure} \\begin{tabular}[t]{ll} a b \\\\[2pt] c "
+            + "\\end{tabular} \\vspace{1em} \\hspace*{2mm} \\begin{center} {\\Large Title}\\end{center} end"
+        XCTAssertEqual(prose(source), ["Caption", "a", "b", "c", "Title", "end"])
+        XCTAssertEqual(ProseText.wordCount("\\begin{figure}[htbp]\n\\vspace{1em}Text\\\\[2pt]\n\\end{figure}"), 1)
+    }
 }

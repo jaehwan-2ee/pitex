@@ -8,20 +8,33 @@ public enum ProseText {
     /// Commands whose first brace argument is a key, path or URL, not prose.
     private static func skipsArgument(_ name: String) -> Bool {
         ["label", "ref", "eqref", "autoref", "cref", "Cref", "pageref", "input", "include",
-         "includeonly", "usepackage", "documentclass", "includegraphics", "url", "href"].contains(name)
+         "includeonly", "usepackage", "documentclass", "includegraphics", "url", "href",
+         "vspace", "hspace"].contains(name)
             || name.hasPrefix("cite") || name.hasSuffix("cite") || name.hasPrefix("bibliography")
     }
 
+    /// Which groups after a command are skipped.
+    private enum Pending {
+        case none
+        /// `[…]` options, then one `{…}` key, across whitespace.
+        case key
+        /// `[…]` groups right after the command (`\\[2pt]`).
+        case options
+        /// Every `[…]` or `{…}` group right after `\begin{env}`.
+        case arguments
+    }
+
     /// Text tokens outside math, comments, control sequences, verbatim
-    /// environments, `\verb`, and the key argument (plus any `[…]` options)
-    /// of `skipsArgument` commands. When `\begin{document}` is present
+    /// environments, `\verb`, the key argument (plus any `[…]` options)
+    /// of `skipsArgument` commands, `\\[…]`, and the arguments of
+    /// `\begin{env}`. When `\begin{document}` is present
     /// only the text between it and `\end{document}` counts.
     public static func ranges(tokens: [LanguageToken], source: String) -> [SourceRange] {
         let bytes = Array(source.utf8)
         var result: [SourceRange] = []
         var environmentCommand = ""
         var verbatim: String?
-        var awaitingArgument = false
+        var pending = Pending.none
         // Opening byte, closing byte and depth of the argument being skipped.
         var group: (open: UInt8, close: UInt8, depth: Int)?
         var skipUntil = 0
@@ -32,7 +45,14 @@ public enum ProseText {
             switch token.kind {
             case .environmentName(let name):
                 if verbatim == nil, environmentCommand == "begin" {
-                    if name == "document" { result.removeAll() } else if verbatimEnvironments.contains(name) { verbatim = name }
+                    if name == "document" {
+                        result.removeAll()
+                    } else if verbatimEnvironments.contains(name) {
+                        verbatim = name
+                    } else if end < bytes.count, bytes[end] == 125 {
+                        skipUntil = end + 1
+                        pending = .arguments
+                    }
                 } else if verbatim == nil, environmentCommand == "end", name == "document" {
                     break tokens
                 } else if environmentCommand == "end", verbatim == name {
@@ -45,6 +65,16 @@ public enum ProseText {
                 break
             }
             if verbatim != nil { continue }
+            // An argument whose closing brace was eaten by a comment or not yet
+            // typed must not hide the rest of the file.
+            switch token.kind {
+            case .comment:
+                group = nil
+            case .whitespace(let text) where text.utf8.filter({ $0 == 10 }).count > 1:
+                group = nil
+            default:
+                break
+            }
             if let current = group {
                 if case .leftBrace = token.kind, bytes[start] == current.open {
                     group?.depth += 1
@@ -55,28 +85,29 @@ public enum ProseText {
             }
             switch token.kind {
             case .controlSequence("verb"):
-                awaitingArgument = false
+                pending = .none
                 let at = end < bytes.count && bytes[end] == 42 ? end + 1 : end
                 if at < bytes.count {
                     let delimiter = bytes[at]
                     skipUntil = bytes[(at + 1)...].firstIndex(of: delimiter).map { $0 + 1 } ?? bytes.count
                 }
             case .controlSequence(let name):
-                awaitingArgument = skipsArgument(name)
-            case .leftBrace where awaitingArgument && bytes[start] != 40:
+                pending = skipsArgument(name) ? .key : name == "\\" ? .options : .none
+            case .leftBrace where bytes[start] == 91 && pending != .none
+                || bytes[start] == 123 && (pending == .key || pending == .arguments):
                 let open = bytes[start]
                 // `[…]` options come before the key, so keep waiting for it.
-                awaitingArgument = open == 91
+                if open == 123, pending == .key { pending = .none }
                 group = (open, open == 123 ? 125 : 93, 1)
-            case .whitespace:
+            case .whitespace where pending == .key:
                 break
-            case .text("*") where awaitingArgument:
+            case .text("*") where pending != .none:
                 break
             case .text:
-                awaitingArgument = false
+                pending = .none
                 result.append(token.range)
             default:
-                awaitingArgument = false
+                pending = .none
             }
         }
         return result

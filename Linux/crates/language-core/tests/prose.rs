@@ -58,3 +58,19 @@ fn word_count_counts_prose_words_only() {
     assert_eq!(ProseText::word_count(""), 0);
     assert_eq!(ProseText::word_count("plain words only"), 3);
 }
+
+/// A skipped argument whose `}` never arrives (eaten by a `%` comment, or
+/// still being typed) ends at that comment or at the next blank line.
+#[test]
+fn unclosed_skipped_argument_does_not_hide_the_rest() {
+    assert_eq!(prose("\\url{http://x/a%20b} rest\nNext line words"), ["Next", "line", "words"]);
+    assert_eq!(prose("Typing \\cite{knu\n\nNew paragraph"), ["Typing", "New", "paragraph"]);
+}
+
+#[test]
+fn environment_options_and_dimensions_are_not_prose() {
+    let source = "\\begin{figure}[htbp] Caption \\end{figure} \\begin{tabular}[t]{ll} a b \\\\[2pt] c \
+        \\end{tabular} \\vspace{1em} \\hspace*{2mm} \\begin{center} {\\Large Title}\\end{center} end";
+    assert_eq!(prose(source), ["Caption", "a", "b", "c", "Title", "end"]);
+    assert_eq!(ProseText::word_count("\\begin{figure}[htbp]\n\\vspace{1em}Text\\\\[2pt]\n\\end{figure}"), 1);
+}

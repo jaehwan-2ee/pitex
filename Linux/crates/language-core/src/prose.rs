@@ -14,22 +14,36 @@ fn skips_argument(name: &str) -> bool {
         name,
         "label" | "ref" | "eqref" | "autoref" | "cref" | "Cref" | "pageref" | "input" | "include"
             | "includeonly" | "usepackage" | "documentclass" | "includegraphics" | "url" | "href"
+            | "vspace" | "hspace"
     ) || name.starts_with("cite")
         || name.ends_with("cite")
         || name.starts_with("bibliography")
 }
 
+/// Which groups after a command are skipped.
+#[derive(PartialEq)]
+enum Pending {
+    None,
+    /// `[…]` options, then one `{…}` key, across whitespace.
+    Key,
+    /// `[…]` groups right after the command (`\\[2pt]`).
+    Options,
+    /// Every `[…]` or `{…}` group right after `\begin{env}`.
+    Arguments,
+}
+
 impl ProseText {
     /// Text tokens outside math, comments, control sequences, verbatim
-    /// environments, `\verb`, and the key argument (plus any `[…]` options)
-    /// of `skips_argument` commands. When `\begin{document}` is present
+    /// environments, `\verb`, the key argument (plus any `[…]` options)
+    /// of `skips_argument` commands, `\\[…]`, and the arguments of
+    /// `\begin{env}`. When `\begin{document}` is present
     /// only the text between it and `\end{document}` counts.
     pub fn ranges(tokens: &[LanguageToken], source: &str) -> Vec<SourceRange> {
         let bytes = source.as_bytes();
         let mut result = Vec::new();
         let mut environment_command = "";
         let mut verbatim: Option<&str> = None;
-        let mut awaiting_argument = false;
+        let mut pending = Pending::None;
         // (opening byte, closing byte, depth) of the argument being skipped.
         let mut group: Option<(u8, u8, usize)> = None;
         let mut skip_until = 0usize;
@@ -45,7 +59,11 @@ impl ProseText {
                         ("begin", "document", None) => result.clear(),
                         ("end", "document", None) => break,
                         ("begin", name, None) => {
-                            verbatim = VERBATIM_ENVIRONMENTS.iter().copied().find(|v| *v == name)
+                            verbatim = VERBATIM_ENVIRONMENTS.iter().copied().find(|v| *v == name);
+                            if verbatim.is_none() && bytes.get(end) == Some(&b'}') {
+                                skip_until = end + 1;
+                                pending = Pending::Arguments;
+                            }
                         }
                         ("end", name, Some(open)) if open == name => verbatim = None,
                         _ => {}
@@ -59,6 +77,13 @@ impl ProseText {
             }
             if verbatim.is_some() {
                 continue;
+            }
+            // An argument whose closing brace was eaten by a comment or not yet
+            // typed must not hide the rest of the file.
+            let paragraph_break = matches!(&token.kind,
+                LanguageTokenKind::Whitespace(text) if text.bytes().filter(|b| *b == b'\n').count() > 1);
+            if paragraph_break || matches!(token.kind, LanguageTokenKind::Comment(_)) {
+                group = None;
             }
             if let Some((open, close, depth)) = group.as_mut() {
                 match token.kind {
@@ -75,7 +100,7 @@ impl ProseText {
             }
             match &token.kind {
                 LanguageTokenKind::ControlSequence(name) if name == "verb" => {
-                    awaiting_argument = false;
+                    pending = Pending::None;
                     let at = if bytes.get(end) == Some(&b'*') { end + 1 } else { end };
                     if let Some(&delimiter) = bytes.get(at) {
                         skip_until = bytes[at + 1..]
@@ -84,20 +109,33 @@ impl ProseText {
                             .map_or(bytes.len(), |p| at + 2 + p);
                     }
                 }
-                LanguageTokenKind::ControlSequence(name) => awaiting_argument = skips_argument(name),
-                LanguageTokenKind::LeftBrace if awaiting_argument && bytes[start] != b'(' => {
+                LanguageTokenKind::ControlSequence(name) => {
+                    pending = if skips_argument(name) {
+                        Pending::Key
+                    } else if name == "\\" {
+                        Pending::Options
+                    } else {
+                        Pending::None
+                    }
+                }
+                LanguageTokenKind::LeftBrace
+                    if bytes[start] == b'[' && pending != Pending::None
+                        || bytes[start] == b'{' && matches!(pending, Pending::Key | Pending::Arguments) =>
+                {
                     let open = bytes[start];
                     // `[…]` options come before the key, so keep waiting for it.
-                    awaiting_argument = open == b'[';
+                    if open == b'{' && pending == Pending::Key {
+                        pending = Pending::None;
+                    }
                     group = Some((open, if open == b'{' { b'}' } else { b']' }, 1));
                 }
-                LanguageTokenKind::Whitespace(_) => {}
-                LanguageTokenKind::Text(text) if awaiting_argument && text == "*" => {}
+                LanguageTokenKind::Whitespace(_) if pending == Pending::Key => {}
+                LanguageTokenKind::Text(text) if pending != Pending::None && text == "*" => {}
                 LanguageTokenKind::Text(_) => {
-                    awaiting_argument = false;
+                    pending = Pending::None;
                     result.push(token.range);
                 }
-                _ => awaiting_argument = false,
+                _ => pending = Pending::None,
             }
         }
         result
