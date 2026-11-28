@@ -10037,6 +10037,7 @@ mod symbol_insert_tests {
     fn symbols_insert_at_caret() {
         adw::init().unwrap();
         symbol_click_inserts_at_caret();
+        symbol_click_without_document_copies_command();
         insert_at_cursor_replaces_selection_as_one_undo_step();
         insert_at_cursor_refuses_without_an_editable_visible_editor();
     }
@@ -10048,17 +10049,43 @@ mod symbol_insert_tests {
         let editor = state.borrow().editor.as_ref().unwrap().clone();
         let buffer = editor.buffer().clone();
         buffer.place_cursor(&buffer.iter_at_offset(1));
-        let menu = find_named(&column, "pitex.toolbar.symbols")
-            .and_then(|w| w.downcast::<gtk4::MenuButton>().ok())
-            .expect("symbols menu button");
-        let palette = menu.popover().expect("symbols popover").upcast::<gtk4::Widget>();
-        let glyph = first_button(&find_named(&palette, "pitex.symbols.palette").unwrap()
-            .last_child().unwrap())
-            .expect("first glyph button");
+        let glyph = first_glyph(&column);
         let command = glyph.tooltip_text().expect("glyph tooltip is its command").to_string();
         glyph.emit_clicked();
         let expected = format!("a{command}b");
         drive_until("symbol insert reached the model", || snapshot_text(&state) == expected);
+    }
+
+    /// With no document showing, a glyph click copies the command instead.
+    fn symbol_click_without_document_copies_command() {
+        let (state, column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        state.borrow_mut().model.document_snapshot = None;
+        let glyph = first_glyph(&column);
+        let command = glyph.tooltip_text().expect("glyph tooltip is its command").to_string();
+        let clipboard = glyph.clipboard();
+        clipboard.set_text("SENTINEL");
+        glyph.emit_clicked();
+        let copied = Rc::new(RefCell::new(None::<String>));
+        {
+            let copied = copied.clone();
+            clipboard.read_text_async(None::<&gio::Cancellable>, move |text| {
+                *copied.borrow_mut() = Some(text.ok().flatten().map(Into::into).unwrap_or_default());
+            });
+        }
+        drive_until("clipboard read finished", || copied.borrow().is_some());
+        assert_eq!(copied.borrow().as_deref(), Some(command.as_str()));
+        assert_eq!(editor.text(), "ab");
+    }
+
+    fn first_glyph(column: &gtk4::Widget) -> gtk4::Button {
+        let menu = find_named(column, "pitex.toolbar.symbols")
+            .and_then(|w| w.downcast::<gtk4::MenuButton>().ok())
+            .expect("symbols menu button");
+        let palette = menu.popover().expect("symbols popover").upcast::<gtk4::Widget>();
+        first_button(&find_named(&palette, "pitex.symbols.palette").unwrap()
+            .last_child().unwrap())
+            .expect("first glyph button")
     }
 
     fn insert_at_cursor_replaces_selection_as_one_undo_step() {
