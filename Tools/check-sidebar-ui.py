@@ -28,10 +28,10 @@ def instrument_headers(source):
     """Add passive probes only to the two exact production header Text sites."""
     anchors = [
         ('Text("sidebar.todos")',
-         'key: "sidebar.todos", active: navigatorSection == .todos'),
+         'key: "sidebar.todos", active: workspace.navigatorSection == .todos'),
         ('Text(isWorkspace ? "sidebar.workspace" : "sidebar.project")',
          'key: isWorkspace ? "sidebar.workspace" : "sidebar.project", '
-         'active: navigatorSection == (isWorkspace ? .workspace : .project)'),
+         'active: workspace.navigatorSection == (isWorkspace ? .workspace : .project)'),
     ]
     for text, arguments in anchors:
         anchor = (text + '\n                    .font(.caption.weight(.semibold))'
@@ -180,7 +180,7 @@ struct SidebarHeaderProbe: NSViewRepresentable {
                          "Vision offered no CPU compute stage — OCR would hit the VM scaler path again")
             return request
         }
-        let navTitles = ["sidebar.workspace", "sidebar.project", "sidebar.todos"].map {
+        let navTitles = ["sidebar.workspace", "sidebar.project", "sidebar.todos", "sidebar.search"].map {
             Bundle.main.localizedString(forKey: $0, value: nil, table: nil)
         }
         func rawTokens(of view: NSView) throws -> [String] {
@@ -227,7 +227,7 @@ struct SidebarHeaderProbe: NSViewRepresentable {
             let upper = descendants(host).compactMap { $0 as? NSSegmentedControl }.first { $0.segmentCount == 3 }!
             let split = descendants(host).compactMap { $0 as? NSSplitView }.first { !$0.isVertical && $0.arrangedSubviews.count == 2 }!
             let lower = descendants(host).compactMap { $0 as? NSSegmentedControl }.first { control in
-                control.segmentCount == 3 && (0..<3).allSatisfy { index in
+                control.segmentCount == 4 && (0..<4).allSatisfy { index in
                     control.label(forSegment: index) == navTitles[index]
                 }
             }!
@@ -264,7 +264,7 @@ struct SidebarHeaderProbe: NSViewRepresentable {
             precondition(afterCount >= before + 5, "Resizing must reveal more Workspace rows: \(before) → \(afterCount)")
             precondition(!after.contains { $0.0.contains("(.)") }, "Workspace leaked duplicate-name folder suffix")
             let height = split.arrangedSubviews[0].frame.height
-            for key in ["sidebar.project", "sidebar.todos", "sidebar.workspace"] {
+            for key in ["sidebar.project", "sidebar.todos", "sidebar.search", "sidebar.workspace"] {
                 try await clickTab(key)
                 precondition(abs(split.arrangedSubviews[0].frame.height - height) < 3, "Tab switch reset the divider")
                 precondition(workspace.sidebarSection == .labels, "Lower tabs changed document structure selection")
@@ -431,7 +431,7 @@ struct SidebarHeaderProbe: NSViewRepresentable {
             try await settle(emptyHost)
             try await settle(emptyHost)
             let nav = descendants(emptyHost).compactMap { $0 as? NSSegmentedControl }.first { control in
-                control.segmentCount == 3 && (0..<3).allSatisfy { index in
+                control.segmentCount == 4 && (0..<4).allSatisfy { index in
                     control.label(forSegment: index) == navTitles[index]
                 }
             }!

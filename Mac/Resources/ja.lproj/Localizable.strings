@@ -228,6 +228,7 @@
 "command.toggle_inspector" = "右サイドバーを切り替え";
 "command.toggle_bottom" = "下部パネルを切り替え";
 "command.toggle_sidebar" = "左サイドバーを切り替え";
+"command.find_in_project" = "プロジェクト内を検索…";
 
 "editor.show_sidebar" = "サイドバーを表示";
 "editor.hide_sidebar" = "サイドバーを隠す";

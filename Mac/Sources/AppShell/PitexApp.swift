@@ -248,6 +248,13 @@ struct ProjectFileScan: Sendable {
     var limited: Bool
 }
 
+/// One file's project-search hits.
+struct ProjectSearchFile: Identifiable, Hashable, Sendable {
+    let url: URL
+    let matches: [SearchMatch]
+    var id: URL { url }
+}
+
 @MainActor
 final class WorkspaceModel: ObservableObject {
     @Published internal(set) var phase: WorkspacePhase = .noProject
@@ -400,6 +407,22 @@ final class WorkspaceModel: ObservableObject {
     @Published var consoleSection: ConsoleSection = .assistant
     /// Left sidebar tab (Outline / Labels / BibTeX).
     @Published var sidebarSection: SidebarSection = .outline
+    /// Lower sidebar tab — published so ⌘⇧F can select Search.
+    @Published var navigatorSection: ProjectNavigatorSection = .workspace
+    /// Bumped by ⌘⇧F; the Search page focuses its query field on change.
+    @Published private(set) var projectSearchFocusRequest = 0
+    /// Last finished project search: its options and the files with hits.
+    @Published private(set) var projectSearchOptions: SearchOptions?
+    @Published private(set) var projectSearchResults: [ProjectSearchFile] = []
+    @Published private(set) var projectSearchInvalid = false
+    /// Replacement previewed per hit, waiting for confirmation.
+    @Published private(set) var projectReplacePreview: String?
+    /// Open files with unsaved changes (not the active editor) that the
+    /// previewed Replace all will skip.
+    @Published private(set) var projectReplaceSkipped: Set<URL> = []
+    /// The last Replace all summary, kept until the query changes.
+    @Published var projectSearchNote: String?
+    private var projectSearchGeneration = 0
     @Published var sidebarVisible = true
     @Published var bottomPanelVisible = false
     @Published var inspectorVisible = true
@@ -2881,57 +2904,190 @@ final class WorkspaceModel: ObservableObject {
         Task { await editTodoOnDisk(item.url, line: item.line, edit: edit) }
     }
 
-    /// Rewrites a comment line in a non-active file. A registered session
-    /// must be clean — the new bytes are then adopted through
-    /// `processDiskChange` exactly like an external edit; a dirty session
-    /// (or none matching) turns the mutation into a no-op rather than
-    /// clobbering unsaved work.
-    private func editTodoOnDisk(_ url: URL, line: Int, edit: TodoLineEdit) async {
+    /// What `transformFileOnDisk` did with a non-active file.
+    private enum DiskTransform {
+        case saved
+        /// A registered session holds unsaved edits: never written.
+        case dirty
+        case notWritten
+    }
+
+    /// Rewrites a non-active file: reads disk, applies `transform` (`nil`
+    /// leaves the file alone), saves atomically against the read baseline,
+    /// then adopts the new bytes through `processDiskChange` exactly like an
+    /// external edit. A dirty registered session refuses the write rather
+    /// than clobbering unsaved work.
+    private func transformFileOnDisk(_ url: URL, _ transform: (String) -> String?) async -> DiskTransform {
         guard let root = projectURL,
-              let relative = try? Self.relativePath(for: url, root: root) else { return }
-        if await !todoSessionIsClean(relative: relative) { return }
+              let relative = try? Self.relativePath(for: url, root: root) else { return .notWritten }
+        if await !todoSessionIsClean(relative: relative) { return .dirty }
         var saved = false
         do {
             // Read-check-write as one step against a remote sync commit.
             await MirrorWrites.shared.enter()
             defer { MirrorWrites.shared.leave() }
-            guard let diskText = try? Self.readExactUTF8(url) else { return }
-            let nsText = diskText as NSString
-            guard let bounds = Self.todoLineBounds(nsText, line: line),
-                  let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator) else { return }
-            let updated = nsText.replacingCharacters(in: bounds.range, with: replacement)
+            guard let diskText = try? Self.readExactUTF8(url),
+                  let updated = transform(diskText) else { return .notWritten }
             if case .saved = FoundationAtomicDocumentStore().save(
                 text: updated,
                 to: url,
                 expectedBaselineHash: .hashing(diskText)
             ) { saved = true }
         }
-        guard saved else { return }
+        guard saved else { return .notWritten }
         await processDiskChange(url)
-        refreshTodos()
+        return .saved
+    }
+
+    /// Rewrites a comment line in a non-active file.
+    private func editTodoOnDisk(_ url: URL, line: Int, edit: TodoLineEdit) async {
+        let result = await transformFileOnDisk(url) { diskText in
+            let nsText = diskText as NSString
+            guard let bounds = Self.todoLineBounds(nsText, line: line),
+                  let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator) else { return nil }
+            return nsText.replacingCharacters(in: bounds.range, with: replacement)
+        }
+        if result == .saved { refreshTodos() }
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
     /// target under the same session-clean rules as `editTodoOnDisk`.
     private func appendTodoComment(to url: URL) async {
-        guard let root = projectURL,
-              let relative = try? Self.relativePath(for: url, root: root) else { return }
-        if await !todoSessionIsClean(relative: relative) { return }
-        var saved = false
-        do {
-            await MirrorWrites.shared.enter()
-            defer { MirrorWrites.shared.leave() }
-            guard let diskText = try? Self.readExactUTF8(url) else { return }
+        let result = await transformFileOnDisk(url) { diskText in
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
-            if case .saved = FoundationAtomicDocumentStore().save(
-                text: diskText + separator + "% TODO: \n",
-                to: url,
-                expectedBaselineHash: .hashing(diskText)
-            ) { saved = true }
+            return diskText + separator + "% TODO: \n"
         }
-        guard saved else { return }
-        await processDiskChange(url)
+        if result == .saved { refreshTodos() }
+    }
+
+    // MARK: - Project search
+
+    /// ⌘⇧F — the sidebar's Search page with its query focused.
+    func showProjectSearch() {
+        sidebarVisible = true
+        navigatorSection = .search
+        projectSearchFocusRequest += 1
+    }
+
+    /// The text project search and Replace all read for an open document:
+    /// the live text view for the active one, otherwise the session text
+    /// while it holds unsaved edits (`nil` reads the disk).
+    private func liveText(_ url: URL) async -> String? {
+        if url == activeDocumentURL, let textView = environment?.editor.textView { return textView.string }
+        guard let root = projectURL,
+              let relative = try? Self.relativePath(for: url, root: root),
+              let session = registeredSessions.first(where: { $0.path == relative }) else { return nil }
+        let snapshot = await session.snapshot()
+        return snapshot.saveState == .clean ? nil : snapshot.text
+    }
+
+    /// Scans the project off the main actor; a newer search wins over a
+    /// slower older one.
+    func searchProject(_ options: SearchOptions) async {
+        projectSearchGeneration += 1
+        let generation = projectSearchGeneration
+        projectReplacePreview = nil
+        guard !options.query.isEmpty else {
+            projectSearchOptions = nil
+            projectSearchResults = []
+            projectSearchInvalid = false
+            return
+        }
+        var inputs: [(URL, String?)] = []
+        for url in projectFiles where Self.isSourceFile(url) {
+            inputs.append((url, await liveText(url)))
+        }
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<[ProjectSearchFile], Error> in
+            Result {
+                try inputs.compactMap { url, text in
+                    guard let text = text ?? (try? WorkspaceModel.readExactUTF8(url)) else { return nil }
+                    let matches = try ProjectSearch.search(text, options: options)
+                    return matches.isEmpty ? nil : ProjectSearchFile(url: url, matches: matches)
+                }
+            }
+        }.value
+        guard generation == projectSearchGeneration else { return }
+        projectSearchOptions = options
+        projectSearchResults = (try? result.get()) ?? []
+        projectSearchInvalid = (try? result.get()) == nil
+    }
+
+    /// Replace all, step one: search again and show every hit with its
+    /// replacement plus the files that will be skipped.
+    func previewProjectReplace(_ options: SearchOptions, with replacement: String) async {
+        projectSearchNote = nil
+        await searchProject(options)
+        guard projectSearchOptions == options, !projectSearchResults.isEmpty else { return }
+        var skipped: Set<URL> = []
+        for file in projectSearchResults where file.url != activeDocumentURL {
+            if let root = projectURL, let relative = try? Self.relativePath(for: file.url, root: root),
+               await !todoSessionIsClean(relative: relative) {
+                skipped.insert(file.url)
+            }
+        }
+        projectReplaceSkipped = skipped
+        projectReplacePreview = replacement
+    }
+
+    func cancelProjectReplace() {
+        projectReplacePreview = nil
+    }
+
+    /// Replace all, step two. The pattern is re-run on each file's current
+    /// text, so a stale preview never misplaces an edit: the active document
+    /// changes through its text view (one undo step), every other file
+    /// through `transformFileOnDisk`, which skips unsaved sessions.
+    func confirmProjectReplace() async {
+        guard let replacement = projectReplacePreview, let options = projectSearchOptions else { return }
+        projectReplacePreview = nil
+        var files = 0, matches = 0, skipped = 0
+        for file in projectSearchResults {
+            if file.url == activeDocumentURL {
+                guard let textView = environment?.editor.textView,
+                      let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
+                      replaced.count > 0 else { continue }
+                let span = ProjectSearch.changedSpan(textView.string, replaced.text)
+                let range = NSRange(span.range)
+                guard textView.shouldChangeText(in: range, replacementString: span.replacement) else { continue }
+                textView.replaceCharacters(in: range, with: span.replacement)
+                textView.didChangeText()
+                files += 1
+                matches += replaced.count
+                continue
+            }
+            var count = 0
+            switch await transformFileOnDisk(file.url, { diskText in
+                guard let replaced = try? ProjectSearch.replaceAll(diskText, options: options, with: replacement),
+                      replaced.count > 0 else { return nil }
+                count = replaced.count
+                return replaced.text
+            }) {
+            case .saved:
+                files += 1
+                matches += count
+            case .dirty:
+                skipped += 1
+            case .notWritten:
+                break
+            }
+        }
+        var note = String(format: String(localized: "search.project.replaced"), matches, files)
+        if skipped > 0 {
+            note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
+        }
         refreshTodos()
+        await searchProject(options)
+        projectSearchNote = note
+    }
+
+    /// Click-to-jump: activate the hit's file when needed, then put the
+    /// caret on the match.
+    func openSearchMatch(_ url: URL, _ match: SearchMatch) async {
+        if url != activeDocumentURL {
+            await activateDocument(url)
+        }
+        guard url == activeDocumentURL else { return }
+        jumpTo(line: match.line, column: match.column)
     }
 
     /// True when no registered session holds unsaved edits for `relative`.
@@ -3616,6 +3772,9 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.hasProject)
             Button("command.toggle_sidebar") { workspace.sidebarVisible.toggle() }
                 .keyboardShortcut("t", modifiers: [.command])
+                .disabled(!workspace.hasProject)
+            Button("command.find_in_project") { workspace.showProjectSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(!workspace.hasProject)
         }
         CommandGroup(replacing: .appSettings) {

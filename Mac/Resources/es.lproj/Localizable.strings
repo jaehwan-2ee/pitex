@@ -247,6 +247,7 @@
 "command.toggle_inspector" = "Alternar barra lateral derecha";
 "command.toggle_bottom" = "Alternar panel inferior";
 "command.toggle_sidebar" = "Alternar barra lateral izquierda";
+"command.find_in_project" = "Buscar en el proyecto…";
 
 "editor.show_sidebar" = "Mostrar barra lateral";
 "editor.hide_sidebar" = "Ocultar barra lateral";

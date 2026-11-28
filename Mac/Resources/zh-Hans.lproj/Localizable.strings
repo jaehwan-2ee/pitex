@@ -247,6 +247,7 @@
 "command.toggle_inspector" = "切换右侧边栏";
 "command.toggle_bottom" = "切换底部面板";
 "command.toggle_sidebar" = "切换左侧边栏";
+"command.find_in_project" = "在项目中查找…";
 
 "editor.show_sidebar" = "显示侧边栏";
 "editor.hide_sidebar" = "隐藏侧边栏";
