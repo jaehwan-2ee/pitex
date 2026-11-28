@@ -39,7 +39,7 @@ impl Drop for Temp {
 
 // Native subprocess fixture: no shell quoting/PowerShell/MSYS dependency.
 const COMPILER: &str = r#"
-use std::{env, fs, path::PathBuf, process::Command, thread, time::Duration};
+use std::{env, fs, io::Write, path::PathBuf, process::Command, thread, time::Duration};
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let tool = env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
@@ -63,6 +63,9 @@ fn main() {
     let stem = main.file_stem().unwrap();
     let log = out.join(stem).with_extension("log");
     let text = fs::read_to_string(&main).unwrap_or_default();
+    // One line per pass, outside the build directory the helper resets.
+    fs::OpenOptions::new().create(true).append(true).open(out.parent().unwrap().join("compiler-runs.txt")).unwrap().write_all(b"pass\n").unwrap();
+    if text.contains("NOLOG") { std::process::exit(1); }
     if text.contains("LOOP") {
         let child = Command::new(env::current_exe().unwrap()).arg("--descendant").spawn().unwrap();
         fs::write(out.join("descendant.pid"), child.id().to_string()).unwrap();
@@ -84,9 +87,15 @@ fn main() {
     let body = format!("engine={tool} {} {} {bbl}", text, chapter.unwrap_or_default());
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
-    fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(main).display(), cwd.join("chapter.tex").display())).unwrap();
+    fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(&main).display(), cwd.join("chapter.tex").display())).unwrap();
     let recoverable = if text.contains("ERROR_PDF") { "! Undefined control sequence.\n" } else { "" };
-    fs::write(log, format!("{recoverable}Output written on main.pdf (1 page).\n")).unwrap();
+    // Like LaTeX: references settle once an earlier pass left the .aux.
+    let aux = out.join(stem).with_extension("aux");
+    let rerun = if text.contains("LABELS") && !aux.exists() {
+        fs::write(aux, "\\newlabel{draft}{{1}{1}}\n").unwrap();
+        "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n"
+    } else { "" };
+    fs::write(log, format!("{recoverable}{rerun}Output written on main.pdf (1 page).\n")).unwrap();
     if text.contains("ERROR_PDF") { std::process::exit(1); }
 }
 "#;
@@ -500,6 +509,71 @@ fn helper_crash_closes_job_and_stops_the_compiler_tree() {
     assert_stopped(descendant);
 }
 
+fn compiler_runs(out: &Path) -> usize {
+    fs::read_to_string(out.join("compiler-runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn unchanged_references_reuse_auxiliaries() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    peer.update(
+        1,
+        json!([{ "path":main, "text":"LABELS first" }]),
+        json!([]),
+    );
+    let first = peer.published(1);
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2, "a cold build reruns for references");
+    peer.update(
+        2,
+        json!([{ "path":main, "text":"LABELS second" }]),
+        json!([]),
+    );
+    assert!(body(&peer.published(2)).contains("LABELS second"));
+    assert_eq!(compiler_runs(&out), 3, "an edit reuses the settled .aux");
+    peer.quit();
+}
+
+#[test]
+fn stale_output_is_never_republished_and_failure_restarts_cold() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    peer.update(
+        1,
+        json!([{ "path":main, "text":"LABELS first" }]),
+        json!([]),
+    );
+    let first = peer.published(1);
+    peer.release(&first);
+    // The compiler dies without a log or PDF: generation 1's must not stand in.
+    peer.update(2, json!([{ "path":main, "text":"NOLOG" }]), json!([]));
+    let failed = peer.event();
+    assert_eq!(failed["event"], "failed", "{failed}");
+    assert_eq!(failed["generation"], 2);
+    peer.update(
+        3,
+        json!([{ "path":main, "text":"LABELS third" }]),
+        json!([]),
+    );
+    assert!(body(&peer.published(3)).contains("LABELS third"));
+    assert_eq!(
+        compiler_runs(&out),
+        5,
+        "a failed pass leaves no reusable .aux"
+    );
+    peer.quit();
+}
+
 #[test]
 fn invalid_override_cannot_modify_outside_project_and_can_recover() {
     let temp = Temp::new();
@@ -576,6 +650,10 @@ fn real_tex() {
     peer.update(2, json!([]), json!([root.join("chapter.tex")]));
     let second = peer.published(2);
     assert_eq!(second["errors"], 0);
+    eprintln!(
+        "real_tex elapsed_ms first={} second={}",
+        first["elapsed_ms"], second["elapsed_ms"]
+    );
     peer.quit();
 }
 
