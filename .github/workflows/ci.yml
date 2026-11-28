@@ -395,6 +395,9 @@ jobs:
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::state_borrow_tests::$test" -- --ignored --exact --nocapture
           done
         working-directory: Linux
+      - name: Unsaved buffers survive a crash
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib recovery_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Native GTK editing and PDF worker checks
         run: xvfb-run -a cargo test -p pitex-shell --test native -- --ignored
         working-directory: Linux

@@ -143,10 +143,11 @@
 "conflict.use_external" = "Usar cambios externos";
 "conflict.compare" = "Comparar";
 
-"recovery.title" = "Restaurar espacio de trabajo";
-"recovery.message" = "El espacio de trabajo anterior no se cerró correctamente.";
+"recovery.title" = "¿Restaurar los cambios sin guardar?";
+"recovery.detail" = "Pitex se cerró antes de guardar estos archivos de %1$@:\n%2$@";
 "recovery.restore" = "Restaurar";
 "recovery.discard" = "Descartar";
+"recovery.later" = "Ahora no";
 
 "warning.custom_shell_authority" = "Las compilaciones con shell de inicio de sesión heredan el entorno y los permisos de tu shell. Ejecuta solo comandos en los que confíes.";
 

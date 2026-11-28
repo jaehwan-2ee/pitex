@@ -1,0 +1,159 @@
+use document_session_core::*;
+use project_core::ProjectFile;
+use std::path::{Path, PathBuf};
+use tex_domain::{NormalizedRelativePath, StableDocumentID};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pitex-recovery-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn session(path: &str, text: &str) -> DocumentSession {
+    let file = ProjectFile {
+        document_id: StableDocumentID::new(path.trim_end_matches(".tex")).unwrap(),
+        path: NormalizedRelativePath::new(path).unwrap(),
+    };
+    DocumentSession::new(&file, text.to_string(), None)
+}
+
+fn edit(session: &DocumentSession, text: &str) {
+    let revision = session.snapshot().revision;
+    session.apply(DocumentMutation::ReplaceText(text.to_string()), revision).unwrap();
+}
+
+fn unsaved(root: &Path, sessions: &[&DocumentSession]) -> Vec<RecoveredBuffer> {
+    sessions.iter().filter_map(|s| RecoveredBuffer::of(root, &s.snapshot())).collect()
+}
+
+fn texts(orphans: &Orphans) -> Vec<(String, String)> {
+    orphans.buffers.iter().map(|b| (b.path.clone(), b.text.clone())).collect()
+}
+
+#[test]
+fn a_crash_leaves_the_unsaved_buffers_and_nothing_else() {
+    let base = temp_dir("crash");
+    let root = PathBuf::from("/projects/paper");
+    let main = session("main.tex", "saved");
+    let intro = session("intro.tex", "saved");
+    let notes = session("notes.tex", "saved");
+    let mut store = RecoveryStore::open(&base).unwrap();
+    edit(&main, "first draft");
+    edit(&intro, "intro draft");
+    store.record(&unsaved(&root, &[&main, &intro, &notes])).unwrap();
+    edit(&main, "second draft");
+    // intro is saved: its copy goes.
+    let saved = intro.snapshot();
+    intro.apply(DocumentMutation::CommitSave { written_disk_hash: saved.content_hash }, saved.revision).unwrap();
+    store.record(&unsaved(&root, &[&main, &intro, &notes])).unwrap();
+    // A live process's copies are not offered.
+    assert!(Orphans::find(&base, None).buffers.is_empty());
+
+    drop(store); // the process dies: its lock goes with it
+    let orphans = Orphans::find(&base, None);
+    assert_eq!(texts(&orphans), [("main.tex".to_string(), "second draft".to_string())]);
+    let buffer = &orphans.buffers[0];
+    assert_eq!(buffer.root, root);
+    assert_eq!(buffer.url(), root.join("main.tex"));
+    assert_eq!(buffer.disk_baseline_hash, DiskContentHash::hashing("saved"));
+    // A second instance cannot take the same copies while they are offered.
+    assert!(Orphans::find(&base, None).buffers.is_empty());
+    drop(orphans);
+    // Declined, not discarded: offered again next time.
+    assert_eq!(Orphans::find(&base, None).buffers.len(), 1);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn discarding_every_copy_removes_the_folder() {
+    let base = temp_dir("discard");
+    let root = PathBuf::from("/projects/paper");
+    let main = session("main.tex", "saved");
+    edit(&main, "draft");
+    let mut store = RecoveryStore::open(&base).unwrap();
+    store.record(&unsaved(&root, &[&main])).unwrap();
+    drop(store);
+    let orphans = Orphans::find(&base, None);
+    for buffer in &orphans.buffers {
+        buffer.discard().unwrap();
+    }
+    drop(orphans);
+    assert!(Orphans::find(&base, None).buffers.is_empty());
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_clean_exit_and_a_discard_leave_nothing() {
+    let base = temp_dir("clean");
+    let root = PathBuf::from("/projects/paper");
+    let main = session("main.tex", "saved");
+    edit(&main, "draft");
+    let mut store = RecoveryStore::open(&base).unwrap();
+    store.record(&unsaved(&root, &[&main])).unwrap();
+    // Closing the tab with Don't Save: the buffer is no longer open.
+    store.record(&[]).unwrap();
+    drop(store);
+    assert!(Orphans::find(&base, None).buffers.is_empty());
+
+    let mut store = RecoveryStore::open(&base).unwrap();
+    store.record(&unsaved(&root, &[&main])).unwrap();
+    store.close();
+    assert!(Orphans::find(&base, None).buffers.is_empty());
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_restored_buffer_saves_only_over_the_disk_text_it_was_based_on() {
+    let dir = temp_dir("restore");
+    let url = dir.join("main.tex");
+    std::fs::write(&url, "saved").unwrap();
+    let main = session("main.tex", "saved");
+    edit(&main, "draft");
+    let recovered = RecoveredBuffer::of(&dir, &main.snapshot()).unwrap();
+    // The file changed on disk after the crash.
+    std::fs::write(&url, "changed elsewhere").unwrap();
+    let reopened = session("main.tex", "changed elsewhere");
+    let revision = reopened.snapshot().revision;
+    let restored = reopened
+        .apply(
+            DocumentMutation::ResolveConflict {
+                text: recovered.text.clone(),
+                disk_baseline_hash: recovered.disk_baseline_hash,
+            },
+            revision,
+        )
+        .unwrap();
+    assert_eq!(restored.text, "draft");
+    assert_eq!(restored.save_state, DocumentSaveState::Dirty);
+    let outcome = AtomicDocumentStore::new().save(&restored.text, &url, Some(restored.disk_baseline_hash));
+    assert!(matches!(outcome, DocumentSaveOutcome::StaleBaseline(_)), "{outcome:?}");
+    assert_eq!(std::fs::read_to_string(&url).unwrap(), "changed elsewhere");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_newest_copy_of_a_file_comes_first() {
+    let base = temp_dir("duplicates");
+    let root = PathBuf::from("/projects/paper");
+    for text in ["older draft", "newer draft"] {
+        let main = session("main.tex", "saved");
+        edit(&main, text);
+        let mut store = RecoveryStore::open(&base).unwrap();
+        store.record(&unsaved(&root, &[&main])).unwrap();
+        drop(store);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let orphans = Orphans::find(&base, None);
+    assert_eq!(texts(&orphans), [
+        ("main.tex".to_string(), "newer draft".to_string()),
+        ("main.tex".to_string(), "older draft".to_string()),
+    ]);
+    drop(orphans);
+    std::fs::remove_dir_all(&base).unwrap();
+}

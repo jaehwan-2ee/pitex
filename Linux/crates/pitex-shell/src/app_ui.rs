@@ -453,6 +453,13 @@ pub struct AppState {
     queued_remote_save: Option<RemoteSaveAction>,
     allow_window_close: bool,
     remote_save_building: bool,
+    /// This window's crash-recovery copies (`buffer_recovery`).
+    pub(crate) recovery: Option<document_session_core::RecoveryStore>,
+    /// A crashed window's copies being restored, locked until done.
+    pub(crate) recovered: Option<document_session_core::Orphans>,
+    pub(crate) restoring: Vec<document_session_core::RecoveredBuffer>,
+    /// The file activated for the first of `restoring`.
+    pub(crate) restore_requested: Option<String>,
 }
 
 fn pdf_render_key(hash: u64, page: usize, scale: f64) -> u64 {
@@ -557,6 +564,10 @@ impl AppState {
             queued_remote_save: None,
             allow_window_close: false,
             remote_save_building: false,
+            recovery: None,
+            recovered: None,
+            restoring: Vec::new(),
+            restore_requested: None,
         };
         state.wire_model_callbacks();
         // `completion.contextProvider` — reads live workspace state
@@ -1956,6 +1967,10 @@ impl AppState {
                 return;
             }
         }
+        // Every buffer in scope is now saved or discarded.
+        if matches!(target, LocalCloseTarget::Window | LocalCloseTarget::Exit) {
+            self.close_recovery();
+        }
         match target {
             LocalCloseTarget::Window => {
                 self.allow_window_close = true;
@@ -1972,6 +1987,7 @@ impl AppState {
             LocalCloseTarget::Open(path) => self.open_selected_after_save(path),
             LocalCloseTarget::Exit => std::process::exit(0),
         }
+        self.record_recovery();
     }
 
     #[allow(deprecated)]
@@ -3874,7 +3890,10 @@ impl AppState {
                         UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.close()));
                     });
                 }
-                RemoteSaveAction::ExitForUpdate => std::process::exit(0),
+                RemoteSaveAction::ExitForUpdate => {
+                    self.finish_recovery();
+                    std::process::exit(0)
+                }
             }
         }
         self.refresh_save_sensitivity();
@@ -5094,6 +5113,7 @@ impl AppState {
                     self.refresh_phase();
                     self.refresh_git();
                     self.arm_embedded_timer();
+                    self.continue_restore();
                 }
                 Err(e) => {
                     // `open()`'s catch runs `await close()` — including the
@@ -5124,6 +5144,7 @@ impl AppState {
                         self.model.request_embedded_refresh(&self.store);
                         self.model.request_embedded_restart(&self.store);
                         self.arm_embedded_timer();
+                        self.continue_restore();
                     }
                     // `activateDocument`'s catch publishes `.failed` — the
                     // workspace never went through a loading phase first.
@@ -5134,6 +5155,7 @@ impl AppState {
                             self.model.phase = crate::model::WorkspacePhase::Failed(e);
                             self.refresh_phase();
                         }
+                        self.continue_restore();
                     }
                 }
             }
@@ -5299,6 +5321,7 @@ impl AppState {
             }
             WorkspaceMessage::SaveFinished { path, result } => {
                 self.model.apply_save_finished(&path, result);
+                self.record_recovery();
                 self.refresh_after_document_change();
                 self.refresh_git();
                 // Saved buffers stop overriding the helper's disk view.
@@ -7600,6 +7623,7 @@ pub fn run(app_version: &str) -> i32 {
                     // The editing-preview helper group and its temporary
                     // directory go with the app.
                     st.model.embedded.terminate_now();
+                    st.finish_recovery();
 
                 }
             }
@@ -7654,6 +7678,7 @@ fn build_window(app: &adw::Application, app_version: &str) {
     state.borrow_mut().install_agent_config_watch();
 
     UI.with(|ui| build_chrome(app, &state, ui, model_rx));
+    crate::buffer_recovery::start(&state);
 
     // Auto-update: check+download+install on a worker thread when the
     // preference allows it. `ExitRequested` means the Windows updater is
@@ -10484,5 +10509,187 @@ mod issue_navigation_tests {
         state.borrow_mut().shutdown_agent();
         window.close();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod recovery_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const MAIN: &str = "\\documentclass{article}\n\\begin{document}\n\\input{intro}\n\\end{document}\n";
+    const INTRO: &str = "Intro.\n";
+
+    fn json_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = walk(dir).into_iter()
+            .filter(|path| path.extension().is_some_and(|e| e == "json")).collect();
+        files.sort();
+        files
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        entries.flatten().flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() { walk(&path) } else { vec![path] }
+        }).collect()
+    }
+
+    fn dialogs() -> Vec<gtk4::MessageDialog> {
+        gtk4::Window::list_toplevels().into_iter()
+            .filter_map(|window| window.downcast::<gtk4::MessageDialog>().ok())
+            .filter(|dialog| dialog.is_visible())
+            .collect()
+    }
+
+    fn session_text(state: &Rc<RefCell<AppState>>, name: &str) -> Option<(String, DocumentSaveState)> {
+        state.borrow().model.registered_sessions.iter()
+            .find(|session| session.path().raw_value() == name)
+            .map(|session| { let s = session.snapshot(); (s.text, s.save_state) })
+    }
+
+    /// A window killed with unsaved edits in two files; the next launch
+    /// offers them, restores both as unsaved edits without touching the
+    /// files, and a launch after saving offers nothing.
+    #[test]
+    #[ignore = "requires a GTK display and isolated child processes"]
+    fn unsaved_buffers_survive_a_crash() {
+        let test_root = "PITEX_RECOVERY_TEST_ROOT";
+        let test_phase = "PITEX_RECOVERY_TEST_PHASE";
+        let Ok(root) = std::env::var(test_root) else {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("pitex-recovery-{}-{stamp}", std::process::id()));
+            for phase in ["crash", "restore", "relaunch"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["app_ui::recovery_tests::unsaved_buffers_survive_a_crash",
+                        "--exact", "--ignored", "--nocapture"])
+                    .env(test_root, &root)
+                    .env(test_phase, phase)
+                    .status().unwrap();
+                if phase == "crash" {
+                    assert!(!status.success(), "the crash phase must end by aborting");
+                    assert!(root.join("crashed").exists(), "the crash phase did not reach its abort");
+                } else {
+                    assert!(status.success(), "recovery phase {phase} failed");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let root = PathBuf::from(root);
+        let phase = std::env::var(test_phase).unwrap();
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"), ("XDG_RUNTIME_DIR", "run"), ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            let path = if matches!(name, "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR") {
+                root.join(directory).join(&phase)
+            } else {
+                root.join(directory)
+            };
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::env::set_var(name, path);
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        if phase == "crash" {
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("main.tex"), MAIN).unwrap();
+            std::fs::write(project.join("intro.tex"), INTRO).unwrap();
+            let mut prefs = Preferences::standard();
+            prefs.set("pitex.pref.update.autoInstall", false);
+        }
+        let project = project.canonicalize().unwrap();
+        let recovery = crate::buffer_recovery::recovery_base();
+        assert!(recovery.starts_with(&root), "{} is not isolated", recovery.display());
+
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("app.pitex.RecoveryTest")
+            .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        connect_workspace_open_events(&app, "recovery-test");
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let drive = |label: &str, timeout: Duration, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                for _ in 0..100 {
+                    if !context.pending() { break; }
+                    context.iteration(false);
+                }
+                if condition() { break; }
+                assert!(std::time::Instant::now() < deadline, "phase {phase} timed out: {label}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let edit = |text: &str| {
+            let editor = state.borrow().editor.as_ref().unwrap().clone();
+            let buffer = editor.buffer();
+            buffer.begin_user_action();
+            buffer.insert(&mut buffer.end_iter(), text);
+            buffer.end_user_action();
+        };
+        let ready = || matches!(state.borrow().model.phase, WorkspacePhase::Ready);
+        match phase.as_str() {
+            "crash" => {
+                state.borrow_mut().open_selected(project.join("main.tex"));
+                drive("project opened", Duration::from_secs(15), &ready);
+                edit("% main edit\n");
+                state.borrow_mut().activate_document(project.join("intro.tex"));
+                drive("intro active", Duration::from_secs(10), &|| {
+                    state.borrow().model.active_document_url.as_deref() == Some(project.join("intro.tex").as_path())
+                });
+                edit("Intro edit.\n");
+                // The periodic copy, not a direct call, must catch both.
+                drive("both buffers copied", Duration::from_secs(12), &|| json_files(&recovery).len() == 2);
+                std::fs::write(root.join("crashed"), "").unwrap();
+                std::process::abort();
+            }
+            "restore" => {
+                drive("restore offered", Duration::from_secs(10), &|| !dialogs().is_empty());
+                dialogs()[0].response(gtk4::ResponseType::Accept);
+                drive("both buffers restored", Duration::from_secs(15), &|| {
+                    ready() && state.borrow().restoring.is_empty()
+                        && session_text(&state, "main.tex").is_some()
+                        && session_text(&state, "intro.tex").is_some()
+                });
+                assert_eq!(session_text(&state, "main.tex"),
+                    Some((format!("{MAIN}% main edit\n"), DocumentSaveState::Dirty)));
+                assert_eq!(session_text(&state, "intro.tex"),
+                    Some((format!("{INTRO}Intro edit.\n"), DocumentSaveState::Dirty)));
+                // Restoring never writes the user's files.
+                assert_eq!(std::fs::read_to_string(project.join("main.tex")).unwrap(), MAIN);
+                assert_eq!(std::fs::read_to_string(project.join("intro.tex")).unwrap(), INTRO);
+                let editor = state.borrow().editor.as_ref().unwrap().clone();
+                let buffer = editor.buffer();
+                let shown = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+                let active = state.borrow().model.active_document_url.clone().unwrap();
+                let name = active.file_name().unwrap().to_string_lossy().into_owned();
+                assert_eq!(Some(shown), session_text(&state, &name).map(|(text, _)| text));
+                // The crashed copies moved into this window's folder.
+                assert_eq!(json_files(&recovery).len(), 2);
+                assert!(state.borrow_mut().model.persist_dirty_sessions().is_none());
+                state.borrow_mut().record_recovery();
+                assert!(json_files(&recovery).is_empty(), "saved buffers keep no copies");
+                assert_eq!(std::fs::read_to_string(project.join("intro.tex")).unwrap(),
+                    format!("{INTRO}Intro edit.\n"));
+            }
+            _ => {
+                let until = std::time::Instant::now() + Duration::from_millis(800);
+                drive("idle", Duration::from_secs(5), &|| std::time::Instant::now() >= until);
+                assert!(dialogs().is_empty(), "nothing is left to restore");
+                // Only this window's own folder remains.
+                assert_eq!(std::fs::read_dir(&recovery).unwrap().count(), 1);
+            }
+        }
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        app.quit();
+        eprintln!("PASS: recovery phase {phase}");
     }
 }

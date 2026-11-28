@@ -124,10 +124,11 @@
 "conflict.use_external" = "外部の変更を使用";
 "conflict.compare" = "比較";
 
-"recovery.title" = "ワークスペースを復元";
-"recovery.message" = "前回のワークスペースは正常に終了しませんでした。";
+"recovery.title" = "保存されていない変更を復元しますか？";
+"recovery.detail" = "Pitex は %1$@ の次のファイルを保存する前に終了しました:\n%2$@";
 "recovery.restore" = "復元";
 "recovery.discard" = "破棄";
+"recovery.later" = "後で";
 
 "warning.custom_shell_authority" = "ログインシェルでのビルドはシェル環境と権限を継承します。信頼できるコマンドだけを実行してください。";
 
