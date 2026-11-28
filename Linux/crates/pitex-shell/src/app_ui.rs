@@ -1233,13 +1233,10 @@ impl AppState {
         let delay = self.store.auto_save_delay().max(1) as u64;
         let id = glib::timeout_add_local_once(Duration::from_secs(delay), move || {
             AUTOSAVE_SOURCE.with(|s| s.borrow_mut().take());
-            STATE.with(|s| {
-                if let Some(state) = s.borrow().as_ref() {
-                    let Ok(mut st) = state.try_borrow_mut() else { return };
-                    if st.model.remote.is_none() && st.store.auto_save() {
-                        st.model.save();
-                        st.refresh_after_document_change();
-                    }
+            with_app_state_mut(|st| {
+                if st.model.remote.is_none() && st.store.auto_save() {
+                    st.model.save();
+                    st.refresh_after_document_change();
                 }
             });
         });
@@ -9735,6 +9732,57 @@ mod state_borrow_tests {
             .find(|w| w.title().as_deref() == Some(title.as_str()));
         assert!(gtk4::Window::list_toplevels().len() > before, "no sheet opened");
         assert!(sheet.is_some(), "the Open via SSH sheet is not shown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The autosave timer fired while a callback held the state and the
+    /// save was dropped; nothing re-armed it until the next edit.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn autosave_held_off_by_a_borrow_still_saves() {
+        let root = std::env::temp_dir().join(format!("pitex-autosave-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        adw::init().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let a = root.join("a.tex");
+        std::fs::write(&a, "on disk\n").unwrap();
+        let mut store = crate::settings::SettingsStore::new(crate::settings::Preferences::standard());
+        store.set_auto_save(true);
+        store.set_auto_save_delay(1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new(store, tx, "test".into());
+        st.model.project_url = Some(root.clone());
+        st.model.project_files = vec![a.clone()];
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("a").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("a.tex").unwrap(),
+        };
+        let session = st.model.registry.open(&root, &file, "on disk\n".into(), None).unwrap();
+        session.apply(DocumentMutation::ReplaceText("edited\n".into()), 0).unwrap();
+        st.model.registered_sessions.push(session.clone());
+        st.model.active_document_url = Some(a.clone());
+        st.model.document_snapshot = Some(session.snapshot());
+        let state = Rc::new(RefCell::new(st));
+        STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+        state.borrow().schedule_autosave();
+
+        let context = glib::MainContext::default();
+        let drive = |d: Duration| {
+            let until = std::time::Instant::now() + d;
+            while std::time::Instant::now() < until {
+                while context.pending() { context.iteration(false); }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let held = state.borrow_mut();
+        drive(Duration::from_millis(1500));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "on disk\n");
+        drop(held);
+        drive(Duration::from_millis(500));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "edited\n", "the autosave was dropped");
+        STATE.with(|s| s.borrow_mut().take());
+        state.borrow_mut().shutdown_agent();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
