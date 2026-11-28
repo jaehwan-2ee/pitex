@@ -1,6 +1,9 @@
 import AppPorts
 import Foundation
 import XCTest
+#if os(macOS)
+import MacPlatform
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -121,31 +124,39 @@ final class PlatformPortErrorTests: XCTestCase {
         XCTAssertNil(PlatformPortError.projectDirectoryAccessError(at: root))
     }
 
-    func testMacBrokerKeepsTheStartedURLAndLogsTheBookmarkError() throws {
-        let source = try String(
-            contentsOf: repositoryRoot.appendingPathComponent(
-                "Packages/TexApp/Sources/MacPlatform/MacPlatform.swift"
-            ),
-            encoding: .utf8
-        )
-        XCTAssertTrue(source.contains("url as NSURL"))
-        XCTAssertTrue(source.contains("startAccessingSecurityScopedResource()"))
-        XCTAssertTrue(source.contains("stopAccessingSecurityScopedResource()"))
-        XCTAssertTrue(source.contains("bookmarkAccessFailure"))
-        XCTAssertTrue(source.contains("bookmarkFailureLogLine"))
-        XCTAssertTrue(source.contains("app.pitex.desktop"))
-        XCTAssertFalse(source.contains("SecurityScopeLedger"))
+    #if os(macOS)
+    /// Each lease keeps the URL whose security scope it started, and ending it
+    /// stops that scope exactly once.
+    func testMacBrokerLeaseEndsTheScopeItStartedOnce() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-lease-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let broker = MacFileCapabilityBroker()
+
+        let capability = try await broker.issueCapability(for: root, access: .readWrite)
+        let lease = try await broker.beginAccess(to: capability)
+        XCTAssertEqual(lease.url.resolvingSymlinksInPath().path, root.resolvingSymlinksInPath().path)
+        XCTAssertEqual(lease.access, .readWrite)
+        try await broker.endAccess(lease)
+        do {
+            try await broker.endAccess(lease)
+            XCTFail("a lease must end only once")
+        } catch {
+            XCTAssertEqual(error as? PlatformPortError, .invalidCapability)
+        }
+        do {
+            _ = try await broker.beginAccess(to: FileCapability(bookmark: Data(), access: .readOnly))
+            XCTFail("an empty bookmark must not grant access")
+        } catch {
+            XCTAssertEqual(error as? PlatformPortError, .invalidCapability)
+        }
     }
+    #endif
 
     private func skipWhenRoot() throws {
         if geteuid() == 0 {
             throw XCTSkip("root can read a mode 000 directory")
         }
-    }
-
-    private var repositoryRoot: URL {
-        var url = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { url.deleteLastPathComponent() }
-        return url
     }
 }
