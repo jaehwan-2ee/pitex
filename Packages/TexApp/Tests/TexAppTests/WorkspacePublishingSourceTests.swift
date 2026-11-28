@@ -18,6 +18,35 @@ final class WorkspacePublishingSourceTests: XCTestCase {
         XCTAssertTrue(try source("Mac/Sources/Features/Preview.swift").contains("LiveTextObserver(live: workspace.liveText)"))
     }
 
+    /// A typing pause refreshes the sidebar. Stating every project .tex/.bib,
+    /// walking the include graph and parsing .bib files cost ~30 ms per pause
+    /// on main for a 2,000-file project, so they run in the detached task.
+    func testStructureRefreshReadsDiskOffTheMainActor() throws {
+        let model = try source("Mac/Sources/AppShell/PitexApp.swift")
+        for main in ["private func cachedProjectLabels(", "private func refreshTodos(", "private func refreshBibliography("] {
+            let mainBody = try body(of: main, in: model)
+            XCTAssertFalse(mainBody.contains("resourceValues("), main)
+            XCTAssertFalse(mainBody.contains("TeXProjectResolver()"), main)
+            XCTAssertFalse(mainBody.contains("parseBibliography("), main)
+        }
+        let refresh = try body(of: "private func refreshStructure()", in: model)
+        let detached = try XCTUnwrap(refresh.components(separatedBy: "Task.detached").last?
+            .components(separatedBy: "}.value").first)
+        XCTAssertTrue(detached.contains("readProjectDisk("), "disk work must run inside Task.detached")
+        let disk = try body(of: "static func readProjectDisk(", in: model)
+        for call in ["TeXProjectResolver()", "parseBibliography(", "modificationTime("] {
+            XCTAssertTrue(disk.contains(call), call)
+        }
+    }
+
+    /// Source from `signature` to the end of that member (its closing brace at member indent).
+    private func body(of signature: String, in source: String) throws -> String {
+        let start = try XCTUnwrap(source.range(of: signature), signature)
+        let rest = source[start.upperBound...]
+        let end = rest.range(of: "\n    }\n")?.lowerBound ?? rest.endIndex
+        return String(rest[..<end])
+    }
+
     private func source(_ path: String) throws -> String {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }
