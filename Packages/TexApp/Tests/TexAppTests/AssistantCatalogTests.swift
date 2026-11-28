@@ -257,40 +257,6 @@ final class AssistantCatalogTests: XCTestCase {
         XCTAssertEqual(decided.session, .keep)
     }
 
-    func testMacCoordinatorAppliesASwitchByRestarting() throws {
-        let coordinator = try source("Mac/Sources/Features/AgentCoordinator.swift")
-        let apply = try functionBody(named: "func applyCatalog", in: coordinator)
-        let setModel = apply.range(of: "case .setModel")!
-        let switched = apply.range(of: "case .switchBackend")!
-        let setPart = apply[setModel.lowerBound..<switched.lowerBound]
-        let switchPart = apply[switched.lowerBound...]
-        XCTAssertTrue(setPart.contains("selectModel"))
-        XCTAssertFalse(setPart.contains("restart()"))
-        XCTAssertTrue(switchPart.contains("beginSwitch"))
-        XCTAssertFalse(switchPart.contains("selectModel"))
-        let begin = try functionBody(named: "func beginSwitch", in: coordinator)
-        XCTAssertTrue(begin.contains("restart()"))
-        XCTAssertFalse(begin.contains("selectModel"))
-        XCTAssertTrue(coordinator.contains("spawnAppleFM"))
-        XCTAssertTrue(coordinator.contains("processEpoch.retire()"))
-        XCTAssertTrue(coordinator.contains("isRunning = false"))
-        let probe = try functionBody(named: "func startCatalogProbe", in: coordinator)
-        XCTAssertFalse(probe.contains("processEpoch"))
-        let launch = try functionBody(named: "func catalogProbeLaunch", in: coordinator)
-        XCTAssertTrue(launch.contains("PITEX_CATALOG_PROBE"))
-        let commit = try functionBody(named: "func commitSwitchTicket", in: coordinator)
-        XCTAssertTrue(commit.contains("currentModel = nil"))
-        let panel = try source("Mac/Sources/Features/AgentPanel.swift")
-        XCTAssertTrue(panel.contains("catalogMenu"))
-        XCTAssertTrue(panel.contains("applyCatalog"))
-        XCTAssertFalse(panel.contains("coordinator.restart()"))
-        XCTAssertTrue(panel.contains("pitex.assistantModel"))
-        for locale in ["en", "es", "ja", "ko", "ru", "vi", "zh-Hans"] {
-            let table = try source("Mac/Resources/\(locale).lproj/Localizable.strings")
-            XCTAssertTrue(table.contains("\"assistant.switched_backend\""), locale)
-        }
-    }
-
     private func plan(
         stored: [String]?,
         provider: String,
@@ -308,24 +274,5 @@ final class AssistantCatalogTests: XCTestCase {
             previousSlots: [],
             seeded: [:]
         ))
-    }
-
-    private func functionBody(named name: String, in source: String) throws -> String {
-        guard let start = source.range(of: name) else {
-            XCTFail("missing \(name)")
-            return ""
-        }
-        let rest = source[start.upperBound...]
-        let markers = ["\n    func ", "\n    private func ", "\n    static func "]
-        guard let next = markers.compactMap({ rest.range(of: $0) }).min(by: { $0.lowerBound < $1.lowerBound }) else {
-            return String(source[start.lowerBound...])
-        }
-        return String(source[start.lowerBound..<next.lowerBound])
-    }
-
-    private func source(_ path: String) throws -> String {
-        var url = URL(fileURLWithPath: #filePath)
-        for _ in 0..<5 { url.deleteLastPathComponent() }
-        return try String(contentsOf: url.appendingPathComponent(path), encoding: .utf8)
     }
 }

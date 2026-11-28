@@ -1,10 +1,39 @@
 import BuildFeature
 import EditorFeature
+import PDFFeature
 import ProjectFeature
 import SettingsFeature
+import SyncTeXCore
 import XCTest
 
 final class FeatureStateTests: XCTestCase {
+    /// A SyncTeX jump answered from another build is stale, never a match.
+    func testSyncTeXRecordsFromAnotherBuildAreStale() throws {
+        let previous = try SyncTeXRevision(buildID: "build-1", fingerprint: 1)
+        let current = try SyncTeXRevision(buildID: "build-2", fingerprint: 2)
+        let tex = try NormalizedSourcePath("main.tex")
+        let pdfPath = try NormalizedSourcePath("main.pdf")
+        let line3 = try SourceLocation(path: tex, line: 3)
+        let pdf = try PDFLocation(pdfPath: pdfPath, page: 1, point: SyncTeXCore.PDFPoint(x: 10, y: 20))
+        let forward = ForwardSyncQuery(revision: current, source: line3, expectedPDF: pdfPath)
+        let old = SyncTeXMatch(revision: previous, source: line3, pdf: pdf, exact: true)
+        var state = PDFFeatureState()
+
+        XCTAssertNil(state.verifyForward(forward, candidates: [old]))
+        XCTAssertEqual(state.navigation, .stale(requested: current, available: [previous]))
+        XCTAssertNil(state.verifyInverse(InverseSyncQuery(revision: current, pdf: pdf), candidates: [old]))
+        XCTAssertEqual(state.navigation, .stale(requested: current, available: [previous]))
+
+        // The current build has records, but the one for this line is old.
+        let line9 = SyncTeXMatch(revision: current, source: try SourceLocation(path: tex, line: 9), pdf: pdf, exact: true)
+        XCTAssertNil(state.verifyForward(forward, candidates: [old, line9]))
+        XCTAssertEqual(state.navigation, .stale(requested: current, available: [previous, current]))
+
+        let fresh = SyncTeXMatch(revision: current, source: line3, pdf: pdf, exact: true)
+        XCTAssertEqual(state.verifyForward(forward, candidates: [old, fresh]), fresh)
+        XCTAssertEqual(state.navigation, .matched(fresh))
+    }
+
     func testSettingsSafeDefaultsAreConservative() {
         let settings = PersistedSettings.safeDefaults
 

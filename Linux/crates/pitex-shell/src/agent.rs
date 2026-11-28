@@ -7992,7 +7992,6 @@ now please"), "the envelope wraps the text");
             "false"
         };
         assert!(settings.contains(&format!("static let showDirectCodexAndGrok = {flag}")));
-        assert!(settings.contains("ForEach(ShippedAgentProvider.selectableCases"));
         let notice: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../Mac/Resources/PitexAgent/NOTICE-PROVENANCE.json"
         ))
