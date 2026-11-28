@@ -407,7 +407,7 @@
 "settings.editor.spellcheck" = "Проверка орфографии";
 "settings.editor.spellcheck_language" = "Язык проверки орфографии";
 "settings.editor.spellcheck_automatic" = "Автоматически";
-"settings.editor.spellcheck_unavailable" = "Недоступно: установите Enchant 2 и словарь Hunspell";
+"settings.editor.spellcheck_unavailable" = "Недоступно: словарь Enchant для этого языка не найден";
 "settings.editor.minimap" = "Миникарта";
 "settings.editor.session" = "Сеанс";
 "settings.editor.restore" = "Открывать последний проект при запуске";

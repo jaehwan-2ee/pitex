@@ -407,7 +407,7 @@
 "settings.editor.spellcheck" = "Revisar ortografía";
 "settings.editor.spellcheck_language" = "Idioma de ortografía";
 "settings.editor.spellcheck_automatic" = "Automático";
-"settings.editor.spellcheck_unavailable" = "No disponible: instala Enchant 2 y un diccionario Hunspell";
+"settings.editor.spellcheck_unavailable" = "No disponible: no se encontró un diccionario de Enchant para este idioma";
 "settings.editor.minimap" = "Minimapa";
 "settings.editor.session" = "Sesión";
 "settings.editor.restore" = "Reabrir el último proyecto al iniciar";

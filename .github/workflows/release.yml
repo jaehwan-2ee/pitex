@@ -349,6 +349,8 @@ jobs:
             mingw-w64-ucrt-x86_64-librsvg
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-enchant
+            mingw-w64-ucrt-x86_64-hunspell-en
             mingw-w64-ucrt-x86_64-nsis
             zip
       # B2: after setup-msys2 — the job's default shell is `msys2 {0}`, which

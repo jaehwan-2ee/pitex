@@ -1074,6 +1074,7 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-platform",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

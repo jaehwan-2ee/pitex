@@ -40,6 +40,8 @@ webkit6 = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-platform = { path = "../../../Windows/crates/windows-platform" }
+# LoadLibraryW/GetProcAddress for the runtime-loaded Enchant spell checker.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 # The Markdown preview host on Windows: `webview2-com` wraps the Edge
 # WebView2 COM API (there is no WebKitGTK port), and `windows` is pinned
 # to the same 0.62 train webview2-com-sys generates its bindings against.

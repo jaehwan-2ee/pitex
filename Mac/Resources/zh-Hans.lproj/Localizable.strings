@@ -407,7 +407,7 @@
 "settings.editor.spellcheck" = "拼写检查";
 "settings.editor.spellcheck_language" = "拼写检查语言";
 "settings.editor.spellcheck_automatic" = "自动";
-"settings.editor.spellcheck_unavailable" = "不可用：请安装 Enchant 2 和 Hunspell 词典";
+"settings.editor.spellcheck_unavailable" = "不可用：未找到此语言的 Enchant 词典";
 "settings.editor.minimap" = "小地图";
 "settings.editor.session" = "会话";
 "settings.editor.restore" = "启动时重新打开上次的项目";

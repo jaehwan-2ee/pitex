@@ -143,7 +143,6 @@ pub fn underline(buffer: &gtk4::TextBuffer, text: &str, tokens: &[LanguageToken]
     }
 }
 
-#[cfg(unix)]
 mod enchant {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
@@ -161,15 +160,27 @@ mod enchant {
         static LIBRARY: Option<Library> = unsafe { load() };
     }
 
-    unsafe fn load() -> Option<Library> {
+    #[cfg(unix)]
+    unsafe fn open() -> Option<impl Fn(&[u8]) -> Option<*mut c_void>> {
         let handle = libc::dlopen(b"libenchant-2.so.2\0".as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-        if handle.is_null() {
-            return None;
-        }
-        let symbol = |name: &[u8]| {
+        (!handle.is_null()).then_some(move |name: &[u8]| {
             let pointer = libc::dlsym(handle, name.as_ptr().cast());
             (!pointer.is_null()).then_some(pointer)
-        };
+        })
+    }
+
+    /// Windows/build.sh bundles the DLL next to pitex.exe, with its providers
+    /// in lib/enchant-2 and dictionaries in share/hunspell, found relative to it.
+    #[cfg(windows)]
+    unsafe fn open() -> Option<impl Fn(&[u8]) -> Option<*mut c_void>> {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let file: Vec<u16> = "libenchant-2-2.dll".encode_utf16().chain([0]).collect();
+        let handle = LoadLibraryW(file.as_ptr());
+        (!handle.is_null()).then_some(move |name: &[u8]| GetProcAddress(handle, name.as_ptr()).map(|f| f as *mut c_void))
+    }
+
+    unsafe fn load() -> Option<Library> {
+        let symbol = open()?;
         let init: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(symbol(b"enchant_broker_init\0")?);
         let library = Library {
             broker: std::ptr::null_mut(),
@@ -228,26 +239,6 @@ mod enchant {
                     unsafe { (library.free_dict)(library.broker, self.0) };
                 }
             });
-        }
-    }
-}
-
-// shortcut: Windows has no runtime Enchant loader yet, so spell checking is
-// unavailable there; add LoadLibraryW + a bundled dictionary to enable it.
-#[cfg(not(unix))]
-mod enchant {
-    pub fn list_dicts() -> Option<Vec<String>> {
-        None
-    }
-
-    pub struct Dict;
-
-    impl Dict {
-        pub fn request(_: &str) -> Option<Dict> {
-            None
-        }
-        pub fn check(&self, _: &str) -> bool {
-            true
         }
     }
 }

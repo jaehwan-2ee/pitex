@@ -407,7 +407,7 @@
 "settings.editor.spellcheck" = "Kiểm tra chính tả";
 "settings.editor.spellcheck_language" = "Ngôn ngữ kiểm tra chính tả";
 "settings.editor.spellcheck_automatic" = "Tự động";
-"settings.editor.spellcheck_unavailable" = "Không khả dụng: hãy cài Enchant 2 và một từ điển Hunspell";
+"settings.editor.spellcheck_unavailable" = "Không khả dụng: không tìm thấy từ điển Enchant cho ngôn ngữ này";
 "settings.editor.minimap" = "Minimap";
 "settings.editor.session" = "Phiên";
 "settings.editor.restore" = "Mở lại dự án gần nhất khi khởi động";

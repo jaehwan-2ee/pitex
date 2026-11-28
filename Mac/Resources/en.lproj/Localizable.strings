@@ -407,7 +407,7 @@
 "settings.editor.spellcheck" = "Check spelling";
 "settings.editor.spellcheck_language" = "Spelling language";
 "settings.editor.spellcheck_automatic" = "Automatic";
-"settings.editor.spellcheck_unavailable" = "Unavailable: install Enchant 2 and a Hunspell dictionary";
+"settings.editor.spellcheck_unavailable" = "Unavailable: no Enchant dictionary found for this language";
 "settings.editor.minimap" = "Minimap";
 "settings.editor.session" = "Session";
 "settings.editor.restore" = "Reopen the last project at launch";
