@@ -477,9 +477,19 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         return true
     }
 
+    /// Turns continuous spell checking on or off. AppKit marks nothing on
+    /// enable until the next edit, so enabling checks the whole text now.
+    public func setSpellChecking(_ enabled: Bool) {
+        guard textView.isContinuousSpellCheckingEnabled != enabled else { return }
+        textView.isContinuousSpellCheckingEnabled = enabled
+        guard enabled else { return }
+        let whole = NSRange(location: 0, length: (textView.string as NSString).length)
+        textView.checkText(in: whole, types: NSTextCheckingResult.CheckingType.spelling.rawValue, options: [:])
+    }
+
     public func textView(_ textView: NSTextView, shouldSetSpellingState value: Int,
                          range affectedCharRange: NSRange) -> Int {
-        spellingAllowed?(affectedCharRange) == false ? 0 : value
+        return spellingAllowed?(affectedCharRange) == false ? 0 : value
     }
 
     public func textDidChange(_ notification: Notification) {

@@ -231,11 +231,7 @@ struct EditorContainerView: NSViewRepresentable {
             adapter?.scrollToLine(line)
         }
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
-        if adapter.textView.isContinuousSpellCheckingEnabled != spellCheckEnabled {
-            adapter.textView.isContinuousSpellCheckingEnabled = spellCheckEnabled
-            // Turning it back on marks nothing until the next edit; check the text now.
-            if spellCheckEnabled { adapter.textView.checkTextInDocument(nil) }
-        }
+        adapter.setSpellChecking(spellCheckEnabled)
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible
