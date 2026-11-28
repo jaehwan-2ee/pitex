@@ -671,6 +671,7 @@ struct GitIntegrationView: View {
     /// branch starts at that commit instead of HEAD.
     @State private var newBranchBase: GitCommit?
     private let refreshTimer = Timer.publish(every: 4, on: .main, in: .common).autoconnect()
+    @State private var pollTick = 0
 
     /// Git text follows the editor font size; `delta` keeps the
     /// caption/caption2 hierarchy the fixed styles expressed before.
@@ -702,6 +703,8 @@ struct GitIntegrationView: View {
             // A minimized/fully covered window spawns no git subprocesses;
             // reappearing refreshes immediately via the observer below.
             if let window = workspace.window, !window.occlusionState.contains(.visible) { return }
+            pollTick &+= 1
+            guard GitSupport.pollDue(remote: workspace.remote != nil, tick: pollTick) else { return }
             if !workspace.gitBusy { workspace.refreshGit() }
         }
         .onReceive(NotificationCenter.default.publisher(

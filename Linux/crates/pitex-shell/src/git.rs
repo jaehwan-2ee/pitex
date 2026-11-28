@@ -140,6 +140,14 @@ fn local_git_output(dir: &Path, args: &[String]) -> Result<GitOutput, String> {
 /// and far below a Downloads-sized listing.
 const MAX_STATUS_STDOUT: usize = 4 * 1024 * 1024;
 
+/// The 4 s pane timer refreshes an SSH project on every eighth tick (32 s):
+/// a remote read holds the sync lock that saves wait on. Saves, disk
+/// changes, Git operations and showing the pane still refresh at once.
+const REMOTE_GIT_POLL_TICKS: u32 = 8;
+
+pub(crate) fn git_poll_due(remote: bool, tick: u32) -> bool {
+    !remote || tick % REMOTE_GIT_POLL_TICKS == 0
+}
 
 fn status_too_large() -> String {
     "This Git repository has too many changes to list.".into()
@@ -1328,6 +1336,13 @@ mod tests {
         let orphan = collect_git(&project.0, &runner, &context, &cache).unwrap().unwrap();
         assert_eq!(orphan.status.branch, "empty");
         assert!(!orphan.commits.unwrap().is_empty(), "all-ref history survives an unborn HEAD");
+    }
+
+    #[test]
+    fn remote_timer_poll_runs_every_eighth_tick_local_every_tick() {
+        assert!((1..=16).all(|tick| git_poll_due(false, tick)));
+        let remote: Vec<u32> = (1..=16).filter(|&tick| git_poll_due(true, tick)).collect();
+        assert_eq!(remote, [8, 16]);
     }
 
     /// An SSH refresh reads rev-parse, status and show-ref in one ssh

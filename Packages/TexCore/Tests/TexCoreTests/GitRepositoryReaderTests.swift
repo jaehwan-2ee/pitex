@@ -130,6 +130,11 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertTrue(output.stderr.contains("too many"))
     }
 
+    func testRemotePollingIsThrottledLocalIsNot() {
+        XCTAssertTrue((1...16).allSatisfy { GitSupport.pollDue(remote: false, tick: $0) })
+        XCTAssertEqual((1...16).filter { GitSupport.pollDue(remote: true, tick: $0) }, [8, 16])
+    }
+
     /// An SSH project reads rev-parse, status and show-ref in one call;
     /// only a history reload still goes through the per-command runner.
     func testRepositoryRunnerReadsInOneCallAndOnlyHistoryUsesTheRunner() async throws {

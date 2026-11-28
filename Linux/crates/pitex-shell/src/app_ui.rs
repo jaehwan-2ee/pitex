@@ -8249,12 +8249,14 @@ fn build_chrome(
     });
 
     // Git Integration — refresh while the pane is visible. VSCode watches
-    // the worktree; a light 4s poll covers external `git` CLI changes too.
+    // the worktree; a light 4s poll (32s over SSH) covers external `git`
+    // CLI changes too.
     // A suspended window (minimized or fully hidden, GTK 4.12+) runs no git
     // subprocesses and refreshes the moment it shows again.
     {
         let state = state.clone();
         let window = window.downgrade();
+        let mut tick = 0u32;
         glib::timeout_add_local(Duration::from_secs(4), move || {
             if window.upgrade().is_some_and(|window| window_suspended(&window)) {
                 return glib::ControlFlow::Continue;
@@ -8262,9 +8264,11 @@ fn build_chrome(
             let Ok(s) = state.try_borrow_mut() else {
                 return glib::ControlFlow::Continue;
             };
+            tick = tick.wrapping_add(1);
             if s.model.console_section == ConsoleSection::Git
                 && s.model.bottom_panel_visible
                 && !s.model.git_busy
+                && crate::git::git_poll_due(s.model.remote.is_some(), tick)
             {
                 s.refresh_git();
             }
@@ -10491,6 +10495,7 @@ mod remote_save_lifecycle_tests {
         std::fs::remove_dir_all(root).unwrap();
         finished.store(true, std::sync::atomic::Ordering::Release);
     }
+
 }
 
 #[cfg(test)]
