@@ -244,7 +244,7 @@ struct EditorContainerView: NSViewRepresentable {
         guard context.coordinator.lastAppearanceKey != appearanceKey else { return }
         context.coordinator.lastAppearanceKey = appearanceKey
         applyAppearance(to: scrollView)
-        context.coordinator.foldEngine?.applyFolds()
+        context.coordinator.foldEngine?.recompute()
         context.coordinator.gutter?.needsDisplay = true
         context.coordinator.minimap?.invalidateContent()
         context.coordinator.chips?.needsDisplay = true
