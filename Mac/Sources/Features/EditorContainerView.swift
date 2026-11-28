@@ -23,6 +23,8 @@ struct EditorContainerView: NSViewRepresentable {
     let adapter: EditorMacAdapter
     var minimapVisible = true
     var foldingEnabled = true
+    var tabWidth = 4
+    var wrapsLines = true
     /// The workspace's ghost-text completion session — its overlay mounts
     /// here and its accept/dismiss keys are intercepted by the Coordinator.
     var completion: GhostCompletionCoordinator?
@@ -254,7 +256,9 @@ struct EditorContainerView: NSViewRepresentable {
         return AppearanceKey(
             colorRevision: appearance.colorRevision,
             fontFamily: appearance.fontFamily,
-            fontSize: appearance.fontSize
+            fontSize: appearance.fontSize,
+            tabWidth: tabWidth,
+            wrapsLines: wrapsLines
         )
     }
 
@@ -262,6 +266,8 @@ struct EditorContainerView: NSViewRepresentable {
         var colorRevision: Int
         var fontFamily: String
         var fontSize: Double
+        var tabWidth: Int
+        var wrapsLines: Bool
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -415,6 +421,7 @@ struct EditorContainerView: NSViewRepresentable {
             .font: appearance.editorFont,
             .foregroundColor: appearance.color(for: .bodyText),
         ]
+        adapter.applyEditorLayout(tabWidth: tabWidth, wrapsLines: wrapsLines, font: appearance.editorFont)
         scrollView.backgroundColor = appearance.color(for: .editorBackground)
         // Read the accent live: the closure outlives this call and theme
         // changes must not keep the previous palette.
@@ -768,7 +775,8 @@ final class MinimapOverlayView: NSView {
         NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
         let scale = cachedScale
         guard scale > 0 else { return }
-        let horizontalScale = max(bounds.width - 10, 0) / max(container.size.width, 1)
+        // Unwrapped, the container is unbounded; scale to the laid-out document width instead.
+        let horizontalScale = max(bounds.width - 10, 0) / max(min(container.size.width, textView.bounds.width), 1)
         let text = storage.string as NSString
         let glyphs = NSRange(location: 0, length: layout.numberOfGlyphs)
         var lastPixel = -1
