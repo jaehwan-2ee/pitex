@@ -3098,6 +3098,8 @@ final class WorkspaceModel: ObservableObject {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
         refreshTodos()
+        // A query typed during the writes owns the list now; don't overwrite it.
+        guard projectSearchRequest == options else { projectSearchNote = note; return }
         await searchProject(options)
         projectSearchNote = note
     }
