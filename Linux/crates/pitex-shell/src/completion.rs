@@ -196,6 +196,9 @@ mod provider_imp {
             context: &sourceview5::CompletionContext,
             proposal: &sourceview5::CompletionProposal,
         ) {
+            // The binding lends `context` without a reference, and the edits
+            // below make GtkSourceView drop its own; keep it alive until done.
+            let context = context.clone();
             let Some((mut begin, mut end)) = context.bounds() else { return };
             let Some(buffer) = context.buffer() else { return };
             let Some(proposal) = proposal.downcast_ref::<TexProposal>() else { return };
@@ -260,10 +263,53 @@ impl TexCompletionProvider {
     /// context to the project-wide candidate list.
     pub fn new(title: &str, candidates: provider_imp::Candidates) -> Self {
         let obj: Self = glib::Object::new();
+        use_default_async_populate(&obj);
+        give_popup_a_minimum_width();
         *obj.imp().candidates.borrow_mut() = Some(candidates);
         *obj.imp().title.borrow_mut() = title.to_string();
         obj
     }
+}
+
+/// GtkSourceView 5 hides every popup row when a new interactive session
+/// replaces the previous one and refills them on a later frame, but presents
+/// the popover first; GDK refuses a zero-width popup, so every popup after
+/// the first stayed hidden. A minimum list width keeps the present valid.
+fn give_popup_a_minimum_width() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(display) = gtk4::gdk::Display::default() else { return };
+    ONCE.call_once(|| {
+        let css = gtk4::CssProvider::new();
+        css.load_from_data("GtkSourceAssistant.completion list { min-width: 12em; }");
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
+}
+
+/// sourceview5 0.8's `populate_async` trampoline creates its task without a
+/// source object, so GtkSourceView's `populate_finish(NULL, …)` fails its
+/// type check and the popup never fills. GtkSourceView's own async pair
+/// wraps the synchronous `populate` in a task owned by the provider; put it
+/// back in this class's interface vtable once.
+/// shortcut: drop when the workspace moves to a sourceview5 whose trampoline passes the provider.
+fn use_default_async_populate(provider: &TexCompletionProvider) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        use glib::translate::IntoGlib;
+        type Interface = sourceview5::ffi::GtkSourceCompletionProviderInterface;
+        let interface_type = sourceview5::ffi::gtk_source_completion_provider_get_type();
+        let class = glib::gobject_ffi::g_type_class_peek(provider.type_().into_glib());
+        let ours = glib::gobject_ffi::g_type_interface_peek(class, interface_type) as *mut Interface;
+        let defaults = glib::gobject_ffi::g_type_default_interface_ref(interface_type) as *const Interface;
+        if ours.is_null() || defaults.is_null() || (*defaults).populate_async.is_none() {
+            return;
+        }
+        (*ours).populate_async = (*defaults).populate_async;
+        (*ours).populate_finish = (*defaults).populate_finish;
+    });
 }
 
 /// After `\begin{name` was completed at `caret_char`, close the group and

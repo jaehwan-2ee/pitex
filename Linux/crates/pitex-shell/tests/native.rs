@@ -15,6 +15,7 @@ fn native_edits_highlighting_and_pdf_worker() {
     gtk4::init().unwrap();
     git_diff_surface_folds_and_expands();
     completion_closes_begun_environment();
+    completion_provider_answers_the_popup();
     #[cfg(unix)]
     for stop in [false, true] {
         let process = pitex_shell::agent::PiAgentProcess::start(
@@ -226,4 +227,73 @@ fn completion_closes_begun_environment() {
         "\\begin{itemize} trailing",
         "text after the group stays untouched"
     );
+}
+
+/// GtkSourceView fills its popup through `populate_async`/`populate_finish`
+/// on the provider; the finish must hand back a model (not an error/NULL).
+fn completion_provider_answers_the_popup() {
+    use sourceview5::prelude::*;
+    let provider = pitex_shell::completion::TexCompletionProvider::new(
+        "TeX",
+        Rc::new(|_: &language_core::CompletionContext| Vec::new()),
+    );
+    let view = sourceview5::View::new();
+    view.completion().add_provider(&provider);
+    let context: sourceview5::CompletionContext = gtk4::glib::Object::builder()
+        .property("completion", view.completion())
+        .build();
+    let result = gtk4::glib::MainContext::default().block_on(provider.populate_future(&context));
+    assert!(result.is_ok(), "populate_finish failed: {result:?}");
+
+    // A second interactive session (here after a first one, as after an
+    // accepted proposal) must still present the popup: GtkSourceView hides
+    // the rows on reset and GDK refuses a zero-width popup.
+    let criticals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = criticals.clone();
+    let handler = gtk4::glib::log_set_handler(
+        Some("Gdk"),
+        gtk4::glib::LogLevels::LEVEL_CRITICAL,
+        false,
+        false,
+        move |_, _, message| {
+            eprintln!("Gdk-CRITICAL: {message}");
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
+    let window = gtk4::Window::new();
+    let editor = sourceview5::View::new();
+    window.set_child(Some(&editor));
+    window.set_default_size(800, 600);
+    window.present();
+    editor.completion().add_provider(&pitex_shell::completion::TexCompletionProvider::new(
+        "TeX",
+        Rc::new(|context: &language_core::CompletionContext| {
+            language_core::LanguageIndex::completions(
+                context,
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+            )
+        }),
+    ));
+    editor.grab_focus();
+    let main = gtk4::glib::MainContext::default();
+    let spin = |n: usize| {
+        for _ in 0..n {
+            main.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    spin(50);
+    let buffer = editor.buffer();
+    for typed in ["\\sec", " \\sub"] {
+        for ch in typed.chars() {
+            buffer.insert_at_cursor(&ch.to_string());
+            spin(10);
+        }
+        spin(100);
+    }
+    gtk4::glib::log_remove_handler(Some("Gdk"), handler);
+    assert_eq!(criticals.load(std::sync::atomic::Ordering::SeqCst), 0, "the completion popup was presented with zero width");
+    window.destroy();
 }
