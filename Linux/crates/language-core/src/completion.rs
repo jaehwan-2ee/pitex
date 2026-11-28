@@ -109,8 +109,9 @@ impl CompletionContextDetector {
 
     /// After an environment name is accepted in `\begin{name|`, the text
     /// that closes the group and the environment: `}`, an empty body line at
-    /// the current indent, and `\end{name}`. None outside `\begin{…}` or
-    /// when the rest of the line holds anything but an optional `}` and
+    /// the current indent, and `\end{name}`. None outside `\begin{…}`, when
+    /// the group is already closed (renaming an existing environment keeps
+    /// its own `\end`), or when the rest of the line holds anything but
     /// whitespace. Mirrors Swift `environmentClosure(in:caretUTF16Offset:)`.
     pub fn environment_closure(source: &str, caret_utf16_offset: usize) -> Option<EnvironmentClosure> {
         let context = Self::context(source, caret_utf16_offset)?;
@@ -123,11 +124,7 @@ impl CompletionContextDetector {
         if Self::command_name(units, prefix_start - 1).as_deref() != Some("begin") {
             return None;
         }
-        let mut end = caret;
-        if end < units.len() && units[end] == b'}' {
-            end += 1;
-        }
-        let mut rest = end;
+        let mut rest = caret;
         while rest < units.len() && matches!(units[rest], b' ' | b'\t') {
             rest += 1;
         }
@@ -146,7 +143,7 @@ impl CompletionContextDetector {
         let head = format!("}}\n{indent}");
         Some(EnvironmentClosure {
             replace_start_utf16: caret_utf16_offset,
-            replace_end_utf16: caret_utf16_offset + (end - caret),
+            replace_end_utf16: caret_utf16_offset,
             text: format!("{head}\n{indent}\\end{{{}}}", context.prefix),
             caret_utf16: caret_utf16_offset + head.encode_utf16().count(),
         })

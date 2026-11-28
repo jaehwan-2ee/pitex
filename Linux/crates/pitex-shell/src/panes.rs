@@ -3129,6 +3129,8 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 if !on {
                     s.completion.dismiss();
                 }
+                // The footer's "AI completion off" notice follows the setting.
+                s.refresh_footer();
             });
         });
     }

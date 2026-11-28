@@ -322,9 +322,15 @@ fn environment_closure_adds_end_at_the_line_indent() {
     assert_eq!(closure.text, "}\n  \n  \\end{itemize}");
     assert_eq!(closure.caret_utf16, 22);
 
-    let replaced = CompletionContextDetector::environment_closure("\\begin{align*}  \nnext", 13).unwrap();
-    assert_eq!((replaced.replace_start_utf16, replaced.replace_end_utf16), (13, 14));
-    assert_eq!(replaced.text, "}\n\n\\end{align*}");
+    let star = CompletionContextDetector::environment_closure("\\begin{align*  \nnext", 13).unwrap();
+    assert_eq!((star.replace_start_utf16, star.replace_end_utf16), (13, 13));
+    assert_eq!(star.text, "}\n\n\\end{align*}");
+    // Renaming an existing environment: its `}` and `\end` already exist.
+    assert!(CompletionContextDetector::environment_closure(
+        "\\begin{enumerate}\n  \\item a\n\\end{itemize}",
+        16
+    )
+    .is_none());
 
     // Non-BMP text before the group keeps UTF-16 offsets.
     let unicode = CompletionContextDetector::environment_closure("😀\\begin{proof", 14).unwrap();

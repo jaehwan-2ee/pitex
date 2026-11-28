@@ -84,10 +84,12 @@ final class CompletionVocabularyTests: XCTestCase {
         XCTAssertEqual(closure.text, "}\n  \n  \\end{itemize}")
         XCTAssertEqual(closure.caretUTF16Offset, 18 + 4)
 
-        let braced = "\\begin{align*}  \nnext"
-        let replaced = try XCTUnwrap(CompletionContextDetector.environmentClosure(in: braced, caretUTF16Offset: 13))
-        XCTAssertEqual(replaced.range, NSRange(location: 13, length: 1))
-        XCTAssertEqual(replaced.text, "}\n\n\\end{align*}")
+        let star = try XCTUnwrap(CompletionContextDetector.environmentClosure(in: "\\begin{align*  \nnext", caretUTF16Offset: 13))
+        XCTAssertEqual(star.range, NSRange(location: 13, length: 0))
+        XCTAssertEqual(star.text, "}\n\n\\end{align*}")
+        // Renaming an existing environment: its `}` and `\end` already exist.
+        XCTAssertNil(CompletionContextDetector.environmentClosure(
+            in: "\\begin{enumerate}\n  \\item a\n\\end{itemize}", caretUTF16Offset: 16))
 
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\begin{itemize} text", caretUTF16Offset: 14))
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\end{itemize", caretUTF16Offset: 12))

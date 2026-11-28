@@ -58,9 +58,10 @@ public enum CompletionContextDetector {
     /// After an environment name is accepted in `\begin{name|`, the text
     /// that closes the group and the environment: `}`, an empty body line
     /// at the current indent, and `\end{name}`. Returns the UTF-16 range to
-    /// replace (the caret plus an existing `}`), the replacement and the
-    /// caret's new offset. Nil outside `\begin{…}` or when the rest of the
-    /// line holds anything but an optional `}` and whitespace.
+    /// replace (empty, at the caret), the insertion and the caret's new
+    /// offset. Nil outside `\begin{…}`, when the group is already closed
+    /// (renaming an existing environment keeps its own `\end`), or when the
+    /// rest of the line holds anything but whitespace.
     public static func environmentClosure(
         in source: String,
         caretUTF16Offset: Int
@@ -70,9 +71,7 @@ public enum CompletionContextDetector {
         guard let context = context(in: source, caretUTF16Offset: caret),
               context.kind == .environment, !context.prefix.isEmpty,
               commandName(before: context.prefixUTF16Offset - 1, units: units) == "begin" else { return nil }
-        var end = caret
-        if end < units.length, units.character(at: end) == 125 { end += 1 }
-        var rest = end
+        var rest = caret
         while rest < units.length, units.character(at: rest) == 32 || units.character(at: rest) == 9 { rest += 1 }
         guard rest == units.length || units.character(at: rest) == 10 || units.character(at: rest) == 13 else { return nil }
         var lineStart = context.prefixUTF16Offset
@@ -82,7 +81,7 @@ public enum CompletionContextDetector {
         let indent = units.substring(with: NSRange(location: lineStart, length: indentEnd - lineStart))
         let head = "}\n" + indent
         let text = head + "\n" + indent + "\\end{" + context.prefix + "}"
-        return (NSRange(location: caret, length: end - caret), text, caret + (head as NSString).length)
+        return (NSRange(location: caret, length: 0), text, caret + (head as NSString).length)
     }
 
     /// Detects the completion context at `caretUTF16Offset` in `source`.
