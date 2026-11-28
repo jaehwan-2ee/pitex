@@ -22,6 +22,7 @@ final class SymbolsPaletteSourceTests: XCTestCase {
         XCTAssertTrue(body.contains("gitDiff == nil"))
         // closeDocument clears activeDocumentURL while environment still holds the closing tab's editor.
         XCTAssertTrue(body.contains("activeDocumentURL != nil"))
+        XCTAssertTrue(body.contains("!isClosing"))
         XCTAssertTrue(body.contains("textView.isEditable, !textView.hasMarkedText()"))
         XCTAssertTrue(body.contains("textView.shouldChangeText(in: range, replacementString: text)"))
         XCTAssertTrue(body.contains("textView.didChangeText()"))

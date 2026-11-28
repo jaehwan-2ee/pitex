@@ -2754,7 +2754,7 @@ final class WorkspaceModel: ObservableObject {
     /// read-only, a commit diff covering it) so callers can fall back instead
     /// of editing a hidden document.
     @discardableResult func insertAtCaret(_ text: String) -> Bool {
-        guard gitDiff == nil, activeDocumentURL != nil, let textView = environment?.editor.textView,
+        guard gitDiff == nil, !isClosing, activeDocumentURL != nil, let textView = environment?.editor.textView,
               textView.isEditable, !textView.hasMarkedText() else { return false }
         let range = textView.selectedRange()
         guard textView.shouldChangeText(in: range, replacementString: text) else { return false }
