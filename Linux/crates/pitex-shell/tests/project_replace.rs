@@ -116,3 +116,21 @@ fn active_file_replacement_is_one_undoable_buffer_edit() {
     buffer.undo();
     assert_eq!(text(&buffer), original);
 }
+
+/// The editor commits each buffer change to the session at once, while
+/// `document_snapshot` catches up on idle: search and replace must read the
+/// session, or the active-file edit lands on stale offsets.
+#[test]
+fn active_document_text_comes_from_its_session_not_the_lagging_snapshot() {
+    let (mut model, _dir, active, _, _) = project("live");
+    let session = model.registered_sessions.iter().find(|s| s.path().raw_value() == "active.tex").unwrap().clone();
+    let revision = session.snapshot().revision;
+    session.apply(DocumentMutation::ReplaceText("typed cat\né cat\n".into()), revision).unwrap();
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "é cat\nkeep\ncat end\n");
+
+    let results = WorkspaceModel::search_project_files(model.project_search_inputs(), &cat()).unwrap();
+    let lines: Vec<_> = results[0].1.iter().map(|m| m.line).collect();
+    assert_eq!((&results[0].0, lines), (&active, vec![1, 2]));
+    let done = model.replace_in_project(&[active], &cat(), "dog").unwrap();
+    assert_eq!(done.active_edit, Some((6..15, "dog\né dog".to_string())));
+}

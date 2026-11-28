@@ -3346,28 +3346,31 @@ impl WorkspaceModel {
         !self.is_active_document(url) && self.todo_session_is_dirty(url)
     }
 
+    /// The open session's snapshot for `url`. The editor commits every
+    /// buffer change to it at once; `document_snapshot` catches up on idle.
+    fn open_session_snapshot(&self, url: &Path) -> Option<DocumentSnapshot> {
+        let relative = Self::relative_path(url, self.project_url.as_ref()?).ok()?;
+        self.registered_sessions.iter().find(|s| s.path() == &relative).map(|s| s.snapshot())
+    }
+
+    /// The text project search and Replace all read for an open document:
+    /// always for the active one, otherwise only while it has unsaved changes
+    /// (`None` reads the disk).
+    fn live_text(&self, url: &Path) -> Option<String> {
+        let active = self.is_active_document(url);
+        self.open_session_snapshot(url)
+            .filter(|s| active || s.save_state != DocumentSaveState::Clean)
+            .map(|s| s.text)
+            .or_else(|| active.then(|| self.document_snapshot.as_ref().map(|s| s.text.clone())).flatten())
+    }
+
     /// What a project search reads, gathered on the main thread: every
-    /// project source file, with the live text of the active document and
-    /// of open sessions holding unsaved changes (`None` reads the disk).
+    /// project source file with its `live_text`.
     pub fn project_search_inputs(&self) -> Vec<(PathBuf, Option<String>)> {
-        let root = self.project_url.as_ref();
         self.project_files
             .iter()
             .filter(|url| Self::is_source_file(url))
-            .map(|url| {
-                let text = if self.is_active_document(url) {
-                    self.document_snapshot.as_ref().map(|s| s.text.clone())
-                } else {
-                    let relative = root.and_then(|r| Self::relative_path(url, r).ok());
-                    self.registered_sessions
-                        .iter()
-                        .find(|s| Some(s.path()) == relative.as_ref())
-                        .map(|s| s.snapshot())
-                        .filter(|s| s.save_state != DocumentSaveState::Clean)
-                        .map(|s| s.text)
-                };
-                (url.clone(), text)
-            })
+            .map(|url| (url.clone(), self.live_text(url)))
             .collect()
     }
 
@@ -3403,7 +3406,7 @@ impl WorkspaceModel {
         let mut done = ProjectReplace::default();
         for url in files {
             if self.is_active_document(url) {
-                let Some(text) = self.document_snapshot.as_ref().map(|s| s.text.clone()) else { continue };
+                let Some(text) = self.live_text(url) else { continue };
                 let (new_text, count) = project_core::search::replace_all(&text, options, replacement)?;
                 if count > 0 {
                     done.active_edit = Some(changed_span(&text, &new_text));
