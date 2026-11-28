@@ -507,24 +507,25 @@ struct StepDelay: ExpressibleByFloatLiteral {
                         "prefix edit must reach documentSnapshot within 1s of automatic popup visibility")
                 stage("\\in stayed literal with multiple candidates")
             },
-            // C: backspace to '\', then 'x' — a zero-match prefix opens no
+            // C: backspace to '\', then 'y' — a zero-match prefix (no kernel,
+            // symbol or package command starts with y) opens no
             // popup and never sees dictionary words.
             (0.05, { key(backspace.code, chars: backspace.chars)
                      key(backspace.code, chars: backspace.chars) }),
             (0.4, { literal("\\", "after backspacing 'in'") }),
-            (0.05, { callsBeforeUnknown = CompleteRecorder.calls; type("x") }),
-            gated(0.4, "\\x") {
-                literal("\\x", "unknown prefix")
+            (0.05, { callsBeforeUnknown = CompleteRecorder.calls; type("y") }),
+            gated(0.4, "\\y") {
+                literal("\\y", "unknown prefix")
                 require(lastCandidates == [],
-                        "\\x is a valid context with zero matches — must not see English words, "
+                        "\\y is a valid context with zero matches — must not see English words, "
                         + "got \(String(describing: lastCandidates))")
                 require(CompleteRecorder.calls == callsBeforeUnknown,
                         "zero candidates must not open the popup")
-                stage("\\x unknown prefix: no popup, no dictionary words")
+                stage("\\y unknown prefix: no popup, no dictionary words")
             },
             (0.05, { key(96, chars: "\u{F708}", mods: [.function]) }),
             (0.7, {
-                literal("\\x", "manual F5 unknown prefix")
+                literal("\\y", "manual F5 unknown prefix")
                 requireClosed("manual F5 unknown prefix")
                 require(lastCandidates == [], "manual unknown prefix must not offer dictionary words")
                 callsBeforeUnknown = CompleteRecorder.calls
