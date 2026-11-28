@@ -250,6 +250,19 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         assertNative(view, expected, caret: caret)
     }
 
+    /// ⌘Z goes to the responder chain's `undoManager`, and NSTextView registers
+    /// edits with its delegate's `undoManager(for:)`; both must be the session's.
+    @MainActor
+    func testCommandZAndTextKitRegistrationShareTheSessionUndoManager() async throws {
+        let session = GatedEditorSession(text: following)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        XCTAssertIdentical(view.undoManager, adapter.nativeUndoManager)
+        XCTAssertIdentical(view.delegate?.undoManager?(for: view), adapter.nativeUndoManager)
+    }
+
     @MainActor
     func testNativeUndoAndRedoDuringPendingAcknowledgementPreserveUnicodeAndBlankLines() async throws {
         let prefix = "한 👩🏽‍💻 e\u{301}: " + paragraph

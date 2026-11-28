@@ -2,6 +2,8 @@ import AppPorts
 import AppShell
 import BuildFeature
 import EditorFeature
+import EditorMacAdapter
+import MacPlatform
 import PDFFeature
 import ProjectFeature
 import SettingsFeature
@@ -46,6 +48,40 @@ final class ArchitectureTests: XCTestCase {
             )
         } catch {
             XCTFail("Unexpected construction error: \(error)")
+        }
+    }
+    #endif
+
+    #if !os(macOS)
+    /// Off macOS every adapter entry point throws `.unavailable`; none pretends
+    /// to succeed.
+    @MainActor
+    func testNonMacOSAdaptersThrowUnavailable() async {
+        let url = URL(fileURLWithPath: "/tmp/pitex-non-macos")
+        let broker = MacFileCapabilityBroker()
+        let executor = MacProcessExecutor()
+        let opener = MacWorkspaceOpener()
+        let logger = MacApplicationLogger(subsystem: "app.pitex.desktop", category: "test")
+        let calls: [(String, @MainActor () async throws -> Void)] = [
+            ("EditorMacAdapter.make", { _ = try await EditorMacAdapter.make(session: ArchitectureDocumentSession()) }),
+            ("issueCapability", { _ = try await broker.issueCapability(for: url, access: .readOnly) }),
+            ("beginAccess", { _ = try await broker.beginAccess(to: FileCapability(bookmark: Data([1]), access: .readOnly)) }),
+            ("endAccess", { try await broker.endAccess(FileAccessLease(id: UUID(), url: url, access: .readOnly)) }),
+            ("execute", { _ = try await executor.execute(ProcessRequest(id: UUID(), executable: URL(fileURLWithPath: "/bin/true"))) }),
+            ("terminate", { try await executor.terminate(id: UUID()) }),
+            ("openDocument", { try opener.openDocument(at: url) }),
+            ("revealInFinder", { try opener.revealInFinder([url]) }),
+            ("log", { try logger.log(LogRecord(level: .info, message: "x")) }),
+        ]
+        for (name, call) in calls {
+            do {
+                try await call()
+                XCTFail("\(name) returned instead of throwing .unavailable")
+            } catch let PlatformPortError.unavailable(_, platform) {
+                XCTAssertEqual(platform, "non-macOS", name)
+            } catch {
+                XCTFail("\(name) threw \(error)")
+            }
         }
     }
     #endif
