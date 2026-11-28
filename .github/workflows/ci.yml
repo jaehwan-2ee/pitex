@@ -456,6 +456,9 @@ jobs:
       - name: Search navigation and match counter
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib search::tests::navigation_counts_edits_and_unicode -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Completion context from a window before the caret
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib completion::tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
