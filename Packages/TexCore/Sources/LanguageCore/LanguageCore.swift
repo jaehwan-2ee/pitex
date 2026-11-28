@@ -198,7 +198,7 @@ public enum DeterministicTeXLexer {
     }
 }
 
-public enum OutlineKind: String, Codable, Sendable { case part, chapter, section, subsection, subsubsection, bibliography }
+public enum OutlineKind: String, Codable, Sendable { case part, chapter, section, subsection, subsubsection, paragraph, bibliography }
 
 public struct OutlineRecord: Hashable, Codable, Sendable {
     public let kind: OutlineKind

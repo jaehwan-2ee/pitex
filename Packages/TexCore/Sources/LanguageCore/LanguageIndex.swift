@@ -305,7 +305,11 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
         for (key, location) in labelUses.sorted(by: LanguageParser.keyLocationOrder) where labels[key] == nil {
             result.append(.missingLabel(key: key, use: location))
         }
-        for (key, location) in citationUses.sorted(by: LanguageParser.keyLocationOrder) where citations[key] == nil {
+        // With no .bib entry or \\bibitem visible to the index (a bibliography
+        // outside the project, e.g. in TEXMF), every citation would read as
+        // missing; report only when the project carries its bibliography.
+        for (key, location) in citationUses.sorted(by: LanguageParser.keyLocationOrder)
+            where !citations.isEmpty && citations[key] == nil {
             result.append(.missingCitation(key: key, use: location))
         }
         result.append(contentsOf: includeCycles().map(LanguageDiagnostic.includeCycle))
@@ -341,7 +345,7 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
             for event in events {
                 switch event {
                 case .outline(let record): result.append(ProjectOutlineRecord(sourceID: id, record: record))
-                case .include(let include): visit(resolve(include.target, from: id))
+                case .include(let include): visit(resolve(include.target, from: id, root: sourceID))
                 }
             }
             active.remove(id)
@@ -365,6 +369,7 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
         }
         func visit(_ id: String) {
             guard let snapshot = snapshots[id] else { return }
+            let root = path.first ?? id
             if let index = path.firstIndex(of: id) {
                 cycles.insert(canonical(Array(path[index...]) + [id]))
                 return
@@ -372,7 +377,7 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
             guard active.insert(id).inserted else { return }
             path.append(id)
             for include in snapshot.includes.sorted(by: { ($0.range.utf8Offset, $0.target) < ($1.range.utf8Offset, $1.target) }) {
-                visit(resolve(include.target, from: id))
+                visit(resolve(include.target, from: id, root: root))
             }
             path.removeLast()
             active.remove(id)
@@ -381,7 +386,16 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
         return cycles.sorted { $0.lexicographicallyPrecedes($1) }
     }
 
-    private func resolve(_ target: String, from sourceID: String) -> String {
+    /// TeX resolves `\\input` paths against the root document's directory;
+    /// an include written relative to the including file is honoured when
+    /// only that file exists in the index.
+    private func resolve(_ target: String, from sourceID: String, root: String) -> String {
+        let fromRoot = Self.join(target, relativeTo: root)
+        let fromIncluder = Self.join(target, relativeTo: sourceID)
+        return snapshots[fromRoot] == nil && snapshots[fromIncluder] != nil ? fromIncluder : fromRoot
+    }
+
+    private static func join(_ target: String, relativeTo sourceID: String) -> String {
         var resolvedTarget = target
         if !resolvedTarget.hasSuffix(".tex") { resolvedTarget += ".tex" }
         guard !resolvedTarget.hasPrefix("/") else { return resolvedTarget }
@@ -400,7 +414,8 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
                 components.append(component)
             }
         }
-        return components.map(String.init).joined(separator: "/")
+        let joined = components.map(String.init).joined(separator: "/")
+        return directory.hasPrefix("/") ? "/" + joined : joined
     }
 }
 
@@ -441,6 +456,10 @@ private enum LanguageParser {
         var result = Parsed()
         var index = 0
         let verbatimNames: Set<String> = ["verbatim", "verbatim*", "Verbatim", "lstlisting"]
+        let sectioning: [String: (OutlineKind, Int)] = [
+            "part": (.part, 0), "chapter": (.chapter, 1), "section": (.section, 2),
+            "subsection": (.subsection, 3), "subsubsection": (.subsubsection, 4), "paragraph": (.paragraph, 5),
+        ]
         while index < bytes.count {
             if bytes[index] == 37 {
                 while index < bytes.count, bytes[index] != 10, bytes[index] != 13 { index += 1 }
@@ -466,8 +485,12 @@ private enum LanguageParser {
                 }
                 continue
             }
-            guard ["section", "subsection", "subsubsection", "include", "input", "label", "ref", "pageref", "cite", "citep", "citet", "begin"].contains(command) else { continue }
+            let referenceCommand = CompletionContextDetector.referenceCommands.contains(command)
+            let citationCommand = CompletionContextDetector.citationCommands.contains(command)
+            guard sectioning[command] != nil || referenceCommand || citationCommand
+                    || ["include", "input", "label", "bibitem", "begin"].contains(command) else { continue }
             if index < bytes.count, bytes[index] == 42 { index += 1 }
+            index = skipOptionalArguments(after: index, bytes: bytes)
             guard let group = group(after: index, bytes: bytes) else {
                 let range = try SourceRange(utf8Offset: commandStart, utf8Length: index - commandStart)
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: command, range: range))
@@ -480,26 +503,32 @@ private enum LanguageParser {
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: command, range: commandRange))
                 continue
             }
-            switch command {
-            case "section", "subsection", "subsubsection":
-                let kind: OutlineKind = command == "section" ? .section : (command == "subsection" ? .subsection : .subsubsection)
-                let depth = command == "section" ? 0 : (command == "subsection" ? 1 : 2)
+            // Keys built from macro parameters or expansions (`#1`, `\thesection`)
+            // are only known after expansion.
+            let keys = value.split(separator: ",").map { trimmed(String($0)) }
+                .filter { !$0.isEmpty && $0 != "*" && !$0.contains("#") && !$0.contains("\\") }
+            if let (kind, depth) = sectioning[command] {
                 result.outline.append(try OutlineRecord(kind: kind, title: value, range: commandRange, depth: depth))
                 result.minimap.append(MinimapRange(kind: .outline, range: commandRange))
-            case "include", "input":
-                result.includes.append(try IncludeRecord(target: value, range: commandRange))
-                result.minimap.append(MinimapRange(kind: .include, range: commandRange))
-            case "label":
-                result.references.append(try ReferenceRecord(kind: .label, key: value, range: commandRange))
-                result.minimap.append(MinimapRange(kind: .definition, range: commandRange))
-            case "ref", "pageref":
-                result.references.append(try ReferenceRecord(kind: .reference, key: value, range: commandRange))
-                result.minimap.append(MinimapRange(kind: .use, range: commandRange))
-            case "cite", "citep", "citet":
-                for key in value.split(separator: ",").map({ trimmed(String($0)) }).filter({ !$0.isEmpty }) {
-                    result.references.append(try ReferenceRecord(kind: .citation, key: key, range: commandRange))
+                continue
+            }
+            if referenceCommand || citationCommand {
+                for key in keys {
+                    result.references.append(try ReferenceRecord(kind: citationCommand ? .citation : .reference, key: key, range: commandRange))
                 }
                 result.minimap.append(MinimapRange(kind: .use, range: commandRange))
+                continue
+            }
+            switch command {
+            case "include" where !value.contains("\\"), "input" where !value.contains("\\"):
+                result.includes.append(try IncludeRecord(target: value, range: commandRange))
+                result.minimap.append(MinimapRange(kind: .include, range: commandRange))
+            case "label" where keys == [value]:
+                result.references.append(try ReferenceRecord(kind: .label, key: value, range: commandRange))
+                result.minimap.append(MinimapRange(kind: .definition, range: commandRange))
+            case "bibitem" where keys == [value]:
+                result.references.append(try ReferenceRecord(kind: .bibliographyEntry, key: value, range: commandRange))
+                result.minimap.append(MinimapRange(kind: .definition, range: commandRange))
             case "begin" where verbatimNames.contains(value):
                 let marker = Array(("\\end{" + value + "}").utf8)
                 if let end = find(marker, in: bytes, from: index) { index = end + marker.count }
@@ -557,6 +586,29 @@ private enum LanguageParser {
             index = end
         }
         return result
+    }
+
+    /// Skips `[…]` optional arguments (and whitespace before each), so
+    /// `\\section[Short]{Long}` and `\\cite[p.~5]{key}` reach their group.
+    private static func skipOptionalArguments(after start: Int, bytes: [UInt8]) -> Int {
+        var index = start
+        while true {
+            var cursor = index
+            while cursor < bytes.count, isWhitespace(bytes[cursor]) { cursor += 1 }
+            guard cursor < bytes.count, bytes[cursor] == 91 else { return index }
+            var depth = 0
+            while cursor < bytes.count {
+                if bytes[cursor] == 92 { cursor += 2; continue }
+                if bytes[cursor] == 91 { depth += 1 }
+                if bytes[cursor] == 93 {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                cursor += 1
+            }
+            guard cursor < bytes.count else { return index }
+            index = cursor + 1
+        }
     }
 
     private static func group(after start: Int, bytes: [UInt8]) -> (contentStart: Int, contentEnd: Int, end: Int)? {

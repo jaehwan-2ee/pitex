@@ -92,7 +92,7 @@ fn recursive_outline_follows_includes_at_their_source_position() {
     let titles: Vec<&str> = outline.iter().map(|o| o.record.title.as_str()).collect();
     assert_eq!(titles, ["Before", "A", "B", "After"]);
     let depths: Vec<i64> = outline.iter().map(|o| o.record.depth).collect();
-    assert_eq!(depths, [0, 1, 2, 0]);
+    assert_eq!(depths, [2, 3, 4, 2]);
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn missing_duplicates_cycles_and_malformed_groups_are_explicit_and_stable() {
     let b = LanguageFileSnapshot::new(
         "b.tex",
         1,
-        "\\label{same}\\input{a}",
+        "\\label{same}\\input{a}\\bibitem{present}",
         TeXDialect::Latex,
     )
     .unwrap();
@@ -474,4 +474,93 @@ fn lexer_keeps_scalar_escapes_and_unfinished_math_bounded() {
     let closed = DeterministicTeXLexer::tokenize(&source, TeXDialect::Latex);
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].kind, LanguageTokenKind::Math(source));
+}
+
+#[test]
+fn parser_reads_heading_levels_optional_arguments_and_reference_families() {
+    let source = "\\part{P}\\chapter*{C}\\section[Short]{Long \\emph{x} y}\\paragraph{Par}\n% \\section{Dead}\\label{dead}\n\\label{eq:1}\\eqref{eq:1}\\cref{eq:1, fig:2}\\autoref{fig:2}\n\\cite[p.~5]{knuth}\\citep[see][]{a,b}\\nocite{*}\\parencite{c}\n\\bibitem[K]{knuth}\n\\newcommand{\\r}[1]{\\ref{#1}}\\label{sec:\\thesection}\\input{\\jobname-extra}";
+    let snapshot = LanguageFileSnapshot::new("main.tex", 1, source, TeXDialect::Latex).unwrap();
+    let titles: Vec<&str> = snapshot.outline.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(titles, ["P", "C", "Long \\emph{x} y", "Par"]);
+    let kinds: Vec<OutlineKind> = snapshot.outline.iter().map(|o| o.kind).collect();
+    assert_eq!(kinds, [OutlineKind::Part, OutlineKind::Chapter, OutlineKind::Section, OutlineKind::Paragraph]);
+    let depths: Vec<i64> = snapshot.outline.iter().map(|o| o.depth).collect();
+    assert_eq!(depths, [0, 1, 2, 5]);
+    assert!(snapshot.diagnostics.is_empty(), "{:?}", snapshot.diagnostics);
+    assert!(snapshot.includes.is_empty());
+    let references: Vec<String> = snapshot
+        .references
+        .iter()
+        .map(|r| format!("{:?}:{}", r.kind, r.key))
+        .collect();
+    assert_eq!(
+        references,
+        [
+            "Label:eq:1", "Reference:eq:1", "Reference:eq:1", "Reference:fig:2", "Reference:fig:2",
+            "Citation:knuth", "Citation:a", "Citation:b", "Citation:c", "BibliographyEntry:knuth",
+        ]
+    );
+    let index = ProjectLanguageIndex::new(vec![snapshot]).unwrap();
+    let diagnostics: Vec<String> = index
+        .diagnostics()
+        .into_iter()
+        .map(|d| match d {
+            LanguageDiagnostic::MissingLabel { key, .. } => format!("label:{key}"),
+            LanguageDiagnostic::MissingCitation { key, .. } => format!("cite:{key}"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(diagnostics, ["label:fig:2", "label:fig:2", "cite:a", "cite:b", "cite:c"]);
+}
+
+#[test]
+fn missing_citations_need_a_bibliography_in_the_index() {
+    let main = LanguageFileSnapshot::new(
+        "main.tex",
+        1,
+        "\\cite{external}\\bibliography{/texmf/refs}",
+        TeXDialect::Latex,
+    )
+    .unwrap();
+    assert!(ProjectLanguageIndex::new(vec![main.clone()]).unwrap().diagnostics().is_empty());
+    let bib = LanguageFileSnapshot::new("refs.bib", 1, "@book{local, title={T}}", TeXDialect::Bibtex).unwrap();
+    let diagnostics = ProjectLanguageIndex::new(vec![main, bib]).unwrap().diagnostics();
+    assert!(
+        matches!(diagnostics.as_slice(), [LanguageDiagnostic::MissingCitation { key, .. }] if key == "external"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn recursive_outline_resolves_inputs_against_the_root_with_absolute_ids() {
+    let main = LanguageFileSnapshot::new(
+        "/p/main.tex",
+        1,
+        "\\section{Intro}\\input{chapters/a}",
+        TeXDialect::Latex,
+    )
+    .unwrap();
+    // TeX reads `chapters/b` from the root's directory, not chapters/chapters/.
+    let a = LanguageFileSnapshot::new(
+        "/p/chapters/a.tex",
+        1,
+        "\\section{A}\\input{chapters/b}",
+        TeXDialect::Latex,
+    )
+    .unwrap();
+    let b = LanguageFileSnapshot::new("/p/chapters/b.tex", 1, "\\section{B}", TeXDialect::Latex).unwrap();
+    let index = ProjectLanguageIndex::new(vec![main, a, b]).unwrap();
+    let outline: Vec<(String, String)> = index
+        .recursive_outline("/p/main.tex")
+        .into_iter()
+        .map(|o| (o.source_id, o.record.title))
+        .collect();
+    assert_eq!(
+        outline,
+        [
+            ("/p/main.tex".to_string(), "Intro".to_string()),
+            ("/p/chapters/a.tex".to_string(), "A".to_string()),
+            ("/p/chapters/b.tex".to_string(), "B".to_string()),
+        ]
+    );
 }
