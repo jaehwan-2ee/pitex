@@ -2352,6 +2352,7 @@ final class WorkspaceModel: ObservableObject {
         let snapshot = documentSnapshot
         let root = projectURL
         let text = snapshot?.text ?? ""
+        let markdown = activeDocumentIsMarkdown
         // The active .tex document's TODOs parse off-actor with the rest of
         // the structure data; refreshTodos stores them under the revision key.
         let activeTodo = activeDocumentURL.flatMap { url in
@@ -2382,7 +2383,8 @@ final class WorkspaceModel: ObservableObject {
                 }
             }
             let (count, todos, disk) = await Task.detached(priority: .userInitiated) {
-                (text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count,
+                (markdown ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count
+                    : ProseText.wordCount(text),
                  activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) },
                  Self.readProjectDisk(
                      active: active, activeText: snapshot == nil ? nil : text, bibliographyMain: bibliographyMain,

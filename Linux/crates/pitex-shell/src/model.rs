@@ -2825,8 +2825,13 @@ impl WorkspaceModel {
     /// `bib` carries items already parsed off-thread; `None` reuses the
     /// cached bibliography unless the project's .bib files changed.
     fn refresh_structure_with(&mut self, bib: Option<Vec<BibliographyItem>>) {
+        let markdown = self.active_is_markdown();
         self.cached_word_count = self.document_snapshot.as_ref().map_or(0, |s| {
-            s.text.split(|c| c == ' ' || c == '\n' || c == '\t').filter(|w| !w.is_empty()).count()
+            if markdown {
+                s.text.split(|c| c == ' ' || c == '\n' || c == '\t').filter(|w| !w.is_empty()).count()
+            } else {
+                language_core::ProseText::word_count(&s.text)
+            }
         });
         // Every unsaved buffer stands in for its file; a clean one matches the disk.
         let mut open_texts: HashMap<PathBuf, String> = HashMap::new();
