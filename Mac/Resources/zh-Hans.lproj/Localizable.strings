@@ -195,6 +195,13 @@
 "issues.filter.warnings" = "警告";
 "console.no_issues" = "没有问题";
 "console.no_issues_detail" = "上次构建未报告错误或警告。";
+"command.next_issue" = "下一个问题";
+"command.previous_issue" = "上一个问题";
+"issues.undefined_reference" = "引用了未定义的标签“%@”";
+"issues.undefined_citation" = "引用了未知的参考文献键“%@”";
+"issues.duplicate_label" = "标签“%@”被定义了多次";
+"issues.duplicate_citation" = "参考文献键“%@”被定义了多次";
+"issues.include_cycle" = "文件之间循环包含：%@";
 "console.build_command_help" = "构建命令；{file}=源文件，{filename}=去掉 .tex 的源文件，{outdir}=输出文件夹（实时编译必需）";
 "console.build_run_help" = "构建（⌘B）";
 "console.custom_command_help" = "在项目目录中运行的自定义命令";

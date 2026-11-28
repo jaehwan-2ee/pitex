@@ -195,6 +195,13 @@
 "issues.filter.warnings" = "Предупреждения";
 "console.no_issues" = "Нет проблем";
 "console.no_issues_detail" = "Последняя сборка не сообщила об ошибках или предупреждениях.";
+"command.next_issue" = "Следующая проблема";
+"command.previous_issue" = "Предыдущая проблема";
+"issues.undefined_reference" = "Ссылка на неопределённую метку «%@»";
+"issues.undefined_citation" = "Цитирование неизвестного библиографического ключа «%@»";
+"issues.duplicate_label" = "Метка «%@» определена более одного раза";
+"issues.duplicate_citation" = "Библиографический ключ «%@» определён более одного раза";
+"issues.include_cycle" = "Файлы включают друг друга по кругу: %@";
 "console.build_command_help" = "Команда сборки; {file} — исходный файл, {filename} — исходник без .tex, {outdir} — папка вывода (обязательна для живой компиляции)";
 "console.build_run_help" = "Сборка (⌘B)";
 "console.custom_command_help" = "Пользовательская команда, запускаемая в каталоге проекта";

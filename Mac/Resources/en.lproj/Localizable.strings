@@ -176,6 +176,13 @@
 "issues.filter.warnings" = "Warnings";
 "console.no_issues" = "No Issues";
 "console.no_issues_detail" = "The last build reported no errors or warnings.";
+"command.next_issue" = "Next Issue";
+"command.previous_issue" = "Previous Issue";
+"issues.undefined_reference" = "Reference to undefined label “%@”";
+"issues.undefined_citation" = "Citation of unknown bibliography key “%@”";
+"issues.duplicate_label" = "Label “%@” is defined more than once";
+"issues.duplicate_citation" = "Bibliography key “%@” is defined more than once";
+"issues.include_cycle" = "Files include each other in a cycle: %@";
 "console.build_command_help" = "Build command; {file} = source file, {filename} = source without .tex, {outdir} = output folder (required for live compile)";
 "console.build_run_help" = "Build (⌘B)";
 "console.custom_command_help" = "Custom command run in the project directory";

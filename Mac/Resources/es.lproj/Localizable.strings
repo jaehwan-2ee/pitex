@@ -195,6 +195,13 @@
 "issues.filter.warnings" = "Advertencias";
 "console.no_issues" = "Sin problemas";
 "console.no_issues_detail" = "La última compilación no informó de errores ni advertencias.";
+"command.next_issue" = "Siguiente problema";
+"command.previous_issue" = "Problema anterior";
+"issues.undefined_reference" = "Referencia a la etiqueta no definida “%@”";
+"issues.undefined_citation" = "Cita de una clave bibliográfica desconocida “%@”";
+"issues.duplicate_label" = "La etiqueta “%@” está definida más de una vez";
+"issues.duplicate_citation" = "La clave bibliográfica “%@” está definida más de una vez";
+"issues.include_cycle" = "Los archivos se incluyen entre sí en un ciclo: %@";
 "console.build_command_help" = "Comando de compilación; {file} = archivo fuente, {filename} = fuente sin .tex, {outdir} = carpeta de salida (obligatorio para la compilación en vivo)";
 "console.build_run_help" = "Compilar (⌘B)";
 "console.custom_command_help" = "Comando personalizado ejecutado en el directorio del proyecto";

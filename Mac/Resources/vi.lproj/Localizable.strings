@@ -176,6 +176,13 @@
 "issues.filter.warnings" = "Cảnh báo";
 "console.no_issues" = "Không có vấn đề";
 "console.no_issues_detail" = "Bản dựng gần nhất không báo lỗi hay cảnh báo.";
+"command.next_issue" = "Vấn đề tiếp theo";
+"command.previous_issue" = "Vấn đề trước";
+"issues.undefined_reference" = "Tham chiếu tới nhãn chưa được định nghĩa “%@”";
+"issues.undefined_citation" = "Trích dẫn khóa tài liệu tham khảo không xác định “%@”";
+"issues.duplicate_label" = "Nhãn “%@” được định nghĩa nhiều lần";
+"issues.duplicate_citation" = "Khóa tài liệu tham khảo “%@” được định nghĩa nhiều lần";
+"issues.include_cycle" = "Các tệp bao gồm lẫn nhau thành vòng: %@";
 "console.build_command_help" = "Lệnh biên dịch; {file} = tệp nguồn, {filename} = tệp nguồn bỏ .tex, {outdir} = thư mục đầu ra (bắt buộc cho biên dịch trực tiếp)";
 "console.build_run_help" = "Biên dịch (⌘B)";
 "console.custom_command_help" = "Lệnh tùy chỉnh chạy trong thư mục dự án";
