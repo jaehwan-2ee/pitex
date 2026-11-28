@@ -343,6 +343,8 @@
 "settings.general.note" = "C\U00E0i \U0111\U1EB7t Pitex Agent kh\U00F4ng n\U1EB1m trong b\U1EA3n sao l\U01B0u.";
 "settings.general.exported" = "\U0110\U00E3 xu\U1EA5t c\U00E0i \U0111\U1EB7t.";
 "settings.general.imported" = "\U0110\U00E3 nh\U1EADp %@ c\U00E0i \U0111\U1EB7t \U2014 kh\U1EDFi \U0111\U1ED9ng l\U1EA1i Pitex \U0111\U1EC3 \U00E1p d\U1EE5ng t\U1EA5t c\U1EA3.";
+"settings.error.not_saved" = "Kh\U00F4ng th\U1EC3 l\U01B0u c\U00E0i \U0111\U1EB7t n\U00E0y; gi\U1EEF nguy\U00EAn gi\U00E1 tr\U1ECB tr\U01B0\U1EDBc \U0111\U00F3.";
+"settings.error.unreadable" = "Kh\U00F4ng \U0111\U1ECDc \U0111\U01B0\U1EE3c c\U00E0i \U0111\U1EB7t \U0111\U00E3 l\U01B0u. D\U1EEF li\U1EC7u \U0111\U00E3 l\U01B0u \U0111\U01B0\U1EE3c gi\U1EEF nguy\U00EAn v\U00E0 c\U00E1c thay \U0111\U1ED5i \U1EDF \U0111\U00E2y s\U1EBD kh\U00F4ng \U0111\U01B0\U1EE3c l\U01B0u cho \U0111\U1EBFn khi b\U1EA1n nh\U1EADp c\U00E0i \U0111\U1EB7t h\U1EE3p l\U1EC7.";
 "settings.compile.presets" = "Mẫu có sẵn";
 "settings.compile.commands" = "Lệnh";
 "settings.compile.build_command" = "Lệnh biên dịch";

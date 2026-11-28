@@ -343,6 +343,8 @@
 "settings.general.note" = "Pitex Agent settings are not included in the backup.";
 "settings.general.exported" = "Settings exported.";
 "settings.general.imported" = "Imported %@ settings \U2014 restart Pitex to apply everything.";
+"settings.error.not_saved" = "Couldn't save this setting; the previous value is kept.";
+"settings.error.unreadable" = "Saved settings couldn't be read. They are left untouched, and changes here won't be saved until you import valid settings.";
 "settings.compile.presets" = "Presets";
 "settings.compile.commands" = "Commands";
 "settings.compile.build_command" = "Build Command";
