@@ -650,7 +650,8 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         // typing history around it).
         sessionTextView.sessionUndoManager.disableUndoRegistration()
         textView.textStorage?.beginEditing()
-        textView.textStorage?.replaceCharacters(in: range, with: replacement)
+        // Typing attributes, not the neighbour's: text replacing an empty buffer has no neighbour to copy tab stops from.
+        textView.textStorage?.replaceCharacters(in: range, with: NSAttributedString(string: replacement, attributes: textView.typingAttributes))
         textView.textStorage?.endEditing()
         sessionTextView.sessionUndoManager.enableUndoRegistration()
         // Undo entries recorded against the pre-replacement text restore

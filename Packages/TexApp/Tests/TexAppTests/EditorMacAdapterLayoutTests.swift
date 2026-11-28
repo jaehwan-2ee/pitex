@@ -377,6 +377,25 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(textView.frame.width, scroll.contentSize.width)
     }
 
+    @MainActor
+    func testExternalSnapshotIntoAnEmptyBufferGetsTheTabStops() async throws {
+        let session = EditableDocumentSession(text: "")
+        let adapter = try await EditorMacAdapter.make(session: session)
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let space = (" " as NSString).size(withAttributes: [.font: font]).width
+        adapter.applyEditorLayout(tabWidth: 2, wrapsLines: true, font: font)
+
+        await session.replaceText("\tx\n\ty")
+        await adapter.refreshFromSession()
+
+        let storage = try XCTUnwrap(adapter.textView.textStorage)
+        XCTAssertEqual(storage.string, "\tx\n\ty")
+        for index in [0, storage.length - 1] {
+            let style = try XCTUnwrap(storage.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle)
+            XCTAssertEqual(style.defaultTabInterval, space * 2, accuracy: 0.01)
+        }
+    }
+
     /// scrollToLine's cached line-start table must land on exactly the index
     /// the old from-scratch lineRange walk produced, for every line and any
     /// line break flavor (NSString counts CR, CRLF, U+2028 and U+2029).
