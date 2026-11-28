@@ -38,6 +38,19 @@ const COMPILER: &str = r#"
 use std::{env, fs, path::PathBuf, process::Command, thread, time::Duration};
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
+    let tool = env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
+    if tool == "bibtex" || tool == "biber" {
+        // Run in the output directory; the database comes from BIBINPUTS.
+        let stem = &args[0];
+        let request = fs::read_to_string(format!("{stem}.{}", if tool == "bibtex" { "aux" } else { "bcf" })).unwrap();
+        let name = request.split("\\bibdata{").nth(1).or_else(|| request.split("BIB=").nth(1)).unwrap();
+        let name = &name[..name.find(|c| c == '}' || c == '\n').unwrap_or(name.len())];
+        let inputs = env::var("BIBINPUTS").unwrap();
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let bib = inputs.split(separator).find_map(|dir| fs::read_to_string(PathBuf::from(dir.trim_end_matches('/')).join(format!("{name}.bib"))).ok()).unwrap();
+        fs::write(format!("{stem}.bbl"), format!("{tool}:{}", bib.trim())).unwrap();
+        return;
+    }
     if args.first().map(String::as_str) == Some("--descendant") {
         loop { thread::sleep(Duration::from_secs(1)); }
     }
@@ -57,7 +70,14 @@ fn main() {
         fs::write(log, "! Fixture compilation failed.\nNo pages of output.\n").unwrap();
         std::process::exit(1);
     }
-    let body = format!("{} {}", text, chapter.unwrap_or_default());
+    if text.contains("CITE") {
+        fs::write(out.join(stem).with_extension("aux"), "\\citation{key}\n\\bibdata{refs}\n").unwrap();
+    }
+    if text.contains("BIBLATEX") {
+        fs::write(out.join(stem).with_extension("bcf"), "BIB=refs\n").unwrap();
+    }
+    let bbl = fs::read_to_string(out.join(stem).with_extension("bbl")).unwrap_or_default();
+    let body = format!("engine={tool} {} {} {bbl}", text, chapter.unwrap_or_default());
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
     fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(main).display(), cwd.join("chapter.tex").display())).unwrap();
@@ -113,14 +133,31 @@ struct Peer {
 }
 impl Peer {
     fn new(root: &Path, out: &Path, engine: &Path) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+        command.arg("--engine").arg(engine);
+        Self::spawn(root, out, command)
+    }
+    /// Without `--engine`, as the app starts it: the TeX tools come from PATH.
+    fn from_path(root: &Path, out: &Path, bin: &Path, program: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pitex-preview"));
+        let path = std::env::join_paths(
+            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        command.env("PATH", path).env_remove("PITEX_PREVIEW_TEX_ENGINE");
+        match program {
+            Some(program) => command.env("PITEX_PREVIEW_PROGRAM", program),
+            None => command.env_remove("PITEX_PREVIEW_PROGRAM"),
+        };
+        Self::spawn(root, out, command)
+    }
+    fn spawn(root: &Path, out: &Path, mut command: Command) -> Self {
         fs::create_dir_all(out).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pitex-preview"))
+        let mut child = command
             .arg("--root")
             .arg(root)
             .args(["--main", "main.tex", "--out"])
             .arg(out)
-            .arg("--engine")
-            .arg(engine)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -295,6 +332,69 @@ fn publications_are_bounded_and_latest_update_wins_when_released() {
     let newest = peer.published(6);
     assert!(body(&newest).contains("newest sixth"));
     peer.quit();
+}
+
+/// The stub compiler installed under the names the helper looks up on PATH.
+fn tex_tools(temp: &Temp) -> PathBuf {
+    let bin = temp.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    for tool in ["xelatex", "pdflatex", "bibtex", "biber"] {
+        fs::copy(compiler(), bin.join(tool).with_extension(std::env::consts::EXE_EXTENSION)).unwrap();
+    }
+    bin
+}
+
+#[test]
+fn engine_follows_the_app_program_then_the_magic_line() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    let magic = "% !TEX program = pdflatex\nmagic";
+
+    let mut peer = Peer::from_path(&root, &temp.0.join("app"), &bin, Some("pdflatex"));
+    peer.update(1, json!([{ "path":main, "text":"plain" }]), json!([]));
+    assert!(body(&peer.published(1)).contains("engine=pdflatex"));
+    peer.quit();
+
+    // The build command's engine wins over the document's line.
+    let mut peer = Peer::from_path(&root, &temp.0.join("app-xe"), &bin, Some("xelatex"));
+    peer.update(1, json!([{ "path":main, "text":magic }]), json!([]));
+    assert!(body(&peer.published(1)).contains("engine=xelatex"));
+    peer.quit();
+
+    // Without one, the (unsaved) document's line decides, per generation.
+    let mut peer = Peer::from_path(&root, &temp.0.join("magic"), &bin, None);
+    peer.update(1, json!([{ "path":main, "text":magic }]), json!([]));
+    let first = peer.published(1);
+    assert!(body(&first).contains("engine=pdflatex"));
+    peer.release(&first);
+    peer.update(2, json!([{ "path":main, "text":"no line" }]), json!([]));
+    assert!(body(&peer.published(2)).contains("engine=xelatex"));
+    peer.quit();
+}
+
+#[test]
+fn citations_run_bibtex_or_biber_against_the_unsaved_snapshot() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    fs::write(root.join("refs.bib"), "saved entry").unwrap();
+    let mut peer = Peer::from_path(&root, &temp.0.join("preview"), &bin, None);
+    peer.update(
+        1,
+        json!([{ "path":main, "text":"CITE" }, { "path":root.join("refs.bib"), "text":"unsaved entry" }]),
+        json!([]),
+    );
+    let bibtex = peer.published(1);
+    assert!(body(&bibtex).contains("bibtex:unsaved entry"), "{}", body(&bibtex));
+    peer.release(&bibtex);
+    peer.update(2, json!([{ "path":main, "text":"BIBLATEX" }]), json!([root.join("refs.bib")]));
+    let biber = peer.published(2);
+    assert!(body(&biber).contains("biber:saved entry"), "{}", body(&biber));
+    peer.quit();
+    assert_eq!(fs::read_to_string(root.join("refs.bib")).unwrap(), "saved entry");
 }
 
 fn wait_for_file(path: &Path) {
@@ -472,6 +572,26 @@ fn real_tex() {
     peer.update(2, json!([]), json!([root.join("chapter.tex")]));
     let second = peer.published(2);
     assert_eq!(second["errors"], 0);
+    peer.quit();
+}
+
+#[test]
+#[ignore = "requires an installed pdfLaTeX and BibTeX"]
+fn real_tex_pdflatex_bibliography() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    fs::write(&main, "% !TEX program = pdflatex\n\\documentclass{article}\n\\begin{document}\nSee \\cite{knuth}.\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n").unwrap();
+    // The entry exists only in the unsaved buffer.
+    let bib = "@book{knuth, author={Donald Knuth}, title={The {\\TeX}book}, year={1984}}\n";
+    let mut peer = Peer::spawn(&root, &temp.0.join("preview"), Command::new(env!("CARGO_BIN_EXE_pitex-preview")));
+    peer.update(1, json!([{ "path":root.join("refs.bib"), "text":bib }]), json!([]));
+    let published = peer.published(1);
+    let log = fs::read_to_string(published["log"].as_str().unwrap()).unwrap();
+    assert!(log.starts_with("This is pdfTeX"), "{log}");
+    assert!(!log.contains("undefined"), "{log}");
+    assert_eq!(published["errors"], 0, "{published}");
+    assert!(!root.join("refs.bib").exists());
     peer.quit();
 }
 

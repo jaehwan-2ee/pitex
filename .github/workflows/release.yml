@@ -376,7 +376,7 @@ jobs:
         shell: pwsh
         run: |
           tlmgr update --self
-          tlmgr install xetex latex-bin cm amsfonts synctex
+          tlmgr install xetex latex-bin cm amsfonts synctex bibtex
       - name: Native Windows exact equation acceptance
         id: windows_exact
         continue-on-error: true
