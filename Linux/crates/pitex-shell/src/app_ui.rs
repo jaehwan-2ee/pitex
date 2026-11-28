@@ -10496,6 +10496,86 @@ mod remote_save_lifecycle_tests {
         finished.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Measurement harness, same private sshd variables as above: opens an
+    /// SSH Git project with the Git pane showing and idles for 64 s between
+    /// `/bin/true GITPOLL_START` and `GITPOLL_END` execs, so
+    /// `strace -f -e trace=execve` can count the ssh calls the timer makes.
+    /// PITEX_GIT_POLL_SHOT saves a root-window screenshot at the end.
+    #[test]
+    #[ignore = "requires an isolated GTK display and private localhost SSH fixture"]
+    fn ssh_git_pane_idle_poll() {
+        let connection = remote_core::SshConnection::new(
+            "git-poll-test",
+            std::env::var("PITEX_TEST_SSH_DESTINATION").expect("private SSH fixture destination"),
+            None,
+            std::env::var("PITEX_TEST_SSH_PORT").ok().and_then(|v| v.parse().ok()),
+            std::env::var("PITEX_TEST_SSH_KEY").ok(),
+        );
+        let root = std::env::temp_dir().join(format!("pitex-ssh-git-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"), ("XDG_RUNTIME_DIR", "run"), ("PI_CODING_AGENT_DIR", "pi")] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        let launcher = crate::agent::pi_paths::runtime_executable();
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        crate::write_test_executable(&launcher, "#!/bin/sh\nexit 0\n", 0o700);
+        let device = root.join("device");
+        std::fs::create_dir(&device).unwrap();
+        std::fs::write(device.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nhello\n\\end{document}\n").unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args)
+            .current_dir(&device).status().unwrap().success());
+        git(&["init", "-q", "--initial-branch=main"]);
+        git(&["-c", "user.name=Poll", "-c", "user.email=poll@example.invalid", "add", "main.tex"]);
+        git(&["-c", "user.name=Poll", "-c", "user.email=poll@example.invalid", "commit", "-qm", "initial"]);
+        std::fs::write(device.join("notes.tex"), "% untracked\n").unwrap();
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(connection.clone(), device.to_str().unwrap()),
+            &remote_core::RemoteMirror::default_store(),
+        ).unwrap();
+        let mut client = remote_core::SshClient::new(connection);
+        // No ControlMaster: every call is its own connection, as on Windows.
+        client.control_directory = None;
+        client.extra_arguments.extend(["-o".into(), format!("UserKnownHostsFile={}",
+            std::env::var("PITEX_TEST_SSH_KNOWN_HOSTS").expect("private fixture known hosts"))]);
+        remote_core::RemoteSync::install(mirror.clone(), client, Some(Arc::new(crate::remote::SharedGate)));
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.SshGitPollTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "ssh-git-poll-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(mirror.root());
+        drive_until("SSH project opened", || {
+            let st = state.borrow();
+            matches!(st.model.phase, WorkspacePhase::Ready) && st.model.remote.is_some()
+        });
+        {
+            let mut s = state.borrow_mut();
+            s.model.console_section = ConsoleSection::Git;
+            s.model.bottom_panel_visible = true;
+            s.refresh_console_visibility();
+            s.refresh_git();
+        }
+        drive_until("Git pane read the device repository", || {
+            state.borrow().model.git_status.as_ref().is_some_and(|status| status.branch == "main")
+        });
+        drive_for(Duration::from_secs(2));
+        let mark = |label: &str| { std::process::Command::new("/bin/true").arg(label).status().unwrap(); };
+        mark("GITPOLL_START");
+        for _ in 0..8 { drive_for(Duration::from_secs(8)); }
+        mark("GITPOLL_END");
+        let status = state.borrow().model.git_status.clone().unwrap();
+        eprintln!("GITPOLL branch={} changes={} error={:?}", status.branch, status.unstaged.len(),
+            state.borrow().model.git_error);
+        if let Ok(shot) = std::env::var("PITEX_GIT_POLL_SHOT") {
+            std::process::Command::new("import").args(["-window", "root", &shot]).status().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(test)]
