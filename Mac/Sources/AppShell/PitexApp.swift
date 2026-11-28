@@ -2347,7 +2347,7 @@ final class WorkspaceModel: ObservableObject {
             if wordCount != count { wordCount = count }
             // Outline, labels and static issues come from the project index
             // built alongside the bibliography list.
-            refreshBibliography(disk)
+            refreshBibliography(disk, resolverInputsCurrent: automaticBuildTarget == buildMain && projectFiles == files)
             refreshTodos(activeItems: todos, mtimes: disk.mtimes)
             refreshCompletionKeys(text: text, mtimes: disk.mtimes)
         }
@@ -2624,9 +2624,12 @@ final class WorkspaceModel: ObservableObject {
     /// every .bib on each document snapshot.
     private var bibliographyCache: (key: [String], items: [BibliographyItem])?
 
-    private func refreshBibliography(_ disk: ProjectDisk) {
-        if documentProject != disk.project { documentProject = disk.project }
-        resolverDiskCache = disk.diskCache
+    private func refreshBibliography(_ disk: ProjectDisk, resolverInputsCurrent: Bool) {
+        // refreshBuildTarget may have set a newer project while the read ran.
+        if resolverInputsCurrent {
+            if documentProject != disk.project { documentProject = disk.project }
+            resolverDiskCache = disk.diskCache
+        }
         applyLanguageIndex(disk.indexed)
         if let items = disk.bibliography { bibliographyCache = (disk.bibliographyKey, items) }
         // A newer refresh already replaced the cache this result was read against.

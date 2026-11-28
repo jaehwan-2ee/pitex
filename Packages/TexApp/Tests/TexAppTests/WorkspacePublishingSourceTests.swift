@@ -39,6 +39,20 @@ final class WorkspacePublishingSourceTests: XCTestCase {
         }
     }
 
+    /// refreshBuildTarget (a build, a remote save, a pin toggle) can set a newer
+    /// documentProject while the detached read runs; the late result must not
+    /// revert it to the tree of the build target captured at the pause.
+    func testStaleDiskReadDoesNotRevertDocumentProject() throws {
+        let model = try source("Mac/Sources/AppShell/PitexApp.swift")
+        let refresh = try body(of: "private func refreshStructure()", in: model)
+        let apply = try XCTUnwrap(refresh.components(separatedBy: "}.value").last)
+        XCTAssertTrue(apply.contains("automaticBuildTarget == buildMain"), "apply must check the captured build target")
+        XCTAssertTrue(apply.contains("projectFiles == files"), "apply must check the captured project files")
+        let bibliography = try body(of: "private func refreshBibliography(", in: model)
+        let assign = try XCTUnwrap(bibliography.range(of: "documentProject = disk.project"))
+        XCTAssertNotNil(bibliography[..<assign.lowerBound].range(of: "if resolverInputsCurrent"))
+    }
+
     /// Source from `signature` to the end of that member (its closing brace at member indent).
     private func body(of signature: String, in source: String) throws -> String {
         let start = try XCTUnwrap(source.range(of: signature), signature)
