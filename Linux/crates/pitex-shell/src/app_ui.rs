@@ -9607,6 +9607,20 @@ mod state_borrow_tests {
         }).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn panes_settings_switch_flipped_under_a_borrow_is_saved() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("pitex-busy-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
+        adw::init().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let state = Rc::new(RefCell::new(AppState::new(SettingsStore::new(Preferences::default()), tx, "test".into())));
+        crate::panes::busy_state_tests::settings_switch_flipped_under_a_borrow_is_saved(&state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// "+" → Open via SSH… opened the sheet under the action's own
     /// `borrow_mut`, and the sheet reads saved devices through STATE.
     #[test]
