@@ -752,6 +752,9 @@ def main():
     header = {"format_build_s": format_s["xelatex"], "format_build_pdflatex_s": format_s["pdflatex"],
               "format_event": event.get("event"),
               "tex_version": run(["pdftex", "--version"]).stdout.decode().splitlines()[0],
+              # Text scores depend on both: without mutool the reference's CMEX glyphs copy as letters.
+              "poppler": run(["pdftotext", "-v"]).stderr.decode().splitlines()[0],
+              "mutool": bool(shutil.which("mutool")),
               "helpers": str(bin_dir), "runs": args.runs, "dpi": args.dpi,
               "commit": os.environ.get("GITHUB_SHA") or run(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).stdout.decode().strip()}
     print(json.dumps(header), flush=True)

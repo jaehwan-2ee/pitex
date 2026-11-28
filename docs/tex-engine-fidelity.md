@@ -174,6 +174,24 @@ The TeX Live tree is root-owned, so the run uses an arm64 copy outside it: `lipo
 MuPDF is not installed, so links are not counted there.
 Nothing in the owner's installation was changed.
 
+Rerun after round 3 (2026-11-28, `--runs 3`, helpers from the Release DMG of #95, whose engine source equals `976213c`): every document matches CI within 0.001 except the three Korean ones above, `beamer-basic` (text min 0.952, CI 1.000) and `math-ams` (text 0.921, CI 0.981). `listings-code`, `microtype` and `biblatex-biber` now match Linux.
+Neither remaining row is an engine change. The built-in PDFs for both documents extract the same text on TeX Live 2023 and 2026.
+To separate the causes, the TeX Live 2023 PDFs (CI's container) and the TeX Live 2026 PDFs (M4) were each scored with poppler 24.02 (comet) and 26.11 (M4), with and without the CMEX CMap correction (`mutool` is missing on the M4, so it was applied on comet and the corrected reference copied over):
+
+| Document | TL | poppler 24.02, mutool | poppler 24.02, no mutool | poppler 26.11, mutool | poppler 26.11, no mutool (the M4 run) |
+|---|---|---|---|---|---|
+| beamer-basic (text min) | 2023 | 1.000 | 0.952 | 1.000 | 0.952 |
+| beamer-basic (text min) | 2026 | 1.000 | 0.952 | 1.000 | 0.952 |
+| math-ams | 2023 | 0.981 | 0.936 | 0.990 | 0.945 |
+| math-ams | 2026 | 0.957 | 0.912 | 0.966 | 0.921 |
+
+- `beamer-basic` is the missing `mutool` alone: without the CMap correction the reference's display sum on frames 4 and 5 copies as "P" against the built-in's "∑".
+- `math-ams` loses 0.045 to the missing `mutool` and 0.024 to the TeX Live 2026 reference; poppler 26.11 gives back 0.009.
+  The reference change comes from pdfTeX 1.40.29's page-stream writer, not from packages: TeX Live 2026 keeps one `TJ` array across font switches and writes the gaps as `TJ` kerns (`/F35 9.9626 Tf [-278(a)]TJ`), where 1.40.25 starts each font run with its own `Td` (`/F31 9.9626 Tf 17.158 0 Td [(a)]TJ`). The `Td` anchors the two share land at the same coordinates (`140.883 8.328`, `-229.232 -23.153`). Glyphs placed through `TJ` kerns move by up to 0.0044 bp (the `cases` "≥" at x 213.7204 against 213.7160), and in that layout `pdftotext` reads the `cases` block ("x ≥ 0, −x otherwise") before the second line of equation (7) and the matrix; against the 1.40.25 reference and the built-in output it comes after them.
+  The built-in writer follows pdfTeX 1.40.25 on every TeX Live release, so the same reordering would appear against any 1.40.29 reference. Matching it would mean switching the writer by pdfTeX version, and the result changes only `pdftotext` order, not the page (raster 0.999 on both). It is left as is.
+
+The harness header now records the poppler version and whether `mutool` was found, so runs that differ in either are visible.
+
 The Mac helper shares the writer and engine sources with Linux apart from platform font discovery (CoreText instead of Fontconfig).
 The matching numbers say the Mac path does not need its own gap list today; gap 2 follows the TeX Live release, not the platform.
 
