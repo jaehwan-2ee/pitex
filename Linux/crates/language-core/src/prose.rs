@@ -80,9 +80,12 @@ impl ProseText {
             }
             // An argument whose closing brace was eaten by a comment or not yet
             // typed must not hide the rest of the file.
-            let paragraph_break = matches!(&token.kind,
-                LanguageTokenKind::Whitespace(text) if text.bytes().filter(|b| *b == b'\n').count() > 1);
-            if paragraph_break || matches!(token.kind, LanguageTokenKind::Comment(_)) {
+            let ends_group = match &token.kind {
+                LanguageTokenKind::Whitespace(text) => text.bytes().filter(|b| *b == b'\n').count() > 1,
+                LanguageTokenKind::Comment(text) => group.is_some_and(|(_, close, _)| text.as_bytes().contains(&close)),
+                _ => false,
+            };
+            if ends_group {
                 group = None;
             }
             if let Some((open, close, depth)) = group.as_mut() {

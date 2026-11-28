@@ -65,6 +65,9 @@ fn word_count_counts_prose_words_only() {
 fn unclosed_skipped_argument_does_not_hide_the_rest() {
     assert_eq!(prose("\\url{http://x/a%20b} rest\nNext line words"), ["Next", "line", "words"]);
     assert_eq!(prose("Typing \\cite{knu\n\nNew paragraph"), ["Typing", "New", "paragraph"]);
+    // A line-end `%` that leaves the closing bracket in place keeps the group.
+    assert_eq!(prose("\\includegraphics[%\n  width=\\linewidth]{fig} Caption"), ["Caption"]);
+    assert_eq!(prose("\\cite{a,%\n  b} done"), ["done"]);
 }
 
 #[test]

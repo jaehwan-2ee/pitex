@@ -68,7 +68,7 @@ public enum ProseText {
             // An argument whose closing brace was eaten by a comment or not yet
             // typed must not hide the rest of the file.
             switch token.kind {
-            case .comment:
+            case .comment(let text) where group.map({ text.utf8.contains($0.close) }) ?? false:
                 group = nil
             case .whitespace(let text) where text.utf8.filter({ $0 == 10 }).count > 1:
                 group = nil

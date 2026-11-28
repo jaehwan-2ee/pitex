@@ -56,6 +56,9 @@ final class ProseTextTests: XCTestCase {
     func testUnclosedSkippedArgumentDoesNotHideTheRest() {
         XCTAssertEqual(prose("\\url{http://x/a%20b} rest\nNext line words"), ["Next", "line", "words"])
         XCTAssertEqual(prose("Typing \\cite{knu\n\nNew paragraph"), ["Typing", "New", "paragraph"])
+        // A line-end `%` that leaves the closing bracket in place keeps the group.
+        XCTAssertEqual(prose("\\includegraphics[%\n  width=\\linewidth]{fig} Caption"), ["Caption"])
+        XCTAssertEqual(prose("\\cite{a,%\n  b} done"), ["done"])
     }
 
     func testEnvironmentOptionsAndDimensionsAreNotProse() {
