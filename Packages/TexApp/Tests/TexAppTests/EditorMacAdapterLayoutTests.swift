@@ -274,16 +274,7 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         let line = String(repeating: "wide ", count: 200)
         let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: line))
         let textView = adapter.textView
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
-        scroll.hasVerticalScroller = true
-        scroll.documentView = textView
-        let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = scroll
+        let (window, scroll) = editorWindow(adapter)
         defer { window.orderOut(nil) }
         let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         let container = try XCTUnwrap(textView.textContainer)
@@ -305,6 +296,85 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         XCTAssertLessThanOrEqual(textView.frame.width, scroll.contentSize.width, "Wrap on must shrink the view back")
         XCTAssertLessThanOrEqual(container.size.width, scroll.contentSize.width)
         XCTAssertGreaterThan(layout.usedRect(for: container).height, unwrappedHeight * 3, "Wrap on soft-wraps again")
+    }
+
+    /// The scroll/text view configuration EditorContainerView.makeNSView mounts.
+    @MainActor
+    private func editorWindow(_ adapter: EditorMacAdapter) -> (NSWindow, NSScrollView) {
+        let textView = adapter.textView
+        textView.minSize = .zero
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        scroll.hasVerticalScroller = true
+        scroll.documentView = textView
+        let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = scroll
+        return (window, scroll)
+    }
+
+    @MainActor
+    func testReapplyingAnUnchangedLayoutDoesNotEditStorage() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: "a\n\tb\n"))
+        let storage = try XCTUnwrap(adapter.textView.textStorage)
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        var edits = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil
+        ) { _ in edits += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        XCTAssertEqual(edits, 0, "An unchanged paragraph style must not edit storage (it would drop fold not-shown glyphs)")
+        XCTAssertNotNil(adapter.textView.typingAttributes[.paragraphStyle], "Typing attributes still get the style")
+
+        adapter.applyEditorLayout(tabWidth: 8, wrapsLines: false, font: font)
+        XCTAssertEqual(edits, 1)
+    }
+
+    @MainActor
+    func testWrapTurnedOnAtZeroWidthWrapsAtTheWidthTheViewGetsLater() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: String(repeating: "wide ", count: 200)))
+        let textView = adapter.textView
+        let (window, scroll) = editorWindow(adapter)
+        defer { window.orderOut(nil) }
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(textView.frame.width, scroll.contentSize.width)
+
+        window.setContentSize(NSSize(width: 0, height: 200))
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        window.setContentSize(NSSize(width: 400, height: 200))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThan(scroll.contentSize.width, 0)
+        XCTAssertLessThanOrEqual(textView.frame.width, scroll.contentSize.width, "Wrapped text must follow the clip width once it has one")
+    }
+
+    @MainActor
+    func testUnwrappedTextViewIsAtLeastAsWideAsTheClipView() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: "short"))
+        let textView = adapter.textView
+        let (window, scroll) = editorWindow(adapter)
+        defer { window.orderOut(nil) }
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        textView.sizeToFit()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(textView.frame.width, scroll.contentSize.width, "Clicks right of short lines must land in the text view")
+
+        window.setContentSize(NSSize(width: 700, height: 200))
+        scroll.scrollerStyle = .legacy
+        scroll.tile()
+        textView.sizeToFit()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(textView.frame.width, scroll.contentSize.width)
     }
 
     /// scrollToLine's cached line-start table must land on exactly the index

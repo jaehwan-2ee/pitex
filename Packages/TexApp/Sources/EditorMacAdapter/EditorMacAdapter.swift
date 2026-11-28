@@ -240,9 +240,10 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         let style = NSMutableParagraphStyle()
         style.tabStops = []
         style.defaultTabInterval = (" " as NSString).size(withAttributes: [.font: font]).width * CGFloat(max(tabWidth, 1))
-        textView.defaultParagraphStyle = style
         textView.typingAttributes[.paragraphStyle] = style
-        if let storage = textView.textStorage {
+        // A storage edit regenerates glyphs and drops FoldEngine's not-shown flags; skip it when nothing changed.
+        if textView.defaultParagraphStyle != style, let storage = textView.textStorage {
+            textView.defaultParagraphStyle = style
             storage.beginEditing()
             storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
             storage.endEditing()
