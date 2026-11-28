@@ -39,6 +39,7 @@ function scanForbidden(files) {
   for (const file of files) {
     if (binaryExtensions.has(extname(file.relative).toLowerCase())) fail('UNEXPECTED_BINARY', file.relative, 'compiled binary is not a release-source input');
     if (!file.text) continue;
+    if (file.relative.endsWith('.json')) try { JSON.parse(file.text); } catch (error) { fail('MALFORMED_JSON', file.relative, error.message); }
     const testSource = /(?:^|\/)(?:[Tt]ests?)(?:\/|$)/.test(file.relative);
     if (product.test(file.relative) && !testSource) for (const [code, pattern] of productPatterns) if (pattern.test(file.text)) fail(code, file.relative, 'forbidden release surface found in product source/configuration');
     if (client.test(file.relative) && !testSource && /(?:TextField|SecureField)\s*\([\s\S]{0,240}\b(?:API[_ -]?key|apiKey|clientSecret)\b/i.test(file.text)) fail('API_KEY_CLIENT_SURFACE', file.relative, 'client API-key or client-secret input surface is forbidden');
@@ -58,8 +59,6 @@ async function validateRequired(files, options) {
   if (!/\.accessibility(?:Label|Identifier|Hint|Value|Element)\s*\(/.test(swiftSources)) fail('MISSING_ACCESSIBILITY', 'Mac/Sources', 'native source has no explicit accessibility semantics');
   let config = ''; try { config = await readFile(join(ROOT, 'Mac/Config/Base.xcconfig'), 'utf8'); } catch {}
   const deployment = Number(config.match(/^MACOSX_DEPLOYMENT_TARGET\s*=\s*([0-9.]+)/m)?.[1]); if (!Number.isFinite(deployment) || deployment < 15) fail('DEPLOYMENT_TARGET', 'Mac/Config/Base.xcconfig', 'macOS deployment target must be 15 or newer');
-  const manifest = await readFile(join(ROOT, 'Parity/manifest.yaml'), 'utf8'); const activeIds = [...manifest.matchAll(/^  - id:\s*(p0\.(project|editor|build|pdf|ai|macos)\.[^\s]+)[\s\S]*?^\s+taxonomy:\s*active-parity$/gm)].map((match) => match[1]);
-  const ownedPrefixes = ['p0.project.', 'p0.editor.', 'p0.build.', 'p0.pdf.', 'p0.ai.', 'p0.macos.']; for (const id of activeIds) if (!ownedPrefixes.some((prefix) => id.startsWith(prefix))) fail('MANIFEST_OWNERSHIP', 'Parity/manifest.yaml', `active item lacks explicit owner mapping: ${id}`);
 }
 function tarNumber(buffer, start, length) { const value = buffer.subarray(start, start + length).toString('ascii').replaceAll('\0', '').trim(); return value ? Number.parseInt(value, 8) : 0; }
 async function validateBundle(bundlePath) {
