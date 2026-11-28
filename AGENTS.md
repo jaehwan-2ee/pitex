@@ -24,6 +24,7 @@ The CI `gates` job is the repository lint. It does not run `cargo fmt` or `cargo
 
 ```sh
 node Tools/verify-target-dag.mjs
+node Tools/check-mac-source-invariants.mjs
 node Tools/verify-rust-dag.mjs
 node Tools/validate-xcodeproj.mjs
 node Tools/check-markdown-preview.mjs

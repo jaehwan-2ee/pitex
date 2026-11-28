@@ -33,6 +33,7 @@ jobs:
         with:
           node-version: '24'
       - run: node Tools/verify-target-dag.mjs
+      - run: node Tools/check-mac-source-invariants.mjs
       - run: node Tools/verify-rust-dag.mjs
       - run: node Tools/validate-xcodeproj.mjs
       - run: node Tools/check-markdown-preview.mjs
