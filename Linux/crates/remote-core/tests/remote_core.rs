@@ -369,6 +369,7 @@ fn remote_scripts_are_valid_single_line_sh() {
         remote_scripts::list_directory(),
         remote_scripts::login_exec(),
         remote_scripts::make_directories(),
+        remote_scripts::git_state(),
     ] {
         assert!(!script.contains('\n'), "csh login shells need single-line scripts");
         let status = Command::new("/bin/sh")
@@ -395,6 +396,7 @@ fn remote_scripts_match_golden_fixtures() {
         ("listDirectory.sh", remote_scripts::list_directory()),
         ("loginExec.sh", remote_scripts::login_exec()),
         ("makeDirectories.sh", remote_scripts::make_directories()),
+        ("gitState.sh", remote_scripts::git_state()),
     ] {
         let expected = std::fs::read(dir.join(name))
             .unwrap_or_else(|e| panic!("fixture {name}: {e}"));
@@ -404,6 +406,22 @@ fn remote_scripts_match_golden_fixtures() {
             "{name} must match the Swift-emitted fixture byte for byte"
         );
     }
+}
+
+#[test]
+fn git_state_frames_keep_nul_and_newline_bytes_and_reject_cut_output() {
+    let output = b"0 6 0\n/repo\n0 12 2\n## main\0a\nb\0er1 0 0\n";
+    let frames = remote_scripts::parse_git_state(output).unwrap();
+    let parsed: Vec<_> = frames
+        .iter()
+        .map(|f| (f.status, f.standard_output.as_slice(), f.standard_error.as_slice()))
+        .collect();
+    assert_eq!(
+        parsed,
+        [(0, &b"/repo\n"[..], &b""[..]), (0, b"## main\0a\nb\0", b"er"), (1, b"", b"")]
+    );
+    assert!(remote_scripts::parse_git_state(&output[..output.len() - 3]).is_none());
+    assert!(remote_scripts::parse_git_state(b"0 99 0\nshort").is_none());
 }
 
 /// Runs a remote script with the local /bin/sh, as the device would.

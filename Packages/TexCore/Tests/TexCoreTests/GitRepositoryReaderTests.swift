@@ -130,6 +130,38 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertTrue(output.stderr.contains("too many"))
     }
 
+    /// An SSH project reads rev-parse, status and show-ref in one call;
+    /// only a history reload still goes through the per-command runner.
+    func testRepositoryRunnerReadsInOneCallAndOnlyHistoryUsesTheRunner() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reads = GitTestCommands(), history = GitTestCommands()
+        try await initialize(reads, root: root)
+        try "draft".write(to: root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let readRepository: GitRepositoryReader.RepositoryRunner = { directory in
+            let top = await reads.run(GitSupport.topLevelArgs, in: directory)
+            guard top.code == 0 else { return [top] }
+            let found = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            return [top, await reads.run(GitSupport.statusArgs, in: found),
+                    await reads.run(GitSupport.referencesArgs, in: found)]
+        }
+        let reader = GitRepositoryReader()
+        for elapsed in [0.0, 4] {
+            let result = await reader.read(in: root.path, scope: "remote", now: epoch.addingTimeInterval(elapsed),
+                                           runner: { await history.run($0, in: $1) }, readRepository: readRepository)
+            guard case let .snapshot(snapshot) = result else { return XCTFail("remote read failed: \(result)") }
+            XCTAssertEqual(snapshot.status.unstaged.map(\.path), ["main.tex"])
+            XCTAssertEqual(snapshot.commits.map(\.subject), ["Initial"])
+        }
+        let historyCalls = await history.recorded()
+        XCTAssertEqual(historyCalls.map(\.first), ["log"], "only the cold read loads history")
+        let cut = await GitRepositoryReader().read(in: root.path, scope: "cut", runner: { await history.run($0, in: $1) },
+                                                   readRepository: { _ in [GitCommandResult(code: 0, stdout: root.path)] })
+        guard case let .failure(output, detectingRepository) = cut else { return XCTFail("a cut read must fail") }
+        XCTAssertFalse(detectingRepository)
+        XCTAssertEqual(output.code, -1)
+    }
+
     func testWarmRefreshUsesThreeCommandsAndOnlyRefsReloadHistory() async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

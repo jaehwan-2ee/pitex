@@ -158,7 +158,7 @@ final class RemoteCoreTests: XCTestCase {
     func testRemoteScriptsAreValidSingleLineSh() throws {
         for script in [RemoteScripts.statTree, RemoteScripts.hashPaths, RemoteScripts.probe, RemoteScripts.commitUpload,
                        RemoteScripts.tarOut, RemoteScripts.listDirectory, RemoteScripts.loginExec,
-                       RemoteScripts.makeDirectories] {
+                       RemoteScripts.makeDirectories, RemoteScripts.gitState] {
             XCTAssertFalse(script.contains("\n"), "csh login shells need single-line scripts")
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -188,12 +188,54 @@ final class RemoteCoreTests: XCTestCase {
             ("listDirectory.sh", RemoteScripts.listDirectory),
             ("loginExec.sh", RemoteScripts.loginExec),
             ("makeDirectories.sh", RemoteScripts.makeDirectories),
+            ("gitState.sh", RemoteScripts.gitState),
         ] {
             let fixture = try Data(contentsOf: fixtures.appendingPathComponent(name))
             XCTAssertEqual(
                 Data(script.utf8), fixture,
                 "\(name) must match the fixture shared with the Rust port")
         }
+    }
+
+    func testGitStateFramesKeepNULAndNewlineBytesAndRejectCutOutput() throws {
+        let output = Data("0 6 0\n/repo\n0 12 2\n## main\0a\nb\0er1 0 0\n".utf8)
+        let frames = try XCTUnwrap(RemoteScripts.parseGitState(output))
+        XCTAssertEqual(frames.map(\.status), [0, 0, 1])
+        XCTAssertEqual(frames.map(\.standardOutput), [Data("/repo\n".utf8), Data("## main\0a\nb\0".utf8), Data()])
+        XCTAssertEqual(frames[1].standardError, Data("er".utf8))
+        XCTAssertNil(RemoteScripts.parseGitState(output.dropLast(3)))
+        XCTAssertNil(RemoteScripts.parseGitState(Data("0 99 0\nshort".utf8)))
+        XCTAssertNil(RemoteScripts.parseGitState(Data("0 \(Int.max) \(Int.max)\nx".utf8)))
+    }
+
+    /// The device's /bin/sh (bash on macOS, whose `wc -c` pads with spaces)
+    /// frames the same bytes git prints when run directly.
+    func testGitStateScriptMatchesDirectGitOutput() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-git-state-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func run(_ executable: String, _ arguments: [String]) throws -> Data {
+            let process = Process(), stdout = Pipe()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.currentDirectoryURL = root
+            process.standardOutput = stdout
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return data
+        }
+        let shell = ProcessInfo.processInfo.environment["PITEX_TEST_SH"] ?? "/bin/sh"
+        XCTAssertEqual(try XCTUnwrap(RemoteScripts.parseGitState(run(shell, ["-c", RemoteScripts.gitState, "sh"]))).count, 1,
+                       "outside a repository only rev-parse runs")
+        _ = try run("/usr/bin/git", ["init", "-q"])
+        try "x".write(to: root.appendingPathComponent("odd\nname é.tex"), atomically: true, encoding: .utf8)
+        let frames = try XCTUnwrap(RemoteScripts.parseGitState(run(shell, ["-c", RemoteScripts.gitState, "sh"])))
+        XCTAssertEqual(frames.map(\.status), [0, 0, 1], "show-ref exits 1 in an unborn repository")
+        XCTAssertEqual(frames[1].standardOutput, try run("/usr/bin/git", ["--no-optional-locks", "status", "--porcelain=v1",
+                                                                         "-z", "--branch", "--untracked-files=normal"]))
+        XCTAssertTrue(frames[1].standardOutput.contains(0))
     }
 
     /// Runs a remote script with the local /bin/sh, as the device would.

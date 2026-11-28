@@ -383,6 +383,35 @@ enum RemoteScripts {
         #"cd -- "$1" || exit 127; shift; t=/Library/TeX/texbin:/usr/texbin:/opt/homebrew/bin:/usr/local/bin; for d in /usr/local/texlive/*/bin/*; do [ -d "$d" ] && t="$t:$d"; done; PITEX_TEX_PATH=$t; export PITEX_TEX_PATH; PATH="$PATH:$t"; export PATH; case "${SHELL##*/}" in bash|zsh|sh|dash|ksh) s=$SHELL ;; *) s=/bin/sh ;; esac; exec "$s" -lc 'PATH="$PATH:$PITEX_TEX_PATH"; export PATH; exec "$@"' pitex "$@""#
     }
 
+    /// Runs git rev-parse in the current folder and, when it succeeds,
+    /// status and show-ref in the root it printed. Each command prints a
+    /// `code stdout-bytes stderr-bytes` line and then its raw output, so
+    /// NUL-separated status survives; `parseGitState` reads it back.
+    static var gitState: String {
+        #"d=$(mktemp -d) || exit 127; trap 'rm -rf -- "$d"' 0; f() { "$@" >"$d/o" 2>"$d/e"; c=$?; printf '%s %s %s\n' "$c" $(wc -c <"$d/o") $(wc -c <"$d/e"); cat -- "$d/o" "$d/e"; }; f git rev-parse --show-toplevel; [ "$c" = 0 ] || exit 0; r=$(cat -- "$d/o"); f git -C "$r" --no-optional-locks status --porcelain=v1 -z --branch --untracked-files=normal; f git -C "$r" show-ref --head"#
+    }
+
+    /// The frames `gitState` printed, or nil when the output is cut short.
+    static func parseGitState(_ output: Data) -> [SSHCommandResult]? {
+        let bytes = [UInt8](output)
+        var frames: [SSHCommandResult] = []
+        var start = 0
+        while start < bytes.count {
+            guard let newline = bytes[start...].firstIndex(of: UInt8(ascii: "\n")),
+                  let header = String(bytes: bytes[start..<newline], encoding: .utf8) else { return nil }
+            let fields = header.split(separator: " ", omittingEmptySubsequences: false)
+            guard fields.count == 3, let status = Int32(fields[0]),
+                  let out = Int(fields[1]), let err = Int(fields[2]), out >= 0, err >= 0,
+                  out <= bytes.count - (newline + 1), err <= bytes.count - (newline + 1) - out else { return nil }
+            let body = newline + 1
+            frames.append(SSHCommandResult(status: status,
+                                           standardOutput: Data(bytes[body..<body + out]),
+                                           standardError: Data(bytes[body + out..<body + out + err])))
+            start = body + out + err
+        }
+        return frames
+    }
+
     /// Parses `sha256sum`/`shasum` lines into relative path → hash. Lines
     /// for escaped names (leading `\`), stdin (`-`) and unsafe paths drop.
     static func parseHashes(_ output: String) -> [String: String] {
@@ -559,6 +588,16 @@ public actor RemoteSync {
         defer { release() }
         guard !Task.isCancelled else { throw SSHError.cancelled }
         return try await client.runGit(arguments, in: remoteDirectory)
+    }
+
+    /// `SSHClient.readGitState` in the same order as `runGit`: one queue
+    /// turn and one ssh call for a whole Git pane refresh.
+    public func readGitState(in remoteDirectory: String) async throws -> [SSHCommandResult] {
+        guard !Task.isCancelled else { throw SSHError.cancelled }
+        await acquire()
+        defer { release() }
+        guard !Task.isCancelled else { throw SSHError.cancelled }
+        return try await client.readGitState(in: remoteDirectory)
     }
 
     /// Remote → local.

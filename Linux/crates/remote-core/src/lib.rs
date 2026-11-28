@@ -890,6 +890,25 @@ impl SshClient {
         )
     }
 
+    /// `git rev-parse --show-toplevel` in `dir`, then status and show-ref
+    /// in that root, in one ssh call (`remote_scripts::git_state`):
+    /// `[rev-parse]` when it fails or the script never ran, else all three.
+    pub fn read_git_state(&self, dir: &str) -> Result<Vec<SshCommandResult>, SshError> {
+        let arguments = [dir, "/bin/sh", "-c", &remote_scripts::git_state(), "sh"].map(String::from);
+        let result = self.run(&remote_scripts::login_exec(), &arguments, None, None)?;
+        // Exit 127 with no frames: no such folder, or mktemp failed.
+        if result.standard_output.is_empty() && result.status != 0 {
+            return Ok(vec![result]);
+        }
+        match remote_scripts::parse_git_state(&result.standard_output) {
+            Some(frames) if frames.len() == 3 || (frames.len() == 1 && frames[0].status != 0) => Ok(frames),
+            _ => Err(SshError::Remote {
+                status: result.status,
+                message: format!("{} sent unreadable Git output.", self.connection.name),
+            }),
+        }
+    }
+
     /// Streams stdout/stderr chunks as they arrive (builds). With `tty`,
     /// the remote runs under a pseudo-terminal so it gets SIGHUP when the
     /// local ssh is terminated — cancelling a build stops it remotely too.
@@ -1753,6 +1772,37 @@ pub mod remote_scripts {
         r#"cd -- "$1" || exit 127; shift; t=/Library/TeX/texbin:/usr/texbin:/opt/homebrew/bin:/usr/local/bin; for d in /usr/local/texlive/*/bin/*; do [ -d "$d" ] && t="$t:$d"; done; PITEX_TEX_PATH=$t; export PITEX_TEX_PATH; PATH="$PATH:$t"; export PATH; case "${SHELL##*/}" in bash|zsh|sh|dash|ksh) s=$SHELL ;; *) s=/bin/sh ;; esac; exec "$s" -lc 'PATH="$PATH:$PITEX_TEX_PATH"; export PATH; exec "$@"' pitex "$@""#.to_string()
     }
 
+    /// Runs git rev-parse in the current folder and, when it succeeds,
+    /// status and show-ref in the root it printed. Each command prints a
+    /// `code stdout-bytes stderr-bytes` line and then its raw output, so
+    /// NUL-separated status survives; `parse_git_state` reads it back.
+    pub fn git_state() -> String {
+        r#"d=$(mktemp -d) || exit 127; trap 'rm -rf -- "$d"' 0; f() { "$@" >"$d/o" 2>"$d/e"; c=$?; printf '%s %s %s\n' "$c" $(wc -c <"$d/o") $(wc -c <"$d/e"); cat -- "$d/o" "$d/e"; }; f git rev-parse --show-toplevel; [ "$c" = 0 ] || exit 0; r=$(cat -- "$d/o"); f git -C "$r" --no-optional-locks status --porcelain=v1 -z --branch --untracked-files=normal; f git -C "$r" show-ref --head"#.to_string()
+    }
+
+    /// The frames `git_state` printed, or None when the output is cut short.
+    pub fn parse_git_state(output: &[u8]) -> Option<Vec<super::SshCommandResult>> {
+        let mut frames = Vec::new();
+        let mut rest = output;
+        while !rest.is_empty() {
+            let newline = rest.iter().position(|&byte| byte == b'\n')?;
+            let header = std::str::from_utf8(&rest[..newline]).ok()?;
+            let [status, out, err] = header.split(' ').collect::<Vec<_>>()[..] else { return None };
+            let (out, err): (usize, usize) = (out.parse().ok()?, err.parse().ok()?);
+            let body = &rest[newline + 1..];
+            if body.len() < out.checked_add(err)? {
+                return None;
+            }
+            frames.push(super::SshCommandResult {
+                status: status.parse().ok()?,
+                standard_output: body[..out].to_vec(),
+                standard_error: body[out..out + err].to_vec(),
+            });
+            rest = &body[out + err..];
+        }
+        Some(frames)
+    }
+
     /// Parses `sha256sum`/`shasum` lines into relative path → hash. Lines
     /// for escaped names (leading `\`), stdin (`-`) and unsafe paths drop.
     pub fn parse_hashes(output: &str) -> HashMap<String, String> {
@@ -1990,6 +2040,13 @@ impl RemoteSync {
     pub fn run_git(&self, dir: &str, args: &[String]) -> Result<SshCommandResult, SshError> {
         let _operation = lock(&self.inner);
         self.client.run_git(dir, args)
+    }
+
+    /// `SshClient::read_git_state` in the same order as `run_git`: one
+    /// lock hold and one ssh call for a whole Git pane refresh.
+    pub fn read_git_state(&self, dir: &str) -> Result<Vec<SshCommandResult>, SshError> {
+        let _operation = lock(&self.inner);
+        self.client.read_git_state(dir)
     }
 
     /// Remote → local.

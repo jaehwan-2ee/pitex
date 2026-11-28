@@ -56,6 +56,27 @@ enum GitRunner {
     }
 }
 
+extension GitRunner {
+    /// rev-parse, status and show-ref on the device in one ssh call — on
+    /// a connection without ControlMaster that is one handshake, not three.
+    /// nil for a local project, which keeps one `git` process per command.
+    static func repositoryRunner(_ remote: RemoteSync?) -> GitRepositoryReader.RepositoryRunner? {
+        guard let remote else { return nil }
+        return { directory in await readRepository(in: URL(fileURLWithPath: directory), remote: remote) }
+    }
+
+    private static func readRepository(in directory: URL, remote: RemoteSync) async -> [Result] {
+        do {
+            let deviceDir = await remote.remotePath(for: directory) ?? directory.path
+            return try await remote.readGitState(in: deviceDir).map {
+                Result(code: $0.status, stdout: $0.stdoutText, stderr: $0.stderrText)
+            }
+        } catch {
+            return [Result(code: -1, stdout: "", stderr: error.localizedDescription)]
+        }
+    }
+}
+
 /// Request ownership stays with the workspace, while immutable commit
 /// payloads are kept within a bounded budget. Working diffs always run fresh.
 @MainActor
@@ -174,9 +195,12 @@ extension WorkspaceModel {
                 }
             }
             // Git sees the last explicitly saved state on the device.
-            let result = await gitRuntime.reader.read(in: projectRoot.path, scope: generation.uuidString) { args, directory in
-                await GitRunner.run(args, in: URL(fileURLWithPath: directory), remote: remoteSync)
-            }
+            let result = await gitRuntime.reader.read(
+                in: projectRoot.path, scope: generation.uuidString,
+                runner: { args, directory in
+                    await GitRunner.run(args, in: URL(fileURLWithPath: directory), remote: remoteSync)
+                },
+                readRepository: GitRunner.repositoryRunner(remoteSync))
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
             switch result {
             case .cancelled: return

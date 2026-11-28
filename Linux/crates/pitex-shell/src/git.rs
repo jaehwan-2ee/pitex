@@ -140,6 +140,7 @@ fn local_git_output(dir: &Path, args: &[String]) -> Result<GitOutput, String> {
 /// and far below a Downloads-sized listing.
 const MAX_STATUS_STDOUT: usize = 4 * 1024 * 1024;
 
+
 fn status_too_large() -> String {
     "This Git repository has too many changes to list.".into()
 }
@@ -218,6 +219,12 @@ where
     run_git_codes(dir, args, &[0])
 }
 
+impl From<remote_core::SshCommandResult> for GitOutput {
+    fn from(result: remote_core::SshCommandResult) -> Self {
+        Self { code: result.status, stdout: result.stdout_text(), stderr: result.stderr_text() }
+    }
+}
+
 /// Where git commands run — the macOS `GitRunner.run(in:remote:)` choke
 /// point. `Local` spawns `git`; `Remote` sends it to the device through
 /// `SshClient::run_git` while an SSH workspace is open.
@@ -268,43 +275,37 @@ impl GitRunner {
                 calls.lock().unwrap().push(args.to_vec());
                 local_git_output(Path::new(dir), args)
             }
-            Self::Remote(sync) => sync
-                .run_git(dir, args)
-                .map(|result| GitOutput {
-                    code: result.status,
-                    stdout: result.stdout_text(),
-                    stderr: result.stderr_text(),
-                })
-                .map_err(|error| error.to_string()),
+            Self::Remote(sync) => sync.run_git(dir, args).map(GitOutput::from).map_err(|error| error.to_string()),
         }
     }
 
-    /// Status only. Local runs stop at `MAX_STATUS_STDOUT` and kill git;
-    /// a remote result that is already buffered is refused at the same size.
-    fn status(&self, dir: &str) -> Result<GitOutput, String> {
-        let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
-        match self {
-            Self::Local => local_git_output_capped(Path::new(dir), &args, MAX_STATUS_STDOUT),
-            #[cfg(test)]
-            Self::CountingLocal(calls) => {
-                calls.lock().unwrap().push(args.clone());
-                local_git_output_capped(Path::new(dir), &args, MAX_STATUS_STDOUT)
+    /// rev-parse in `project_root`, then status and show-ref in the root it
+    /// found; `None` after a failed rev-parse. `Remote` sends all three in
+    /// one ssh call, which on Windows (no ControlMaster) is one handshake.
+    /// Local status stops at `MAX_STATUS_STDOUT` and kills git; a remote
+    /// status that is already buffered is refused at the same size.
+    fn read_repository(&self, project_root: &Path) -> Result<(GitOutput, Option<(GitOutput, GitOutput)>), String> {
+        if let Self::Remote(sync) = self {
+            let frames = sync.read_git_state(&self.project_dir(project_root)).map_err(|error| error.to_string())?;
+            let mut frames = frames.into_iter().map(GitOutput::from);
+            let top = frames.next().ok_or("The device sent no Git output.")?;
+            let rest = frames.next().zip(frames.next());
+            if rest.as_ref().is_some_and(|(status, _)| status.stdout.len() > MAX_STATUS_STDOUT) {
+                return Err(status_too_large());
             }
-            Self::Remote(sync) => {
-                let output = sync
-                    .run_git(dir, &args)
-                    .map(|result| GitOutput {
-                        code: result.status,
-                        stdout: result.stdout_text(),
-                        stderr: result.stderr_text(),
-                    })
-                    .map_err(|error| error.to_string())?;
-                if output.stdout.len() > MAX_STATUS_STDOUT {
-                    return Err(status_too_large());
-                }
-                Ok(output)
-            }
+            return Ok((top, rest));
         }
+        let top = self.output_in(project_root, git_core::top_level_args().map(String::from).as_slice())?;
+        if top.code != 0 {
+            return Ok((top, None));
+        }
+        let root = top.stdout.trim();
+        let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
+        #[cfg(test)]
+        if let Self::CountingLocal(calls) = self { calls.lock().unwrap().push(args.clone()); }
+        let status = local_git_output_capped(Path::new(root), &args, MAX_STATUS_STDOUT)?;
+        let refs = self.output(root, git_core::refs_args().map(String::from).as_slice())?;
+        Ok((top, Some((status, refs))))
     }
 
     /// `output` with `dir` as a local/mirror path — `Remote` maps it to
@@ -425,11 +426,8 @@ fn collect_git(
     context: &GitWorkspaceContext,
     cache: &Mutex<GitCache>,
 ) -> Result<Option<GitRefresh>, String> {
-    let top = match runner.output_in(project_root, git_core::top_level_args().map(String::from).as_slice()) {
-        Ok(output) => output,
-        // An unreachable device must not masquerade as "not a repo".
-        Err(e) => return Err(e),
-    };
+    // An unreachable device is `Err`, never "not a repo".
+    let (top, rest) = runner.read_repository(project_root)?;
     if top.code != 0 {
         // A 127 from the device login shell means it found no `git` —
         // a transport-style failure like SSH down, not "not a repo".
@@ -447,13 +445,16 @@ fn collect_git(
         return Ok(None);
     }
     let root = top.stdout.trim().to_string();
-    let status_output = runner.status(&root)?;
+    let (status_output, refs_output) = rest.ok_or("The Git read ended early.")?;
     if status_output.code != 0 {
         return Err(status_output.error_text());
     }
     let status_raw = status_output.stdout;
     // `show-ref` returns 1 with empty output in an unborn repository.
-    let refs_raw = runner.run_codes(&root, git_core::refs_args().map(String::from).as_slice(), &[0, 1])?;
+    if !matches!(refs_output.code, 0 | 1) {
+        return Err(refs_output.error_text());
+    }
+    let refs_raw = refs_output.stdout;
     let refs = git_core::history_refs(&refs_raw);
     let status = git_core::parse_status(&status_raw, &root);
     let mut cache = cache.lock().unwrap();
@@ -1327,6 +1328,62 @@ mod tests {
         let orphan = collect_git(&project.0, &runner, &context, &cache).unwrap().unwrap();
         assert_eq!(orphan.status.branch, "empty");
         assert!(!orphan.commits.unwrap().is_empty(), "all-ref history survives an unborn HEAD");
+    }
+
+    /// An SSH refresh reads rev-parse, status and show-ref in one ssh
+    /// call (Win32-OpenSSH pays a full handshake per call), and the pane
+    /// gets the same snapshot a local read gives, NUL-separated names included.
+    #[cfg(unix)]
+    #[test]
+    fn remote_refresh_reads_the_repository_in_one_ssh_round_trip() {
+        let project = TestProject::new(); project.init();
+        std::fs::write(project.0.join("main.tex"), "one").unwrap();
+        project.commit("initial");
+        std::fs::write(project.0.join("main.tex"), "two").unwrap();
+        std::fs::write(project.0.join("odd\nname é.tex"), "new").unwrap();
+        let device = project.0.to_str().unwrap().to_string();
+        let store = project.0.with_extension("store");
+        let mirror = remote_core::RemoteMirror::prepare(
+            remote_core::RemoteProject::new(
+                remote_core::SshConnection::new("test", "unused.test", None, None, None), device.as_str()),
+            &store).unwrap();
+        // Stands in for ssh: logs the call, then runs the remote command line locally.
+        let calls = store.join("ssh-calls");
+        let ssh = store.join("ssh");
+        crate::write_test_executable(&ssh, &format!(
+            "#!/bin/sh\nprintf 'call\\n' >> {}\nfor a; do last=$a; done\nSHELL=/bin/sh exec /bin/sh -c \"$last\"\n",
+            remote_core::SshClient::quote(calls.to_str().unwrap())), 0o700);
+        let mut client = remote_core::SshClient::new(mirror.project.connection.clone());
+        client.ssh_executable = ssh;
+        client.control_directory = None;
+        let remote = GitRunner::Remote(Arc::new(remote_core::RemoteSync::new(mirror.clone(), client, None)));
+        let ssh_calls = || std::fs::read_to_string(&calls).unwrap_or_default().lines().count();
+        let cache = Mutex::new(GitCache::default());
+        let remote_context = context(&mirror.root());
+        let first = collect_git(&mirror.root(), &remote, &remote_context, &cache).unwrap().unwrap();
+        assert_eq!(ssh_calls(), 2, "one read plus the first history load");
+        let warm = collect_git(&mirror.root(), &remote, &remote_context, &cache).unwrap().unwrap();
+        assert_eq!(ssh_calls(), 3, "a warm refresh is one ssh round trip");
+        let local = collect_git(&project.0, &GitRunner::Local, &context(&project.0),
+            &Mutex::new(GitCache::default())).unwrap().unwrap();
+        assert_eq!(*first.status, *local.status);
+        assert!(Arc::ptr_eq(&first.status, &warm.status));
+        assert_eq!(first.branches, local.branches);
+        assert_eq!(first.commits.unwrap().len(), local.commits.unwrap().len());
+        assert!(local.status.unstaged.iter().any(|change| change.path == "odd\nname é.tex"));
+        std::fs::rename(project.0.join(".git"), project.0.join("git-off")).unwrap();
+        assert!(collect_git(&mirror.root(), &remote, &remote_context, &cache).unwrap().is_none(),
+            "a device folder outside any repository is not an error");
+        let moved = project.0.with_extension("moved");
+        std::fs::rename(&project.0, &moved).unwrap();
+        let missing = collect_git(&mirror.root(), &remote, &remote_context, &cache);
+        std::fs::rename(&moved, &project.0).unwrap();
+        assert!(missing.is_err(), "a missing device folder is an error, not \"not a repository\"");
+        let script = remote_core::remote_scripts::git_state();
+        for args in [&git_core::top_level_args()[..], &git_core::status_args()[..], &git_core::refs_args()[..]] {
+            assert!(script.contains(&args.join(" ")), "git_state runs {args:?}");
+        }
+        let _ = std::fs::remove_dir_all(store);
     }
 
     #[test]

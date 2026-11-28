@@ -34,6 +34,9 @@ public enum GitRepositoryReadResult: Sendable {
 /// Repository discovery stays fresh so newly nested/deleted repos are detected.
 public actor GitRepositoryReader {
     public typealias Runner = @Sendable ([String], String) async -> GitCommandResult
+    /// rev-parse in a directory, then status and show-ref in the root it
+    /// found, in one call: `[rev-parse]` when that fails, else all three.
+    public typealias RepositoryRunner = @Sendable (String) async -> [GitCommandResult]
 
     private var scope: String?
     private var root: String?
@@ -46,16 +49,35 @@ public actor GitRepositoryReader {
 
     public init() {}
 
-    public func read(in directory: String, scope: String, now: Date = Date(), runner: Runner) async -> GitRepositoryReadResult {
+    public func read(
+        in directory: String, scope: String, now: Date = Date(), runner: Runner,
+        readRepository: RepositoryRunner? = nil
+    ) async -> GitRepositoryReadResult {
         guard !Task.isCancelled else { return .cancelled }
-        let top = await runner(GitSupport.topLevelArgs, directory)
+        let results: [GitCommandResult]
+        if let readRepository {
+            results = await readRepository(directory)
+        } else {
+            let top = await runner(GitSupport.topLevelArgs, directory)
+            if top.code == 0 {
+                let root = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                async let statusResult = runner(GitSupport.statusArgs, root)
+                async let refsResult = runner(GitSupport.referencesArgs, root)
+                results = await [top, statusResult, refsResult]
+            } else {
+                results = [top]
+            }
+        }
         guard !Task.isCancelled else { return .cancelled }
-        guard top.code == 0 else { return .failure(top, detectingRepository: true) }
+        guard let top = results.first, top.code == 0 else {
+            return .failure(results.first ?? GitCommandResult(code: -1, stdout: ""), detectingRepository: true)
+        }
+        guard results.count == 3 else {
+            return .failure(GitCommandResult(code: -1, stdout: "", stderr: "The Git read ended early."),
+                            detectingRepository: false)
+        }
         let detectedRoot = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        async let statusResult = runner(GitSupport.statusArgs, detectedRoot)
-        async let refsResult = runner(GitSupport.referencesArgs, detectedRoot)
-        let (statusOutput, refsOutput) = await (statusResult, refsResult)
-        guard !Task.isCancelled else { return .cancelled }
+        let (statusOutput, refsOutput) = (results[1], results[2])
         if statusOutput.stdout.utf8.count > GitSupport.maxStatusBytes {
             return .failure(
                 GitCommandResult(
