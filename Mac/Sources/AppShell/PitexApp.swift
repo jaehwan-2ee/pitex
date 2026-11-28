@@ -169,9 +169,12 @@ struct DocumentLabelItem: Identifiable, Hashable, Sendable {
 /// One @entry{key,…} row collected from the project's .bib files.
 struct BibliographyItem: Identifiable, Hashable, Sendable {
     let id: String
-    let key: String
-    let type: String
+    let entry: BibTeXEntry
+    /// Project-relative path for display.
     let file: String
+    let url: URL
+    /// 1-based line of the entry's `@`.
+    let line: Int
 }
 
 /// One `% TODO:`/`% DONE:` comment collected from the project's .tex files.
@@ -2492,7 +2495,7 @@ final class WorkspaceModel: ObservableObject {
         if projectLabels != labels { projectLabels = labels }
         projectVocabulary = vocabulary
 
-        var citations = Set(bibliographyItems.map(\.key)).union(indexedBibitems)
+        var citations = Set(bibliographyItems.map(\.entry.key)).union(indexedBibitems)
         if activeDocumentURL?.pathExtension.lowercased() == "bib" {
             citations.formUnion(Self.parseBibliographyKeys(text))
         }
@@ -2817,6 +2820,21 @@ final class WorkspaceModel: ObservableObject {
         return true
     }
 
+    /// BibTeX row: inserts `\cite{key}` at the caret of an editable .tex
+    /// document; otherwise, or when `open` is set, shows the entry's line
+    /// in its .bib file.
+    func activateBibliographyItem(_ item: BibliographyItem, open: Bool) async {
+        if !open, activeDocumentURL?.pathExtension.lowercased() == "tex",
+           insertAtCaret("\\cite{\(item.entry.key)}") {
+            return
+        }
+        if item.url != activeDocumentURL {
+            await activateDocument(item.url)
+        }
+        guard item.url == activeDocumentURL else { return }
+        jumpTo(line: item.line, column: 0)
+    }
+
     /// Click-to-jump: activate the item's file when needed, then land the
     /// caret on the comment's line (the inverse-SyncTeX two-step).
     func openTodo(_ item: DocumentTodoItem) async {
@@ -3013,9 +3031,6 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    nonisolated private static let bibliographyRegex = try? NSRegularExpression(
-        pattern: #"@([A-Za-z]+)\s*\{\s*([^,\s]+)"#
-    )
 
     /// `%[ \t]*(TODO|DONE):[ \t]*(…)` — one item per comment line, in file
     /// order like the reference editor's checklist.
@@ -3037,15 +3052,10 @@ final class WorkspaceModel: ObservableObject {
     /// Every @entry key in a .bib text — used for the in-memory buffer's
     /// contribution to the project citation set.
     static func parseBibliographyKeys(_ text: String) -> Set<String> {
-        guard let regex = bibliographyRegex else { return [] }
-        let nsText = text as NSString
-        return Set(regex
-            .matches(in: text, range: NSRange(location: 0, length: nsText.length))
-            .map { nsText.substring(with: $0.range(at: 2)) })
+        Set(LanguageIndex.bibliographyEntries(in: text).map(\.key))
     }
 
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
-        guard let regex = bibliographyRegex else { return [] }
         var items: [BibliographyItem] = []
         for file in files {
             var bibInfo = stat()
@@ -3053,13 +3063,16 @@ final class WorkspaceModel: ObservableObject {
                   // Latin-1 decodes any bytes, so a non-UTF-8 .bib still yields its ASCII keys.
                   let text = (try? String(contentsOf: file, encoding: .utf8))
                     ?? (try? String(contentsOf: file, encoding: .isoLatin1)) else { continue }
-            let nsText = text as NSString
             let name = (try? relativePath(for: file, root: root ?? file.deletingLastPathComponent()).rawValue) ?? file.lastPathComponent
-            for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
+            let bytes = Array(text.utf8)
+            var line = 1
+            var counted = 0
+            for entry in LanguageIndex.bibliographyEntries(in: text) {
+                let offset = entry.range.utf8Offset
+                line += bytes[counted..<offset].reduce(0) { $1 == 10 ? $0 + 1 : $0 }
+                counted = offset
                 items.append(BibliographyItem(
-                    id: "\(file.path)#\(match.range.location)", key: nsText.substring(with: match.range(at: 2)),
-                    type: nsText.substring(with: match.range(at: 1)).lowercased(),
-                    file: name
+                    id: "\(file.path)#\(offset)", entry: entry, file: name, url: file, line: line
                 ))
             }
         }

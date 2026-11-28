@@ -47,6 +47,7 @@
   "pitex.settings.updates.check",
   "pitex.settings.updates.install",
   "pitex.shellWarning",
+  "pitex.sidebar.bibtex.filter",
   "pitex.sidebar.todos",
   "pitex.sidebar.todos.add",
   "pitex.ssh.add.confirm",
