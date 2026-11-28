@@ -417,9 +417,13 @@ struct ProjectSidebarView: View {
             }
             List {
                 ForEach(shownSearchResults, id: \.file.id) { file, shown in
+                    // A skipped file shows no replacement; the id makes List
+                    // rebuild rows whose preview state changed.
+                    let preview = workspace.projectReplaceSkipped.contains(file.url) ? nil : workspace.projectReplacePreview
                     Section {
                         ForEach(shown, id: \.self) { match in
-                            searchRow(file, match)
+                            searchRow(file, match, preview: preview)
+                                .id(RowKey(match: match, preview: preview))
                         }
                     } header: {
                         Text(verbatim: searchHeader(file))
@@ -506,9 +510,13 @@ struct ProjectSidebarView: View {
 
     /// In preview a hit shows its line struck through, then the line after
     /// the replacement.
-    private func searchRow(_ file: ProjectSearchFile, _ match: SearchMatch) -> some View {
-        let preview = workspace.projectReplaceSkipped.contains(file.url) ? nil : workspace.projectReplacePreview
-        return Button {
+    private struct RowKey: Hashable {
+        let match: SearchMatch
+        let preview: String?
+    }
+
+    private func searchRow(_ file: ProjectSearchFile, _ match: SearchMatch, preview: String?) -> some View {
+        Button {
             Task { await workspace.openSearchMatch(file.url, match) }
         } label: {
             VStack(alignment: .leading, spacing: 1) {
