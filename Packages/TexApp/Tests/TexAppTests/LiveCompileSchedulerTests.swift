@@ -63,6 +63,19 @@ final class LiveCompileSchedulerTests: XCTestCase {
         _ = liveStart(scheduler.poll(nowMs: .max, composing: false))
     }
 
+    func testLowPowerFloorsTheDebounce() {
+        XCTAssertEqual(LiveCompileScheduler.effectiveDelayMs(configured: 700, lowPower: false), 700)
+        XCTAssertEqual(LiveCompileScheduler.effectiveDelayMs(configured: 700, lowPower: true), 1_500)
+        XCTAssertEqual(LiveCompileScheduler.effectiveDelayMs(configured: 16, lowPower: true), 1_500)
+        XCTAssertEqual(LiveCompileScheduler.effectiveDelayMs(configured: 5_000, lowPower: true), 5_000)
+        var scheduler = makeEnabled()
+        scheduler.setDelay(LiveCompileScheduler.effectiveDelayMs(configured: 700, lowPower: true))
+        scheduler.noteEdit(nowMs: 0)
+        XCTAssertEqual(scheduler.pendingDeadline, 1_500)
+        XCTAssertTrue(scheduler.poll(nowMs: 700, composing: false).isEmpty)
+        _ = liveStart(scheduler.poll(nowMs: 1_500, composing: false))
+    }
+
     func testComposingHoldsTheDeadlineUntilLifted() {
         var scheduler = makeEnabled()
         scheduler.noteEdit(nowMs: 0)

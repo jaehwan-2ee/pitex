@@ -33,8 +33,14 @@ pub const DEFAULT_DELAY_MS: u64 = 700;
 pub const MIN_DELAY_MS: u64 = 200;
 pub const MAX_DELAY_MS: u64 = 10_000;
 /// Remote workspaces never debounce shorter than this — the upload and
-/// device round-trip dominate anything smaller.
+/// device round-trip dominate anything smaller. Low power uses it too.
 pub const REMOTE_MIN_DELAY_MS: u64 = 1_500;
+
+/// The delay to apply: on low power (battery saver) previews never run
+/// more often than [`REMOTE_MIN_DELAY_MS`].
+pub fn effective_delay_ms(configured: u64, low_power: bool) -> u64 {
+    if low_power { configured.max(REMOTE_MIN_DELAY_MS) } else { configured }
+}
 
 /// The two owners of the single build slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,6 +373,20 @@ mod tests {
             [LiveRequest::StartLive { token, .. }] => *token,
             other => panic!("expected one StartLive, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn low_power_floors_the_delay() {
+        assert_eq!(effective_delay_ms(700, false), 700);
+        assert_eq!(effective_delay_ms(700, true), 1_500);
+        assert_eq!(effective_delay_ms(16, true), 1_500);
+        assert_eq!(effective_delay_ms(5_000, true), 5_000);
+        let mut s = enabled();
+        s.set_delay(effective_delay_ms(700, true));
+        s.note_edit(0);
+        assert_eq!(s.pending_deadline(), Some(1_500));
+        assert!(s.poll(700, false).is_empty());
+        live_start(&s.poll(1_500, false));
     }
 
     #[test]

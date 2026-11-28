@@ -602,9 +602,10 @@ impl EmbeddedPreview {
         self.request_flush(now_ms);
     }
 
-    pub fn poll_delay(&self, now_ms: u64, composing: bool) -> Option<u64> {
+    /// `window_ms` is `COALESCE_MS`, or longer on low power.
+    pub fn poll_delay(&self, now_ms: u64, composing: bool, window_ms: u64) -> Option<u64> {
         let since = self.pending_since?;
-        let due = since + COALESCE_MS;
+        let due = since + window_ms;
         Some(if now_ms < due {
             due - now_ms
         } else if composing {
@@ -1220,8 +1221,8 @@ mod tests {
         let mut ep = EmbeddedPreview::default();
         ep.note_edit(100);
         ep.note_edit(115);
-        assert_eq!(ep.poll_delay(116, false), Some(0), "typing cannot extend the window");
-        assert_eq!(ep.poll_delay(116, true), Some(COMPOSING_RETRY_MS), "don't compile partial IME text");
+        assert_eq!(ep.poll_delay(116, false, COALESCE_MS), Some(0), "typing cannot extend the window");
+        assert_eq!(ep.poll_delay(116, true, COALESCE_MS), Some(COMPOSING_RETRY_MS), "don't compile partial IME text");
     }
 
     #[test]
@@ -1238,7 +1239,7 @@ mod tests {
         assert_eq!(ep.history.len(), 1, "no history entry");
         assert_eq!(queued_generation(&ep), Some(generation), "nothing new posted to the helper");
         assert_eq!(ep.pending_since, None, "a skipped flush clears the window, or poll_delay would busy-loop");
-        assert_eq!(ep.poll_delay(1_000, false), None);
+        assert_eq!(ep.poll_delay(1_000, false, COALESCE_MS), None);
     }
 
     #[test]

@@ -31,8 +31,14 @@ public struct LiveCompileScheduler: Equatable, Sendable {
     public static let minDelayMs: UInt64 = 200
     public static let maxDelayMs: UInt64 = 10_000
     /// Remote workspaces never debounce shorter than this — the upload and
-    /// device round-trip dominate anything smaller.
+    /// device round-trip dominate anything smaller. Low power uses it too.
     public static let remoteMinDelayMs: UInt64 = 1_500
+
+    /// The delay to apply: on low power (battery saver, thermal pressure)
+    /// previews never run more often than `remoteMinDelayMs`.
+    public static func effectiveDelayMs(configured: UInt64, lowPower: Bool) -> UInt64 {
+        lowPower ? max(configured, remoteMinDelayMs) : configured
+    }
 
     public private(set) var enabled: Bool
     public private(set) var delayMs: UInt64

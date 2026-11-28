@@ -1381,6 +1381,9 @@ pub struct WorkspaceModel {
     /// Millisecond clock shared by every scheduler call — the UI installs
     /// `glib::monotonic_time`; tests inject a cell.
     live_now: std::rc::Rc<dyn Fn() -> u64>,
+    /// Battery saver is on (the UI installs the platform probe); previews
+    /// then floor their windows at `REMOTE_MIN_DELAY_MS`.
+    low_power: std::rc::Rc<dyn Fn() -> bool>,
     /// The last artifact accepted for the viewer — carries its own
     /// bytes/hash/source identity so a failed or superseded run never
     /// blanks the preview. `latest_built_pdf_name` mirrors
@@ -1558,6 +1561,7 @@ impl WorkspaceModel {
                 let epoch = std::time::Instant::now();
                 move || epoch.elapsed().as_millis() as u64
             }),
+            low_power: std::rc::Rc::new(|| false),
             retained_pdf: None,
             latest_built_pdf_name: None,
             synctex_binding: None,
@@ -4388,13 +4392,16 @@ impl WorkspaceModel {
     pub fn live_now_ms(&self) -> u64 {
         (self.live_now)()
     }
+    pub fn set_low_power_probe(&mut self, probe: std::rc::Rc<dyn Fn() -> bool>) {
+        self.low_power = probe;
+    }
 
     /// Pushes the persisted live settings into the scheduler — enabled
     /// flag and local preview delay. Returns the requests a toggle change produced (a live run
     /// may need cancelling) for the caller to dispatch.
     pub fn sync_live_settings(&mut self, store: &SettingsStore) -> Vec<LiveRequest> {
         let delay = store.live_compile_delay_milliseconds().max(0) as u64;
-        self.live.set_delay(delay);
+        self.live.set_delay(build_feature::live::effective_delay_ms(delay, (self.low_power)()));
         // The embedded editing preview replaces compiler live builds while
         // selected; manual/final builds keep the scheduler's manual slot.
         let embedded = self.embedded_wanted(store);
@@ -4592,7 +4599,8 @@ impl WorkspaceModel {
     }
 
     pub fn embedded_poll_delay(&self, composing: bool) -> Option<u64> {
-        self.embedded.poll_delay(self.live_now_ms(), composing)
+        let window = build_feature::live::effective_delay_ms(crate::embedded_preview::COALESCE_MS, (self.low_power)());
+        self.embedded.poll_delay(self.live_now_ms(), composing, window)
     }
 
     /// Something other than a text edit may have changed what the helper

@@ -506,7 +506,8 @@ extension WorkspaceModel {
         guard projectURL != nil, embeddedPreviewEnabled || synctexRecoveryArmed else { return }
         if force { embeddedPreview.forceNextFlush = true }
         guard embeddedPreview.timer == nil else { return }
-        armEmbeddedPreviewTimer(milliseconds: Self.embeddedCoalesceMs)
+        armEmbeddedPreviewTimer(milliseconds: LiveCompileScheduler.effectiveDelayMs(
+            configured: Self.embeddedCoalesceMs, lowPower: isLowPower))
     }
 
     private func armEmbeddedPreviewTimer(milliseconds: UInt64) {

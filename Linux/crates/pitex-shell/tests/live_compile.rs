@@ -259,6 +259,40 @@ fn live_compile_scenarios() {
     custom_without_outdir_rejected();
     tectonic_preset_and_quoting();
     blank_build_command_runs_fallback();
+    low_power_floors_both_preview_windows();
+}
+
+/// Eight seconds of typing (an edit every 200 ms), each due build run at
+/// once: battery saver floors both preview windows at 1.5 s, so fewer
+/// builds start. Returns (builds, first compiler deadline, embedded window).
+fn low_power_floors_both_preview_windows() {
+    let typed = |low_power: bool| {
+        let mut fx = Fixture::open("power", "main.tex", "cp {file} {outdir}/main.pdf");
+        fx.model.set_low_power_probe(Rc::new(move || low_power));
+        let (mut builds, mut deadline) = (0, None);
+        for i in 0..40u64 {
+            fx.now.set(i * 200);
+            fx.edit("main.tex", "x");
+            deadline = deadline.or(fx.model.live.pending_deadline());
+            let requests = fx.model.poll_live(false);
+            if !requests.is_empty() {
+                fx.model.dispatch_live_requests(requests, &fx.store, "en");
+                fx.finish_next().1.unwrap_or_else(|e| panic!("live build failed: {e}"));
+                builds += 1;
+            }
+        }
+        fx.store.set_live_preview_backend("embedded");
+        fx.edit("main.tex", "y");
+        (builds, deadline, fx.model.embedded_poll_delay(false))
+    };
+    let (normal, low_power) = (typed(false), typed(true));
+    eprintln!("builds normal={} low_power={} (deadline, embedded window) normal={:?} low_power={:?}",
+        normal.0, low_power.0, (normal.1, normal.2), (low_power.1, low_power.2));
+    assert_eq!((normal.0, normal.1), (8, Some(700)));
+    assert_eq!((low_power.0, low_power.1), (4, Some(1_500)));
+    if pitex_shell::embedded_preview::SUPPORTED {
+        assert_eq!((normal.2, low_power.2), (Some(16), Some(1_500)));
+    }
 }
 
 fn edit_coalescing_and_ime() {
