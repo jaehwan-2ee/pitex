@@ -421,6 +421,11 @@ def check(baseline, results, speed="ratio", tolerance=0.25):
         for metric, value in old_scores.items():
             if new_scores[metric] < value - SCORE_TOLERANCE:
                 failures.append(f"{name}: {metric} {new_scores[metric]:.4f} < baseline {value:.4f}")
+        # A new reference warning means the TeX installation, not the engine, moved (e.g. lipsum
+        # without Latin hyphenation patterns lays out twocolumn differently), so the scores compare nothing.
+        if (new.get("ref_warnings") or 0) > (old.get("ref_warnings") or 0):
+            failures.append(f"{name}: reference log has {new['ref_warnings']} warning(s), baseline "
+                            f"{old.get('ref_warnings') or 0}; the TeX installation differs from the baseline's")
         new_gates = doc_gates(new)
         for gate, held in doc_gates(old).items():
             if held and not new_gates[gate]:
@@ -671,6 +676,8 @@ def self_test():
     slower = check([doc], [dict(doc, builtin_warm_s=0.27)], speed="absolute", tolerance=0.05)[0]
     assert slower[0].startswith("d: built-in warm 0.270 s") and slower[1].startswith("corpus built-in warm"), slower
     assert check([doc], [dict(doc, name="new")])[0] == [], "documents without a baseline are not gated"
+    assert check([dict(doc, ref_warnings=0)], [dict(doc, ref_warnings=1)])[0][0].startswith("d: reference log has 1")
+    assert check([dict(doc, ref_warnings=1)], [dict(doc, ref_warnings=0)])[0] == [], "fewer warnings pass"
     rng = random.Random(1)
     # Bimodal warm times: one median of 15 samples can move 40% with the mix, the interval does not exclude 1.
     fast_slow = lambda share: [rng.uniform(0.09, 0.11) if rng.random() > share else rng.uniform(0.17, 0.2)
@@ -745,6 +752,9 @@ def main():
     header = {"format_build_s": format_s["xelatex"], "format_build_pdflatex_s": format_s["pdflatex"],
               "format_event": event.get("event"),
               "tex_version": run(["pdftex", "--version"]).stdout.decode().splitlines()[0],
+              # Text scores depend on both: without mutool the reference's CMEX glyphs copy as letters.
+              "poppler": run(["pdftotext", "-v"]).stderr.decode().splitlines()[0],
+              "mutool": bool(shutil.which("mutool")),
               "helpers": str(bin_dir), "runs": args.runs, "dpi": args.dpi,
               "commit": os.environ.get("GITHUB_SHA") or run(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).stdout.decode().strip()}
     print(json.dumps(header), flush=True)

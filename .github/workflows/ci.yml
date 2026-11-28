@@ -635,7 +635,7 @@ jobs:
             texlive-fonts-recommended texlive-fonts-extra texlive-bibtex-extra biber \
             texlive-lang-korean texlive-lang-cjk \
             texlive-publishers texlive-lang-french texlive-lang-german \
-            texlive-lang-greek texlive-lang-cyrillic latexmk \
+            texlive-lang-greek texlive-lang-cyrillic texlive-lang-european latexmk \
             fonts-noto-cjk fonts-sil-padauk fonts-arphic-uming \
             fonts-dejavu-core fonts-dejavu-extra fonts-lato \
             poppler-utils mupdf-tools ghostscript

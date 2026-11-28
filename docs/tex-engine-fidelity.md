@@ -148,7 +148,12 @@ Summary (Linux):
 The `preview-engine` job ran the same corpus once (`--runs 1`) with helpers built from source rather than the release package.
 Every fidelity number matches the comet table to three decimals except three documents:
 `footnotes-margins` raster 0.739 (comet 0.984), `twocolumn` text 0.770/0.541 (comet 0.991/0.981), and `thesis-long` with 22 pages in both reference and built-in output (comet 23).
-On the runner the reference PDFs of all three differ in size from comet's and both logs carry one extra warning, so the cause is the runner's TeX Live or fonts rather than the engine (inferred; the warning text is not inspected yet).
+The cause was the runner's TeX Live (measured 2026-11-28 in an `ubuntu:24.04` container with the job's package list: same TeX Live 2023.20240207, lmodern 2.005 and poppler 24.02.0 as comet, twocolumn text 0.771/0.543).
+The job did not install `texlive-lang-european`, so the formats had no Latin hyphenation patterns and `lipsum` logged `Unknown language 'latin'` (the one extra warning) and hyphenated its Latin text with English patterns.
+Reference and built-in output then share a different layout: raster 0.999, words placed within 0.013 bp of each other.
+In that layout `pdftotext` reads page 1 of the two PDFs in a different order (the built-in copy puts "1 Introduction" and "2 Experiments" inside left-column words), so the score measured `pdftotext`'s column heuristics, not the engine.
+With `texlive-lang-european` installed in the same container the four affected documents match comet: twocolumn 0.992/0.983, thesis-long 23 pages, footnotes-margins raster 0.998.
+The job now installs it, and `--check` fails when a reference log has more warnings than the baseline's, since a new reference warning means the TeX installation moved.
 Built-in times on the runner are 1.1–1.6× comet's, and its warm times are noisier, which is why the speed gate below runs on comet and the M4.
 
 ### macOS (M4 `mini`, TeX Live 2026, pdfTeX 1.40.29)
@@ -168,6 +173,24 @@ The TeX Live 2026 `biber` is a universal binary whose wrapper fails to start (`e
 The TeX Live tree is root-owned, so the run uses an arm64 copy outside it: `lipo /usr/local/texlive/2026/bin/universal-darwin/biber -thin arm64 -output /tmp/pitex-fidelity/biber-arm64/biber`, prepended to `PATH` for the benchmark only (biber 2.21 starts).
 MuPDF is not installed, so links are not counted there.
 Nothing in the owner's installation was changed.
+
+Rerun after round 3 (2026-11-28, `--runs 3`, helpers from the Release DMG of #95, whose engine source equals `976213c`): every document matches CI within 0.001 except the three Korean ones above, `beamer-basic` (text min 0.952, CI 1.000) and `math-ams` (text 0.921, CI 0.981). `listings-code`, `microtype` and `biblatex-biber` now match Linux.
+Neither remaining row is an engine change. The built-in PDFs for both documents extract the same text on TeX Live 2023 and 2026.
+To separate the causes, the TeX Live 2023 PDFs (CI's container) and the TeX Live 2026 PDFs (M4) were each scored with poppler 24.02 (comet) and 26.11 (M4), with and without the CMEX CMap correction (`mutool` is missing on the M4, so it was applied on comet and the corrected reference copied over):
+
+| Document | TL | poppler 24.02, mutool | poppler 24.02, no mutool | poppler 26.11, mutool | poppler 26.11, no mutool (the M4 run) |
+|---|---|---|---|---|---|
+| beamer-basic (text min) | 2023 | 1.000 | 0.952 | 1.000 | 0.952 |
+| beamer-basic (text min) | 2026 | 1.000 | 0.952 | 1.000 | 0.952 |
+| math-ams | 2023 | 0.981 | 0.936 | 0.990 | 0.945 |
+| math-ams | 2026 | 0.957 | 0.912 | 0.966 | 0.921 |
+
+- `beamer-basic` is the missing `mutool` alone: without the CMap correction the reference's display sum on frames 4 and 5 copies as "P" against the built-in's "∑".
+- `math-ams` loses 0.045 to the missing `mutool` and 0.024 to the TeX Live 2026 reference; poppler 26.11 gives back 0.009.
+  The reference change comes from pdfTeX 1.40.29's page-stream writer, not from packages: TeX Live 2026 keeps one `TJ` array across font switches and writes the gaps as `TJ` kerns (`/F35 9.9626 Tf [-278(a)]TJ`), where 1.40.25 starts each font run with its own `Td` (`/F31 9.9626 Tf 17.158 0 Td [(a)]TJ`). The `Td` anchors the two share land at the same coordinates (`140.883 8.328`, `-229.232 -23.153`). Glyphs placed through `TJ` kerns move by up to 0.0044 bp (the `cases` "≥" at x 213.7204 against 213.7160), and in that layout `pdftotext` reads the `cases` block ("x ≥ 0, −x otherwise") before the second line of equation (7) and the matrix; against the 1.40.25 reference and the built-in output it comes after them.
+  The built-in writer follows pdfTeX 1.40.25 on every TeX Live release, so the same reordering would appear against any 1.40.29 reference. Matching it would mean switching the writer by pdfTeX version, and the result changes only `pdftotext` order, not the page (raster 0.999 on both). It is left as is.
+
+The harness header now records the poppler version and whether `mutool` was found, so runs that differ in either are visible.
 
 The Mac helper shares the writer and engine sources with Linux apart from platform font discovery (CoreText instead of Fontconfig).
 The matching numbers say the Mac path does not need its own gap list today; gap 2 follows the TeX Live release, not the platform.
