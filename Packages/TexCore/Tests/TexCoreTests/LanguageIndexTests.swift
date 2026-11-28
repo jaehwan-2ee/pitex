@@ -150,13 +150,40 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(outline.map(\.record.title), ["Intro", "A", "B"])
     }
 
-    func testMissingCitationsNeedABibliographyInTheIndex() throws {
-        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\cite{external}\\bibliography{/texmf/refs}")
-        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [main]).diagnostics, [])
+    func testMissingCitationsNeedEveryDeclaredBibliographyInTheIndex() throws {
+        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\cite{external}\\bibliography{refs}")
+        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [main]).diagnostics, [], "refs.bib is not indexed")
         let bib = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: "@book{local, title={T}}", dialect: .bibtex)
         let diagnostics = try ProjectLanguageIndex(snapshots: [main, bib]).diagnostics
         XCTAssertEqual(diagnostics.count, 1)
         guard case .missingCitation(key: "external", use: _) = diagnostics.first else { return XCTFail("\(diagnostics)") }
+        // A second resource outside the project (a reference manager's
+        // library) may hold any key.
+        let zotero = try LanguageFileSnapshot(
+            sourceID: "main.tex", revision: 1,
+            source: "\\cite{local}\\cite{zotero}\\addbibresource{refs.bib}\\addbibresource{/Users/me/Zotero/library.bib}")
+        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [zotero, bib]).diagnostics, [])
+    }
+
+    func testHeadingLabelsMacroBodiesCommentsPackageLabelsAndSubfiles() throws {
+        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: """
+        \\newcommand{\\chapterref}[1]{\\ref{#1}}
+        \\renewcommand\\paragraph{\\section*{Not a heading}}
+        \\def\\x#1{\\label{macro}}
+        \\chapter{Intro\\label{chap:intro}}
+        \\section{Body}
+        \\begin{comment}
+        \\label{chap:intro}\\ref{gone}
+        \\end{comment}
+        See \\ref{chap:intro} on \\pageref{LastPage}.
+        \\subfile{chapters/one}
+        """)
+        let one = try LanguageFileSnapshot(sourceID: "chapters/one.tex", revision: 1, source: "\\section{One}")
+        XCTAssertEqual(main.outline.map(\.title), ["Intro", "Body"])
+        XCTAssertEqual(main.references.map(\.key), ["chap:intro", "chap:intro", "LastPage"])
+        let index = try ProjectLanguageIndex(snapshots: [main, one])
+        XCTAssertEqual(index.diagnostics, [])
+        XCTAssertEqual(index.recursiveOutline(from: "main.tex").map(\.record.title), ["Intro", "Body", "One"])
     }
 
     func testStaleSuppressionAndLargeEditRevisionReplacement() throws {

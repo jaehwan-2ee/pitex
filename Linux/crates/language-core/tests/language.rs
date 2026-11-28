@@ -514,21 +514,39 @@ fn parser_reads_heading_levels_optional_arguments_and_reference_families() {
 }
 
 #[test]
-fn missing_citations_need_a_bibliography_in_the_index() {
-    let main = LanguageFileSnapshot::new(
-        "main.tex",
-        1,
-        "\\cite{external}\\bibliography{/texmf/refs}",
-        TeXDialect::Latex,
-    )
-    .unwrap();
-    assert!(ProjectLanguageIndex::new(vec![main.clone()]).unwrap().diagnostics().is_empty());
+fn missing_citations_need_every_declared_bibliography_in_the_index() {
+    let main = LanguageFileSnapshot::new("main.tex", 1, "\\cite{external}\\bibliography{refs}", TeXDialect::Latex).unwrap();
+    assert!(ProjectLanguageIndex::new(vec![main.clone()]).unwrap().diagnostics().is_empty(), "refs.bib is not indexed");
     let bib = LanguageFileSnapshot::new("refs.bib", 1, "@book{local, title={T}}", TeXDialect::Bibtex).unwrap();
-    let diagnostics = ProjectLanguageIndex::new(vec![main, bib]).unwrap().diagnostics();
+    let diagnostics = ProjectLanguageIndex::new(vec![main, bib.clone()]).unwrap().diagnostics();
     assert!(
         matches!(diagnostics.as_slice(), [LanguageDiagnostic::MissingCitation { key, .. }] if key == "external"),
         "{diagnostics:?}"
     );
+    // A second resource outside the project (a reference manager's library) may hold any key.
+    let zotero = LanguageFileSnapshot::new(
+        "main.tex",
+        1,
+        "\\cite{local}\\cite{zotero}\\addbibresource{refs.bib}\\addbibresource{/Users/me/Zotero/library.bib}",
+        TeXDialect::Latex,
+    )
+    .unwrap();
+    assert!(ProjectLanguageIndex::new(vec![zotero, bib]).unwrap().diagnostics().is_empty());
+}
+
+#[test]
+fn heading_labels_macro_bodies_comments_package_labels_and_subfiles() {
+    let source = "\\newcommand{\\chapterref}[1]{\\ref{#1}}\n\\renewcommand\\paragraph{\\section*{Not a heading}}\n\\def\\x#1{\\label{macro}}\n\\chapter{Intro\\label{chap:intro}}\n\\section{Body}\n\\begin{comment}\n\\label{chap:intro}\\ref{gone}\n\\end{comment}\nSee \\ref{chap:intro} on \\pageref{LastPage}.\n\\subfile{chapters/one}";
+    let main = LanguageFileSnapshot::new("main.tex", 1, source, TeXDialect::Latex).unwrap();
+    let one = LanguageFileSnapshot::new("chapters/one.tex", 1, "\\section{One}", TeXDialect::Latex).unwrap();
+    let titles: Vec<&str> = main.outline.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(titles, ["Intro", "Body"]);
+    let keys: Vec<&str> = main.references.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["chap:intro", "chap:intro", "LastPage"]);
+    let index = ProjectLanguageIndex::new(vec![main, one]).unwrap();
+    assert!(index.diagnostics().is_empty(), "{:?}", index.diagnostics());
+    let outline: Vec<String> = index.recursive_outline("main.tex").into_iter().map(|o| o.record.title).collect();
+    assert_eq!(outline, ["Intro", "Body", "One"]);
 }
 
 #[test]
