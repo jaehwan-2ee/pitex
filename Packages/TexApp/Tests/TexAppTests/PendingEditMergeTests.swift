@@ -21,7 +21,8 @@ final class PendingEditMergeTests: XCTestCase {
     func testOverlapKeepsTypedTextAndTheirText() {
         XCTAssertEqual(merge("abcdef", "abXef", "abcYf"), "abXYf")
         XCTAssertEqual(merge("abcdef", "abcdXf", "aYdef"), "aYdXf")
-        XCTAssertEqual(merge("abcdef", "aXf", "abYef"), "aXYef")
+        XCTAssertEqual(merge("abcdef", "aXf", "abYef"), "aXYf")
+        XCTAssertEqual(merge("abcdef", "aXf", "abcYdef"), "aXYf")
         XCTAssertEqual(merge("abc", "aXbc", "aYc"), "aXYc")
         XCTAssertEqual(merge("abcdef", "abcXef", "abYef"), "abYXef")
     }

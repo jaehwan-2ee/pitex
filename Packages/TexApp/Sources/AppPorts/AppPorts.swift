@@ -298,7 +298,10 @@ extension DocumentMutation {
         } else if my.start >= their.end {
             range = shift(my.start) ..< shift(my.end)
         } else if my.start < their.start {
-            range = my.start ..< their.start
+            // Their text stays after mine; my deletion past it still applies.
+            let merged = Array(theirs[..<my.start]) + mine[my.start ..< my.newEnd]
+                + theirs[their.start ..< their.newEnd] + theirs[shift(max(my.end, their.end))...]
+            return String(decoding: merged, as: UTF16.self)
         } else {
             range = their.newEnd ..< max(their.newEnd, shift(max(my.end, their.end)))
         }

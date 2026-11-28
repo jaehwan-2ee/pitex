@@ -258,7 +258,14 @@ pub fn merge_pending_edit(base: &str, mine: &str, theirs: &str) -> String {
     } else if my_start >= their_end {
         (shift(my_start), shift(my_end))
     } else if my_start < their_start {
-        (my_start, their_start)
+        // Their text stays after mine; my deletion past it still applies.
+        return [
+            &theirs[..my_start],
+            &mine[my_start..my_new_end],
+            &theirs[their_start..their_new_end],
+            &theirs[shift(my_end.max(their_end))..],
+        ]
+        .concat();
     } else {
         (their_new_end, their_new_end.max(shift(my_end.max(their_end))))
     };
@@ -315,7 +322,8 @@ mod partial_edit_tests {
         // Overlap: typed text and their text both survive.
         assert_eq!(merge("abcdef", "abXef", "abcYf"), "abXYf");
         assert_eq!(merge("abcdef", "abcdXf", "aYdef"), "aYdXf");
-        assert_eq!(merge("abcdef", "aXf", "abYef"), "aXYef");
+        assert_eq!(merge("abcdef", "aXf", "abYef"), "aXYf");
+        assert_eq!(merge("abcdef", "aXf", "abcYdef"), "aXYf");
         assert_eq!(merge("abc", "aXbc", "aYc"), "aXYc");
         assert_eq!(merge("abcdef", "abcXef", "abYef"), "abYXef");
     }
