@@ -2755,7 +2755,9 @@ final class WorkspaceModel: ObservableObject {
         for file in files {
             var bibInfo = stat()
             guard stat(file.path, &bibInfo) == 0, bibInfo.st_size <= off_t(Self.maxTextBytes),
-                  let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                  // Latin-1 decodes any bytes, so a non-UTF-8 .bib still yields its ASCII keys.
+                  let text = (try? String(contentsOf: file, encoding: .utf8))
+                    ?? (try? String(contentsOf: file, encoding: .isoLatin1)) else { continue }
             let nsText = text as NSString
             let name = (try? relativePath(for: file, root: root ?? file.deletingLastPathComponent()).rawValue) ?? file.lastPathComponent
             for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
