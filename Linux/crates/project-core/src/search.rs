@@ -16,6 +16,8 @@ pub struct SearchOptions {
 pub struct SearchMatch {
     /// 1-based line of the match start.
     pub line: usize,
+    /// UTF-16 offset of the match start within its line.
+    pub column: usize,
     /// UTF-16 offsets into the whole text, like the editor buffers.
     pub range: Range<usize>,
     /// The line holding the match start, without its terminator.
@@ -76,6 +78,7 @@ pub fn search(text: &str, options: &SearchOptions) -> Result<Vec<SearchMatch>, I
         let preview = rest[..rest.find('\n').unwrap_or(rest.len())].trim_end_matches('\r');
         found.push(SearchMatch {
             line,
+            column: text[line_start..m.start()].encode_utf16().count(),
             range: utf16..utf16 + m.as_str().encode_utf16().count(),
             preview: preview.to_string(),
         });

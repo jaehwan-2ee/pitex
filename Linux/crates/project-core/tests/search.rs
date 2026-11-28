@@ -59,6 +59,7 @@ fn matches_report_their_line_and_line_preview() {
     assert_eq!(found[0].preview, "beta");
     assert_eq!((found[1].line, found[1].range.clone()), (3, 17..21));
     assert_eq!(found[1].preview, "gamma beta");
+    assert_eq!((found[0].column, found[1].column), (0, 6));
     let crlf = search("a\r\nb\r\n", &opts("b")).unwrap();
     assert_eq!((crlf[0].line, crlf[0].preview.as_str()), (2, "b"));
 }
@@ -88,6 +89,7 @@ fn ranges_are_utf16_offsets_with_non_ascii_text() {
     let found = search("é😀 foo\n😀foo", &opts("foo")).unwrap();
     assert_eq!((found[0].line, found[0].range.clone()), (1, 4..7));
     assert_eq!((found[1].line, found[1].range.clone()), (2, 10..13));
+    assert_eq!((found[0].column, found[1].column), (4, 2));
     assert_eq!(found[1].preview, "😀foo");
     assert_eq!(ranges("ÄRGER ärger", &opts("ärger")), vec![(1, 0, 5), (1, 6, 11)]);
 }

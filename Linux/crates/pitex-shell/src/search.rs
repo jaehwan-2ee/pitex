@@ -112,6 +112,13 @@ impl EditorSearch {
         self.context.settings().set_search_text(if query.is_empty() { None } else { Some(query) });
     }
 
+    pub(crate) fn set_options(&self, case_sensitive: bool, whole_word: bool, regex: bool) {
+        let settings = self.context.settings();
+        settings.set_case_sensitive(case_sensitive);
+        settings.set_at_word_boundaries(whole_word);
+        settings.set_regex_enabled(regex);
+    }
+
     pub(crate) fn step(&self, query: &str, forward: bool) {
         let changed = self.context.settings().search_text().as_deref() != Some(query);
         self.set_query(query);
@@ -200,5 +207,26 @@ mod tests {
         search.step("한", true); settle(); assert_eq!(label.text(), "1 / 1");
         search.step("missing", true); settle(); assert_eq!(label.text(), "0 / 0");
         search.set_query(""); settle(); assert_eq!(label.text(), "0 / 0");
+    }
+
+    #[test]
+    #[ignore = "requires GTK display; run alone"]
+    fn case_whole_word_and_regex_toggles() {
+        gtk4::init().unwrap();
+        let buffer = sourceview5::Buffer::new(None);
+        let view = sourceview5::View::with_buffer(&buffer);
+        let label = gtk4::Label::new(None);
+        let search = EditorSearch::new(&view, &buffer, &label);
+        buffer.set_text("cat Cat concat c.t");
+        buffer.place_cursor(&buffer.start_iter());
+        search.step("cat", true); settle(); assert_eq!(label.text(), "1 / 3");
+        search.set_options(true, false, false);
+        search.step("cat", true); settle(); assert_eq!(label.text(), "2 / 2");
+        search.set_options(false, true, false);
+        search.step("cat", true); settle(); assert_eq!(label.text(), "1 / 2");
+        search.set_options(false, false, true);
+        search.step("c.t", true); settle(); assert_eq!(label.text(), "1 / 4");
+        search.set_options(false, false, false);
+        search.step("c.t", true); settle(); assert_eq!(label.text(), "1 / 1");
     }
 }

@@ -3340,6 +3340,12 @@ impl WorkspaceModel {
             .is_some_and(|a| standardize(a.clone()) == standardize(url.to_path_buf()))
     }
 
+    /// An open file with unsaved changes that is not the active editor:
+    /// Replace all leaves it alone.
+    pub fn unsaved_in_background(&self, url: &Path) -> bool {
+        !self.is_active_document(url) && self.todo_session_is_dirty(url)
+    }
+
     /// What a project search reads, gathered on the main thread: every
     /// project source file, with the live text of the active document and
     /// of open sessions holding unsaved changes (`None` reads the disk).

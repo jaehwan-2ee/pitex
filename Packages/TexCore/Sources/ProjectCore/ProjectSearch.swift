@@ -19,6 +19,8 @@ public struct SearchOptions: Hashable, Sendable {
 public struct SearchMatch: Hashable, Sendable {
     /// 1-based line of the match start.
     public let line: Int
+    /// UTF-16 offset of the match start within its line.
+    public let column: Int
     /// UTF-16 offsets into the whole text, like `NSString`.
     public let range: Range<Int>
     /// The line holding the match start, without its terminator.
@@ -48,7 +50,7 @@ public enum ProjectSearch {
                 length: (newline.location == NSNotFound ? ns.length : newline.location) - lineStart
             ))
             while preview.hasSuffix("\r") { preview.removeLast() }
-            found.append(SearchMatch(line: line, range: range.location..<NSMaxRange(range), preview: preview))
+            found.append(SearchMatch(line: line, column: range.location - lineStart, range: range.location..<NSMaxRange(range), preview: preview))
         }
         return found
     }

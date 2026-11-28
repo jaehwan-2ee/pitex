@@ -54,6 +54,7 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(found[1].line, 3)
         XCTAssertEqual(found[1].range, 17..<21)
         XCTAssertEqual(found[1].preview, "gamma beta")
+        XCTAssertEqual([found[0].column, found[1].column], [0, 6])
         let crlf = try ProjectSearch.search("a\r\nb\r\n", options: opts("b"))
         XCTAssertEqual(crlf[0].line, 2)
         XCTAssertEqual(crlf[0].preview, "b")
@@ -83,6 +84,7 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(found[0].range, 4..<7)
         XCTAssertEqual(found[1].line, 2)
         XCTAssertEqual(found[1].range, 10..<13)
+        XCTAssertEqual([found[0].column, found[1].column], [4, 2])
         XCTAssertEqual(found[1].preview, "😀foo")
         XCTAssertEqual(try ranges("ÄRGER ärger", opts("ärger")), [[1, 0, 5], [1, 6, 11]])
     }
