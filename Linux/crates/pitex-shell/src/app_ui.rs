@@ -9627,11 +9627,14 @@ impl AppState {
         let search = &self.project_search;
         clear_list(&widgets.results);
         let root = self.model.project_url.clone();
-        let (mut matches, mut skipped, mut shown) = (0usize, 0usize, 0usize);
+        let (mut matches, mut skipped, mut skipped_matches, mut shown) = (0usize, 0usize, 0usize, 0usize);
         for (file, (url, hits)) in search.results.iter().enumerate() {
             matches += hits.len();
             let unsaved = search.preview.is_some() && self.model.unsaved_in_background(url);
             skipped += usize::from(unsaved);
+            if unsaved {
+                skipped_matches += hits.len();
+            }
             if shown == PROJECT_SEARCH_ROW_CAP {
                 continue;
             }
@@ -9663,7 +9666,7 @@ impl AppState {
                 line.set_xalign(0.0);
                 line.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 body.append(&line);
-                if let (Some(replacement), Some(options)) = (&search.preview, &search.options) {
+                if let (Some(replacement), Some(options), false) = (&search.preview, &search.options, unsaved) {
                     let attrs = gtk4::pango::AttrList::new();
                     attrs.insert(gtk4::pango::AttrInt::new_strikethrough(true));
                     line.set_attributes(Some(&attrs));
@@ -9684,7 +9687,11 @@ impl AppState {
         if search.invalid {
             status.push(tr(lang, "search.project.invalid"));
         } else if search.options.is_some() {
-            let counts = [matches.to_string(), files.to_string()];
+            // A preview counts only what Replace All will write.
+            let counts = match search.preview {
+                Some(_) => [(matches - skipped_matches).to_string(), (files - skipped).to_string()],
+                None => [matches.to_string(), files.to_string()],
+            };
             let counts = [counts[0].as_str(), counts[1].as_str()];
             status.push(match (files, search.preview.is_some()) {
                 (0, _) => tr(lang, "search.project.none"),

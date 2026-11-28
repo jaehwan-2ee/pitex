@@ -479,7 +479,10 @@ struct ProjectSidebarView: View {
             } else if workspace.projectReplacePreview == nil {
                 lines.append(String(format: String(localized: "search.project.results"), matches, files))
             } else {
-                lines.append(String(format: String(localized: "search.project.preview"), matches, files))
+                // A preview counts only what Replace All will write.
+                let skipped = workspace.projectSearchResults.filter { workspace.projectReplaceSkipped.contains($0.url) }
+                lines.append(String(format: String(localized: "search.project.preview"),
+                                    matches - skipped.reduce(0) { $0 + $1.matches.count }, files - skipped.count))
                 if !workspace.projectReplaceSkipped.isEmpty {
                     lines.append(String(format: String(localized: "search.project.skipped"), workspace.projectReplaceSkipped.count))
                 }
@@ -504,7 +507,7 @@ struct ProjectSidebarView: View {
     /// In preview a hit shows its line struck through, then the line after
     /// the replacement.
     private func searchRow(_ file: ProjectSearchFile, _ match: SearchMatch) -> some View {
-        let preview = workspace.projectReplacePreview
+        let preview = workspace.projectReplaceSkipped.contains(file.url) ? nil : workspace.projectReplacePreview
         return Button {
             Task { await workspace.openSearchMatch(file.url, match) }
         } label: {
