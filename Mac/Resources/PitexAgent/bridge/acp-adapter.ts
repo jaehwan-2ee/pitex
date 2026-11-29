@@ -732,8 +732,9 @@ export class AcpAdapter implements CliAdapter {
     this.running = true;
     this.openTools.clear();
     this.reply = "idle";
-    const text = this.instructionsPending ? `${this.developerInstructions}\n\n${message}` : message;
-    this.instructionsPending = false;
+    const prefixed = this.instructionsPending;
+    const promptSession = this.sessionId;
+    const text = prefixed ? `${this.developerInstructions}\n\n${message}` : message;
     const pending = this.rpc?.request(
       "session/prompt",
       {
@@ -747,6 +748,8 @@ export class AcpAdapter implements CliAdapter {
     );
     void pending
       ?.then((result) => {
+        // Spend the instructions only once agy accepted the prompt (a cancelled turn still resolves here).
+        if (prefixed && promptSession === this.sessionId) this.instructionsPending = false;
         if (turn !== this.turn) return;
         this.notePromptUsage(asObject(asObject(result)?.usage));
         this.endTurn(asString(asObject(result)?.stopReason));
@@ -968,6 +971,8 @@ export class AcpAdapter implements CliAdapter {
           LOAD_TIMEOUT_MS
         );
         this.sessionId = resumeId;
+        // A loaded session already holds the instructions; drop any left by boot's catalog session/new.
+        this.instructionsPending = false;
         this.mergeCatalog(catalogFromAcp(result, this.profile));
         await this.waitForReplay();
         this.stripReplayedInstructions();

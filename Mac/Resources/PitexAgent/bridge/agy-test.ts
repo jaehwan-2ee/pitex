@@ -105,6 +105,11 @@ function prompt(msg) {
   promptId = msg.id;
   // An agy without systemPrompt.append gets the instructions ahead of the first prompt.
   const text = msg.params.prompt.find((block) => block.type === "text").text.replace(/^Be terse\\.\\n\\n/, "");
+  if (text.startsWith("fail")) {
+    promptId = null;
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Model overloaded" } });
+    return;
+  }
   if (text.startsWith("slow")) {
     // Measured on agy: after the command ends, the model takes seconds to reply, and a
     // usage_update can come before any reply text.
@@ -790,6 +795,34 @@ test("agy without systemPrompt.append gets the instructions once, ahead of the f
     await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host);
     await waitUntil("third turn end", () => count(events, "agent_end") === 3);
     assert.equal(prompts().at(-1), "usage three");
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("agy without systemPrompt.append: a session loaded at once gets no instructions; a failed first prompt keeps them", { timeout: 20_000 }, async () => {
+  const prepared = prepare({ FAKE_NO_APPEND: "1" });
+  const listFile = join(prepared.dir, "listed.json");
+  writeFileSync(listFile, JSON.stringify([{ sessionId: "old-1", cwd: prepared.project, title: "Old one", updatedAt: "2026-01-01T00:00:00Z" }]));
+  prepared.env.FAKE_SESSIONS_FILE = listFile;
+  const booted = await boot(prepared);
+  const { adapter, host, events, responses, record } = booted;
+  const prompts = () => traffic(record).filter((line) => line.method === "session/prompt").map((line) => line.params.prompt.at(-1).text);
+  try {
+    // Boot opened a session/new for the catalog; picking an old conversation must not inherit its prefix.
+    await adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: join(prepared.sessionDir, "agy-old-1.jsonl") }, host);
+    assert.equal(response(responses, "sw").success, true);
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "usage one" }, host);
+    await waitUntil("first turn end", () => count(events, "agent_end") === 1);
+    assert.deepEqual(prompts(), ["usage one"]);
+
+    // In a new session, a first prompt agy refuses does not spend the instructions.
+    await adapter.handleCommand({ type: "new_session", id: "n" }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "fail two" }, host);
+    await waitUntil("failed turn end", () => count(events, "agent_end") === 2);
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host);
+    await waitUntil("third turn end", () => count(events, "agent_end") === 3);
+    assert.deepEqual(prompts().slice(1), ["Be terse.\n\nfail two", "Be terse.\n\nusage three"]);
   } finally {
     await shutdown(booted);
   }
