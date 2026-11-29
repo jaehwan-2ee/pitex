@@ -193,6 +193,14 @@ public enum GitSupport {
     /// for a repository whose tracked changes still don't fit.
     public static let statusArgs = ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--branch", "--untracked-files=normal"]
     public static let maxStatusBytes = 4 * 1024 * 1024
+    /// The 4 s pane timer refreshes an SSH project on every eighth tick
+    /// (32 s): a remote read holds the sync queue that saves wait on.
+    /// Saves, Git operations and showing the pane still refresh at once.
+    public static let remotePollTicks = 8
+
+    public static func pollDue(remote: Bool, tick: Int) -> Bool {
+        !remote || tick % remotePollTicks == 0
+    }
     public static let branchArgs = ["branch", "--format=%(refname:short)"]
     /// Includes detached HEAD as well as local/remote branches and tags.
     /// Branch names and the history invalidation key come from one subprocess.

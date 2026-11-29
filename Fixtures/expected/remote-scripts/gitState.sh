@@ -1,0 +1,1 @@
+d=$(mktemp -d) || exit 127; trap 'rm -rf -- "$d"' 0; f() { "$@" >"$d/o" 2>"$d/e"; c=$?; printf '%s %s %s\n' "$c" $(wc -c <"$d/o") $(wc -c <"$d/e"); cat -- "$d/o" "$d/e"; }; f git rev-parse --show-toplevel; [ "$c" = 0 ] || exit 0; r=$(cat -- "$d/o"); f git -C "$r" --no-optional-locks status --porcelain=v1 -z --branch --untracked-files=normal; f git -C "$r" show-ref --head

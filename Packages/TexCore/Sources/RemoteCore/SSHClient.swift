@@ -223,6 +223,21 @@ public struct SSHClient: Sendable {
         try await run(RemoteScripts.loginExec, arguments: Self.gitExecArguments(remoteDir, arguments))
     }
 
+    /// `git rev-parse --show-toplevel` in `remoteDir`, then status and
+    /// show-ref in that root, in one ssh call (`RemoteScripts.gitState`):
+    /// `[rev-parse]` when it fails or the script never ran, else all three.
+    public func readGitState(in remoteDir: String) async throws -> [SSHCommandResult] {
+        let result = try await run(RemoteScripts.loginExec,
+                                   arguments: [remoteDir, "/bin/sh", "-c", RemoteScripts.gitState, "sh"])
+        // Exit 127 with no frames: no such folder, or mktemp failed.
+        if result.standardOutput.isEmpty, result.status != 0 { return [result] }
+        guard let frames = RemoteScripts.parseGitState(result.standardOutput),
+              frames.count == 3 || (frames.count == 1 && frames[0].status != 0) else {
+            throw SSHError.remote(status: result.status, message: "\(connection.name) sent unreadable Git output.")
+        }
+        return frames
+    }
+
     /// `loginExec` positional arguments for `git args` in `remoteDir` —
     /// `env` carries the non-interactive credential guards, then the git
     /// argv verbatim, so the runner script itself stays untouched.
