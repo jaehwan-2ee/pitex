@@ -279,6 +279,8 @@ jobs:
     # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
     # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
     # runner's job hook waits until no other GUI session holds it.
+    # There the `macos` job runs on the same guest, so the steps both jobs
+    # share are hosted-only here: one guest cannot afford them twice per run.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'xcode-27' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
     timeout-minutes: 60
     steps:
@@ -303,7 +305,7 @@ jobs:
       - name: Document layout native regression checks
         id: document_layout
         continue-on-error: true
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-document-layout.py build/Build/Products/Release
       - name: Document layout logs and screenshots
         if: always()
@@ -313,20 +315,20 @@ jobs:
           path: /tmp/pitex-document-layout-current/
           if-no-files-found: warn
       - name: Native completion checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           set -o pipefail
           python3 Tools/check-native-completion.py build/Build/Products/Release 2>&1 | tee /tmp/pitex-native-completion-golden.log
       - name: Native completion log
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         uses: actions/upload-artifact@v4
         with:
           name: native-completion-log-golden-gate
           path: /tmp/pitex-native-completion-golden.log
           if-no-files-found: error
       - name: Native editor mutation regression checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: swift test --package-path Packages/TexApp --build-system native --filter EditorMacAdapterMutationTests
       # Vision OCR is unavailable on Golden Gate; the macos-sidebar-ocr job has
       # the full rendered/localization/tint suite. Measure actual layout here.
@@ -345,24 +347,23 @@ jobs:
       # xdvipdfmx through it. The article-class fixture needs no tlmgr.
       - name: Install BasicTeX
         id: tex
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: |
-          # The virtual Mac has BasicTeX installed.
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
+          brew install --cask basictex
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Workspace navigation and detached preview checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-workspace-navigation.py build/Build/Products/Release
       - name: Find bar overlay checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-find-bar.py build/Build/Products/Release
       - name: Settings menu checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-settings-menu.py build/Build/Products/Release
       # The window-routing probe runs last so its result can't mask the
       # navigation/detached-preview evidence above.
       - name: External open routing checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-external-open.py build/Build/Products/Release
       - name: Require document layout acceptance
         if: ${{ always() && steps.document_layout.outcome == 'failure' }}
