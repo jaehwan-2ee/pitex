@@ -1031,6 +1031,40 @@ test("claude question, plan, and edit approvals carry their card data", () => {
   assert.equal("actions" in shell, false, "tool approvals keep the host's three buttons");
 });
 
+test("the model picker keeps the listed model when Claude reports the model it resolved, also after a new chat", async () => {
+  // Claude Code 2.1.332 lists aliases (default, opus, ...) but its init row names the resolved model.
+  const dir = mkdtempSync(join(tmpdir(), "pitex-claude-picker-"));
+  const binary = join(dir, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: ({ options }) => {
+      const query = new ScriptedQuery();
+      query.supportedModels = async () => [{ value: "default", displayName: "Default (recommended)", description: "", supportedEffortLevels: ["medium"] }];
+      opened.push({ options, query });
+      query.push({ type: "system", subtype: "init", session_id: `sess-${opened.length}`, model: "claude-fable-5-2", permissionMode: "default" });
+      return query;
+    },
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+  });
+  const { host, responses } = collect();
+  const model = () => (response(responses, "get_state").data as { model: { id: string } | null }).model?.id;
+  try {
+    await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await adapter.handleCommand({ type: "get_state", id: "s1" }, host);
+    assert.equal(model(), "default");
+    await adapter.handleCommand({ type: "new_session", id: "n" }, host);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await adapter.handleCommand({ type: "get_state", id: "s2" }, host);
+    assert.equal(opened.length, 2);
+    assert.equal(model(), "default");
+  } finally {
+    await adapter.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("claude answers a question, keeps planning with feedback, approves into accept edits, and resumes in that mode", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-claude-ask-"));
   const binary = join(dir, "claude");

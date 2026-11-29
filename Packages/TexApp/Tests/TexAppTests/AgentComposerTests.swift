@@ -111,4 +111,17 @@ final class AgentComposerTests: XCTestCase {
         XCTAssertEqual(quoted.text, "@\"figures/plot intro.png\" ")
         XCTAssertEqual(quoted.cursor, quoted.text.count)
     }
+
+    /// pi has /compact only in its TUI, so the panel sends pi's RPC compact (Linux: pi_compact_goes_to_pi_as_its_compact_command).
+    func testCompactIsThePanelsCommandOnlyForPi() {
+        XCTAssertEqual(AgentComposer.compactRequest("/compact"), AgentComposer.CompactRequest(instructions: nil))
+        XCTAssertEqual(AgentComposer.compactRequest("/compact  keep the proofs "), AgentComposer.CompactRequest(instructions: "keep the proofs"))
+        XCTAssertNil(AgentComposer.compactRequest("/compactify"))
+        XCTAssertNil(AgentComposer.compactRequest("compact"))
+        XCTAssertTrue(AgentComposer.panelOffersCompact(listed: ["skill:latex-compile"], isPi: true))
+        XCTAssertFalse(AgentComposer.panelOffersCompact(listed: ["compact"], isPi: true))
+        // Claude runs its own /compact; Antigravity and Apple FM have no compact command at all.
+        XCTAssertFalse(AgentComposer.panelOffersCompact(listed: ["compact"], isPi: false))
+        XCTAssertFalse(AgentComposer.panelOffersCompact(listed: [], isPi: false))
+    }
 }

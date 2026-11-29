@@ -692,7 +692,8 @@ export class ClaudeAdapter implements CliAdapter {
     const models = await this.loadModels(query);
     if (generation === this.generation && models.length > 0) {
       this.models = models;
-      if (!this.modelId) this.modelId = models[0].id;
+      // The picker selects by listed id; an id the init row named before the list arrived is not one.
+      if (!this.modelId || (!this.modelPinned && !models.some((model) => model.id === this.modelId))) this.modelId = models[0].id;
     }
   }
 
@@ -812,7 +813,8 @@ export class ClaudeAdapter implements CliAdapter {
       this.remember();
     }
     const initModel = modelIdOfInit(message);
-    if (initModel && !this.modelPinned) this.modelId = initModel;
+    // init names the resolved model (claude-fable-5-2), not the listed alias (default) the picker shows.
+    if (initModel && !this.modelPinned && (this.models.length === 0 || this.models.some((model) => model.id === initModel))) this.modelId = initModel;
     if (initModel) this.stream.model = initModel;
     this.observeMode(message);
     const before = this.stream.transcript.length;

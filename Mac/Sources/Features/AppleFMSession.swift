@@ -103,6 +103,9 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         case .forkSession:
             // No fork capability: the panel forks by quoting the chat into a new one.
             emit(AppleFMEvents.response(command: "fork_session", id: id, success: false, error: "Apple Foundation Models cannot fork chats."))
+        case .compact:
+            // The panel offers /compact for pi only.
+            emit(AppleFMEvents.response(command: "compact", id: id, success: false, error: "Apple Foundation Models cannot compact chats."))
         case .rewind:
             // No rewind capability, so the panel never offers it.
             emit(AppleFMEvents.response(command: "rewind", id: id, success: false, error: "Apple Foundation Models cannot rewind chats."))
