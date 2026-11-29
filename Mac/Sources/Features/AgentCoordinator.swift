@@ -922,6 +922,18 @@ final class AgentCoordinator: ObservableObject {
             newSession()
             return
         }
+        if let request = AgentComposer.compactRequest(trimmed),
+           commands.contains(where: { $0.name == "compact" && $0.source == "pitex" }) {
+            if isRunning || drainRequest != nil {
+                statusMessage = "Wait for the reply to finish, then compact."
+            } else if let process, process.isRunning {
+                statusMessage = nil
+                try? process.send(.compact(customInstructions: request.instructions))
+            } else {
+                statusMessage = "The agent is not running."
+            }
+            return
+        }
         let images = draftImages
         draftImages = []
         queue.paused = false
@@ -1967,12 +1979,15 @@ final class AgentCoordinator: ObservableObject {
                 role: .notice, title: "Assistant", text: "Compacting the conversation…"
             ))
         case "compaction_end":
-            // The summary may have dropped the document.
-            contextSent = [:]
             if event.bool("aborted") {
                 transcript.append(AgentTranscriptEntry(role: .notice, title: "Assistant", text: "Compaction cancelled."))
             } else if let message = event.string("errorMessage") {
-                transcript.append(AgentTranscriptEntry(role: .notice, title: "Assistant", text: "Compaction failed: \(message)", status: .failed))
+                // pi's own message already starts with it.
+                let text = message.hasPrefix("Compaction failed") ? message : "Compaction failed: \(message)"
+                transcript.append(AgentTranscriptEntry(role: .notice, title: "Assistant", text: text, status: .failed))
+            } else {
+                // The summary may have dropped the document.
+                contextSent = [:]
             }
         case "thinking_level_changed":
             if !isUpdatingModelSettings { sendModelSettings(.getState) }
@@ -2123,7 +2138,16 @@ final class AgentCoordinator: ObservableObject {
             let resume: [String: Any] = [
                 "name": "resume", "description": "Resume a past conversation of this project", "source": "pitex",
             ]
-            commands = ([resume] + raw).compactMap(PiSlashCommand.init)
+            var panel: [[String: Any]] = [resume]
+            let listed = raw.compactMap { ($0 as? [String: Any])?["name"] as? String }
+            if AgentComposer.panelOffersCompact(listed: listed, isPi: sessionBackend == ShippedAgentProvider.pi.rawValue) {
+                // pi has /compact only in its own TUI; `send` turns it into the RPC command.
+                panel.append([
+                    "name": "compact", "description": "Summarize the conversation to free up context",
+                    "argumentHint": "<optional instructions>", "source": "pitex",
+                ])
+            }
+            commands = (panel + raw).compactMap(PiSlashCommand.init)
         case "set_model", "set_thinking_level":
             sendModelSettings(.getState, id: modelSettingsRequestID)
         case "new_session":

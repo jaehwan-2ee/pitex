@@ -773,6 +773,10 @@ pub enum PiRPCCommand {
     GetMessages,
     /// Bridge backends: mirror the CLI's own sessions before the history list opens.
     RefreshSessions,
+    /// pi's own compaction; pi reads `/compact` in a prompt as plain text.
+    Compact {
+        custom_instructions: Option<String>,
+    },
 }
 impl PiRPCCommand {
     pub fn object(&self) -> Value {
@@ -818,6 +822,10 @@ impl PiRPCCommand {
             }
             Self::GetSessionStats => json!({"type": "get_session_stats"}),
             Self::GetCommands => json!({"type": "get_commands"}),
+            Self::Compact { custom_instructions } => match custom_instructions {
+                Some(text) => json!({"type": "compact", "customInstructions": text}),
+                None => json!({"type": "compact"}),
+            },
             Self::SetModel { provider, model_id } => {
                 json!({"type": "set_model", "provider": provider, "modelId": model_id})
             }
@@ -1916,6 +1924,16 @@ pub fn session_directory(root: &Path) -> PathBuf {
     pi_paths::agent_directory().join("pitex-sessions").join(name)
 }
 
+/// `/compact` with its optional instructions (None when there are none); None for any other text.
+fn compact_instructions(text: &str) -> Option<Option<String>> {
+    let rest = text.strip_prefix("/compact")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    Some((!rest.is_empty()).then(|| rest.to_string()))
+}
+
 /// A user message as typed: prose prompts carry the `<editor-context>`
 /// envelope in front (see `envelope`).
 fn user_prompt_text(message: &Map<String, Value>) -> String {
@@ -2498,7 +2516,12 @@ impl AgentCoordinator {
         }
     }
 
-    /// Sends a command of the restart's own flow; unit tests (no process) read it in `prompt_wire`.
+    /// Whether `/compact` is the panel's own command (pi) rather than one the backend runs.
+    fn panel_compacts(&self) -> bool {
+        self.commands.iter().any(|c| c.name == "compact" && c.source == "pitex")
+    }
+
+    /// Sends a command outside the prompt path (restart flow, /compact); unit tests (no process) read it in `prompt_wire`.
     fn send_restart_command(&mut self, command: &PiRPCCommand, id: Option<&str>) -> bool {
         #[cfg(test)]
         if self.process.is_none() {
@@ -3141,6 +3164,16 @@ impl AgentCoordinator {
             } else {
                 self.new_session();
             }
+            return;
+        }
+        if let Some(instructions) = compact_instructions(trimmed).filter(|_| self.panel_compacts()) {
+            self.draft_images = images;
+            if self.is_running || self.drain_request.is_some() {
+                self.status_message = Some("Wait for the reply to finish, then compact.".into());
+            } else if !self.send_restart_command(&PiRPCCommand::Compact { custom_instructions: instructions }, None) {
+                self.status_message = Some(self.not_running_message());
+            }
+            self.ui_revision += 1;
             return;
         }
         self.queue.paused = false;
@@ -3847,8 +3880,6 @@ impl AgentCoordinator {
                 meta: EntryMeta::None,
             }),
             "compaction_end" => {
-                // The summary may have dropped the document.
-                self.context_sent.clear();
                 if event.bool("aborted") {
                     self.push_entry(AgentTranscriptEntry {
                         role: TranscriptRole::Notice,
@@ -3864,13 +3895,17 @@ impl AgentCoordinator {
                     self.push_entry(AgentTranscriptEntry {
                         role: TranscriptRole::Notice,
                         title: "Assistant".into(),
-                        text: format!("Compaction failed: {message}"),
+                        // pi's own message already starts with it.
+                        text: if message.starts_with("Compaction failed") { message } else { format!("Compaction failed: {message}") },
                         detail: String::new(),
                         status: TranscriptStatus::Failed,
                         tool: None,
                         images: Vec::new(),
                         meta: EntryMeta::None,
                     });
+                } else {
+                    // The summary may have dropped the document.
+                    self.context_sent.clear();
                 }
             }
             "thinking_level_changed" => {
@@ -4099,6 +4134,16 @@ impl AgentCoordinator {
                     argument_hint: None,
                     source: "pitex".into(),
                 });
+                // pi has /compact only in its own TUI; the panel sends it as the RPC command.
+                // Other backends run their own (Claude) or have none (Antigravity, Apple FM).
+                if self.agent_provider == "pi" && !self.commands.iter().any(|c| c.name == "compact") {
+                    self.commands.insert(1, PiSlashCommand {
+                        name: "compact".into(),
+                        description: Some("Summarize the conversation to free up context".into()),
+                        argument_hint: Some("<optional instructions>".into()),
+                        source: "pitex".into(),
+                    });
+                }
             }
             Some("set_model" | "set_thinking_level") => {
                 self.send_model_settings(
@@ -7070,6 +7115,25 @@ mod session_history_tests {
     }
 
     #[test]
+    fn a_compaction_that_did_not_happen_keeps_what_was_sent() {
+        let doc = std::rc::Rc::new(std::cell::RefCell::new(big_document()));
+        for end in [
+            json!({"type": "compaction_end", "reason": "manual", "aborted": true}),
+            json!({"type": "compaction_end", "reason": "manual", "errorMessage": "Compaction failed: Nothing to compact (session too small)"}),
+        ] {
+            let mut agent = context_agent(&doc);
+            turn(&mut agent, "a");
+            agent.handle(&event(end.clone()));
+            assert!(turn(&mut agent, "b").len() < 1_000, "the history is intact, so nothing is resent: {end}");
+        }
+        let mut agent = context_agent(&doc);
+        agent.handle(&event(json!({"type": "compaction_end", "errorMessage": "Compaction failed: Nothing to compact (session too small)"})));
+        assert_eq!(agent.transcript.last().unwrap().text, "Compaction failed: Nothing to compact (session too small)");
+        agent.handle(&event(json!({"type": "compaction_end", "errorMessage": "model unavailable"})));
+        assert_eq!(agent.transcript.last().unwrap().text, "Compaction failed: model unavailable");
+    }
+
+    #[test]
     fn changed_lines_finds_the_one_edited_region() {
         let old = "a\nb\nc\nd\ne\nf\n";
         assert_eq!(changed_lines(old, "A\nb\nc\nd\ne\nf\n"), Some((1, 1, "A".into())), "head");
@@ -7149,6 +7213,43 @@ mod session_history_tests {
         agent.handle(&event(json!({"type": "usage_update", "contextUsed": 190_000})));
         assert_eq!(agent.context_meter().unwrap().band(), crate::turn_state::MeterBand::Danger);
         assert_eq!(agent.usage.cost_usd, Some(0.5));
+    }
+
+    fn commands_reply(commands: serde_json::Value) -> PiRPCEvent {
+        event(json!({"type": "response", "command": "get_commands", "success": true, "data": {"commands": commands}}))
+    }
+
+    #[test]
+    fn pi_compact_goes_to_pi_as_its_compact_command() {
+        let mut agent = queue_agent(false);
+        agent.agent_provider = "pi".into();
+        agent.handle(&commands_reply(json!([{"name": "skill:latex-compile", "source": "skill"}])));
+        assert!(agent.commands.iter().any(|c| c.name == "compact"), "the composer offers /compact");
+        agent.submit("/compact", Vec::new(), false);
+        agent.submit("/compact  keep the proofs ", Vec::new(), false);
+        assert_eq!(agent.prompt_wire, vec![json!({"type": "compact"}), json!({"type": "compact", "customInstructions": "keep the proofs"})]);
+        assert!(agent.transcript.iter().all(|e| e.role != TranscriptRole::User), "pi keeps no prompt for it");
+        // A turn is running: nothing goes out, and the panel says why.
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.submit("/compact", Vec::new(), false);
+        assert_eq!(agent.prompt_wire.len(), 2);
+        assert!(agent.status_message.is_some());
+        // Not the command: a longer name is still a prompt.
+        agent.handle(&event(json!({"type": "agent_end"})));
+        agent.submit("/compactify", Vec::new(), false);
+        assert_eq!(agent.prompt_wire[2]["type"], "prompt");
+    }
+
+    #[test]
+    fn a_bridge_compact_stays_a_prompt() {
+        for (provider, listed) in [("claude", json!([{"name": "compact", "source": "claude"}])), ("agy", json!([]))] {
+            let mut agent = queue_agent(false);
+            agent.agent_provider = provider.into();
+            agent.handle(&commands_reply(listed));
+            agent.submit("/compact", Vec::new(), false);
+            assert_eq!(agent.prompt_wire[0]["type"], "prompt", "{provider}");
+            assert_eq!(agent.prompt_wire[0]["message"], "/compact", "{provider}");
+        }
     }
 
     #[test]

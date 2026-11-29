@@ -50,6 +50,8 @@ enum PiRPCCommand {
     case approvalResponse(id: String, answer: AgentApprovalAnswer)
     /// Bridge backends: pick a permission mode from `get_state.mode.options`.
     case setMode(modeID: String)
+    /// pi's own compaction; pi reads `/compact` in a prompt as plain text.
+    case compact(customInstructions: String?)
 
     var object: [String: Any] {
         switch self {
@@ -98,6 +100,9 @@ enum PiRPCCommand {
             return answer.wireFields.merging(["type": "approval_response", "id": id]) { _, wire in wire }
         case let .setMode(modeID):
             return ["type": "set_mode", "modeId": modeID]
+        case let .compact(customInstructions):
+            guard let customInstructions else { return ["type": "compact"] }
+            return ["type": "compact", "customInstructions": customInstructions]
         }
     }
 }

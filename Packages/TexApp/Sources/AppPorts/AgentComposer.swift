@@ -40,6 +40,30 @@ public enum AgentComposer {
         if now && canSteer && !approvalPending { return .steer }
         return .queue
     }
+
+    /// `/compact` with its optional instructions.
+    public struct CompactRequest: Equatable, Sendable {
+        public let instructions: String?
+
+        public init(instructions: String?) {
+            self.instructions = instructions
+        }
+    }
+
+    /// The `/compact` command in a draft, or nil for any other text (`/compactify` included).
+    public static func compactRequest(_ text: String) -> CompactRequest? {
+        guard text.hasPrefix("/compact") else { return nil }
+        let rest = text.dropFirst("/compact".count)
+        if let first = rest.first, !first.isWhitespace { return nil }
+        let instructions = rest.trimmingCharacters(in: .whitespacesAndNewlines)
+        return CompactRequest(instructions: instructions.isEmpty ? nil : instructions)
+    }
+
+    /// pi has /compact only in its own TUI, so the panel lists it and sends pi's RPC `compact`.
+    /// Other backends run their own /compact (Claude) or have none (Antigravity, Apple FM).
+    public static func panelOffersCompact(listed: [String], isPi: Bool) -> Bool {
+        isPi && !listed.contains("compact")
+    }
 }
 
 /// One image the user attached: pi's `ImageContent` plus a name and size for the chip.
