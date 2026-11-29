@@ -2295,7 +2295,7 @@ impl AppState {
             return;
         }
         if let Some(tx) = self.tx.clone() {
-            self.model.activate_document_at_line(item.url, item.line, tx);
+            self.model.activate_document_at_line(item.url, item.line, 0, tx);
         }
         self.drain_side_effects();
     }
