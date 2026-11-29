@@ -124,10 +124,11 @@
 "conflict.use_external" = "Use External Changes";
 "conflict.compare" = "Compare";
 
-"recovery.title" = "Restore Workspace";
-"recovery.message" = "The previous workspace did not close normally.";
+"recovery.title" = "Restore unsaved changes?";
+"recovery.detail" = "Pitex closed before these files in %1$@ were saved:\n%2$@";
 "recovery.restore" = "Restore";
 "recovery.discard" = "Discard";
+"recovery.later" = "Not Now";
 
 "warning.custom_shell_authority" = "Login-shell builds inherit your shell environment and authority. Run only commands you trust.";
 

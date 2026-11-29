@@ -124,10 +124,11 @@
 "conflict.use_external" = "외부 변경 사항 사용";
 "conflict.compare" = "비교";
 
-"recovery.title" = "작업 공간 복원";
-"recovery.message" = "이전 작업 공간이 정상적으로 닫히지 않았습니다.";
+"recovery.title" = "저장하지 않은 변경 내용을 복원할까요?";
+"recovery.detail" = "Pitex가 %1$@의 다음 파일을 저장하기 전에 종료되었습니다:\n%2$@";
 "recovery.restore" = "복원";
-"recovery.discard" = "폐기";
+"recovery.discard" = "버리기";
+"recovery.later" = "나중에";
 
 "warning.custom_shell_authority" = "로그인 셸 빌드는 셸 환경과 권한을 상속합니다. 신뢰하는 명령만 실행하십시오.";
 

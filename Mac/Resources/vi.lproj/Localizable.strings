@@ -124,10 +124,11 @@
 "conflict.use_external" = "Dùng thay đổi bên ngoài";
 "conflict.compare" = "So sánh";
 
-"recovery.title" = "Khôi phục không gian làm việc";
-"recovery.message" = "Không gian làm việc trước đó không được đóng bình thường.";
+"recovery.title" = "Khôi phục các thay đổi chưa lưu?";
+"recovery.detail" = "Pitex đã đóng trước khi lưu các tệp này trong %1$@:\n%2$@";
 "recovery.restore" = "Khôi phục";
-"recovery.discard" = "Hủy bỏ";
+"recovery.discard" = "Bỏ";
+"recovery.later" = "Để sau";
 
 "warning.custom_shell_authority" = "Bản dựng qua shell đăng nhập kế thừa môi trường và quyền của shell. Chỉ chạy các lệnh bạn tin cậy.";
 

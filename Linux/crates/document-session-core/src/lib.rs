@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tex_domain::{fnv1a64, NormalizedRelativePath, StableDocumentID};
 
+mod recovery;
+pub use recovery::{Orphans, RecoveredBuffer, RecoveryStore};
+
 // ---------------------------------------------------------------------------
 // DiskContentHash
 

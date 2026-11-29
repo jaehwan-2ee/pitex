@@ -143,10 +143,11 @@
 "conflict.use_external" = "使用外部更改";
 "conflict.compare" = "比较";
 
-"recovery.title" = "恢复工作区";
-"recovery.message" = "上次的工作区未正常关闭。";
+"recovery.title" = "恢复未保存的更改？";
+"recovery.detail" = "Pitex 在保存 %1$@ 中的以下文件之前关闭了：\n%2$@";
 "recovery.restore" = "恢复";
-"recovery.discard" = "放弃";
+"recovery.discard" = "丢弃";
+"recovery.later" = "以后再说";
 
 "warning.custom_shell_authority" = "登录 Shell 构建会继承您的 Shell 环境和权限。请仅运行您信任的命令。";
 

@@ -593,6 +593,54 @@ final class WorkspaceModel: ObservableObject {
         return !hasProject
     }
 
+    /// This window's unsaved buffers, for the crash-recovery copies.
+    func unsavedBuffers() async -> [RecoveredBuffer] {
+        guard let root = projectURL else { return [] }
+        var buffers: [RecoveredBuffer] = []
+        for session in registeredSessions {
+            if let buffer = RecoveredBuffer(root: root, snapshot: await session.snapshot()) {
+                buffers.append(buffer)
+            }
+        }
+        return buffers
+    }
+
+    /// Opens the buffers' project and puts each recovered text back as an
+    /// unsaved edit; returns the ones restored. The baseline is the disk
+    /// text each copy was based on, so a file changed since then saves as a
+    /// conflict instead of being overwritten.
+    func restore(_ buffers: [RecoveredBuffer]) async -> [RecoveredBuffer] {
+        guard let first = buffers.first else { return [] }
+        await open(URL(fileURLWithPath: first.root))
+        guard case .ready = phase, let root = projectURL else { return [] }
+        var restored: [RecoveredBuffer] = []
+        var seen: Set<String> = []
+        // Newest first: older copies of a file stay on disk for later.
+        for buffer in buffers where seen.insert(buffer.path).inserted {
+            guard let url = projectFiles.first(where: {
+                (try? Self.relativePath(for: $0, root: root))?.rawValue == buffer.path
+            }) else { continue }
+            if url != activeDocumentURL { await activateDocument(url) }
+            guard activeDocumentURL == url, projectURL == root,
+                  let session = registeredSessions.first(where: { $0.path.rawValue == buffer.path }) else { continue }
+            let current = await session.snapshot()
+            guard current.text != buffer.text else {
+                restored.append(buffer) // the disk already holds it
+                continue
+            }
+            // Edited here since it opened: never replace that typing.
+            guard current.saveState == .clean else { continue }
+            guard let updated = try? await session.apply(
+                .resolveConflict(text: buffer.text, diskBaselineHash: buffer.diskBaselineHash),
+                expectedRevision: current.revision
+            ) else { continue }
+            documentSnapshot = updated
+            await environment?.editor.refreshFromSession()
+            restored.append(buffer)
+        }
+        return restored
+    }
+
     /// Brings this window forward and shows `url` — a file of its project
     /// activates like a sidebar click; a folder just focuses the window.
     func reveal(_ url: URL) {
@@ -1166,6 +1214,7 @@ final class WorkspaceModel: ObservableObject {
                 }
                 // The helper falls back to disk for saved buffers.
                 self?.requestEmbeddedPreviewFlush()
+                BufferRecovery.record()
                 return SessionWriteResult(kind: .saved, snapshot: snapshot)
             case let .staleBaseline(conflict):
                 self?.lastOwnWrite[url] = previousOwnWrite
@@ -1495,6 +1544,7 @@ final class WorkspaceModel: ObservableObject {
         }) {
             let session = registeredSessions.remove(at: index)
             _ = try? await registry.close(projectRoot: root, session: session)
+            BufferRecovery.record()
         }
         openDocuments.removeAll { $0 == url }
         // Its unsaved override (if any) ends; TeX reads the disk again.
@@ -1673,6 +1723,7 @@ final class WorkspaceModel: ObservableObject {
         if let brokerToClose, let leaseToClose {
             try? await brokerToClose.endAccess(leaseToClose)
         }
+        BufferRecovery.record()
         return generation
     }
 
@@ -3488,6 +3539,7 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         refreshBundleIconCache()
+        MainActor.assumeIsolated { BufferRecovery.start() }
         // The Pitex Agent installs itself into the app's own support folder
         // on first launch (and refreshes its bundled skills on every launch)
         // — no install button required.
@@ -3546,6 +3598,8 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 prepared.append(workspace)
             }
+            // Every window's buffers were saved or discarded.
+            BufferRecovery.close()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -3559,6 +3613,116 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
                 workspace.terminateEmbeddedPreviewNow()
                 workspace.agent?.shutdown()
             }
+        }
+    }
+}
+
+/// Crash recovery for unsaved buffers (`RecoveryStore`): a copy of every
+/// window's unsaved buffers, and the offer to restore what a process that
+/// ended without a clean exit left behind.
+@MainActor
+enum BufferRecovery {
+    private static var store: RecoveryStore?
+    private static var timer: Timer?
+    /// Found at launch; offered in the first empty window.
+    private static var orphans: RecoveryOrphans?
+    /// The newest record; each one runs after the previous finishes, so an
+    /// older buffer list never lands after a newer one.
+    private static var lastRecord: Task<Bool, Never>?
+
+    /// Machine-local app support, never next to the user's files (a
+    /// mirror's sync would upload them).
+    static var base: URL {
+        (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support"))
+            .appendingPathComponent(AppIdentity.current.appFolderName)
+            .appendingPathComponent("Recovery")
+    }
+
+    private static var started = false
+
+    /// Idempotent: the first window can appear before the app delegate's
+    /// launch callback.
+    static func start() {
+        guard !started else { return }
+        started = true
+        do {
+            store = try RecoveryStore(base: base)
+        } catch {
+            NSLog("Pitex: no crash recovery (\(base.path)): \(error)")
+        }
+        let found = RecoveryOrphans(base: base, own: store?.directory)
+        if !found.buffers.isEmpty { orphans = found }
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+            MainActor.assumeIsolated { record() }
+        }
+    }
+
+    /// Makes the copies match every window's unsaved buffers now.
+    static func record() {
+        Task { await recordNow() }
+    }
+
+    /// False when there is no store or a copy could not be written.
+    @discardableResult
+    static func recordNow() async -> Bool {
+        let previous = lastRecord
+        let task = Task { @MainActor () -> Bool in
+            _ = await previous?.value
+            guard store != nil else { return false }
+            var buffers: [RecoveredBuffer] = []
+            for workspace in WorkspaceWindows.live {
+                buffers += await workspace.unsavedBuffers()
+            }
+            do {
+                try store?.record(buffers)
+                return store != nil
+            } catch {
+                NSLog("Pitex: could not keep a recovery copy: \(error)")
+                return false
+            }
+        }
+        lastRecord = task
+        return await task.value
+    }
+
+    /// Every buffer was saved or discarded: nothing is left to recover.
+    static func close() {
+        timer?.invalidate()
+        timer = nil
+        store?.close()
+        store = nil
+    }
+
+    /// Asks whether to restore the first crashed project's unsaved buffers
+    /// into `workspace`, an empty window.
+    static func offer(in workspace: WorkspaceModel) {
+        start()
+        guard let found = orphans, let root = found.buffers.first?.root else { return }
+        orphans = nil
+        let buffers = found.buffers.filter { $0.root == root }
+        // Out of the appearing view's update.
+        Task { @MainActor in
+            let alert = NSAlert()
+            alert.messageText = String(localized: "recovery.title")
+            alert.informativeText = String(format: String(localized: "recovery.detail"),
+                                           root, buffers.map(\.path).joined(separator: "\n"))
+            alert.addButton(withTitle: String(localized: "recovery.restore"))
+            alert.addButton(withTitle: String(localized: "recovery.discard"))
+            alert.addButton(withTitle: String(localized: "recovery.later"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                guard workspace.acceptsNewProject else { return } // copies stay for later
+                let restored = await workspace.restore(buffers)
+                // This process's own copies first, then the crashed ones can go.
+                guard await recordNow() else { return }
+                for buffer in restored { try? buffer.discard() }
+            case .alertSecondButtonReturn:
+                for buffer in buffers { try? buffer.discard() }
+            default:
+                break
+            }
+            withExtendedLifetime(found) {}
         }
     }
 }
@@ -3633,6 +3797,8 @@ private struct WorkspaceWindow: View {
                 if initialURL != nil { workspace.present() }
                 if let url = initialURL ?? WorkspaceWindows.takePending() {
                     Task { await workspace.open(url) }
+                } else {
+                    BufferRecovery.offer(in: workspace)
                 }
             }
             .onDisappear { Task { await workspace.close() } }
