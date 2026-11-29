@@ -218,16 +218,22 @@ pub struct DocumentMutation {
     pub replacement: String,
 }
 
+/// The byte span `before[start..old_end]` that became `after[start..new_end]`.
+fn changed_span(before: &str, after: &str) -> (usize, usize, usize) {
+    let mut start = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    while !before.is_char_boundary(start) { start -= 1; }
+    let suffix = before.as_bytes()[start..].iter().rev()
+        .zip(after.as_bytes()[start..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    let mut old_end = before.len() - suffix;
+    let mut new_end = after.len() - suffix;
+    while !before.is_char_boundary(old_end) { old_end += 1; new_end += 1; }
+    (start, old_end, new_end)
+}
+
 impl DocumentMutation {
     pub fn between(before: &str, after: &str, base_revision: u64) -> Self {
-        let mut start = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
-        while !before.is_char_boundary(start) { start -= 1; }
-        let suffix = before.as_bytes()[start..].iter().rev()
-            .zip(after.as_bytes()[start..].iter().rev())
-            .take_while(|(a, b)| a == b).count();
-        let mut old_end = before.len() - suffix;
-        let mut new_end = after.len() - suffix;
-        while !before.is_char_boundary(old_end) { old_end += 1; new_end += 1; }
+        let (start, old_end, new_end) = changed_span(before, after);
         Self {
             base_revision,
             range: DocumentTextRange {
@@ -237,6 +243,33 @@ impl DocumentMutation {
             replacement: after[start..new_end].to_owned(),
         }
     }
+}
+
+/// Replays the editor's pending change (`base` → `mine`) onto text that
+/// changed underneath it (`base` → `theirs`). Typed text and their text
+/// both survive: where the two changes overlap, only the part of my
+/// deletion that their change also touched is not applied.
+pub fn merge_pending_edit(base: &str, mine: &str, theirs: &str) -> String {
+    let (my_start, my_end, my_new_end) = changed_span(base, mine);
+    let (their_start, their_end, their_new_end) = changed_span(base, theirs);
+    let shift = |offset: usize| offset - their_end + their_new_end;
+    let (start, end) = if my_end <= their_start {
+        (my_start, my_end)
+    } else if my_start >= their_end {
+        (shift(my_start), shift(my_end))
+    } else if my_start < their_start {
+        // Their text stays after mine; my deletion past it still applies.
+        return [
+            &theirs[..my_start],
+            &mine[my_start..my_new_end],
+            &theirs[their_start..their_new_end],
+            &theirs[shift(my_end.max(their_end))..],
+        ]
+        .concat();
+    } else {
+        (their_new_end, their_new_end.max(shift(my_end.max(their_end))))
+    };
+    [&theirs[..start], &mine[my_start..my_new_end], &theirs[end..]].concat()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +307,25 @@ mod partial_edit_tests {
         let edit = DocumentMutation::between(&text, &(text.clone() + "한"), 0);
         assert_eq!(edit.replacement, "한");
         assert_eq!(edit.range.length, 0);
+    }
+
+    #[test]
+    fn pending_edit_merges_onto_a_concurrent_change() {
+        use super::merge_pending_edit as merge;
+        // Disjoint: both changes land.
+        assert_eq!(merge("ab\ncd", "aXb\ncd", "ab\ncYd"), "aXb\ncYd");
+        assert_eq!(merge("ab\ncd", "ab\ncXd", "Yab\ncd"), "Yab\ncXd");
+        assert_eq!(merge("한글 text", "한글! text", "한글 텍스트"), "한글! 텍스트");
+        // Nothing pending, or nothing changed underneath.
+        assert_eq!(merge("abc", "abc", "aYc"), "aYc");
+        assert_eq!(merge("abc", "aXc", "abc"), "aXc");
+        // Overlap: typed text and their text both survive.
+        assert_eq!(merge("abcdef", "abXef", "abcYf"), "abXYf");
+        assert_eq!(merge("abcdef", "abcdXf", "aYdef"), "aYdXf");
+        assert_eq!(merge("abcdef", "aXf", "abYef"), "aXYf");
+        assert_eq!(merge("abcdef", "aXf", "abcYdef"), "aXYf");
+        assert_eq!(merge("abc", "aXbc", "aYc"), "aXYc");
+        assert_eq!(merge("abcdef", "abcXef", "abYef"), "abYXef");
     }
 }
 

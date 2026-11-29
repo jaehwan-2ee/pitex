@@ -156,4 +156,20 @@ fn stale_base_rebase_and_caret_regressions() {
     marked.set(true);
     assert!(!press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::SHIFT_MASK));
     assert_eq!(built.get(), 2);
+
+    // An external reload or agent write moves the session text while the
+    // adapter still holds the old text: the next keystroke is rejected with
+    // diverged text. Both the keystroke and the external change survive.
+    let session = real_session("one\ntwo\n");
+    let adapter = GtkEditorAdapter::make(session_client(session.clone()));
+    let revision = session.snapshot().revision;
+    session
+        .apply(document_session_core::DocumentMutation::ReplaceText("one\nTWO changed\n".into()), revision)
+        .unwrap();
+    let buffer = adapter.buffer();
+    buffer.place_cursor(&buffer.iter_at_offset(3));
+    buffer.insert_at_cursor("!");
+    assert_eq!(adapter.text(), "one!\nTWO changed\n");
+    assert_eq!(session.snapshot().text, "one!\nTWO changed\n");
+    assert_eq!(caret_offset(&buffer), 4);
 }

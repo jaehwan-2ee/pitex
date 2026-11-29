@@ -546,11 +546,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
             // revision without touching text — app-side code calls them
             // before every build and agent run, so rejections on a stale
             // base are the common path. While the session text still equals
-            // the committed text the pending edit rebases cleanly; a truly
-            // diverged session falls back to applying it, which drops the
-            // in-flight keystroke. ponytail: a 3-way rebase is the upgrade
-            // path if diverged-session conflicts ever become common.
+            // the committed text the pending edit rebases cleanly. A session
+            // whose text moved (an external reload or agent write) gets the
+            // pending text replayed onto its own, which the next submit sends.
             var attempts = 0
+            var acknowledged = true
             while true {
                 do {
                     switch try await session.submit(mutation) {
@@ -570,14 +570,16 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
                             attempts += 1
                             continue
                         }
-                        apply(current)
+                        apply(current, keeping: DocumentMutation.mergePendingEdit(
+                            base: committed.text, mine: desiredText, theirs: current.text))
+                        acknowledged = false
                     }
                 } catch {
                     apply(await session.snapshot())
                 }
                 break
             }
-            acknowledgedInputVersion = submittedVersion
+            if acknowledged { acknowledgedInputVersion = submittedVersion }
             submissionTask = nil
             isSubmitting = false
             submitPendingChangeIfNeeded()
@@ -592,14 +594,16 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// range: AppKit's own range tracking keeps the caret anchored, and a
     /// live IME composition is discarded first so it cannot re-commit into
     /// the shifted text and double its syllables.
-    private func apply(_ snapshot: DocumentSnapshot) {
+    /// `pending` is text the buffer keeps on top of the snapshot, still to
+    /// be submitted.
+    private func apply(_ snapshot: DocumentSnapshot, keeping pending: String? = nil) {
         // A refresh may have captured this snapshot before a local submit
         // completed during its await. Never roll the buffer or base revision
         // backwards, even when the submit has already drained.
         guard snapshot.revision >= committed.revision else { return }
         committed = snapshot
-        desiredText = snapshot.text
-        guard !Self.sameText(textView.string, snapshot.text) else { return }
+        desiredText = pending ?? snapshot.text
+        guard !Self.sameText(textView.string, desiredText) else { return }
 
         scrollLineStarts = nil
         // The flag goes up before discarding the composition — a delegate
@@ -610,7 +614,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
             textView.inputContext?.discardMarkedText()
             textView.unmarkText()
         }
-        let (range, replacement) = Self.differingRange(from: textView.string, to: snapshot.text)
+        let (range, replacement) = Self.differingRange(from: textView.string, to: desiredText)
         let selection = textView.selectedRange()
         sessionTextView.findController?.finder.noteClientStringWillChange()
         // A session-applied snapshot is not a user edit — registering it

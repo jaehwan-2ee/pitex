@@ -264,6 +264,34 @@ final class EditorMacAdapterMutationTests: XCTestCase {
     }
 
     @MainActor
+    func testTypingSurvivesAnExternalChangeThatLandsWhileItIsPending() async throws {
+        let original = paragraph + "\n\n" + following
+        let external = "Changed on disk.\n"
+        let expected = paragraph + " more!\n\n" + external
+        let session = GatedEditorSession(text: original)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        view.setSelectedRange(NSRange(location: paragraph.utf16.count, length: 0))
+        view.insertText(" more", replacementRange: view.selectedRange())
+        try await waitForSubmission(1, session)
+        // A reload lands in the session while that acknowledgement is held
+        // and the user keeps typing.
+        await session.replaceExternally(with: paragraph + " more\n\n" + external)
+        view.insertText("!", replacementRange: view.selectedRange())
+        try await session.releaseAcknowledgement()
+        try await waitForSubmission(2, session)
+        try await session.releaseAcknowledgement() // rejected: the text moved
+        try await waitForSubmission(3, session)
+        let caret = (paragraph + " more!").utf16.count
+        assertNative(view, expected, caret: caret)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: expected)
+        assertNative(view, expected, caret: caret)
+    }
+
+    @MainActor
     func testNativeUndoAndRedoDuringPendingAcknowledgementPreserveUnicodeAndBlankLines() async throws {
         let prefix = "한 👩🏽‍💻 e\u{301}: " + paragraph
         let original = prefix + "\n\n" + following
