@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+use crate::vocabulary::{CommandCatalogue, CompletionVocabulary};
 use crate::{CompletionKind, LanguageCompletion, LanguageIndex};
 
 const BACKSLASH: u8 = b'\\' as u8;
@@ -25,6 +26,33 @@ pub enum CompletionContextKind {
     Citation,
     /// Inside a `\ref{…}`-style group — candidates are project \label keys.
     Reference,
+    /// Inside `\begin{…}` or `\end{…}` — candidates are environment names.
+    Environment,
+    /// Inside `\input{…}`-style groups — candidates are project .tex paths
+    /// without the extension.
+    Input,
+    /// Inside `\includegraphics{…}` — candidates are project image paths.
+    Graphic,
+    /// Inside `\bibliography{…}` — candidates are .bib paths without the
+    /// extension.
+    Bibliography,
+    /// Inside `\addbibresource{…}` — candidates are .bib paths.
+    BibResource,
+    /// Inside `\usepackage{…}` / `\RequirePackage{…}`.
+    Package,
+    /// Inside `\documentclass{…}`.
+    DocumentClass,
+}
+
+/// What accepting an environment name in `\begin{name|` inserts: the UTF-16
+/// range to replace (the caret plus an existing `}`), the replacement, and
+/// the caret's new UTF-16 offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentClosure {
+    pub replace_start_utf16: usize,
+    pub replace_end_utf16: usize,
+    pub text: String,
+    pub caret_utf16: usize,
 }
 
 /// A detected completion context at the caret.
@@ -90,6 +118,66 @@ impl CompletionContextDetector {
         "labelcref",
     ];
 
+    /// Commands whose `{…}` argument names an environment.
+    pub const ENVIRONMENT_COMMANDS: &'static [&'static str] = &["begin", "end"];
+
+    /// Commands whose `{…}` argument names a file, package or class, and
+    /// whether the argument is a comma list.
+    pub const ARGUMENT_COMMANDS: &'static [(&'static str, CompletionContextKind, bool)] = &[
+        ("input", CompletionContextKind::Input, false),
+        ("include", CompletionContextKind::Input, false),
+        ("subfile", CompletionContextKind::Input, false),
+        ("includeonly", CompletionContextKind::Input, true),
+        ("includegraphics", CompletionContextKind::Graphic, false),
+        ("bibliography", CompletionContextKind::Bibliography, true),
+        ("addbibresource", CompletionContextKind::BibResource, false),
+        ("usepackage", CompletionContextKind::Package, true),
+        ("RequirePackage", CompletionContextKind::Package, true),
+        ("documentclass", CompletionContextKind::DocumentClass, false),
+    ];
+
+    /// After an environment name is accepted in `\begin{name|`, the text
+    /// that closes the group and the environment: `}`, an empty body line at
+    /// the current indent, and `\end{name}`. None outside `\begin{…}`, when
+    /// the group is already closed (renaming an existing environment keeps
+    /// its own `\end`), or when the rest of the line holds anything but
+    /// whitespace. Mirrors Swift `environmentClosure(in:caretUTF16Offset:)`.
+    pub fn environment_closure(source: &str, caret_utf16_offset: usize) -> Option<EnvironmentClosure> {
+        let context = Self::context(source, caret_utf16_offset)?;
+        if context.kind != CompletionContextKind::Environment || context.prefix.is_empty() {
+            return None;
+        }
+        let units = source.as_bytes();
+        let caret = byte_index(source, caret_utf16_offset)?;
+        let prefix_start = caret - context.prefix.len();
+        if Self::command_name(units, prefix_start - 1).as_deref() != Some("begin") {
+            return None;
+        }
+        let mut rest = caret;
+        while rest < units.len() && matches!(units[rest], b' ' | b'\t') {
+            rest += 1;
+        }
+        if rest < units.len() && !matches!(units[rest], b'\n' | b'\r') {
+            return None;
+        }
+        let mut line_start = prefix_start;
+        while line_start > 0 && !matches!(units[line_start - 1], b'\n' | b'\r') {
+            line_start -= 1;
+        }
+        let mut indent_end = line_start;
+        while indent_end < units.len() && matches!(units[indent_end], b' ' | b'\t') {
+            indent_end += 1;
+        }
+        let indent = &source[line_start..indent_end];
+        let head = format!("}}\n{indent}");
+        Some(EnvironmentClosure {
+            replace_start_utf16: caret_utf16_offset,
+            replace_end_utf16: caret_utf16_offset,
+            text: format!("{head}\n{indent}\\end{{{}}}", context.prefix),
+            caret_utf16: caret_utf16_offset + head.encode_utf16().count(),
+        })
+    }
+
     /// Detects the completion context at `caret_utf16_offset` in `source`.
     /// Returns None in plain text, inside unrecognised `\cmd{…}` groups, and
     /// after an escaped `\\`. Only looks backwards from the caret, so an
@@ -130,8 +218,15 @@ impl CompletionContextDetector {
                     Some(CompletionContextKind::Citation)
                 } else if Self::REFERENCE_COMMANDS.contains(&command.as_str()) {
                     Some(CompletionContextKind::Reference)
+                } else if Self::ENVIRONMENT_COMMANDS.contains(&command.as_str())
+                    && scan == prefix_start
+                {
+                    Some(CompletionContextKind::Environment)
                 } else {
-                    None
+                    Self::ARGUMENT_COMMANDS
+                        .iter()
+                        .find(|(name, _, list)| *name == command && (*list || scan == prefix_start))
+                        .map(|(_, kind, _)| *kind)
                 };
                 if let Some(kind) = kind {
                     return Some(CompletionContext {
@@ -218,9 +313,26 @@ impl CompletionContextDetector {
     }
 }
 
-/// Letters, digits and the punctuation a BibTeX/label key may contain.
+/// Byte index of a UTF-16 offset, None inside a surrogate pair.
+fn byte_index(source: &str, utf16_offset: usize) -> Option<usize> {
+    let mut units = 0;
+    for (byte, ch) in source.char_indices() {
+        if units == utf16_offset {
+            return Some(byte);
+        }
+        if units > utf16_offset {
+            return None;
+        }
+        units += ch.len_utf16();
+    }
+    (units == utf16_offset).then_some(source.len())
+}
+
+/// Letters, digits and the punctuation a BibTeX/label key or an
+/// environment name (`align*`) may contain.
 fn is_key_char(unit: u8) -> bool {
     is_letter(unit)
+        || unit == STAR
         || (48..=57).contains(&unit)
         || unit == b':' as u8
         || unit == b'_' as u8
@@ -240,15 +352,27 @@ fn is_whitespace(unit: u8) -> bool {
 impl LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
-    /// the supplied project key sets (every project .bib key / \label).
-    /// Deterministically ordered like `ProjectLanguageIndex::completions`.
+    /// the supplied project key sets (every project .bib key / \label); file
+    /// contexts filter `files`, '/'-separated paths relative to the build
+    /// root's directory. Deterministically ordered like
+    /// `ProjectLanguageIndex::completions`.
     pub fn completions(
         context: &CompletionContext,
         labels: &BTreeSet<String>,
         citation_keys: &BTreeSet<String>,
+        vocabulary: &CompletionVocabulary,
+        files: &[String],
     ) -> Vec<LanguageCompletion> {
         match context.kind {
-            CompletionContextKind::Command => Self::command_completions(&context.prefix),
+            CompletionContextKind::Command => Self::command_completions(&context.prefix, vocabulary),
+            CompletionContextKind::Environment => CommandCatalogue::environments(vocabulary)
+                .into_iter()
+                .filter(|name| name.starts_with(&context.prefix))
+                .map(|text| LanguageCompletion {
+                    text,
+                    kind: CompletionKind::Environment,
+                })
+                .collect(),
             CompletionContextKind::Citation => citation_keys
                 .iter()
                 .filter(|key| key.starts_with(&context.prefix))
@@ -265,6 +389,42 @@ impl LanguageIndex {
                     kind: CompletionKind::Label,
                 })
                 .collect(),
+            CompletionContextKind::Input => file_completions(&context.prefix, files, &["tex"], true),
+            CompletionContextKind::Graphic => {
+                file_completions(&context.prefix, files, &["png", "jpg", "jpeg", "pdf", "eps"], false)
+            }
+            CompletionContextKind::Bibliography => file_completions(&context.prefix, files, &["bib"], true),
+            CompletionContextKind::BibResource => file_completions(&context.prefix, files, &["bib"], false),
+            CompletionContextKind::Package => name_completions(&context.prefix, CommandCatalogue::packages()),
+            CompletionContextKind::DocumentClass => name_completions(&context.prefix, CommandCatalogue::classes()),
         }
     }
+}
+
+fn file_completions(prefix: &str, files: &[String], extensions: &[&str], strip_extension: bool) -> Vec<LanguageCompletion> {
+    files
+        .iter()
+        .filter_map(|path| {
+            let (stem, extension) = path.rsplit_once('.')?;
+            // TeX appends a lowercase .tex/.bib to a stripped name; graphicx
+            // also declares the uppercase image extensions.
+            extensions
+                .iter()
+                .any(|e| if strip_extension { extension == *e } else { extension.eq_ignore_ascii_case(e) })
+                .then(|| if strip_extension { stem } else { path.as_str() })
+        })
+        .filter(|text| text.starts_with(prefix))
+        .map(String::from)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|text| LanguageCompletion { text, kind: CompletionKind::File })
+        .collect()
+}
+
+fn name_completions(prefix: &str, names: BTreeSet<String>) -> Vec<LanguageCompletion> {
+    names
+        .into_iter()
+        .filter(|name| name.starts_with(prefix))
+        .map(|text| LanguageCompletion { text, kind: CompletionKind::Package })
+        .collect()
 }

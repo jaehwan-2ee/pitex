@@ -1014,8 +1014,9 @@ final class GhostCompletionOverlayView: NSView {
 /// prompts never touch the transcript or contend with a running chat
 /// request — answers ~50/20-line continuation prompts; the reply renders
 /// as translucent ghost text at the caret. Tab accepts, Esc/typing/caret
-/// moves dismiss. The whole feature is a silent no-op while the setting is
-/// off, the document is not `.tex`, or pi cannot be resolved.
+/// moves dismiss. The feature is a no-op while the setting is off or the
+/// document is not `.tex`; when pi cannot be resolved or started it stops
+/// and reports why through `onUnavailable`.
 @MainActor
 final class GhostCompletionCoordinator {
     /// Workspace state read at fire time so the setting toggle and document
@@ -1025,6 +1026,8 @@ final class GhostCompletionCoordinator {
         var fileName = "document.tex"
         var isTeX = false
         var enabled = false
+        /// The pi `--model` pattern; empty uses pi's default model.
+        var model = ""
     }
 
     var contextProvider: () -> Context = { Context() }
@@ -1048,9 +1051,17 @@ final class GhostCompletionCoordinator {
     private var prepareTask: Task<Void, Never>?
     private var process: PiAgentProcess?
     private var processEpoch = AgentProcessEpoch()
+    /// The model the subprocess is (or will be) started with.
+    private var model = ""
     /// Spawn/resolution failures latch here until the next `attach`, so a
     /// missing pi costs one probe per document — not one per idle pause.
-    private var piUnavailable = false
+    /// The reason is reported through `onUnavailable` for the footer.
+    private var unavailableReason: String? {
+        didSet { if unavailableReason != oldValue { onUnavailable?(unavailableReason) } }
+    }
+    private var piUnavailable: Bool { unavailableReason != nil }
+    /// Receives why inline completion stopped (nil once it may run again).
+    var onUnavailable: ((String?) -> Void)?
     /// The prompt staged while the subprocess is still starting.
     private var stagedPrompt: String?
     /// The prompt id whose reply may produce a suggestion; a new request
@@ -1065,6 +1076,8 @@ final class GhostCompletionCoordinator {
     /// can land after the prompt was sent but always before its run
     /// starts, so `message_end` is only honoured while this is set.
     private var runStarted = false
+    /// The subprocess has answered at least once, so it did start.
+    private var answered = false
 
     /// Rebinds the text/selection observers — the adapter is rebuilt per
     /// document like the macOS environment, mirroring
@@ -1088,7 +1101,7 @@ final class GhostCompletionCoordinator {
         supersede()
         dismiss()
         // A fresh document gets one more chance to find pi.
-        piUnavailable = false
+        unavailableReason = nil
     }
 
     /// Edits and caret moves both count as "the user kept typing": drop the
@@ -1122,6 +1135,7 @@ final class GhostCompletionCoordinator {
     /// the subprocess.
     private func fire() {
         let context = contextProvider()
+        followModel(context.model)
         guard context.enabled,
               context.isTeX,
               !piUnavailable,
@@ -1143,8 +1157,23 @@ final class GhostCompletionCoordinator {
         }
     }
 
+    /// A new model setting stops the subprocess so the next request starts
+    /// one with it, and gives a model pi rejected another chance.
+    func followModel(_ model: String) {
+        guard model != self.model else { return }
+        self.model = model
+        processEpoch.retire()
+        eventTask?.cancel()
+        process?.terminate()
+        process = nil
+        armed = false
+        runStarted = false
+        pendingRequestID = nil
+        unavailableReason = nil
+    }
+
     /// `prepareAgent`'s lazy counterpart: discovery runs off the main
-    /// actor; resolution/spawn failures latch `piUnavailable` silently.
+    /// actor; resolution/spawn failures latch `unavailableReason`.
     private func startProcess(root: URL) {
         guard prepareTask == nil else { return }
         prepareTask = Task { [weak self] in
@@ -1153,12 +1182,14 @@ final class GhostCompletionCoordinator {
             guard !Task.isCancelled, let self else { return }
             guard let executable = PiExecutableLocator.resolve(environment: tools.environment)
             else {
-                piUnavailable = true
+                unavailableReason = String(localized: "editor.inline_completion_missing")
                 return
             }
             do {
                 let launch = try tools.launch(
-                    executable, arguments: ["--mode", "rpc", "--no-session"])
+                    executable,
+                    arguments: ["--mode", "rpc", "--no-session"]
+                        + (model.isEmpty ? [] : ["--model", model]))
                 let agent = PiAgentProcess(
                     executableURL: launch.executable,
                     workingDirectory: root,
@@ -1176,6 +1207,7 @@ final class GhostCompletionCoordinator {
                     throw error
                 }
                 process = agent
+                answered = false
                 eventTask?.cancel()
                 eventTask = Task { [weak self] in
                     for await event in agent.events {
@@ -1184,17 +1216,29 @@ final class GhostCompletionCoordinator {
                 }
                 sendStaged()
             } catch {
-                piUnavailable = true
+                unavailableReason = String(
+                    format: String(localized: "editor.inline_completion_failed"),
+                    error.localizedDescription)
             }
         }
     }
 
     private func processDidExit(_ token: UInt64) {
         guard processEpoch.isCurrent(token) else { return }
+        let lines = (process?.stderrText ?? "")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         process = nil
         armed = false
         runStarted = false
         pendingRequestID = nil
+        // A start pi refuses (an unknown model, say) would fail again on
+        // every pause; a process that once answered just respawns.
+        if !answered, let reason = lines.first(where: { $0.contains("Error") }) ?? lines.first {
+            unavailableReason = String(
+                format: String(localized: "editor.inline_completion_failed"), String(reason.prefix(200)))
+        }
     }
 
     /// abort + new_session + tagged prompt: the abort ends a superseded
@@ -1225,6 +1269,7 @@ final class GhostCompletionCoordinator {
     /// the run's final result, and stale events from a just-aborted run
     /// can never produce a suggestion.
     private func handle(_ event: PiRPCEvent) {
+        answered = true
         switch event.type {
         case "response":
             guard event.responseCommand == "prompt",

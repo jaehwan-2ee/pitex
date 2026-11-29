@@ -308,3 +308,29 @@ fn opening_an_issue_pitex_cannot_open_leaves_no_jump_behind() {
     p.activate(&main);
     assert!(jumps.borrow().is_empty(), "a later activation replayed the refused jump: {:?}", jumps.borrow());
 }
+
+fn completions(model: &WorkspaceModel, text: &str) -> Vec<String> {
+    let caret = text.encode_utf16().count();
+    let context = language_core::CompletionContextDetector::context(text, caret).expect("completion context");
+    let mut texts: Vec<String> = model.editor_completions(&context).into_iter().map(|c| c.text).collect();
+    texts.dedup();
+    texts
+}
+
+/// `\ref` and `\cite` offer what the index sees from the build root: no
+/// commented or verbatim labels, nothing from a document the root never
+/// inputs, and `\bibitem` keys next to the .bib entries.
+#[test]
+fn ref_and_cite_completions_come_from_the_project_index() {
+    let mut p = project("complete");
+    let other = write(&p.root.join("other.tex"), "\\label{sec:other}\n% \\label{sec:dead}\n");
+    p.model.project_files.push(other.clone());
+    p.edit(&format!("{CHAPTER}\\begin{{thebibliography}}{{9}}\n\\bibitem{{knuth84}} Knuth.\n\\end{{thebibliography}}\n"));
+    assert_eq!(completions(&p.model, "\\ref{sec:"), ["sec:methods"]);
+    assert_eq!(completions(&p.model, "\\eqref{d"), ["dup"]);
+    assert_eq!(completions(&p.model, "\\cite{kn"), ["known", "knuth84"]);
+
+    // A file the root does not reach still sees every project label, lexed.
+    p.activate(&other);
+    assert_eq!(completions(&p.model, "\\ref{sec:"), ["sec:methods", "sec:other"]);
+}

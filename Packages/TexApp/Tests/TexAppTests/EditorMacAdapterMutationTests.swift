@@ -37,6 +37,69 @@ final class EditorMacAdapterMutationTests: XCTestCase {
     }
 
     @MainActor
+    func testAcceptedCompletionAppliesTheFollowUpEditButCancelDoesNot() async throws {
+        let original = "  \\begin{ite"
+        let session = GatedEditorSession(text: original)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        adapter.completionClosure = { text, caret in
+            (NSRange(location: caret, length: 0), "}\n  \n  \\end{" + (text as NSString).substring(from: 9) + "}", caret + 4)
+        }
+        let prefix = NSRange(location: 9, length: 3)
+        view.setSelectedRange(NSRange(location: original.utf16.count, length: 0))
+
+        // Escape restores the typed prefix with a final cancel movement.
+        view.insertCompletion("ite", forPartialWordRange: prefix,
+                              movement: NSTextMovement.cancel.rawValue, isFinal: true)
+        assertNative(view, original, caret: original.utf16.count)
+
+        view.insertCompletion("itemize", forPartialWordRange: prefix,
+                              movement: NSTextMovement.return.rawValue, isFinal: true)
+        let expected = "  \\begin{itemize}\n  \n  \\end{itemize}"
+        assertNative(view, expected, caret: "  \\begin{itemize}\n  ".utf16.count)
+        // The candidate and its follow-up are two native edits; the second
+        // waits for the first acknowledgement.
+        try await waitForSubmission(1, session)
+        try await session.releaseAcknowledgement()
+        try await waitForSubmission(2, session)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: expected)
+    }
+
+    /// The popup opens on its first candidate so Return/Tab accept it, but
+    /// moving through the list never types a candidate into the buffer.
+    @MainActor
+    func testCompletionPreselectsTheFirstCandidateWithoutTypingIt() async throws {
+        let original = "\\sec"
+        let session = GatedEditorSession(text: original)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        let prefix = NSRange(location: 0, length: 4)
+        adapter.completionSource = { _, _ in (prefix, ["\\section", "\\sect"]) }
+        view.setSelectedRange(NSRange(location: 4, length: 0))
+
+        var selected = -1
+        XCTAssertEqual(adapter.textView(view, completions: [], forPartialWordRange: prefix,
+                                        indexOfSelectedItem: &selected), ["\\section", "\\sect"])
+        XCTAssertEqual(selected, 0, "the first candidate is preselected")
+        adapter.completionSource = { _, _ in (prefix, []) }
+        _ = adapter.textView(view, completions: [], forPartialWordRange: prefix, indexOfSelectedItem: &selected)
+        XCTAssertEqual(selected, -1, "nothing to select without candidates")
+
+        // Arrowing through the list is not final and leaves the typed prefix.
+        view.insertCompletion("\\sect", forPartialWordRange: prefix, movement: NSTextMovement.down.rawValue, isFinal: false)
+        assertNative(view, original, caret: 4)
+        view.insertCompletion("\\section", forPartialWordRange: prefix, movement: NSTextMovement.tab.rawValue, isFinal: true)
+        assertNative(view, "\\section", caret: 8)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: "\\section")
+    }
+
+    @MainActor
     func testActualNativeBufferWinsOverAnIncompleteChangeProposal() async throws {
         let original = paragraph + "\n\n" + following
         let expected = paragraph + " addition\n\n" + following

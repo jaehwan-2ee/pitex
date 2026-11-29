@@ -167,6 +167,9 @@ public enum CompletionKind: String, Hashable, Codable, Sendable {
     case command
     case label
     case citation
+    case environment
+    case file
+    case package
 }
 
 public struct LanguageCompletion: Hashable, Codable, Sendable {
@@ -437,14 +440,14 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
 }
 
 public enum LanguageIndex {
-    private static let commands = [
-        "begin", "bibliography", "cite", "documentclass", "emph", "end", "include", "input",
-        "item", "label", "paragraph", "ref", "section", "subsection", "subsubsection", "textbf", "textit"
-    ]
-
-    public static func commandCompletions(prefix: String = "") -> [LanguageCompletion] {
+    /// Built-in, symbol, package and project commands matching `prefix`
+    /// (with or without its leading `\`), sorted, each with its `\`.
+    public static func commandCompletions(
+        prefix: String = "",
+        vocabulary: CompletionVocabulary = CompletionVocabulary()
+    ) -> [LanguageCompletion] {
         let normalized = prefix.hasPrefix("\\") ? String(prefix.dropFirst()) : prefix
-        return commands.filter { $0.hasPrefix(normalized) }.sorted().map {
+        return CommandCatalogue.commands(for: vocabulary).filter { $0.hasPrefix(normalized) }.sorted().map {
             LanguageCompletion(text: "\\" + $0, kind: .command)
         }
     }

@@ -127,7 +127,59 @@ final class CompletionContextTests: XCTestCase {
             labels: [],
             citationKeys: []
         )
-        XCTAssertEqual(commands.map { $0.text }, ["\\subsection", "\\subsubsection"])
+        XCTAssertEqual(commands.map { $0.text }, ["\\subparagraph", "\\subsection", "\\subset", "\\subseteq", "\\subsubsection"])
         XCTAssertTrue(commands.allSatisfy { $0.kind == .command })
+    }
+
+    // ── file and package arguments ──
+
+    private let projectFiles = [
+        "main.tex", "chapters/intro.tex", "chapters/method.tex", "chapters/old.TEX", "figs/plot-1.png", "figs/a_b.PDF",
+        "figs/diagram.svg", "notes.md", "refs.bib", "lib/extra.bib",
+    ]
+
+    private func argument(_ source: String) -> (kind: CompletionContextKind?, prefix: String?, offset: Int?, names: [String]) {
+        guard let context = detect(source) else { return (nil, nil, nil, []) }
+        let names = LanguageIndex.completions(
+            for: context, labels: [], citationKeys: [], projectFiles: projectFiles
+        ).map(\.text)
+        return (context.kind, context.prefix, context.prefixUTF16Offset, names)
+    }
+
+    private func assertArgument(
+        _ source: String, _ kind: CompletionContextKind, _ prefix: String, _ offset: Int, _ names: [String],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let found = argument(source)
+        XCTAssertEqual(found.kind, kind, file: file, line: line)
+        XCTAssertEqual(found.prefix, prefix, file: file, line: line)
+        XCTAssertEqual(found.offset, offset, file: file, line: line)
+        XCTAssertEqual(found.names, names, file: file, line: line)
+    }
+
+    func testFileArgumentsCompleteProjectPaths() {
+        assertArgument("\\input{chap", .input, "chap", 7, ["chapters/intro", "chapters/method"])
+        XCTAssertEqual(argument("\\include{chapters/in").names, ["chapters/intro"])
+        XCTAssertEqual(argument("\\subfile{").names, ["chapters/intro", "chapters/method", "main"])
+        assertArgument("\\includeonly{chapters/intro,chapters/m", .input, "chapters/m", 28, ["chapters/method"])
+        XCTAssertNil(detect("\\input{main,ch"), "\\input takes one file")
+        assertArgument("\\includegraphics[width=0.5\\linewidth]{figs/p", .graphic, "figs/p", 38, ["figs/plot-1.png"])
+        XCTAssertEqual(argument("\\includegraphics{fig").names, ["figs/a_b.PDF", "figs/plot-1.png"])
+        assertArgument("\\bibliography{refs,li", .bibliography, "li", 19, ["lib/extra"])
+        assertArgument("\\addbibresource{", .bibResource, "", 16, ["lib/extra.bib", "refs.bib"])
+        let context = detect("\\input{ma")!
+        XCTAssertEqual(
+            LanguageIndex.completions(for: context, labels: [], citationKeys: [], projectFiles: ["main.tex"]),
+            [LanguageCompletion(text: "main", kind: .file)]
+        )
+    }
+
+    func testPackageAndClassArgumentsCompleteCatalogueNames() {
+        assertArgument("\\usepackage[utf8]{ams", .package, "ams", 18, ["amsmath", "amssymb", "amsthm"])
+        XCTAssertEqual(argument("\\RequirePackage{xcolor,list").names, ["listings"])
+        XCTAssertEqual(argument("\\usepackage{math").names, ["mathtools"])
+        XCTAssertEqual(argument("\\usepackage{amsa").names, [], "classes are not packages")
+        assertArgument("\\documentclass[11pt]{ams", .documentClass, "ams", 21, ["amsart", "amsbook", "amsproc"])
+        XCTAssertEqual(argument("\\documentclass{art").names, ["article"])
     }
 }

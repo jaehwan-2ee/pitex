@@ -246,6 +246,9 @@
 "editor.disk_unchanged" = "Изменений на диске нет";
 "editor.minimap" = "Миникарта недоступна";
 "editor.words_unit" = "слов";
+"editor.inline_completion_off" = "ИИ-дополнение выкл.";
+"editor.inline_completion_missing" = "Встроенное ИИ-дополнение выключено: Pitex Agent не установлен.";
+"editor.inline_completion_failed" = "Встроенное ИИ-дополнение выключено: не удалось запустить Pitex Agent (%@).";
 "editor.symbols" = "Символы";
 "editor.completion" = "Дополнение";
 "editor.symbol_cat_greek" = "Греческие буквы";
@@ -455,6 +458,8 @@
 "settings.ai.location" = "Место установки";
 "settings.ai.attach_default" = "Прикреплять активный документ к запросам по умолчанию";
 "settings.ai.autocompletion" = "Встроенное автодополнение";
+"settings.ai.autocompletion_model" = "Модель встроенного автодополнения";
+"settings.ai.autocompletion_model_placeholder" = "Модель pi по умолчанию (например, haiku)";
 "settings.ai.font_size" = "Размер шрифта диалога";
 "settings.ai.font_preview" = "Так будет выглядеть текст вашего диалога.";
 "settings.ai.setup_providers" = "Настроить провайдера / Войти…";

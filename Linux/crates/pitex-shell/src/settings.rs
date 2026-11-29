@@ -404,6 +404,14 @@ impl SettingsStore {
     pub fn set_ai_autocompletion(&mut self, v: bool) {
         self.prefs.set("ai.autocompletion", v);
     }
+    /// `ai.autocompletionModel` — the pi `--model` pattern for inline
+    /// completion; empty uses pi's default model.
+    pub fn ai_autocompletion_model(&self) -> String {
+        self.prefs.string("ai.autocompletionModel").unwrap_or_default().trim().to_string()
+    }
+    pub fn set_ai_autocompletion_model(&mut self, v: &str) {
+        self.prefs.set("ai.autocompletionModel", v);
+    }
     /// `ai.fontSize` — conversation text size, clamped to 10…24, default 13.
     pub fn ai_font_size(&self) -> f64 {
         self.prefs.double("ai.fontSize").unwrap_or(13.0).clamp(10.0, 24.0)
@@ -1169,6 +1177,31 @@ mod tests {
         let store = SettingsStore::new(Preferences { values, path: path.clone() });
         assert!(!store.spell_check());
         assert_eq!(store.spell_check_language(), "en_GB");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `ai.autocompletionModel` — empty (pi's default) until set, trimmed,
+    /// persisted through the JSON store.
+    #[test]
+    fn autocompletion_model_defaults_empty_and_persists() {
+        let path = std::env::temp_dir().join(format!(
+            "pitex-prefs-completion-model-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut store = SettingsStore::new(Preferences {
+            values: BTreeMap::new(),
+            path: path.clone(),
+        });
+        assert_eq!(store.ai_autocompletion_model(), "");
+        store.set_ai_autocompletion_model("  haiku \n");
+        let values: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let store = SettingsStore::new(Preferences {
+            values,
+            path: path.clone(),
+        });
+        assert_eq!(store.ai_autocompletion_model(), "haiku");
         let _ = std::fs::remove_file(&path);
     }
 

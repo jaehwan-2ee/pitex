@@ -227,6 +227,9 @@
 "editor.disk_unchanged" = "No changes on disk";
 "editor.minimap" = "Minimap unavailable";
 "editor.words_unit" = "words";
+"editor.inline_completion_off" = "AI completion off";
+"editor.inline_completion_missing" = "AI inline completion is off: Pitex Agent is not installed.";
+"editor.inline_completion_failed" = "AI inline completion is off: Pitex Agent could not start (%@).";
 "editor.symbols" = "Symbols";
 "editor.completion" = "Completion";
 "editor.symbol_cat_greek" = "Greek Letters";
@@ -455,6 +458,8 @@
 "settings.ai.location" = "Install location";
 "settings.ai.attach_default" = "Attach the active document to prompts by default";
 "settings.ai.autocompletion" = "Inline autocompletion";
+"settings.ai.autocompletion_model" = "Inline completion model";
+"settings.ai.autocompletion_model_placeholder" = "pi default model (e.g. haiku)";
 "settings.ai.font_size" = "Conversation font size";
 "settings.ai.font_preview" = "This is how your conversation text will look.";
 "settings.ai.setup_providers" = "Set Up Provider / Sign In…";

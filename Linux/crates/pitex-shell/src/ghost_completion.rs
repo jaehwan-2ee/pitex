@@ -48,6 +48,17 @@ pub struct CompletionContext {
     /// `textView.isEditable && !textView.hasMarkedText()` — the Swift
     /// editable/IME guards folded into one provider-side flag.
     pub editable: bool,
+    /// The pi `--model` pattern; empty uses pi's default model.
+    pub model: String,
+}
+
+/// Why inline completion stopped for the attached document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionUnavailable {
+    /// No pi executable was found.
+    Missing,
+    /// pi was found but could not be launched; the error text.
+    Failed(String),
 }
 
 /// `GhostCompletionCoordinator` — owns the dedicated pi subprocess, the
@@ -66,13 +77,16 @@ pub struct GhostCompletionCoordinator {
     self_weak: RefCell<Weak<GhostCompletionCoordinator>>,
 
     process: RefCell<Option<PiAgentProcess>>,
+    /// The model the subprocess is (or will be) started with.
+    model: RefCell<String>,
     /// The awaited half of `PiToolchain.discover` — the completion-side
     /// `AgentCoordinator::toolchain_rx`.
     toolchain_rx: RefCell<Option<ToolchainResult>>,
     pending_root: RefCell<Option<PathBuf>>,
     /// Spawn/resolution failures latch here until the next `attach`, so a
     /// missing pi costs one probe per document — not one per idle pause.
-    pi_unavailable: Cell<bool>,
+    /// The shell footer reads it through `unavailable()`.
+    unavailable: RefCell<Option<CompletionUnavailable>>,
     /// The prompt staged while the subprocess is still starting.
     staged_prompt: RefCell<Option<String>>,
     /// The prompt id whose reply may produce a suggestion; a new request
@@ -87,6 +101,8 @@ pub struct GhostCompletionCoordinator {
     /// can land after the prompt was sent but always before its run
     /// starts, so `message_end` is only honoured while this is set.
     run_started: Cell<bool>,
+    /// The subprocess has answered at least once, so it did start.
+    answered: Cell<bool>,
     /// Debounce generation — bumped on every edit/caret move so stale
     /// timers no-op; the `debounceTask?.cancel()` equivalent.
     generation: Cell<u64>,
@@ -106,13 +122,15 @@ impl GhostCompletionCoordinator {
             context_provider: RefCell::new(Box::new(CompletionContext::default)),
             self_weak: RefCell::new(Weak::new()),
             process: RefCell::new(None),
+            model: RefCell::new(String::new()),
             toolchain_rx: RefCell::new(None),
             pending_root: RefCell::new(None),
-            pi_unavailable: Cell::new(false),
+            unavailable: RefCell::new(None),
             staged_prompt: RefCell::new(None),
             pending_request_id: RefCell::new(None),
             armed: Cell::new(false),
             run_started: Cell::new(false),
+            answered: Cell::new(false),
             generation: Cell::new(0),
             suggestion: RefCell::new(None),
             anchor: Cell::new(0),
@@ -144,7 +162,7 @@ impl GhostCompletionCoordinator {
         self.supersede();
         self.dismiss();
         // A fresh document gets one more chance to find pi.
-        self.pi_unavailable.set(false);
+        *self.unavailable.borrow_mut() = None;
         self.install_hooks();
     }
 
@@ -284,7 +302,8 @@ impl GhostCompletionCoordinator {
     /// the subprocess.
     fn fire(&self) {
         let context = (self.context_provider.borrow())();
-        if !context.enabled || !context.is_tex || !context.editable || self.pi_unavailable.get() {
+        self.follow_model(&context.model);
+        if !context.enabled || !context.is_tex || !context.editable || self.unavailable.borrow().is_some() {
             return;
         }
         let Some(root) = context.project_root.clone() else {
@@ -317,8 +336,24 @@ impl GhostCompletionCoordinator {
         }
     }
 
+    /// A new model setting stops the subprocess so the next request starts
+    /// one with it, and gives a model pi rejected another chance.
+    pub fn follow_model(&self, model: &str) {
+        if *self.model.borrow() == model {
+            return;
+        }
+        *self.model.borrow_mut() = model.to_string();
+        if let Some(process) = self.process.borrow_mut().take() {
+            process.terminate();
+        }
+        self.armed.set(false);
+        self.run_started.set(false);
+        self.pending_request_id.borrow_mut().take();
+        *self.unavailable.borrow_mut() = None;
+    }
+
     /// `prepareAgent`'s lazy counterpart — discovery runs off the UI
-    /// thread; resolution/spawn failures latch `pi_unavailable` silently.
+    /// thread; resolution/spawn failures latch `unavailable`.
     fn start_process(&self, root: &std::path::Path) {
         if self.toolchain_rx.borrow().is_some() {
             return;
@@ -338,6 +373,11 @@ impl GhostCompletionCoordinator {
         });
     }
 
+    /// Why completion stopped for this document, if it did.
+    pub fn unavailable(&self) -> Option<CompletionUnavailable> {
+        self.unavailable.borrow().clone()
+    }
+
     /// `poll_toolchain` — the event-driven completion of `start_process`.
     pub fn poll_toolchain(&self) {
         let rx = self.toolchain_rx.borrow_mut().take();
@@ -351,7 +391,7 @@ impl GhostCompletionCoordinator {
         };
         match executable {
             Some(executable) => self.spawn_with_tools(&executable, &root, &tools),
-            None => self.pi_unavailable.set(true),
+            None => *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Missing),
         }
     }
 
@@ -361,17 +401,11 @@ impl GhostCompletionCoordinator {
         root: &std::path::Path,
         tools: &PiToolchain,
     ) {
-        // The completion session skips `--append-system-prompt`: the
-        // agentic chat supplement is wasted context for a fill-in engine.
-        let arguments = vec![
-            "--mode".to_string(),
-            "rpc".to_string(),
-            "--no-session".to_string(),
-        ];
+        let arguments = completion_arguments(&self.model.borrow());
         let launch = match tools.launch(executable, &arguments) {
             Ok(launch) => launch,
-            Err(_) => {
-                self.pi_unavailable.set(true);
+            Err(error) => {
+                *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Failed(error));
                 return;
             }
         };
@@ -379,10 +413,14 @@ impl GhostCompletionCoordinator {
             crate::agent::AgentCoordinator::child_environment(&launch.0, &tools.environment);
         match PiAgentProcess::start(&launch.0, root, &launch.1, &environment) {
             Ok(process) => {
+                self.answered.set(false);
                 *self.process.borrow_mut() = Some(process);
                 self.send_staged();
             }
-            Err(_) => self.pi_unavailable.set(true),
+            Err(error) => {
+                *self.unavailable.borrow_mut() =
+                    Some(CompletionUnavailable::Failed(error.to_string()))
+            }
         }
     }
 
@@ -431,6 +469,7 @@ impl GhostCompletionCoordinator {
     /// the run's final result, and stale events from a just-aborted run
     /// can never produce a suggestion.
     pub fn handle(&self, event: &PiRPCEvent) {
+        self.answered.set(true);
         match event.event_type.as_str() {
             "response" => {
                 if event.response_command().as_deref() != Some("prompt") {
@@ -621,10 +660,20 @@ impl GhostCompletionCoordinator {
 
     /// `processDidExit` — drop the dead handle so the next `fire` respawns.
     pub fn process_did_exit(&self) {
-        self.process.borrow_mut().take();
+        let stderr = self.process.borrow_mut().take().map(|p| p.stderr_text()).unwrap_or_default();
         self.armed.set(false);
         self.run_started.set(false);
         self.pending_request_id.borrow_mut().take();
+        // A start pi refuses (an unknown model, say) would fail again on
+        // every pause; a process that once answered just respawns.
+        if self.answered.get() {
+            return;
+        }
+        let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let Some(reason) = lines.clone().find(|l| l.contains("Error")).or_else(|| lines.next()) {
+            let reason: String = reason.chars().take(200).collect();
+            *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Failed(reason));
+        }
     }
 
     /// `shutdown` — terminate the subprocess with the workspace and drop
@@ -704,9 +753,119 @@ impl GhostCompletionCoordinator {
     }
 }
 
+/// The completion session skips `--append-system-prompt`: the agentic chat
+/// supplement is wasted context for a fill-in engine.
+fn completion_arguments(model: &str) -> Vec<String> {
+    let mut arguments = vec!["--mode".to_string(), "rpc".to_string(), "--no-session".to_string()];
+    if !model.is_empty() {
+        arguments.extend(["--model".to_string(), model.to_string()]);
+    }
+    arguments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A missing pi or a failed launch is reported, not swallowed; the next
+    /// probe after a resolution failure is skipped until re-attach.
+    #[test]
+    fn unavailable_pi_reports_why() {
+        let coordinator = GhostCompletionCoordinator::new();
+        assert_eq!(coordinator.unavailable(), None);
+        let tools = || PiToolchain {
+            environment: std::collections::HashMap::new(),
+            bun: None,
+            node: None,
+            npm: None,
+        };
+        for (executable, expected) in [
+            (None, CompletionUnavailable::Missing),
+            (
+                Some(PathBuf::from("/nonexistent/pitex-test-pi")),
+                CompletionUnavailable::Failed(String::new()),
+            ),
+        ] {
+            *coordinator.unavailable.borrow_mut() = None;
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((tools(), executable)).unwrap();
+            *coordinator.toolchain_rx.borrow_mut() = Some(rx);
+            *coordinator.pending_root.borrow_mut() = Some(std::env::temp_dir());
+            coordinator.poll_toolchain();
+            match (coordinator.unavailable(), expected) {
+                (Some(CompletionUnavailable::Missing), CompletionUnavailable::Missing) => {}
+                (Some(CompletionUnavailable::Failed(error)), CompletionUnavailable::Failed(_)) => {
+                    assert!(!error.is_empty(), "launch error text is kept")
+                }
+                (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn completion_arguments_add_the_model_only_when_set() {
+        let base = ["--mode", "rpc", "--no-session"];
+        assert_eq!(completion_arguments(""), base);
+        assert_eq!(
+            completion_arguments("anthropic/claude-haiku-5-5"),
+            [&base[..], &["--model", "anthropic/claude-haiku-5-5"]].concat()
+        );
+    }
+
+    /// pi exits at once on a model it does not know; the reason reaches the
+    /// notice, and a new model setting clears it for the next request.
+    #[cfg(unix)]
+    #[test]
+    fn rejected_model_reports_why_until_the_model_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pitex-ghost-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pi = dir.join("pi");
+        std::fs::write(
+            &pi,
+            "#!/bin/sh\necho 'Error: Model \"zzz\" not found. Use --list-models to see available models.' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let coordinator = GhostCompletionCoordinator::new();
+        coordinator.follow_model("zzz");
+        let tools = PiToolchain {
+            environment: std::collections::HashMap::new(),
+            bun: None,
+            node: None,
+            npm: None,
+        };
+        coordinator.spawn_with_tools(&pi, &dir, &tools);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !coordinator.poll_exit() {
+            assert!(std::time::Instant::now() < deadline, "fake pi never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        coordinator.process_did_exit();
+        assert_eq!(
+            coordinator.unavailable(),
+            Some(CompletionUnavailable::Failed(
+                "Error: Model \"zzz\" not found. Use --list-models to see available models.".into()
+            ))
+        );
+        coordinator.follow_model("zzz");
+        assert!(coordinator.unavailable().is_some(), "same model stays off");
+        coordinator.follow_model("haiku");
+        assert_eq!(coordinator.unavailable(), None);
+
+        // A crash after pi answered once is no start failure: it respawns.
+        coordinator.spawn_with_tools(&pi, &dir, &tools);
+        let ack = serde_json::json!({"type": "response", "command": "abort", "success": true});
+        coordinator.handle(&PiRPCEvent::new(ack.as_object().unwrap().clone()).unwrap());
+        while !coordinator.poll_exit() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        coordinator.process_did_exit();
+        assert_eq!(coordinator.unavailable(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn prompt_caps_preserve_unicode_boundaries() {

@@ -106,10 +106,28 @@ private final class SessionTextView: NSTextView {
         interpretKeyEvents([event])
     }
 
+    /// Follow-up edit after an accepted candidate (e.g. `\end{…}` for a
+    /// `\begin{…}` environment): the UTF-16 range to replace, its text and
+    /// the caret's final offset. Nil leaves the completion as inserted.
+    var completionFollowUp: (@MainActor (String, Int) -> (range: NSRange, text: String, caretUTF16Offset: Int)?)?
+
     override func insertCompletion(_ word: String, forPartialWordRange charRange: NSRange,
                                    movement: Int, isFinal flag: Bool) {
-        if isCompleting, flag { completionHandledInput = true }
+        // The first candidate is preselected for Return/Tab, but no candidate
+        // is typed until one is accepted: arrowing through the list (not
+        // final) and typing past the popup (a final `.other` from a key)
+        // leave the prefix as typed; `\in` must not turn into `\include`.
+        guard flag else { return }
+        if isCompleting { completionHandledInput = true }
+        let typedPast = movement == NSTextMovement.other.rawValue && window?.currentEvent?.type == .keyDown
+        guard movement != NSTextMovement.cancel.rawValue, !typedPast else { return }
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
+        guard !hasMarkedText(),
+              let followUp = completionFollowUp?(string, selectedRange().location),
+              shouldChangeText(in: followUp.range, replacementString: followUp.text) else { return }
+        replaceCharacters(in: followUp.range, with: followUp.text)
+        didChangeText()
+        setSelectedRange(NSRange(location: followUp.caretUTF16Offset, length: 0))
     }
 
     override func doCommand(by selector: Selector) {
@@ -287,6 +305,13 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Whether a misspelling mark may cover this UTF-16 range. Nil allows
     /// every mark; the app limits marks to TeX prose through it.
     public var spellingAllowed: (@MainActor (NSRange) -> Bool)?
+
+    /// Runs after the user accepts a candidate, with the live text and
+    /// caret: returns a follow-up edit (range, text, final caret) or nil.
+    /// The app closes `\begin{name}` with `\end{name}` through it.
+    public var completionClosure: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, text: String, caretUTF16Offset: Int)?)? {
+        didSet { sessionTextView.completionFollowUp = completionClosure }
+    }
 
     private let session: any DocumentSessionPort
     private let sessionTextView: SessionTextView
@@ -517,18 +542,17 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         forPartialWordRange charRange: NSRange,
         indexOfSelectedItem index: UnsafeMutablePointer<Int>?
     ) -> [String] {
-        // -1 = no pre-selected item. AppKit's default 0 provisionally
-        // inserts the first candidate's suffix as selected text, which is
-        // what re-typed \in becoming \include was. With nothing selected
-        // the popup is a passive list: typing/Backspace/Esc stay literal
-        // until the user picks a candidate.
+        // The first row starts selected so Return/Tab accept it; the text
+        // view never types a candidate before it is accepted.
         index?.pointee = -1
         let caret = min(
             textView.selectedRange().location + textView.selectedRange().length,
             (textView.string as NSString).length
         )
         guard let completionSource else { return words }
-        return completionSource(textView.string, caret)?.candidates ?? []
+        let candidates = completionSource(textView.string, caret)?.candidates ?? []
+        if !candidates.isEmpty { index?.pointee = 0 }
+        return candidates
     }
 
     /// Shows the native completion popup when the caret sits in a

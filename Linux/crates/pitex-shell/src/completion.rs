@@ -136,9 +136,20 @@ mod provider_imp {
         }
 
         /// Interactive triggers: `\` starts a command prefix, `{` enters a
-        /// group argument, `,` starts the next citation key.
-        fn is_trigger(&self, _iter: &gtk4::TextIter, ch: char) -> bool {
-            matches!(ch, '\\' | '{' | ',')
+        /// group argument, `,` starts the next citation key. Key and path
+        /// characters end GtkSourceView's word and would close the popup,
+        /// so inside a `{` group still open on this line they trigger too.
+        fn is_trigger(&self, iter: &gtk4::TextIter, ch: char) -> bool {
+            match ch {
+                '\\' | '{' | ',' => true,
+                ':' | '/' | '.' | '-' => {
+                    let mut line_start = iter.clone();
+                    line_start.set_line_offset(0);
+                    let line = line_start.text(iter);
+                    line.rfind('{').is_some_and(|open| !line[open..].contains('}'))
+                }
+                _ => false,
+            }
         }
 
         /// Only Return/Tab/Escape keep their defaults — every other key is
@@ -196,6 +207,9 @@ mod provider_imp {
             context: &sourceview5::CompletionContext,
             proposal: &sourceview5::CompletionProposal,
         ) {
+            // The binding lends `context` without a reference, and the edits
+            // below make GtkSourceView drop its own; keep it alive until done.
+            let context = context.clone();
             let Some((mut begin, mut end)) = context.bounds() else { return };
             let Some(buffer) = context.buffer() else { return };
             let Some(proposal) = proposal.downcast_ref::<TexProposal>() else { return };
@@ -206,6 +220,9 @@ mod provider_imp {
             buffer.begin_user_action();
             buffer.delete(&mut begin, &mut end);
             buffer.insert(&mut begin, &text);
+            if proposal.imp().kind.get() == CompletionKind::Environment {
+                close_environment(buffer.upcast_ref(), begin.offset());
+            }
             buffer.end_user_action();
         }
 
@@ -257,10 +274,76 @@ impl TexCompletionProvider {
     /// context to the project-wide candidate list.
     pub fn new(title: &str, candidates: provider_imp::Candidates) -> Self {
         let obj: Self = glib::Object::new();
+        use_default_async_populate(&obj);
+        give_popup_a_minimum_width();
         *obj.imp().candidates.borrow_mut() = Some(candidates);
         *obj.imp().title.borrow_mut() = title.to_string();
         obj
     }
+}
+
+/// GtkSourceView 5 hides every popup row when a new interactive session
+/// replaces the previous one and refills them on a later frame, but presents
+/// the popover first; GDK refuses a zero-width popup, so every popup after
+/// the first stayed hidden. A minimum list width keeps the present valid.
+fn give_popup_a_minimum_width() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(display) = gtk4::gdk::Display::default() else { return };
+    ONCE.call_once(|| {
+        let css = gtk4::CssProvider::new();
+        css.load_from_data("GtkSourceAssistant.completion list { min-width: 12em; }");
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
+}
+
+/// sourceview5 0.8's `populate_async` trampoline creates its task without a
+/// source object, so GtkSourceView's `populate_finish(NULL, …)` fails its
+/// type check and the popup never fills. GtkSourceView's own async pair
+/// wraps the synchronous `populate` in a task owned by the provider; put it
+/// back in this class's interface vtable once.
+/// shortcut: drop when the workspace moves to a sourceview5 whose trampoline passes the provider.
+fn use_default_async_populate(provider: &TexCompletionProvider) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        use glib::translate::IntoGlib;
+        type Interface = sourceview5::ffi::GtkSourceCompletionProviderInterface;
+        let interface_type = sourceview5::ffi::gtk_source_completion_provider_get_type();
+        let class = glib::gobject_ffi::g_type_class_peek(provider.type_().into_glib());
+        let ours = glib::gobject_ffi::g_type_interface_peek(class, interface_type) as *mut Interface;
+        let defaults = glib::gobject_ffi::g_type_default_interface_ref(interface_type) as *const Interface;
+        if ours.is_null() || defaults.is_null() || (*defaults).populate_async.is_none() {
+            return;
+        }
+        (*ours).populate_async = (*defaults).populate_async;
+        (*ours).populate_finish = (*defaults).populate_finish;
+    });
+}
+
+/// After `\begin{name` was completed at `caret_char`, close the group and
+/// add the matching `\end{name}` (shared `environment_closure` rule),
+/// leaving the caret on the empty body line.
+pub fn close_environment(buffer: &gtk4::TextBuffer, caret_char: i32) {
+    let all = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let caret_utf16 = gtk_editor_adapter::char_offset_to_utf16(&all, caret_char.max(0) as usize);
+    let Some(closure) = CompletionContextDetector::environment_closure(&all, caret_utf16) else {
+        return;
+    };
+    let start = gtk_editor_adapter::utf16_offset_to_char_offset(&all, closure.replace_start_utf16);
+    let end = gtk_editor_adapter::utf16_offset_to_char_offset(&all, closure.replace_end_utf16);
+    let mut from = buffer.iter_at_offset(start as i32);
+    let mut to = buffer.iter_at_offset(end as i32);
+    buffer.delete(&mut from, &mut to);
+    buffer.insert(&mut from, &closure.text);
+    let caret = start
+        + gtk_editor_adapter::utf16_offset_to_char_offset(
+            &closure.text,
+            closure.caret_utf16 - closure.replace_start_utf16,
+        );
+    buffer.place_cursor(&buffer.iter_at_offset(caret as i32));
 }
 
 #[cfg(test)]

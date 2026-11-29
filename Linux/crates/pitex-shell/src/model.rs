@@ -804,10 +804,17 @@ pub struct ActivatedDocument {
     pub built_pdf: Option<Vec<u8>>,
 }
 
-/// mtime-keyed per-file `\label` scan — populated off-thread on
-/// open/activate, incrementally maintained by `refresh_project_labels`.
-pub type LabelScanCache =
-    HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<String>)>;
+/// mtime-keyed per-file `\label` and completion-vocabulary scan —
+/// populated off-thread on open/activate, incrementally maintained by
+/// `refresh_project_labels`.
+pub type LabelScanCache = HashMap<
+    PathBuf,
+    (
+        Option<std::time::SystemTime>,
+        Vec<String>,
+        language_core::CompletionVocabulary,
+    ),
+>;
 
 /// Project identity plus file metadata; unchanged bibliographies need no reads.
 type BibliographyCacheKey = (
@@ -1451,11 +1458,19 @@ pub struct WorkspaceModel {
     /// `todoCache` — per-file (mtime | snapshot-revision, items) entries so
     /// a per-keystroke refresh only re-parses the file that changed.
     todo_cache: HashMap<PathBuf, ((u128, u64), Vec<DocumentTodoItem>)>,
-    /// Merged `\label` keys from every project .tex plus the active
-    /// document's unsaved text — feeds `\ref` completion candidates.
+    /// `\ref` completion candidates: the indexed labels of the build
+    /// root's tree, or with the active file indexed alone, those plus the
+    /// lexed labels of every other project .tex.
     pub project_label_keys: BTreeSet<String>,
-    /// Merged `.bib` entry keys — feeds `\cite` completion candidates.
+    /// `\cite` completion candidates: `.bib` entry and `\bibitem` keys.
     pub citation_keys: BTreeSet<String>,
+    /// The last index covered only the active file, not a build root's tree.
+    indexed_alone: bool,
+    /// `\bibitem` keys from the last index.
+    indexed_bibitems: Vec<String>,
+    /// Merged project macros, environments and packages from every project
+    /// .tex plus the active document — feeds command/environment candidates.
+    pub project_vocabulary: language_core::CompletionVocabulary,
     /// Per-file `\label` scan cache keyed on mtime — a structure refresh
     /// re-reads only files that changed since the last scan.
     label_scan_cache: LabelScanCache,
@@ -1602,7 +1617,10 @@ impl WorkspaceModel {
             git_diff_seq: Cell::new(0),
             todo_cache: HashMap::new(),
             project_label_keys: BTreeSet::new(),
+            indexed_alone: true,
+            indexed_bibitems: Vec::new(),
             citation_keys: BTreeSet::new(),
+            project_vocabulary: Default::default(),
             label_scan_cache: HashMap::new(),
             project_resolver: TeXProjectResolver::new(),
             bibliography_cache_key: None,
@@ -2532,6 +2550,7 @@ impl WorkspaceModel {
         self.todo_cache.clear();
         self.project_label_keys.clear();
         self.citation_keys.clear();
+        self.project_vocabulary = Default::default();
         self.label_scan_cache.clear();
         self.bibliography_cache_key = None;
         self.structure_revision += 1;
@@ -2867,6 +2886,7 @@ impl WorkspaceModel {
             .bibliography_items
             .iter()
             .map(|item| item.key.clone())
+            .chain(self.indexed_bibitems.iter().cloned())
             .collect();
         // An open .bib contributes its unsaved buffer keys too — parity
         // with `refreshCompletionKeys` on macOS.
@@ -2896,6 +2916,8 @@ impl WorkspaceModel {
         self.outline_items.clear();
         self.label_items.clear();
         self.static_issues.clear();
+        self.indexed_alone = true;
+        self.indexed_bibitems.clear();
         let Some(active) = self.active_document_url.clone().map(standardize) else { return };
         let (root, files, alone) = match self.build_source_url().map(standardize) {
             Some(target) if dependencies.contains(&active) => (target, dependencies.clone(), false),
@@ -2922,6 +2944,13 @@ impl WorkspaceModel {
             snapshots.push(snapshot);
         }
         let Ok(index) = ProjectLanguageIndex::new(snapshots) else { return };
+        self.indexed_alone = alone;
+        self.indexed_bibitems = index
+            .references()
+            .into_iter()
+            .filter(|(_, r)| r.kind == ReferenceKind::BibliographyEntry)
+            .map(|(_, r)| r.key)
+            .collect();
         let newlines: HashMap<&str, Vec<usize>> = index
             .snapshots
             .iter()
@@ -3414,9 +3443,10 @@ impl WorkspaceModel {
         }
     }
 
-    /// Rebuild the merged `\label` set the completion provider reads.
-    /// Cached per file on mtime — the 120ms-debounced structure refresh
-    /// re-reads only what changed, never the whole project per keystroke.
+    /// Rebuild the `\label` set and vocabulary the completion provider
+    /// reads. Cached per file on mtime — the 120ms-debounced structure
+    /// refresh re-reads only what changed, never the whole project per
+    /// keystroke.
     fn refresh_project_labels(&mut self) {
         let active = self.active_document_url.clone();
         let mut alive = HashSet::new();
@@ -3438,21 +3468,26 @@ impl WorkspaceModel {
             if self
                 .label_scan_cache
                 .get(file)
-                .map(|(cached, _)| *cached != mtime)
+                .map(|(cached, _, _)| *cached != mtime)
                 .unwrap_or(true)
             {
-                let labels = read_text_capped(file)
-                    .map(|text| Self::label_names(&text))
+                let (labels, vocabulary) = read_text_capped(file)
+                    .map(|text| Self::scan_completion_names(&text))
                     .unwrap_or_default();
-                self.label_scan_cache.insert(file.clone(), (mtime, labels));
+                self.label_scan_cache
+                    .insert(file.clone(), (mtime, labels, vocabulary));
             }
         }
         self.label_scan_cache.retain(|file, _| alive.contains(file));
-        let mut keys: BTreeSet<String> = self
-            .label_scan_cache
-            .values()
-            .flat_map(|(_, labels)| labels.iter().cloned())
-            .collect();
+        // The index already holds the active buffer's labels.
+        let mut keys: BTreeSet<String> = self.label_items.iter().map(|l| l.name.clone()).collect();
+        if self.indexed_alone {
+            keys.extend(self.label_scan_cache.values().flat_map(|(_, labels, _)| labels.iter().cloned()));
+        }
+        let mut vocabulary = language_core::CompletionVocabulary::default();
+        for (_, _, file_vocabulary) in self.label_scan_cache.values() {
+            vocabulary.extend(file_vocabulary);
+        }
         let active_is_tex = self
             .active_document_url
             .as_ref()
@@ -3461,10 +3496,11 @@ impl WorkspaceModel {
             .unwrap_or(false);
         if active_is_tex {
             if let Some(text) = self.document_snapshot.as_ref().map(|s| s.text.as_str()) {
-                keys.extend(Self::label_names(text));
+                vocabulary.extend(&language_core::CompletionVocabulary::scan(text));
             }
         }
         self.project_label_keys = keys;
+        self.project_vocabulary = vocabulary;
     }
 
     /// Off-thread `\label` scan of every project .tex — returns the
@@ -3480,25 +3516,26 @@ impl WorkspaceModel {
                 continue;
             }
             let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-            let labels = read_text_capped(file)
-                .map(|text| Self::label_names(&text))
+            let (labels, vocabulary) = read_text_capped(file)
+                .map(|text| Self::scan_completion_names(&text))
                 .unwrap_or_default();
-            cache.insert(file.clone(), (mtime, labels));
+            cache.insert(file.clone(), (mtime, labels, vocabulary));
         }
         cache
     }
 
-    /// `\\label\{([^}]*)\}` — completion keys, comments included.
+    fn scan_completion_names(text: &str) -> (Vec<String>, language_core::CompletionVocabulary) {
+        (
+            Self::label_names(text),
+            language_core::CompletionVocabulary::scan(text),
+        )
+    }
+
+    /// The `\label` keys the lexer sees, so comments and verbatim stay out.
     fn label_names(text: &str) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut rest = text;
-        while let Some(pos) = rest.find("\\label{") {
-            rest = &rest[pos + 7..];
-            if let Some(close) = rest.find('}') {
-                names.push(rest[..close].to_string());
-            }
-        }
-        names
+        LanguageFileSnapshot::new("labels", 0, text, TeXDialect::Latex)
+            .map(|s| s.references.into_iter().filter(|r| r.kind == ReferenceKind::Label).map(|r| r.key).collect())
+            .unwrap_or_default()
     }
 
     /// Completion candidates for a detected context — the data-source
@@ -3508,10 +3545,32 @@ impl WorkspaceModel {
         &self,
         context: &language_core::CompletionContext,
     ) -> Vec<language_core::LanguageCompletion> {
+        use language_core::CompletionContextKind::{BibResource, Bibliography, Graphic, Input};
+        let takes_file = matches!(context.kind, Input | Graphic | Bibliography | BibResource);
+        // shortcut: files outside the build root's directory are left out rather than offered as `../` paths.
+        let base = self
+            .build_source_url()
+            .and_then(|url| url.parent().map(Path::to_path_buf))
+            .or_else(|| self.project_url.clone())
+            .filter(|_| takes_file);
+        // Neither the active document nor the root may include itself.
+        let own = [self.active_document_url.clone(), self.build_source_url()].map(|u| u.map(standardize));
+        let files: Vec<String> = base
+            .map(|base| {
+                self.project_files
+                    .iter()
+                    .filter(|file| !own.contains(&Some(standardize((*file).clone()))))
+                    .filter_map(|file| Self::relative_path(file, &base).ok())
+                    .map(|path| path.raw_value().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         language_core::LanguageIndex::completions(
             context,
             &self.project_label_keys,
             &self.citation_keys,
+            &self.project_vocabulary,
+            &files,
         )
     }
 
