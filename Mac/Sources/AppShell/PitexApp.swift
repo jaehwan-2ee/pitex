@@ -2433,16 +2433,15 @@ final class WorkspaceModel: ObservableObject {
         let rootPrefix = projectURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         func relative(_ id: String) -> String? { id.hasPrefix(rootPrefix) ? String(id.dropFirst(rootPrefix.count)) : nil }
         func url(_ id: String) -> URL { relative(id).map { projectURL.appendingPathComponent($0) } ?? URL(fileURLWithPath: id) }
-        var lineStarts: [String: [Int]] = [:]
+        // UTF-8 offsets of line starts per indexed file, built once.
+        let lineStarts: [String: [Int]] = index.snapshots.mapValues { snapshot in
+            var starts = [0]
+            for (offset, byte) in snapshot.source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
+            return starts
+        }
         // 1-based line and UTF-16 column of a UTF-8 offset in an indexed file.
         func position(_ id: String, _ utf8Offset: Int) -> (line: Int, column: Int) {
-            let source = index.snapshots[id]?.source ?? ""
-            let starts = lineStarts[id] ?? {
-                var starts = [0]
-                for (offset, byte) in source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
-                lineStarts[id] = starts
-                return starts
-            }()
+            guard let source = index.snapshots[id]?.source, let starts = lineStarts[id] else { return (1, 0) }
             var lo = 0, hi = starts.count - 1
             while lo < hi {
                 let mid = (lo + hi + 1) / 2
