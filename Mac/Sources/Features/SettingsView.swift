@@ -163,6 +163,11 @@ final class SettingsStore: ObservableObject {
     @Published var aiAutocompletion: Bool {
         didSet { UserDefaults.standard.set(aiAutocompletion, forKey: "ai.autocompletion") }
     }
+    /// `ai.autocompletionModel` — the pi `--model` pattern for inline
+    /// completion; empty uses pi's default model.
+    @Published var aiAutocompletionModel: String {
+        didSet { UserDefaults.standard.set(aiAutocompletionModel, forKey: "ai.autocompletionModel") }
+    }
     @Published var aiFontSize: Double {
         didSet { UserDefaults.standard.set(aiFontSize, forKey: "ai.fontSize") }
     }
@@ -361,6 +366,7 @@ final class SettingsStore: ObservableObject {
         aiDefaultModel = defaults.string(forKey: "ai.defaultModel") ?? ""
         aiAttachDefault = defaults.object(forKey: "ai.attachDefault") as? Bool ?? true
         aiAutocompletion = defaults.object(forKey: "ai.autocompletion") as? Bool ?? false
+        aiAutocompletionModel = defaults.string(forKey: "ai.autocompletionModel") ?? ""
         aiFontSize = min(max(defaults.object(forKey: "ai.fontSize") as? Double ?? 13, 10), 24)
         agentProvider = Self.agentProviderValue(defaults.string(forKey: "ai.agentProvider"))
         let storedDisabled = defaults.object(forKey: "ai.disabledBackends") == nil
@@ -974,6 +980,11 @@ struct SettingsView: View {
                 }
                 Toggle("settings.ai.attach_default", isOn: $store.aiAttachDefault)
                 Toggle("settings.ai.autocompletion", isOn: aiAutocompletionBinding)
+                TextField(
+                    "settings.ai.autocompletion_model",
+                    text: $store.aiAutocompletionModel,
+                    prompt: Text("settings.ai.autocompletion_model_placeholder"))
+                    .accessibilityIdentifier("pitex.settings.ai.autocompletionModel")
                 LabeledContent("settings.ai.font_size") {
                     HStack {
                         Slider(value: $store.aiFontSize, in: 10...24, step: 1)

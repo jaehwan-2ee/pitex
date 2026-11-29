@@ -1827,6 +1827,7 @@ final class WorkspaceModel: ObservableObject {
         var context = GhostCompletionCoordinator.Context()
         context.projectRoot = projectURL
         context.enabled = settings.aiAutocompletion
+        context.model = settings.aiAutocompletionModel.trimmingCharacters(in: .whitespacesAndNewlines)
         context.isTeX = activeDocumentURL?.pathExtension.lowercased() == "tex"
         context.fileName = documentSnapshot?.path.rawValue
             ?? activeDocumentURL?.lastPathComponent

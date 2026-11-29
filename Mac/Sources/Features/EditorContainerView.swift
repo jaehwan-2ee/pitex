@@ -1026,6 +1026,8 @@ final class GhostCompletionCoordinator {
         var fileName = "document.tex"
         var isTeX = false
         var enabled = false
+        /// The pi `--model` pattern; empty uses pi's default model.
+        var model = ""
     }
 
     var contextProvider: () -> Context = { Context() }
@@ -1049,6 +1051,8 @@ final class GhostCompletionCoordinator {
     private var prepareTask: Task<Void, Never>?
     private var process: PiAgentProcess?
     private var processEpoch = AgentProcessEpoch()
+    /// The model the subprocess is (or will be) started with.
+    private var model = ""
     /// Spawn/resolution failures latch here until the next `attach`, so a
     /// missing pi costs one probe per document — not one per idle pause.
     /// The reason is reported through `onUnavailable` for the footer.
@@ -1129,6 +1133,7 @@ final class GhostCompletionCoordinator {
     /// the subprocess.
     private func fire() {
         let context = contextProvider()
+        followModel(context.model)
         guard context.enabled,
               context.isTeX,
               !piUnavailable,
@@ -1150,6 +1155,21 @@ final class GhostCompletionCoordinator {
         }
     }
 
+    /// A new model setting stops the subprocess so the next request starts
+    /// one with it, and gives a model pi rejected another chance.
+    private func followModel(_ model: String) {
+        guard model != self.model else { return }
+        self.model = model
+        processEpoch.retire()
+        eventTask?.cancel()
+        process?.terminate()
+        process = nil
+        armed = false
+        runStarted = false
+        pendingRequestID = nil
+        unavailableReason = nil
+    }
+
     /// `prepareAgent`'s lazy counterpart: discovery runs off the main
     /// actor; resolution/spawn failures latch `unavailableReason`.
     private func startProcess(root: URL) {
@@ -1165,7 +1185,9 @@ final class GhostCompletionCoordinator {
             }
             do {
                 let launch = try tools.launch(
-                    executable, arguments: ["--mode", "rpc", "--no-session"])
+                    executable,
+                    arguments: ["--mode", "rpc", "--no-session"]
+                        + (model.isEmpty ? [] : ["--model", model]))
                 let agent = PiAgentProcess(
                     executableURL: launch.executable,
                     workingDirectory: root,
@@ -1200,10 +1222,19 @@ final class GhostCompletionCoordinator {
 
     private func processDidExit(_ token: UInt64) {
         guard processEpoch.isCurrent(token) else { return }
+        let lines = (process?.stderrText ?? "")
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         process = nil
         armed = false
         runStarted = false
         pendingRequestID = nil
+        // A start pi refuses (an unknown model, say) would fail again on every pause.
+        if let reason = lines.first(where: { $0.contains("Error") }) ?? lines.first {
+            unavailableReason = String(
+                format: String(localized: "editor.inline_completion_failed"), reason)
+        }
     }
 
     /// abort + new_session + tagged prompt: the abort ends a superseded

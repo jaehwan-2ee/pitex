@@ -760,6 +760,7 @@ impl AppState {
         let mut context = CompletionContext {
             project_root: self.model.project_url.clone(),
             enabled: self.store.ai_autocompletion(),
+            model: self.store.ai_autocompletion_model(),
             is_tex: self
                 .model
                 .active_document_url
@@ -5064,18 +5065,18 @@ impl AppState {
         let completion = self.completion.clone();
         let before = completion.unavailable();
         completion.poll_toolchain();
+        while let Some(event) = completion.poll_event() {
+            completion.handle(&event);
+        }
+        if completion.poll_exit() {
+            completion.process_did_exit();
+        }
         if completion.unavailable() != before {
             UI.with(|ui| {
                 if let Some(notice) = ui.footer_completion_notice.borrow().as_ref() {
                     self.update_completion_notice(notice);
                 }
             });
-        }
-        while let Some(event) = completion.poll_event() {
-            completion.handle(&event);
-        }
-        if completion.poll_exit() {
-            completion.process_did_exit();
         }
     }
 

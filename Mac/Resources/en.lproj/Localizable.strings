@@ -458,6 +458,8 @@
 "settings.ai.location" = "Install location";
 "settings.ai.attach_default" = "Attach the active document to prompts by default";
 "settings.ai.autocompletion" = "Inline autocompletion";
+"settings.ai.autocompletion_model" = "Inline completion model";
+"settings.ai.autocompletion_model_placeholder" = "pi default model (e.g. haiku)";
 "settings.ai.font_size" = "Conversation font size";
 "settings.ai.font_preview" = "This is how your conversation text will look.";
 "settings.ai.setup_providers" = "Set Up Provider / Sign In…";

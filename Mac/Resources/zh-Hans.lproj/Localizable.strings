@@ -458,6 +458,8 @@
 "settings.ai.location" = "安装位置";
 "settings.ai.attach_default" = "默认将活动文档附加到提示";
 "settings.ai.autocompletion" = "内联自动补全";
+"settings.ai.autocompletion_model" = "内联自动补全模型";
+"settings.ai.autocompletion_model_placeholder" = "pi 默认模型（例如 haiku）";
 "settings.ai.font_size" = "对话字体大小";
 "settings.ai.font_preview" = "这是您的对话文本的显示效果。";
 "settings.ai.setup_providers" = "设置提供商 / 登录…";

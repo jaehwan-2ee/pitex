@@ -3135,6 +3135,23 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     agent_group.add(&autocompletion_row);
+    let (completion_model_row, completion_model) =
+        compat::entry_row(&tr(lang, "settings.ai.autocompletion_model"));
+    completion_model.set_placeholder_text(Some(&tr(lang, "settings.ai.autocompletion_model_placeholder")));
+    completion_model.set_text(&state.borrow().store.ai_autocompletion_model());
+    a11y(&completion_model, "pitex.settings.ai.autocompletionModel", "settings.ai.autocompletion_model");
+    {
+        let state = state.clone();
+        completion_model.connect_changed(move |entry| {
+            let model = entry.text().to_string();
+            with_state_mut(&state, move |s| {
+                s.store.set_ai_autocompletion_model(&model);
+                s.completion.follow_model(&s.store.ai_autocompletion_model());
+                s.refresh_footer();
+            });
+        });
+    }
+    agent_group.add(&completion_model_row);
     // `LabeledContent("settings.ai.font_size")` — 10…24pt slider + pt readout
     // + a live preview line, like the Swift settings page.
     let font_row = adw::ActionRow::new();
