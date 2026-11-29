@@ -7,7 +7,7 @@
 use crate::chat_markdown::{self, Block, Inline, LinkTarget};
 use build_core::equation_exact::{ExactEquationEngine, ExactEquationProfile, ExactEquationRenderer, ExactEquationShellEscape};
 use gtk4::prelude::*;
-use gtk4::{gdk, gio, glib};
+use gtk4::{gdk, glib};
 use language_core::equation_preview::ExactEquationDocument;
 use language_core::{DeterministicTeXLexer, LanguageTokenKind, TeXDialect};
 use std::cell::RefCell;
@@ -430,9 +430,8 @@ struct MathKey {
     dark: bool,
 }
 
-// shortcut: the cache and the pdflatex jobs are unbounded (one per distinct
-// formula, all at once); add an LRU cap and a job queue if long math-heavy
-// chats show memory or CPU spikes.
+// shortcut: the cache keeps every distinct formula for the session; add an
+// LRU cap if long math-heavy chats show memory growth.
 #[derive(Default)]
 struct MathCache {
     /// Typeset pictures; `None` = TeX failed or is missing (keep the source).
@@ -443,6 +442,10 @@ struct MathCache {
 
 thread_local! {
     static MATH: RefCell<MathCache> = RefCell::default();
+    /// Two pdflatex jobs at once; the rest queue, so a formula-heavy reply
+    /// neither spikes every core nor starves the shared GIO blocking pool.
+    /// Leaked: dropping the pool at exit would wait for every queued job.
+    static MATH_JOBS: &'static glib::ThreadPool = Box::leak(Box::new(glib::ThreadPool::exclusive(2).expect("math thread pool")));
 }
 
 /// The TeX source in monospace, replaced by the typeset picture when the
@@ -475,7 +478,10 @@ fn math_widget(tex: &str, display: bool, context: &Context) -> gtk4::Widget {
     if start {
         glib::spawn_future_local(async move {
             let job = key.clone();
-            let image = gio::spawn_blocking(move || typeset(&job.tex, job.display, scale, job.dark)).await.ok().flatten();
+            let image = match MATH_JOBS.with(|pool| pool.push_future(move || typeset(&job.tex, job.display, scale, job.dark))) {
+                Ok(image) => image.await.ok().flatten(),
+                Err(_) => None,
+            };
             let texture = image.map(|(pixels, width, height, stride)| crate::pdf::texture_from_pixels(pixels.into(), width, height, stride));
             let waiters = MATH.with(|cache| {
                 let mut cache = cache.borrow_mut();
@@ -575,6 +581,77 @@ mod tests {
         let markup = latex_markup("\\section{A} % note <x>", TeXDialect::Latex, &theme);
         assert!(markup.starts_with("<span foreground=\"#112233\">\\section</span>"), "{markup}");
         assert!(markup.contains("<span foreground=\"#445566\">% note &lt;x&gt;</span>"), "{markup}");
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_queued_math() {
+        if std::env::var_os("PITEX_MATH_EXIT_PROBE").is_some() {
+            for _ in 0..4 {
+                MATH_JOBS.with(|pool| pool.push(|| std::thread::sleep(std::time::Duration::from_secs(5)))).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::process::exit(0);
+        }
+        let started = std::time::Instant::now();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chat_view::tests::quitting_does_not_wait_for_queued_math", "--test-threads=1"])
+            .env("PITEX_MATH_EXIT_PROBE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Draining the queue two at a time takes 10 s.
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    /// pdflatex processes this test process started (directly or below).
+    fn own_pdflatex_jobs() -> usize {
+        let parent = |pid: u32| -> Option<u32> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+        };
+        let me = std::process::id();
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "pdflatex"))
+            .filter(|&pid| std::iter::successors(parent(pid), |&p| if p > 1 { parent(p) } else { None }).any(|p| p == me))
+            .count()
+    }
+
+    fn pictures(widget: &gtk4::Widget) -> usize {
+        let mut count = usize::from(widget.is::<gtk4::Picture>());
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            count += pictures(&c);
+            child = c.next_sibling();
+        }
+        count
+    }
+
+    #[test]
+    #[ignore = "needs pdflatex and a display"]
+    fn math_jobs_run_at_most_two_at_once() {
+        gtk4::init().unwrap();
+        let formulas = 12;
+        let text: String = (1..=formulas).map(|i| format!("$x_{{{i}}}$ ")).collect();
+        let view = markdown_view(&text, false, 13.0, None, &ChatTheme::default());
+        let context = glib::MainContext::default();
+        let started = std::time::Instant::now();
+        let mut peak = 0;
+        while started.elapsed() < std::time::Duration::from_secs(120) {
+            while context.iteration(false) {}
+            peak = peak.max(own_pdflatex_jobs());
+            if MATH.with(|cache| cache.borrow().waiting.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let shown = pictures(&view);
+        eprintln!("math: formulas={formulas} peak_pdflatex={peak} pictures={shown} elapsed_ms={}", started.elapsed().as_millis());
+        assert_eq!(shown, formulas, "every formula is typeset");
+        assert!(peak <= 2, "at most two pdflatex jobs at once, saw {peak}");
     }
 
     #[test]

@@ -1050,6 +1050,7 @@ dependencies = [
  "document-session-core",
  "editor-feature",
  "flate2",
+ "gio",
  "git-core",
  "gtk-editor-adapter",
  "gtk4",

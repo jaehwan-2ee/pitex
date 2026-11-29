@@ -2295,18 +2295,35 @@ final class AgentMathRenderer: ObservableObject {
     }
 
     static let shared = AgentMathRenderer()
-    // shortcut: one cached picture and one pdflatex job per distinct formula,
-    // unbounded and all at once; add an LRU cap and a queue if math-heavy chats spike.
+    // shortcut: one cached picture per distinct formula for the session; add
+    // an LRU cap if math-heavy chats show memory growth.
     @Published private var images: [Key: Rendered] = [:]
     private var started: Set<Key> = []
+    /// Two pdflatex jobs at once; the rest wait here, so a formula-heavy
+    /// reply does not start one job per formula at the same moment.
+    private var queue: [Key] = []
+    private var running = 0
 
     func image(_ tex: String, display: Bool, fontSize: Double) -> Rendered? {
         let key = Key(tex: tex, display: display, points: fontSize)
         if let rendered = images[key] { return rendered }
         if started.insert(key).inserted {
-            Task { await render(key) }
+            queue.append(key)
+            startQueued()
         }
         return nil
+    }
+
+    private func startQueued() {
+        while running < 2, !queue.isEmpty {
+            let key = queue.removeFirst()
+            running += 1
+            Task {
+                await render(key)
+                running -= 1
+                startQueued()
+            }
+        }
     }
 
     private func render(_ key: Key) async {

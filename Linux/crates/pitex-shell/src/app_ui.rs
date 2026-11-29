@@ -472,6 +472,38 @@ fn pdf_render_key(hash: u64, page: usize, scale: f64) -> u64 {
     if key == 0 { 1 } else { key }
 }
 
+/// Battery saver / power-saver profile, read on each edit (cheap: a cached
+/// D-Bus property on Unix, one syscall on Windows). Off when unknown.
+#[cfg(unix)]
+fn low_power_probe() -> std::rc::Rc<dyn Fn() -> bool> {
+    let monitor = gio::PowerProfileMonitor::get_default();
+    std::rc::Rc::new(move || monitor.is_power_saver_enabled())
+}
+
+#[cfg(windows)]
+fn low_power_probe() -> std::rc::Rc<dyn Fn() -> bool> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    std::rc::Rc::new(|| {
+        let mut status = SystemPowerStatus::default();
+        // SystemStatusFlag 1: battery saver is on.
+        let read = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+        read && status.system_status_flag == 1
+    })
+}
+
 impl AppState {
     fn new(store: SettingsStore, tx: Sender<WorkspaceMessage>, app_version: String) -> Self {
         let mut model = WorkspaceModel::new();
@@ -479,6 +511,7 @@ impl AppState {
         model.set_live_clock(std::rc::Rc::new(|| {
             (glib::monotonic_time().max(0) as u64) / 1_000
         }));
+        model.set_low_power_probe(low_power_probe());
         model.load_recents(&store);
         let appearance = AppearanceSettings::new(store.prefs());
         let language = resolve_language(appearance.language);

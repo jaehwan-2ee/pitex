@@ -561,15 +561,27 @@ extension WorkspaceModel {
                   (snapshot.path.rawValue as NSString).pathExtension.lowercased()
               ) else { return }
         noteEmbeddedPreviewEdit()
+        // Power state can change between edits; the next deadline uses it.
+        liveScheduler.setDelay(liveCompileDelayMs)
         performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
+    }
+
+    /// Low Power Mode or serious thermal pressure: previews back off.
+    var isLowPower: Bool {
+        let info = ProcessInfo.processInfo
+        return info.isLowPowerModeEnabled || [.serious, .critical].contains(info.thermalState)
+    }
+
+    private var liveCompileDelayMs: UInt64 {
+        LiveCompileScheduler.effectiveDelayMs(
+            configured: UInt64(clamping: settings.liveCompileDelayMilliseconds), lowPower: isLowPower)
     }
 
     /// Settings/toolbar → scheduler: compiler previews run on this Mac,
     /// including against an SSH project's local mirror.
     /// Toggle-off cancels live work through the normal request path.
     func syncLiveScheduler() {
-        let configured = UInt64(clamping: settings.liveCompileDelayMilliseconds)
-        liveScheduler.setDelay(configured)
+        liveScheduler.setDelay(liveCompileDelayMs)
         // The embedded editing preview replaces the compiler live path for
         // projects; manual builds keep using requestManual().
         let enabled = settings.liveCompileEnabled && !embeddedPreviewEnabled

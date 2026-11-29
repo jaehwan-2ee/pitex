@@ -560,6 +560,9 @@ jobs:
       - name: Fast and exact equation popovers on GTK 4.6
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview equation_preview::tests::renderer_page_contract -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Chat math typesets two formulas at a time on GTK 4.6
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview chat_view::tests::math_jobs_run_at_most_two_at_once -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Unsaved editor changes through the real embedded preview on GTK 4.6
         env:
           PITEX_PREVIEW_HELPER: ${{ github.workspace }}/Linux/target/preview-engine/bin/pitex-preview
