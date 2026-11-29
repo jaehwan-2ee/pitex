@@ -70,9 +70,10 @@ final class EditorMacAdapterTypingCostTests: XCTestCase {
         XCTAssertTrue(EditorMacAdapter.sameText(sessionText, adapter.textView.string), "typing diverged from the session")
         // The old adapter transcoded the whole bridged buffer and copied two
         // UTF-16 arrays per keystroke: about 16x TextKit's insert on this
-        // 2 MB file (now under 2x).
+        // 2 MB file (now under 2x on an M4, 4.4x on a hosted macOS runner).
+        // 8x still fails the old path with room for a slow, shared VM.
         print("{\"operation\":\"adapter keystroke in a 2 MB document\",\"textkit_ms\":\(textKit),\"adapter_ms\":\(typed)}")
-        XCTAssertLessThan(typed, textKit * 4, "a keystroke cost \(typed) ms; TextKit's own insert costs \(textKit) ms")
+        XCTAssertLessThan(typed, textKit * 8, "a keystroke cost \(typed) ms; TextKit's own insert costs \(textKit) ms")
     }
 
     @MainActor
