@@ -3687,6 +3687,9 @@ impl AgentCoordinator {
                 self.turn_started.get_or_insert_with(std::time::Instant::now);
             }
             "agent_end" => {
+                if let Some(file) = session_file(&event.object) {
+                    self.session_file = Some(file);
+                }
                 self.note_turn_duration();
                 if let Some(process) = &self.process {
                     self.send_to(process, &PiRPCCommand::GetSessionStats);
@@ -7026,6 +7029,24 @@ mod session_history_tests {
         assert!(!agent.pending_retry);
         assert_eq!(agent.status_message, None);
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_restart_after_the_first_claude_turn_reopens_the_file_its_end_named() {
+        let dir = std::env::temp_dir().join(format!("pitex-retry-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude-first.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let mut agent = queue_agent(false);
+        agent.set_agent_provider("claude");
+        agent.submit("hello", Vec::new(), false);
+        // Claude Code names its session after the prompt reply went out.
+        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {}})));
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end", "outcome": "completed", "sessionFile": file})));
+        agent.restart();
+        assert_eq!(agent.pending_resume.as_deref(), Some(file.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -249,6 +249,8 @@ test("fork_session copies the first turns into a new Claude session and switches
     const sessionFile = (reply("get_state").data as Json).sessionFile as string;
     assert.match(sessionFile, /claude-.*\.jsonl$/);
     assert.equal((reply("prompt").data as Json).sessionFile, sessionFile);
+    // The first prompt's reply precedes Claude's session id; the turn's end names the file.
+    assert.equal(collected.events.find((event) => event.type === "agent_end")?.sessionFile, sessionFile);
     const original = readFileSync(join(dir, (await import("node:fs")).readdirSync(dir).find((name) => name.startsWith("claude-") && name.endsWith(".jsonl"))!), "utf8");
 
     // The host shows a third prompt the bridge never saw (a crash restart): no cut at all.

@@ -1875,6 +1875,7 @@ final class AgentCoordinator: ObservableObject {
             isRunning = true
             if turnStarted == nil { turnStarted = Date() }
         case "agent_end":
+            if let file = event.string("sessionFile") { sessionFile = file }
             noteTurnDuration()
             isRunning = false
             finalizeEntries()

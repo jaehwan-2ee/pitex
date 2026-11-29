@@ -684,7 +684,8 @@ export class ClaudeAdapter implements CliAdapter {
     if (stats) this.stats = stats;
     if (events.some((event) => event.type === "agent_end")) this.running = false;
     if (!this.host) return;
-    for (const event of events) this.host.emit(event);
+    // A first prompt's reply precedes the session id, so the turn's end names the reopenable file.
+    for (const event of events) this.host.emit(event.type === "agent_end" ? { ...event, ...this.resumableFile() } : event);
   }
 
   /** `steer` and a prompt during a turn both go into the live streaming-input query at once. */
