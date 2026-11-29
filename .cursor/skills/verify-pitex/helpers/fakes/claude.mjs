@@ -9,6 +9,11 @@ import { recordLine, recordNote, recordSpawn } from "./record.mjs";
 recordSpawn();
 
 const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  // FAKE_VERSION=2.1.117 drives the "update Claude Code" path.
+  process.stdout.write(`${process.env.FAKE_VERSION ?? "2.1.332"} (Claude Code)\n`);
+  process.exit(0);
+}
 if (args[0] === "auth" && args[1] === "status") {
   const loggedIn = process.env.FAKE_AUTH !== "signed-out";
   process.stdout.write(`${JSON.stringify({ loggedIn })}\n`);

@@ -9,8 +9,26 @@
 //
 // SDK 0.3.312: permissionMode is always passed (an omitted mode can start
 // in "auto"). It is "default" unless the user picked acceptEdits or plan for
-// this conversation (CLAUDE_MODES); bypassPermissions is never offered. settingSources [] is
-// the SDK's isolation mode so filesystem settings cannot pre-approve tools.
+// this conversation (CLAUDE_MODES); bypassPermissions is never offered.
+//
+// Chat sessions load what Claude Code loads for the user: settingSources
+// ["user"] brings the user's CLAUDE.md, settings, MCP servers and skills.
+// The opened folder's CLAUDE.md and .claude/CLAUDE.md come in through add-dir
+// of the cwd with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. That loader
+// skips the folder's CLAUDE.local.md and every parent folder's memory files
+// (measured on CLI 2.1.332), so ancestorMemory() appends them as Claude Code
+// would. Parents are not added as add-dirs, because an add-dir also widens the
+// folders Claude's tools may touch. A CLI before 2.1.118 has no
+// --managed-settings: it runs isolated and the chat says to update it. Project and local settings
+// stay unloaded: a repo's .claude/settings.json can set env (an API base URL
+// that would receive the user's login token), hooks and helper commands.
+// managedSettings makes only managed allow rules and hooks count, so no user
+// or plugin allow rule or settings hook can approve a tool past canUseTool;
+// pitex's own SDK hook (shellHook) still runs. Pitex's bundled LaTeX skills
+// load as a local plugin (the PitexAgent folder) with no MCP discovery. No
+// skills or allowedTools are passed, so the Skill tool still asks.
+// The catalog probe only lists models and keeps the SDK's isolation mode
+// (settingSources [], strict empty MCP config), so it starts no MCP server.
 // interrupt() and the session AbortController require streaming input.
 // Resume passes the session id to options.resume.
 //
@@ -28,9 +46,10 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, existsSync, constants as fsConstants, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, existsSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { promptImages, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import {
@@ -82,13 +101,84 @@ export const CLAUDE_SIGNED_OUT =
   "Claude Code is not logged in. Run `claude auth login` in a terminal, then try again.";
 
 const SDK_URL = new URL("./vendor/claude-agent-sdk/sdk.mjs", import.meta.url);
+/** The PitexAgent folder (bridge/ and skills/): a Claude Code plugin whose skills are pitex's bundled ones. */
+const PITEX_AGENT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+/** The first CLI with --managed-settings (2.1.117 lacks it; checked in both npm builds' binaries). */
+export const CLAUDE_MANAGED_SETTINGS_VERSION = [2, 1, 118] as const;
+export const CLAUDE_TOO_OLD =
+  "This Claude Code is older than 2.1.118, so Pitex runs it without your CLAUDE.md, MCP servers and skills to keep its approval cards in charge. Please update Claude Code (`claude update`) to load them.";
+
+/** True when `claude --version` output names CLAUDE_MANAGED_SETTINGS_VERSION or later. */
+export function claudeLoadsUserConfig(versionText: string | null): boolean {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(versionText ?? "");
+  if (!match) return false;
+  const found = match.slice(1, 4).map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    if (found[i] !== CLAUDE_MANAGED_SETTINGS_VERSION[i]) return found[i] > CLAUDE_MANAGED_SETTINGS_VERSION[i];
+  }
+  return true;
+}
+
+/**
+ * The memory files Claude Code reads from the opened folder's parents and its CLAUDE.local.md,
+ * which the add-dir loader skips; pitex appends them because loading the project and local
+ * setting sources would also load a repo's settings env (an API base URL that receives the
+ * login token). Farthest folder first, `@path` imports (not in code) after each file, depth 5.
+ * An import is read only when it resolves (symlinks too) inside the folder of the memory file
+ * that started it, and only a regular file, at most 256 KB: a repo's CLAUDE.md cannot pull
+ * ~/.ssh or a credentials file into the prompt, nor hang the bridge on a device or FIFO.
+ */
+export function ancestorMemory(cwd: string, home: string): string {
+  const userMemory = resolve(home, ".claude", "CLAUDE.md");
+  const seen = new Set<string>([resolve(cwd, "CLAUDE.md"), resolve(cwd, ".claude", "CLAUDE.md"), userMemory]);
+  const parts: string[] = [];
+  const add = (path: string, depth: number, root: string) => {
+    const full = resolve(path);
+    if (seen.has(full) || depth > 5) return;
+    let text: string;
+    try {
+      const inside = relative(realpathSync(root), realpathSync(full));
+      if (inside.startsWith("..") || isAbsolute(inside)) return;
+      text = readRegularFile(full, 256 * 1024);
+    } catch {
+      return;
+    }
+    seen.add(full);
+    const kind = basename(full) === "CLAUDE.local.md" ? "user's private project instructions, not checked in" : "project instructions, checked into the codebase";
+    parts.push(`Contents of ${full} (${kind}):\n\n${text.trim()}`);
+    const prose = text.replace(/```[\s\S]*?(```|$)/g, "").replace(/`[^`\n]*`/g, "");
+    for (const [, target] of prose.matchAll(/(?:^|\s)@([^\s]+)/g)) {
+      const expanded = target.startsWith("~/") ? join(home, target.slice(2)) : target;
+      add(isAbsolute(expanded) ? expanded : join(dirname(full), expanded), depth + 1, root);
+    }
+  };
+  const folders: string[] = [];
+  for (let dir = resolve(cwd); dirname(dir) !== dir; dir = dirname(dir)) folders.unshift(dir);
+  for (const dir of folders) {
+    for (const name of ["CLAUDE.md", join(".claude", "CLAUDE.md"), "CLAUDE.local.md"]) add(join(dir, name), 0, dir);
+  }
+  return parts.join("\n\n");
+}
+
+/** Up to `limit` bytes of a regular file; throws for anything else (a FIFO or device never blocks the bridge). */
+function readRegularFile(path: string, limit: number): string {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+    const buffer = Buffer.alloc(limit);
+    return buffer.toString("utf8", 0, readSync(fd, buffer, 0, limit, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export interface ClaudeQueryOptions {
   cwd: string;
   pathToClaudeCodeExecutable: string;
   permissionMode: string;
   includePartialMessages: boolean;
-  settingSources: [];
+  settingSources: [] | ["user"];
   canUseTool: (
     toolName: string,
     input: Record<string, unknown>,
@@ -100,8 +190,13 @@ export interface ClaudeQueryOptions {
   systemPrompt: { type: "preset"; preset: "claude_code"; append?: string };
   resume?: string;
   stderr: (data: string) => void;
-  strictMcpConfig: boolean;
-  mcpServers: Record<string, never>;
+  /** Catalog probe only: no MCP server starts. Chat omits both so the CLI loads the user's servers. */
+  strictMcpConfig?: true;
+  mcpServers?: Record<string, never>;
+  managedSettings?: { allowManagedPermissionRulesOnly: true; allowManagedHooksOnly: true };
+  /** The cwd, so Claude Code loads its CLAUDE.md and .claude/CLAUDE.md, not CLAUDE.local.md or parents' (with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD). */
+  additionalDirectories?: string[];
+  plugins?: { type: "local"; path: string; skipMcpDiscovery: true }[];
   persistSession: boolean;
   env: Record<string, string>;
   hooks: { PreToolUse: { matcher: string; hooks: (() => Promise<Json>)[] }[] };
@@ -129,7 +224,7 @@ export interface ClaudeQueryHandle extends AsyncIterable<unknown> {
   setPermissionMode?(mode: string): Promise<void>;
   applyFlagSettings?(settings: Record<string, unknown>): Promise<void>;
   supportedModels(): Promise<SdkModelInfo[]>;
-  /** The slash commands this CLI offers; with `settingSources: []` only Claude Code's built-in ones. */
+  /** The slash commands this CLI offers: built-in ones, the user's, and the bundled skills. */
   supportedCommands?(): Promise<SdkSlashCommand[]>;
   /** Restores the checkpointed files to their state at that user message (`dryRun` only lists them). */
   rewindFiles?(userMessageId: string, options?: { dryRun?: boolean }): Promise<unknown>;
@@ -203,6 +298,8 @@ export interface ClaudeAdapterDeps {
     cwd: string,
     env: NodeJS.ProcessEnv
   ) => Promise<{ stdout: string; code: number | null }>;
+  /** `claude --version` output, or null when it cannot be read. */
+  version?: (binary: string, cwd: string, env: NodeJS.ProcessEnv) => Promise<string | null>;
 }
 
 interface PendingApproval {
@@ -318,6 +415,26 @@ export function defaultAuthStatus(
   });
 }
 
+async function defaultVersion(binary: string, cwd: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawn(binary, ["--version"], { cwd, env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+    let stdout = "";
+    const timer = setTimeout(() => child.kill(), 15000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (stdout.length < 256) stdout += chunk;
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 ? stdout : null);
+    });
+  });
+}
+
 async function defaultQuery(): Promise<ClaudeQueryFn> {
   const sdk = (await import(SDK_URL.href)) as { query: ClaudeQueryFn };
   return (args) => sdk.query(args);
@@ -420,6 +537,10 @@ export class ClaudeAdapter implements CliAdapter {
   private pending = new Map<string, PendingApproval>();
   /** `auth_status` can arrive before the host's first command. */
   private signedOutPending = false;
+  /** False below CLAUDE_MANAGED_SETTINGS_VERSION: the chat then runs isolated like the catalog probe. */
+  private loadsUserConfig = false;
+  private tooOldPending = false;
+  private home = "";
   private running = false;
   /** A model-list probe must not write a Claude session for the project. */
   private catalogProbe = false;
@@ -443,6 +564,12 @@ export class ClaudeAdapter implements CliAdapter {
       if (!this.binary) throw new Error(CLAUDE_MISSING);
       const status = await (this.deps.authStatus ?? defaultAuthStatus)(this.binary, this.cwd, this.childEnv);
       if (!parseClaudeAuthStatus(status.stdout, status.code)) throw new Error(CLAUDE_SIGNED_OUT);
+      if (!this.catalogProbe) {
+        this.home = options.env.HOME ?? options.env.USERPROFILE ?? homedir();
+        const version = await (this.deps.version ?? defaultVersion)(this.binary, this.cwd, this.childEnv);
+        this.loadsUserConfig = claudeLoadsUserConfig(version);
+        this.tooOldPending = !this.loadsUserConfig;
+      }
       await this.openQuery(null);
       this.unavailableReason = null;
       await this.importSessions();
@@ -592,30 +719,42 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private buildOptions(binary: string, resumeId: string | null, controller: AbortController): ClaudeQueryOptions {
+    // The catalog probe, and a CLI without --managed-settings, load no settings, MCP servers or memory.
+    const isolated = this.catalogProbe || !this.loadsUserConfig;
+    const append = [this.developerInstructions, isolated ? "" : ancestorMemory(this.cwd, this.home)].filter(Boolean).join("\n\n");
     const options: ClaudeQueryOptions = {
       cwd: this.cwd,
       pathToClaudeCodeExecutable: binary,
       permissionMode: this.mode,
       includePartialMessages: true,
-      settingSources: [],
+      settingSources: isolated ? [] : ["user"],
       canUseTool: (toolName, input, toolOptions) => this.onCanUseTool(toolName, input, toolOptions),
       abortController: controller,
       systemPrompt: {
         type: "preset",
         preset: "claude_code",
-        ...(this.developerInstructions ? { append: this.developerInstructions } : {}),
+        ...(append ? { append } : {}),
       },
       stderr: () => {
         // CLI diagnostics stay off the pi event stream.
       },
-      strictMcpConfig: true,
-      mcpServers: {},
       persistSession: !this.catalogProbe,
       env: this.childEnv,
       enableFileCheckpointing: !this.catalogProbe,
       // Every shell tool the CLI has (PowerShell is an opt-in preview on Windows).
       hooks: { PreToolUse: [{ matcher: "Bash|PowerShell|Monitor", hooks: [async () => this.shellHook()] }] },
     };
+    if (isolated) {
+      options.strictMcpConfig = true;
+      options.mcpServers = {};
+    } else {
+      options.managedSettings = { allowManagedPermissionRulesOnly: true, allowManagedHooksOnly: true };
+      options.additionalDirectories = [this.cwd];
+      options.env = { ...this.childEnv, CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: "1" };
+      if (existsSync(join(PITEX_AGENT_ROOT, "skills"))) {
+        options.plugins = [{ type: "local", path: PITEX_AGENT_ROOT, skipMcpDiscovery: true }];
+      }
+    }
     if (this.modelId) options.model = this.modelId;
     if (this.effort) options.effort = this.effort;
     if (resumeId) options.resume = resumeId;
@@ -1184,6 +1323,10 @@ export class ClaudeAdapter implements CliAdapter {
   }
 
   private deliverSignedOut(): void {
+    if (this.tooOldPending && this.host) {
+      this.tooOldPending = false;
+      this.host.emit({ type: "extension_ui_request", id: randomUUID(), method: "notify", message: CLAUDE_TOO_OLD });
+    }
     if (!this.signedOutPending || !this.host) return;
     this.signedOutPending = false;
     this.host.emit({ type: "extension_error", error: CLAUDE_SIGNED_OUT });

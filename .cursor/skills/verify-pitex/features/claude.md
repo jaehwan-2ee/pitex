@@ -24,6 +24,10 @@ The parent environment contains probe values for `ANTHROPIC_API_KEY`, `ANTHROPIC
 
 The window command is `gtk --provider claude`.
 
+## What a chat loads
+
+User settings, `~/.claude/CLAUDE.md`, the user's MCP servers and skills, and Pitex's bundled skills (a local plugin). Of the opened folder Claude Code loads `CLAUDE.md` and `.claude/CLAUDE.md`; the bridge appends the rest that Claude Code itself loads: `CLAUDE.local.md` and the `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` of every parent folder, farthest first, with their `@imports`. Project or local `.claude/settings*.json` stay off. A Claude Code older than 2.1.118 has no `--managed-settings`, so the bridge runs it isolated (no settings, MCP servers or memory) and the chat shows an "update Claude Code" notice: `FAKE_VERSION=2.1.117 ... gtk --provider claude` shows it in `03-assistant.png`. The fakes cannot show the memory files. A proof needs the real `claude`, the real `HOME` for its login, and a project folder whose `CLAUDE.md` holds a codeword.
+
 ## Gotchas
 
 Claude Code runs a built-in set of read-only Bash commands, including `echo`, without an approval row. The fake does that when the prompt contains `READONLY`, and the result text is `pitex-ok`. A prompt that contains `TOUCH` asks before `touch pitex-ok` and does not finish until the decision. A file write takes the same approval path in the adapter.

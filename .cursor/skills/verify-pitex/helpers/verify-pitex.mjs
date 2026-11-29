@@ -555,6 +555,8 @@ function driveGtk(provider) {
     PITEX_GTK_THEME: process.env.PITEX_GTK_THEME || "",
     // PITEX_*_X / PITEX_*_Y override a measured click point (gtk-drive.py).
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^PITEX_[A-Z]+_[XY]$/.test(key))),
+    // FAKE_VERSION=2.1.117 makes the Claude fake an old CLI (the "update Claude Code" notice).
+    ...(process.env.FAKE_VERSION ? { FAKE_VERSION: process.env.FAKE_VERSION } : {}),
     DISPLAY: process.env.DISPLAY || "",
     PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
   };

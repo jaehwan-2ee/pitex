@@ -3,9 +3,9 @@
 // Run via: node --test Mac/Resources/PitexAgent/bridge/test.ts
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -303,7 +303,9 @@ test("claude adapter sources do not reference credential files", () => {
   assert.match(adapter, /private mode = "default";/);
   assert.match(adapter, /permissionMode: this\.mode,/);
   assert.deepEqual(CLAUDE_MODES.map((mode) => mode.id), ["default", "acceptEdits", "plan"]);
-  assert.match(adapter, /settingSources: \[\]/);
+  // Project and local settings stay unloaded: a repo's .claude/settings.json can set env, hooks and helpers.
+  // [^\n]* spans the whole line, so ["user", "project"] after a comma or a ternary still fails.
+  assert.equal(/settingSources:[^\n]*"(project|local)"/.test(adapter), false);
 });
 
 test("claude child env drops API-key and billing overrides", () => {
@@ -509,11 +511,102 @@ test("a catalog probe does not persist a claude session", async () => {
       sessionDir: dir,
       env: { PATH: "", HOME: dir, CLAUDE_PATH: binary, PITEX_CATALOG_PROBE: "1" },
     });
-    assert.equal(opened[0].options.persistSession, false);
-    assert.equal(opened[0].options.cwd, dir);
+    const probe = opened[0].options;
+    assert.equal(probe.persistSession, false);
+    assert.equal(probe.cwd, dir);
+    // Listing models must not load settings, spawn MCP servers, or read any CLAUDE.md.
+    assert.deepEqual(probe.settingSources, []);
+    assert.equal(probe.strictMcpConfig, true);
+    assert.deepEqual(probe.mcpServers, {});
+    assert.equal("plugins" in probe, false);
+    assert.equal("additionalDirectories" in probe, false);
+    assert.equal("managedSettings" in probe, false);
+    assert.equal(Object.hasOwn(probe.env, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"), false);
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a Claude Code older than 2.1.118 runs isolated and says to update it", async () => {
+  for (const reported of ["2.1.117 (Claude Code)", "not a version", null]) {
+    const dir = mkdtempSync(join(tmpdir(), "pitex-claude-old-"));
+    const binary = join(dir, "claude");
+    writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const opened: Opened[] = [];
+    const adapter = new ClaudeAdapter({
+      query: scriptedQuery(opened, "script"),
+      authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+      version: async () => reported,
+    });
+    const collected = collect();
+    try {
+      await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+      assert.equal(adapter.unavailableReason, null, "the chat still works");
+      const options = opened[0].options;
+      // --managed-settings is unknown before 2.1.118: without it user allow rules could pass canUseTool.
+      assert.deepEqual(options.settingSources, []);
+      assert.equal(options.strictMcpConfig, true);
+      assert.deepEqual(options.mcpServers, {});
+      assert.equal("managedSettings" in options, false);
+      assert.equal("plugins" in options, false);
+      assert.equal("additionalDirectories" in options, false);
+      await adapter.handleCommand({ type: "get_state", id: "s" }, collected.host);
+      await adapter.handleCommand({ type: "get_state", id: "s2" }, collected.host);
+      const notices = collected.events.filter((event) => event.type === "extension_ui_request" && event.method === "notify");
+      assert.equal(notices.length, 1, `${reported}: one notice`);
+      assert.match(String(notices[0].message), /older than 2\.1\.118[\s\S]*update Claude Code/);
+    } finally {
+      await adapter.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("parent folders' CLAUDE.md and CLAUDE.local.md load the way Claude Code loads them", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pitex-claude-memory-"));
+  const home = join(root, "home");
+  const parent = join(home, "papers");
+  const project = join(parent, "thesis");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  mkdirSync(join(parent, ".claude"), { recursive: true });
+  mkdirSync(join(project, "notes"), { recursive: true });
+  writeFileSync(join(home, "CLAUDE.md"), "HOMEWORD");
+  writeFileSync(join(home, ".claude", "CLAUDE.md"), "USERWORD");
+  writeFileSync(join(parent, ".claude", "CLAUDE.md"), "PARDOT");
+  // A repo's memory file must not pull files from outside its folder into the prompt.
+  writeFileSync(join(home, "secret.txt"), "SECRETWORD");
+  symlinkSync(join(home, "secret.txt"), join(parent, "linked.md"));
+  writeFileSync(join(parent, "CLAUDE.local.md"), "PARLOCAL @~/secret.txt @../secret.txt @linked.md @/etc/hostname @pipe @/dev/zero");
+  // A FIFO with no writer would block a plain read forever.
+  if (process.platform !== "win32") spawnSync("mkfifo", [join(parent, "pipe")]);
+  writeFileSync(join(project, "CLAUDE.md"), "ROOTWORD");
+  writeFileSync(join(project, "CLAUDE.local.md"), "PROJLOCAL see @notes/style.md and `@notes/ignored.md`\n```\n@notes/fenced.md\n```\n");
+  writeFileSync(join(project, "notes", "style.md"), "IMPORTWORD @../CLAUDE.local.md");
+  writeFileSync(join(project, "notes", "ignored.md"), "SPANWORD");
+  writeFileSync(join(project, "notes", "fenced.md"), "FENCEWORD");
+  const binary = join(root, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "script"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+    version: async () => "2.1.332 (Claude Code)",
+  });
+  try {
+    await adapter.start({ cwd: project, sessionDir: root, developerInstructions: "Be brief", env: { PATH: "", HOME: home, CLAUDE_PATH: binary } });
+    const append = String(opened[0].options.systemPrompt.append);
+    assert.ok(append.startsWith("Be brief\n\n"), append);
+    const order = ["HOMEWORD", "PARDOT", "PARLOCAL", "PROJLOCAL", "IMPORTWORD"].map((word) => append.indexOf(word));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `farthest first, imports after: ${append}`);
+    assert.match(append, new RegExp(`Contents of ${join(parent, "CLAUDE.local.md").replace(/[\\.]/g, "\\$&")} \\(user's private project instructions, not checked in\\)`));
+    // Claude Code loads these itself: the user's own CLAUDE.md and the opened folder's CLAUDE.md.
+    for (const word of ["USERWORD", "ROOTWORD", "SPANWORD", "FENCEWORD", "SECRETWORD"]) assert.equal(append.includes(word), false, word);
+    for (const outside of ["/etc/hostname", "/dev/zero", "pipe", "secret.txt", "linked.md"]) assert.equal(append.includes(`Contents of ${outside.startsWith("/") ? outside : join(outside === "secret.txt" ? home : parent, outside)}`), false, `${outside} is not read`);
+    assert.equal(append.split("PROJLOCAL").length, 2, "an import cycle reads each file once");
+  } finally {
+    await adapter.stop();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -536,6 +629,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
         code: 0,
       };
     },
+    version: async () => "2.1.332 (Claude Code)",
   });
   const collected = collect();
   try {
@@ -559,16 +653,27 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     await waitUntil(() => opened[0]?.query.modesSet.includes("default") === true, "permission mode reset");
     const first = opened[0].options;
     assert.equal(first.permissionMode, "default");
-    assert.deepEqual(first.settingSources, []);
+    // User CLAUDE.md, MCP servers and skills load as in Claude Code; project settings do not.
+    assert.deepEqual(first.settingSources, ["user"]);
+    assert.deepEqual(first.managedSettings, { allowManagedPermissionRulesOnly: true, allowManagedHooksOnly: true });
     assert.equal(first.cwd, dir);
     assert.equal(first.pathToClaudeCodeExecutable, binary);
     assert.equal(first.resume, undefined);
-    assert.equal(first.strictMcpConfig, true);
-    assert.deepEqual(first.mcpServers, {});
+    assert.equal("strictMcpConfig" in first, false);
+    assert.equal("mcpServers" in first, false);
+    // The project's CLAUDE.md comes in through Claude Code's own add-dir loader.
+    assert.deepEqual(first.additionalDirectories, [dir]);
+    assert.equal(first.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD, "1");
+    // The bundled LaTeX skills load as a plugin with no MCP discovery.
+    assert.equal(first.plugins?.length, 1);
+    assert.equal(first.plugins?.[0].type, "local");
+    assert.equal(first.plugins?.[0].skipMcpDiscovery, true);
+    assert.ok(existsSync(join(first.plugins?.[0].path ?? "", "skills", "latex-compile", "SKILL.md")));
     assert.equal(first.persistSession, true);
     assert.equal(first.includePartialMessages, true);
     assert.equal(first.systemPrompt.preset, "claude_code");
-    assert.equal(first.systemPrompt.append, "Be brief");
+    // Any CLAUDE.md in the temp folder's parents follows the developer instructions.
+    assert.match(String(first.systemPrompt.append), /^Be brief(\n\nContents of [\s\S]*)?$/);
     assert.equal(first.env.PITEX_TEST, "1");
     assert.equal(first.env.HOME, dir);
     assert.equal(Object.hasOwn(first.env, "ANTHROPIC_API_KEY"), false);
@@ -576,7 +681,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(Object.hasOwn(first.env, "CLAUDE_CODE_OAUTH_TOKEN"), false);
     assert.equal(Object.hasOwn(first.env, "ANTHROPIC_BASE_URL"), false);
     assert.equal("allowedTools" in first, false);
-    assert.equal("additionalDirectories" in first, false);
+    assert.equal("skills" in first, false);
 
     await adapter.handleCommand({ type: "get_available_models", id: "models" }, collected.host);
     const models = (response(collected.responses, "get_available_models").data as { models: { id: string; provider: string }[] }).models;
@@ -635,7 +740,8 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(response(collected.responses, "switch_session").success, true);
     assert.equal(opened[1].options.resume, "sess-1");
     assert.equal(opened[1].options.permissionMode, "default");
-    assert.deepEqual(opened[1].options.settingSources, []);
+    assert.deepEqual(opened[1].options.settingSources, ["user"]);
+    assert.deepEqual(opened[1].options.additionalDirectories, [dir]);
     assert.equal(opened[1].options.cwd, dir);
     assert.equal(opened[1].options.pathToClaudeCodeExecutable, binary);
     assert.equal(opened[1].options.model, "claude-opus-4-7");
@@ -650,7 +756,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(response(collected.responses, "new_session").success, true);
     assert.equal(opened[2].options.resume, undefined);
     assert.equal(opened[2].options.permissionMode, "default");
-    assert.deepEqual(opened[2].options.settingSources, []);
+    assert.deepEqual(opened[2].options.settingSources, ["user"]);
     assert.equal(opened[2].options.cwd, dir);
 
     const blob = JSON.stringify({ events: collected.events, responses: collected.responses, permissions: opened.map((item) => item.query.permissions) });
