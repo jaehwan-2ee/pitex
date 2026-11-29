@@ -289,6 +289,18 @@ fn hash_and_listing_parsers_drop_unsafe_entries() {
         })
     );
     assert_eq!(RemoteDirectoryListing::parse("not a path\n"), None);
+    let (now, stats) = remote_scripts::parse_stats(
+        "1700000000\n12 1699999000 1699999001 77 ./main.tex\n9 1699999990 1699999995 78 ./fig/a b.pdf\n0 1 1 5 /dev/null\n1 2 3 4 ./../escape.tex\nstat: cannot stat\n",
+    );
+    assert_eq!(now, Some(1700000000));
+    let expected: HashMap<String, (String, i64)> = [
+        ("main.tex".to_string(), ("12 1699999000 1699999001 77".to_string(), 1699999001)),
+        ("fig/a b.pdf".to_string(), ("9 1699999990 1699999995 78".to_string(), 1699999995)),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(stats, expected);
+    assert_eq!(remote_scripts::parse_stats("1 2 3 4 ./x\n").0, None, "no clock line");
     assert!(RemoteSyncRules::is_safe_relative_path("a/b.tex"));
     for path in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a/\u{1}b"] {
         assert!(!RemoteSyncRules::is_safe_relative_path(path), "{path}");
@@ -349,7 +361,8 @@ fn pull_plan_never_overwrites_local_edits() {
 #[test]
 fn remote_scripts_are_valid_single_line_sh() {
     for script in [
-        remote_scripts::hash_tree(),
+        remote_scripts::stat_tree(),
+        remote_scripts::hash_paths(),
         remote_scripts::probe(),
         remote_scripts::commit_upload(),
         remote_scripts::tar_out(),
@@ -374,7 +387,8 @@ fn remote_scripts_match_golden_fixtures() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../Fixtures/expected/remote-scripts");
     for (name, script) in [
-        ("hashTree.sh", remote_scripts::hash_tree()),
+        ("statTree.sh", remote_scripts::stat_tree()),
+        ("hashPaths.sh", remote_scripts::hash_paths()),
         ("probe.sh", remote_scripts::probe()),
         ("commitUpload.sh", remote_scripts::commit_upload()),
         ("tarOut.sh", remote_scripts::tar_out()),
@@ -700,6 +714,193 @@ fn pull_keeps_mirror_edit_that_preserves_size_and_mtime() {
     assert_eq!(read(&mirror.root().join("edited.tex")).as_deref(), Some("mine"));
     assert_eq!(read(&mirror.root().join("removed.tex")).as_deref(), Some("mine"));
     assert_eq!(report.conflicts, ["edited.tex", "removed.tex"]);
+}
+
+/// A local-shell "ssh" whose `sha256sum` appends every file it is given to
+/// `<directory>/hashed` and whose every invocation appends to
+/// `<directory>/spawned`: what a pull read on the device, and how often.
+#[cfg(unix)]
+fn hash_logging_client(directory: &TempDir) -> SshClient {
+    let shims = directory.join("shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    let quote = |path: &Path| SshClient::quote(path.to_str().unwrap());
+    write_test_executable(&shims.join("sha256sum"), &format!(
+        "#!/bin/sh\nfor f do printf '%s\\n' \"$f\" >> {log}; done\nexec /usr/bin/sha256sum \"$@\"\n",
+        log = quote(&directory.join("hashed")),
+    ), 0o700);
+    let executable = directory.join("ssh-logging");
+    write_test_executable(&executable, &format!(
+        "#!/bin/sh\nfor argument do command=$argument; done\necho >> {spawned}\nPATH={shims}:$PATH exec /bin/sh -c \"$command\"\n",
+        spawned = quote(&directory.join("spawned")),
+        shims = quote(&shims),
+    ), 0o700);
+    let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    client
+}
+
+/// Files `pull` handed to the device's hasher since the last call, and
+/// clears the log.
+#[cfg(unix)]
+fn take_hashed(directory: &TempDir) -> Vec<String> {
+    let log = directory.join("hashed");
+    let mut files: Vec<String> = read(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim_start_matches("./").to_string())
+        .collect();
+    let _ = std::fs::remove_file(&log);
+    files.sort();
+    files
+}
+
+/// An idle pull reads no file on the device again: unchanged files keep
+/// their hash from the last pull. An edit that keeps the size and restores
+/// the modification time still moves the ctime, so it is hashed and taken.
+#[cfg(unix)]
+#[test]
+fn pull_rehashes_only_changed_remote_files() {
+    let directory = TempDir::new("stat-cache");
+    let remote = directory.join("remote");
+    let names: Vec<String> = (0..20).map(|i| format!("sec{i:02}.tex")).collect();
+    for name in &names {
+        write(&remote.join(name), "base");
+    }
+    let client = hash_logging_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    // Past the racy window: a file changed within the last seconds is
+    // never trusted by its stat.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(sync.pull().unwrap().downloaded.len(), 20);
+    assert_eq!(take_hashed(&directory), names);
+    assert!(sync.pull().unwrap().downloaded.is_empty());
+    assert_eq!(take_hashed(&directory), Vec::<String>::new(), "an idle pull rehashed files");
+    let edited = remote.join("sec07.tex");
+    let modified = std::fs::metadata(&edited).unwrap().modified().unwrap();
+    write(&edited, "edit");
+    std::fs::File::options().write(true).open(&edited).unwrap().set_modified(modified).unwrap();
+    let report = sync.pull().unwrap();
+    assert_eq!(take_hashed(&directory), ["sec07.tex"]);
+    assert_eq!(report.downloaded, ["sec07.tex"]);
+    assert_eq!(read(&mirror.root().join("sec07.tex")).as_deref(), Some("edit"));
+}
+
+/// A device name that is not UTF-8 comes back lossy and cannot be hashed
+/// by that name: the pull still takes every other file, on every pull.
+#[cfg(target_os = "linux")]
+#[test]
+fn pull_survives_a_device_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = TempDir::new("stat-latin1");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    std::fs::write(remote.join(std::ffi::OsStr::from_bytes(b"caf\xe9.tex")), "latin1").unwrap();
+    let client = hash_logging_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    assert_eq!(sync.pull().unwrap().downloaded, ["main.tex"]);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("base"));
+    assert!(sync.pull().unwrap().downloaded.is_empty());
+}
+
+/// A listed file deleted before the hashing session reaches it is only
+/// missing from the hashes: the files that are still there hash.
+#[cfg(unix)]
+#[test]
+fn hash_paths_skips_a_file_deleted_since_the_listing() {
+    let directory = TempDir::new("hash-vanished");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let client = hash_logging_client(&directory);
+    let result = client
+        .run_checked(
+            &remote_scripts::hash_paths(),
+            &[remote.to_str().unwrap().to_string()],
+            Some(b"./.main.tex.swp\n./main.tex\n"),
+            None,
+        )
+        .unwrap();
+    let hashes = remote_scripts::parse_hashes(&result.stdout_text());
+    assert_eq!(hashes.keys().collect::<Vec<_>>(), ["main.tex"]);
+}
+
+/// A file changed within the device's last seconds can still change again
+/// in the same timestamp tick: its stat is not trusted on the next pull.
+#[cfg(unix)]
+#[test]
+fn pull_does_not_trust_a_racy_stat() {
+    let directory = TempDir::new("stat-racy");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let client = hash_logging_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+    sync.pull().unwrap();
+    take_hashed(&directory);
+    sync.pull().unwrap();
+    assert_eq!(take_hashed(&directory), ["main.tex"]);
+}
+
+/// `cargo test --release -p remote-core --test remote_core pull_perf_large_tree -- --ignored --nocapture`:
+/// times an idle pull over a 300-file, ~900 MiB device tree.
+#[cfg(unix)]
+#[test]
+#[ignore]
+fn pull_perf_large_tree() {
+    use std::time::Instant;
+    let directory = TempDir::new("stat-perf");
+    let remote = directory.join("remote");
+    let figure: Vec<u8> = (0..30u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    for i in 0..30 {
+        std::fs::create_dir_all(remote.join("fig")).unwrap();
+        let mut bytes = figure.clone();
+        bytes[0] = i as u8;
+        std::fs::write(remote.join(format!("fig/plot{i:02}.pdf")), bytes).unwrap();
+    }
+    for i in 0..270 {
+        write(&remote.join(format!("tex/sec{i:03}.tex")), &format!("\\section{{{i}}}\n").repeat(200));
+    }
+    let client = hash_logging_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror, client, None);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    sync.pull().unwrap();
+    take_hashed(&directory);
+    for run in 0..5 {
+        let _ = std::fs::remove_file(directory.join("spawned"));
+        let started = Instant::now();
+        sync.pull().unwrap();
+        let elapsed = started.elapsed();
+        let hashed = take_hashed(&directory);
+        let bytes: u64 = hashed
+            .iter()
+            .map(|path| std::fs::metadata(remote.join(path)).unwrap().len())
+            .sum();
+        let spawned = read(&directory.join("spawned")).unwrap_or_default().lines().count();
+        println!(
+            "idle pull {run}: {:.1} ms, {} files / {bytes} bytes hashed, {spawned} ssh spawns",
+            elapsed.as_secs_f64() * 1000.0,
+            hashed.len()
+        );
+    }
 }
 
 /// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right

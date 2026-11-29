@@ -126,6 +126,14 @@ final class RemoteCoreTests: XCTestCase {
         let listing = RemoteDirectoryListing.parse("/home/me\nD/papers\nF/notes.md\nD/Archive\n")
         XCTAssertEqual(listing, RemoteDirectoryListing(path: "/home/me", folders: ["Archive", "papers"], files: ["notes.md"]))
         XCTAssertNil(RemoteDirectoryListing.parse("not a path\n"))
+        let (now, stats) = RemoteScripts.parseStats(
+            "1700000000\n12 1699999000 1699999001 77 ./main.tex\n9 1699999990 1699999995 78 ./fig/a b.pdf\n"
+                + "0 1 1 5 /dev/null\n1 2 3 4 ./../escape.tex\nstat: cannot stat\n")
+        XCTAssertEqual(now, 1_700_000_000)
+        XCTAssertEqual(stats.mapValues { "\($0.key)|\($0.newest)" },
+                       ["main.tex": "12 1699999000 1699999001 77|1699999001",
+                        "fig/a b.pdf": "9 1699999990 1699999995 78|1699999995"])
+        XCTAssertNil(RemoteScripts.parseStats("1 2 3 4 ./x\n").now, "no clock line")
         XCTAssertTrue(RemoteSyncRules.isSafeRelativePath("a/b.tex"))
         for path in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a/\u{1}b"] {
             XCTAssertFalse(RemoteSyncRules.isSafeRelativePath(path), path)
@@ -148,7 +156,7 @@ final class RemoteCoreTests: XCTestCase {
     }
 
     func testRemoteScriptsAreValidSingleLineSh() throws {
-        for script in [RemoteScripts.hashTree, RemoteScripts.probe, RemoteScripts.commitUpload,
+        for script in [RemoteScripts.statTree, RemoteScripts.hashPaths, RemoteScripts.probe, RemoteScripts.commitUpload,
                        RemoteScripts.tarOut, RemoteScripts.listDirectory, RemoteScripts.loginExec,
                        RemoteScripts.makeDirectories] {
             XCTAssertFalse(script.contains("\n"), "csh login shells need single-line scripts")
@@ -172,7 +180,8 @@ final class RemoteCoreTests: XCTestCase {
             .deletingLastPathComponent()
         let fixtures = root.appendingPathComponent("Fixtures/expected/remote-scripts")
         for (name, script) in [
-            ("hashTree.sh", RemoteScripts.hashTree),
+            ("statTree.sh", RemoteScripts.statTree),
+            ("hashPaths.sh", RemoteScripts.hashPaths),
             ("probe.sh", RemoteScripts.probe),
             ("commitUpload.sh", RemoteScripts.commitUpload),
             ("tarOut.sh", RemoteScripts.tarOut),
@@ -396,6 +405,98 @@ final class RemoteCoreTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
         return SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
                          sshExecutable: executable, controlDirectory: nil)
+    }
+
+    /// A local-shell "ssh" whose `sha256sum` appends every file it is given
+    /// to `<directory>/hashed`: what a pull read on the device.
+    private func hashLoggingClient(in directory: URL) throws -> SSHClient {
+        let manager = FileManager.default
+        let shims = directory.appendingPathComponent("shims")
+        try manager.createDirectory(at: shims, withIntermediateDirectories: true)
+        let log = SSHClient.quote(directory.appendingPathComponent("hashed").path)
+        // macOS has only shasum; Linux CI images have sha256sum.
+        let real = manager.isExecutableFile(atPath: "/usr/bin/sha256sum") ? "/usr/bin/sha256sum" : "/usr/bin/shasum -a 256"
+        try "#!/bin/sh\nfor f do printf '%s\\n' \"$f\" >> \(log); done\nexec \(real) \"$@\"\n"
+            .write(to: shims.appendingPathComponent("sha256sum"), atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shims.appendingPathComponent("sha256sum").path)
+        let executable = directory.appendingPathComponent("ssh-logging")
+        try "#!/bin/sh\nfor argument do command=$argument; done\nPATH=\(SSHClient.quote(shims.path)):$PATH exec /bin/sh -c \"$command\"\n"
+            .write(to: executable, atomically: true, encoding: .utf8)
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        return SSHClient(connection: SSHConnection(name: "fixture", destination: "fixture"),
+                         sshExecutable: executable, controlDirectory: nil)
+    }
+
+    /// Files a pull handed to the device's hasher since the last call; clears the log.
+    private func takeHashed(in directory: URL) -> [String] {
+        let log = directory.appendingPathComponent("hashed")
+        defer { try? FileManager.default.removeItem(at: log) }
+        let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        return text.split(separator: "\n").map { $0.hasPrefix("./") ? String($0.dropFirst(2)) : String($0) }.sorted()
+    }
+
+    /// An idle pull reads no file on the device again: unchanged files keep
+    /// their hash from the last pull. An edit that keeps the size and
+    /// restores the modification time still moves the ctime, so it is
+    /// hashed and taken.
+    func testPullRehashesOnlyChangedRemoteFiles() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-stat-cache-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let names = (0..<20).map { String(format: "sec%02d.tex", $0) }
+        for name in names {
+            try "base".write(to: remote.appendingPathComponent(name), atomically: false, encoding: .utf8)
+        }
+        let client = try hashLoggingClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        let sync = RemoteSync(mirror: mirror, client: client)
+        // Past the racy window: a file changed within the last seconds is
+        // never trusted by its stat.
+        try await Task.sleep(for: .seconds(3))
+        var report = try await sync.pull()
+        XCTAssertEqual(report.downloaded.count, 20)
+        XCTAssertEqual(takeHashed(in: directory), names)
+        report = try await sync.pull()
+        XCTAssertEqual(report.downloaded, [])
+        XCTAssertEqual(takeHashed(in: directory), [], "an idle pull rehashed files")
+        let edited = remote.appendingPathComponent("sec07.tex")
+        var info = stat()
+        XCTAssertEqual(lstat(edited.path, &info), 0)
+        try "edit".write(to: edited, atomically: false, encoding: .utf8)
+        #if canImport(Darwin)
+        var times = [info.st_atimespec, info.st_mtimespec]
+        #else
+        var times = [info.st_atim, info.st_mtim]
+        #endif
+        XCTAssertEqual(utimensat(AT_FDCWD, edited.path, &times, 0), 0)
+        report = try await sync.pull()
+        XCTAssertEqual(takeHashed(in: directory), ["sec07.tex"])
+        XCTAssertEqual(report.downloaded, ["sec07.tex"])
+        XCTAssertEqual(try String(contentsOf: mirror.root.appendingPathComponent("sec07.tex"), encoding: .utf8), "edit")
+    }
+
+    /// A file changed within the device's last seconds can still change
+    /// again in the same timestamp tick: its stat is not trusted next pull.
+    func testPullDoesNotTrustARacyStat() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-stat-racy-\(UUID().uuidString)")
+        let remote = directory.appendingPathComponent("remote")
+        try manager.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        try "base".write(to: remote.appendingPathComponent("main.tex"), atomically: false, encoding: .utf8)
+        let client = try hashLoggingClient(in: directory)
+        let mirror = try RemoteMirror.prepare(
+            for: RemoteProject(connection: client.connection, remoteRoot: remote.path),
+            store: directory.appendingPathComponent("store"))
+        let sync = RemoteSync(mirror: mirror, client: client)
+        try await sync.pull()
+        _ = takeHashed(in: directory)
+        try await sync.pull()
+        XCTAssertEqual(takeHashed(in: directory), ["main.tex"])
     }
 
     /// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right
