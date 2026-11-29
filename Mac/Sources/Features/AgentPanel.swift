@@ -18,6 +18,7 @@ struct AgentPanel: View {
     @ObservedObject private var subscriptionUsage = SubscriptionUsageStore.shared
     @State private var draft = ""
     /// The composer's caret, so an `@` mention can sit anywhere in the draft.
+    /// Code that replaces `draft` resets this to nil (end of draft), so it never indexes an old string.
     @State private var draftSelection: TextSelection?
     /// The highlighted row of the `/` or `@` list.
     @State private var completionIndex = 0
@@ -137,6 +138,7 @@ struct AgentPanel: View {
         .onChange(of: coordinator.pendingComposerInsertion) { _, insertion in
             if let insertion {
                 draft += insertion
+                draftSelection = nil
                 coordinator.pendingComposerInsertion = nil
             }
         }
@@ -144,6 +146,7 @@ struct AgentPanel: View {
             // A forked or rewound prompt, or a quoted chat, replaces the draft.
             if let replacement {
                 draft = replacement
+                draftSelection = nil
                 coordinator.composerReplacement = nil
                 composerFocused = true
             }
@@ -426,6 +429,7 @@ struct AgentPanel: View {
             ForEach(Array(slashMatches.enumerated()), id: \.element.id) { index, command in
                 Button {
                     draft = "/\(command.name) "
+                    draftSelection = nil
                 } label: {
                     HStack(spacing: 6) {
                         Text(verbatim: "/\(command.name)")
@@ -526,6 +530,7 @@ struct AgentPanel: View {
         let commands = slashMatches
         if !commands.isEmpty {
             draft = "/\(commands[min(completionIndex, commands.count - 1)].name) "
+            draftSelection = nil
             return .handled
         }
         let paths = mentionMatches
@@ -583,6 +588,7 @@ struct AgentPanel: View {
                         if let taken = coordinator.takeQueued(item.id) {
                             let rest = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                             draft = rest.isEmpty ? taken.text : taken.text + "\n" + draft
+                            draftSelection = nil
                             composerFocused = true
                         }
                     }
@@ -792,6 +798,7 @@ struct AgentPanel: View {
         guard canSend else { return }
         coordinator.send(prompt: draft, now: now)
         draft = ""
+        draftSelection = nil
         // Sending follows the transcript again.
         scrollPin.jump()
     }
