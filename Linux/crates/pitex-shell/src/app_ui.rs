@@ -3923,6 +3923,10 @@ impl AppState {
             self.begin_remote_save(queued);
         } else if let Some(action) = action {
             UI.with(|ui| ui.window.borrow().as_ref().map(|w| w.set_sensitive(true)));
+            // The SSH pane polls only every 32 s; the upload just moved its status.
+            if matches!(action, RemoteSaveAction::Save | RemoteSaveAction::Build) {
+                self.refresh_git();
+            }
             match action {
                 RemoteSaveAction::Build => {
                     self.pending_remote_save = Some(RemoteSaveAction::Build);
@@ -10496,22 +10500,19 @@ mod remote_save_lifecycle_tests {
         finished.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Measurement harness, same private sshd variables as above: opens an
-    /// SSH Git project with the Git pane showing and idles for 64 s between
-    /// `/bin/true GITPOLL_START` and `GITPOLL_END` execs, so
-    /// `strace -f -e trace=execve` can count the ssh calls the timer makes.
-    /// PITEX_GIT_POLL_SHOT saves a root-window screenshot at the end.
-    #[test]
-    #[ignore = "requires an isolated GTK display and private localhost SSH fixture"]
-    fn ssh_git_pane_idle_poll() {
+    /// Same private sshd variables as above: a fresh GTK window with an SSH
+    /// project on a clean `main` checkout plus an untracked `notes.tex`,
+    /// the Git pane showing and its first read applied. ControlMaster is
+    /// off, so every ssh call is its own connection, as on Windows.
+    fn open_ssh_git_project(name: &str) -> (Rc<RefCell<AppState>>, PathBuf, PathBuf) {
         let connection = remote_core::SshConnection::new(
-            "git-poll-test",
+            name,
             std::env::var("PITEX_TEST_SSH_DESTINATION").expect("private SSH fixture destination"),
             None,
             std::env::var("PITEX_TEST_SSH_PORT").ok().and_then(|v| v.parse().ok()),
             std::env::var("PITEX_TEST_SSH_KEY").ok(),
         );
-        let root = std::env::temp_dir().join(format!("pitex-ssh-git-poll-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("pitex-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         for (name, directory) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"),
@@ -10537,21 +10538,20 @@ mod remote_save_lifecycle_tests {
             &remote_core::RemoteMirror::default_store(),
         ).unwrap();
         let mut client = remote_core::SshClient::new(connection);
-        // No ControlMaster: every call is its own connection, as on Windows.
         client.control_directory = None;
         client.extra_arguments.extend(["-o".into(), format!("UserKnownHostsFile={}",
             std::env::var("PITEX_TEST_SSH_KNOWN_HOSTS").expect("private fixture known hosts"))]);
         remote_core::RemoteSync::install(mirror.clone(), client, Some(Arc::new(crate::remote::SharedGate)));
 
         adw::init().unwrap();
-        let app = adw::Application::builder().application_id("app.pitex.SshGitPollTest").build();
+        let app = adw::Application::builder().application_id(format!("app.pitex.{}", name.replace('-', ""))).build();
         app.register(None::<&gio::Cancellable>).unwrap();
-        build_window(&app, "ssh-git-poll-test");
+        build_window(&app, name);
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
         state.borrow_mut().open_selected(mirror.root());
         drive_until("SSH project opened", || {
             let st = state.borrow();
-            matches!(st.model.phase, WorkspacePhase::Ready) && st.model.remote.is_some()
+            matches!(st.model.phase, WorkspacePhase::Ready) && st.model.remote.is_some() && st.editor.is_some()
         });
         {
             let mut s = state.borrow_mut();
@@ -10563,6 +10563,36 @@ mod remote_save_lifecycle_tests {
         drive_until("Git pane read the device repository", || {
             state.borrow().model.git_status.as_ref().is_some_and(|status| status.branch == "main")
         });
+        (state, root, mirror.root())
+    }
+
+    /// The pane polls an SSH project only every 32 s, so a manual Save must
+    /// refresh it once the upload lands, as the Mac app does.
+    #[test]
+    #[ignore = "requires an isolated GTK display and private localhost SSH fixture"]
+    fn ssh_save_refreshes_the_git_pane() {
+        let (state, root, mirror) = open_ssh_git_project("ssh-git-save-test");
+        let main_changed = || state.borrow().model.git_status.as_ref()
+            .is_some_and(|status| status.unstaged.iter().any(|change| change.path == "main.tex"));
+        assert!(!main_changed(), "main.tex starts clean");
+        edit(&state, "% saved over SSH\n");
+        save();
+        drive_until("Save uploaded main.tex", || state.borrow().pending_remote_save.is_none()
+            && read(root.join("device/main.tex")) == read(mirror.join("main.tex")));
+        // Well inside the 32 s poll: only a Save-driven refresh can land here.
+        drive_until("Git pane shows the saved edit", main_changed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Measurement harness: opens an SSH Git project with the Git pane
+    /// showing and idles for 64 s between
+    /// `/bin/true GITPOLL_START` and `GITPOLL_END` execs, so
+    /// `strace -f -e trace=execve` can count the ssh calls the timer makes.
+    /// PITEX_GIT_POLL_SHOT saves a root-window screenshot at the end.
+    #[test]
+    #[ignore = "requires an isolated GTK display and private localhost SSH fixture"]
+    fn ssh_git_pane_idle_poll() {
+        let (state, root, _) = open_ssh_git_project("ssh-git-poll-test");
         drive_for(Duration::from_secs(2));
         let mark = |label: &str| { std::process::Command::new("/bin/true").arg(label).status().unwrap(); };
         mark("GITPOLL_START");
