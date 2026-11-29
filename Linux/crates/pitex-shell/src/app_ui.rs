@@ -8441,12 +8441,12 @@ fn build_symbols_popover(state: &Rc<RefCell<AppState>>) -> gtk4::Popover {
                 let state = state.clone();
                 button.connect_clicked(move |button| {
                     popover.popdown();
-                    let inserted = state
-                        .try_borrow_mut()
-                        .is_ok_and(|mut s| s.insert_at_cursor_action(command));
-                    if !inserted {
-                        button.clipboard().set_text(command);
-                    }
+                    let clipboard = button.clipboard();
+                    with_state_mut(&state, move |s| {
+                        if !s.insert_at_cursor_action(command) {
+                            clipboard.set_text(command);
+                        }
+                    });
                 });
                 // `insert(-1)` appends — `FlowBox::append` needs gtk4 v4_6,
                 // absent from the Ubuntu 22.04 no-default-features build.
