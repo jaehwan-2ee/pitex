@@ -9712,7 +9712,9 @@ impl AppState {
             return;
         };
         if let Some(tx) = self.tx.clone() {
-            self.model.activate_document_at_line(url, hit.line, hit.column, tx);
+            // `jump_to` counts characters; the match column is UTF-16.
+            let column = gtk_editor_adapter::utf16_offset_to_char_offset(&hit.preview, hit.column);
+            self.model.activate_document_at_line(url, hit.line, column, tx);
         }
         self.drain_side_effects();
     }
