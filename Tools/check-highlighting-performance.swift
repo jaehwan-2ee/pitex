@@ -242,6 +242,7 @@ import AppKit
 @MainActor final class EditorMacAdapter {
     let textView = NSTextView()
     var onTextDidChange: (() -> Void)?
+    var spellingAllowed: (@MainActor (NSRange) -> Bool)?
 }
 enum AppearanceColorRole { case bodyText, commands, comments, braces, environments, math, lineNumbers }
 @MainActor final class AppearanceSettings {
@@ -382,7 +383,8 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
 
 do {
     let corePath = "Packages/TexCore/Sources/LanguageCore/LanguageCore.swift"
-    let core = try read(corePath)
+    // SyntaxHighlighting limits spelling to ProseText ranges.
+    let core = try read(corePath) + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/ProseText.swift")) + "\n"
     let oldCore = try read("Fixtures/baselines/v1.4.2/\(corePath).txt")
     let oldLexer = try slice(oldCore, from: "public enum DeterministicTeXLexer", to: "public enum OutlineKind")
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")

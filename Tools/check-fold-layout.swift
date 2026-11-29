@@ -420,7 +420,9 @@ do {
     try temporary("pitex-fold-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")
-        try write(stripImports(core) + analysis + current + prior + editorText + host, to: source)
+        // The editor analysis reads ProseText ranges for spelling.
+        let prose = stripImports(try read("Packages/TexCore/Sources/LanguageCore/ProseText.swift"))
+        try write(stripImports(core) + "\n" + prose + "\n" + analysis + current + prior + editorText + host, to: source)
         try run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", source.path, "-o", executable.path])
         try run([executable.path, repoPath + "/Fixtures/projects/large/main.tex"], timeout: 180)
     }
