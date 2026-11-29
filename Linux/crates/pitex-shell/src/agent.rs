@@ -4792,7 +4792,7 @@ impl AgentCoordinator {
                             ),
                             Some(old) => match changed_lines(&old, text) {
                                 Some((first, removed, lines)) => format!(
-                                    "Changes to {path} since it was last attached: {removed} line(s) from line {first} were replaced with:\n```\n{}\n```",
+                                    "Changes to {path} since it was last attached: {removed} line(s) from line {first} were replaced with (read the file if its earlier content is no longer in your context):\n```\n{}\n```",
                                     bounded(&lines, 96_000)
                                 ),
                                 None => full(),
@@ -6940,6 +6940,8 @@ mod session_history_tests {
         assert!(second.len() < 2_000, "one edited line is a small delta: {} bytes", second.len());
         assert!(second.contains("1 line(s) from line 701"), "{second}");
         assert!(second.contains("Line 0700 now cites Knuth"), "{second}");
+        // The session may have compacted the base away without telling us (bridge CLIs).
+        assert!(second.contains("read the file if"), "a delta says how to recover its base: {second}");
         // A rewrite of most of the file goes out whole.
         let rewritten = doc.borrow().replace("thesis", "dissertation");
         *doc.borrow_mut() = rewritten;

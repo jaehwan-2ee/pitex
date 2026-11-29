@@ -2381,6 +2381,8 @@ final class AgentCoordinator: ObservableObject {
             ))
         case "notify":
             if let message = event.string("message") {
+                // A trimmed Apple FM prompt dropped the editor context: offer it all again next time.
+                if message == AppleFMPromptBudget.trimmedNotice { contextSent = [:] }
                 transcript.append(AgentTranscriptEntry(role: .notice, title: "Assistant", text: message))
             }
         case "setStatus":
@@ -2481,7 +2483,7 @@ final class AgentCoordinator: ObservableObject {
                     if old == text {
                         parts.append("Content of \(path): unchanged since it was last attached; read the file if it is no longer in your context.")
                     } else if let old, let change = AgentContextDelta.changedLines(old: old, new: text) {
-                        parts.append("Changes to \(path) since it was last attached: \(change.removed) line(s) from line \(change.first) were replaced with:\n```\n\(bounded(change.text, limit: 96_000))\n```")
+                        parts.append("Changes to \(path) since it was last attached: \(change.removed) line(s) from line \(change.first) were replaced with (read the file if its earlier content is no longer in your context):\n```\n\(bounded(change.text, limit: 96_000))\n```")
                     } else {
                         parts.append("Current content of \(path):\n```\n\(bounded(text, limit: 96_000))\n```")
                     }
