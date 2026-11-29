@@ -109,8 +109,10 @@ actor SyncTeXRunner {
     /// `mainRelativePath` is the project-relative main source the build
     /// ran on — the known anchor the mapper uses instead of the PDF's
     /// folder (a live build's output hides under `.pitex-live`).
+    /// `displayedPDF` is the bytes on screen; a PDF on disk that differs
+    /// (rewritten after the build captured it) is refused.
     func refreshBinding(projectRoot: URL, pdfURL: URL, buildID: String,
-                        mainRelativePath: String) async throws -> SyncTeXBinding {
+                        mainRelativePath: String, displayedPDF: Data? = nil) async throws -> SyncTeXBinding {
         _ = try await resolvedTool()
         // synctex reports canonicalized paths (e.g. /private/tmp/... for a
         // project opened as /tmp/...), so the binding stores resolved URLs and
@@ -119,6 +121,7 @@ actor SyncTeXRunner {
         let pdf = pdfURL.resolvingSymlinksInPath().standardizedFileURL
         digestCache.removeAll(keepingCapacity: true)
         let outputHash = try fileDigest(pdf)
+        if let displayedPDF, Self.hexDigest(displayedPDF) != outputHash { throw SyncTeXQueryError.staleResult }
         let fingerprint = try syncTeXFingerprint(pdfURL: pdf)
         let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
         let gz = plain.appendingPathExtension("gz")
@@ -397,10 +400,14 @@ actor SyncTeXRunner {
         if let cached = digestCache[url], cached.stamp == before { return cached.digest }
         let data = try Data(contentsOf: url)
         guard !data.isEmpty else { throw SyncTeXSupportError.missingMetadata }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = Self.hexDigest(data)
         guard try Self.fileStamp(url) == before else { throw SyncTeXQueryError.staleResult }
         digestCache[url] = (before, digest)
         return digest
+    }
+
+    private static func hexDigest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func fileStamp(_ url: URL) throws -> [Int64] {

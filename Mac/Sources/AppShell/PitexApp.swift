@@ -1865,7 +1865,8 @@ final class WorkspaceModel: ObservableObject {
                 // A restored/existing PDF has no build identifier; the
                 // .synctex fingerprint still keeps stale results failing closed.
                 buildID: activeBuildID?.rawValue ?? "existing-pdf",
-                mainRelativePath: sourceRelativePath
+                mainRelativePath: sourceRelativePath,
+                displayedPDF: retainedPDF?.data
             )
             // The await may have raced a build start, workspace switch or
             // target change — this binding belongs to the older context.
@@ -1899,7 +1900,13 @@ final class WorkspaceModel: ObservableObject {
         // released) — it is never re-read as a project build output.
         if let retained = retainedPDF, retained.isEmbeddedPreview, retained.sourceTarget == relative { return }
         let keepRetained = retainedPDF?.sourceTarget == relative
+        // Already bound to the retained output: every Cmd-click lands here,
+        // and query-time validation still fails closed if the PDF changed.
+        if keepRetained, let retained = retainedPDF, let binding = syncTeXBinding,
+           binding.pdfURL == root.appendingPathComponent(retained.artifactPath)
+               .resolvingSymlinksInPath().standardizedFileURL { return }
         let names: [String]
+        var usableNames: [String] = []
         if keepRetained, let retained = retainedPDF {
             names = [retained.artifactPath]
         } else {
@@ -1909,20 +1916,23 @@ final class WorkspaceModel: ObservableObject {
             if !candidates.contains(live) { candidates.append(live) }
             let sibling = (relative as NSString).deletingPathExtension + ".pdf"
             if !candidates.contains(sibling) { candidates.append(sibling) }
-            let usable = candidates.filter {
+            usableNames = candidates.filter {
                 synctexCompanionUsable(pdfURL: root.appendingPathComponent($0))
             }
-            names = usable + candidates.filter { !usable.contains($0) }
+            names = usableNames + candidates.filter { !usableNames.contains($0) }
         }
-        guard let name = names.first(where: { candidate in
+        var chosen: (name: String, data: Data)?
+        for candidate in names {
             let url = root.appendingPathComponent(candidate)
             var info = stat()
             guard stat(url.path, &info) == 0, info.st_size <= off_t(Self.maxPreviewPDFBytes),
                   let bytes = try? Data(contentsOf: url),
                   bytes.count <= Self.maxPreviewPDFBytes,
-                  bytes.starts(with: Data("%PDF".utf8)) else { return false }
-            return true
-        }) else {
+                  bytes.starts(with: Data("%PDF".utf8)) else { continue }
+            chosen = (candidate, bytes)
+            break
+        }
+        guard let (name, data) = chosen else {
             if latestBuiltPDFName == nil {
                 syncTeXBinding = nil
                 buildState = .unavailable("Build the main document to create its PDF preview.")
@@ -1931,9 +1941,6 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let pdf = root.appendingPathComponent(name)
-        guard let data = try? Data(contentsOf: pdf),
-              data.count <= Self.maxPreviewPDFBytes,
-              data.starts(with: Data("%PDF".utf8)) else { return }
         if let retained = retainedPDF, retained.artifactPath == name {
             guard data == retained.data else {
                 // A failed/cancelled build may have left a torn artifact at
@@ -1949,7 +1956,7 @@ final class WorkspaceModel: ObservableObject {
             latestBuiltPDFName = name
             buildState = .succeeded(pdf: data, log: buildLogText)
         }
-        let usable = synctexCompanionUsable(pdfURL: pdf)
+        let usable = usableNames.contains(name)
         if usable || keepRetained {
             await refreshSyncTeXBinding(pdfURL: pdf, sourceRelativePath: relative)
         }
@@ -3206,6 +3213,10 @@ final class WorkspaceModel: ObservableObject {
         let stem = (relative as NSString).deletingPathExtension
         BuildOutputCleaner.clean(stem: stem, extensions: Self.generatedOutputExtensions, in: root)
         latestBuiltPDFName = nil
+        // The binding's PDF and .synctex are gone; an editing preview's live in its session.
+        if retainedPDF?.isEmbeddedPreview != true {
+            invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
+        }
         terminalSession.feed("\u{001B}[90mcleaned generated files for \(stem)\u{001B}[0m\r\n")
         consoleSection = .terminal
         bottomPanelVisible = true
