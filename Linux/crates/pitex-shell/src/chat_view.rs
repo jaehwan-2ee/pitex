@@ -444,7 +444,8 @@ thread_local! {
     static MATH: RefCell<MathCache> = RefCell::default();
     /// Two pdflatex jobs at once; the rest queue, so a formula-heavy reply
     /// neither spikes every core nor starves the shared GIO blocking pool.
-    static MATH_JOBS: glib::ThreadPool = glib::ThreadPool::exclusive(2).expect("math thread pool");
+    /// Leaked: dropping the pool at exit would wait for every queued job.
+    static MATH_JOBS: &'static glib::ThreadPool = Box::leak(Box::new(glib::ThreadPool::exclusive(2).expect("math thread pool")));
 }
 
 /// The TeX source in monospace, replaced by the typeset picture when the
@@ -580,6 +581,26 @@ mod tests {
         let markup = latex_markup("\\section{A} % note <x>", TeXDialect::Latex, &theme);
         assert!(markup.starts_with("<span foreground=\"#112233\">\\section</span>"), "{markup}");
         assert!(markup.contains("<span foreground=\"#445566\">% note &lt;x&gt;</span>"), "{markup}");
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_queued_math() {
+        if std::env::var_os("PITEX_MATH_EXIT_PROBE").is_some() {
+            for _ in 0..4 {
+                MATH_JOBS.with(|pool| pool.push(|| std::thread::sleep(std::time::Duration::from_secs(5)))).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::process::exit(0);
+        }
+        let started = std::time::Instant::now();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "chat_view::tests::quitting_does_not_wait_for_queued_math", "--test-threads=1"])
+            .env("PITEX_MATH_EXIT_PROBE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Draining the queue two at a time takes 10 s.
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     /// pdflatex processes this test process started (directly or below).
