@@ -8,6 +8,12 @@ on:
   # gh workflow run CI --ref <branch>
   workflow_dispatch:
 
+# A newer push to a pull request cancels that PR's older run. Runs on main, tags,
+# manual dispatches and reusable calls each get their own group and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   updates:
     name: Update installers (${{ matrix.os }})
