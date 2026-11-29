@@ -234,6 +234,9 @@ final class AgentCoordinator: ObservableObject {
     /// until the user makes a different selection.
     private var suppressedAttachment: AgentSelectionAttachment?
     private var pdfTextCache: (data: Data, text: String?)?
+    /// What this backend session has already been given ("doc:<path>", "files", "pdf"), so a
+    /// follow-up sends only what changed. Cleared whenever the session may have lost it.
+    private var contextSent: [String: String] = [:]
 
     /// Called by the workspace whenever the editor selection changes.
     /// A new non-empty range attaches automatically; a collapsed caret or a
@@ -764,6 +767,8 @@ final class AgentCoordinator: ObservableObject {
         let token = attachedToken
         process = session
         connection = .ready
+        // A new process is a new session: the next message carries everything.
+        contextSent = [:]
         eventTask = Task { [weak self] in
             for await event in session.events {
                 guard let self, self.processEpoch.isCurrent(token) else { return }
@@ -876,6 +881,7 @@ final class AgentCoordinator: ObservableObject {
 
     private func appendTurnError(_ code: AgentErrorCode, text: String, retry: Bool = true) {
         clearRetryOffers()
+        contextSent = [:]
         let canCompact = commands.contains { $0.name == "compact" }
         transcript.append(AgentTranscriptEntry(
             role: .notice, title: "Assistant", text: text, status: .failed,
@@ -1103,6 +1109,8 @@ final class AgentCoordinator: ObservableObject {
                 }
             } catch {
                 statusMessage = "The prompt could not be sent: \(error.localizedDescription)"
+                // The envelope never reached the session.
+                contextSent = [:]
                 refuseDrain(id)
             }
         }
@@ -1195,6 +1203,7 @@ final class AgentCoordinator: ObservableObject {
         flushDeltas()
         // A new or another chat: the queue belonged to this one.
         queue.clear()
+        contextSent = [:]
         drainRequest = nil
         transcript = []
         todos = []
@@ -1958,6 +1967,8 @@ final class AgentCoordinator: ObservableObject {
                 role: .notice, title: "Assistant", text: "Compacting the conversation…"
             ))
         case "compaction_end":
+            // The summary may have dropped the document.
+            contextSent = [:]
             if event.bool("aborted") {
                 transcript.append(AgentTranscriptEntry(role: .notice, title: "Assistant", text: "Compaction cancelled."))
             } else if let message = event.string("errorMessage") {
@@ -2056,6 +2067,10 @@ final class AgentCoordinator: ObservableObject {
             if event.responseCommand == "switch_session" {
                 // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
                 resendRetry()
+            }
+            if event.responseCommand == "prompt" || event.responseCommand == "steer" {
+                // A refused message never reached the session.
+                contextSent = [:]
             }
             if let command = event.responseCommand, command == "prompt" {
                 transcript.append(AgentTranscriptEntry(
@@ -2366,6 +2381,8 @@ final class AgentCoordinator: ObservableObject {
             ))
         case "notify":
             if let message = event.string("message") {
+                // A trimmed Apple FM prompt dropped the editor context: offer it all again next time.
+                if message == AppleFMPromptBudget.trimmedNotice { contextSent = [:] }
                 transcript.append(AgentTranscriptEntry(role: .notice, title: "Assistant", text: message))
             }
         case "setStatus":
@@ -2462,7 +2479,14 @@ final class AgentCoordinator: ObservableObject {
             if let path = context.activePath {
                 parts.append("Active document (open in the editor right now): \(path)")
                 if let text = context.activeText, !text.isEmpty {
-                    parts.append("Current content of \(path):\n```\n\(bounded(text, limit: 96_000))\n```")
+                    let old = contextSent.updateValue(text, forKey: "doc:\(path)")
+                    if old == text {
+                        parts.append("Content of \(path): unchanged since it was last attached; read the file if it is no longer in your context.")
+                    } else if let old, let change = AgentContextDelta.changedLines(old: old, new: text) {
+                        parts.append("Changes to \(path) since it was last attached: \(change.removed) line(s) from line \(change.first) were replaced with (read the file if its earlier content is no longer in your context):\n```\n\(bounded(change.text, limit: 96_000))\n```")
+                    } else {
+                        parts.append("Current content of \(path):\n```\n\(bounded(text, limit: 96_000))\n```")
+                    }
                 }
             }
         }
@@ -2472,10 +2496,14 @@ final class AgentCoordinator: ObservableObject {
             parts.append("Text selected in \(selection.path) (lines \(selection.startLine)–\(selection.endLine)):\n```\n\(bounded(selection.text, limit: 16_000))\n```")
         }
         if !context.projectFiles.isEmpty {
-            parts.append("Project source files: \(context.projectFiles.joined(separator: ", "))")
+            let files = context.projectFiles.joined(separator: ", ")
+            if contextSent.updateValue(files, forKey: "files") != files {
+                parts.append("Project source files: \(files)")
+            }
         }
         if let pdfData = context.pdfData,
            let pdfText = await cachedPDFText(pdfData),
+           contextSent.updateValue(pdfText, forKey: "pdf") != pdfText,
            !pdfText.isEmpty {
             let label = context.pdfPath ?? "the built PDF preview"
             parts.append("Text extracted from \(label):\n```\n\(bounded(pdfText, limit: 48_000))\n```")

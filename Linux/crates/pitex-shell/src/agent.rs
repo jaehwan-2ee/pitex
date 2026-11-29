@@ -2096,6 +2096,9 @@ pub struct AgentCoordinator {
     /// window whose Assistant was never opened (macOS `wantsConnection`).
     pub wants_connection: bool,
     pdf_text_cache: std::cell::RefCell<Option<(Arc<[u8]>, Option<String>)>>,
+    /// What this backend session has already been given ("doc:<path>", "files", "pdf"), so a
+    /// follow-up sends only what changed. Cleared whenever the session may have lost it.
+    context_sent: HashMap<String, String>,
 
     /// Workspace hooks.
     pub context_provider: Option<Box<dyn Fn() -> AgentContextSnapshot>>,
@@ -2247,6 +2250,7 @@ impl AgentCoordinator {
             draft_images: Vec::new(),
             wants_connection: false,
             pdf_text_cache: std::cell::RefCell::new(None),
+            context_sent: HashMap::new(),
             session_stats: None,
             usage: Default::default(),
             live_model_name: None,
@@ -2419,6 +2423,8 @@ impl AgentCoordinator {
             Ok(agent) => {
                 self.process = Some(agent);
                 self.connection = Connection::Ready;
+                // A new process is a new session: the next message carries everything.
+                self.context_sent.clear();
                 self.open_pending_session();
                 self.send_model_settings(PiRPCCommand::GetState, None);
                 if let Some(process) = &self.process {
@@ -3271,16 +3277,20 @@ impl AgentCoordinator {
                 self.connection = Connection::Connecting;
             }
             self.status_message = Some(self.not_running_message());
+            self.context_sent.clear();
             return false;
         };
         if !process.is_running() {
             self.status_message = Some(self.not_running_message());
+            self.context_sent.clear();
             return false;
         }
         let sent = match process.send(&command, id) {
             Ok(()) => true,
             Err(e) => {
                 self.status_message = Some(format!("The prompt could not be sent: {e}"));
+                // The envelope never reached the session.
+                self.context_sent.clear();
                 false
             }
         };
@@ -3456,6 +3466,7 @@ impl AgentCoordinator {
     fn clear_transcript(&mut self) {
         // A new or another chat: the queue belonged to this one.
         self.queue.clear();
+        self.context_sent.clear();
         self.drain_request = None;
         self.transcript.clear();
         self.todos.clear();
@@ -3803,6 +3814,8 @@ impl AgentCoordinator {
                 meta: EntryMeta::None,
             }),
             "compaction_end" => {
+                // The summary may have dropped the document.
+                self.context_sent.clear();
                 if event.bool("aborted") {
                     self.push_entry(AgentTranscriptEntry {
                         role: TranscriptRole::Notice,
@@ -3946,6 +3959,10 @@ impl AgentCoordinator {
             if event.response_command().as_deref() == Some("switch_session") {
                 // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
                 self.resend_retry();
+            }
+            if matches!(event.response_command().as_deref(), Some("prompt" | "steer")) {
+                // A refused message never reached the session.
+                self.context_sent.clear();
             }
             if event.response_command().as_deref() == Some("prompt") {
                 self.push_entry(AgentTranscriptEntry {
@@ -4497,6 +4514,7 @@ impl AgentCoordinator {
 
     fn push_turn_error(&mut self, code: crate::turn_state::ErrorCode, raw: String) {
         self.clear_retry_offers();
+        self.context_sent.clear();
         let can_compact = self.commands.iter().any(|c| c.name == "compact");
         self.push_entry(AgentTranscriptEntry {
             role: TranscriptRole::Notice,
@@ -4750,7 +4768,7 @@ impl AgentCoordinator {
     }
 
     /// `envelope(for:)` — verbatim context envelope.
-    fn envelope(&self, prompt: &str) -> String {
+    fn envelope(&mut self, prompt: &str) -> String {
         let context = self
             .context_provider
             .as_ref()
@@ -4767,10 +4785,20 @@ impl AgentCoordinator {
                 ));
                 if let Some(text) = &context.active_text {
                     if !text.is_empty() {
-                        parts.push(format!(
-                            "Current content of {path}:\n```\n{}\n```",
-                            bounded(text, 96_000)
-                        ));
+                        let full = || format!("Current content of {path}:\n```\n{}\n```", bounded(text, 96_000));
+                        parts.push(match self.context_sent.insert(format!("doc:{path}"), text.clone()) {
+                            Some(old) if old == *text => format!(
+                                "Content of {path}: unchanged since it was last attached; read the file if it is no longer in your context."
+                            ),
+                            Some(old) => match changed_lines(&old, text) {
+                                Some((first, removed, lines)) => format!(
+                                    "Changes to {path} since it was last attached: {removed} line(s) from line {first} were replaced with (read the file if its earlier content is no longer in your context):\n```\n{}\n```",
+                                    bounded(&lines, 96_000)
+                                ),
+                                None => full(),
+                            },
+                            None => full(),
+                        });
                     }
                 }
             }
@@ -4787,7 +4815,10 @@ impl AgentCoordinator {
             }
         }
         if !context.project_files.is_empty() {
-            parts.push(format!("Project source files: {}", context.project_files.join(", ")));
+            let files = context.project_files.join(", ");
+            if self.context_sent.insert("files".into(), files.clone()).as_ref() != Some(&files) {
+                parts.push(format!("Project source files: {files}"));
+            }
         }
         if let Some(pdf_data) = &context.pdf_data {
             let mut cache = self.pdf_text_cache.borrow_mut();
@@ -4795,7 +4826,8 @@ impl AgentCoordinator {
                 *cache = Some((pdf_data.clone(), crate::pdf::extract_text(pdf_data)));
             }
             if let Some(pdf_text) = cache.as_ref().and_then(|(_, text)| text.as_ref()) {
-                if !pdf_text.is_empty() {
+                let sent_before = self.context_sent.insert("pdf".into(), pdf_text.clone()).as_ref() == Some(pdf_text);
+                if !pdf_text.is_empty() && !sent_before {
                     let label = context
                         .pdf_path
                         .clone()
@@ -4873,6 +4905,18 @@ impl AgentCoordinator {
          Runtime Installer when the user asks to install or repair LaTeX \
          support."
     }
+}
+
+/// The one region where `new` differs from `old`: its first line (1-based), how many old lines
+/// it replaces, and its new text. None when that region is over half of `new`.
+fn changed_lines(old: &str, new: &str) -> Option<(usize, usize, String)> {
+    let old: Vec<&str> = old.split('\n').collect();
+    let lines: Vec<&str> = new.split('\n').collect();
+    let prefix = old.iter().zip(&lines).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(lines.len()) - prefix;
+    let suffix = old.iter().rev().zip(lines.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    let changed = lines[prefix..lines.len() - suffix].join("\n");
+    (changed.len() * 2 <= new.len()).then_some((prefix + 1, old.len() - prefix - suffix, changed))
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -6842,6 +6886,113 @@ mod session_history_tests {
 
     fn delta(kind: &str, index: i64, text: &str) -> PiRPCEvent {
         event(json!({"type": "message_update", "assistantMessageEvent": {"type": kind, "contentIndex": index, "delta": text}}))
+    }
+
+    /// An agent whose editor shows `doc` (a ~90 KB main.tex) and lists 200 project files.
+    fn context_agent(doc: &std::rc::Rc<std::cell::RefCell<String>>) -> AgentCoordinator {
+        let mut agent = queue_agent(false);
+        let doc = doc.clone();
+        agent.context_provider = Some(Box::new(move || AgentContextSnapshot {
+            active_path: Some("main.tex".into()),
+            active_text: Some(doc.borrow().clone()),
+            project_files: (0..200).map(|i| format!("chapters/section-{i}.tex")).collect(),
+            ..Default::default()
+        }));
+        agent
+    }
+
+    fn big_document() -> String {
+        (0..1600).map(|i| format!("Line {i:04} of the thesis, with enough words to fill it.\n")).collect()
+    }
+
+    /// Sends `text` and lets the turn finish; returns the bytes that went out.
+    fn turn(agent: &mut AgentCoordinator, text: &str) -> String {
+        agent.submit(text, Vec::new(), false);
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end"})));
+        agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn envelope_sends_the_document_once_per_session() {
+        let doc = std::rc::Rc::new(std::cell::RefCell::new(big_document()));
+        let mut agent = context_agent(&doc);
+        let first = turn(&mut agent, "a");
+        let second = turn(&mut agent, "b");
+        assert!(first.len() > 90_000, "the first turn carries the document: {}", first.len());
+        assert!(second.len() < 1_000, "an unchanged document is not resent: {} bytes", second.len());
+        assert!(second.contains("unchanged"), "{second}");
+        for (message, prompt) in [(&first, "a"), (&second, "b")] {
+            assert!(message.starts_with("<editor-context>"));
+            let wrapped = json!({"role": "user", "content": message});
+            assert_eq!(user_prompt_text(wrapped.as_object().unwrap()), prompt);
+        }
+    }
+
+    #[test]
+    fn envelope_sends_only_the_changed_lines() {
+        let doc = std::rc::Rc::new(std::cell::RefCell::new(big_document()));
+        let mut agent = context_agent(&doc);
+        turn(&mut agent, "a");
+        let edited = doc.borrow().replace("Line 0700 of the thesis", "Line 0700 now cites Knuth");
+        *doc.borrow_mut() = edited;
+        let second = turn(&mut agent, "b");
+        assert!(second.len() < 2_000, "one edited line is a small delta: {} bytes", second.len());
+        assert!(second.contains("1 line(s) from line 701"), "{second}");
+        assert!(second.contains("Line 0700 now cites Knuth"), "{second}");
+        // The session may have compacted the base away without telling us (bridge CLIs).
+        assert!(second.contains("read the file if"), "a delta says how to recover its base: {second}");
+        // A rewrite of most of the file goes out whole.
+        let rewritten = doc.borrow().replace("thesis", "dissertation");
+        *doc.borrow_mut() = rewritten;
+        assert!(turn(&mut agent, "c").len() > 90_000);
+    }
+
+    #[test]
+    fn envelope_resends_everything_after_the_session_loses_history() {
+        let doc = std::rc::Rc::new(std::cell::RefCell::new(big_document()));
+        let lose_history: [(&str, fn(&mut AgentCoordinator)); 4] = [
+            ("new chat", |a| a.clear_transcript()),
+            ("compaction", |a| a.handle(&event(json!({"type": "compaction_end", "result": {}})))),
+            ("refused prompt", |a| {
+                a.handle(&event(json!({"type": "response", "command": "prompt", "success": false, "error": "busy"})))
+            }),
+            ("turn error", |a| a.push_turn_error(crate::turn_state::ErrorCode::Crashed, "exited".into())),
+        ];
+        for (label, lose) in lose_history {
+            let mut agent = context_agent(&doc);
+            turn(&mut agent, "a");
+            assert!(turn(&mut agent, "b").len() < 1_000, "{label}: baseline");
+            lose(&mut agent);
+            assert!(turn(&mut agent, "c").len() > 90_000, "{label}: the next turn sends everything again");
+        }
+    }
+
+    #[test]
+    fn changed_lines_finds_the_one_edited_region() {
+        let old = "a\nb\nc\nd\ne\nf\n";
+        assert_eq!(changed_lines(old, "A\nb\nc\nd\ne\nf\n"), Some((1, 1, "A".into())), "head");
+        assert_eq!(changed_lines(old, "a\nb\nc\nd\ne\nf\ng\n"), Some((7, 0, "g".into())), "appended line");
+        assert_eq!(changed_lines(old, "a\nb\ne\nf\n"), Some((3, 2, String::new())), "deleted lines");
+        assert_eq!(changed_lines("a\nb\nb\nc", "a\nb\nc"), Some((3, 1, String::new())), "repeated lines do not overlap");
+        assert_eq!(changed_lines(old, "x\ny\nz\n"), None, "most of the file changed");
+    }
+
+    /// Measurement: bytes sent over ten turns on a ~90 KB document, one edit every third turn.
+    #[test]
+    fn envelope_bytes_over_ten_turns() {
+        let doc = std::rc::Rc::new(std::cell::RefCell::new(big_document()));
+        let mut agent = context_agent(&doc);
+        let mut total = 0;
+        for i in 0..10 {
+            if i > 0 && i % 3 == 0 {
+                let edited = doc.borrow().replace(&format!("Line {:04} of", i * 100), &format!("Line {:04} edited", i * 100));
+                *doc.borrow_mut() = edited;
+            }
+            total += turn(&mut agent, &format!("question {i}")).len();
+        }
+        println!("envelope bytes over ten turns: {total}");
+        assert!(total < 200_000, "ten turns resend the document: {total} bytes");
     }
 
     #[test]

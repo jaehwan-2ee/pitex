@@ -58,6 +58,9 @@ public enum AppleFMPromptFit: Equatable, Sendable {
 }
 
 public enum AppleFMPromptBudget {
+    /// Sent with every trimmed prompt; the panel reads it as "the editor context did not arrive".
+    public static let trimmedNotice = "The on-device context window is small, so part of this prompt was left out."
+
     public static func inputByteBudget(contextTokens: Int) -> Int {
         let tokens = max(contextTokens, 1)
         let bytesPerToken = 4
