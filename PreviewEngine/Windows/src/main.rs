@@ -190,9 +190,11 @@ struct Session {
     // A source change invalidates a previous compiler output, so outputs are
     // reset for every new generation. Auxiliaries (.aux, .toc, .out) are kept
     // only after a pass that exited cleanly; a killed pass can truncate them.
+    // `warm` names the engine that wrote them; another engine starts cold.
     work: PathBuf,
     build: PathBuf,
-    warm: bool,
+    warm: Option<OsString>,
+    warm_start: bool,
 }
 
 impl Session {
@@ -200,7 +202,8 @@ impl Session {
         Self {
             work: cfg.out.join("sources"),
             build: cfg.out.join("build"),
-            warm: false,
+            warm: None,
+            warm_start: false,
             cfg,
             overrides: BTreeMap::new(),
             stamps: HashMap::new(),
@@ -393,21 +396,28 @@ impl Session {
             }
             self.stamps.remove(&path);
         }
-        if std::mem::take(&mut self.warm) {
-            // A stale log or PDF must never be published for this generation.
-            for extension in ["pdf", "log", "synctex", "synctex.gz"] {
+        self.warm_start = self.warm.take() == Some(self.engine());
+        if self.warm_start {
+            // A stale log or PDF must never be published for this generation,
+            // and an old .bcf would start Biber after biblatex is dropped.
+            for extension in ["pdf", "log", "synctex", "synctex.gz", "bcf"] {
                 match fs::remove_file(self.artifact(extension)) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
+            fs::create_dir_all(&self.build)
         } else {
-            match fs::remove_dir_all(&self.build) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
+            self.clear_build()
+        }
+    }
+
+    fn clear_build(&self) -> io::Result<()> {
+        match fs::remove_dir_all(&self.build) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         fs::create_dir_all(&self.build)
     }
@@ -587,6 +597,14 @@ impl Session {
                     }
                     return;
                 }
+                if !status.success() && std::mem::take(&mut self.warm_start) {
+                    // The kept auxiliaries may be what broke this pass (e.g. a
+                    // removed package's .toc lines): redo the generation cold.
+                    if let Err(e) = self.clear_build().and_then(|()| self.start_pass(1, run.total_started)) {
+                        self.failed(run.generation, "io", e);
+                    }
+                    return;
+                }
                 let log = self.log();
                 // Nonstop TeX can finish a valid document with recoverable
                 // errors (exit 1). Publish that PDF with error status, as the
@@ -624,7 +642,7 @@ impl Session {
                         self.failed(run.generation, "io", e);
                     }
                 } else {
-                    self.warm = status.success();
+                    self.warm = status.success().then(|| self.engine());
                     self.completed = Some((run.generation, run.total_started));
                 }
             }

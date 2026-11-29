@@ -77,9 +77,18 @@ fn main() {
         fs::write(log, "! Fixture compilation failed.\nNo pages of output.\n").unwrap();
         std::process::exit(1);
     }
-    if text.contains("CITE") {
-        fs::write(out.join(stem).with_extension("aux"), "\\citation{key}\n\\bibdata{refs}\n").unwrap();
-    }
+    // Like TeX: read the previous .aux, then rewrite it on every pass. Lines
+    // another engine or a removed package (PKG) wrote break this pass.
+    let aux = out.join(stem).with_extension("aux");
+    let previous = fs::read_to_string(&aux).ok();
+    let foreign = previous.as_deref().is_some_and(|p| {
+        !p.starts_with(&format!("% {tool}\n")) || (p.contains("PKG") && !text.contains("PKG"))
+    });
+    let mut next = format!("% {tool}\n");
+    if text.contains("PKG") { next += "PKG\n"; }
+    if text.contains("CITE") { next += "\\citation{key}\n\\bibdata{refs}\n"; }
+    if text.contains("LABELS") { next += "\\newlabel{draft}{{1}{1}}\n"; }
+    fs::write(&aux, next).unwrap();
     if text.contains("BIBLATEX") {
         fs::write(out.join(stem).with_extension("bcf"), "BIB=refs\n").unwrap();
     }
@@ -88,15 +97,14 @@ fn main() {
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
     fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(&main).display(), cwd.join("chapter.tex").display())).unwrap();
-    let recoverable = if text.contains("ERROR_PDF") { "! Undefined control sequence.\n" } else { "" };
-    // Like LaTeX: references settle once an earlier pass left the .aux.
-    let aux = out.join(stem).with_extension("aux");
-    let rerun = if text.contains("LABELS") && !aux.exists() {
-        fs::write(aux, "\\newlabel{draft}{{1}{1}}\n").unwrap();
+    let error = text.contains("ERROR_PDF") || foreign;
+    let recoverable = if error { "! Undefined control sequence.\n" } else { "" };
+    // References settle once an earlier pass left the .aux.
+    let rerun = if text.contains("LABELS") && previous.is_none() {
         "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n"
     } else { "" };
     fs::write(log, format!("{recoverable}{rerun}Output written on main.pdf (1 page).\n")).unwrap();
-    if text.contains("ERROR_PDF") { std::process::exit(1); }
+    if error { std::process::exit(1); }
 }
 "#;
 
@@ -542,6 +550,63 @@ fn unchanged_references_reuse_auxiliaries() {
 }
 
 #[test]
+fn auxiliaries_of_another_engine_are_never_reused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+    peer.update(1, json!([{ "path":main, "text":"% !TEX program = pdflatex\nLABELS" }]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2);
+    peer.update(2, json!([{ "path":main, "text":"LABELS xelatex" }]), json!([]));
+    let second = peer.published(2);
+    assert_eq!(second["errors"], 0, "{}", body(&second));
+    assert!(body(&second).contains("engine=xelatex"));
+    assert_eq!(compiler_runs(&out), 4, "an engine change starts cold");
+    peer.quit();
+}
+
+#[test]
+fn warm_pass_that_fails_is_redone_cold() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    peer.update(1, json!([{ "path":main, "text":"LABELS PKG" }]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    // The removed package's .aux lines break the warm pass; cold is clean.
+    peer.update(2, json!([{ "path":main, "text":"LABELS" }]), json!([]));
+    let second = peer.published(2);
+    assert_eq!(second["errors"], 0, "{}", body(&second));
+    assert_eq!(compiler_runs(&out), 5);
+    peer.quit();
+}
+
+#[test]
+fn dropped_biblatex_does_not_run_biber_on_a_warm_pass() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    fs::write(root.join("refs.bib"), "saved entry").unwrap();
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+    peer.update(1, json!([{ "path":main, "text":"BIBLATEX" }]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2);
+    peer.update(2, json!([{ "path":main, "text":"plain" }]), json!([]));
+    peer.published(2);
+    assert_eq!(compiler_runs(&out), 3, "a stale .bcf must not start biber");
+    peer.quit();
+}
+
+#[test]
 fn stale_output_is_never_republished_and_failure_restarts_cold() {
     let temp = Temp::new();
     let root = sources(&temp);
@@ -568,8 +633,8 @@ fn stale_output_is_never_republished_and_failure_restarts_cold() {
     assert!(body(&peer.published(3)).contains("LABELS third"));
     assert_eq!(
         compiler_runs(&out),
-        5,
-        "a failed pass leaves no reusable .aux"
+        6,
+        "the failed warm pass is redone cold and leaves no reusable .aux"
     );
     peer.quit();
 }
