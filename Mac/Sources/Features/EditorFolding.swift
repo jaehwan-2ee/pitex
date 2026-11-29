@@ -276,7 +276,8 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     }
 
     /// Re-derives the hidden line set and glyph visibility from `regions`.
-    private func applyFolds() {
+    /// Call after any whole-storage attribute edit, which regenerates glyphs.
+    func applyFolds() {
         guard let textView, let layoutManager = textView.layoutManager,
               let container = textView.textContainer else { return }
         var lines = IndexSet()

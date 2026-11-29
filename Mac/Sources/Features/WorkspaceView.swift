@@ -443,6 +443,8 @@ struct WorkspaceView: View {
                 adapter: environment.editor,
                 minimapVisible: settingsStore.minimap,
                 foldingEnabled: settingsStore.codeFolding,
+                tabWidth: Int(settingsStore.settings.editor.tabWidth),
+                wrapsLines: settingsStore.settings.editor.wrapsLines,
                 completion: workspace.completion,
                 onSyncRequest: { line, column in
                     Task { await workspace.syncForward(line: line, column: column) }

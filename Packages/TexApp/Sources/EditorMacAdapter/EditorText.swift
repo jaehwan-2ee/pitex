@@ -38,8 +38,8 @@ enum EditorText {
     }
 
     /// Indents (or outdents) every line touched by `selection` by one tab.
-    /// Outdent removes one leading tab, else up to four leading spaces.
-    static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool) -> LineIndentEdit {
+    /// Outdent removes one leading tab, else up to `tabWidth` leading spaces.
+    static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4) -> LineIndentEdit {
         let nsText = text as NSString
         let location = min(max(selection.location, 0), nsText.length)
         let length = min(max(selection.length, 0), nsText.length - location)
@@ -49,8 +49,7 @@ enum EditorText {
             guard !line.trimmingCharacters(in: .newlines).isEmpty else { return line }
             guard outdent else { return "\t" + line }
             if line.hasPrefix("\t") { return String(line.dropFirst()) }
-            // shortcut: 4 is the default tab width; the tabWidth setting is not wired into the editor yet.
-            return String(line.dropFirst(line.prefix(4).prefix { $0 == " " }.count))
+            return String(line.dropFirst(line.prefix(max(tabWidth, 1)).prefix { $0 == " " }.count))
         }.joined(separator: "\n")
         let newLength = (replacement as NSString).length
         // A multi-line selection becomes the whole shifted block so Tab can repeat.

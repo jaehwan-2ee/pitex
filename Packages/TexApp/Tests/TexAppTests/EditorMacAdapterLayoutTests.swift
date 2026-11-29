@@ -244,6 +244,158 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testEditorLayoutAppliesTabWidthToTabStopsAndOutdent() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: "\tx\n      y"))
+        let textView = adapter.textView
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        scroll.documentView = textView
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let space = (" " as NSString).size(withAttributes: [.font: font]).width
+
+        adapter.applyEditorLayout(tabWidth: 2, wrapsLines: true, font: font)
+
+        XCTAssertEqual(try XCTUnwrap(textView.defaultParagraphStyle).defaultTabInterval, space * 2, accuracy: 0.01)
+        let typing = try XCTUnwrap(textView.typingAttributes[.paragraphStyle] as? NSParagraphStyle)
+        XCTAssertEqual(typing.defaultTabInterval, space * 2, accuracy: 0.01)
+        let layout = try XCTUnwrap(textView.layoutManager)
+        let container = try XCTUnwrap(textView.textContainer)
+        layout.ensureLayout(for: container)
+        let afterTab = layout.location(forGlyphAt: layout.glyphIndexForCharacter(at: 1)).x - container.lineFragmentPadding
+        XCTAssertEqual(afterTab, space * 2, accuracy: 0.5, "A tab must advance to the tabWidth stop")
+
+        textView.setSelectedRange(NSRange(location: 4, length: 0))
+        textView.insertBacktab(nil)
+        XCTAssertEqual(textView.string, "\tx\n    y", "Shift-Tab removes tabWidth spaces, not a fixed 4")
+    }
+
+    @MainActor
+    func testEditorLayoutTogglesSoftWrapAndShrinksBackToTheViewWidth() async throws {
+        let line = String(repeating: "wide ", count: 200)
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: line))
+        let textView = adapter.textView
+        let (window, scroll) = editorWindow(adapter)
+        defer { window.orderOut(nil) }
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let container = try XCTUnwrap(textView.textContainer)
+        let layout = try XCTUnwrap(textView.layoutManager)
+
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        layout.ensureLayout(for: container)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertFalse(container.widthTracksTextView)
+        XCTAssertTrue(scroll.hasHorizontalScroller)
+        XCTAssertGreaterThan(textView.frame.width, scroll.contentSize.width, "An unwrapped long line widens the document")
+        let unwrappedHeight = layout.usedRect(for: container).height
+
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        layout.ensureLayout(for: container)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(container.widthTracksTextView)
+        XCTAssertFalse(scroll.hasHorizontalScroller)
+        XCTAssertLessThanOrEqual(textView.frame.width, scroll.contentSize.width, "Wrap on must shrink the view back")
+        XCTAssertLessThanOrEqual(container.size.width, scroll.contentSize.width)
+        XCTAssertGreaterThan(layout.usedRect(for: container).height, unwrappedHeight * 3, "Wrap on soft-wraps again")
+    }
+
+    /// The scroll/text view configuration EditorContainerView.makeNSView mounts.
+    @MainActor
+    private func editorWindow(_ adapter: EditorMacAdapter) -> (NSWindow, NSScrollView) {
+        let textView = adapter.textView
+        textView.minSize = .zero
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        scroll.hasVerticalScroller = true
+        scroll.documentView = textView
+        let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = scroll
+        return (window, scroll)
+    }
+
+    @MainActor
+    func testReapplyingAnUnchangedLayoutDoesNotEditStorage() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: "a\n\tb\n"))
+        let storage = try XCTUnwrap(adapter.textView.textStorage)
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        var edits = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil
+        ) { _ in edits += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        XCTAssertEqual(edits, 0, "An unchanged paragraph style must not edit storage (it would drop fold not-shown glyphs)")
+        XCTAssertNotNil(adapter.textView.typingAttributes[.paragraphStyle], "Typing attributes still get the style")
+
+        adapter.applyEditorLayout(tabWidth: 8, wrapsLines: false, font: font)
+        XCTAssertEqual(edits, 1)
+    }
+
+    @MainActor
+    func testWrapTurnedOnAtZeroWidthWrapsAtTheWidthTheViewGetsLater() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: String(repeating: "wide ", count: 200)))
+        let textView = adapter.textView
+        let (window, scroll) = editorWindow(adapter)
+        defer { window.orderOut(nil) }
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(textView.frame.width, scroll.contentSize.width)
+
+        window.setContentSize(NSSize(width: 0, height: 200))
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: true, font: font)
+        window.setContentSize(NSSize(width: 400, height: 200))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThan(scroll.contentSize.width, 0)
+        XCTAssertLessThanOrEqual(textView.frame.width, scroll.contentSize.width, "Wrapped text must follow the clip width once it has one")
+    }
+
+    @MainActor
+    func testUnwrappedTextViewIsAtLeastAsWideAsTheClipView() async throws {
+        let adapter = try await EditorMacAdapter.make(session: LayoutDocumentSession(text: "short"))
+        let textView = adapter.textView
+        let (window, scroll) = editorWindow(adapter)
+        defer { window.orderOut(nil) }
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        adapter.applyEditorLayout(tabWidth: 4, wrapsLines: false, font: font)
+        textView.sizeToFit()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(textView.frame.width, scroll.contentSize.width, "Clicks right of short lines must land in the text view")
+
+        window.setContentSize(NSSize(width: 700, height: 200))
+        scroll.scrollerStyle = .legacy
+        scroll.tile()
+        textView.sizeToFit()
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThanOrEqual(textView.frame.width, scroll.contentSize.width)
+    }
+
+    @MainActor
+    func testExternalSnapshotIntoAnEmptyBufferGetsTheTabStops() async throws {
+        let session = EditableDocumentSession(text: "")
+        let adapter = try await EditorMacAdapter.make(session: session)
+        let font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let space = (" " as NSString).size(withAttributes: [.font: font]).width
+        adapter.applyEditorLayout(tabWidth: 2, wrapsLines: true, font: font)
+
+        await session.replaceText("\tx\n\ty")
+        await adapter.refreshFromSession()
+
+        let storage = try XCTUnwrap(adapter.textView.textStorage)
+        XCTAssertEqual(storage.string, "\tx\n\ty")
+        for index in [0, storage.length - 1] {
+            let style = try XCTUnwrap(storage.attribute(.paragraphStyle, at: index, effectiveRange: nil) as? NSParagraphStyle)
+            XCTAssertEqual(style.defaultTabInterval, space * 2, accuracy: 0.01)
+        }
+    }
+
     /// scrollToLine's cached line-start table must land on exactly the index
     /// the old from-scratch lineRange walk produced, for every line and any
     /// line break flavor (NSString counts CR, CRLF, U+2028 and U+2029).
