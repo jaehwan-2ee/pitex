@@ -137,7 +137,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
             startTurn(text)
         case .trimmed(let text):
             emit(AppleFMEvents.response(command: "prompt", id: id, success: true))
-            emit(AppleFMEvents.notify("The on-device context window is small, so part of this prompt was left out."))
+            emit(AppleFMEvents.notify(AppleFMPromptBudget.trimmedNotice))
             startTurn(text)
         }
     }
