@@ -701,8 +701,7 @@ export class AcpAdapter implements CliAdapter {
       return;
     }
     await this.startTurn(message, images);
-    // The host reopens this file after a crash or restart.
-    host.respond("prompt", true, { sessionFile: this.sessionPath }, undefined, command.id);
+    host.respond("prompt", true, this.resumableFile(), undefined, command.id);
   }
 
   private async startTurn(message: string, images: PiImage[] = []): Promise<void> {
@@ -1116,6 +1115,11 @@ export class AcpAdapter implements CliAdapter {
     }
   }
 
+  /** The file the host reopens after a crash or restart: only when the CLI can load sessions (switch_session needs it). */
+  private resumableFile(): Json {
+    return this.sessionPath && this.loadSession ? { sessionFile: this.sessionPath } : {};
+  }
+
   private stateData(): Json {
     const current = this.models.find((model) => model.id === this.modelId);
     return {
@@ -1124,7 +1128,7 @@ export class AcpAdapter implements CliAdapter {
         : null,
       thinkingLevel: this.effort,
       ...(this.modeState() ? { mode: this.modeState() } : {}),
-      ...(this.sessionPath ? { sessionFile: this.sessionPath } : {}),
+      ...this.resumableFile(),
       // ACP has no steer: mid-turn text waits for the turn to end.
       capabilities: { steer: false, images: this.imagePrompts },
     };

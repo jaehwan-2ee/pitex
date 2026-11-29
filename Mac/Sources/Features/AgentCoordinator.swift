@@ -304,6 +304,10 @@ final class AgentCoordinator: ObservableObject {
     /// The file the chat on screen is saved in (`sessionFile` of `get_state`, or of a
     /// bridge's prompt reply): what a restart reopens so the chat keeps its context.
     private var sessionFile: String?
+    /// The restart's own `switch_session` back to `sessionFile` is out; its failure stays silent.
+    private var reopening = false
+    /// The crash Retry's rewind of the cut-off turn: request id, first row of that turn.
+    private var retryRewind: (id: String, index: Int)?
     /// Watches `PiPaths.agentDirectory` so auth/model/settings edits made in
     /// pi's own flows (or by hand) restart the agent without an app relaunch.
     private struct ConfigFileState: Equatable {
@@ -372,6 +376,8 @@ final class AgentCoordinator: ObservableObject {
         // A fork or rewind the process takes with it never answers.
         forkRequest = nil
         rewindOffer = nil
+        reopening = false
+        retryRewind = nil
         prepareTask?.cancel()
         eventTask?.cancel()
         process?.terminate()
@@ -389,7 +395,7 @@ final class AgentCoordinator: ObservableObject {
     func restart() {
         // The old chat stays on screen; the same backend reopens it so the next message keeps its context.
         if !transcript.isEmpty, pendingResume == nil,
-           let path = AgentSessionHistory.reopenable(sessionFile: sessionFile, backend: sessionBackend) {
+           let path = AgentSessionHistory.reopenable(sessionFile: sessionFile, backend: Self.selectedAgentProvider()) {
             pendingResume = AgentSessionSummary(url: URL(fileURLWithPath: path), date: Date(), title: "")
         }
         shutdown()
@@ -780,9 +786,26 @@ final class AgentCoordinator: ObservableObject {
         do {
             guard let process else { return resendRetry() }
             try process.send(.switchSession(path: session.url.path))
+            reopening = true
         } catch {
             resendRetry()
         }
+    }
+
+    /// The reopened chat is back with a Retry pending. When it ends with the cut-off prompt (and
+    /// maybe part of its answer), a backend that can rewind drops that turn first, so the model and
+    /// the screen hold the prompt once. Otherwise (pi) the screen keeps the copy the backend keeps,
+    /// so both count the same prompts (Fork and Rewind cut by that count).
+    private func resendIntoReopenedChat() {
+        if capabilities.rewindConversation, let process,
+           let index = transcript.lastIndex(where: { $0.role == .user }), transcript[index].text == lastSent?.text {
+            let id = UUID().uuidString
+            if (try? process.send(.rewind(keepTurns: promptCount - 1, turns: promptCount, conversation: true, files: false, dryRun: false), id: id)) != nil {
+                retryRewind = (id: id, index: index)
+                return
+            }
+        }
+        resendRetry()
     }
 
     /// The crash Retry's message goes out (in the reopened chat, or a fresh one when that failed).
@@ -809,6 +832,8 @@ final class AgentCoordinator: ObservableObject {
         todos = []
         forkRequest = nil
         rewindOffer = nil
+        reopening = false
+        retryRewind = nil
         // A message cut off by the exit gets its final (non-streaming) render.
         finalizeEntries()
         guard !intentionalStop else { return }
@@ -1948,6 +1973,15 @@ final class AgentCoordinator: ObservableObject {
             handleForkResponse(event)
             return
         }
+        if event.responseCommand == "rewind", let rewind = retryRewind, event.string("id") == rewind.id {
+            retryRewind = nil
+            // Refused: the backend kept the turn, so the screen keeps it too.
+            if event.responseSucceeded, rewind.index <= transcript.count {
+                transcript.removeSubrange(rewind.index...)
+            }
+            resendRetry()
+            return
+        }
         if event.responseCommand == "rewind" {
             handleRewindResponse(event)
             return
@@ -1973,7 +2007,10 @@ final class AgentCoordinator: ObservableObject {
             if event.responseCommand == "get_available_models" {
                 noteCatalogFailure(backend: sessionBackend, reason: event.responseError)
             }
-            statusMessage = message
+            // A restart's own reopen that fails leaves the chat as it was (a fresh session), without an error.
+            let silent = event.responseCommand == "switch_session" && reopening
+            if event.responseCommand == "switch_session" { reopening = false }
+            if !silent { statusMessage = message }
             if event.responseCommand == "set_mode" {
                 // The picker showed the refused pick; read the mode back.
                 sendModelSettings(.getState)
@@ -2042,6 +2079,7 @@ final class AgentCoordinator: ObservableObject {
             // A bridge creates the file with the first prompt; pi named it in get_state.
             if let file = event.responseData?["sessionFile"] as? String { sessionFile = file }
         case "switch_session":
+            reopening = false
             if event.responseData?["cancelled"] as? Bool != true {
                 requestMessages()
             } else {
@@ -2062,15 +2100,7 @@ final class AgentCoordinator: ObservableObject {
             }
             // The last list of a resumed chat; no activity rows for it.
             todos = AgentTodoItem.list(event.responseData?["todos"])
-            if pendingRetry {
-                // The reopened chat ends with the cut-off message; the resend shows it once.
-                // shortcut: the backend's context keeps that copy too, so the model sees it twice;
-                // upgrade by rewinding it first where a backend can (pi has no RPC for it).
-                if let last = transcript.last, last.role == .user, last.text == lastSent?.text {
-                    transcript.removeLast()
-                }
-                resendRetry()
-            }
+            if pendingRetry { resendIntoReopenedChat() }
             sendSilently(.getSessionStats)
         default:
             break

@@ -705,8 +705,7 @@ export class ClaudeAdapter implements CliAdapter {
       this.resumeAt = null;
       this.remember();
     }
-    // The host reopens this file after a crash or restart.
-    host.respond(command.type, true, { sessionFile: this.sessionPath }, undefined, command.id);
+    host.respond(command.type, true, this.resumableFile(), undefined, command.id);
   }
 
   private async abort(host: AdapterHost, id?: string): Promise<void> {
@@ -1019,6 +1018,11 @@ export class ClaudeAdapter implements CliAdapter {
     this.persistedTranscript = this.stream.transcript.length;
   }
 
+  /** The file the host reopens after a crash or restart: only once Claude Code named the session (switch_session needs it). */
+  private resumableFile(): Json {
+    return this.sessionPath && this.sessionId ? { sessionFile: this.sessionPath } : {};
+  }
+
   private stateData(): Json {
     const current = this.models.find((model) => model.id === this.modelId);
     return {
@@ -1027,7 +1031,7 @@ export class ClaudeAdapter implements CliAdapter {
         : null,
       thinkingLevel: this.thinkingLevel(),
       mode: this.modeState(),
-      ...(this.sessionPath ? { sessionFile: this.sessionPath } : {}),
+      ...this.resumableFile(),
       // A message pushed mid-turn becomes its own turn after this one (seen live), not a steer.
       capabilities: { steer: false, images: true, fork: true, rewind: { conversation: true, files: true } },
     };
