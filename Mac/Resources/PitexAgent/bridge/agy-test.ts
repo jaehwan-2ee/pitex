@@ -519,6 +519,8 @@ test("agy approvals: deny, allow once, and a session-only always allow without a
   const answers = () => traffic(record).filter((line) => !line.method && line.result?.outcome);
   try {
     await adapter.handleCommand({ type: "prompt", id: "p1", message: "touch it" }, host);
+    const file = String((responses.find((item) => item.id === "p1")?.data as { sessionFile?: string } | undefined)?.sessionFile ?? "");
+    assert.match(file, /agy-.*\.jsonl$/, "the prompt reply names the file the host reopens after a crash");
     await waitUntil("approval 1", () => count(events, "approval_request") === 1);
     const approval = events.find((event) => event.type === "approval_request");
     assert.equal(approval?.kind, "command");
@@ -1171,10 +1173,14 @@ test("resume degrades when the CLI does not advertise loadSession", { timeout: 2
   try {
     assert.equal(adapter.unavailableReason, null, adapter.unavailableReason ?? "");
     await adapter.handleCommand({ type: "prompt", id: "p1", message: "Hello" }, host);
+    // Nothing the host could reopen after a crash or restart.
+    assert.equal((response(responses, "p1").data as { sessionFile?: string } | undefined)?.sessionFile, undefined);
     await waitUntil("approval", () => count(events, "approval_request") === 1);
     const approval = events.find((event) => event.type === "approval_request");
     await adapter.handleCommand({ type: "approval_response", id: String(approval?.id), decision: "approve" }, host);
     await waitUntil("turn", () => count(events, "agent_end") === 1);
+    await adapter.handleCommand({ type: "get_state", id: "state" }, host);
+    assert.equal((response(responses, "state").data as { sessionFile?: string }).sessionFile, undefined);
     const sessionPath = join(sessionDir, readdirSync(sessionDir).find((name) => name.endsWith(".jsonl")) ?? "");
     await adapter.handleCommand(
       { type: "switch_session", id: "missing", sessionPath: join(sessionDir, "missing.jsonl") },

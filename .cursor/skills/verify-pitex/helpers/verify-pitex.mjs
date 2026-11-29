@@ -12,7 +12,7 @@ const FAKES = join(HERE, "fakes");
 const INSTRUCTIONS = "Pitex verification instructions.";
 
 const PROVIDERS = ["claude", "agy"];
-const GTK_PROVIDERS = ["claude", "claude-toolcards", "claude-markdown", "claude-approvals", "claude-todos", "claude-composer", "claude-usage", "claude-branch", "pi-fit", "agy-branch", "agy", "agy-signin", "stale-codex", "stale-grok"];
+const GTK_PROVIDERS = ["claude", "claude-toolcards", "claude-markdown", "claude-approvals", "claude-todos", "claude-composer", "claude-usage", "claude-branch", "claude-crash", "pi-fit", "agy-branch", "agy", "agy-signin", "stale-codex", "stale-grok"];
 const PATH_ENV = { claude: "CLAUDE_PATH", agy: "AGY_PATH" };
 const FAKE_BIN = { claude: "claude.mjs", agy: "agy.mjs" };
 
@@ -525,7 +525,8 @@ async function driveProvider(provider) {
 
 function driveGtk(provider) {
   if (!GTK_PROVIDERS.includes(provider)) return Promise.resolve(2);
-  const binary = join(REPO, "Linux/target/debug/pitex");
+  // PITEX_BIN: a binary built into another CARGO_TARGET_DIR.
+  const binary = process.env.PITEX_BIN || join(REPO, "Linux/target/debug/pitex");
   if (!existsSync(binary)) {
     console.log(JSON.stringify({ pass: false, observed: `missing ${binary}` }));
     return Promise.resolve(2);
@@ -560,6 +561,10 @@ function driveGtk(provider) {
     DISPLAY: process.env.DISPLAY || "",
     PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
   };
+  if (provider === "claude-crash") {
+    // The fake saves its session like Claude Code, so Retry can reopen and rewind it.
+    env.FAKE_PERSIST = "1";
+  }
   if (provider === "claude-branch") {
     // The fake saves its session like Claude Code, so the SDK can fork it and rewind its files.
     env.FAKE_PERSIST = "1";

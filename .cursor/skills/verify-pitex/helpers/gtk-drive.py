@@ -11,7 +11,7 @@ if runtime:
     os.makedirs(runtime, mode=0o700, exist_ok=True)
     os.chmod(runtime, 0o700)
 
-MENU_Y = {"claude": 248, "claude-toolcards": 248, "claude-markdown": 248, "claude-approvals": 248, "claude-todos": 248, "claude-composer": 248, "claude-usage": 248, "claude-branch": 248}
+MENU_Y = {"claude": 248, "claude-toolcards": 248, "claude-markdown": 248, "claude-approvals": 248, "claude-todos": 248, "claude-composer": 248, "claude-usage": 248, "claude-branch": 248, "claude-crash": 248}
 # The fake Claude answers TOOLCARDS with a Read, an Edit and a failing Bash call.
 TOOLCARDS = "claude-toolcards"
 # MARKDOWN streams a Markdown answer (heading, list, code, math, table, links).
@@ -29,6 +29,10 @@ COMPOSER = "claude-composer"
 USAGE = "claude-usage"
 # BRANCH runs a subagent turn and an edit turn, then folds, rewinds (files too) and forks.
 BRANCH = "claude-branch"
+# CRASH: the agent process dies mid-answer; Retry must reopen the chat with its context.
+CRASH = "claude-crash"
+# Its error row's Retry, measured under the partial answer (sidebar shown).
+CRASH_RETRY = (int(os.environ.get("PITEX_CRASHRETRY_X", "474")), int(os.environ.get("PITEX_CRASHRETRY_Y", "591")))
 # Measured in 1280x800 with the divider dragged up and the sidebar shown.
 METER = (int(os.environ.get("PITEX_METER_X", "950")), 767)
 JUMP = (int(os.environ.get("PITEX_JUMP_X", "770")), int(os.environ.get("PITEX_JUMP_Y", "706")))
@@ -184,7 +188,7 @@ def main():
             return 0
         click(560, 752)
         time.sleep(0.15)
-        if provider in (TOOLCARDS, MARKDOWN, APPROVALS, TODOS, COMPOSER, USAGE, AGY_SIGNIN, BRANCH, AGY_BRANCH):
+        if provider in (TOOLCARDS, MARKDOWN, APPROVALS, TODOS, COMPOSER, USAGE, AGY_SIGNIN, BRANCH, AGY_BRANCH, CRASH):
             # Give the transcript room: drag the editor/console divider up.
             run(["xdotool", "mousemove", "840", "538", "mousedown", "1", "mousemove", "840", "400", "mousemove", "840", "160", "mouseup", "1"])
             time.sleep(0.4)
@@ -200,6 +204,8 @@ def main():
             return usage(evidence, result)
         if provider == BRANCH:
             return branch(evidence, result, project)
+        if provider == CRASH:
+            return crash(evidence, result)
         prompt = {TOOLCARDS: "TOOLCARDS", MARKDOWN: "MARKDOWN"}.get(provider, "Fix the title")
         run(["xdotool", "type", "--delay", "12", prompt])
         time.sleep(0.15)
@@ -591,6 +597,35 @@ def usage(evidence, result):
     result["userMessages"] = notes
     result["pass"] = notes.count("USAGE") == 2
     result["steps"].append("usage")
+    write(evidence, result)
+    return 0 if result["pass"] else 1
+
+
+def crash(evidence, result):
+    """PLAIN first, then CRASH dies mid-answer; Retry resends CRASH, and the fake names the prompts its session holds."""
+    time.sleep(0.6)
+    send_prompt("PLAIN first")
+    time.sleep(2.0)
+    shot(evidence / "04-first-turn.png")
+    send_prompt("CRASH")
+    time.sleep(1.0)
+    shot(evidence / "05-partial-answer.png")
+    time.sleep(3.0)
+    shot(evidence / "06-crashed.png")
+    retry = find_button(evidence, "retry", "Retry") or CRASH_RETRY
+    result["retryAt"] = retry
+    click(*retry)
+    time.sleep(6.0)
+    shot(evidence / "07-retried.png")
+    notes = [json.loads(line) for line in Path(os.environ["FAKE_RECORD"]).read_text().splitlines()]
+    result["userMessages"] = [row["user"] for row in notes if row.get("kind") == "note" and "user" in row]
+    result["crashed"] = any("crashed" in row for row in notes if row.get("kind") == "note")
+    context = [row["contextAfterRetry"] for row in notes if row.get("kind") == "note" and "contextAfterRetry" in row]
+    result["contextAfterRetry"] = context[-1] if context else None
+    # The reopened chat holds the earlier prompt and the retried one once (the cut-off copy rewound).
+    result["pass"] = result["crashed"] and result["contextAfterRetry"] == ["PLAIN first", "CRASH"]
+    result["screenAfterRetry"] = screen_text(evidence / "07-retried.png")[:800]
+    result["steps"].append("crash-retry")
     write(evidence, result)
     return 0 if result["pass"] else 1
 

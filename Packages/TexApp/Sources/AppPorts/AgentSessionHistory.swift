@@ -10,6 +10,19 @@ public enum AgentSessionHistory {
         ["claude", "agy", "codex", "grok"].first { fileName.hasPrefix("\($0)-") } ?? "pi"
     }
 
+    /// The chat a restart reopens: the live `sessionFile` when `backend` owns it and it was
+    /// saved. Otherwise (another backend, nothing on disk yet) the restart opens a fresh chat.
+    public static func reopenable(
+        sessionFile: String?,
+        backend: String,
+        exists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> String? {
+        guard let path = sessionFile, !path.isEmpty,
+              source(fileName: URL(fileURLWithPath: path).lastPathComponent) == backend,
+              exists(path) else { return nil }
+        return path
+    }
+
     /// The row badge: product names, the same in every language.
     public static func sourceLabel(_ source: String) -> String {
         switch source {

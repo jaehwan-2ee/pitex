@@ -301,6 +301,13 @@ final class AgentCoordinator: ObservableObject {
     private var refreshRequestID: String?
     /// A history row of another backend: opened once that backend is up.
     private var pendingResume: AgentSessionSummary?
+    /// The file the chat on screen is saved in (`sessionFile` of `get_state`, or of a
+    /// bridge's prompt reply): what a restart reopens so the chat keeps its context.
+    private var sessionFile: String?
+    /// The restart's own `switch_session` back to `sessionFile` is out; its failure stays silent.
+    private var reopening = false
+    /// The crash Retry's rewind of the cut-off turn: request id, first row of that turn.
+    private var retryRewind: (id: String, index: Int)?
     /// Watches `PiPaths.agentDirectory` so auth/model/settings edits made in
     /// pi's own flows (or by hand) restart the agent without an app relaunch.
     private struct ConfigFileState: Equatable {
@@ -369,6 +376,8 @@ final class AgentCoordinator: ObservableObject {
         // A fork or rewind the process takes with it never answers.
         forkRequest = nil
         rewindOffer = nil
+        reopening = false
+        retryRewind = nil
         prepareTask?.cancel()
         eventTask?.cancel()
         process?.terminate()
@@ -384,6 +393,11 @@ final class AgentCoordinator: ObservableObject {
     /// wanted a connection resets the same way but stays idle — config and
     /// install hooks must not spawn pi for an unopened Assistant.
     func restart() {
+        // The old chat stays on screen; the same backend reopens it so the next message keeps its context.
+        if !transcript.isEmpty, pendingResume == nil,
+           let path = AgentSessionHistory.reopenable(sessionFile: sessionFile, backend: Self.selectedAgentProvider()) {
+            pendingResume = AgentSessionSummary(url: URL(fileURLWithPath: path), date: Date(), title: "")
+        }
         shutdown()
         connection = .idle
         intentionalStop = false
@@ -748,10 +762,6 @@ final class AgentCoordinator: ObservableObject {
         let token = attachedToken
         process = session
         connection = .ready
-        if pendingRetry {
-            pendingRetry = false
-            if let lastSent { dispatch(lastSent.text, images: lastSent.images, steer: false) }
-        }
         eventTask = Task { [weak self] in
             for await event in session.events {
                 guard let self, self.processEpoch.isCurrent(token) else { return }
@@ -763,10 +773,46 @@ final class AgentCoordinator: ObservableObject {
         sendSilently(.getSessionStats)
         sendSilently(.getCommands)
         SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
-        if let session = pendingResume {
-            pendingResume = nil
-            resume(session)
+        openPendingSession()
+    }
+
+    /// After a connect: reopen the chat on screen (a crash Retry resends once it is back),
+    /// open a picked history row, or resend a Retry in the new session.
+    private func openPendingSession() {
+        guard let session = pendingResume else { return resendRetry() }
+        pendingResume = nil
+        guard session.url.path == sessionFile else { return resume(session) }
+        // The same chat: the screen, `lastSent` and the Retry stay until its messages load.
+        do {
+            guard let process else { return resendRetry() }
+            try process.send(.switchSession(path: session.url.path))
+            reopening = true
+        } catch {
+            resendRetry()
         }
+    }
+
+    /// The reopened chat is back with a Retry pending. When it ends with the cut-off prompt (and
+    /// maybe part of its answer), a backend that can rewind drops that turn first, so the model and
+    /// the screen hold the prompt once. Otherwise (pi) the screen keeps the copy the backend keeps,
+    /// so both count the same prompts (Fork and Rewind cut by that count).
+    private func resendIntoReopenedChat() {
+        if capabilities.rewindConversation, let process,
+           let index = transcript.lastIndex(where: { $0.role == .user }), transcript[index].text == lastSent?.text {
+            let id = UUID().uuidString
+            if (try? process.send(.rewind(keepTurns: promptCount - 1, turns: promptCount, conversation: true, files: false, dryRun: false), id: id)) != nil {
+                retryRewind = (id: id, index: index)
+                return
+            }
+        }
+        resendRetry()
+    }
+
+    /// The crash Retry's message goes out (in the reopened chat, or a fresh one when that failed).
+    private func resendRetry() {
+        guard pendingRetry else { return }
+        pendingRetry = false
+        if let lastSent { dispatch(lastSent.text, images: lastSent.images, steer: false) }
     }
 
     private func processDidExit(_ token: UInt64) {
@@ -786,6 +832,8 @@ final class AgentCoordinator: ObservableObject {
         todos = []
         forkRequest = nil
         rewindOffer = nil
+        reopening = false
+        retryRewind = nil
         // A message cut off by the exit gets its final (non-streaming) render.
         finalizeEntries()
         guard !intentionalStop else { return }
@@ -796,12 +844,10 @@ final class AgentCoordinator: ObservableObject {
     }
 
     /// Resends the last message (with its images) through the normal send path. After a
-    /// crash the process starts again first and the message follows once it is up.
+    /// crash the process starts again, reopens the crashed chat, and the message follows.
     func retry() {
         guard let lastSent, !isRunning else { return }
         if case .failed = connection {
-            // shortcut: the restarted process opens a new session, so the retried message
-            // goes without the earlier context; resuming the crashed session would keep it.
             clearRetryOffers()
             pendingRetry = true
             restart()
@@ -1829,6 +1875,7 @@ final class AgentCoordinator: ObservableObject {
             isRunning = true
             if turnStarted == nil { turnStarted = Date() }
         case "agent_end":
+            if let file = event.string("sessionFile") { sessionFile = file }
             noteTurnDuration()
             isRunning = false
             finalizeEntries()
@@ -1927,6 +1974,15 @@ final class AgentCoordinator: ObservableObject {
             handleForkResponse(event)
             return
         }
+        if event.responseCommand == "rewind", let rewind = retryRewind, event.string("id") == rewind.id {
+            retryRewind = nil
+            // Refused: the backend kept the turn, so the screen keeps it too.
+            if event.responseSucceeded, rewind.index <= transcript.count {
+                transcript.removeSubrange(rewind.index...)
+            }
+            resendRetry()
+            return
+        }
         if event.responseCommand == "rewind" {
             handleRewindResponse(event)
             return
@@ -1952,10 +2008,17 @@ final class AgentCoordinator: ObservableObject {
             if event.responseCommand == "get_available_models" {
                 noteCatalogFailure(backend: sessionBackend, reason: event.responseError)
             }
-            statusMessage = message
+            // A restart's own reopen that fails leaves the chat as it was (a fresh session), without an error.
+            let silent = event.responseCommand == "switch_session" && reopening
+            if event.responseCommand == "switch_session" { reopening = false }
+            if !silent { statusMessage = message }
             if event.responseCommand == "set_mode" {
                 // The picker showed the refused pick; read the mode back.
                 sendModelSettings(.getState)
+            }
+            if event.responseCommand == "switch_session" {
+                // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
+                resendRetry()
             }
             if let command = event.responseCommand, command == "prompt" {
                 transcript.append(AgentTranscriptEntry(
@@ -1976,6 +2039,7 @@ final class AgentCoordinator: ObservableObject {
             }
             permissionMode = AgentPermissionMode(event.responseData?["mode"])
             capabilities = AgentCapabilities(state: event.responseData ?? [:])
+            sessionFile = event.responseData?["sessionFile"] as? String
             sendModelSettings(.getAvailableThinkingLevels, id: modelSettingsRequestID)
         case "get_available_thinking_levels":
             modelSettingsRequestID = nil
@@ -2012,9 +2076,15 @@ final class AgentCoordinator: ObservableObject {
             sendModelSettings(.getState, id: modelSettingsRequestID)
         case "new_session":
             sendModelSettings(.getState)
+        case "prompt":
+            // A bridge creates the file with the first prompt; pi named it in get_state.
+            if let file = event.responseData?["sessionFile"] as? String { sessionFile = file }
         case "switch_session":
+            reopening = false
             if event.responseData?["cancelled"] as? Bool != true {
                 requestMessages()
+            } else {
+                resendRetry()
             }
             sendModelSettings(.getState)
         case "get_messages":
@@ -2031,6 +2101,7 @@ final class AgentCoordinator: ObservableObject {
             }
             // The last list of a resumed chat; no activity rows for it.
             todos = AgentTodoItem.list(event.responseData?["todos"])
+            if pendingRetry { resendIntoReopenedChat() }
             sendSilently(.getSessionStats)
         default:
             break

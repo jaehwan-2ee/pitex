@@ -1821,6 +1821,11 @@ pub struct AgentSessionSummary {
     pub source: &'static str,
 }
 
+/// `sessionFile` of a `get_state` or prompt reply.
+fn session_file(data: &Map<String, Value>) -> Option<PathBuf> {
+    data.get("sessionFile").and_then(|f| f.as_str()).filter(|f| !f.is_empty()).map(PathBuf::from)
+}
+
 /// Bridge mirrors are named `<backend>-<id>.jsonl`; any other file is pi's own.
 /// `codex` and `grok` are retired direct backends, recognised only so their old
 /// mirrors stay out of the history list instead of opening as pi sessions.
@@ -2001,6 +2006,13 @@ pub struct AgentCoordinator {
     pending_resume: Option<PathBuf>,
     /// Where pi saves this project's sessions (`--session-dir`).
     session_directory: Option<PathBuf>,
+    /// The file the chat on screen is saved in (`sessionFile` of `get_state`, or of a
+    /// bridge's prompt reply): what a restart reopens so the chat keeps its context.
+    session_file: Option<PathBuf>,
+    /// The restart's own `switch_session` back to `session_file` is out; its failure stays silent.
+    reopening: bool,
+    /// The crash Retry's rewind of the cut-off turn (request id, first row of that turn).
+    retry_rewind: Option<(String, usize)>,
     pub preferred_model_id: Option<String>,
     pub history_limit: usize,
     pub is_running: bool,
@@ -2187,6 +2199,9 @@ impl AgentCoordinator {
             history_requested: false,
             refresh_request_id: None,
             pending_resume: None,
+            session_file: None,
+            reopening: false,
+            retry_rewind: None,
             session_directory: None,
             preferred_model_id: None,
             history_limit: 50,
@@ -2401,14 +2416,7 @@ impl AgentCoordinator {
             Ok(agent) => {
                 self.process = Some(agent);
                 self.connection = Connection::Ready;
-                if std::mem::take(&mut self.pending_retry) {
-                    if let Some((text, images)) = self.last_sent.clone() {
-                        self.dispatch(&text, images, false, None);
-                    }
-                }
-                if let Some(path) = self.pending_resume.take() {
-                    self.resume(&path);
-                }
+                self.open_pending_session();
                 self.send_model_settings(PiRPCCommand::GetState, None);
                 if let Some(process) = &self.process {
                     self.send_to(process, &PiRPCCommand::GetAvailableModels);
@@ -2418,6 +2426,65 @@ impl AgentCoordinator {
             }
             Err(e) => {
                 self.fail_connection(e.to_string());
+            }
+        }
+    }
+
+    /// After a spawn: reopen the chat on screen (a crash Retry resends once it is back),
+    /// open a picked history row, or resend a Retry in the new session.
+    fn open_pending_session(&mut self) {
+        match self.pending_resume.take() {
+            Some(path) if self.session_file.as_ref() == Some(&path) => {
+                // The same chat: the screen, `last_sent` and the Retry stay until its messages load.
+                let command = PiRPCCommand::SwitchSession { path: path.to_string_lossy().into_owned() };
+                self.reopening = self.send_restart_command(&command, None);
+                if !self.reopening {
+                    self.resend_retry();
+                }
+            }
+            Some(path) => self.resume(&path),
+            None => self.resend_retry(),
+        }
+    }
+
+    /// Sends a command of the restart's own flow; unit tests (no process) read it in `prompt_wire`.
+    fn send_restart_command(&mut self, command: &PiRPCCommand, id: Option<&str>) -> bool {
+        #[cfg(test)]
+        if self.process.is_none() {
+            self.prompt_wire.push(command.object());
+            return true;
+        }
+        self.process.as_ref().is_some_and(|p| p.send(command, id).is_ok())
+    }
+
+    /// The reopened chat is back with a Retry pending. When it ends with the cut-off prompt (and
+    /// maybe part of its answer), a backend that can rewind drops that turn first, so the model and
+    /// the screen hold the prompt once. Otherwise (pi) the screen keeps the copy the backend keeps,
+    /// so both count the same prompts (Fork and Rewind cut by that count).
+    fn resend_into_reopened_chat(&mut self) {
+        let last_sent = self.last_sent.as_ref().map(|(text, _)| text.as_str());
+        let cut = self
+            .transcript
+            .iter()
+            .rposition(|e| e.role == TranscriptRole::User)
+            .filter(|&index| Some(self.transcript[index].text.as_str()) == last_sent);
+        if let (Some(index), true) = (cut, self.capabilities.rewind_conversation) {
+            let turns = self.prompt_count();
+            let id = uuid_v4();
+            let command = PiRPCCommand::Rewind { keep_turns: turns - 1, turns, conversation: true, files: false, dry_run: false };
+            if self.send_restart_command(&command, Some(&id)) {
+                self.retry_rewind = Some((id, index));
+                return;
+            }
+        }
+        self.resend_retry();
+    }
+
+    /// The crash Retry's message goes out (in the reopened chat, or a fresh one when that failed).
+    fn resend_retry(&mut self) {
+        if std::mem::take(&mut self.pending_retry) {
+            if let Some((text, images)) = self.last_sent.clone() {
+                self.dispatch(&text, images, false, None);
             }
         }
     }
@@ -2497,6 +2564,8 @@ impl AgentCoordinator {
         // A fork or rewind the process took with it never answers.
         self.fork_request = None;
         self.rewind_offer = None;
+        self.reopening = false;
+        self.retry_rewind = None;
         // A message cut off by the exit gets its final (non-streaming) render.
         self.finalize_entries();
         if !self.intentional_stop {
@@ -2529,6 +2598,8 @@ impl AgentCoordinator {
         self.todos.clear();
         self.fork_request = None;
         self.rewind_offer = None;
+        self.reopening = false;
+        self.retry_rewind = None;
         self.finalize_entries();
         self.ui_revision += 1;
     }
@@ -2537,6 +2608,13 @@ impl AgentCoordinator {
     /// `connection` at `Ready`, which would make `prepare` early-return, so
     /// the state is reset to `Idle` first.
     pub fn restart(&mut self) {
+        // The old chat stays on screen; the same backend reopens it so the next message keeps its context.
+        if !self.transcript.is_empty() && self.pending_resume.is_none() {
+            self.pending_resume = self
+                .session_file
+                .clone()
+                .filter(|path| session_source(path) == self.agent_provider && path.is_file());
+        }
         self.shutdown();
         self.connection = Connection::Idle;
         self.intentional_stop = false;
@@ -3609,6 +3687,9 @@ impl AgentCoordinator {
                 self.turn_started.get_or_insert_with(std::time::Instant::now);
             }
             "agent_end" => {
+                if let Some(file) = session_file(&event.object) {
+                    self.session_file = Some(file);
+                }
                 self.note_turn_duration();
                 if let Some(process) = &self.process {
                     self.send_to(process, &PiRPCCommand::GetSessionStats);
@@ -3743,6 +3824,16 @@ impl AgentCoordinator {
         }
         match event.response_command().as_deref() {
             Some("fork_session") => return self.handle_fork_response(event),
+            Some("rewind") if self.retry_rewind.as_ref().is_some_and(|(id, _)| event.string("id").as_deref() == Some(id.as_str())) => {
+                let (_, index) = self.retry_rewind.take().unwrap_or_default();
+                // Refused: the backend kept the turn, so the screen keeps it too.
+                if event.response_succeeded() {
+                    self.transcript.truncate(index);
+                }
+                self.resend_retry();
+                self.ui_revision += 1;
+                return;
+            }
             Some("rewind") => return self.handle_rewind_response(event),
             _ => {}
         }
@@ -3792,10 +3883,18 @@ impl AgentCoordinator {
                 let backend = self.agent_provider.clone();
                 self.note_catalog_report(&backend, Err(event.response_error()));
             }
-            self.status_message = Some(message.clone());
+            // A restart's own reopen that fails leaves the chat as it was (a fresh session), without an error.
+            let silent = event.response_command().as_deref() == Some("switch_session") && std::mem::take(&mut self.reopening);
+            if !silent {
+                self.status_message = Some(message.clone());
+            }
             if event.response_command().as_deref() == Some("set_mode") {
                 // The picker showed the refused pick; read the mode back.
                 self.send_model_settings(PiRPCCommand::GetState, None);
+            }
+            if event.response_command().as_deref() == Some("switch_session") {
+                // The crashed chat cannot be reopened (no saved backend session): a fresh one gets the message.
+                self.resend_retry();
             }
             if event.response_command().as_deref() == Some("prompt") {
                 self.push_entry(AgentTranscriptEntry {
@@ -3823,6 +3922,7 @@ impl AgentCoordinator {
                     }
                     self.mode = AgentMode::decode(data.get("mode"));
                     self.capabilities = AgentCapabilities::from_state(data);
+                    self.session_file = session_file(data);
                 }
                 self.send_model_settings(
                     PiRPCCommand::GetAvailableThinkingLevels,
@@ -3908,7 +4008,14 @@ impl AgentCoordinator {
             Some("new_session") => {
                 self.send_model_settings(PiRPCCommand::GetState, None);
             }
+            // A bridge creates the file with the first prompt; pi named it in get_state.
+            Some("prompt") => {
+                if let Some(file) = event.response_data().and_then(session_file) {
+                    self.session_file = Some(file);
+                }
+            }
             Some("switch_session") => {
+                self.reopening = false;
                 let cancelled = event
                     .response_data()
                     .and_then(|d| d.get("cancelled"))
@@ -3918,6 +4025,7 @@ impl AgentCoordinator {
                     self.reload_messages();
                 } else {
                     self.send_model_settings(PiRPCCommand::GetState, None);
+                    self.resend_retry();
                 }
             }
             Some("get_messages") => {
@@ -3940,6 +4048,9 @@ impl AgentCoordinator {
                 }
                 // The last list of a resumed chat; no activity rows for it.
                 self.todos = TodoItem::decode_list(event.response_data().and_then(|d| d.get("todos")));
+                if self.pending_retry {
+                    self.resend_into_reopened_chat();
+                }
                 if let Some(process) = &self.process {
                     let _ = process.send(&PiRPCCommand::GetSessionStats, None);
                 }
@@ -4355,7 +4466,7 @@ impl AgentCoordinator {
     }
 
     /// Resends the last message (with its images) through the normal send path. After a
-    /// crash the process starts again first and the message follows once it is up.
+    /// crash the process starts again, reopens the crashed chat, and the message follows.
     pub fn retry(&mut self) {
         let Some((text, images)) = self.last_sent.clone() else { return };
         if self.is_running {
@@ -4365,8 +4476,6 @@ impl AgentCoordinator {
             self.dispatch(&text, images, false, None);
             return;
         }
-        // shortcut: the restarted process opens a new session, so the retried message
-        // goes without the earlier context; resuming the crashed session would keep it.
         self.clear_retry_offers();
         self.pending_retry = true;
         self.restart();
@@ -6783,6 +6892,183 @@ mod session_history_tests {
         assert!(agent.pending_retry);
         agent.submit("another", Vec::new(), false);
         assert!(!agent.pending_retry);
+    }
+
+    /// A crashed claude chat whose bridge named its session file in the prompt reply.
+    fn crashed_chat(name: &str) -> (AgentCoordinator, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pitex-retry-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, "{}\n").unwrap();
+        let mut agent = queue_agent(false);
+        agent.set_agent_provider("claude");
+        agent.submit("hello", Vec::new(), false);
+        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {"sessionFile": file}})));
+        agent.process_did_exit();
+        (agent, file)
+    }
+
+    fn user_rows(agent: &AgentCoordinator) -> Vec<&str> {
+        agent.transcript.iter().filter(|e| e.role == TranscriptRole::User).map(|e| e.text.as_str()).collect()
+    }
+
+    /// Retry on `agent` up to the reopened chat's messages: `saved` is what the backend replays.
+    fn reopen_after_retry(agent: &mut AgentCoordinator, saved: Value) {
+        agent.retry();
+        assert!(agent.pending_resume.is_some(), "the relaunch reopens the crashed chat");
+        agent.open_pending_session();
+        assert_eq!(agent.prompt_wire.last().unwrap()["type"], "switch_session");
+        agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": true, "data": {"cancelled": false}})));
+        assert!(agent.pending_retry, "the resend waits for the chat's messages");
+        agent.messages_request_id = Some("m".into());
+        agent.handle(&response(json!({"type": "response", "id": "m", "command": "get_messages", "success": true, "data": {"messages": saved}})));
+    }
+
+    /// The crashed chat as saved: earlier context, the cut-off prompt and part of its answer.
+    fn saved_with_partial_answer() -> Value {
+        json!([
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": [{"type": "text", "text": "context"}]},
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": [{"type": "text", "text": "half an ans"}]}
+        ])
+    }
+
+    #[test]
+    fn a_crash_retry_rewinds_the_cut_off_turn_and_resends_in_the_reopened_chat() {
+        let (mut agent, file) = crashed_chat("claude-a.jsonl");
+        agent.capabilities.rewind_conversation = true;
+        reopen_after_retry(&mut agent, saved_with_partial_answer());
+        let rewind = agent.prompt_wire.last().unwrap().clone();
+        assert_eq!(rewind["type"], "rewind", "the cut-off turn goes first, partial answer and all");
+        assert_eq!((rewind["keepTurns"].as_u64(), rewind["turns"].as_u64(), rewind["files"].as_bool()), (Some(1), Some(2), Some(false)));
+        assert!(agent.pending_retry, "the message waits for the rewind");
+        let id = agent.retry_rewind.as_ref().unwrap().0.clone();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "rewind", "success": true, "data": {}})));
+        assert!(agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().contains("hello"), "resent in the reopened chat");
+        assert!(!agent.pending_retry);
+        assert_eq!(user_rows(&agent), vec!["earlier", "hello"], "the earlier context is back, the message shows once");
+        assert!(!agent.transcript.iter().any(|e| e.text.contains("half an ans")), "the cut-off answer went with its turn");
+        assert_eq!(agent.prompt_count(), 2, "the bridge counts 1 kept + 1 resent, as the screen does");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn without_rewind_the_screen_keeps_the_copy_the_backend_keeps() {
+        let (mut agent, file) = crashed_chat("claude-e.jsonl");
+        reopen_after_retry(&mut agent, saved_with_partial_answer());
+        assert!(agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().contains("hello"), "resent at once");
+        assert!(!agent.pending_retry);
+        assert_eq!(user_rows(&agent), vec!["earlier", "hello", "hello"], "screen and backend hold the same prompts");
+        assert!(agent.transcript.iter().any(|e| e.text.contains("half an ans")));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        // Cut off before any answer: the saved copy stays too.
+        let (mut agent, file) = crashed_chat("claude-g.jsonl");
+        reopen_after_retry(&mut agent, json!([{"role": "user", "content": "earlier"}, {"role": "user", "content": "hello"}]));
+        assert_eq!(user_rows(&agent), vec!["earlier", "hello", "hello"]);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_refused_retry_rewind_keeps_the_turn_on_screen_and_still_resends() {
+        let (mut agent, file) = crashed_chat("claude-f.jsonl");
+        agent.capabilities.rewind_conversation = true;
+        reopen_after_retry(&mut agent, saved_with_partial_answer());
+        let id = agent.retry_rewind.as_ref().unwrap().0.clone();
+        agent.handle(&response(json!({"type": "response", "id": id, "command": "rewind", "success": false, "error": "This chat no longer matches"})));
+        assert!(agent.prompt_wire.last().unwrap()["message"].as_str().unwrap().contains("hello"));
+        assert_eq!(user_rows(&agent), vec!["earlier", "hello", "hello"], "the backend kept the turn, so the screen does");
+        assert!(agent.rewind_offer.is_none(), "not the user's Rewind confirmation");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_restart_whose_reopen_fails_leaves_no_error() {
+        let dir = std::env::temp_dir().join(format!("pitex-retry-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agy-a.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let mut agent = queue_agent(false);
+        agent.set_agent_provider("agy");
+        agent.submit("hello", Vec::new(), false);
+        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {"sessionFile": file}})));
+        // A config change or agent update, not a crash.
+        agent.restart();
+        agent.open_pending_session();
+        assert_eq!(agent.prompt_wire.last().unwrap()["type"], "switch_session");
+        agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": false, "error": "This agent cannot resume chats."})));
+        assert_eq!(agent.status_message, None, "the automatic reopen fails silently");
+        assert_eq!(agent.prompt_wire.len(), 2, "nothing is resent");
+        assert_eq!(user_rows(&agent), vec!["hello"], "the chat stays on screen");
+        // A switch the user asked for still says why it failed.
+        agent.handle(&response(json!({"type": "response", "id": "u", "command": "switch_session", "success": false, "error": "This agent cannot resume chats."})));
+        assert_eq!(agent.status_message.as_deref(), Some("This agent cannot resume chats."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_relaunch_reopens_the_crashed_chat_before_the_message_goes_out() {
+        let (mut agent, file) = crashed_chat("claude-d.jsonl");
+        agent.retry();
+        // What `spawn_with_tools` runs once the new process is up.
+        agent.open_pending_session();
+        assert_eq!(agent.prompt_wire.len(), 2);
+        assert_eq!(agent.prompt_wire[1]["type"], "switch_session");
+        assert!(agent.pending_retry, "the message waits for the chat's messages");
+        assert_eq!(user_rows(&agent), vec!["hello"], "the crashed chat stays on screen meanwhile");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_crash_retry_that_cannot_reopen_the_chat_still_sends_the_message() {
+        let (mut agent, file) = crashed_chat("claude-b.jsonl");
+        agent.retry();
+        agent.open_pending_session();
+        agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": false, "error": "That conversation has no Claude Code session to resume."})));
+        assert_eq!(agent.prompt_wire.len(), 3, "a fresh session gets the message, as before");
+        assert!(!agent.pending_retry);
+        assert_eq!(agent.status_message, None);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_restart_after_the_first_claude_turn_reopens_the_file_its_end_named() {
+        let dir = std::env::temp_dir().join(format!("pitex-retry-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("claude-first.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let mut agent = queue_agent(false);
+        agent.set_agent_provider("claude");
+        agent.submit("hello", Vec::new(), false);
+        // Claude Code names its session after the prompt reply went out.
+        agent.handle(&response(json!({"type": "response", "id": "p", "command": "prompt", "success": true, "data": {}})));
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end", "outcome": "completed", "sessionFile": file})));
+        agent.restart();
+        assert_eq!(agent.pending_resume.as_deref(), Some(file.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_reopens_the_chat_on_screen_only_for_the_same_backend() {
+        let (mut agent, file) = crashed_chat("claude-c.jsonl");
+        agent.restart();
+        assert_eq!(agent.pending_resume.as_deref(), Some(file.as_path()), "a config change or update keeps the context");
+        // pi names its file in get_state.
+        let mut pi = queue_agent(false);
+        pi.submit("hi", Vec::new(), false);
+        pi.model_settings_request_id = Some("g".into());
+        let pi_file = file.with_file_name("2026-pi.jsonl");
+        std::fs::write(&pi_file, "{}\n").unwrap();
+        pi.handle(&response(json!({"type": "response", "id": "g", "command": "get_state", "success": true, "data": {"sessionFile": pi_file}})));
+        pi.restart();
+        assert_eq!(pi.pending_resume.as_deref(), Some(pi_file.as_path()));
+        // Another backend cannot open this chat.
+        let mut store = crate::settings::SettingsStore::new(Default::default());
+        agent.pending_resume = None;
+        agent.begin_switch("agy".into(), None, &mut store, "");
+        assert_eq!(agent.pending_resume, None);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]

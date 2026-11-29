@@ -134,6 +134,43 @@ function answerInitialize(msg) {
   });
 }
 
+/** The prompts this session holds up to now (the parent chain, so a rewound turn is gone). */
+function promptsInSession() {
+  if (!existsSync(sessionFile)) return [];
+  const rows = new Map(readFileSync(sessionFile, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).map((row) => [row.uuid, row]));
+  const prompts = [];
+  for (let row = rows.get(lastUuid); row; row = rows.get(row.parentUuid)) {
+    if (row.type === "user" && typeof row.message?.content === "string") prompts.unshift(row.message.content.split("\n").at(-1));
+  }
+  return prompts;
+}
+
+/**
+ * CRASH (FAKE_PERSIST, the claude-crash journey): the first time, part of an answer is saved, then
+ * the agent process (the bridge, this CLI's parent) dies mid-turn. Again (Retry): the answer names
+ * the prompts the session holds, so the shot shows whether the reopened chat kept its context.
+ */
+function crash() {
+  const marker = join(projectDir, "fake-crashed-once");
+  if (!existsSync(marker)) {
+    writeFileSync(marker, "1");
+    streamText("Partial answer");
+    send({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: "Partial answer" }] } });
+    setTimeout(() => {
+      recordNote({ crashed: process.ppid });
+      process.kill(process.ppid, "SIGKILL");
+      process.exit(1);
+    }, 1500);
+    return;
+  }
+  const prompts = promptsInSession();
+  const reply = `Session holds ${prompts.length} user messages: ${prompts.join(" | ")}`;
+  recordNote({ contextAfterRetry: prompts });
+  streamText(reply);
+  send({ type: "assistant", session_id: session, message: { role: "assistant", content: [{ type: "text", text: reply }] } });
+  finish("success", reply);
+}
+
 function streamText(text) {
   send({
     type: "stream_event",
@@ -546,6 +583,10 @@ rl.on("line", (line) => {
     if (text.includes("HOLD")) {
       holding = true;
       streamText("Working");
+      return;
+    }
+    if (text.includes("CRASH")) {
+      crash();
       return;
     }
     if (text.includes("PLAIN")) {

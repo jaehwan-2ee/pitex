@@ -823,7 +823,8 @@ export class ClaudeAdapter implements CliAdapter {
     if (stats) this.stats = stats;
     if (events.some((event) => event.type === "agent_end")) this.running = false;
     if (!this.host) return;
-    for (const event of events) this.host.emit(event);
+    // A first prompt's reply precedes the session id, so the turn's end names the reopenable file.
+    for (const event of events) this.host.emit(event.type === "agent_end" ? { ...event, ...this.resumableFile() } : event);
   }
 
   /** `steer` and a prompt during a turn both go into the live streaming-input query at once. */
@@ -844,7 +845,7 @@ export class ClaudeAdapter implements CliAdapter {
       this.resumeAt = null;
       this.remember();
     }
-    host.respond(command.type, true, {}, undefined, command.id);
+    host.respond(command.type, true, this.resumableFile(), undefined, command.id);
   }
 
   private async abort(host: AdapterHost, id?: string): Promise<void> {
@@ -1157,6 +1158,11 @@ export class ClaudeAdapter implements CliAdapter {
     this.persistedTranscript = this.stream.transcript.length;
   }
 
+  /** The file the host reopens after a crash or restart: only once Claude Code named the session (switch_session needs it). */
+  private resumableFile(): Json {
+    return this.sessionPath && this.sessionId ? { sessionFile: this.sessionPath } : {};
+  }
+
   private stateData(): Json {
     const current = this.models.find((model) => model.id === this.modelId);
     return {
@@ -1165,6 +1171,7 @@ export class ClaudeAdapter implements CliAdapter {
         : null,
       thinkingLevel: this.thinkingLevel(),
       mode: this.modeState(),
+      ...this.resumableFile(),
       // A message pushed mid-turn becomes its own turn after this one (seen live), not a steer.
       capabilities: { steer: false, images: true, fork: true, rewind: { conversation: true, files: true } },
     };
