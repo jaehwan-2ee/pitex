@@ -1089,7 +1089,7 @@ impl AppState {
             .registered_sessions
             .iter()
             .find(|session| session.path() == &relative)
-            .map(|session| session.snapshot().text)
+            .map(|session| session.snapshot().text.into())
     }
 
     /// Push settings, theme, font, build command and main file to the
@@ -10199,6 +10199,10 @@ mod ubuntu_preview_tests;
 mod parity_shots;
 
 #[cfg(test)]
+#[path = "../tests/support/typing_cost.rs"]
+mod typing_cost_tests;
+
+#[cfg(test)]
 mod image_picture_tests {
     use super::*;
 
@@ -10627,7 +10631,7 @@ mod symbol_insert_tests {
     }
 
     fn snapshot_text(state: &Rc<RefCell<AppState>>) -> String {
-        state.borrow().model.document_snapshot.as_ref().unwrap().text.clone()
+        state.borrow().model.document_snapshot.as_ref().unwrap().text.to_string()
     }
 
     /// GTK binds to the first thread that initialises it, so the cases run
@@ -11448,7 +11452,7 @@ mod recovery_tests {
     fn session_text(state: &Rc<RefCell<AppState>>, name: &str) -> Option<(String, DocumentSaveState)> {
         state.borrow().model.registered_sessions.iter()
             .find(|session| session.path().raw_value() == name)
-            .map(|session| { let s = session.snapshot(); (s.text, s.save_state) })
+            .map(|session| { let s = session.snapshot(); (s.text.into(), s.save_state) })
     }
 
     /// A window killed with unsaved edits in two files; the next launch

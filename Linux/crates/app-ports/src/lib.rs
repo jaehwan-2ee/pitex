@@ -202,7 +202,7 @@ pub trait ApplicationLogging: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentSnapshot {
     pub revision: u64,
-    pub text: String,
+    pub text: document_session_core::DocumentText,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

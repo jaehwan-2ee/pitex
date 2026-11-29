@@ -492,6 +492,12 @@ jobs:
       - name: Stale-revision rebase and caret regressions
         run: xvfb-run -a cargo test -p pitex-shell --test editor_rebase -- --ignored
         working-directory: Linux
+      - name: Random editing keeps the session equal to the buffer
+        run: xvfb-run -a cargo test -p pitex-shell --test typing_parity -- --ignored
+        working-directory: Linux
+      - name: Keystroke cost does not grow with the document
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib typing_cost_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Full window startup and small project check
         run: |
           # rustc 1.100 writes the lib harness under target/debug/build/.../out.

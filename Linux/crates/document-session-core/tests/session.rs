@@ -268,7 +268,7 @@ fn partial_edits_preserve_unicode_revisions_and_conflicts() {
 // commit (ports of the Swift commitSave(writtenRevision:resolving:) tests).
 
 fn disk(written: &DocumentSnapshot) -> PersistedDocument {
-    PersistedDocument::new(written.text.clone(), None)
+    PersistedDocument::new(written.text.to_string(), None)
 }
 
 fn dirty_session() -> (DocumentSession, DocumentSnapshot) {
@@ -454,13 +454,11 @@ fn offset_conversions_match_a_char_walk() {
     assert_eq!(utf16_len(&text), text.encode_utf16().count());
     let mut boundaries = std::collections::HashMap::new();
     let mut units = 0;
-    for (chars, (byte, ch)) in text.char_indices().enumerate() {
-        assert_eq!(char_to_byte(&text, chars), byte);
+    for (byte, ch) in text.char_indices() {
         boundaries.insert(units, byte);
         units += ch.len_utf16();
     }
     boundaries.insert(units, text.len());
-    assert_eq!(char_to_byte(&text, text.chars().count() + 3), text.len());
     for utf16 in 0..=units + 2 {
         assert_eq!(utf16_to_byte(&text, utf16), boundaries.get(&utf16).copied(), "{utf16}");
     }
@@ -515,4 +513,75 @@ fn typing_in_a_large_document_does_not_hash_it_per_keystroke() {
     let elapsed = started.elapsed();
     println!("100 edits near the top of 8 MB: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
+}
+
+/// Save state must be exactly what hashing the whole text against the disk
+/// baseline says (the old rule), over random typing that keeps returning to
+/// the saved text, with saves, replace-all and conflicts in between.
+#[test]
+fn save_state_matches_hashing_the_text_over_random_edits() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Fixtures/projects/large/main.tex");
+    let large = std::fs::read_to_string(path).unwrap();
+    let mut cut = 20_000;
+    while !large.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound.max(1) as u64) as usize
+    };
+    for (initial, baseline) in [
+        (&large[..cut], None),
+        ("ab\u{1F600}c\r\n", None),
+        ("recovered", Some(DiskContentHash::hashing("on disk"))),
+    ] {
+        let session = DocumentSession::new(&main_file(), initial.to_string(), baseline);
+        let mut undo: Vec<(usize, usize, String)> = Vec::new();
+        for step in 0..2000 {
+            let snapshot = session.snapshot();
+            let text = snapshot.text.to_string();
+            let units = text.encode_utf16().count();
+            let mutation = match next(20) {
+                0 => DocumentMutation::CommitSave { written_disk_hash: DiskContentHash::hashing(&text) },
+                1 => DocumentMutation::ReplaceText(format!("{text}!")),
+                2 if snapshot.conflict.is_none() => DocumentMutation::RecordExternalChange {
+                    observed_disk_hash: DiskContentHash::new(step as u64),
+                },
+                3..=9 if !undo.is_empty() => {
+                    // Undo the last edit, so the text keeps coming back.
+                    let (offset, length, removed) = undo.pop().unwrap();
+                    DocumentMutation::ReplaceRange { utf16_offset: offset, utf16_length: length, text: removed }
+                }
+                _ => {
+                    let offset = next(units + 1);
+                    let length = next(3).min(units - offset);
+                    let inserted = ["x", "", "\u{1F600}", "yz"][next(4)].to_string();
+                    let start = text.encode_utf16().take(offset).count();
+                    let removed: String = String::from_utf16_lossy(
+                        &text.encode_utf16().skip(start).take(length).collect::<Vec<_>>(),
+                    );
+                    if removed.contains('\u{FFFD}') {
+                        continue;
+                    }
+                    undo.push((offset, inserted.encode_utf16().count(), removed));
+                    DocumentMutation::ReplaceRange { utf16_offset: offset, utf16_length: length, text: inserted }
+                }
+            };
+            if matches!(mutation, DocumentMutation::ReplaceText(_) | DocumentMutation::CommitSave { .. }) {
+                undo.clear();
+            }
+            let Ok(after) = session.apply(mutation, snapshot.revision) else { continue };
+            let expected = if after.conflict.is_some() {
+                DocumentSaveState::Conflicted
+            } else if DiskContentHash::hashing(&after.text) != after.disk_baseline_hash {
+                DocumentSaveState::Dirty
+            } else {
+                DocumentSaveState::Clean
+            };
+            assert_eq!(after.save_state, expected, "step {step}");
+        }
+    }
 }

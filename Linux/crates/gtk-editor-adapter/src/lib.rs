@@ -8,7 +8,7 @@
 //! are unichar offsets, so every crossing is converted here.
 
 use app_ports::{merge_pending_edit, DocumentMutation, DocumentMutationResult, DocumentSnapshot};
-use document_session_core::char_to_byte;
+use document_session_core::DocumentText;
 use editor_feature::{EditorDecorationSnapshot, EditorTextRange};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -40,7 +40,9 @@ pub fn utf16_offset_to_char_offset(text: &str, utf16_offset: usize) -> usize {
 struct Shared {
     committed: RefCell<DocumentSnapshot>,
     decorations: RefCell<Option<(usize, EditorDecorationSnapshot)>>,
-    desired_text: RefCell<String>,
+    /// Mirrors the buffer: `committed` plus `unsent`.
+    desired_text: RefCell<DocumentText>,
+    unsent: RefCell<Unsent>,
     is_submitting: Cell<bool>,
     /// Suppresses the next buffer-changed callback during programmatic apply.
     suppress_change: Cell<bool>,
@@ -58,6 +60,17 @@ struct Shared {
     /// char, inserted text, buffer char count before it. The change hook
     /// applies it to `desired_text` instead of copying the whole buffer.
     pending_edit: RefCell<Option<(i32, i32, String, i32)>>,
+}
+
+/// What `desired_text` holds beyond the committed text.
+enum Unsent {
+    Nothing,
+    /// One edit of the committed text: chars `start..end` became `text`.
+    /// It is submitted as is, so a keystroke never compares or diffs the
+    /// document.
+    Edit { start: usize, end: usize, text: String },
+    /// Anything else: the mutation is the diff of the two texts.
+    Diff,
 }
 
 /// A lead byte of 0xF0 or above starts a 4-byte UTF-8 sequence, which is
@@ -126,6 +139,7 @@ impl GtkEditorAdapter {
             committed: RefCell::new(snapshot.clone()),
             decorations: RefCell::new(None),
             desired_text: RefCell::new(snapshot.text.clone()),
+            unsent: RefCell::new(Unsent::Nothing),
             is_submitting: Cell::new(false),
             suppress_change: Cell::new(false),
             has_preedit: Cell::new(false),
@@ -316,43 +330,74 @@ impl GtkEditorAdapter {
             }
             let Some(view) = view.upgrade() else { return };
             // `desired_text` mirrors the buffer between changes, so the one
-            // edit just made is applied to it (O(edit offset)) instead of
-            // copying the whole buffer out of GTK. Any change the signals did
-            // not describe (the char count disagrees, or no edit was
-            // recorded) falls back to the full copy.
+            // edit just made is applied to it (O(log n)) instead of copying
+            // the whole buffer out of GTK. Any change the signals did not
+            // describe (the char count disagrees, or no edit was recorded)
+            // falls back to the full copy.
             let applied = edit.is_some_and(|(start, end, text, before)| {
-                if buffer.char_count() != before - (end - start) + text.chars().count() as i32 {
+                let mut desired = shared.desired_text.borrow_mut();
+                let (start, end) = (start as usize, end as usize);
+                if buffer.char_count() != before - (end - start) as i32 + text.chars().count() as i32
+                    || before as usize != desired.char_len()
+                    || end > desired.char_len()
+                {
                     return false;
                 }
-                let mut desired = shared.desired_text.borrow_mut();
-                let from = char_to_byte(&desired, start as usize);
-                let to = from + char_to_byte(&desired[from..], (end - start) as usize);
-                desired.replace_range(from..to, &text);
+                *desired = desired.replacing_chars(start, end, &text);
+                let mut unsent = shared.unsent.borrow_mut();
+                *unsent = match *unsent {
+                    Unsent::Nothing => Unsent::Edit { start, end, text },
+                    _ => Unsent::Diff,
+                };
                 true
             });
             if !applied {
                 let (start, end) = buffer.bounds();
-                *shared.desired_text.borrow_mut() = buffer.text(&start, &end, true).to_string();
+                *shared.desired_text.borrow_mut() = buffer.text(&start, &end, true).to_string().into();
+                shared.unsent.replace(Unsent::Diff);
             }
             Self::submit_pending_change(session.as_ref(), shared.clone(), buffer, &view);
         });
     }
 
-    /// `submitPendingChangeIfNeeded` — same full-text replace mutation the
-    /// Swift adapter issues, guarded by `isSubmitting` and the desired/committed
-    /// text comparison.
+    /// `submitPendingChangeIfNeeded` — submits what the buffer holds beyond
+    /// the committed text, guarded by `isSubmitting`.
     fn submit_pending_change(
         session: &dyn SessionClient,
         shared: Rc<Shared>,
         buffer: &sourceview5::Buffer,
         view: &sourceview5::View,
     ) {
-        if shared.is_submitting.get()
-            || *shared.desired_text.borrow() == shared.committed.borrow().text
-        {
+        if shared.is_submitting.get() {
             return;
         }
+        let mut mutation = {
+            let committed = shared.committed.borrow();
+            match shared.unsent.replace(Unsent::Nothing) {
+                Unsent::Nothing => return,
+                Unsent::Edit { start, end, text } if start == end && text.is_empty() => return,
+                Unsent::Edit { start, end, text } => {
+                    let location = committed.text.char_to_utf16(start);
+                    DocumentMutation {
+                        base_revision: committed.revision,
+                        range: app_ports::DocumentTextRange {
+                            location,
+                            length: committed.text.char_to_utf16(end) - location,
+                        },
+                        replacement: text,
+                    }
+                }
+                Unsent::Diff => {
+                    let desired = shared.desired_text.borrow();
+                    if *desired == committed.text {
+                        return;
+                    }
+                    DocumentMutation::between(&committed.text, &desired, committed.revision)
+                }
+            }
+        };
         shared.is_submitting.set(true);
+        let submitted = shared.desired_text.borrow().clone();
         // `commitSave`/`recordExternalChange`/`recordSaveConflict` bump the
         // revision without touching the text (autosave, pre-build persist,
         // pre-agent persist all do this while the user keeps typing). When
@@ -361,19 +406,17 @@ impl GtkEditorAdapter {
         // — the keystroke survives.
         let mut attempts = 0;
         loop {
-            let submitted_text = shared.desired_text.borrow().clone();
-            let (base_text, base_revision) = {
-                let committed = shared.committed.borrow();
-                (committed.text.clone(), committed.revision)
-            };
-            if submitted_text == base_text {
-                break;
-            }
-            let mutation = DocumentMutation::between(&base_text, &submitted_text, base_revision);
             match session.submit(&mutation) {
                 DocumentMutationResult::Applied(snapshot) => {
-                    let was_same = *shared.desired_text.borrow() == submitted_text;
-                    if was_same && snapshot.text != submitted_text {
+                    let was_same = matches!(*shared.unsent.borrow(), Unsent::Nothing);
+                    // The session applied our edit to the text we hold at the
+                    // same revision, so it holds `submitted`; the O(1)
+                    // lengths are what can be checked without comparing 8 MB.
+                    debug_assert!(!was_same || snapshot.text == submitted);
+                    if was_same
+                        && (snapshot.text.len() != submitted.len()
+                            || snapshot.text.char_len() != submitted.char_len())
+                    {
                         Self::apply_snapshot(&shared, buffer, Some(view), snapshot, None);
                     } else {
                         shared.committed.replace(snapshot);
@@ -382,6 +425,7 @@ impl GtkEditorAdapter {
                 }
                 DocumentMutationResult::Rejected { current } => {
                     if current.text == shared.committed.borrow().text && attempts < 3 {
+                        mutation.base_revision = current.revision;
                         shared.committed.replace(current);
                         attempts += 1;
                         continue;
@@ -419,9 +463,10 @@ impl GtkEditorAdapter {
     ) {
         let (s, e) = buffer.bounds();
         let current = buffer.text(&s, &e, true).to_string();
-        let shown = pending.unwrap_or_else(|| snapshot.text.clone());
+        shared.unsent.replace(if pending.is_some() { Unsent::Diff } else { Unsent::Nothing });
+        let shown = pending.map(DocumentText::from).unwrap_or_else(|| snapshot.text.clone());
         *shared.desired_text.borrow_mut() = shown.clone();
-        if current != shown {
+        if shown != current {
             // Discard an in-flight IM composition first — replacing storage
             // under marked text makes the input method re-commit its preedit
             // at a stale range, duplicating it.
