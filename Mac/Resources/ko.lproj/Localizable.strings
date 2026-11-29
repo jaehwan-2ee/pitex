@@ -160,6 +160,10 @@
 "sidebar.no_labels_detail" = "\\label 명령을 추가하면 여기에 표시됩니다.";
 "sidebar.no_bib" = "참고문헌 없음";
 "sidebar.no_bib_detail" = ".bib 파일을 열면 항목이 표시됩니다.";
+"sidebar.bib_filter" = "키, 제목, 저자, 연도로 필터";
+"sidebar.bib_no_match" = "필터와 일치하는 항목이 없습니다.";
+"sidebar.bib_insert_cite" = "\\cite 삽입";
+"sidebar.bib_open_entry" = ".bib 파일에서 열기";
 "sidebar.rescan_help" = "프로젝트 파일 다시 검색";
 "sidebar.scan_limited" = "이 폴더는 너무 커서 전체를 표시할 수 없습니다. 모든 파일을 보려면 더 작은 폴더를 여세요.";
 "sidebar.pin_help" = "빌드 대상으로 고정";

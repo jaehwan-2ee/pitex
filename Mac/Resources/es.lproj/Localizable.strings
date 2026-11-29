@@ -179,6 +179,10 @@
 "sidebar.no_labels_detail" = "Añade comandos \\label para verlas aquí.";
 "sidebar.no_bib" = "Sin bibliografía";
 "sidebar.no_bib_detail" = "Abre un archivo .bib para ver sus entradas.";
+"sidebar.bib_filter" = "Filtrar por clave, título, autor, año";
+"sidebar.bib_no_match" = "Ninguna entrada coincide con el filtro.";
+"sidebar.bib_insert_cite" = "Insertar \\cite";
+"sidebar.bib_open_entry" = "Abrir en el archivo .bib";
 "sidebar.rescan_help" = "Volver a analizar los archivos del proyecto";
 "sidebar.scan_limited" = "Esta carpeta es demasiado grande para listarla por completo. Abre una carpeta más pequeña para ver todos los archivos.";
 "sidebar.pin_help" = "Fijar como objetivo de compilación";

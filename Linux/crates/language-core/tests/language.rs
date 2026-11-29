@@ -129,6 +129,80 @@ fn bibtex_index_handles_nested_groups_and_ignores_special_entries() {
 }
 
 #[test]
+fn bibtex_index_keeps_an_unclosed_last_entry_and_skips_comment_and_preamble() {
+    let snapshot = LanguageFileSnapshot::new(
+        "library.bib",
+        1,
+        "@comment{old, x}\n@preamble{\"p\"}\n@article{done, title={A}}\n@article{typing, title={Half",
+        TeXDialect::Bibtex,
+    )
+    .unwrap();
+
+    let keys: Vec<&str> = snapshot.bibliography.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["done", "typing"]);
+    assert_eq!(snapshot.minimap_ranges.len(), 1);
+    assert_eq!(snapshot.diagnostics.len(), 1);
+}
+
+#[test]
+fn bibtex_unclosed_entry_mid_file_stops_at_the_next_entry_line() {
+    let source = "@article{broken, title={Lost\n  author = {Nobody},\n@book{later, title={Later}, author={Kept}, year=2001}\n@misc{last, year=2002}\n";
+    let snapshot = LanguageFileSnapshot::new("refs.bib", 1, source, TeXDialect::Bibtex).unwrap();
+    let fields: Vec<(&str, Option<&str>, Option<&str>, Option<&str>)> = snapshot
+        .bibliography
+        .iter()
+        .map(|e| (e.key.as_str(), e.title.as_deref(), e.author.as_deref(), e.year.as_deref()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("broken", Some("Lost author = Nobody,"), None, None),
+            ("later", Some("Later"), Some("Kept"), Some("2001")),
+            ("last", None, None, Some("2002")),
+        ]
+    );
+    let later = source.find("@book").unwrap() as i64;
+    assert_eq!(snapshot.bibliography[0].range.utf8_length, later);
+    assert_eq!(snapshot.minimap_ranges.len(), 2);
+    assert_eq!(snapshot.diagnostics.len(), 1);
+}
+
+#[test]
+fn bibtex_entries_expose_title_author_and_year() {
+    let source = "@string{jacm = \"J. ACM\"}\n@article{alpha,\n  Title = {A {Nested}\n    Title},\n  % note = {skipped},\n  author = \"Doe, Jane and {R\\\"o}ck, Bob\",\n  journal = jacm,\n  year = 2024,\n}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}";
+    let entries = LanguageIndex::bibliography_entries(source);
+    let snapshot = LanguageFileSnapshot::new("refs.bib", 1, source, TeXDialect::Bibtex).unwrap();
+    assert_eq!(entries, snapshot.bibliography);
+
+    let fields: Vec<(&str, Option<&str>, Option<&str>, Option<&str>)> = entries
+        .iter()
+        .map(|e| (e.key.as_str(), e.title.as_deref(), e.author.as_deref(), e.year.as_deref()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("alpha", Some("A Nested Title"), Some("Doe, Jane and R\\\"ock, Bob"), Some("2024")),
+            ("beta", Some("Part Two"), None, Some("1999")),
+            ("gamma", None, None, None),
+        ]
+    );
+
+    let alpha = &entries[0];
+    assert!(alpha.matches(""));
+    assert!(alpha.matches("ALPHA"));
+    assert!(alpha.matches("nested doe"));
+    assert!(alpha.matches("  2024 "));
+    assert!(!alpha.matches("nested 1999"));
+    assert!(!alpha.matches("jacm"));
+
+    let json = serde_json::to_string(&entries[2]).unwrap();
+    assert!(!json.contains("title"), "{json}");
+    let decoded: BibTeXEntry =
+        serde_json::from_str(r#"{"type":"book","key":"old","range":{"utf8Offset":0,"utf8Length":1}}"#).unwrap();
+    assert_eq!(decoded.title, None);
+}
+
+#[test]
 fn comments_verbatim_and_escaped_commands_are_conservative() {
     let source = "% \\section{commented}\n\\begin{verbatim}\n\\section{verbatim}\n\\label{fake}\n\\end{verbatim}\n\\verb|\\ref{also-fake}|\n\\% \\section{real}";
     let snapshot =

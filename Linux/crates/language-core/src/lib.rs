@@ -584,6 +584,12 @@ pub struct BibTeXEntry {
     pub entry_type: String,
     pub key: String,
     pub range: SourceRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
 }
 
 impl BibTeXEntry {
@@ -595,7 +601,22 @@ impl BibTeXEntry {
             entry_type,
             key,
             range,
+            title: None,
+            author: None,
+            year: None,
         })
+    }
+
+    /// Every whitespace-separated query word occurs, ignoring case, in the
+    /// key, title, author or year.
+    pub fn matches(&self, query: &str) -> bool {
+        let haystack = [Some(&self.key), self.title.as_ref(), self.author.as_ref(), self.year.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|field| field.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        query.to_lowercase().split_whitespace().all(|word| haystack.contains(word))
     }
 }
 
@@ -1173,6 +1194,14 @@ impl ProjectLanguageIndex {
 pub struct LanguageIndex;
 
 impl LanguageIndex {
+    /// The `@entry` records of a .bib text — the sidebar and `\cite` key
+    /// source, without tokenizing the file like `LanguageFileSnapshot`.
+    pub fn bibliography_entries(source: &str) -> Vec<BibTeXEntry> {
+        language_parser::parse("bibliography", source, TeXDialect::Bibtex)
+            .map(|parsed| parsed.bibliography)
+            .unwrap_or_default()
+    }
+
     /// Built-in, symbol, package and project commands matching `prefix`
     /// (with or without its leading `\`), sorted, each with its `\`.
     pub fn command_completions(
@@ -1483,21 +1512,29 @@ mod language_parser {
                 });
                 continue;
             }
-            let Some(end) = balanced_end(bytes, index + 1, opening, closing) else {
-                let range = SourceRange::new(start as i64, (bytes.len() - start) as i64)?;
+            let end = balanced_end(bytes, index + 1, opening, closing);
+            // An unclosed entry is usually the one being typed: it stays
+            // listed with a diagnostic, but ends at the next line starting
+            // with `@` so the entries after it keep their own fields.
+            let unclosed_end = || {
+                (index + 1..bytes.len())
+                    .find(|&i| bytes[i] == b'@' && (bytes[i - 1] == b'\n' || bytes[i - 1] == b'\r'))
+                    .unwrap_or(bytes.len())
+            };
+            let stop = end.map_or_else(unclosed_end, |end| end - 1);
+            let range = SourceRange::new(start as i64, (end.unwrap_or(stop) - start) as i64)?;
+            let mut entry = BibTeXEntry::new(entry_type.clone(), key, range)?;
+            (entry.title, entry.author, entry.year) = bibtex_fields(bytes, index + 1, stop);
+            result.bibliography.push(entry);
+            let Some(end) = end else {
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
                     source_id: source_id.to_string(),
                     command: format!("@{entry_type}"),
                     range,
                 });
-                break;
+                index = stop;
+                continue;
             };
-            let range = SourceRange::new(start as i64, (end - start) as i64)?;
-            result.bibliography.push(BibTeXEntry::new(
-                entry_type.clone(),
-                key,
-                range,
-            )?);
             result.minimap.push(MinimapRange {
                 kind: MinimapRangeKind::Bibliography,
                 range,
@@ -1505,6 +1542,95 @@ mod language_parser {
             index = end;
         }
         Ok(result)
+    }
+
+    /// `(title, author, year)` from the `name = value` list of one entry
+    /// body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces are
+    /// dropped and whitespace collapsed for display. Macros stay unexpanded.
+    fn bibtex_fields(bytes: &[u8], mut index: usize, stop: usize) -> (Option<String>, Option<String>, Option<String>) {
+        let (mut title, mut author, mut year) = (None, None, None);
+        loop {
+            while index < stop && (is_whitespace(bytes[index]) || bytes[index] == b',' || bytes[index] == b'%') {
+                if bytes[index] == b'%' {
+                    while index < stop && bytes[index] != b'\n' && bytes[index] != b'\r' {
+                        index += 1;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            let name_start = index;
+            while index < stop && !is_whitespace(bytes[index]) && bytes[index] != b'=' && bytes[index] != b',' {
+                index += 1;
+            }
+            let name = text(bytes, name_start, index).to_lowercase();
+            while index < stop && is_whitespace(bytes[index]) {
+                index += 1;
+            }
+            if name.is_empty() || index >= stop || bytes[index] != b'=' {
+                break;
+            }
+            index += 1;
+            let mut value = String::new();
+            loop {
+                while index < stop && is_whitespace(bytes[index]) {
+                    index += 1;
+                }
+                let part_start = index;
+                if index < stop && (bytes[index] == b'{' || bytes[index] == b'"') {
+                    let quoted = bytes[index] == b'"';
+                    let mut depth = 0usize;
+                    let mut closed = false;
+                    while index < stop {
+                        let byte = bytes[index];
+                        if byte == b'\\' {
+                            index = std::cmp::min(index + 2, stop);
+                            continue;
+                        }
+                        index += 1;
+                        if byte == b'{' {
+                            depth += 1;
+                        } else if byte == b'}' {
+                            depth = depth.saturating_sub(1);
+                        }
+                        let closes = if quoted {
+                            byte == b'"' && depth == 0 && index - 1 > part_start
+                        } else {
+                            byte == b'}' && depth == 0
+                        };
+                        if closes {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    value.push_str(&text(bytes, part_start + 1, if closed { index - 1 } else { index }));
+                } else {
+                    while index < stop && !is_whitespace(bytes[index]) && bytes[index] != b',' && bytes[index] != b'#' {
+                        index += 1;
+                    }
+                    value.push_str(&text(bytes, part_start, index));
+                }
+                while index < stop && is_whitespace(bytes[index]) {
+                    index += 1;
+                }
+                if index < stop && bytes[index] == b'#' {
+                    index += 1;
+                    continue;
+                }
+                break;
+            }
+            let slot = match name.as_str() {
+                "title" => &mut title,
+                "author" => &mut author,
+                "year" => &mut year,
+                _ => continue,
+            };
+            let value = value.replace(['{', '}'], "").split_whitespace().collect::<Vec<_>>().join(" ");
+            if slot.is_none() && !value.is_empty() {
+                *slot = Some(value);
+            }
+        }
+        (title, author, year)
     }
 
     /// (contentStart, contentEnd, end) of a `{…}` group after `start`.

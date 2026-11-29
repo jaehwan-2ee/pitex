@@ -127,12 +127,28 @@ public struct BibTeXEntry: Hashable, Codable, Sendable {
     public let type: String
     public let key: String
     public let range: SourceRange
+    public var title: String?
+    public var author: String?
+    public var year: String?
 
-    public init(type: String, key: String, range: SourceRange) throws {
+    public init(
+        type: String, key: String, range: SourceRange,
+        title: String? = nil, author: String? = nil, year: String? = nil
+    ) throws {
         guard !type.isEmpty, !key.isEmpty else { throw LanguageCoreError.emptySourceIdentifier }
         self.type = type
         self.key = key
         self.range = range
+        self.title = title
+        self.author = author
+        self.year = year
+    }
+
+    /// Every whitespace-separated query word occurs, ignoring case, in the
+    /// key, title, author or year.
+    public func matches(_ query: String) -> Bool {
+        let haystack = [key, title, author, year].compactMap { $0 }.map { $0.lowercased() }.joined(separator: "\n")
+        return query.lowercased().split(whereSeparator: \.isWhitespace).allSatisfy { haystack.contains($0) }
     }
 }
 
@@ -440,6 +456,12 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
 }
 
 public enum LanguageIndex {
+    /// The `@entry` records of a .bib text — the sidebar and `\cite` key
+    /// source, without tokenizing the file like `LanguageFileSnapshot`.
+    public static func bibliographyEntries(in source: String) -> [BibTeXEntry] {
+        (try? LanguageParser.parse(sourceID: "bibliography", source: source, dialect: .bibtex))?.bibliography ?? []
+    }
+
     /// Built-in, symbol, package and project commands matching `prefix`
     /// (with or without its leading `\`), sorted, each with its `\`.
     public static func commandCompletions(
@@ -619,13 +641,22 @@ private enum LanguageParser {
                 continue
             }
             let end = balancedEnd(bytes, from: index + 1, opening: opening, closing: closing)
+            // An unclosed entry is usually the one being typed: it stays
+            // listed with a diagnostic, but ends at the next line starting
+            // with `@` so the entries after it keep their own fields.
+            let stop = end.map { $0 - 1 } ?? ((index + 1)..<bytes.count).first {
+                bytes[$0] == 64 && (bytes[$0 - 1] == 10 || bytes[$0 - 1] == 13)
+            } ?? bytes.count
+            let range = try SourceRange(utf8Offset: start, utf8Length: (end ?? stop) - start)
+            let fields = bibTeXFields(bytes, from: index + 1, stop: stop)
+            result.bibliography.append(try BibTeXEntry(
+                type: type, key: key, range: range, title: fields.title, author: fields.author, year: fields.year
+            ))
             guard let end else {
-                let range = try SourceRange(utf8Offset: start, utf8Length: bytes.count - start)
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: "@" + type, range: range))
-                break
+                index = stop
+                continue
             }
-            let range = try SourceRange(utf8Offset: start, utf8Length: end - start)
-            result.bibliography.append(try BibTeXEntry(type: type, key: key, range: range))
             result.minimap.append(MinimapRange(kind: .bibliography, range: range))
             index = end
         }
@@ -708,6 +739,60 @@ private enum LanguageParser {
             guard cursor < bytes.count else { return index }
             index = cursor + 1
         }
+    }
+
+    /// `(title, author, year)` from the `name = value` list of one entry
+    /// body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces are
+    /// dropped and whitespace collapsed for display. Macros stay unexpanded.
+    private static func bibTeXFields(
+        _ bytes: [UInt8], from start: Int, stop: Int
+    ) -> (title: String?, author: String?, year: String?) {
+        var fields: [String: String] = [:]
+        var index = start
+        while true {
+            while index < stop, isWhitespace(bytes[index]) || bytes[index] == 44 || bytes[index] == 37 {
+                if bytes[index] == 37 {
+                    while index < stop, bytes[index] != 10, bytes[index] != 13 { index += 1 }
+                } else {
+                    index += 1
+                }
+            }
+            let nameStart = index
+            while index < stop, !isWhitespace(bytes[index]), bytes[index] != 61, bytes[index] != 44 { index += 1 }
+            let name = text(bytes, nameStart, index).lowercased()
+            while index < stop, isWhitespace(bytes[index]) { index += 1 }
+            guard !name.isEmpty, index < stop, bytes[index] == 61 else { break }
+            index += 1
+            var value = ""
+            while true {
+                while index < stop, isWhitespace(bytes[index]) { index += 1 }
+                let partStart = index
+                if index < stop, bytes[index] == 123 || bytes[index] == 34 {
+                    let quoted = bytes[index] == 34
+                    var depth = 0
+                    var closed = false
+                    while index < stop {
+                        let byte = bytes[index]
+                        if byte == 92 { index = min(index + 2, stop); continue }
+                        index += 1
+                        if byte == 123 { depth += 1 } else if byte == 125 { depth = max(0, depth - 1) }
+                        let closes = quoted ? byte == 34 && depth == 0 && index - 1 > partStart : byte == 125 && depth == 0
+                        if closes { closed = true; break }
+                    }
+                    value += text(bytes, partStart + 1, closed ? index - 1 : index)
+                } else {
+                    while index < stop, !isWhitespace(bytes[index]), bytes[index] != 44, bytes[index] != 35 { index += 1 }
+                    value += text(bytes, partStart, index)
+                }
+                while index < stop, isWhitespace(bytes[index]) { index += 1 }
+                if index < stop, bytes[index] == 35 { index += 1; continue }
+                break
+            }
+            guard ["title", "author", "year"].contains(name), fields[name] == nil else { continue }
+            let cleaned = value.filter { $0 != "{" && $0 != "}" }.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if !cleaned.isEmpty { fields[name] = cleaned }
+        }
+        return (fields["title"], fields["author"], fields["year"])
     }
 
     private static func group(after start: Int, bytes: [UInt8]) -> (contentStart: Int, contentEnd: Int, end: Int)? {

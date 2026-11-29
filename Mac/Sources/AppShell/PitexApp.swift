@@ -169,9 +169,12 @@ struct DocumentLabelItem: Identifiable, Hashable, Sendable {
 /// One @entry{key,…} row collected from the project's .bib files.
 struct BibliographyItem: Identifiable, Hashable, Sendable {
     let id: String
-    let key: String
-    let type: String
+    let entry: BibTeXEntry
+    /// Project-relative path for display.
     let file: String
+    let url: URL
+    /// 1-based line of the entry's `@`.
+    let line: Int
 }
 
 /// One `% TODO:`/`% DONE:` comment collected from the project's .tex files.
@@ -2480,8 +2483,8 @@ final class WorkspaceModel: ObservableObject {
     /// Completion key sets: labels are the index's (the build root's tree,
     /// unsaved buffers included); with the active file indexed alone, the
     /// lexed labels of every other project .tex (mtime-cached) join them.
-    /// Citations merge every project .bib file via `bibliographyItems`,
-    /// `\bibitem` keys, and the active buffer when a .bib is open.
+    /// Citations are the keys of `bibliographyItems`, which already read an
+    /// open .bib from its buffer, plus `\bibitem` keys.
     private func refreshCompletionKeys(text: String, mtimes: [URL: Double]) {
         var (scanned, vocabulary) = cachedProjectLabels(mtimes: mtimes)
         var labels = Set(labelItems.map(\.name))
@@ -2492,10 +2495,7 @@ final class WorkspaceModel: ObservableObject {
         if projectLabels != labels { projectLabels = labels }
         projectVocabulary = vocabulary
 
-        var citations = Set(bibliographyItems.map(\.key)).union(indexedBibitems)
-        if activeDocumentURL?.pathExtension.lowercased() == "bib" {
-            citations.formUnion(Self.parseBibliographyKeys(text))
-        }
+        let citations = Set(bibliographyItems.map(\.entry.key)).union(indexedBibitems)
         if citationKeys != citations { citationKeys = citations }
     }
 
@@ -2738,7 +2738,19 @@ final class WorkspaceModel: ObservableObject {
         if let items = disk.bibliography { bibliographyCache = (disk.bibliographyKey, items) }
         // A newer refresh already replaced the cache this result was read against.
         guard let cache = bibliographyCache, cache.key == disk.bibliographyKey else { return }
-        if bibliographyItems != cache.items { bibliographyItems = cache.items }
+        // An open .bib lists its buffer entries (unsaved edits, current
+        // lines) in place of its disk entries.
+        var items = cache.items
+        if let url = activeDocumentURL, url.pathExtension.lowercased() == "bib", let text = documentSnapshot?.text {
+            // Resolve symlinks like the Linux shell, once per .bib file.
+            let target = url.resolvingSymlinksInPath()
+            let activeFiles = Set(items.map(\.url)).filter { $0.resolvingSymlinksInPath() == target }
+            let isActive = { (item: BibliographyItem) in activeFiles.contains(item.url) }
+            let index = items.firstIndex(where: isActive) ?? items.count
+            items.removeAll(where: isActive)
+            items.insert(contentsOf: Self.parseBibliographyItems(in: text, url: url, root: projectURL), at: index)
+        }
+        if bibliographyItems != items { bibliographyItems = items }
     }
 
     /// The active file's todos parse from the live snapshot (keyed by
@@ -2815,6 +2827,21 @@ final class WorkspaceModel: ObservableObject {
         textView.didChangeText()
         textView.window?.makeFirstResponder(textView)
         return true
+    }
+
+    /// BibTeX row: inserts `\cite{key}` at the caret of an editable .tex
+    /// document; otherwise, or when `open` is set, shows the entry's line
+    /// in its .bib file.
+    func activateBibliographyItem(_ item: BibliographyItem, open: Bool) async {
+        if !open, activeDocumentURL?.pathExtension.lowercased() == "tex",
+           insertAtCaret("\\cite{\(item.entry.key)}") {
+            return
+        }
+        if item.url != activeDocumentURL {
+            await activateDocument(item.url)
+        }
+        guard item.url == activeDocumentURL else { return }
+        jumpTo(line: item.line, column: 0)
     }
 
     /// Click-to-jump: activate the item's file when needed, then land the
@@ -3013,9 +3040,6 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    nonisolated private static let bibliographyRegex = try? NSRegularExpression(
-        pattern: #"@([A-Za-z]+)\s*\{\s*([^,\s]+)"#
-    )
 
     /// `%[ \t]*(TODO|DONE):[ \t]*(…)` — one item per comment line, in file
     /// order like the reference editor's checklist.
@@ -3034,18 +3058,7 @@ final class WorkspaceModel: ObservableObject {
         return items
     }
 
-    /// Every @entry key in a .bib text — used for the in-memory buffer's
-    /// contribution to the project citation set.
-    static func parseBibliographyKeys(_ text: String) -> Set<String> {
-        guard let regex = bibliographyRegex else { return [] }
-        let nsText = text as NSString
-        return Set(regex
-            .matches(in: text, range: NSRange(location: 0, length: nsText.length))
-            .map { nsText.substring(with: $0.range(at: 2)) })
-    }
-
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
-        guard let regex = bibliographyRegex else { return [] }
         var items: [BibliographyItem] = []
         for file in files {
             var bibInfo = stat()
@@ -3053,17 +3066,22 @@ final class WorkspaceModel: ObservableObject {
                   // Latin-1 decodes any bytes, so a non-UTF-8 .bib still yields its ASCII keys.
                   let text = (try? String(contentsOf: file, encoding: .utf8))
                     ?? (try? String(contentsOf: file, encoding: .isoLatin1)) else { continue }
-            let nsText = text as NSString
-            let name = (try? relativePath(for: file, root: root ?? file.deletingLastPathComponent()).rawValue) ?? file.lastPathComponent
-            for match in regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
-                items.append(BibliographyItem(
-                    id: "\(file.path)#\(match.range.location)", key: nsText.substring(with: match.range(at: 2)),
-                    type: nsText.substring(with: match.range(at: 1)).lowercased(),
-                    file: name
-                ))
-            }
+            items += parseBibliographyItems(in: text, url: file, root: root)
         }
         return items
+    }
+
+    nonisolated static func parseBibliographyItems(in text: String, url: URL, root: URL?) -> [BibliographyItem] {
+        let name = (try? relativePath(for: url, root: root ?? url.deletingLastPathComponent()).rawValue) ?? url.lastPathComponent
+        let bytes = Array(text.utf8)
+        var line = 1
+        var counted = 0
+        return LanguageIndex.bibliographyEntries(in: text).map { entry in
+            let offset = entry.range.utf8Offset
+            line += bytes[counted..<offset].reduce(0) { $1 == 10 ? $0 + 1 : $0 }
+            counted = offset
+            return BibliographyItem(id: "\(url.path)#\(offset)", entry: entry, file: name, url: url, line: line)
+        }
     }
 
     // MARK: - Build target & console commands

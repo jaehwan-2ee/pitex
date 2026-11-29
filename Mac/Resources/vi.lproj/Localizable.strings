@@ -160,6 +160,10 @@
 "sidebar.no_labels_detail" = "Thêm lệnh \\label để xem tại đây.";
 "sidebar.no_bib" = "Không có thư mục";
 "sidebar.no_bib_detail" = "Mở tệp .bib để xem các mục.";
+"sidebar.bib_filter" = "Lọc theo khóa, tiêu đề, tác giả, năm";
+"sidebar.bib_no_match" = "Không có mục nào khớp với bộ lọc.";
+"sidebar.bib_insert_cite" = "Chèn \\cite";
+"sidebar.bib_open_entry" = "Mở trong tệp .bib";
 "sidebar.rescan_help" = "Quét lại tệp dự án";
 "sidebar.scan_limited" = "Thư mục này quá lớn nên không liệt kê hết được. Hãy mở một thư mục nhỏ hơn để xem mọi tệp.";
 "sidebar.pin_help" = "Ghim làm mục tiêu biên dịch";

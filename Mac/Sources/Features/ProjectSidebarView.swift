@@ -1,4 +1,5 @@
 import AppKit
+import LanguageCore
 import ProjectFeature
 import SwiftUI
 
@@ -24,6 +25,7 @@ struct ProjectSidebarView: View {
     /// Inline-rename state for the TODOs pane (which row, draft text).
     @State private var editingTodoID: DocumentTodoItem.ID?
     @State private var editingTodoText = ""
+    @State private var bibliographyFilter = ""
 
     var body: some View {
         VSplitView {
@@ -204,31 +206,74 @@ struct ProjectSidebarView: View {
                     description: Text("sidebar.no_bib_detail")
                 )
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(workspace.bibliographyItems) { item in
-                            HStack(spacing: 6) {
-                                Image(systemName: "book")
-                                    .foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(verbatim: item.key)
-                                        .lineLimit(1)
-                                    Text(verbatim: "\(item.type) · \(item.file)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                VStack(spacing: 4) {
+                    TextField("sidebar.bib_filter", text: $bibliographyFilter)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .padding(.horizontal, 8)
+                        .accessibilityIdentifier("pitex.sidebar.bibtex.filter")
+                    let items = workspace.bibliographyItems.filter { $0.entry.matches(bibliographyFilter) }
+                    if items.isEmpty {
+                        Text("sidebar.bib_no_match")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 1) {
+                                ForEach(items) { item in
+                                    bibliographyRow(item)
                                 }
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
                         }
                     }
-                    .padding(.horizontal, 4)
                 }
             }
         }
         .frame(maxHeight: .infinity)
         .accessibilityIdentifier("pitex.sidebar.bibtex")
+    }
+
+    private func bibliographyRow(_ item: BibliographyItem) -> some View {
+        let entry = item.entry
+        let meta = [entry.author, entry.year, item.file].compactMap { $0 }.joined(separator: " · ")
+        return Button {
+            Task { await workspace.activateBibliographyItem(item, open: false) }
+        } label: {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "book")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: entry.key)
+                        .lineLimit(1)
+                    if let title = entry.title {
+                        Text(verbatim: title)
+                            .font(.caption)
+                            .lineLimit(2)
+                    }
+                    Text(verbatim: meta)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(entry.title ?? entry.key)
+        .contextMenu {
+            Button("sidebar.bib_insert_cite") {
+                Task { await workspace.activateBibliographyItem(item, open: false) }
+            }
+            .disabled(workspace.activeDocumentURL?.pathExtension.lowercased() != "tex")
+            Button("sidebar.bib_open_entry") {
+                Task { await workspace.activateBibliographyItem(item, open: true) }
+            }
+        }
     }
 
     private var todosPane: some View {
