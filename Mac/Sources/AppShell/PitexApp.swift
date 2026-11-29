@@ -2749,6 +2749,21 @@ final class WorkspaceModel: ObservableObject {
         Task { await appendTodoComment(to: target) }
     }
 
+    /// Replaces the selection with `text` as one undoable edit in the visible,
+    /// editable editor and focuses it. False when there is none (no document,
+    /// read-only, a commit diff covering it) so callers can fall back instead
+    /// of editing a hidden document.
+    @discardableResult func insertAtCaret(_ text: String) -> Bool {
+        guard gitDiff == nil, !isClosing, activeDocumentURL != nil, let textView = environment?.editor.textView,
+              textView.isEditable, !textView.hasMarkedText() else { return false }
+        let range = textView.selectedRange()
+        guard textView.shouldChangeText(in: range, replacementString: text) else { return false }
+        textView.replaceCharacters(in: range, with: text)
+        textView.didChangeText()
+        textView.window?.makeFirstResponder(textView)
+        return true
+    }
+
     /// Click-to-jump: activate the item's file when needed, then land the
     /// caret on the comment's line (the inverse-SyncTeX two-step).
     func openTodo(_ item: DocumentTodoItem) async {

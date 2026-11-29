@@ -223,7 +223,7 @@ struct WorkspaceView: View {
             .accessibilityLabel(String(localized: "editor.symbols"))
             .accessibilityIdentifier("pitex.toolbar.symbols")
             .popover(isPresented: $showingSymbols, arrowEdge: .bottom) {
-                SymbolsPaletteView(onCopy: copySymbol)
+                SymbolsPaletteView(onPick: insertSymbol)
             }
 
             Menu {
@@ -590,11 +590,15 @@ struct WorkspaceView: View {
         }
     }
 
-    /// Copies the palette's LaTeX command for pasting wherever it is needed.
-    private func copySymbol(_ symbol: TexSymbol) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(symbol.command, forType: .string)
+    /// Inserts the palette's LaTeX command at the caret; with no editable
+    /// editor showing it is copied for pasting instead.
+    private func insertSymbol(_ symbol: TexSymbol) {
+        showingSymbols = false
+        if !workspace.insertAtCaret(symbol.command) {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(symbol.command, forType: .string)
+        }
     }
 
     private func showFindPanel() {
@@ -1085,7 +1089,7 @@ private final class EditorConsoleLayoutDelegate: NSObject, NSSplitViewDelegate {
 /// Rows come from the shared `TexSymbolCatalogue` so macOS and Linux list
 /// identical symbols in identical order.
 private struct SymbolsPaletteView: View {
-    let onCopy: (TexSymbol) -> Void
+    let onPick: (TexSymbol) -> Void
     @State private var category = SymbolCategory.greekLetters
 
     var body: some View {
@@ -1108,7 +1112,7 @@ private struct SymbolsPaletteView: View {
                 ) {
                     ForEach(TexSymbolCatalogue.symbols(in: category), id: \.command) { symbol in
                         Button {
-                            onCopy(symbol)
+                            onPick(symbol)
                         } label: {
                             Text(symbol.glyph)
                                 .font(.system(size: 17))

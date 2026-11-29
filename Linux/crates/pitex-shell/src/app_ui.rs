@@ -2207,6 +2207,28 @@ impl AppState {
         }
     }
 
+    /// `insertAtCaret` — replaces the selection with `text` as one undoable
+    /// edit in the visible, editable editor and focuses it. False when there
+    /// is none (no document, read-only, a diff covering it) so the caller
+    /// can fall back instead of editing a hidden document.
+    pub fn insert_at_cursor_action(&mut self, text: &str) -> bool {
+        if self.editor_stack_child() != "editor" {
+            return false;
+        }
+        let Some(editor) = self.editor.clone() else { return false };
+        if !editor.view().is_editable() || editor.has_marked_text() {
+            return false;
+        }
+        let buffer = editor.buffer().clone();
+        buffer.begin_user_action();
+        buffer.delete_selection(true, true);
+        buffer.insert_at_cursor(text);
+        buffer.end_user_action();
+        self.refresh_after_document_change();
+        editor.view().grab_focus();
+        true
+    }
+
     /// `renameTodo`/`removeTodo`/`toggleTodo` — active-document edits come
     /// back as a (UTF-16 range, replacement) applied through the buffer as
     /// a user action (`toggle_comment_action` path); other files are written
@@ -8359,9 +8381,10 @@ fn error_page(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget {
 
 /// Symbols popover — the GTK counterpart of `SymbolsPaletteView`: a
 /// category picker over a glyph grid from the shared `TEX_SYMBOLS`
-/// catalogue. A click copies the exact LaTeX command to the clipboard
-/// and closes the popover.
-fn build_symbols_popover() -> gtk4::Popover {
+/// catalogue. A click inserts the exact LaTeX command at the caret (or
+/// copies it to the clipboard when no editable editor is showing) and
+/// closes the popover.
+fn build_symbols_popover(state: &Rc<RefCell<AppState>>) -> gtk4::Popover {
     let lang = LANG.with(|l| l.get());
     let popover = gtk4::Popover::new();
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -8394,6 +8417,7 @@ fn build_symbols_popover() -> gtk4::Popover {
 
     let rebuild = {
         let popover = popover.clone();
+        let state = state.clone();
         move |flow: &gtk4::FlowBox, index: u32| {
             while let Some(child) = flow.first_child() {
                 flow.remove(&child);
@@ -8407,9 +8431,15 @@ fn build_symbols_popover() -> gtk4::Popover {
                 compat::initial_tooltip(&button, symbol.command);
                 let command = symbol.command;
                 let popover = popover.clone();
+                let state = state.clone();
                 button.connect_clicked(move |button| {
-                    button.clipboard().set_text(command);
                     popover.popdown();
+                    let clipboard = button.clipboard();
+                    with_state_mut(&state, move |s| {
+                        if !s.insert_at_cursor_action(command) {
+                            clipboard.set_text(command);
+                        }
+                    });
                 });
                 flow.append(&button);
             }
@@ -8718,14 +8748,14 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     strip.append(&scroll);
 
     // TeXifier-style symbols palette — the same catalogue + ordering the
-    // macOS `SymbolsPaletteView` renders; a glyph click copies the LaTeX
-    // command to the clipboard. Sits immediately left of the "+" menu like
+    // macOS `SymbolsPaletteView` renders; a glyph click inserts the LaTeX
+    // command at the caret. Sits immediately left of the "+" menu like
     // the macOS tab strip.
     let symbols_btn = gtk4::MenuButton::new();
     symbols_btn.set_icon_name("accessories-character-map-symbolic");
     compat::initial_tooltip(&symbols_btn, &tr(lang, "editor.symbols"));
     a11y(&symbols_btn, "pitex.toolbar.symbols", "editor.symbols");
-    symbols_btn.set_popover(Some(&build_symbols_popover()));
+    symbols_btn.set_popover(Some(&build_symbols_popover(state)));
     strip.append(&symbols_btn);
 
     // "+" menu: the File-menu equivalent — new / open / pin / close; the
@@ -9928,6 +9958,172 @@ mod editor_release_tests {
         // The view shell itself is pinned by GtkSourceView's gutter (see
         // `rebind_editor_widget`); its buffer must not be.
         assert!(buffer.upgrade().is_none(), "old editor buffer still alive");
+    }
+}
+
+#[cfg(test)]
+mod symbol_insert_tests {
+    use super::*;
+
+    fn find_named(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
+        if root.widget_name() == name {
+            return Some(root.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = find_named(&widget, name) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn first_button(root: &gtk4::Widget) -> Option<gtk4::Button> {
+        if let Ok(button) = root.clone().downcast::<gtk4::Button>() {
+            return Some(button);
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = first_button(&widget) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            while context.pending() {
+                context.iteration(false);
+            }
+            if condition() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The real editor column with one open `.tex` session, like the app.
+    fn workspace(text: &str) -> (Rc<RefCell<AppState>>, gtk4::Widget) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let state = Rc::new(RefCell::new(AppState::new(
+            SettingsStore::new(Preferences::default()),
+            tx,
+            "test".into(),
+        )));
+        STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+        let column = UI.with(|ui| build_editor_column(&state, ui));
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&file, text.to_string(), None);
+        {
+            let mut st = state.borrow_mut();
+            st.model.active_document_url = Some(std::path::PathBuf::from("/tmp/main.tex"));
+            st.model.document_snapshot = Some(session.snapshot());
+            st.attach_session(session);
+        }
+        (state, column)
+    }
+
+    fn snapshot_text(state: &Rc<RefCell<AppState>>) -> String {
+        state.borrow().model.document_snapshot.as_ref().unwrap().text.clone()
+    }
+
+    /// GTK binds to the first thread that initialises it, so the cases run
+    /// in one test.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn symbols_insert_at_caret() {
+        adw::init().unwrap();
+        symbol_click_inserts_at_caret();
+        symbol_click_without_document_copies_command();
+        insert_at_cursor_replaces_selection_as_one_undo_step();
+        insert_at_cursor_refuses_without_an_editable_visible_editor();
+    }
+
+    /// A glyph click puts the command into the document at the caret, not
+    /// only on the clipboard.
+    fn symbol_click_inserts_at_caret() {
+        let (state, column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let buffer = editor.buffer().clone();
+        buffer.place_cursor(&buffer.iter_at_offset(1));
+        let glyph = first_glyph(&column);
+        let command = glyph.tooltip_text().expect("glyph tooltip is its command").to_string();
+        glyph.emit_clicked();
+        let expected = format!("a{command}b");
+        drive_until("symbol insert reached the model", || snapshot_text(&state) == expected);
+    }
+
+    /// With no document showing, a glyph click copies the command instead.
+    fn symbol_click_without_document_copies_command() {
+        let (state, column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        state.borrow_mut().model.document_snapshot = None;
+        let glyph = first_glyph(&column);
+        let command = glyph.tooltip_text().expect("glyph tooltip is its command").to_string();
+        let clipboard = glyph.clipboard();
+        clipboard.set_text("SENTINEL");
+        glyph.emit_clicked();
+        let copied = Rc::new(RefCell::new(None::<String>));
+        {
+            let copied = copied.clone();
+            clipboard.read_text_async(None::<&gio::Cancellable>, move |text| {
+                *copied.borrow_mut() = Some(text.ok().flatten().map(Into::into).unwrap_or_default());
+            });
+        }
+        drive_until("clipboard read finished", || copied.borrow().is_some());
+        assert_eq!(copied.borrow().as_deref(), Some(command.as_str()));
+        assert_eq!(editor.text(), "ab");
+    }
+
+    fn first_glyph(column: &gtk4::Widget) -> gtk4::Button {
+        let menu = find_named(column, concat!("pitex.toolbar", ".symbols"))
+            .and_then(|w| w.downcast::<gtk4::MenuButton>().ok())
+            .expect("symbols menu button");
+        let palette = menu.popover().expect("symbols popover").upcast::<gtk4::Widget>();
+        first_button(&find_named(&palette, concat!("pitex.symbols", ".palette")).unwrap()
+            .last_child().unwrap())
+            .expect("first glyph button")
+    }
+
+    fn insert_at_cursor_replaces_selection_as_one_undo_step() {
+        let (state, _column) = workspace("x = y");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let buffer = editor.buffer().clone();
+        buffer.select_range(&buffer.iter_at_offset(2), &buffer.iter_at_offset(3));
+        assert!(state.borrow_mut().insert_at_cursor_action("\\alpha"));
+        drive_until("insert reached the model", || snapshot_text(&state) == "x \\alpha y");
+        buffer.undo();
+        drive_until("undo reached the model", || snapshot_text(&state) == "x = y");
+    }
+
+    fn insert_at_cursor_refuses_without_an_editable_visible_editor() {
+        let (state, _column) = workspace("ab");
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        editor.view().set_editable(false);
+        assert!(!state.borrow_mut().insert_at_cursor_action("\\alpha"));
+        editor.view().set_editable(true);
+        // An open commit diff covers the editor: never edit a hidden document.
+        state.borrow_mut().model.git_diff = Some(crate::model::GitDiff {
+            id: 1,
+            source: crate::model::GitDiffSource::WorkingTree { staged: false },
+            file: None,
+            sections: None,
+            error: None,
+        });
+        assert!(!state.borrow_mut().insert_at_cursor_action("\\alpha"));
+        state.borrow_mut().model.git_diff = None;
+        state.borrow_mut().model.document_snapshot = None;
+        assert!(!state.borrow_mut().insert_at_cursor_action("\\alpha"));
+        assert_eq!(editor.text(), "ab");
     }
 }
 
