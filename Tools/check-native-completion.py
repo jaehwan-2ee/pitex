@@ -2,12 +2,13 @@
 r"""check-native-completion.py <Build/Products/Release>
 
 Hosts the real WorkspaceModel + WorkspaceView editor in a real window and
-verifies the native completion popup is PASSIVE: an automatic 200ms debounce
-trigger may show candidates, but nothing enters the text until the user picks
-one. Covers the reported bug (\in auto-becoming \include with the suffix
-selected) plus backspace/retype, unknown prefixes, Down+Escape restore,
-Down+Return acceptance, ref/cite keys, a Unicode prefix, comma-separated
-cite tokens and IME marked text.
+verifies the native completion popup: an automatic 200ms debounce trigger may
+show candidates with the first row selected, but nothing enters the text until
+the user accepts one with Return/Tab. Covers the reported bug (\in
+auto-becoming \include with the suffix selected) plus backspace/retype,
+unknown prefixes, Down+Escape restore, Return acceptance of the first row,
+ref/cite keys, a Unicode prefix, comma-separated cite tokens, IME marked text,
+and typing past the popup.
 
 Input goes through real queued keyDown events (NSApp.postEvent) and the
 stage sequence is a chain of one-shot Timers registered in .common AND
@@ -608,9 +609,8 @@ struct StepDelay: ExpressibleByFloatLiteral {
                         "Down+Return must accept sec:intro, tail '\(tail())'")
                 stage("\\ref literal, custom key kept, sec:intro accepted")
             }),
-            // Selecting the already-exact first candidate still consumes
-            // Return. Text equality alone cannot distinguish that acceptance
-            // from the unselected Return which must insert a newline.
+            // Return on the preselected, already-exact first candidate is an
+            // acceptance: no newline, no change.
             (0.05, { key(escape.code, chars: escape.chars); type("\n") }),
             (0.1, { type("\\ref{sec:end") }),
             gated(0.4, "\\ref{sec:end", visible: true) {
@@ -621,7 +621,6 @@ struct StepDelay: ExpressibleByFloatLiteral {
                 exactMatchText = textView.string
                 exactMatchSelection = textView.selectedRange()
                 finalInsertionsBeforeExactMatch = CompleteRecorder.finalInsertions
-                key(down.code, chars: down.chars)
             },
             (0.1, { key(ret.code, chars: ret.chars) }),
             (0.1, {
@@ -708,21 +707,22 @@ struct StepDelay: ExpressibleByFloatLiteral {
                         "unmark must commit the literal text, tail '\(tail())'")
                 stage("IME marked text suppressed completion; commit stayed literal")
             }),
-            // Ordinary delimiters typed through an unselected automatic
-            // popup must be inserted literally, never accept its first row.
+            // Return accepts the preselected first row (\in itself); ordinary
+            // delimiters typed through the popup stay literal and never
+            // accept a row.
             (0.05, { type("\n\\in") }),
-            gated(0.4, "\\in", visible: true) { requirePopup("before literal Return"); key(ret.code, chars: ret.chars) },
+            gated(0.4, "\\in", visible: true) { requirePopup("before Return"); key(ret.code, chars: ret.chars) },
             (0.1, {
-                literal("\\in\n", "unselected Return")
-                requireClosed("unselected Return")
+                literal("\\in", "Return accepts the preselected first row")
+                requireClosed("first-row Return")
                 callsAfterDismiss = CompleteRecorder.calls
             }),
             (0.7, {
-                literal("\\in\n", "700ms after unselected Return")
-                requireClosed("700ms after unselected Return")
-                require(CompleteRecorder.calls == callsAfterDismiss, "literal Return must not reopen")
+                literal("\\in", "700ms after first-row Return")
+                requireClosed("700ms after first-row Return")
+                require(CompleteRecorder.calls == callsAfterDismiss, "accepting must not reopen")
             }),
-            (0.05, { type("\\in") }),
+            (0.05, { type("\n\\in") }),
             gated(0.4, "\\in", visible: true) { requirePopup("before literal space"); type(" ") },
             (0.1, {
                 literal("\\in ", "unselected space")
@@ -745,7 +745,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
                 literal("\\in{", "700ms after unselected brace")
                 requireClosed("700ms after unselected brace")
                 require(CompleteRecorder.calls == callsAfterDismiss, "literal brace must not reopen")
-                stage("Return, space and brace stayed literal through unselected popups; no reopen")
+                stage("Return accepted the first row; space and brace stayed literal through popups; no reopen")
             }),
             // The session submit is async — poll until it lands or the
             // bound is hit.
