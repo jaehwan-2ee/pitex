@@ -51,6 +51,20 @@ const LOCAL_SUGGESTION = [
   },
 ];
 
+test("a Claude compaction reaches the hosts as compaction_end so they resend the editor context", () => {
+  // Manual /compact and auto-compaction both arrive as this system row; hosts clear what they sent on compaction_end.
+  for (const trigger of ["manual", "auto"]) {
+    const events = mapClaudeMessage(
+      { type: "system", subtype: "compact_boundary", compact_metadata: { trigger, pre_tokens: 62186 } },
+      createClaudeStreamState()
+    );
+    assert.deepEqual(events.map((event) => event.type), ["compaction_end"]);
+    assert.equal(events[0].aborted, undefined);
+    assert.equal(events[0].errorMessage, undefined);
+  }
+  assert.deepEqual(mapClaudeMessage({ type: "system", subtype: "init", model: "m" }, createClaudeStreamState()), []);
+});
+
 test("claude messages map to pi events without repeating streamed text", () => {
   const state = createClaudeStreamState();
   const events = [

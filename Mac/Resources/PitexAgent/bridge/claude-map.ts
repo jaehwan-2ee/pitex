@@ -1031,6 +1031,10 @@ export function mapClaudeMessage(message: unknown, state: ClaudeStreamState): Js
     case "result":
       closeTurn(state, row, out);
       break;
+    case "system":
+      // Manual /compact and auto-compaction: the hosts resend the editor context after this.
+      if (row.subtype === "compact_boundary") out.push({ type: "compaction_end" });
+      break;
   }
   return stampTurn(out, state.turnId);
 }
