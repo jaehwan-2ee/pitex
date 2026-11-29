@@ -17,6 +17,9 @@ struct AgentPanel: View {
     @ObservedObject var settings: SettingsStore
     @ObservedObject private var subscriptionUsage = SubscriptionUsageStore.shared
     @State private var draft = ""
+    /// The composer's caret, so an `@` mention can sit anywhere in the draft.
+    /// Code that replaces `draft` resets this to nil (end of draft), so it never indexes an old string.
+    @State private var draftSelection: TextSelection?
     /// The highlighted row of the `/` or `@` list.
     @State private var completionIndex = 0
     @State private var showAllQueued = false
@@ -135,6 +138,7 @@ struct AgentPanel: View {
         .onChange(of: coordinator.pendingComposerInsertion) { _, insertion in
             if let insertion {
                 draft += insertion
+                draftSelection = nil
                 coordinator.pendingComposerInsertion = nil
             }
         }
@@ -142,6 +146,7 @@ struct AgentPanel: View {
             // A forked or rewound prompt, or a quoted chat, replaces the draft.
             if let replacement {
                 draft = replacement
+                draftSelection = nil
                 coordinator.composerReplacement = nil
                 composerFocused = true
             }
@@ -348,7 +353,7 @@ struct AgentPanel: View {
             .accessibilityLabel(Text("assistant.attach_help"))
             .accessibilityIdentifier("pitex.assistant.attach")
 
-            TextField("assistant.message_placeholder", text: $draft, axis: .vertical)
+            TextField("assistant.message_placeholder", text: $draft, selection: $draftSelection, axis: .vertical)
                 .font(.system(size: settings.aiFontSize))
                 .textFieldStyle(.roundedBorder)
                 // Grows with content up to 8 visible lines, then scrolls.
@@ -424,6 +429,7 @@ struct AgentPanel: View {
             ForEach(Array(slashMatches.enumerated()), id: \.element.id) { index, command in
                 Button {
                     draft = "/\(command.name) "
+                    draftSelection = nil
                 } label: {
                     HStack(spacing: 6) {
                         Text(verbatim: "/\(command.name)")
@@ -457,11 +463,16 @@ struct AgentPanel: View {
     /// A list the user closed with Escape stays closed until the draft changes.
     @State private var dismissedDraft: String?
 
-    /// `@` nearest the end of the draft.
-    // shortcut: SwiftUI's TextField hides the caret, so the mention must end the draft; an NSTextView wrapper would allow mid-text mentions.
+    /// `@` nearest before the caret (the end of the draft before the field reports one).
     private var activeMention: AgentFileMention? {
         guard draft != dismissedDraft else { return nil }
-        return AgentFileMention.active(in: draft, cursor: draft.count)
+        return AgentFileMention.active(in: draft, cursor: draftCursor)
+    }
+
+    /// The caret as a Character offset; a selection counts from its end.
+    private var draftCursor: Int {
+        guard case .selection(let range)? = draftSelection?.indices else { return draft.count }
+        return draft.distance(from: draft.startIndex, to: min(range.upperBound, draft.endIndex))
     }
 
     private var mentionMatches: [String] {
@@ -519,6 +530,7 @@ struct AgentPanel: View {
         let commands = slashMatches
         if !commands.isEmpty {
             draft = "/\(commands[min(completionIndex, commands.count - 1)].name) "
+            draftSelection = nil
             return .handled
         }
         let paths = mentionMatches
@@ -533,7 +545,9 @@ struct AgentPanel: View {
 
     private func insertMention(_ path: String) {
         guard let mention = activeMention else { return }
-        draft = mention.apply(to: draft, path: path).text
+        let applied = mention.apply(to: draft, path: path)
+        draft = applied.text
+        draftSelection = TextSelection(insertionPoint: draft.index(draft.startIndex, offsetBy: applied.cursor))
         composerFocused = true
     }
 
@@ -574,6 +588,7 @@ struct AgentPanel: View {
                         if let taken = coordinator.takeQueued(item.id) {
                             let rest = draft.trimmingCharacters(in: .whitespacesAndNewlines)
                             draft = rest.isEmpty ? taken.text : taken.text + "\n" + draft
+                            draftSelection = nil
                             composerFocused = true
                         }
                     }
@@ -783,6 +798,7 @@ struct AgentPanel: View {
         guard canSend else { return }
         coordinator.send(prompt: draft, now: now)
         draft = ""
+        draftSelection = nil
         // Sending follows the transcript again.
         scrollPin.jump()
     }

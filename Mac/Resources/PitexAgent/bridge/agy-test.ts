@@ -42,6 +42,7 @@ const auth = process.env.FAKE_AUTH || "ok";
 const sticky = process.env.FAKE_STICKY_MODE === "1";
 const noMode = process.env.FAKE_NO_MODE === "1";
 const newDelay = Number(process.env.FAKE_NEW_DELAY_MS || 0);
+const noAppend = process.env.FAKE_NO_APPEND === "1";
 // FAKE_SESSIONS_FILE is re-read on each session/list, so a test can add a session mid-run.
 const listed = () => JSON.parse(process.env.FAKE_SESSIONS_FILE ? readFileSync(process.env.FAKE_SESSIONS_FILE, "utf8") : process.env.FAKE_SESSIONS || "[]");
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
@@ -102,7 +103,13 @@ const runCommand = (id, status) => ({
 
 function prompt(msg) {
   promptId = msg.id;
-  const text = msg.params.prompt.find((block) => block.type === "text").text;
+  // An agy without systemPrompt.append gets the instructions ahead of the first prompt.
+  const text = msg.params.prompt.find((block) => block.type === "text").text.replace(/^Be terse\\.\\n\\n/, "");
+  if (text.startsWith("fail")) {
+    promptId = null;
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "Model overloaded" } });
+    return;
+  }
   if (text.startsWith("slow")) {
     // Measured on agy: after the command ends, the model takes seconds to reply, and a
     // usage_update can come before any reply text.
@@ -186,7 +193,7 @@ function handle(msg) {
           loadSession: process.env.FAKE_NO_LOAD !== "1",
           promptCapabilities: { image: process.env.FAKE_NO_IMAGE !== "1" },
           sessionCapabilities: { list: {}, load: {}, resume: {}, close: {} },
-          _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+          _meta: { antigravity: noAppend ? { tier: true } : { tier: true, systemPrompt: { append: true } } },
         },
         authMethods: [{ id: "oauth-personal" }, { id: "gemini-api-key" }],
       });
@@ -208,7 +215,7 @@ function handle(msg) {
     case "session/load":
       reply(sessionResult(msg.params.sessionId));
       // agy replays history after the load response.
-      setTimeout(() => update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "Earlier question" } }), 60);
+      setTimeout(() => update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: (noAppend ? "Be terse.\\n\\n" : "") + "Earlier question" } }), 60);
       setTimeout(() => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Restored answer" } }), 160);
       setTimeout(() => update({ sessionUpdate: "tool_call", toolCallId: "w1", name: "write_file", kind: "edit", status: "in_progress", title: "Write refs.bib", rawInput: { TargetFile: "refs.bib" } }), 170);
       setTimeout(() => update({ sessionUpdate: "tool_call_update", toolCallId: "w1", status: "completed", content: [{ type: "diff", path: "refs.bib", newText: "@misc{x}\\n" }] }), 180);
@@ -751,6 +758,75 @@ test("agy sessions for this project are mirrored once into the history list", { 
     assert.equal(existsSync(join(dir, "escape.jsonl")), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("agy without systemPrompt.append gets the instructions once, ahead of the first prompt", { timeout: 20_000 }, async () => {
+  const prepared = prepare({ FAKE_NO_APPEND: "1" });
+  const listFile = join(prepared.dir, "listed.json");
+  writeFileSync(listFile, JSON.stringify([{ sessionId: "old-1", cwd: prepared.project, title: "Old one", updatedAt: "2026-01-01T00:00:00Z" }]));
+  prepared.env.FAKE_SESSIONS_FILE = listFile;
+  const booted = await boot(prepared);
+  const { adapter, host, events, responses, record } = booted;
+  const prompts = () => traffic(record).filter((line) => line.method === "session/prompt").map((line) => line.params.prompt.at(-1).text);
+  try {
+    assert.equal(traffic(record).find((line) => line.method === "session/new")?.params._meta, undefined);
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "usage one" }, host);
+    await waitUntil("first turn end", () => count(events, "agent_end") === 1);
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "usage two" }, host);
+    await waitUntil("second turn end", () => count(events, "agent_end") === 2);
+    assert.deepEqual(prompts(), ["Be terse.\n\nusage one", "usage two"]);
+    // The transcript and the mirror keep the prompt the user typed.
+    await adapter.handleCommand({ type: "get_messages", id: "live" }, host);
+    const live = JSON.stringify(response(responses, "live").data);
+    assert.match(live, /usage one/);
+    assert.doesNotMatch(live, /Be terse/);
+    const mirror = readdirSync(prepared.sessionDir).find((name) => name.endsWith(".jsonl") && name !== "agy-old-1.jsonl");
+    assert.ok(mirror);
+    const mirrored = readFileSync(join(prepared.sessionDir, mirror), "utf8");
+    assert.match(mirrored, /usage one/);
+    assert.doesNotMatch(mirrored, /Be terse/);
+
+    // agy replays the prefixed prompt on session/load; the transcript drops the prefix.
+    await adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: join(prepared.sessionDir, "agy-old-1.jsonl") }, host);
+    assert.equal(response(responses, "sw").success, true);
+    await adapter.handleCommand({ type: "get_messages", id: "loaded" }, host);
+    const loaded = (response(responses, "loaded").data as { messages: Record<string, any>[] }).messages;
+    assert.equal(loaded[0]?.content[0]?.text, "Earlier question");
+    // A loaded session already holds the instructions.
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host);
+    await waitUntil("third turn end", () => count(events, "agent_end") === 3);
+    assert.equal(prompts().at(-1), "usage three");
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("agy without systemPrompt.append: a session loaded at once gets no instructions; a failed first prompt keeps them", { timeout: 20_000 }, async () => {
+  const prepared = prepare({ FAKE_NO_APPEND: "1" });
+  const listFile = join(prepared.dir, "listed.json");
+  writeFileSync(listFile, JSON.stringify([{ sessionId: "old-1", cwd: prepared.project, title: "Old one", updatedAt: "2026-01-01T00:00:00Z" }]));
+  prepared.env.FAKE_SESSIONS_FILE = listFile;
+  const booted = await boot(prepared);
+  const { adapter, host, events, responses, record } = booted;
+  const prompts = () => traffic(record).filter((line) => line.method === "session/prompt").map((line) => line.params.prompt.at(-1).text);
+  try {
+    // Boot opened a session/new for the catalog; picking an old conversation must not inherit its prefix.
+    await adapter.handleCommand({ type: "switch_session", id: "sw", sessionPath: join(prepared.sessionDir, "agy-old-1.jsonl") }, host);
+    assert.equal(response(responses, "sw").success, true);
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "usage one" }, host);
+    await waitUntil("first turn end", () => count(events, "agent_end") === 1);
+    assert.deepEqual(prompts(), ["usage one"]);
+
+    // In a new session, a first prompt agy refuses does not spend the instructions.
+    await adapter.handleCommand({ type: "new_session", id: "n" }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "fail two" }, host);
+    await waitUntil("failed turn end", () => count(events, "agent_end") === 2);
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "usage three" }, host);
+    await waitUntil("third turn end", () => count(events, "agent_end") === 3);
+    assert.deepEqual(prompts().slice(1), ["Be terse.\n\nfail two", "Be terse.\n\nusage three"]);
+  } finally {
+    await shutdown(booted);
   }
 });
 

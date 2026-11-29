@@ -485,6 +485,9 @@ jobs:
       - name: Search navigation and match counter on GTK 4.6
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview search::tests::navigation_counts_edits_and_unicode -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Agent image thumbnails on GTK 4.6
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview image_picture_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Replaced editors release their buffer and state on GTK 4.6
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib --no-default-features --features markdown-preview,equation-preview,embedded-preview editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

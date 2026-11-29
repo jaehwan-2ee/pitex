@@ -1523,8 +1523,6 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         });
         entry.add_controller(keys);
     }
-    // shortcut: paste and drop of images need GTK 4.6+ bindings; Ubuntu 22.04 builds attach images with the button only.
-    #[cfg(feature = "modern-gtk")]
     {
         // A pasted image becomes a chip; text pastes as usual.
         let state = state.clone();
@@ -1544,7 +1542,6 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
             });
         });
     }
-    #[cfg(feature = "modern-gtk")]
     {
         // Dropped image files become chips; other files go in as paths.
         let drop = gtk4::DropTarget::new(gtk4::gdk::FileList::static_type(), gtk4::gdk::DragAction::COPY);
@@ -1566,7 +1563,7 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     }
 
     // Context meter: bar and "38% · 76k/200k"; the popover lists tokens and cost.
-    // A plain button and popover: MenuButton::set_child needs GTK 4.6 bindings.
+    // A plain button with its own popover.
     let meter = gtk4::Button::new();
     meter.set_valign(gtk4::Align::End);
     meter.set_has_frame(false);

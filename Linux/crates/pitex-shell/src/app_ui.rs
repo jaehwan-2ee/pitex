@@ -6925,13 +6925,6 @@ fn with_app(f: impl FnOnce(&mut AppState) + 'static) {
 }
 
 /// A thumbnail at most `size` px on its long side; None when the bytes do not decode.
-// shortcut: GTK 4.6 builds (Ubuntu 22.04) show no thumbnails; Texture::from_bytes is 4.6+ API they do not bind.
-#[cfg(not(feature = "modern-gtk"))]
-fn image_picture(_image: &crate::composer::AgentImage, _size: i32) -> Option<gtk4::Picture> {
-    None
-}
-
-#[cfg(feature = "modern-gtk")]
 fn image_picture(image: &crate::composer::AgentImage, size: i32) -> Option<gtk4::Picture> {
     let texture = gdk::Texture::from_bytes(&glib::Bytes::from_owned(image.decoded())).ok()?;
     let picture = gtk4::Picture::for_paintable(&texture);
@@ -8418,9 +8411,7 @@ fn build_symbols_popover() -> gtk4::Popover {
                     button.clipboard().set_text(command);
                     popover.popdown();
                 });
-                // `insert(-1)` appends — `FlowBox::append` needs gtk4 v4_6,
-                // absent from the Ubuntu 22.04 no-default-features build.
-                flow.insert(&button, -1);
+                flow.append(&button);
             }
         }
     };
@@ -9614,6 +9605,21 @@ mod ubuntu_preview_tests;
 #[cfg(test)]
 #[path = "../tests/support/parity_shots.rs"]
 mod parity_shots;
+
+#[cfg(test)]
+mod image_picture_tests {
+    use super::*;
+
+    /// Thumbnails need only GTK 4.6 API, so the Ubuntu 22.04 build shows them too.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn image_picture_of_a_tiny_png_is_a_thumbnail() {
+        gtk4::init().unwrap();
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let image = crate::composer::AgentImage { name: "dot.png".into(), mime_type: "image/png".into(), data: data.into(), bytes: 70 };
+        assert!(image_picture(&image, 32).is_some());
+    }
+}
 
 #[cfg(test)]
 mod routed_open_tests {

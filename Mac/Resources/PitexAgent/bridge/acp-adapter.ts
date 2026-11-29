@@ -437,6 +437,8 @@ export class AcpAdapter implements CliAdapter {
   /** `promptCapabilities.image` from initialize. */
   private imagePrompts = false;
   private systemPromptAppend = false;
+  /** The next prompt carries the instructions, for an agy without systemPrompt.append. */
+  private instructionsPending = false;
   private pending = new Map<string, PendingApproval>();
   /** Session-only "Always allow" for a CLI that offers no allow_always option. */
   private allowRules = new Set<string>();
@@ -730,19 +732,24 @@ export class AcpAdapter implements CliAdapter {
     this.running = true;
     this.openTools.clear();
     this.reply = "idle";
+    const prefixed = this.instructionsPending;
+    const promptSession = this.sessionId;
+    const text = prefixed ? `${this.developerInstructions}\n\n${message}` : message;
     const pending = this.rpc?.request(
       "session/prompt",
       {
         sessionId: this.sessionId,
         prompt: [
           ...images.map((image) => ({ type: "image", mimeType: image.mimeType, data: image.data })),
-          { type: "text", text: message },
+          { type: "text", text },
         ],
       },
       PROMPT_TIMEOUT_MS
     );
     void pending
       ?.then((result) => {
+        // Spend the instructions only once agy accepted the prompt (a cancelled turn still resolves here).
+        if (prefixed && promptSession === this.sessionId) this.instructionsPending = false;
         if (turn !== this.turn) return;
         this.notePromptUsage(asObject(asObject(result)?.usage));
         this.endTurn(asString(asObject(result)?.stopReason));
@@ -964,8 +971,11 @@ export class AcpAdapter implements CliAdapter {
           LOAD_TIMEOUT_MS
         );
         this.sessionId = resumeId;
+        // A loaded session already holds the instructions; drop any left by boot's catalog session/new.
+        this.instructionsPending = false;
         this.mergeCatalog(catalogFromAcp(result, this.profile));
         await this.waitForReplay();
+        this.stripReplayedInstructions();
       } catch (error) {
         const signedOut = authFailure(this.profile, error);
         if (signedOut) throw new Error(signedOut);
@@ -992,6 +1002,7 @@ export class AcpAdapter implements CliAdapter {
     const id = asString(created?.sessionId);
     if (!id) throw new Error(`${this.displayName} did not return a session id.`);
     this.sessionId = id;
+    this.instructionsPending = this.instructionsAsPrompt();
     this.mergeCatalog(catalogFromAcp(result, this.profile));
     if (this.profile.forceMode) await this.forceMode();
     if (this.modelTouched && this.modelId) await this.pushModel(this.modelId);
@@ -1036,9 +1047,22 @@ export class AcpAdapter implements CliAdapter {
     }
   }
 
+  /** An agy without systemPrompt.append gets the instructions ahead of a new session's first prompt. */
+  private instructionsAsPrompt(): boolean {
+    return !this.systemPromptAppend && !!this.developerInstructions;
+  }
+
+  /** session/load replays that first prompt with the instructions still in front; the transcript shows it as typed. */
+  private stripReplayedInstructions(): void {
+    if (!this.instructionsAsPrompt()) return;
+    const first = this.history.messages.find((message) => message.role === "user");
+    const block = Array.isArray(first?.content) ? asObject(first.content[0]) : null;
+    const prefix = `${this.developerInstructions}\n\n`;
+    if (typeof block?.text === "string" && block.text.startsWith(prefix)) block.text = block.text.slice(prefix.length);
+  }
+
   private sessionMeta(): Json {
     if (!this.developerInstructions) return {};
-    // shortcut: an agy that does not advertise systemPrompt.append gets no editor instructions; prefix the first prompt if one ever ships.
     if (!this.systemPromptAppend) return {};
     return { _meta: { antigravity: { systemPrompt: { append: this.developerInstructions } } } };
   }
