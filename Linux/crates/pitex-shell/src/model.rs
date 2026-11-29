@@ -3396,17 +3396,21 @@ impl WorkspaceModel {
     /// on each file's current text, so a stale preview never misplaces an
     /// edit. The active document comes back as one editor edit; every other
     /// file goes through the safe disk path, which skips unsaved sessions.
+    /// `editor_text` is the active buffer's text: its edit's offsets must
+    /// match the buffer, which can run ahead of the session snapshot while
+    /// an edit is pending.
     pub fn replace_in_project(
         &mut self,
         files: &[PathBuf],
         options: &SearchOptions,
         replacement: &str,
+        editor_text: Option<String>,
     ) -> Result<ProjectReplace, InvalidPattern> {
         project_core::search::search("", options)?;
         let mut done = ProjectReplace::default();
         for url in files {
             if self.is_active_document(url) {
-                let Some(text) = self.live_text(url) else { continue };
+                let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
                 let (new_text, count) = project_core::search::replace_all(&text, options, replacement)?;
                 if count > 0 {
                     done.active_edit = Some(project_core::search::changed_span(&text, &new_text));

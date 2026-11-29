@@ -9738,7 +9738,11 @@ impl AppState {
         };
         let files: Vec<PathBuf> = self.project_search.results.iter().map(|(url, _)| url.clone()).collect();
         let lang = self.language;
-        if let Ok(done) = self.model.replace_in_project(&files, &options, &replacement) {
+        let editor_text = self.editor.as_ref().map(|editor| {
+            let buffer = editor.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        });
+        if let Ok(done) = self.model.replace_in_project(&files, &options, &replacement, editor_text) {
             if let (Some((range, text)), Some(editor)) = (done.active_edit.clone(), self.editor.clone()) {
                 crate::search::apply_utf16_edit(editor.buffer(), range, &text);
                 self.refresh_after_document_change();

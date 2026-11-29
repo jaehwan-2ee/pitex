@@ -80,7 +80,7 @@ fn search_reads_live_text_of_open_documents() {
 fn replace_all_writes_closed_files_skips_unsaved_ones_and_edits_the_active_one() {
     let (mut model, _dir, active, dirty, closed) = project("replace");
     let files = vec![active.clone(), dirty.clone(), closed.clone()];
-    let done = model.replace_in_project(&files, &cat(), "dog").unwrap();
+    let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
 
     assert_eq!(std::fs::read_to_string(&closed).unwrap(), "a dog, a concat\n");
     assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "cat on disk\n", "unsaved file was written");
@@ -107,7 +107,7 @@ fn active_file_replacement_is_one_undoable_buffer_edit() {
     buffer.set_text(&original);
     buffer.end_irreversible_action();
     assert!(!buffer.can_undo());
-    let done = model.replace_in_project(&[active], &cat(), "dog").unwrap();
+    let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();
     let (range, replacement) = done.active_edit.unwrap();
     pitex_shell::search::apply_utf16_edit(&buffer, range, &replacement);
     let text = |b: &sourceview5::Buffer| b.text(&b.start_iter(), &b.end_iter(), true).to_string();
@@ -131,6 +131,15 @@ fn active_document_text_comes_from_its_session_not_the_lagging_snapshot() {
     let results = WorkspaceModel::search_project_files(model.project_search_inputs(), &cat()).unwrap();
     let lines: Vec<_> = results[0].1.iter().map(|m| m.line).collect();
     assert_eq!((&results[0].0, lines), (&active, vec![1, 2]));
-    let done = model.replace_in_project(&[active], &cat(), "dog").unwrap();
+    let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();
     assert_eq!(done.active_edit, Some((6..15, "dog\né dog".to_string())));
+}
+
+/// A pending keystroke puts the buffer ahead of the session; the active
+/// edit is computed on the buffer text so its offsets land where shown.
+#[test]
+fn active_document_edit_uses_the_editor_text_when_given() {
+    let (mut model, _dir, active, _, _) = project("ahead");
+    let done = model.replace_in_project(&[active], &cat(), "dog", Some("xx cat\n".into())).unwrap();
+    assert_eq!((done.active_edit, done.matches), (Some((3..6, "dog".to_string())), 1));
 }
