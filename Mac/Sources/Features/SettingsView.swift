@@ -307,6 +307,7 @@ final class SettingsStore: ObservableObject {
         aiDefaultModel = ""
         aiAttachDefault = true
         aiAutocompletion = false
+        aiAutocompletionModel = ""
         aiFontSize = 13
         agentProvider = "pi"
         defaultBuildCommand = "xelatex -interaction=nonstopmode -synctex=1 {file}"
