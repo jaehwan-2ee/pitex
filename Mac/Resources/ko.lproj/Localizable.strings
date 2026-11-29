@@ -170,6 +170,22 @@
 "sidebar.todos" = "할 일";
 "sidebar.no_todos" = "할 일 없음";
 "sidebar.no_todos_detail" = "% TODO: 주석을 추가하면 여기에 표시됩니다.";
+"sidebar.search" = "검색";
+"search.project.placeholder" = "프로젝트에서 검색";
+"search.case_sensitive" = "대소문자 구분";
+"search.whole_word" = "단어 단위";
+"search.regex" = "정규 표현식";
+"search.project.replace_all" = "모두 바꾸기…";
+"search.project.cancel" = "취소";
+"search.project.searching" = "검색 중…";
+"search.project.none" = "결과 없음";
+"search.project.invalid" = "잘못된 정규 표현식";
+"search.project.results" = "%2$ld개 파일에서 %1$ld개 일치";
+"search.project.preview" = "%2$ld개 파일의 %1$ld개 항목을 바꾸시겠습니까?";
+"search.project.replaced" = "%2$ld개 파일에서 %1$ld개 항목을 바꿨습니다.";
+"search.project.skipped" = "%ld개 파일 건너뜀(저장하지 않은 변경 사항)";
+"search.project.truncated" = "결과 일부만 표시(표시됨: %ld개)";
+"search.project.unsaved" = "저장하지 않은 변경 사항, 건너뜀";
 "todos.add_help" = "커서에 % TODO: 주석 추가";
 "todos.rename" = "이름 바꾸기";
 "todos.delete" = "삭제";
@@ -213,6 +229,7 @@
 "command.toggle_inspector" = "오른쪽 사이드바 토글";
 "command.toggle_bottom" = "하단 패널 토글";
 "command.toggle_sidebar" = "왼쪽 사이드바 토글";
+"command.find_in_project" = "프로젝트에서 찾기…";
 
 "editor.show_sidebar" = "사이드바 보기";
 "editor.hide_sidebar" = "사이드바 숨기기";

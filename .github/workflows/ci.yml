@@ -462,6 +462,12 @@ jobs:
       - name: BibTeX filter resets with the project
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib the_bibliography_filter_resets_when_the_project_changes_or_closes -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Find bar case, whole-word and regex toggles
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib search::tests::case_whole_word_and_regex_toggles -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: Project search caps its result rows
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib project_search_rows_are_capped_with_a_truncation_status -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

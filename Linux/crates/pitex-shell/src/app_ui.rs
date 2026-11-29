@@ -32,7 +32,8 @@ use language_core::{DeterministicTeXLexer, TeXDialect};
 
 use crate::agent::{AgentCoordinator, AgentSelectionAttachment};
 use crate::ghost_completion::{CompletionContext, GhostCompletionCoordinator};
-use crate::l10n::{resolve_language, tr, tr1};
+use crate::l10n::{resolve_language, tr, tr1, trn};
+use project_core::search::{SearchMatch, SearchOptions};
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
     ConsoleSection, DocumentTodoItem, NewDocumentFormat, SidebarSection, TodoLineEdit,
@@ -228,6 +229,10 @@ pub struct UiHandles {
     pub search_bar: RefCell<Option<gtk4::SearchBar>>,
     pub search_entry: RefCell<Option<gtk4::SearchEntry>>,
     pub search_count: RefCell<Option<gtk4::Label>>,
+    /// Find bar case / whole-word / regex toggles.
+    find_toggles: RefCell<Option<[gtk4::ToggleButton; 3]>>,
+    pub project_stack: RefCell<Option<gtk4::Stack>>,
+    project_search: RefCell<Option<ProjectSearchWidgets>>,
     pub shell_warning: RefCell<Option<gtk4::Box>>,
     /// "+" menu button — its model is rebuilt on refresh so the Open Recent
     /// section mirrors `recent_documents` (macOS File → Open Recent).
@@ -333,6 +338,7 @@ pub struct AppState {
     /// The project `bibliography_filter` was typed for.
     bibliography_filter_project: Option<PathBuf>,
     search: Option<crate::search::EditorSearch>,
+    project_search: ProjectSearchState,
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
@@ -536,6 +542,7 @@ impl AppState {
             bibliography_filter: String::new(),
             bibliography_filter_project: None,
             search: None,
+            project_search: ProjectSearchState::default(),
             fold: None,
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -1359,6 +1366,9 @@ impl AppState {
         }
         self.search = UI.with(|ui| ui.search_count.borrow().as_ref().map(|label| {
             let search = crate::search::EditorSearch::new(adapter.view(), adapter.buffer(), label);
+            if let Some([case, word, regex]) = ui.find_toggles.borrow().as_ref() {
+                search.set_options(case.is_active(), word.is_active(), regex.is_active());
+            }
             if ui.search_bar.borrow().as_ref().is_some_and(|bar| bar.is_search_mode()) {
                 if let Some(entry) = ui.search_entry.borrow().as_ref() { search.set_query(&entry.text()); }
             }
@@ -2307,21 +2317,7 @@ impl AppState {
     pub fn todo_edit_action(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
         if let Some((range, replacement)) = self.model.edit_todo(item, edit) {
             if let Some(editor) = self.editor.clone() {
-                let text = editor.text();
-                let start_char =
-                    gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.start);
-                let end_char =
-                    gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.end);
-                let buffer = editor.buffer().clone();
-                buffer.begin_user_action();
-                let mut start = buffer.iter_at_offset(start_char as i32);
-                let mut end = buffer.iter_at_offset(end_char as i32);
-                buffer.delete(&mut start, &mut end);
-                if !replacement.is_empty() {
-                    let mut at = buffer.iter_at_offset(start_char as i32);
-                    buffer.insert(&mut at, &replacement);
-                }
-                buffer.end_user_action();
+                crate::search::apply_utf16_edit(editor.buffer(), range, &replacement);
             }
             self.refresh_after_document_change();
         } else {
@@ -8192,6 +8188,7 @@ fn build_chrome(
     app.set_accels_for_action("win.inspector", &["<Control><Alt>p"]);
     app.set_accels_for_action("win.bottompanel", &["<Control><Shift>y"]);
     app.set_accels_for_action("win.find", &["<Control>f"]);
+    app.set_accels_for_action("win.projectfind", &["<Control><Shift>f"]);
     app.set_accels_for_action("win.settings", &["<Control>comma"]);
 
     let save_action = gio::SimpleAction::new("save", None);
@@ -8292,6 +8289,12 @@ fn build_chrome(
         });
     });
     window.add_action(&find_action);
+    let project_find_action = gio::SimpleAction::new("projectfind", None);
+    {
+        let state = state.clone();
+        project_find_action.connect_activate(move |_, _| state.borrow_mut().show_project_search());
+    }
+    window.add_action(&project_find_action);
     let sync_action = gio::SimpleAction::new("syncforward", None);
     {
         let state = state.clone();
@@ -8871,12 +8874,16 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     project_page.append(&output_sep);
     project_page.append(&output_list);
 
+    let search_page = build_project_search_page(ui, lang);
+
     let project_stack = gtk4::Stack::new();
     project_stack.set_vexpand(true);
     project_stack.add_titled(&workspace_page, Some("workspace"), &tr(lang, "sidebar.workspace"));
     project_stack.add_titled(&project_page, Some("project"), &tr(lang, "sidebar.project"));
     project_stack.add_titled(&todos_page, Some("todos"), &tr(lang, "sidebar.todos"));
+    project_stack.add_titled(&search_page, Some("search"), &tr(lang, "sidebar.search"));
     project_stack.set_visible_child_name("workspace");
+    ui.project_stack.replace(Some(project_stack.clone()));
     let project_switcher = gtk4::StackSwitcher::new();
     project_switcher.set_stack(Some(&project_stack));
     project_switcher.set_margin_start(6);
@@ -9131,6 +9138,22 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     compat::initial_tooltip(&prev, &tr(lang, "editor.find_previous"));
     compat::initial_tooltip(&next, &tr(lang, "editor.find_next"));
     find_row.append(&entry);
+    let find_toggles = search_option_toggles(
+        lang,
+        ["pitex.search.caseSensitive", "pitex.search.wholeWord", "pitex.search.regex"],
+    );
+    for toggle in &find_toggles {
+        find_row.append(toggle);
+        let toggles = find_toggles.clone();
+        toggle.connect_toggled(move |_| {
+            if let Some(state) = STATE.with(|s| s.borrow().clone()) {
+                if let Some(search) = &state.borrow().search {
+                    search.set_options(toggles[0].is_active(), toggles[1].is_active(), toggles[2].is_active());
+                }
+            }
+        });
+    }
+    ui.find_toggles.replace(Some(find_toggles));
     find_row.append(&count);
     find_row.append(&prev);
     find_row.append(&next);
@@ -9392,6 +9415,355 @@ fn search_replace(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str)
 
 fn search_replace_all(state: &Rc<RefCell<AppState>>, query: &str, replacement: &str) {
     if let Some(search) = &state.borrow().search { search.replace_all(query, replacement); }
+}
+
+/// Case / whole-word / regex toggles shared by the find bar and the
+/// project Search page.
+fn search_option_toggles(lang: &str, ids: [&str; 3]) -> [gtk4::ToggleButton; 3] {
+    let specs = [("Aa", "search.case_sensitive"), ("ab", "search.whole_word"), (".*", "search.regex")];
+    std::array::from_fn(|i| {
+        let (label, key) = specs[i];
+        let button = gtk4::ToggleButton::with_label(label);
+        button.add_css_class("flat");
+        compat::initial_tooltip(&button, &tr(lang, key));
+        a11y(&button, ids[i], key);
+        button
+    })
+}
+
+/// Result rows built on the main thread; Replace all still covers every hit.
+const PROJECT_SEARCH_ROW_CAP: usize = 2000;
+
+#[derive(Clone)]
+struct ProjectSearchWidgets {
+    query: gtk4::SearchEntry,
+    replace: gtk4::Entry,
+    toggles: [gtk4::ToggleButton; 3],
+    status: gtk4::Label,
+    confirm: gtk4::Box,
+    results: gtk4::ListBox,
+}
+
+#[derive(Default)]
+struct ProjectSearchState {
+    /// Bumped per search so a slower, older scan never overwrites a newer one.
+    generation: u64,
+    /// Options and hits of the last finished search.
+    options: Option<SearchOptions>,
+    results: Vec<(PathBuf, Vec<SearchMatch>)>,
+    invalid: bool,
+    /// Show the Replace all preview when the running search finishes.
+    preview_requested: bool,
+    /// The replacement previewed per hit, waiting for confirmation.
+    preview: Option<String>,
+    /// The last Replace all summary, kept until the query changes.
+    note: Option<String>,
+}
+
+fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
+    let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    page.set_margin_start(8);
+    page.set_margin_end(8);
+    page.set_margin_top(8);
+    let query = gtk4::SearchEntry::new();
+    query.set_placeholder_text(Some(&tr(lang, "search.project.placeholder")));
+    a11y(&query, "pitex.sidebar.search.query", "search.project.placeholder");
+    let replace = gtk4::Entry::new();
+    replace.set_placeholder_text(Some(&tr(lang, "editor.replace")));
+    a11y(&replace, "pitex.sidebar.search.replace", "editor.replace");
+    let options = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    let toggles = search_option_toggles(
+        lang,
+        ["pitex.sidebar.search.caseSensitive", "pitex.sidebar.search.wholeWord", "pitex.sidebar.search.regex"],
+    );
+    for toggle in &toggles {
+        options.append(toggle);
+        toggle.connect_toggled(|_| with_app_state_mut(move |st| st.new_project_search()));
+    }
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    options.append(&spacer);
+    let replace_all = gtk4::Button::with_label(&tr(lang, "search.project.replace_all"));
+    a11y(&replace_all, "pitex.sidebar.search.replaceAll", "search.project.replace_all");
+    replace_all.connect_clicked(|_| with_app_state_mut(move |st| st.request_replace_preview()));
+    options.append(&replace_all);
+    let status = gtk4::Label::new(None);
+    status.set_xalign(0.0);
+    status.set_wrap(true);
+    status.add_css_class("dim-label");
+    status.add_css_class("caption");
+    status.set_visible(false);
+    let confirm = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    confirm.set_halign(gtk4::Align::End);
+    confirm.set_visible(false);
+    let cancel = gtk4::Button::with_label(&tr(lang, "search.project.cancel"));
+    cancel.connect_clicked(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
+    let apply = gtk4::Button::with_label(&tr(lang, "editor.replace"));
+    apply.add_css_class("suggested-action");
+    a11y(&apply, "pitex.sidebar.search.confirm", "editor.replace");
+    apply.connect_clicked(|_| with_app_state_mut(move |st| st.confirm_project_replace()));
+    confirm.append(&cancel);
+    confirm.append(&apply);
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    let results = gtk4::ListBox::new();
+    results.set_selection_mode(gtk4::SelectionMode::None);
+    results.add_css_class("navigation-sidebar");
+    a11y(&results, "pitex.sidebar.search", "sidebar.search");
+    results.connect_row_activated(|_, row| {
+        let name = row.child().map(|c| c.widget_name().to_string()).unwrap_or_default();
+        let mut parts = name.strip_prefix("search-").unwrap_or("").split('-').map(|n| n.parse::<usize>().ok());
+        if let (Some(Some(file)), Some(Some(hit))) = (parts.next(), parts.next()) {
+            with_app_state_mut(move |st| st.open_search_match(file, hit));
+        }
+    });
+    scroll.set_child(Some(&results));
+    query.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
+    // The previewed replacement must be the one applied.
+    replace.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
+    for widget in [query.upcast_ref::<gtk4::Widget>(), replace.upcast_ref(), options.upcast_ref(), status.upcast_ref(), confirm.upcast_ref(), scroll.upcast_ref()] {
+        page.append(widget);
+    }
+    ui.project_search.replace(Some(ProjectSearchWidgets { query, replace, toggles, status, confirm, results }));
+    page
+}
+
+impl AppState {
+    fn project_search_widgets() -> Option<ProjectSearchWidgets> {
+        UI.with(|ui| ui.project_search.borrow().clone())
+    }
+
+    /// Ctrl+Shift+F — the sidebar's Search page with its query focused.
+    pub fn show_project_search(&mut self) {
+        if !self.model.sidebar_visible {
+            self.model.sidebar_visible = true;
+            self.refresh_console_visibility();
+        }
+        UI.with(|ui| {
+            if let Some(stack) = ui.project_stack.borrow().as_ref() {
+                stack.set_visible_child_name("search");
+            }
+        });
+        if let Some(widgets) = Self::project_search_widgets() {
+            widgets.query.grab_focus();
+        }
+    }
+
+    fn new_project_search(&mut self) {
+        self.project_search.note = None;
+        self.run_project_search();
+    }
+
+    /// Scans the project off the main thread; open documents contribute
+    /// their live text.
+    fn run_project_search(&mut self) {
+        let Some(widgets) = Self::project_search_widgets() else { return };
+        let options = SearchOptions {
+            query: widgets.query.text().to_string(),
+            case_sensitive: widgets.toggles[0].is_active(),
+            whole_word: widgets.toggles[1].is_active(),
+            regex: widgets.toggles[2].is_active(),
+        };
+        let search = &mut self.project_search;
+        search.generation += 1;
+        search.preview = None;
+        let generation = search.generation;
+        if options.query.is_empty() {
+            search.preview_requested = false;
+            search.options = None;
+            search.results.clear();
+            search.invalid = false;
+            self.render_project_search();
+            return;
+        }
+        widgets.confirm.set_visible(false);
+        widgets.status.set_text(&tr(self.language, "search.project.searching"));
+        widgets.status.set_visible(true);
+        let inputs = self.model.project_search_inputs();
+        std::thread::spawn(move || {
+            let result = WorkspaceModel::search_project_files(inputs, &options);
+            glib::idle_add_once(move || {
+                STATE.with(|slot| {
+                    if let Some(state) = slot.borrow().as_ref() {
+                        state.borrow_mut().finish_project_search(generation, options, result);
+                    }
+                });
+            });
+        });
+    }
+
+    fn finish_project_search(
+        &mut self,
+        generation: u64,
+        options: SearchOptions,
+        result: Result<Vec<(PathBuf, Vec<SearchMatch>)>, project_core::search::InvalidPattern>,
+    ) {
+        let search = &mut self.project_search;
+        if generation != search.generation {
+            return;
+        }
+        search.invalid = result.is_err();
+        search.results = result.unwrap_or_default();
+        search.options = Some(options);
+        if std::mem::take(&mut search.preview_requested) && !search.results.is_empty() {
+            search.preview = Self::project_search_widgets().map(|w| w.replace.text().to_string());
+        }
+        self.render_project_search();
+    }
+
+    /// Results grouped by file. In preview each hit shows its line before
+    /// (struck through) and after the replacement.
+    fn render_project_search(&self) {
+        let Some(widgets) = Self::project_search_widgets() else { return };
+        let lang = self.language;
+        let search = &self.project_search;
+        clear_list(&widgets.results);
+        let root = self.model.project_url.clone();
+        let (mut matches, mut skipped, mut skipped_matches, mut shown) = (0usize, 0usize, 0usize, 0usize);
+        for (file, (url, hits)) in search.results.iter().enumerate() {
+            matches += hits.len();
+            let unsaved = search.preview.is_some() && self.model.unsaved_in_background(url);
+            skipped += usize::from(unsaved);
+            if unsaved {
+                skipped_matches += hits.len();
+            }
+            if shown == PROJECT_SEARCH_ROW_CAP {
+                continue;
+            }
+            let relative = root
+                .as_ref()
+                .and_then(|r| url.strip_prefix(r).ok())
+                .unwrap_or(url)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut title = format!("{relative} ({})", hits.len());
+            if unsaved {
+                title = format!("{title} — {}", tr(lang, "search.project.unsaved"));
+            }
+            let header = gtk4::Label::new(Some(&title));
+            header.set_xalign(0.0);
+            header.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            header.add_css_class("heading");
+            header.set_margin_top(6);
+            let header_row = gtk4::ListBoxRow::new();
+            header_row.set_child(Some(&header));
+            header_row.set_activatable(false);
+            widgets.results.append(&header_row);
+            for (index, hit) in hits.iter().enumerate().take(PROJECT_SEARCH_ROW_CAP - shown) {
+                shown += 1;
+                let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+                body.set_widget_name(&format!("search-{file}-{index}"));
+                body.set_margin_start(12);
+                let line = gtk4::Label::new(Some(&format!("{}: {}", hit.line, hit.preview.trim())));
+                line.set_xalign(0.0);
+                line.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                body.append(&line);
+                if let (Some(replacement), Some(options), false) = (&search.preview, &search.options, unsaved) {
+                    let attrs = gtk4::pango::AttrList::new();
+                    attrs.insert(gtk4::pango::AttrInt::new_strikethrough(true));
+                    line.set_attributes(Some(&attrs));
+                    line.add_css_class("dim-label");
+                    let replaced = project_core::search::replace_all(&hit.preview, options, replacement)
+                        .map(|(text, _)| text)
+                        .unwrap_or_else(|_| hit.preview.clone());
+                    let after = gtk4::Label::new(Some(&format!("{}: {}", hit.line, replaced.trim())));
+                    after.set_xalign(0.0);
+                    after.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    body.append(&after);
+                }
+                widgets.results.append(&body);
+            }
+        }
+        let files = search.results.len();
+        let mut status: Vec<String> = search.note.iter().cloned().collect();
+        if search.invalid {
+            status.push(tr(lang, "search.project.invalid"));
+        } else if search.options.is_some() {
+            // A preview counts only what Replace All will write.
+            let counts = match search.preview {
+                Some(_) => [(matches - skipped_matches).to_string(), (files - skipped).to_string()],
+                None => [matches.to_string(), files.to_string()],
+            };
+            let counts = [counts[0].as_str(), counts[1].as_str()];
+            status.push(match (files, search.preview.is_some()) {
+                (0, _) => tr(lang, "search.project.none"),
+                (_, true) => trn(lang, "search.project.preview", &counts),
+                (_, false) => trn(lang, "search.project.results", &counts),
+            });
+            if skipped > 0 {
+                status.push(trn(lang, "search.project.skipped", &[&skipped.to_string()]));
+            }
+            if matches > shown {
+                status.push(trn(lang, "search.project.truncated", &[&shown.to_string()]));
+            }
+        }
+        widgets.status.set_text(&status.join("\n"));
+        widgets.status.set_visible(!status.is_empty());
+        widgets.confirm.set_visible(search.preview.is_some());
+    }
+
+    fn open_search_match(&mut self, file: usize, index: usize) {
+        let Some((url, hit)) = self
+            .project_search
+            .results
+            .get(file)
+            .and_then(|(url, hits)| Some((url.clone(), hits.get(index)?.clone())))
+        else {
+            return;
+        };
+        if let Some(tx) = self.tx.clone() {
+            // `jump_to` counts characters; the match column is UTF-16.
+            let column = gtk_editor_adapter::utf16_offset_to_char_offset(&hit.preview, hit.column);
+            self.model.activate_document_at_line(url, hit.line, column, tx);
+        }
+        self.drain_side_effects();
+    }
+
+    fn request_replace_preview(&mut self) {
+        self.project_search.preview_requested = true;
+        self.new_project_search();
+    }
+
+    fn cancel_replace_preview(&mut self) {
+        if self.project_search.preview.take().is_some() {
+            self.render_project_search();
+        }
+    }
+
+    /// Applies the confirmed preview: the active document through the
+    /// editor (one undo step), other files through the safe disk path.
+    fn confirm_project_replace(&mut self) {
+        let (Some(replacement), Some(options)) =
+            (self.project_search.preview.take(), self.project_search.options.clone())
+        else {
+            return;
+        };
+        let files: Vec<PathBuf> = self.project_search.results.iter().map(|(url, _)| url.clone()).collect();
+        let lang = self.language;
+        let editor_text = self.editor.as_ref().map(|editor| {
+            let buffer = editor.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        });
+        if let Ok(done) = self.model.replace_in_project(&files, &options, &replacement, editor_text) {
+            if let (Some((range, text)), Some(editor)) = (done.active_edit.clone(), self.editor.clone()) {
+                crate::search::apply_utf16_edit(editor.buffer(), range, &text);
+                self.refresh_after_document_change();
+            }
+            let mut note = trn(
+                lang,
+                "search.project.replaced",
+                &[&done.matches.to_string(), &done.files.to_string()],
+            );
+            if !done.skipped.is_empty() {
+                note = format!("{note}\n{}", trn(lang, "search.project.skipped", &[&done.skipped.len().to_string()]));
+            }
+            self.toast(&note.replace('\n', " "));
+            self.project_search.note = Some(note);
+        }
+        self.model.refresh_structure();
+        self.refresh_sidebar();
+        self.run_project_search();
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -11222,5 +11594,39 @@ mod recovery_tests {
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
         eprintln!("PASS: recovery phase {phase}");
+    }
+}
+
+#[cfg(test)]
+mod project_search_tests {
+    use super::*;
+
+    /// Thousands of hits must not become thousands of widgets on the main
+    /// thread; the status line says the list was cut.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn project_search_rows_are_capped_with_a_truncation_status() {
+        adw::init().unwrap();
+        UI.with(|ui| build_project_search_page(ui, "en"));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        let hits = || (0..1500).map(|i| SearchMatch { line: i + 1, column: 0, range: 0..1, preview: "x".into() }).collect();
+        state.project_search.options = Some(SearchOptions { query: "x".into(), ..Default::default() });
+        state.project_search.results = vec![(PathBuf::from("/p/a.tex"), hits()), (PathBuf::from("/p/b.tex"), hits())];
+        state.render_project_search();
+        let widgets = AppState::project_search_widgets().unwrap();
+        let (mut shown, mut child) = (0, widgets.results.first_child());
+        while let Some(row) = child {
+            let name = row.downcast_ref::<gtk4::ListBoxRow>().and_then(|r| r.child()).map(|c| c.widget_name());
+            shown += usize::from(name.is_some_and(|n| n.starts_with("search-")));
+            child = row.next_sibling();
+        }
+        assert_eq!(shown, PROJECT_SEARCH_ROW_CAP);
+        let status = widgets.status.text();
+        assert!(status.contains("3000") && status.contains("2000"), "{status}");
     }
 }

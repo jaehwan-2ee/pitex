@@ -1,5 +1,6 @@
 import AppKit
 import LanguageCore
+import ProjectCore
 import ProjectFeature
 import SwiftUI
 
@@ -13,19 +14,25 @@ extension SidebarSection {
     }
 }
 
-private enum ProjectNavigatorSection: String, CaseIterable {
-    case workspace, project, todos
+enum ProjectNavigatorSection: String, CaseIterable {
+    case workspace, project, todos, search
     var titleKey: LocalizedStringKey { LocalizedStringKey("sidebar." + rawValue) }
 }
 
-/// Document structure above Workspace | Project | TODOs.
+/// Document structure above Workspace | Project | TODOs | Search.
 struct ProjectSidebarView: View {
     @ObservedObject var workspace: WorkspaceModel
-    @State private var navigatorSection = ProjectNavigatorSection.workspace
     /// Inline-rename state for the TODOs pane (which row, draft text).
     @State private var editingTodoID: DocumentTodoItem.ID?
     @State private var editingTodoText = ""
     @State private var bibliographyFilter = ""
+    /// Project Search page fields.
+    @State private var searchQuery = ""
+    @State private var searchReplacement = ""
+    @State private var searchCaseSensitive = false
+    @State private var searchWholeWord = false
+    @State private var searchRegex = false
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         VSplitView {
@@ -86,23 +93,27 @@ struct ProjectSidebarView: View {
             // Keep each page mounted so switching tabs preserves folder disclosure state.
             ZStack(alignment: .top) {
                 fileSection(isWorkspace: true)
-                    .opacity(navigatorSection == .workspace ? 1 : 0)
-                    .allowsHitTesting(navigatorSection == .workspace)
-                    .accessibilityHidden(navigatorSection != .workspace)
+                    .opacity(workspace.navigatorSection == .workspace ? 1 : 0)
+                    .allowsHitTesting(workspace.navigatorSection == .workspace)
+                    .accessibilityHidden(workspace.navigatorSection != .workspace)
                 fileSection(isWorkspace: false)
-                    .opacity(navigatorSection == .project ? 1 : 0)
-                    .allowsHitTesting(navigatorSection == .project)
-                    .accessibilityHidden(navigatorSection != .project)
+                    .opacity(workspace.navigatorSection == .project ? 1 : 0)
+                    .allowsHitTesting(workspace.navigatorSection == .project)
+                    .accessibilityHidden(workspace.navigatorSection != .project)
                 todosPane
-                    .opacity(navigatorSection == .todos ? 1 : 0)
-                    .allowsHitTesting(navigatorSection == .todos)
-                    .accessibilityHidden(navigatorSection != .todos)
+                    .opacity(workspace.navigatorSection == .todos ? 1 : 0)
+                    .allowsHitTesting(workspace.navigatorSection == .todos)
+                    .accessibilityHidden(workspace.navigatorSection != .todos)
+                searchPane
+                    .opacity(workspace.navigatorSection == .search ? 1 : 0)
+                    .allowsHitTesting(workspace.navigatorSection == .search)
+                    .accessibilityHidden(workspace.navigatorSection != .search)
             }
         }
     }
 
     private var navigatorPicker: some View {
-        Picker("sidebar.workspace", selection: $navigatorSection) {
+        Picker("sidebar.workspace", selection: $workspace.navigatorSection) {
             ForEach(ProjectNavigatorSection.allCases, id: \.self) { section in
                 Text(section.titleKey).tag(section)
             }
@@ -362,6 +373,167 @@ struct ProjectSidebarView: View {
                 workspace.removeTodo(item)
             }
         }
+    }
+
+    // MARK: - Project search
+
+    private var searchOptions: SearchOptions {
+        SearchOptions(query: searchQuery, caseSensitive: searchCaseSensitive, wholeWord: searchWholeWord, regex: searchRegex)
+    }
+
+    private var searchPane: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("search.project.placeholder", text: $searchQuery)
+                .textFieldStyle(.roundedBorder)
+                .focused($searchFocused)
+                .accessibilityIdentifier("pitex.sidebar.search.query")
+            TextField("editor.replace", text: $searchReplacement)
+                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 2) {
+                searchToggle("Aa", "search.case_sensitive", isOn: $searchCaseSensitive)
+                searchToggle("ab", "search.whole_word", isOn: $searchWholeWord)
+                searchToggle(".*", "search.regex", isOn: $searchRegex)
+                Spacer()
+                Button("search.project.replace_all") {
+                    Task { await workspace.previewProjectReplace(searchOptions, with: searchReplacement) }
+                }
+                .disabled(searchQuery.isEmpty)
+                .accessibilityIdentifier("pitex.sidebar.search.replaceAll")
+            }
+            .controlSize(.small)
+            if !searchStatus.isEmpty {
+                Text(verbatim: searchStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if workspace.projectReplacePreview != nil {
+                HStack {
+                    Spacer()
+                    Button("search.project.cancel") { workspace.cancelProjectReplace() }
+                    Button("editor.replace") { Task { await workspace.confirmProjectReplace() } }
+                        .buttonStyle(.borderedProminent)
+                }
+                .controlSize(.small)
+            }
+            List {
+                ForEach(shownSearchResults, id: \.file.id) { file, shown in
+                    // A skipped file shows no replacement; the id makes List
+                    // rebuild rows whose preview state changed.
+                    let preview = workspace.projectReplaceSkipped.contains(file.url) ? nil : workspace.projectReplacePreview
+                    Section {
+                        ForEach(shown, id: \.self) { match in
+                            searchRow(file, match, preview: preview)
+                                .id(RowKey(match: match, preview: preview))
+                        }
+                    } header: {
+                        Text(verbatim: searchHeader(file))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .accessibilityIdentifier("pitex.sidebar.search")
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .task(id: searchOptions) {
+            // Debounce typing; a newer query cancels this task.
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            if workspace.projectSearchNote != nil { workspace.projectSearchNote = nil }
+            await workspace.searchProject(searchOptions)
+        }
+        // The previewed replacement must be the one applied.
+        .onChange(of: searchReplacement) { workspace.cancelProjectReplace() }
+        .onChange(of: workspace.projectSearchFocusRequest) { searchFocused = true }
+    }
+
+    private func searchToggle(_ label: String, _ help: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) { Text(verbatim: label) }
+            .toggleStyle(.button)
+            .help(Text(help))
+            .accessibilityLabel(Text(help))
+    }
+
+    /// Rows built for the result list, like the GTK port; Replace all still
+    /// covers every hit.
+    private static let searchRowCap = 2000
+
+    private var shownSearchResults: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] {
+        var left = Self.searchRowCap
+        var shown: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] = []
+        for file in workspace.projectSearchResults where left > 0 {
+            shown.append((file, file.matches.prefix(left)))
+            left -= min(left, file.matches.count)
+        }
+        return shown
+    }
+
+    private var searchStatus: String {
+        var lines = workspace.projectSearchNote.map { [$0] } ?? []
+        if workspace.projectSearchInvalid {
+            lines.append(String(localized: "search.project.invalid"))
+        } else if workspace.projectSearchOptions != nil {
+            let files = workspace.projectSearchResults.count
+            let matches = workspace.projectSearchResults.reduce(0) { $0 + $1.matches.count }
+            if files == 0 {
+                lines.append(String(localized: "search.project.none"))
+            } else if workspace.projectReplacePreview == nil {
+                lines.append(String(format: String(localized: "search.project.results"), matches, files))
+            } else {
+                // A preview counts only what Replace All will write.
+                let skipped = workspace.projectSearchResults.filter { workspace.projectReplaceSkipped.contains($0.url) }
+                lines.append(String(format: String(localized: "search.project.preview"),
+                                    matches - skipped.reduce(0) { $0 + $1.matches.count }, files - skipped.count))
+                if !workspace.projectReplaceSkipped.isEmpty {
+                    lines.append(String(format: String(localized: "search.project.skipped"), workspace.projectReplaceSkipped.count))
+                }
+            }
+            if matches > Self.searchRowCap {
+                lines.append(String(format: String(localized: "search.project.truncated"), Self.searchRowCap))
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func searchHeader(_ file: ProjectSearchFile) -> String {
+        let root = workspace.projectURL.map { $0.standardizedFileURL.path + "/" } ?? ""
+        let path = file.url.standardizedFileURL.path
+        var title = "\(path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path) (\(file.matches.count))"
+        if workspace.projectReplacePreview != nil, workspace.projectReplaceSkipped.contains(file.url) {
+            title += " — " + String(localized: "search.project.unsaved")
+        }
+        return title
+    }
+
+    /// In preview a hit shows its line struck through, then the line after
+    /// the replacement.
+    private struct RowKey: Hashable {
+        let match: SearchMatch
+        let preview: String?
+    }
+
+    private func searchRow(_ file: ProjectSearchFile, _ match: SearchMatch, preview: String?) -> some View {
+        Button {
+            Task { await workspace.openSearchMatch(file.url, match) }
+        } label: {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: "\(match.line): \(match.preview.trimmingCharacters(in: .whitespaces))")
+                    .lineLimit(1)
+                    .strikethrough(preview != nil)
+                    .foregroundStyle(preview != nil ? .secondary : .primary)
+                if let preview, let options = workspace.projectSearchOptions {
+                    let replaced = (try? ProjectSearch.replaceAll(match.preview, options: options, with: preview).text) ?? match.preview
+                    Text(verbatim: "\(match.line): \(replaced.trimmingCharacters(in: .whitespaces))")
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Project section

@@ -189,6 +189,22 @@
 "sidebar.todos" = "Tareas";
 "sidebar.no_todos" = "Sin tareas";
 "sidebar.no_todos_detail" = "Añade comentarios % TODO: para verlos aquí.";
+"sidebar.search" = "Buscar";
+"search.project.placeholder" = "Buscar en el proyecto";
+"search.case_sensitive" = "Coincidir mayúsculas";
+"search.whole_word" = "Palabra completa";
+"search.regex" = "Expresión regular";
+"search.project.replace_all" = "Reemplazar todo…";
+"search.project.cancel" = "Cancelar";
+"search.project.searching" = "Buscando…";
+"search.project.none" = "Sin resultados";
+"search.project.invalid" = "Expresión regular no válida";
+"search.project.results" = "Coincidencias: %1$ld · Archivos: %2$ld";
+"search.project.preview" = "¿Reemplazar todo? Coincidencias: %1$ld · Archivos: %2$ld";
+"search.project.replaced" = "Reemplazado. Coincidencias: %1$ld · Archivos: %2$ld";
+"search.project.skipped" = "Omitidos (cambios sin guardar): %ld";
+"search.project.truncated" = "Resultados truncados (mostrados: %ld)";
+"search.project.unsaved" = "cambios sin guardar, se omitirá";
 "todos.add_help" = "Añadir un comentario % TODO: en el cursor";
 "todos.rename" = "Renombrar";
 "todos.delete" = "Eliminar";
@@ -232,6 +248,7 @@
 "command.toggle_inspector" = "Alternar barra lateral derecha";
 "command.toggle_bottom" = "Alternar panel inferior";
 "command.toggle_sidebar" = "Alternar barra lateral izquierda";
+"command.find_in_project" = "Buscar en el proyecto…";
 
 "editor.show_sidebar" = "Mostrar barra lateral";
 "editor.hide_sidebar" = "Ocultar barra lateral";

@@ -31,7 +31,7 @@ pub mod model;
 pub mod panes;
 pub mod pdf;
 pub mod remote;
-mod search;
+pub mod search;
 mod ssh_ui;
 pub mod settings;
 pub mod spell;

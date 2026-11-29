@@ -170,6 +170,22 @@
 "sidebar.todos" = "TODOs";
 "sidebar.no_todos" = "No To-Dos";
 "sidebar.no_todos_detail" = "Add % TODO: comments to see them here.";
+"sidebar.search" = "Search";
+"search.project.placeholder" = "Search in project";
+"search.case_sensitive" = "Match Case";
+"search.whole_word" = "Whole Word";
+"search.regex" = "Regular Expression";
+"search.project.replace_all" = "Replace All…";
+"search.project.cancel" = "Cancel";
+"search.project.searching" = "Searching…";
+"search.project.none" = "No results";
+"search.project.invalid" = "Invalid regular expression";
+"search.project.results" = "Matches: %1$ld · Files: %2$ld";
+"search.project.preview" = "Replace all? Matches: %1$ld · Files: %2$ld";
+"search.project.replaced" = "Replaced. Matches: %1$ld · Files: %2$ld";
+"search.project.skipped" = "Skipped (unsaved changes): %ld";
+"search.project.truncated" = "Results truncated (shown: %ld)";
+"search.project.unsaved" = "unsaved changes, will be skipped";
 "todos.add_help" = "Add a % TODO: comment at the caret";
 "todos.rename" = "Rename";
 "todos.delete" = "Delete";
@@ -213,6 +229,7 @@
 "command.toggle_inspector" = "Toggle Right Sidebar";
 "command.toggle_bottom" = "Toggle Bottom Panel";
 "command.toggle_sidebar" = "Toggle Left Sidebar";
+"command.find_in_project" = "Find in Project…";
 
 "editor.show_sidebar" = "Show Sidebar";
 "editor.hide_sidebar" = "Hide Sidebar";

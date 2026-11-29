@@ -1,6 +1,8 @@
 //! Port of `Packages/TexCore/Sources/ProjectCore` — project graph, workspace
 //! records, tabs, and restoration diagnostics.
 
+pub mod search;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;

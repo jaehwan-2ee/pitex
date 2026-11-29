@@ -48,6 +48,9 @@
   "pitex.settings.updates.install",
   "pitex.shellWarning",
   "pitex.sidebar.bibtex.filter",
+  "pitex.sidebar.search",
+  "pitex.sidebar.search.query",
+  "pitex.sidebar.search.replaceAll",
   "pitex.sidebar.todos",
   "pitex.sidebar.todos.add",
   "pitex.ssh.add.confirm",
@@ -222,7 +225,9 @@
   "git.refresh",
   "git.pull",
   "git.push",
-  "git.sync"
+  "git.sync",
+  "sidebar.search",
+  "search.project.replace_all"
  ],
  "forbiddenUIStrings": [
   "api key",

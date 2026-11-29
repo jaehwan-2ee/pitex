@@ -33,6 +33,7 @@ use language_core::{
     BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex, LanguageTokenKind,
     ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
 };
+use project_core::search::{InvalidPattern, SearchMatch, SearchOptions};
 use project_core::ProjectFile;
 use tex_domain::NormalizedRelativePath;
 use settings_feature::TeXEnginePreference;
@@ -247,6 +248,27 @@ pub enum TodoLineEdit {
     ToggleDone,
     Rename(String),
     Delete,
+}
+
+/// What `transform_file_on_disk` did with a non-active file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskTransform {
+    Saved,
+    /// An open session holds unsaved changes: never written.
+    Dirty,
+    NotWritten,
+}
+
+/// Outcome of a project-wide Replace all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectReplace {
+    /// UTF-16 range of the active document and its replacement, applied
+    /// through the editor as one undoable edit.
+    pub active_edit: Option<(std::ops::Range<usize>, String)>,
+    pub files: usize,
+    pub matches: usize,
+    /// Open files with unsaved changes that are not the active editor.
+    pub skipped: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -3278,31 +3300,140 @@ impl WorkspaceModel {
         })
     }
 
-    /// Writes a todo mutation to a non-active file: reads disk, applies the
-    /// line edit, saves atomically against the read baseline, then runs the
-    /// usual external-change pass so a clean open session adopts it.
-    fn edit_todo_on_disk(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
-        if self.todo_session_is_dirty(&item.url) {
-            return;
+    /// Rewrites a non-active file: reads disk, applies `transform` (`None`
+    /// leaves the file alone), saves atomically against the read baseline,
+    /// then runs the usual external-change pass so a clean open session
+    /// adopts it. A dirty session for the file refuses the write.
+    fn transform_file_on_disk(
+        &mut self,
+        url: &Path,
+        transform: impl FnOnce(&str) -> Option<String>,
+    ) -> DiskTransform {
+        if self.todo_session_is_dirty(url) {
+            return DiskTransform::Dirty;
         }
         // Read-check-write as one step against a remote sync commit —
         // released before `process_disk_change`, which may write itself.
         let outcome = {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            let Ok(disk) = Self::read_exact_utf8(&item.url) else { return };
-            let Some((range, replacement)) = Self::todo_transform_for(&disk, item, &edit) else {
-                return;
-            };
-            let new_text = format!("{}{}{}", &disk[..range.start], replacement, &disk[range.end..]);
-            AtomicDocumentStore::new().save(
-                &new_text,
-                &item.url,
-                Some(DiskContentHash::hashing(&disk)),
-            )
+            let Ok(disk) = Self::read_exact_utf8(url) else { return DiskTransform::NotWritten };
+            let Some(new_text) = transform(&disk) else { return DiskTransform::NotWritten };
+            AtomicDocumentStore::new().save(&new_text, url, Some(DiskContentHash::hashing(&disk)))
         };
-        if matches!(outcome, DocumentSaveOutcome::Saved(_)) {
-            self.process_disk_change(&item.url, true);
+        if !matches!(outcome, DocumentSaveOutcome::Saved(_)) {
+            return DiskTransform::NotWritten;
         }
+        self.process_disk_change(url, true);
+        DiskTransform::Saved
+    }
+
+    fn edit_todo_on_disk(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
+        self.transform_file_on_disk(&item.url, |disk| {
+            let (range, replacement) = Self::todo_transform_for(disk, item, &edit)?;
+            Some(format!("{}{}{}", &disk[..range.start], replacement, &disk[range.end..]))
+        });
+    }
+
+    fn is_active_document(&self, url: &Path) -> bool {
+        self.active_document_url
+            .as_ref()
+            .is_some_and(|a| standardize(a.clone()) == standardize(url.to_path_buf()))
+    }
+
+    /// An open file with unsaved changes that is not the active editor:
+    /// Replace all leaves it alone.
+    pub fn unsaved_in_background(&self, url: &Path) -> bool {
+        !self.is_active_document(url) && self.todo_session_is_dirty(url)
+    }
+
+    /// The open session's snapshot for `url`. The editor commits every
+    /// buffer change to it at once; `document_snapshot` catches up on idle.
+    fn open_session_snapshot(&self, url: &Path) -> Option<DocumentSnapshot> {
+        let relative = Self::relative_path(url, self.project_url.as_ref()?).ok()?;
+        self.registered_sessions.iter().find(|s| s.path() == &relative).map(|s| s.snapshot())
+    }
+
+    /// The text project search and Replace all read for an open document:
+    /// always for the active one, otherwise only while it has unsaved changes
+    /// (`None` reads the disk).
+    fn live_text(&self, url: &Path) -> Option<String> {
+        let active = self.is_active_document(url);
+        self.open_session_snapshot(url)
+            .filter(|s| active || s.save_state != DocumentSaveState::Clean)
+            .map(|s| s.text)
+            .or_else(|| active.then(|| self.document_snapshot.as_ref().map(|s| s.text.clone())).flatten())
+    }
+
+    /// What a project search reads, gathered on the main thread: every
+    /// project source file with its `live_text`.
+    pub fn project_search_inputs(&self) -> Vec<(PathBuf, Option<String>)> {
+        self.project_files
+            .iter()
+            .filter(|url| Self::is_source_file(url))
+            .map(|url| (url.clone(), self.live_text(url)))
+            .collect()
+    }
+
+    /// Off the main thread: searches `project_search_inputs`, reading the
+    /// rest from disk under `MAX_TEXT_BYTES`. Files without hits are left out.
+    pub fn search_project_files(
+        inputs: Vec<(PathBuf, Option<String>)>,
+        options: &SearchOptions,
+    ) -> Result<Vec<(PathBuf, Vec<SearchMatch>)>, InvalidPattern> {
+        project_core::search::search("", options)?;
+        let mut results = Vec::new();
+        for (url, text) in inputs {
+            let Some(text) = text.or_else(|| read_text_capped(&url)) else { continue };
+            let matches = project_core::search::search(&text, options)?;
+            if !matches.is_empty() {
+                results.push((url, matches));
+            }
+        }
+        Ok(results)
+    }
+
+    /// Replace all in `files` (the previewed hits). The pattern is re-run
+    /// on each file's current text, so a stale preview never misplaces an
+    /// edit. The active document comes back as one editor edit; every other
+    /// file goes through the safe disk path, which skips unsaved sessions.
+    /// `editor_text` is the active buffer's text: its edit's offsets must
+    /// match the buffer, which can run ahead of the session snapshot while
+    /// an edit is pending.
+    pub fn replace_in_project(
+        &mut self,
+        files: &[PathBuf],
+        options: &SearchOptions,
+        replacement: &str,
+        editor_text: Option<String>,
+    ) -> Result<ProjectReplace, InvalidPattern> {
+        project_core::search::search("", options)?;
+        let mut done = ProjectReplace::default();
+        for url in files {
+            if self.is_active_document(url) {
+                let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
+                let (new_text, count) = project_core::search::replace_all(&text, options, replacement)?;
+                if count > 0 {
+                    done.active_edit = Some(project_core::search::changed_span(&text, &new_text));
+                    done.files += 1;
+                    done.matches += count;
+                }
+                continue;
+            }
+            let mut count = 0;
+            match self.transform_file_on_disk(url, |disk| {
+                let (new_text, n) = project_core::search::replace_all(disk, options, replacement).ok()?;
+                count = n;
+                (n > 0).then_some(new_text)
+            }) {
+                DiskTransform::Saved => {
+                    done.files += 1;
+                    done.matches += count;
+                }
+                DiskTransform::Dirty => done.skipped.push(url.clone()),
+                DiskTransform::NotWritten => {}
+            }
+        }
+        Ok(done)
     }
 
     /// `openTodo` — same-file items publish `on_jump_to` immediately;
@@ -3417,26 +3548,14 @@ impl WorkspaceModel {
 
     pub fn append_todo_to_target(&mut self) {
         let Some(target) = self.todo_append_target() else { return };
-        if self.todo_session_is_dirty(&target) {
-            return;
-        }
-        let outcome = {
-            let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            let Ok(disk) = Self::read_exact_utf8(&target) else { return };
-            let mut new_text = disk.clone();
+        self.transform_file_on_disk(&target, |disk| {
+            let mut new_text = disk.to_string();
             if !new_text.is_empty() && !new_text.ends_with('\n') {
                 new_text.push('\n');
             }
             new_text.push_str("% TODO: \n");
-            AtomicDocumentStore::new().save(
-                &new_text,
-                &target,
-                Some(DiskContentHash::hashing(&disk)),
-            )
-        };
-        if matches!(outcome, DocumentSaveOutcome::Saved(_)) {
-            self.process_disk_change(&target, true);
-        }
+            Some(new_text)
+        });
     }
 
     /// Rebuild the `\label` set and vocabulary the completion provider
