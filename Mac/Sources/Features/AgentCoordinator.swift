@@ -279,6 +279,8 @@ final class AgentCoordinator: ObservableObject {
     /// The new session listed models while a settings round trip was open.
     private var catalogCommitPending = false
     private var launchIdle = false
+    /// A connect reopened a chat: the queue drains once its messages are loaded.
+    private var drainAfterReload = false
     @Published private(set) var catalogMenu = AssistantCatalog.Menu(
         rows: [], selection: nil, acceptsPicks: false, generation: 1
     )
@@ -781,12 +783,21 @@ final class AgentCoordinator: ObservableObject {
     private func openPendingSession() {
         guard let session = pendingResume else { return resendRetry() }
         pendingResume = nil
-        guard session.url.path == sessionFile else { return resume(session) }
+        guard session.url.path == sessionFile else {
+            // The waiting messages belong to the chat being opened; resume() clears the queue as for
+            // a new chat, and they go out once its messages are loaded (or the reopen failed).
+            let waiting = queue
+            resume(session)
+            queue = waiting
+            drainAfterReload = true
+            return
+        }
         // The same chat: the screen, `lastSent` and the Retry stay until its messages load.
         do {
             guard let process else { return resendRetry() }
             try process.send(.switchSession(path: session.url.path))
             reopening = true
+            drainAfterReload = true
         } catch {
             resendRetry()
         }
@@ -809,10 +820,17 @@ final class AgentCoordinator: ObservableObject {
     }
 
     /// The crash Retry's message goes out (in the reopened chat, or a fresh one when that failed).
+    /// Otherwise what was typed while the agent started goes out; the queue follows a retried
+    /// turn at its agent_end.
     private func resendRetry() {
-        guard pendingRetry else { return }
+        drainAfterReload = false
+        if pendingRetry, let lastSent {
+            pendingRetry = false
+            dispatch(lastSent.text, images: lastSent.images, steer: false)
+            return
+        }
         pendingRetry = false
-        if let lastSent { dispatch(lastSent.text, images: lastSent.images, steer: false) }
+        drainQueue()
     }
 
     private func processDidExit(_ token: UInt64) {
@@ -913,7 +931,8 @@ final class AgentCoordinator: ObservableObject {
     /// "Send now" on a queued row is offered: steer into a running turn, or send
     /// when idle (resumes a queue paused by Stop or a refused send).
     var canSendQueuedNow: Bool {
-        pendingApproval == nil && (isRunning ? capabilities.steer : drainRequest == nil)
+        // With no agent process yet, Send now would only move the row to the back of the queue.
+        pendingApproval == nil && process != nil && (isRunning ? capabilities.steer : drainRequest == nil)
     }
 
     func sendQueuedNow(_ id: Int) {
@@ -995,6 +1014,24 @@ final class AgentCoordinator: ObservableObject {
 
     /// Persist dirty sessions first, then envelope + prompt (or steer).
     private func dispatch(_ trimmed: String, images: [AgentImage], steer: Bool, id: String? = nil) {
+        // No agent yet (starting, failed, not installed or every backend off): the message waits in
+        // the queue, where it can be edited or deleted, and resendRetry() sends it once the agent runs.
+        if id == nil, !steer, process == nil {
+            queue.enqueue(trimmed, images: images)
+            // A new message replaces a crash Retry still waiting for the relaunch.
+            pendingRetry = false
+            clearRetryOffers()
+            switch connection {
+            case .piMissing:
+                statusMessage = "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI. Your message waits in the queue."
+            case .failed(let message) where !message.isEmpty:
+                statusMessage = message
+            default:
+                statusMessage = nil
+            }
+            prepare()
+            return
+        }
         switch connection {
         case .piMissing:
             statusMessage = "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI."
@@ -2101,7 +2138,13 @@ final class AgentCoordinator: ObservableObject {
             }
             // The last list of a resumed chat; no activity rows for it.
             todos = AgentTodoItem.list(event.responseData?["todos"])
-            if pendingRetry { resendIntoReopenedChat() }
+            if pendingRetry {
+                resendIntoReopenedChat()
+            } else if drainAfterReload, !isRunning {
+                // A running turn's agent_end drains instead.
+                drainAfterReload = false
+                drainQueue()
+            }
             sendSilently(.getSessionStats)
         default:
             break

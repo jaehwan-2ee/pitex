@@ -558,6 +558,8 @@ function driveGtk(provider) {
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^PITEX_[A-Z]+_[XY]$/.test(key))),
     // FAKE_VERSION=2.1.117 makes the Claude fake an old CLI (the "update Claude Code" notice).
     ...(process.env.FAKE_VERSION ? { FAKE_VERSION: process.env.FAKE_VERSION } : {}),
+    // PITEX_PROBE_SHELL=<slow shell> holds the agent launch, so the first message is typed while it starts.
+    ...(process.env.PITEX_PROBE_SHELL ? { SHELL: process.env.PITEX_PROBE_SHELL } : {}),
     DISPLAY: process.env.DISPLAY || "",
     PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
   };

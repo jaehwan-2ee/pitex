@@ -2130,6 +2130,8 @@ pub struct AgentCoordinator {
     /// still in flight. Commit it once that round trip goes idle.
     catalog_commit_pending: bool,
     launch_idle: bool,
+    /// A launch reopened a chat: the queue drains once its messages are loaded.
+    drain_after_reload: bool,
     #[cfg(test)]
     model_requests: Vec<(String, String)>,
 }
@@ -2275,6 +2277,7 @@ impl AgentCoordinator {
             catalog_reasons: HashMap::new(),
             catalog_commit_pending: false,
             launch_idle: false,
+            drain_after_reload: false,
             #[cfg(test)]
             model_requests: Vec::new(),
         }
@@ -2440,9 +2443,18 @@ impl AgentCoordinator {
                 self.reopening = self.send_restart_command(&command, None);
                 if !self.reopening {
                     self.resend_retry();
+                } else {
+                    self.drain_after_reload = true;
                 }
             }
-            Some(path) => self.resume(&path),
+            Some(path) => {
+                // The waiting messages belong to the chat being opened; resume() clears the queue as for
+                // a new chat, and they go out once its messages are loaded (or the reopen failed).
+                let waiting = std::mem::take(&mut self.queue);
+                self.resume(&path);
+                self.queue = waiting;
+                self.drain_after_reload = true;
+            }
             None => self.resend_retry(),
         }
     }
@@ -2481,12 +2493,26 @@ impl AgentCoordinator {
     }
 
     /// The crash Retry's message goes out (in the reopened chat, or a fresh one when that failed).
+    /// Otherwise, or when it could not go out, what was typed while the agent started goes out; the
+    /// queue follows a retried turn at its agent_end.
     fn resend_retry(&mut self) {
+        self.drain_after_reload = false;
         if std::mem::take(&mut self.pending_retry) {
             if let Some((text, images)) = self.last_sent.clone() {
-                self.dispatch(&text, images, false, None);
+                if self.dispatch(&text, images, false, None) {
+                    return;
+                }
             }
         }
+        self.drain_queue();
+    }
+
+    /// No agent process to take a message: starting, failed, not installed, or every backend off.
+    fn waiting_for_agent(&self) -> bool {
+        self.process.is_none()
+            && (self.toolchain_rx.is_some()
+                || self.launch_idle
+                || !matches!(self.connection, Connection::Idle | Connection::Ready))
     }
 
     /// Records a spawn failure. The empty transcript shows `connection`;
@@ -3100,6 +3126,7 @@ impl AgentCoordinator {
     /// when idle (resumes a queue paused by Stop or a refused send).
     pub fn can_send_queued_now(&self) -> bool {
         self.pending_approval.is_none()
+            && !self.waiting_for_agent()
             && if self.is_running { self.capabilities.steer } else { self.drain_request.is_none() }
     }
 
@@ -3150,6 +3177,30 @@ impl AgentCoordinator {
     /// Persist dirty sessions first, then envelope + prompt (or steer). False when
     /// nothing went out.
     fn dispatch(&mut self, trimmed: &str, images: Vec<crate::composer::AgentImage>, steer: bool, id: Option<&str>) -> bool {
+        #[cfg(not(test))]
+        if self.process.is_none() {
+            self.prepare();
+        }
+        // No agent yet (starting, failed, not installed or every backend off): the message waits in the
+        // queue, where it can be edited or deleted, and resend_retry sends it once the agent runs.
+        if id.is_none() && !steer && self.waiting_for_agent() {
+            self.queue.enqueue(trimmed, images);
+            // A new message replaces a crash Retry still waiting for the relaunch.
+            self.pending_retry = false;
+            self.clear_retry_offers();
+            self.status_message = match &self.connection {
+                Connection::PiMissing => Some(
+                    "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI. Your message waits in the queue.".into(),
+                ),
+                Connection::Failed(_) => Some(self.not_running_message()),
+                _ if self.launch_idle => Some(
+                    "No assistant backend is on. Turn one on in Settings → AI; your message waits in the queue.".into(),
+                ),
+                _ => None,
+            };
+            self.ui_revision += 1;
+            return false;
+        }
         if self.connection == Connection::PiMissing {
             self.status_message = Some(
                 "Pitex Agent is not installed yet — it installs automatically on launch; see Settings → AI.".into(),
@@ -4050,6 +4101,9 @@ impl AgentCoordinator {
                 self.todos = TodoItem::decode_list(event.response_data().and_then(|d| d.get("todos")));
                 if self.pending_retry {
                     self.resend_into_reopened_chat();
+                } else if std::mem::take(&mut self.drain_after_reload) && !self.is_running {
+                    // A running turn's agent_end drains instead.
+                    self.drain_queue();
                 }
                 if let Some(process) = &self.process {
                     let _ = process.send(&PiRPCCommand::GetSessionStats, None);
@@ -6876,6 +6930,90 @@ mod session_history_tests {
         let rows = agent.transcript.len();
         agent.handle(&event(json!({"type": "agent_end", "outcome": "completed", "messages": [{"role": "assistant", "stopReason": "error", "errorMessage": "late"}]})));
         assert_eq!(agent.transcript.len(), rows);
+    }
+
+    #[test]
+    fn a_message_sent_while_the_agent_starts_waits_in_the_queue_and_goes_out_once_it_runs() {
+        let mut agent = queue_agent(false);
+        agent.connection = Connection::Connecting;
+        agent.submit("hello", Vec::new(), false);
+        assert!(agent.prompt_wire.is_empty(), "nothing can go out yet");
+        assert_eq!(agent.queue.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), vec!["hello"]);
+        assert_eq!(agent.status_message, None, "no 'not running' error for a starting agent");
+        assert!(agent.transcript.iter().all(|e| e.role != TranscriptRole::User), "the bubble comes once it is sent");
+        agent.connection = Connection::Ready;
+        agent.open_pending_session();
+        assert_eq!(agent.prompt_wire.len(), 1);
+        assert!(agent.prompt_wire[0]["message"].as_str().unwrap().contains("hello"));
+    }
+
+    #[test]
+    fn a_message_sent_to_a_failed_or_missing_agent_stays_queued_with_the_reason() {
+        for (connection, reason) in [
+            (Connection::Failed("Claude Code was not found.".into()), "Claude Code was not found."),
+            (Connection::PiMissing, "Pitex Agent is not installed yet"),
+        ] {
+            let mut agent = queue_agent(false);
+            agent.connection = connection;
+            agent.submit("hello", Vec::new(), false);
+            assert!(agent.prompt_wire.is_empty());
+            assert_eq!(agent.queue.items.len(), 1, "kept, never dropped");
+            assert!(agent.status_message.as_deref().unwrap_or_default().starts_with(reason));
+        }
+    }
+
+    #[test]
+    fn send_now_waits_for_the_agent_too() {
+        let mut agent = queue_agent(false);
+        agent.connection = Connection::Connecting;
+        agent.submit("hello", Vec::new(), false);
+        assert!(!agent.can_send_queued_now(), "Send now would only move the row to the back");
+    }
+
+    #[test]
+    fn with_every_backend_off_a_message_waits_in_the_queue() {
+        let mut agent = queue_agent(false);
+        agent.launch_idle = true;
+        agent.submit("hello", Vec::new(), false);
+        assert!(agent.prompt_wire.is_empty());
+        assert_eq!(agent.queue.items.len(), 1);
+        assert!(agent.status_message.is_some());
+    }
+
+    #[test]
+    fn a_crash_retry_goes_out_before_the_queue_and_the_queue_follows_its_turn() {
+        let mut agent = queue_agent(false);
+        agent.last_sent = Some(("cut off".into(), Vec::new()));
+        agent.pending_retry = true;
+        agent.queue.enqueue("next", Vec::new());
+        agent.connection = Connection::Ready;
+        agent.open_pending_session();
+        assert_eq!(agent.prompt_wire.len(), 1, "only the retried message");
+        assert!(agent.prompt_wire[0]["message"].as_str().unwrap().contains("cut off"));
+        agent.handle(&event(json!({"type": "agent_start"})));
+        agent.handle(&event(json!({"type": "agent_end"})));
+        assert_eq!(agent.prompt_wire.len(), 2);
+        assert!(agent.prompt_wire[1]["message"].as_str().unwrap().contains("next"));
+    }
+
+    #[test]
+    fn a_reopened_chat_gets_the_waiting_message_after_its_messages_load() {
+        for reopened in [true, false] {
+            let mut agent = queue_agent(false);
+            agent.pending_resume = Some(PathBuf::from("/nowhere/pi-old.jsonl"));
+            agent.queue.enqueue("next", Vec::new());
+            agent.connection = Connection::Ready;
+            agent.open_pending_session();
+            assert!(agent.prompt_wire.is_empty(), "not into the chat while it is being swapped");
+            if reopened {
+                agent.messages_request_id = Some("m".into());
+                agent.handle(&response(json!({"type": "response", "id": "m", "command": "get_messages", "success": true, "data": {"messages": []}})));
+            } else {
+                agent.handle(&response(json!({"type": "response", "id": "s", "command": "switch_session", "success": false, "error": "gone"})));
+            }
+            assert_eq!(agent.prompt_wire.len(), 1, "reopened={reopened}");
+            assert!(agent.prompt_wire[0]["message"].as_str().unwrap().contains("next"));
+        }
     }
 
     #[test]
