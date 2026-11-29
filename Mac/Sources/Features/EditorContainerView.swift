@@ -1159,7 +1159,7 @@ final class GhostCompletionCoordinator {
 
     /// A new model setting stops the subprocess so the next request starts
     /// one with it, and gives a model pi rejected another chance.
-    private func followModel(_ model: String) {
+    func followModel(_ model: String) {
         guard model != self.model else { return }
         self.model = model
         processEpoch.retire()

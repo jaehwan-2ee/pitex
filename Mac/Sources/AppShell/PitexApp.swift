@@ -525,7 +525,12 @@ final class WorkspaceModel: ObservableObject {
         // one hop to read the stored value — covers Settings edits and
         // settings imports (reload()) alike.
         liveSettingsObserver = settings.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor in self?.syncLiveScheduler() }
+            Task { @MainActor in
+                guard let self else { return }
+                self.syncLiveScheduler()
+                // A new completion model clears its "off" notice at once.
+                self.completion?.followModel(self.settings.aiAutocompletionModel.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
         }
         loadRecents()
     }

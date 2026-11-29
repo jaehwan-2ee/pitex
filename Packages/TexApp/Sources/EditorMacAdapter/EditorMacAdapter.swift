@@ -113,9 +113,16 @@ private final class SessionTextView: NSTextView {
 
     override func insertCompletion(_ word: String, forPartialWordRange charRange: NSRange,
                                    movement: Int, isFinal flag: Bool) {
-        if isCompleting, flag { completionHandledInput = true }
+        // The first candidate is preselected for Return/Tab, but no candidate
+        // is typed until one is accepted: arrowing through the list (not
+        // final) and typing past the popup (a final `.other` from a key)
+        // leave the prefix as typed; `\in` must not turn into `\include`.
+        guard flag else { return }
+        if isCompleting { completionHandledInput = true }
+        let typedPast = movement == NSTextMovement.other.rawValue && window?.currentEvent?.type == .keyDown
+        guard movement != NSTextMovement.cancel.rawValue, !typedPast else { return }
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
-        guard flag, movement != NSTextMovement.cancel.rawValue, !hasMarkedText(),
+        guard !hasMarkedText(),
               let followUp = completionFollowUp?(string, selectedRange().location),
               shouldChangeText(in: followUp.range, replacementString: followUp.text) else { return }
         replaceCharacters(in: followUp.range, with: followUp.text)
@@ -535,18 +542,17 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         forPartialWordRange charRange: NSRange,
         indexOfSelectedItem index: UnsafeMutablePointer<Int>?
     ) -> [String] {
-        // -1 = no pre-selected item. AppKit's default 0 provisionally
-        // inserts the first candidate's suffix as selected text, which is
-        // what re-typed \in becoming \include was. With nothing selected
-        // the popup is a passive list: typing/Backspace/Esc stay literal
-        // until the user picks a candidate.
+        // The first row starts selected so Return/Tab accept it; the text
+        // view never types a candidate before it is accepted.
         index?.pointee = -1
         let caret = min(
             textView.selectedRange().location + textView.selectedRange().length,
             (textView.string as NSString).length
         )
         guard let completionSource else { return words }
-        return completionSource(textView.string, caret)?.candidates ?? []
+        let candidates = completionSource(textView.string, caret)?.candidates ?? []
+        if !candidates.isEmpty { index?.pointee = 0 }
+        return candidates
     }
 
     /// Shows the native completion popup when the caret sits in a

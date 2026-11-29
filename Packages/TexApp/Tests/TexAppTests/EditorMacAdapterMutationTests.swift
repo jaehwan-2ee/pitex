@@ -68,6 +68,37 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         await assertSession(session, equals: expected)
     }
 
+    /// The popup opens on its first candidate so Return/Tab accept it, but
+    /// moving through the list never types a candidate into the buffer.
+    @MainActor
+    func testCompletionPreselectsTheFirstCandidateWithoutTypingIt() async throws {
+        let original = "\\sec"
+        let session = GatedEditorSession(text: original)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        let prefix = NSRange(location: 0, length: 4)
+        adapter.completionSource = { _, _ in (prefix, ["\\section", "\\sect"]) }
+        view.setSelectedRange(NSRange(location: 4, length: 0))
+
+        var selected = -1
+        XCTAssertEqual(adapter.textView(view, completions: [], forPartialWordRange: prefix,
+                                        indexOfSelectedItem: &selected), ["\\section", "\\sect"])
+        XCTAssertEqual(selected, 0, "the first candidate is preselected")
+        adapter.completionSource = { _, _ in (prefix, []) }
+        _ = adapter.textView(view, completions: [], forPartialWordRange: prefix, indexOfSelectedItem: &selected)
+        XCTAssertEqual(selected, -1, "nothing to select without candidates")
+
+        // Arrowing through the list is not final and leaves the typed prefix.
+        view.insertCompletion("\\sect", forPartialWordRange: prefix, movement: NSTextMovement.down.rawValue, isFinal: false)
+        assertNative(view, original, caret: 4)
+        view.insertCompletion("\\section", forPartialWordRange: prefix, movement: NSTextMovement.tab.rawValue, isFinal: true)
+        assertNative(view, "\\section", caret: 8)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: "\\section")
+    }
+
     @MainActor
     func testActualNativeBufferWinsOverAnIncompleteChangeProposal() async throws {
         let original = paragraph + "\n\n" + following
