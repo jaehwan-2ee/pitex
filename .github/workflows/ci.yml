@@ -743,7 +743,8 @@ jobs:
 
   macos-preview-engine:
     name: macOS embedded preview helpers
-    runs-on: macos-latest
+    # Same routing as the macOS leg of `updates`.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -752,7 +753,15 @@ jobs:
           toolchain: nightly-2026-10-04
       - name: Native and TeX test dependencies
         run: |
-          brew install freetype harfbuzz graphite2 icu4c@78 libpng zlib pkgconf poppler ghostscript autoconf automake libtool
+          # The M2 runner already has these formulae and a TeX Live of its
+          # own with the packages below; a hosted image installs both.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            brew install freetype harfbuzz graphite2 icu4c@78 libpng zlib pkgconf poppler ghostscript autoconf automake libtool
+            brew install --cask basictex
+            echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
+            sudo /Library/TeX/texbin/tlmgr update --self
+            sudo /Library/TeX/texbin/tlmgr install collection-xetex collection-latexrecommended unicode-math lm-math biblatex biber logreq csquotes latexmk cm-super
+          fi
           # TECkit has no Homebrew formula. Build the same verified shared
           # library used by the release payload, outside the checkout.
           preview_deps="$RUNNER_TEMP/preview-deps"
@@ -767,14 +776,10 @@ jobs:
             cd "$preview_source/teckit-2.5.13"
             ./autogen.sh
             ./configure --prefix="$preview_deps" --with-system-zlib
-            make -j"$(sysctl -n hw.ncpu)"
+            make -j4
             make install
           )
           echo "PKG_CONFIG_PATH=$preview_deps/lib/pkgconfig:$(brew --prefix icu4c@78)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
-          brew install --cask basictex
-          echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
-          sudo /Library/TeX/texbin/tlmgr update --self
-          sudo /Library/TeX/texbin/tlmgr install collection-xetex collection-latexrecommended unicode-math lm-math biblatex biber logreq csquotes latexmk cm-super
       - name: Build helpers against the macOS SDK
         run: make -C PreviewEngine BUILD_DIR="$RUNNER_TEMP/pitex-preview-engine" all selftest
       - name: In-process service and PDF interpreter tests
