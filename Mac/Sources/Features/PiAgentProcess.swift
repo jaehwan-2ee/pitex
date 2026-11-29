@@ -52,8 +52,29 @@ enum AgentBridge {
     }
 }
 
+/// Successful login-shell PATH probes by home and environment. An interactive
+/// shell sources rc files and can take seconds, so each input probes once
+/// until discovery misses a tool. Concurrent callers share one in-flight
+/// probe; a failed or timed-out one is not kept.
+private actor LoginShellPATH {
+    static let shared = LoginShellPATH()
+    private var probes: [[String: String]: Task<String?, Never>] = [:]
+
+    func path(_ key: [String: String], probe: @escaping @Sendable () async -> String?) async -> String? {
+        if let running = probes[key] { return await running.value }
+        let task = Task { await probe() }
+        probes[key] = task
+        let path = await task.value
+        if path == nil, probes[key] == task { probes[key] = nil }
+        return path
+    }
+
+    func forget(_ key: [String: String]) { probes[key] = nil }
+}
+
 /// Finder's PATH omits shell/version-manager installs. Discover once per
 /// operation, then use the same PATH for installation, RPC and authentication.
+/// The login-shell PATH is cached per input (see `LoginShellPATH`).
 struct PiToolchain: Sendable {
     var environment: [String: String]
     var bun: URL?
@@ -89,11 +110,16 @@ struct PiToolchain: Sendable {
         // Interactive startup is needed for .zshrc/.bashrc-managed installs.
         // A timeout prevents a shell startup prompt from hanging the app.
         let shell = environment["SHELL"] ?? "/bin/zsh"
-        if let probe = try? await ProcessRunner().run(DirectCommandPlan(executable: shell,
-            arguments: ["-ilc", "/usr/bin/printf '\\0'; /usr/bin/printenv PATH"],
-            environment: .inherit(overrides: result.environment)), projectRoot: home, timeout: .seconds(5)),
-           probe.stopReason == .completed, probe.termination == .exited(code: 0),
-           let path = String(decoding: probe.standardOutput, as: UTF8.self).split(separator: "\0").last?.split(separator: "\n").first {
+        let probeEnvironment = result.environment
+        let probeKey = probeEnvironment.merging(["\u{0}home": home.path]) { $1 }
+        if let path = await LoginShellPATH.shared.path(probeKey, probe: {
+            guard let probe = try? await ProcessRunner().run(DirectCommandPlan(executable: shell,
+                arguments: ["-ilc", "/usr/bin/printf '\\0'; /usr/bin/printenv PATH"],
+                environment: .inherit(overrides: probeEnvironment)), projectRoot: home, timeout: .seconds(5)),
+                probe.stopReason == .completed, probe.termination == .exited(code: 0) else { return nil }
+            return String(decoding: probe.standardOutput, as: UTF8.self).split(separator: "\0").last?
+                .split(separator: "\n").first.map(String.init)
+        }) {
             paths.insert(contentsOf: path.split(separator: ":").map(String.init), at: 0)
         }
         // nvm/fnm may only initialize in a terminal with a TTY. Their installed
@@ -133,6 +159,11 @@ struct PiToolchain: Sendable {
                 result.node = nil
             }
             result.npm = result.node == nil ? nil : find("npm", environment: result.environment)
+        }
+        // Forget the probe when a needed tool is missing, so one installed
+        // into a shell-only PATH is found on the next try without a restart.
+        if (result.bun == nil && result.node == nil) || PiExecutableLocator.resolve(environment: result.environment) == nil {
+            await LoginShellPATH.shared.forget(probeKey)
         }
         return result
     }

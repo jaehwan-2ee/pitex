@@ -194,11 +194,21 @@ fn is_executable(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
+/// Successful login-shell PATH probes by (home, environment). An interactive
+/// shell sources rc files and can take seconds, so each input probes once
+/// until discovery misses a tool. A failed or timed-out probe is not stored.
+#[cfg(unix)]
+static LOGIN_SHELL_PATHS: Mutex<LoginShellPaths> = Mutex::new(std::collections::BTreeMap::new());
+#[cfg(unix)]
+type LoginShellPaths =
+    std::collections::BTreeMap<(PathBuf, std::collections::BTreeMap<String, String>), String>;
+
 /// `PiToolchain` — an app launched from a desktop session misses the PATH
 /// entries shell startup files and version managers add. Discover once per
 /// operation, then reuse the same PATH for installation, RPC and
-/// authentication. `discover` blocks (shell probe + npm prefix probe), so it
-/// always runs on a worker thread, never the GTK main loop.
+/// authentication. The login-shell PATH is cached per input (see
+/// `LOGIN_SHELL_PATHS`). `discover` blocks (shell probe + npm prefix probe),
+/// so it always runs on a worker thread, never the GTK main loop.
 #[derive(Clone, Debug)]
 pub struct PiToolchain {
     pub environment: HashMap<String, String>,
@@ -350,29 +360,44 @@ impl PiToolchain {
         // The timeout prevents a shell startup prompt from hanging the app.
         // Windows has no login shell — PATH probing ends here.
         #[cfg(unix)]
+        let probe_key = (home.to_path_buf(), result.environment.clone().into_iter().collect());
+        #[cfg(unix)]
         {
             let shell = result
                 .environment
                 .get("SHELL")
                 .cloned()
                 .unwrap_or_else(|| "/bin/bash".into());
-            if let Some(path) = run_probe(
-                &shell,
-                &[
-                    "-ilc".into(),
-                    "/usr/bin/printf '\\0'; /usr/bin/printenv PATH".into(),
-                ],
-                &result.environment,
-                home,
-                5,
-            )
-            .and_then(|out| {
-                String::from_utf8_lossy(&out)
-                    .rsplit('\0')
-                    .next()
-                    .and_then(|s| s.lines().next())
-                    .map(|s| s.to_string())
-            }) {
+            // The lock is held across the probe so concurrent discovers share one shell.
+            let mut cache = LOGIN_SHELL_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            let probed = match cache.get(&probe_key) {
+                Some(path) => Some(path.clone()),
+                None => {
+                    let path = run_probe(
+                        &shell,
+                        &[
+                            "-ilc".into(),
+                            "/usr/bin/printf '\\0'; /usr/bin/printenv PATH".into(),
+                        ],
+                        &result.environment,
+                        home,
+                        5,
+                    )
+                    .and_then(|out| {
+                        String::from_utf8_lossy(&out)
+                            .rsplit('\0')
+                            .next()
+                            .and_then(|s| s.lines().next())
+                            .map(|s| s.to_string())
+                    });
+                    if let Some(path) = &path {
+                        cache.insert(probe_key.clone(), path.clone());
+                    }
+                    path
+                }
+            };
+            drop(cache);
+            if let Some(path) = probed {
                 let mut shell_paths: Vec<String> =
                     std::env::split_paths(std::ffi::OsStr::new(&path))
                         .map(|d| d.to_string_lossy().into_owned())
@@ -447,6 +472,14 @@ impl PiToolchain {
             result.node = Self::find("node", &result.environment)
                 .filter(|node| node_meets_minimum(node, &result.environment, home));
             result.npm = result.node.as_ref().and_then(|_| Self::find("npm", &result.environment));
+        }
+        // Forget the probe when a needed tool is missing, so one installed
+        // into a shell-only PATH is found on the next try without a restart.
+        #[cfg(unix)]
+        if result.bun.is_none() && result.node.is_none()
+            || locate_pi_executable_in(&result.environment).is_none()
+        {
+            LOGIN_SHELL_PATHS.lock().unwrap_or_else(|e| e.into_inner()).remove(&probe_key);
         }
         result
     }
@@ -5584,14 +5617,14 @@ pub mod pi_installer {
     // Windows port exercises the same functions through its own PATH/PATHEXT
     // branches at build time.
     #[cfg(all(test, unix))]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
 
         /// `PI_CODING_AGENT_DIR` is process-global: serialize tests that
-        /// mutate it so parallel tests can't observe a transient value.
-        fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        /// mutate or depend on it so they can't observe a transient value.
+        pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
             static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
             LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
         }
@@ -6058,6 +6091,74 @@ mod toolchain_tests {
             "PATH must be deduplicated: {path}"
         );
         assert!(entries.iter().all(|e| e.starts_with('/')));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn discover_reuses_login_shell_path_until_a_tool_is_missing() {
+        let _env = pi_installer::tests::env_lock();
+        let home = home("probe-once");
+        // Keep a real pinned Node or app-local pi out of the "no runtime" steps.
+        std::env::set_var("PI_CODING_AGENT_DIR", home.join("pi"));
+        let counter = home.join("probes");
+        let shell_only = home.join("shell-only/bin");
+        std::fs::create_dir_all(&shell_only).unwrap();
+        let shell = home.join("counting-shell");
+        executable(&shell, "#!/bin/sh\necho x >> \"$COUNTER\"\n/bin/sleep 0.2\nprintf '\\0%s\\n' \"$PROBE_PATH\"\n");
+        let pi = home.join("pi");
+        executable(&pi, "#!/bin/sh\n");
+        let mut env = environment("/nonexistent");
+        env.insert("SHELL".into(), shell.to_string_lossy().into_owned());
+        env.insert("COUNTER".into(), counter.to_string_lossy().into_owned());
+        env.insert("PROBE_PATH".into(), shell_only.to_string_lossy().into_owned());
+        env.insert("PI_AGENT_PATH".into(), pi.to_string_lossy().into_owned());
+        let probes = || std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
+
+        // No runtime yet: a failed lookup must not pin the probed PATH.
+        assert!(PiToolchain::discover(env.clone(), &home, &[]).bun.is_none());
+        assert!(PiToolchain::discover(env.clone(), &home, &[]).bun.is_none());
+        assert_eq!(probes(), 2);
+        // Installing into a shell-only directory is found on the next try.
+        let bun = shell_only.join("bun");
+        executable(&bun, "#!/bin/sh\n");
+        assert_eq!(PiToolchain::discover(env.clone(), &home, &[]).bun.as_deref(), Some(bun.as_path()));
+        assert_eq!(probes(), 3);
+
+        let start = std::time::Instant::now();
+        for _ in 0..5 {
+            let tools = PiToolchain::discover(env.clone(), &home, &[]);
+            assert_eq!(tools.bun.as_deref(), Some(bun.as_path()));
+            assert!(tools.environment["PATH"].starts_with(shell_only.to_str().unwrap()));
+        }
+        eprintln!("5 discovers after a successful one: {:?}, {} probes", start.elapsed(), probes() - 3);
+        assert_eq!(probes(), 3, "a found toolchain must reuse the login-shell PATH");
+
+        env.insert("OTHER".into(), "1".into());
+        PiToolchain::discover(env, &home, &[]);
+        assert_eq!(probes(), 4, "different inputs must probe again");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn discover_retries_a_failed_login_shell_probe_even_when_tools_are_found() {
+        let home = home("probe-failed");
+        let counter = home.join("probes");
+        let shell = home.join("failing-shell");
+        executable(&shell, "#!/bin/sh\necho x >> \"$COUNTER\"\nexit 1\n");
+        executable(&home.join(".bun/bin/bun"), "#!/bin/sh\n");
+        let pi = home.join("pi");
+        executable(&pi, "#!/bin/sh\n");
+        let mut env = environment("/nonexistent");
+        env.insert("SHELL".into(), shell.to_string_lossy().into_owned());
+        env.insert("COUNTER".into(), counter.to_string_lossy().into_owned());
+        env.insert("PI_AGENT_PATH".into(), pi.to_string_lossy().into_owned());
+
+        for _ in 0..2 {
+            assert!(PiToolchain::discover(env.clone(), &home, &[]).bun.is_some());
+        }
+        let probes = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
+        assert_eq!(probes, 2, "a failed probe must not pin a PATH without rc-added entries");
         let _ = std::fs::remove_dir_all(&home);
     }
 
