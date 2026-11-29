@@ -20,7 +20,13 @@ jobs:
     strategy:
       matrix:
         os: [macos-latest, ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # The macOS leg runs on the owner's M2 (self-hosted runner "mini-m2") for
+    # pushes, manual runs and pull requests from branches of this repository;
+    # hosted macOS runners wait hours in the queue. Fork pull requests stay on
+    # GitHub-hosted runners, and repository settings hold every outside
+    # contributor's run for approval. The runner takes one job at a time and
+    # its job hooks empty the workspace before and after each job.
+    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted","macOS","pitex-m2"]') || matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -85,6 +91,8 @@ jobs:
 
   macos:
     name: macOS app and native editor checks
+    # Stays on a hosted runner: the rendered sidebar suite needs Vision OCR,
+    # which does not work in the macOS 27 virtual Mac the window job uses.
     runs-on: macos-latest
     timeout-minutes: 75
     steps:
@@ -249,7 +257,11 @@ jobs:
     # xcode-27 runs the macOS 27 ("Golden Gate") image — the OS where the
     # external-open regression was reported. Only the two window-focused
     # native harnesses run here; macos-latest keeps the full suite.
-    runs-on: xcode-27
+    # These checks open real app windows, so for the same events as the macOS
+    # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
+    # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
+    # runner's job hook waits until no other GUI session holds it.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'xcode-27' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -258,8 +270,9 @@ jobs:
       - run: sw_vers
       # The xcode-27 image ships without the Metal toolchain the build
       # invokes; download it once or `xcodebuild` fails with 'missing
-      # Metal Toolchain'.
+      # Metal Toolchain'. The virtual Mac has it installed.
       - run: xcodebuild -downloadComponent MetalToolchain
+        if: ${{ runner.environment == 'github-hosted' }}
       - name: Build release app
         id: build
         run: |
@@ -316,7 +329,8 @@ jobs:
         id: tex
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          brew install --cask basictex
+          # The virtual Mac has BasicTeX installed.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Workspace navigation and detached preview checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' }}
@@ -746,7 +760,8 @@ jobs:
 
   macos-preview-engine:
     name: macOS embedded preview helpers
-    runs-on: macos-latest
+    # Same routing as the macOS leg of `updates`.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -755,7 +770,15 @@ jobs:
           toolchain: nightly-2026-10-04
       - name: Native and TeX test dependencies
         run: |
-          brew install freetype harfbuzz graphite2 icu4c@78 libpng zlib pkgconf poppler ghostscript autoconf automake libtool
+          # The M2 runner already has these formulae and a TeX Live of its
+          # own with the packages below; a hosted image installs both.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            brew install freetype harfbuzz graphite2 icu4c@78 libpng zlib pkgconf poppler ghostscript autoconf automake libtool
+            brew install --cask basictex
+            echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
+            sudo /Library/TeX/texbin/tlmgr update --self
+            sudo /Library/TeX/texbin/tlmgr install collection-xetex collection-latexrecommended unicode-math lm-math biblatex biber logreq csquotes latexmk cm-super
+          fi
           # TECkit has no Homebrew formula. Build the same verified shared
           # library used by the release payload, outside the checkout.
           preview_deps="$RUNNER_TEMP/preview-deps"
@@ -770,14 +793,10 @@ jobs:
             cd "$preview_source/teckit-2.5.13"
             ./autogen.sh
             ./configure --prefix="$preview_deps" --with-system-zlib
-            make -j"$(sysctl -n hw.ncpu)"
+            make -j4
             make install
           )
           echo "PKG_CONFIG_PATH=$preview_deps/lib/pkgconfig:$(brew --prefix icu4c@78)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
-          brew install --cask basictex
-          echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
-          sudo /Library/TeX/texbin/tlmgr update --self
-          sudo /Library/TeX/texbin/tlmgr install collection-xetex collection-latexrecommended unicode-math lm-math biblatex biber logreq csquotes latexmk cm-super
       - name: Build helpers against the macOS SDK
         run: make -C PreviewEngine BUILD_DIR="$RUNNER_TEMP/pitex-preview-engine" all selftest
       - name: In-process service and PDF interpreter tests
