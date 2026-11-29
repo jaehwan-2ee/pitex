@@ -147,8 +147,10 @@ def main():
         time.sleep(0.8)
         click_window(settings, 448, 518)
         time.sleep(0.3)
-        click_window(settings, 620, 128)
-        time.sleep(0.3)
+        # The AI page lists backends as switches; this point is pi's, so a stale run must not click it.
+        if not stored:
+            click_window(settings, 620, 128)
+            time.sleep(0.3)
         shot(evidence / "02-menu.png")
         result["steps"].append("menu-open")
         if stored:
@@ -214,6 +216,13 @@ def main():
             click(470, 716)
             time.sleep(1.2)
             shot(evidence / "05-approved.png")
+        else:
+            # The assistant's backend picker: pi's models, no Codex or Grok backend row.
+            click(575, 610)
+            time.sleep(0.6)
+            shot(evidence / "05-picker.png")
+            run(["xdotool", "key", "Escape"])
+            time.sleep(0.3)
         if provider == AGY_BRANCH:
             return agy_branch(evidence, result)
         prefs = preferences_path()

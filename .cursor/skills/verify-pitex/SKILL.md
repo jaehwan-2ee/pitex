@@ -75,7 +75,7 @@ node .cursor/skills/verify-pitex/helpers/verify-pitex.mjs gtk --provider stale-c
 node .cursor/skills/verify-pitex/helpers/verify-pitex.mjs gtk --provider stale-grok
 ```
 
-`stale-codex` writes `{"ai.agentProvider":"codex"}` before launch. `stale-grok` writes `grok`. Each command opens Settings, the AI page, and the backend dropdown. It does not click a menu row. It dismisses the menu, closes Settings, opens the assistant, types `Fix the title`, and presses Return. It does not click Approve. Pass means the menu shot was taken while the stored value was still that id. The saved value afterwards is that id or `pi`. The sent screenshot shows the assistant composer. The fake CLI record does not contain `Fix the title`. No descendant of the Pitex pid has `cli.ts` in its command line. The composer check reads that screenshot with `tesseract`.
+`stale-codex` writes `{"ai.agentProvider":"codex"}` before launch. `stale-grok` writes `grok`. Each command opens Settings on the AI page (`02-menu.png`: the pi, Claude Code and Antigravity switches) and clicks none of them. It closes Settings, opens the assistant, types `Fix the title`, and presses Return. It does not click Approve. `05-picker.png` is the assistant's open backend picker. Pass means the menu shot was taken while the stored value was still that id. The saved value afterwards is that id or `pi`. The sent screenshot shows the assistant composer. The fake CLI record does not contain `Fix the title`. No descendant of the Pitex pid has `cli.ts` in its command line. The composer check reads that screenshot with `tesseract`.
 
 `gtk --provider codex` and `gtk --provider grok` are usage errors. The stored-value journey is `gtk --provider stale-codex` or `gtk --provider stale-grok`.
 
