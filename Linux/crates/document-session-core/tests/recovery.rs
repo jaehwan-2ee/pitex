@@ -48,7 +48,7 @@ fn a_crash_leaves_the_unsaved_buffers_and_nothing_else() {
     edit(&main, "second draft");
     // intro is saved: its copy goes.
     let saved = intro.snapshot();
-    intro.apply(DocumentMutation::CommitSave { written_disk_hash: saved.content_hash }, saved.revision).unwrap();
+    intro.apply(DocumentMutation::CommitSave { written_disk_hash: saved.content_hash() }, saved.revision).unwrap();
     store.record(&unsaved(&root, &[&main, &intro, &notes])).unwrap();
     // A live process's copies are not offered.
     assert!(Orphans::find(&base, None).buffers.is_empty());
