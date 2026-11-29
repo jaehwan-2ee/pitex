@@ -585,7 +585,7 @@ final class PiAgentProcess: AgentSession, @unchecked Sendable {
     var isRunning: Bool { process.isRunning }
 
     var stderrText: String {
-        ioQueue.sync { String(data: stderrTail, encoding: .utf8) ?? "" }
+        ioQueue.sync { String(decoding: stderrTail, as: UTF8.self) }
     }
 
     func terminate() {

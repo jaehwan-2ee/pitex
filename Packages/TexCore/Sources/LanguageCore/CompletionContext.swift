@@ -243,7 +243,7 @@ extension LanguageIndex {
         case .graphic:
             return fileCompletions(
                 prefix: context.prefix, files: projectFiles,
-                extensions: ["png", "jpg", "jpeg", "pdf", "eps", "svg"], stripExtension: false
+                extensions: ["png", "jpg", "jpeg", "pdf", "eps"], stripExtension: false
             )
         case .bibliography:
             return fileCompletions(prefix: context.prefix, files: projectFiles, extensions: ["bib"], stripExtension: true)
@@ -263,8 +263,11 @@ extension LanguageIndex {
         stripExtension: Bool
     ) -> [LanguageCompletion] {
         Set(files.compactMap { path -> String? in
-            guard let dot = path.lastIndex(of: "."),
-                  extensions.contains(path[path.index(after: dot)...].lowercased()) else { return nil }
+            // TeX appends a lowercase .tex/.bib to a stripped name; graphicx
+            // also declares the uppercase image extensions.
+            guard let dot = path.lastIndex(of: ".") else { return nil }
+            let suffix = String(path[path.index(after: dot)...])
+            guard extensions.contains(stripExtension ? suffix : suffix.lowercased()) else { return nil }
             return stripExtension ? String(path[..<dot]) : path
         })
         .filter { $0.hasPrefix(prefix) }

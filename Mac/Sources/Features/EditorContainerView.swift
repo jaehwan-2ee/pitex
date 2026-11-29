@@ -1076,6 +1076,8 @@ final class GhostCompletionCoordinator {
     /// can land after the prompt was sent but always before its run
     /// starts, so `message_end` is only honoured while this is set.
     private var runStarted = false
+    /// The subprocess has answered at least once, so it did start.
+    private var answered = false
 
     /// Rebinds the text/selection observers — the adapter is rebuilt per
     /// document like the macOS environment, mirroring
@@ -1205,6 +1207,7 @@ final class GhostCompletionCoordinator {
                     throw error
                 }
                 process = agent
+                answered = false
                 eventTask?.cancel()
                 eventTask = Task { [weak self] in
                     for await event in agent.events {
@@ -1230,10 +1233,11 @@ final class GhostCompletionCoordinator {
         armed = false
         runStarted = false
         pendingRequestID = nil
-        // A start pi refuses (an unknown model, say) would fail again on every pause.
-        if let reason = lines.first(where: { $0.contains("Error") }) ?? lines.first {
+        // A start pi refuses (an unknown model, say) would fail again on
+        // every pause; a process that once answered just respawns.
+        if !answered, let reason = lines.first(where: { $0.contains("Error") }) ?? lines.first {
             unavailableReason = String(
-                format: String(localized: "editor.inline_completion_failed"), reason)
+                format: String(localized: "editor.inline_completion_failed"), String(reason.prefix(200)))
         }
     }
 
@@ -1265,6 +1269,7 @@ final class GhostCompletionCoordinator {
     /// the run's final result, and stale events from a just-aborted run
     /// can never produce a suggestion.
     private func handle(_ event: PiRPCEvent) {
+        answered = true
         switch event.type {
         case "response":
             guard event.responseCommand == "prompt",

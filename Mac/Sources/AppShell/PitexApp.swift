@@ -2558,8 +2558,14 @@ final class WorkspaceModel: ObservableObject {
             caretUTF16Offset: caretUTF16Offset
         ) else { return nil }
         // shortcut: files outside the build root's directory are left out rather than offered as `../` paths.
-        let base = buildSourceURL()?.deletingLastPathComponent() ?? projectURL
-        let files = base.map { base in projectFiles.compactMap { try? Self.relativePath(for: $0, root: base).rawValue } } ?? []
+        let takesFile = [.input, .graphic, .bibliography, .bibResource].contains(context.kind)
+        let base = takesFile ? buildSourceURL()?.deletingLastPathComponent() ?? projectURL : nil
+        // Neither the active document nor the root may include itself.
+        let own = Set([activeDocumentURL, buildSourceURL()].compactMap { $0?.standardizedFileURL })
+        let files = base.map { base in
+            projectFiles.filter { !own.contains($0.standardizedFileURL) }
+                .compactMap { try? Self.relativePath(for: $0, root: base).rawValue }
+        } ?? []
         let items = LanguageIndex.completions(
             for: context,
             labels: projectLabels,

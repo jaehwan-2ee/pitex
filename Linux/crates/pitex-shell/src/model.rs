@@ -3545,15 +3545,21 @@ impl WorkspaceModel {
         &self,
         context: &language_core::CompletionContext,
     ) -> Vec<language_core::LanguageCompletion> {
+        use language_core::CompletionContextKind::{BibResource, Bibliography, Graphic, Input};
+        let takes_file = matches!(context.kind, Input | Graphic | Bibliography | BibResource);
         // shortcut: files outside the build root's directory are left out rather than offered as `../` paths.
         let base = self
             .build_source_url()
             .and_then(|url| url.parent().map(Path::to_path_buf))
-            .or_else(|| self.project_url.clone());
+            .or_else(|| self.project_url.clone())
+            .filter(|_| takes_file);
+        // Neither the active document nor the root may include itself.
+        let own = [self.active_document_url.clone(), self.build_source_url()].map(|u| u.map(standardize));
         let files: Vec<String> = base
             .map(|base| {
                 self.project_files
                     .iter()
+                    .filter(|file| !own.contains(&Some(standardize((*file).clone()))))
                     .filter_map(|file| Self::relative_path(file, &base).ok())
                     .map(|path| path.raw_value().to_string())
                     .collect()

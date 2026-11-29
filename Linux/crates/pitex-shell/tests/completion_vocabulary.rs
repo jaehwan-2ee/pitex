@@ -75,10 +75,13 @@ fn editor_completions_offer_project_files_for_file_arguments() {
     model.pinned_build_target = Some(main.clone());
 
     assert_eq!(candidates(&model, "\\input{chap"), ["chapters/intro"]);
+    assert_eq!(candidates(&model, "\\input{"), ["chapters/intro"], "the root never includes itself");
     assert_eq!(candidates(&model, "\\includegraphics[width=3cm]{fig"), ["figs/fig-1.png"]);
     assert_eq!(candidates(&model, "\\addbibresource{"), ["refs.bib"]);
     assert_eq!(candidates(&model, "\\usepackage{graph"), ["graphicx"]);
     model.pinned_build_target = None;
     assert_eq!(candidates(&model, "\\input{paper/chap"), ["paper/chapters/intro"]);
+    model.active_document_url = Some(intro.clone());
+    assert!(!candidates(&model, "\\input{").iter().any(|c| c.ends_with("chapters/intro")), "nor the active document");
     let _ = fs::remove_dir_all(&root);
 }

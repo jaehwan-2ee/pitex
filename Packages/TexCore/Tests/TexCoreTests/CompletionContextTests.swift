@@ -134,7 +134,7 @@ final class CompletionContextTests: XCTestCase {
     // ── file and package arguments ──
 
     private let projectFiles = [
-        "main.tex", "chapters/intro.tex", "chapters/method.TEX", "figs/plot-1.png", "figs/a_b.PDF",
+        "main.tex", "chapters/intro.tex", "chapters/method.tex", "chapters/old.TEX", "figs/plot-1.png", "figs/a_b.PDF",
         "figs/diagram.svg", "notes.md", "refs.bib", "lib/extra.bib",
     ]
 
@@ -164,7 +164,7 @@ final class CompletionContextTests: XCTestCase {
         assertArgument("\\includeonly{chapters/intro,chapters/m", .input, "chapters/m", 28, ["chapters/method"])
         XCTAssertNil(detect("\\input{main,ch"), "\\input takes one file")
         assertArgument("\\includegraphics[width=0.5\\linewidth]{figs/p", .graphic, "figs/p", 38, ["figs/plot-1.png"])
-        XCTAssertEqual(argument("\\includegraphics{fig").names, ["figs/a_b.PDF", "figs/diagram.svg", "figs/plot-1.png"])
+        XCTAssertEqual(argument("\\includegraphics{fig").names, ["figs/a_b.PDF", "figs/plot-1.png"])
         assertArgument("\\bibliography{refs,li", .bibliography, "li", 19, ["lib/extra"])
         assertArgument("\\addbibresource{", .bibResource, "", 16, ["lib/extra.bib", "refs.bib"])
         let context = detect("\\input{ma")!

@@ -37,12 +37,10 @@ pub enum CompletionContextKind {
     /// extension.
     Bibliography,
     /// Inside `\addbibresource{…}` — candidates are .bib paths.
-    #[serde(rename = "bibresource")]
     BibResource,
     /// Inside `\usepackage{…}` / `\RequirePackage{…}`.
     Package,
     /// Inside `\documentclass{…}`.
-    #[serde(rename = "documentclass")]
     DocumentClass,
 }
 
@@ -393,7 +391,7 @@ impl LanguageIndex {
                 .collect(),
             CompletionContextKind::Input => file_completions(&context.prefix, files, &["tex"], true),
             CompletionContextKind::Graphic => {
-                file_completions(&context.prefix, files, &["png", "jpg", "jpeg", "pdf", "eps", "svg"], false)
+                file_completions(&context.prefix, files, &["png", "jpg", "jpeg", "pdf", "eps"], false)
             }
             CompletionContextKind::Bibliography => file_completions(&context.prefix, files, &["bib"], true),
             CompletionContextKind::BibResource => file_completions(&context.prefix, files, &["bib"], false),
@@ -408,9 +406,11 @@ fn file_completions(prefix: &str, files: &[String], extensions: &[&str], strip_e
         .iter()
         .filter_map(|path| {
             let (stem, extension) = path.rsplit_once('.')?;
+            // TeX appends a lowercase .tex/.bib to a stripped name; graphicx
+            // also declares the uppercase image extensions.
             extensions
                 .iter()
-                .any(|e| extension.eq_ignore_ascii_case(e))
+                .any(|e| if strip_extension { extension == *e } else { extension.eq_ignore_ascii_case(e) })
                 .then(|| if strip_extension { stem } else { path.as_str() })
         })
         .filter(|text| text.starts_with(prefix))

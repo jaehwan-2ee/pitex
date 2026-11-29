@@ -101,6 +101,8 @@ pub struct GhostCompletionCoordinator {
     /// can land after the prompt was sent but always before its run
     /// starts, so `message_end` is only honoured while this is set.
     run_started: Cell<bool>,
+    /// The subprocess has answered at least once, so it did start.
+    answered: Cell<bool>,
     /// Debounce generation — bumped on every edit/caret move so stale
     /// timers no-op; the `debounceTask?.cancel()` equivalent.
     generation: Cell<u64>,
@@ -128,6 +130,7 @@ impl GhostCompletionCoordinator {
             pending_request_id: RefCell::new(None),
             armed: Cell::new(false),
             run_started: Cell::new(false),
+            answered: Cell::new(false),
             generation: Cell::new(0),
             suggestion: RefCell::new(None),
             anchor: Cell::new(0),
@@ -410,6 +413,7 @@ impl GhostCompletionCoordinator {
             crate::agent::AgentCoordinator::child_environment(&launch.0, &tools.environment);
         match PiAgentProcess::start(&launch.0, root, &launch.1, &environment) {
             Ok(process) => {
+                self.answered.set(false);
                 *self.process.borrow_mut() = Some(process);
                 self.send_staged();
             }
@@ -465,6 +469,7 @@ impl GhostCompletionCoordinator {
     /// the run's final result, and stale events from a just-aborted run
     /// can never produce a suggestion.
     pub fn handle(&self, event: &PiRPCEvent) {
+        self.answered.set(true);
         match event.event_type.as_str() {
             "response" => {
                 if event.response_command().as_deref() != Some("prompt") {
@@ -659,10 +664,15 @@ impl GhostCompletionCoordinator {
         self.armed.set(false);
         self.run_started.set(false);
         self.pending_request_id.borrow_mut().take();
-        // A start pi refuses (an unknown model, say) would fail again on every pause.
+        // A start pi refuses (an unknown model, say) would fail again on
+        // every pause; a process that once answered just respawns.
+        if self.answered.get() {
+            return;
+        }
         let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
         if let Some(reason) = lines.clone().find(|l| l.contains("Error")).or_else(|| lines.next()) {
-            *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Failed(reason.to_string()));
+            let reason: String = reason.chars().take(200).collect();
+            *self.unavailable.borrow_mut() = Some(CompletionUnavailable::Failed(reason));
         }
     }
 
@@ -842,6 +852,17 @@ mod tests {
         coordinator.follow_model("zzz");
         assert!(coordinator.unavailable().is_some(), "same model stays off");
         coordinator.follow_model("haiku");
+        assert_eq!(coordinator.unavailable(), None);
+
+        // A crash after pi answered once is no start failure: it respawns.
+        coordinator.spawn_with_tools(&pi, &dir, &tools);
+        let ack = serde_json::json!({"type": "response", "command": "abort", "success": true});
+        coordinator.handle(&PiRPCEvent::new(ack.as_object().unwrap().clone()).unwrap());
+        while !coordinator.poll_exit() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        coordinator.process_did_exit();
         assert_eq!(coordinator.unavailable(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

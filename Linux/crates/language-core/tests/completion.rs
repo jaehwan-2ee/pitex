@@ -349,7 +349,8 @@ fn environment_closure_adds_end_at_the_line_indent() {
 const PROJECT_FILES: &[&str] = &[
     "main.tex",
     "chapters/intro.tex",
-    "chapters/method.TEX",
+    "chapters/method.tex",
+    "chapters/old.TEX",
     "figs/plot-1.png",
     "figs/a_b.PDF",
     "figs/diagram.svg",
@@ -389,7 +390,7 @@ fn file_arguments_complete_project_paths() {
         argument("\\includegraphics[width=0.5\\linewidth]{figs/p"),
         (Graphic, "figs/p".into(), 38, names(&["figs/plot-1.png"]))
     );
-    assert_eq!(argument("\\includegraphics{fig").3, names(&["figs/a_b.PDF", "figs/diagram.svg", "figs/plot-1.png"]));
+    assert_eq!(argument("\\includegraphics{fig").3, names(&["figs/a_b.PDF", "figs/plot-1.png"]));
     assert_eq!(argument("\\bibliography{refs,li"), (Bibliography, "li".into(), 19, names(&["lib/extra"])));
     assert_eq!(argument("\\addbibresource{"), (BibResource, "".into(), 16, names(&["lib/extra.bib", "refs.bib"])));
     let context = detect("\\input{ma", None).unwrap();
