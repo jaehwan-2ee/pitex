@@ -90,7 +90,7 @@
    "license_in_file": "n/a (documentation)",
    "origin": "pitex",
    "path": "Windows/README.md",
-   "sha256": "5b4731b6fce77f7b93c1ec20833a85feedf53981ec7d7b95e42ffaf5bbc37e6c"
+   "sha256": "4b50b02ec68c7a6d096aea1ffae42c21aba97c70bc7dc2df9d3f3d17185a6e8b"
   },
   {
    "license_in_file": "MIT",
@@ -108,7 +108,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/src/main.rs",
-   "sha256": "9db51c025a98e0a2657c09967c41ce0cfb9e7c82859e751029be1c92b7280ce2"
+   "sha256": "0f9097b86a19a9b762cbad1c9ec8dec5877966b790380ba885ea4e78302929e8"
   },
   {
    "license_in_file": "none-in-file",
@@ -126,7 +126,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "Windows/tests/protocol.rs",
-   "sha256": "3b8152e687bd01f263a8cad276b24a0a305f1551f89fd0bc2737966cb61338d3"
+   "sha256": "2ee800c1e7514864a3e578b9d89f531a9d0a306b9c3a8c31a785ea3ba61b6bae"
   },
   {
    "license_in_file": "none-in-file",
