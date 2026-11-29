@@ -2519,10 +2519,12 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         let state = state.clone();
         let spell_language = spell_language.clone();
         spell.connect_active_notify(move |r| {
-            spell_language.set_sensitive(spell_available && r.is_active());
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.store.set_spell_check(r.is_active());
-            s.rehighlight();
+            let on = r.is_active();
+            spell_language.set_sensitive(spell_available && on);
+            with_state_mut(&state, move |s| {
+                s.store.set_spell_check(on);
+                s.rehighlight();
+            });
         });
     }
     {
@@ -2530,9 +2532,10 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         spell_language.connect_selected_notify(move |r| {
             let tag = (r.selected() as usize).checked_sub(1).and_then(|i| tags.get(i)).cloned().unwrap_or_default();
             note_availability(&tag);
-            let Ok(mut s) = state.try_borrow_mut() else { return };
-            s.store.set_spell_check_language(&tag);
-            s.rehighlight();
+            with_state_mut(&state, move |s| {
+                s.store.set_spell_check_language(&tag);
+                s.rehighlight();
+            });
         });
     }
     editing.add(&spell_row);
