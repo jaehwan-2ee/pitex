@@ -557,7 +557,9 @@ public actor RemoteSync {
         var failed: [String] = []
         try await commitLocally {
             for path in plan.download {
-                guard let file = staged[path] else { continue }
+                // Bytes that differ from the listing were rewritten or torn
+                // while tar read them: the next pull takes the settled file.
+                guard let file = staged[path], file.hash == remote[path] else { continue }
                 // Re-check under the gate: an edit saved while the download
                 // ran makes this a conflict instead of a loss. The bytes are
                 // rehashed: an edit can keep the cached size and mtime.
@@ -768,6 +770,9 @@ public actor RemoteSync {
             defer { try? FileManager.default.removeItem(at: mirror.stagingURL) }
             guard let file = try await download([path])[path] else {
                 throw SSHError.remote(status: -1, message: "\(path) could not be downloaded.")
+            }
+            guard state == .file(file.hash) else {
+                throw SSHError.remote(status: -1, message: "\(path) changed on \(deviceName) again — try again.")
             }
             try await commitLocally {
                 guard localHash(path) == mine else { throw changedHere }

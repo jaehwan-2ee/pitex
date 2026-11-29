@@ -702,6 +702,82 @@ fn pull_keeps_mirror_edit_that_preserves_size_and_mtime() {
     assert_eq!(report.conflicts, ["edited.tex", "removed.tex"]);
 }
 
+/// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right
+/// before the next `tar` read, once per `arm` file: the archived bytes no
+/// longer match the listing the pull planned from, as with a file
+/// truncated or rewritten while tar read it.
+#[cfg(unix)]
+fn tearing_client(directory: &TempDir, remote: &Path, arm: &Path) -> SshClient {
+    let executable = directory.join("ssh-tearing");
+    let quote = |path: &Path| SshClient::quote(path.to_str().unwrap());
+    write_test_executable(&executable, &format!(
+        "#!/bin/sh\nfor argument do command=$argument; done\n\
+         case \"$command\" in *'tar -cf'*) if [ -f {arm} ]; then rm {arm}; printf torn > {file}; fi ;; esac\n\
+         exec /bin/sh -c \"$command\"\n",
+        arm = quote(arm), file = quote(&remote.join("main.tex")),
+    ), 0o700);
+    let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    client
+}
+
+/// A download whose bytes differ from the listed hash is not the file the
+/// pull planned for: it must not land in the mirror or become the baseline.
+#[cfg(unix)]
+#[test]
+fn pull_skips_download_that_differs_from_the_listing() {
+    let directory = TempDir::new("torn-pull");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let arm = directory.join("arm");
+    let client = tearing_client(&directory, &remote, &arm);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    write(&remote.join("main.tex"), "device");
+    write(&arm, "");
+    let report = sync.pull().unwrap();
+    assert!(report.downloaded.is_empty(), "{:?}", report.downloaded);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("base"));
+    // The next pull plans from the device's current bytes and takes them.
+    let report = sync.pull().unwrap();
+    assert_eq!(report.downloaded, ["main.tex"]);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("torn"));
+    assert!(sync.push().unwrap().uploaded.is_empty(), "the baseline matches the device");
+}
+
+/// Taking the device's side of a conflict downloads after probing; bytes
+/// that no longer match the probe must not replace the local copy.
+#[cfg(unix)]
+#[test]
+fn resolve_refuses_download_that_differs_from_the_probe() {
+    let directory = TempDir::new("torn-resolve");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let arm = directory.join("arm");
+    let client = tearing_client(&directory, &remote, &arm);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    write(&mirror.root().join("main.tex"), "mine");
+    write(&remote.join("main.tex"), "device");
+    assert_eq!(sync.pull().unwrap().conflicts, ["main.tex"]);
+    write(&arm, "");
+    assert!(sync.resolve("main.tex", false).is_err());
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("mine"));
+    assert_eq!(sync.resolve("main.tex", false).unwrap(), Vec::<String>::new());
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("torn"));
+}
+
 #[cfg(unix)]
 fn is_case_insensitive(directory: &Path) -> bool {
     write(&directory.join("Probe"), "");
