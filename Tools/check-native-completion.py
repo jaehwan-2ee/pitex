@@ -433,6 +433,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
             case "s": return (1, [])
             case "t": return (17, [])
             case "x": return (7, [])
+            case "y": return (16, [])
             case "z": return (6, [])
             case " ": return (49, [])
             default: return nil
