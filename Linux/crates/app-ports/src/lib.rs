@@ -220,15 +220,26 @@ pub struct DocumentMutation {
 
 /// The byte span `before[start..old_end]` that became `after[start..new_end]`.
 fn changed_span(before: &str, after: &str) -> (usize, usize, usize) {
-    let mut start = before.bytes().zip(after.bytes()).take_while(|(a, b)| a == b).count();
+    let mut start = common_prefix(before.as_bytes(), after.as_bytes());
     while !before.is_char_boundary(start) { start -= 1; }
-    let suffix = before.as_bytes()[start..].iter().rev()
-        .zip(after.as_bytes()[start..].iter().rev())
-        .take_while(|(a, b)| a == b).count();
+    let suffix = common_suffix(&before.as_bytes()[start..], &after.as_bytes()[start..]);
     let mut old_end = before.len() - suffix;
     let mut new_end = after.len() - suffix;
     while !before.is_char_boundary(old_end) { old_end += 1; new_end += 1; }
     (start, old_end, new_end)
+}
+
+/// Equal 64-byte chunks compare as one memcmp; a byte-at-a-time walk over a
+/// multi-megabyte prefix cost milliseconds per keystroke.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let chunks = a.chunks(64).zip(b.chunks(64)).take_while(|(x, y)| x == y).map(|(x, _)| x.len()).sum::<usize>();
+    chunks + a[chunks..].iter().zip(&b[chunks..]).take_while(|(x, y)| x == y).count()
+}
+
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let chunks = a.rchunks(64).zip(b.rchunks(64)).take_while(|(x, y)| x == y).map(|(x, _)| x.len()).sum::<usize>();
+    let (a, b) = (&a[..a.len() - chunks], &b[..b.len() - chunks]);
+    chunks + a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
 }
 
 impl DocumentMutation {
@@ -237,8 +248,8 @@ impl DocumentMutation {
         Self {
             base_revision,
             range: DocumentTextRange {
-                location: before[..start].encode_utf16().count(),
-                length: before[start..old_end].encode_utf16().count(),
+                location: document_session_core::utf16_len(&before[..start]),
+                length: document_session_core::utf16_len(&before[start..old_end]),
             },
             replacement: after[start..new_end].to_owned(),
         }
@@ -301,6 +312,22 @@ mod partial_edit_tests {
                              edit.replacement.encode_utf16());
                 assert_eq!(String::from_utf16(&units).unwrap(), after);
                 assert_eq!(edit.base_revision, 7);
+            }
+        }
+        // Prefixes and suffixes longer than the 64-byte compare chunks, with
+        // the change at every alignment: the span is the minimal one.
+        let pad = |n: usize| "a한😀".repeat(n);
+        for n in 0..12 {
+            for sample in samples {
+                let before = format!("{}x{}", pad(n), pad(n + 5));
+                let after = format!("{}{sample}{}", pad(n), pad(n + 5));
+                let edit = DocumentMutation::between(&before, &after, 0);
+                let mut units: Vec<u16> = before.encode_utf16().collect();
+                units.splice(edit.range.location..edit.range.location + edit.range.length,
+                             edit.replacement.encode_utf16());
+                assert_eq!(String::from_utf16(&units).unwrap(), after);
+                assert!(edit.range.location >= pad(n).encode_utf16().count());
+                assert!(edit.range.length <= 1);
             }
         }
         let text = "unchanged ".repeat(10000);

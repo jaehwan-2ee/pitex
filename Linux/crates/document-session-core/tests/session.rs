@@ -123,7 +123,7 @@ fn non_native_mutation_requires_and_checks_expected_revision() {
 
     let snapshot = session.snapshot();
     assert_eq!(snapshot.text, "one");
-    assert_eq!(snapshot.content_hash, DiskContentHash::hashing("one"));
+    assert_eq!(snapshot.content_hash(), DiskContentHash::hashing("one"));
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn partial_edits_preserve_unicode_revisions_and_conflicts() {
         utf16_offset: 1, utf16_length: 7, text: "새".into(),
     }, 0).unwrap();
     assert_eq!(first.text, "한새 end");
-    assert_eq!(first.content_hash, DiskContentHash::hashing(&first.text));
+    assert_eq!(first.content_hash(), DiskContentHash::hashing(&first.text));
     assert_eq!(first.save_state, DocumentSaveState::Dirty);
     assert!(matches!(session.apply(DocumentMutation::ReplaceRange {
         utf16_offset: 0, utf16_length: 0, text: "stale".into(),
@@ -267,6 +267,10 @@ fn partial_edits_preserve_unicode_revisions_and_conflicts() {
 // Off-main saves: edits and conflicts may land between the write and its
 // commit (ports of the Swift commitSave(writtenRevision:resolving:) tests).
 
+fn disk(written: &DocumentSnapshot) -> PersistedDocument {
+    PersistedDocument::new(written.text.clone(), None)
+}
+
 fn dirty_session() -> (DocumentSession, DocumentSnapshot) {
     let session = make_session("base");
     let edited = session
@@ -280,13 +284,13 @@ fn dirty_session() -> (DocumentSession, DocumentSnapshot) {
 fn written_save_at_the_current_revision_is_commit_save() {
     let (session, written) = dirty_session();
     let committed = session
-        .commit_written_save(written.content_hash, written.revision, None)
+        .commit_written_save(&disk(&written), written.revision, None)
         .unwrap();
     assert_eq!(committed.save_state, DocumentSaveState::Clean);
-    assert_eq!(committed.disk_baseline_hash, written.content_hash);
+    assert_eq!(committed.disk_baseline_hash, written.content_hash());
     assert_eq!(committed.revision, written.revision + 1);
     assert!(matches!(
-        session.commit_written_save(DiskContentHash::hashing("other"), committed.revision, None),
+        session.commit_written_save(&PersistedDocument::new("other".into(), None), committed.revision, None),
         Err(DocumentSessionError::SavedContentHashMismatch { .. })
     ));
 }
@@ -298,11 +302,11 @@ fn edits_during_the_write_only_move_the_baseline() {
         .apply(DocumentMutation::ReplaceText("written + typed".into()), written.revision)
         .unwrap();
     let committed = session
-        .commit_written_save(written.content_hash, written.revision, None)
+        .commit_written_save(&disk(&written), written.revision, None)
         .unwrap();
     assert_eq!(committed.text, "written + typed");
-    assert_eq!(committed.content_hash, newer.content_hash);
-    assert_eq!(committed.disk_baseline_hash, written.content_hash);
+    assert_eq!(committed.content_hash(), newer.content_hash());
+    assert_eq!(committed.disk_baseline_hash, written.content_hash());
     assert_eq!(committed.save_state, DocumentSaveState::Dirty);
     assert_eq!(committed.conflict, None);
     assert_eq!(committed.revision, newer.revision + 1);
@@ -330,20 +334,20 @@ fn a_conflict_recorded_during_the_write_wins_unless_it_is_being_resolved() {
         })
         .unwrap();
     let untouched = session
-        .commit_written_save(written.content_hash, written.revision, None)
+        .commit_written_save(&disk(&written), written.revision, None)
         .unwrap();
     assert_eq!(untouched, conflicted);
 
     // The keep-mine path names the conflict it resolves: that one yields.
     let resolved = session
-        .commit_written_save(written.content_hash, written.revision, conflicted.conflict)
+        .commit_written_save(&disk(&written), written.revision, conflicted.conflict)
         .unwrap();
     assert_eq!(resolved.conflict, None);
-    assert_eq!(resolved.disk_baseline_hash, written.content_hash);
+    assert_eq!(resolved.disk_baseline_hash, written.content_hash());
     assert_eq!(resolved.save_state, DocumentSaveState::Dirty);
 
     assert!(matches!(
-        session.commit_written_save(written.content_hash, resolved.revision + 1, None),
+        session.commit_written_save(&disk(&written), resolved.revision + 1, None),
         Err(DocumentSessionError::StaleRevision { .. })
     ));
 }
@@ -362,8 +366,8 @@ fn text_neutral_mutations_apply_at_the_current_revision_only() {
     assert_eq!(conflicted.save_state, DocumentSaveState::Conflicted);
     for mutation in [
         DocumentMutation::ReplaceText("x".into()),
-        DocumentMutation::CommitSave { written_disk_hash: conflicted.content_hash },
-        DocumentMutation::ResolveConflict { text: "x".into(), disk_baseline_hash: conflicted.content_hash },
+        DocumentMutation::CommitSave { written_disk_hash: conflicted.content_hash() },
+        DocumentMutation::ResolveConflict { text: "x".into(), disk_baseline_hash: conflicted.content_hash() },
     ] {
         assert_eq!(session.apply_text_neutral(mutation), Err(DocumentSessionError::NotTextNeutral));
     }
@@ -442,4 +446,73 @@ fn saving_keeps_the_original_file_mode() {
             assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o7777, mode, "{}", file.display());
         }
     }
+}
+
+#[test]
+fn offset_conversions_match_a_char_walk() {
+    let text = "a\u{e9}한😀\n".repeat(80);
+    assert_eq!(utf16_len(&text), text.encode_utf16().count());
+    let mut boundaries = std::collections::HashMap::new();
+    let mut units = 0;
+    for (chars, (byte, ch)) in text.char_indices().enumerate() {
+        assert_eq!(char_to_byte(&text, chars), byte);
+        boundaries.insert(units, byte);
+        units += ch.len_utf16();
+    }
+    boundaries.insert(units, text.len());
+    assert_eq!(char_to_byte(&text, text.chars().count() + 3), text.len());
+    for utf16 in 0..=units + 2 {
+        assert_eq!(utf16_to_byte(&text, utf16), boundaries.get(&utf16).copied(), "{utf16}");
+    }
+}
+
+#[test]
+fn save_state_and_text_revision_follow_the_text() {
+    let session = make_session("saved");
+    let typed = session.apply(DocumentMutation::ReplaceRange {
+        utf16_offset: 5, utf16_length: 0, text: "!".into(),
+    }, 0).unwrap();
+    assert_eq!((typed.save_state, typed.text_revision), (DocumentSaveState::Dirty, 1));
+    let erased = session.apply(DocumentMutation::ReplaceRange {
+        utf16_offset: 5, utf16_length: 1, text: String::new(),
+    }, 1).unwrap();
+    assert_eq!(erased.save_state, DocumentSaveState::Clean);
+    // Same length as the disk text, other bytes: still dirty.
+    let swapped = session.apply(DocumentMutation::ReplaceText("SAVED".into()), 2).unwrap();
+    assert_eq!(swapped.save_state, DocumentSaveState::Dirty);
+    let saved = session
+        .commit_written_save(&PersistedDocument::new("SAVED".into(), None), 3, None)
+        .unwrap();
+    assert_eq!((saved.save_state, saved.text_revision), (DocumentSaveState::Clean, 3));
+    // A save that raced typing: the written text is the baseline.
+    let raced = session.apply(DocumentMutation::ReplaceText("SAVED+".into()), 4).unwrap();
+    let older = session
+        .commit_written_save(&PersistedDocument::new("SAVED".into(), None), 3, None)
+        .unwrap();
+    assert_eq!(older.save_state, DocumentSaveState::Dirty);
+    assert_eq!(older.text_revision, raced.revision);
+    let back = session.apply(DocumentMutation::ReplaceText("SAVED".into()), older.revision).unwrap();
+    assert_eq!(back.save_state, DocumentSaveState::Clean);
+    // Opened against a different disk baseline: dirty, and hashed to tell.
+    let recovered = DocumentSession::new(&main_file(), "draft".into(), Some(DiskContentHash::hashing("disk")));
+    assert_eq!(recovered.snapshot().save_state, DocumentSaveState::Dirty);
+}
+
+/// Old code hashed the whole document on every edit: 7 ms at 8 MB in a
+/// release build, about 60 ms in this debug one. Typing near the top keeps
+/// the walk to the edit short, so the time left is the per-edit copies.
+#[test]
+fn typing_in_a_large_document_does_not_hash_it_per_keystroke() {
+    let text = "Some $x$ text {with} \\cmd tokens.\n".repeat((8 << 20) / 36);
+    let session = make_session(&text);
+    let started = std::time::Instant::now();
+    for revision in 0..100 {
+        let typed = session.apply(DocumentMutation::ReplaceRange {
+            utf16_offset: 40, utf16_length: 0, text: "x".into(),
+        }, revision).unwrap();
+        assert_eq!(typed.save_state, DocumentSaveState::Dirty);
+    }
+    let elapsed = started.elapsed();
+    println!("100 edits near the top of 8 MB: {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
 }

@@ -38,6 +38,71 @@ impl DiskContentHash {
     }
 }
 
+/// A char weighs at most 2, so a chunk of 127 bytes sums in a `u8`: the
+/// compiler vectorizes that sum 16 bytes at a time, ten times the speed of
+/// a `usize` sum and far faster than a per-char walk.
+const CHUNK: usize = 127;
+
+fn chunk_weight(chunk: &[u8], weight: impl Fn(u8) -> u8) -> usize {
+    chunk.iter().map(|&b| weight(b)).sum::<u8>() as usize
+}
+
+/// Byte index of the char boundary where the summed `weight` of the chars
+/// before it reaches `target`; None when `target` falls inside a char or
+/// past the end. A char's weight is read off its lead byte.
+fn byte_at_weight(text: &str, target: usize, weight: impl Fn(u8) -> u8 + Copy) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (mut units, mut start) = (0, 0);
+    // Skip whole chunks that end short of `target`.
+    while let Some(chunk) = bytes.get(start..start + CHUNK) {
+        let sum = chunk_weight(chunk, weight);
+        if units + sum >= target {
+            break;
+        }
+        units += sum;
+        start += CHUNK;
+    }
+    for (index, &byte) in bytes.iter().enumerate().skip(start) {
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        if units == target {
+            return Some(index);
+        }
+        if units > target {
+            return None;
+        }
+        units += weight(byte) as usize;
+    }
+    (units == target).then_some(bytes.len())
+}
+
+fn is_lead(byte: u8) -> u8 {
+    (byte & 0xC0 != 0x80) as u8
+}
+
+/// A 4-byte sequence (lead byte 0xF0 and up) is the one char that takes
+/// two UTF-16 units.
+fn utf16_units(byte: u8) -> u8 {
+    is_lead(byte) + (byte >= 0xF0) as u8
+}
+
+/// `text.encode_utf16().count()`.
+pub fn utf16_len(text: &str) -> usize {
+    text.as_bytes().chunks(CHUNK).map(|chunk| chunk_weight(chunk, utf16_units)).sum()
+}
+
+/// Byte offset of the char at UTF-16 offset `utf16`; None inside a
+/// surrogate pair or past the end.
+pub fn utf16_to_byte(text: &str, utf16: usize) -> Option<usize> {
+    byte_at_weight(text, utf16, utf16_units)
+}
+
+/// Byte offset of char `chars`, clamped to the end.
+pub fn char_to_byte(text: &str, chars: usize) -> usize {
+    byte_at_weight(text, chars, is_lead).unwrap_or(text.len())
+}
+
 impl fmt::Display for DiskContentHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.raw_value)
@@ -105,13 +170,22 @@ pub struct DocumentSnapshot {
     pub path: NormalizedRelativePath,
     pub revision: u64,
     pub text: String,
+    /// The revision that last changed `text`; saves and conflict records
+    /// bump `revision` only.
+    #[serde(rename = "textRevision")]
+    pub text_revision: u64,
     #[serde(rename = "diskBaselineHash")]
     pub disk_baseline_hash: DiskContentHash,
-    #[serde(rename = "contentHash")]
-    pub content_hash: DiskContentHash,
     #[serde(rename = "saveState")]
     pub save_state: DocumentSaveState,
     pub conflict: Option<DocumentConflict>,
+}
+
+impl DocumentSnapshot {
+    /// O(document): hashes `text` on every call.
+    pub fn content_hash(&self) -> DiskContentHash {
+        DiskContentHash::hashing(&self.text)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -160,12 +234,27 @@ impl std::error::Error for DocumentSessionError {}
 
 struct SessionInner {
     revision: u64,
+    text_revision: u64,
     text: String,
-    /// FNV hash of `text` — recomputed only on text mutation, not per
-    /// snapshot (was O(doc) per snapshot, 2-3× per keystroke).
-    content_hash: DiskContentHash,
+    /// FNV hash of `text`, hashed on demand: an edit clears it, so typing
+    /// does not hash the document per keystroke.
+    content_hash: Option<DiskContentHash>,
     disk_baseline_hash: DiskContentHash,
+    /// Byte length of the text `disk_baseline_hash` hashes, when known. A
+    /// text of another length is dirty without hashing it.
+    disk_baseline_len: Option<usize>,
     conflict: Option<DocumentConflict>,
+}
+
+impl SessionInner {
+    fn content_hash(&mut self) -> DiskContentHash {
+        *self.content_hash.get_or_insert_with(|| DiskContentHash::hashing(&self.text))
+    }
+
+    fn is_dirty(&mut self) -> bool {
+        self.disk_baseline_len.is_some_and(|len| len != self.text.len())
+            || self.content_hash() != self.disk_baseline_hash
+    }
 }
 
 /// Cloneable handle to the canonical revisioned session. In Swift this is an
@@ -187,13 +276,19 @@ impl DocumentSession {
         Self {
             document_id: file.document_id.clone(),
             path: file.path.clone(),
-            inner: Arc::new(Mutex::new(SessionInner {
-                revision: 0,
-                content_hash: DiskContentHash::hashing(&initial_text),
-                disk_baseline_hash: disk_baseline_hash
-                    .unwrap_or_else(|| DiskContentHash::hashing(&initial_text)),
-                text: initial_text,
-                conflict: None,
+            inner: Arc::new(Mutex::new({
+                let content_hash = DiskContentHash::hashing(&initial_text);
+                let disk_baseline_hash = disk_baseline_hash.unwrap_or(content_hash);
+                SessionInner {
+                    revision: 0,
+                    text_revision: 0,
+                    disk_baseline_len: (disk_baseline_hash == content_hash)
+                        .then_some(initial_text.len()),
+                    content_hash: Some(content_hash),
+                    disk_baseline_hash,
+                    text: initial_text,
+                    conflict: None,
+                }
             })),
         }
     }
@@ -212,8 +307,8 @@ impl DocumentSession {
     }
 
     pub fn snapshot(&self) -> DocumentSnapshot {
-        let inner = self.inner.lock().unwrap();
-        self.make_snapshot(&inner)
+        let mut inner = self.inner.lock().unwrap();
+        self.make_snapshot(&mut inner)
     }
 
     pub fn apply(
@@ -255,7 +350,7 @@ impl DocumentSession {
     /// was issued to resolve.
     pub fn commit_written_save(
         &self,
-        written_disk_hash: DiskContentHash,
+        written: &PersistedDocument,
         written_revision: u64,
         resolving: Option<DocumentConflict>,
     ) -> Result<DocumentSnapshot, DocumentSessionError> {
@@ -270,20 +365,21 @@ impl DocumentSession {
             let revision = inner.revision;
             return self.apply_locked(
                 &mut inner,
-                DocumentMutation::CommitSave { written_disk_hash },
+                DocumentMutation::CommitSave { written_disk_hash: written.hash },
                 revision,
             );
         }
         if inner.conflict.is_some() && inner.conflict != resolving {
-            return Ok(self.make_snapshot(&inner));
+            return Ok(self.make_snapshot(&mut inner));
         }
         if inner.revision == u64::MAX {
             return Err(DocumentSessionError::RevisionExhausted);
         }
-        inner.disk_baseline_hash = written_disk_hash;
+        inner.disk_baseline_hash = written.hash;
+        inner.disk_baseline_len = Some(written.text.len());
         inner.conflict = None;
         inner.revision += 1;
-        Ok(self.make_snapshot(&inner))
+        Ok(self.make_snapshot(&mut inner))
     }
 
     fn apply_locked(
@@ -302,29 +398,25 @@ impl DocumentSession {
             return Err(DocumentSessionError::RevisionExhausted);
         }
 
+        let text_changed = matches!(
+            mutation,
+            DocumentMutation::ReplaceText(_)
+                | DocumentMutation::ReplaceRange { .. }
+                | DocumentMutation::ResolveConflict { .. }
+        );
         match mutation {
             DocumentMutation::ReplaceText(replacement) => {
-                inner.content_hash = DiskContentHash::hashing(&replacement);
                 inner.text = replacement;
+                inner.content_hash = None;
             }
             DocumentMutation::ReplaceRange { utf16_offset, utf16_length, text } => {
-                let end = utf16_offset.checked_add(utf16_length)
+                let start = utf16_to_byte(&inner.text, utf16_offset)
                     .ok_or(DocumentSessionError::InvalidRange)?;
-                let mut offset = 0;
-                let (mut start_byte, mut end_byte) = (None, None);
-                for (byte, ch) in inner.text.char_indices() {
-                    if offset == utf16_offset { start_byte = Some(byte); }
-                    if offset == end { end_byte = Some(byte); break; }
-                    offset += ch.len_utf16();
-                }
-                if offset == utf16_offset && start_byte.is_none() { start_byte = Some(inner.text.len()); }
-                if offset == end && end_byte.is_none() { end_byte = Some(inner.text.len()); }
-                let (Some(start), Some(end)) = (start_byte, end_byte) else {
-                    return Err(DocumentSessionError::InvalidRange);
-                };
-                if start > end { return Err(DocumentSessionError::InvalidRange); }
+                let end = utf16_to_byte(&inner.text[start..], utf16_length)
+                    .ok_or(DocumentSessionError::InvalidRange)?
+                    + start;
                 inner.text.replace_range(start..end, &text);
-                inner.content_hash = DiskContentHash::hashing(&inner.text);
+                inner.content_hash = None;
             }
             DocumentMutation::RecordExternalChange { observed_disk_hash } => {
                 if observed_disk_hash != inner.disk_baseline_hash && inner.conflict.is_none() {
@@ -343,7 +435,7 @@ impl DocumentSession {
                 }
             }
             DocumentMutation::CommitSave { written_disk_hash } => {
-                let current_hash = inner.content_hash;
+                let current_hash = inner.content_hash();
                 if written_disk_hash != current_hash {
                     return Err(DocumentSessionError::SavedContentHashMismatch {
                         expected: current_hash,
@@ -351,13 +443,17 @@ impl DocumentSession {
                     });
                 }
                 inner.disk_baseline_hash = written_disk_hash;
+                inner.disk_baseline_len = Some(inner.text.len());
                 inner.conflict = None;
             }
             DocumentMutation::ResolveConflict {
                 text,
                 disk_baseline_hash,
             } => {
-                inner.content_hash = DiskContentHash::hashing(&text);
+                let content_hash = DiskContentHash::hashing(&text);
+                inner.disk_baseline_len =
+                    (content_hash == disk_baseline_hash).then_some(text.len());
+                inner.content_hash = Some(content_hash);
                 inner.text = text;
                 inner.disk_baseline_hash = disk_baseline_hash;
                 inner.conflict = None;
@@ -365,13 +461,15 @@ impl DocumentSession {
         }
 
         inner.revision += 1;
+        if text_changed {
+            inner.text_revision = inner.revision;
+        }
         Ok(self.make_snapshot(inner))
     }
-    fn make_snapshot(&self, inner: &SessionInner) -> DocumentSnapshot {
-        let content_hash = inner.content_hash;
+    fn make_snapshot(&self, inner: &mut SessionInner) -> DocumentSnapshot {
         let save_state = if inner.conflict.is_some() {
             DocumentSaveState::Conflicted
-        } else if content_hash != inner.disk_baseline_hash {
+        } else if inner.is_dirty() {
             DocumentSaveState::Dirty
         } else {
             DocumentSaveState::Clean
@@ -381,8 +479,8 @@ impl DocumentSession {
             path: self.path.clone(),
             revision: inner.revision,
             text: inner.text.clone(),
+            text_revision: inner.text_revision,
             disk_baseline_hash: inner.disk_baseline_hash,
-            content_hash,
             save_state,
             conflict: inner.conflict,
         }

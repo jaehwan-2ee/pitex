@@ -8,6 +8,7 @@
 //! are unichar offsets, so every crossing is converted here.
 
 use app_ports::{merge_pending_edit, DocumentMutation, DocumentMutationResult, DocumentSnapshot};
+use document_session_core::char_to_byte;
 use editor_feature::{EditorDecorationSnapshot, EditorTextRange};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -63,10 +64,6 @@ struct Shared {
 /// exactly a character that takes two UTF-16 units.
 fn has_astral(text: &str) -> bool {
     text.bytes().any(|b| b >= 0xF0)
-}
-
-fn byte_at(text: &str, char_offset: usize) -> usize {
-    text.char_indices().nth(char_offset).map_or(text.len(), |(byte, _)| byte)
 }
 
 /// The GTK editor adapter. Constructed on the main thread; all GTK objects are
@@ -328,8 +325,8 @@ impl GtkEditorAdapter {
                     return false;
                 }
                 let mut desired = shared.desired_text.borrow_mut();
-                let from = byte_at(&desired, start as usize);
-                let to = from + byte_at(&desired[from..], (end - start) as usize);
+                let from = char_to_byte(&desired, start as usize);
+                let to = from + char_to_byte(&desired[from..], (end - start) as usize);
                 desired.replace_range(from..to, &text);
                 true
             });

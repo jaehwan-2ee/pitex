@@ -1172,7 +1172,7 @@ impl AppState {
             self.model.document_snapshot = Some(session.snapshot());
         }
         // Live compile — real text changes queue a build; saves and
-        // snapshot republishes carry the same content hash and skip it.
+        // snapshot republishes carry the same text revision and skip it.
         let requests = self.model.note_source_edit(&self.store);
         self.model
             .dispatch_live_requests(requests, &self.store, self.language);

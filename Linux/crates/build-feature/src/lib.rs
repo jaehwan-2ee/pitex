@@ -42,7 +42,7 @@ impl BuildDocumentRevision {
         Self {
             document_id: snapshot.document_id.raw_value().to_string(),
             revision: snapshot.revision,
-            content_hash: snapshot.content_hash.clone(),
+            content_hash: snapshot.content_hash(),
         }
     }
 }
