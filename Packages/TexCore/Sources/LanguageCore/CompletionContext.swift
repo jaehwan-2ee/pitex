@@ -12,6 +12,20 @@ public enum CompletionContextKind: String, Hashable, Codable, Sendable {
     case reference
     /// Inside `\begin{…}` or `\end{…}` — candidates are environment names.
     case environment
+    /// Inside `\input{…}`-style groups — candidates are project .tex paths
+    /// without the extension.
+    case input
+    /// Inside `\includegraphics{…}` — candidates are project image paths.
+    case graphic
+    /// Inside `\bibliography{…}` — candidates are .bib paths without the
+    /// extension.
+    case bibliography
+    /// Inside `\addbibresource{…}` — candidates are .bib paths.
+    case bibResource = "bibresource"
+    /// Inside `\usepackage{…}` / `\RequirePackage{…}`.
+    case package
+    /// Inside `\documentclass{…}`.
+    case documentClass = "documentclass"
 }
 
 /// A detected completion context at the caret.
@@ -54,6 +68,16 @@ public enum CompletionContextDetector {
 
     /// Commands whose `{…}` argument names an environment.
     public static let environmentCommands: Set<String> = ["begin", "end"]
+
+    /// Commands whose `{…}` argument names a file, package or class, and
+    /// whether the argument is a comma list.
+    public static let argumentCommands: [String: (kind: CompletionContextKind, list: Bool)] = [
+        "input": (.input, false), "include": (.input, false), "subfile": (.input, false),
+        "includeonly": (.input, true), "includegraphics": (.graphic, false),
+        "bibliography": (.bibliography, true), "addbibresource": (.bibResource, false),
+        "usepackage": (.package, true), "RequirePackage": (.package, true),
+        "documentclass": (.documentClass, false),
+    ]
 
     /// After an environment name is accepted in `\begin{name|`, the text
     /// that closes the group and the environment: `}`, an empty body line
@@ -109,7 +133,8 @@ public enum CompletionContextDetector {
                 let kind: CompletionContextKind? =
                     citationCommands.contains(command) ? .citation :
                     referenceCommands.contains(command) ? .reference :
-                    environmentCommands.contains(command) && scan == prefixStart ? .environment : nil
+                    environmentCommands.contains(command) && scan == prefixStart ? .environment :
+                    argumentCommands[command].flatMap { $0.list || scan == prefixStart ? $0.kind : nil }
                 if let kind {
                     let prefix = units.substring(with: NSRange(location: prefixStart, length: caret - prefixStart))
                     return CompletionContext(kind: kind, prefix: prefix, prefixUTF16Offset: prefixStart)
@@ -184,13 +209,16 @@ public enum CompletionContextDetector {
 extension LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
-    /// the supplied project key sets (every project .bib key / \label).
-    /// Deterministically ordered like `ProjectLanguageIndex.completions`.
+    /// the supplied project key sets (every project .bib key / \label); file
+    /// contexts filter `projectFiles`, '/'-separated paths relative to the
+    /// build root's directory. Deterministically ordered like
+    /// `ProjectLanguageIndex.completions`.
     public static func completions(
         for context: CompletionContext,
         labels: Set<String>,
         citationKeys: Set<String>,
-        vocabulary: CompletionVocabulary = CompletionVocabulary()
+        vocabulary: CompletionVocabulary = CompletionVocabulary(),
+        projectFiles: [String] = []
     ) -> [LanguageCompletion] {
         switch context.kind {
         case .command:
@@ -210,6 +238,41 @@ extension LanguageIndex {
                 .filter { $0.hasPrefix(context.prefix) }
                 .sorted()
                 .map { LanguageCompletion(text: $0, kind: .label) }
+        case .input:
+            return fileCompletions(prefix: context.prefix, files: projectFiles, extensions: ["tex"], stripExtension: true)
+        case .graphic:
+            return fileCompletions(
+                prefix: context.prefix, files: projectFiles,
+                extensions: ["png", "jpg", "jpeg", "pdf", "eps", "svg"], stripExtension: false
+            )
+        case .bibliography:
+            return fileCompletions(prefix: context.prefix, files: projectFiles, extensions: ["bib"], stripExtension: true)
+        case .bibResource:
+            return fileCompletions(prefix: context.prefix, files: projectFiles, extensions: ["bib"], stripExtension: false)
+        case .package:
+            return nameCompletions(prefix: context.prefix, names: CommandCatalogue.packageNames())
+        case .documentClass:
+            return nameCompletions(prefix: context.prefix, names: CommandCatalogue.classNames())
         }
+    }
+
+    private static func fileCompletions(
+        prefix: String,
+        files: [String],
+        extensions: Set<String>,
+        stripExtension: Bool
+    ) -> [LanguageCompletion] {
+        Set(files.compactMap { path -> String? in
+            guard let dot = path.lastIndex(of: "."),
+                  extensions.contains(path[path.index(after: dot)...].lowercased()) else { return nil }
+            return stripExtension ? String(path[..<dot]) : path
+        })
+        .filter { $0.hasPrefix(prefix) }
+        .sorted()
+        .map { LanguageCompletion(text: $0, kind: .file) }
+    }
+
+    private static func nameCompletions(prefix: String, names: Set<String>) -> [LanguageCompletion] {
+        names.filter { $0.hasPrefix(prefix) }.sorted().map { LanguageCompletion(text: $0, kind: .package) }
     }
 }

@@ -143,6 +143,7 @@ fn contextual_completions_filter_project_key_sets() {
         &keys(&["sec:intro"]),
         &keys(&["kim2026", "knuth1984", "other"]),
         &CompletionVocabulary::default(),
+        &[],
     );
     let texts: Vec<&str> = citations.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(texts, ["kim2026", "knuth1984"]);
@@ -157,6 +158,7 @@ fn contextual_completions_filter_project_key_sets() {
         &keys(&["sec:intro", "sec:methods", "fig:x"]),
         &keys(&["sec:cite"]),
         &CompletionVocabulary::default(),
+        &[],
     );
     let texts: Vec<&str> = references.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(texts, ["sec:intro", "sec:methods"]);
@@ -171,6 +173,7 @@ fn contextual_completions_filter_project_key_sets() {
         &keys(&[]),
         &keys(&[]),
         &CompletionVocabulary::default(),
+        &[],
     );
     let texts: Vec<&str> = commands.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(
@@ -239,7 +242,7 @@ fn complete(prefix: &str, vocabulary: &CompletionVocabulary) -> Vec<String> {
         prefix: prefix.to_string(),
         prefix_utf16_offset: 0,
     };
-    LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), vocabulary)
+    LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), vocabulary, &[])
         .into_iter()
         .map(|c| c.text)
         .collect()
@@ -298,14 +301,14 @@ fn environment_context_and_completions() {
             prefix_utf16_offset: 7,
         }
     );
-    let names: Vec<String> = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &vocab(&[], &[], &["amsmath"]))
+    let names: Vec<String> = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &vocab(&[], &[], &["amsmath"]), &[])
         .into_iter()
         .map(|c| c.text)
         .collect();
     assert_eq!(names, ["align", "align*", "alignat", "alignat*", "aligned"]);
     let end = CompletionContextDetector::context("x\n\\end{ite", 10).unwrap();
     assert_eq!(end.kind, CompletionContextKind::Environment);
-    let names: Vec<String> = LanguageIndex::completions(&end, &keys(&[]), &keys(&[]), &vocab(&[], &["itemlist"], &[]))
+    let names: Vec<String> = LanguageIndex::completions(&end, &keys(&[]), &keys(&[]), &vocab(&[], &["itemlist"], &[]), &[])
         .into_iter()
         .map(|c| c.text)
         .collect();
@@ -339,4 +342,68 @@ fn environment_closure_adds_end_at_the_line_indent() {
     assert!(CompletionContextDetector::environment_closure("\\begin{itemize} text", 14).is_none());
     assert!(CompletionContextDetector::environment_closure("\\end{itemize", 12).is_none());
     assert!(CompletionContextDetector::environment_closure("\\begin{", 7).is_none());
+}
+
+// ── file and package arguments (mirrors Swift CompletionContextTests) ──
+
+const PROJECT_FILES: &[&str] = &[
+    "main.tex",
+    "chapters/intro.tex",
+    "chapters/method.TEX",
+    "figs/plot-1.png",
+    "figs/a_b.PDF",
+    "figs/diagram.svg",
+    "notes.md",
+    "refs.bib",
+    "lib/extra.bib",
+];
+
+fn names(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn argument(source: &str) -> (CompletionContextKind, String, usize, Vec<String>) {
+    let context = detect(source, None).expect("argument context");
+    let found = LanguageIndex::completions(
+        &context,
+        &keys(&[]),
+        &keys(&[]),
+        &CompletionVocabulary::default(),
+        &names(PROJECT_FILES),
+    );
+    (context.kind, context.prefix, context.prefix_utf16_offset, found.into_iter().map(|c| c.text).collect())
+}
+
+#[test]
+fn file_arguments_complete_project_paths() {
+    use CompletionContextKind::*;
+    assert_eq!(argument("\\input{chap"), (Input, "chap".into(), 7, names(&["chapters/intro", "chapters/method"])));
+    assert_eq!(argument("\\include{chapters/in").3, names(&["chapters/intro"]));
+    assert_eq!(argument("\\subfile{").3, names(&["chapters/intro", "chapters/method", "main"]));
+    assert_eq!(
+        argument("\\includeonly{chapters/intro,chapters/m"),
+        (Input, "chapters/m".into(), 28, names(&["chapters/method"]))
+    );
+    assert!(detect("\\input{main,ch", None).is_none(), "\\input takes one file");
+    assert_eq!(
+        argument("\\includegraphics[width=0.5\\linewidth]{figs/p"),
+        (Graphic, "figs/p".into(), 38, names(&["figs/plot-1.png"]))
+    );
+    assert_eq!(argument("\\includegraphics{fig").3, names(&["figs/a_b.PDF", "figs/diagram.svg", "figs/plot-1.png"]));
+    assert_eq!(argument("\\bibliography{refs,li"), (Bibliography, "li".into(), 19, names(&["lib/extra"])));
+    assert_eq!(argument("\\addbibresource{"), (BibResource, "".into(), 16, names(&["lib/extra.bib", "refs.bib"])));
+    let context = detect("\\input{ma", None).unwrap();
+    let items = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &CompletionVocabulary::default(), &names(&["main.tex"]));
+    assert_eq!(items, [LanguageCompletion { text: "main".into(), kind: CompletionKind::File }]);
+}
+
+#[test]
+fn package_and_class_arguments_complete_catalogue_names() {
+    use CompletionContextKind::*;
+    assert_eq!(argument("\\usepackage[utf8]{ams"), (Package, "ams".into(), 18, names(&["amsmath", "amssymb", "amsthm"])));
+    assert_eq!(argument("\\RequirePackage{xcolor,list").3, names(&["listings"]));
+    assert_eq!(argument("\\usepackage{math").3, names(&["mathtools"]));
+    assert!(argument("\\usepackage{amsa").3.is_empty(), "classes are not packages");
+    assert_eq!(argument("\\documentclass[11pt]{ams"), (DocumentClass, "ams".into(), 21, names(&["amsart", "amsbook", "amsproc"])));
+    assert_eq!(argument("\\documentclass{art").3, names(&["article"]));
 }

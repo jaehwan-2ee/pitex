@@ -664,6 +664,8 @@ pub enum CompletionKind {
     Label,
     Citation,
     Environment,
+    File,
+    Package,
 }
 
 impl CompletionKind {
@@ -673,6 +675,8 @@ impl CompletionKind {
             Self::Label => "label",
             Self::Citation => "citation",
             Self::Environment => "environment",
+            Self::File => "file",
+            Self::Package => "package",
         }
     }
 }

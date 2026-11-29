@@ -3545,11 +3545,26 @@ impl WorkspaceModel {
         &self,
         context: &language_core::CompletionContext,
     ) -> Vec<language_core::LanguageCompletion> {
+        // shortcut: files outside the build root's directory are left out rather than offered as `../` paths.
+        let base = self
+            .build_source_url()
+            .and_then(|url| url.parent().map(Path::to_path_buf))
+            .or_else(|| self.project_url.clone());
+        let files: Vec<String> = base
+            .map(|base| {
+                self.project_files
+                    .iter()
+                    .filter_map(|file| Self::relative_path(file, &base).ok())
+                    .map(|path| path.raw_value().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         language_core::LanguageIndex::completions(
             context,
             &self.project_label_keys,
             &self.citation_keys,
             &self.project_vocabulary,
+            &files,
         )
     }
 

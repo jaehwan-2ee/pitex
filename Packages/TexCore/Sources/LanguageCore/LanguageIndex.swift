@@ -168,6 +168,8 @@ public enum CompletionKind: String, Hashable, Codable, Sendable {
     case label
     case citation
     case environment
+    case file
+    case package
 }
 
 public struct LanguageCompletion: Hashable, Codable, Sendable {

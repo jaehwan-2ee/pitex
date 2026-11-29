@@ -246,6 +246,12 @@ public enum CommandCatalogue {
                           "State", "While"], ["algorithmic"]),
     ]
 
+    /// Document classes `\documentclass{…}` completes.
+    static let classes: Set<String> = [
+        "amsart", "amsbook", "amsproc", "article", "beamer", "book", "letter", "memoir", "report",
+        "scrartcl", "scrbook", "scrreprt",
+    ]
+
     /// Packages a loaded package or class pulls in.
     static let implied: [String: [String]] = [
         "mathtools": ["amsmath"],
@@ -283,6 +289,14 @@ public enum CommandCatalogue {
         for package in loaded { names.formUnion(packages[package]?.commands ?? []) }
         return names
     }
+
+    /// Every package name the catalogue knows.
+    public static func packageNames() -> Set<String> {
+        Set(packages.keys).union(implied.keys).subtracting(classes)
+    }
+
+    /// Every document class name the catalogue knows.
+    public static func classNames() -> Set<String> { classes }
 
     /// Every environment name available with `vocabulary` loaded.
     public static func environments(for vocabulary: CompletionVocabulary) -> Set<String> {

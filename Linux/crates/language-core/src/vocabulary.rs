@@ -355,6 +355,12 @@ const PACKAGES: &[(&str, &[&str], &[&str])] = &[
     ),
 ];
 
+/// Document classes `\documentclass{…}` completes.
+const CLASSES: &[&str] = &[
+    "amsart", "amsbook", "amsproc", "article", "beamer", "book", "letter", "memoir", "report",
+    "scrartcl", "scrbook", "scrreprt",
+];
+
 /// Packages a loaded package or class pulls in.
 const IMPLIED: &[(&str, &[&str])] = &[
     ("mathtools", &["amsmath"]),
@@ -421,6 +427,22 @@ impl CommandCatalogue {
             }
         }
         names
+    }
+
+    /// Every package name the catalogue knows.
+    pub fn packages() -> BTreeSet<String> {
+        PACKAGES
+            .iter()
+            .map(|(name, _, _)| *name)
+            .chain(IMPLIED.iter().map(|(name, _)| *name))
+            .filter(|name| !CLASSES.contains(name))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Every document class name the catalogue knows.
+    pub fn classes() -> BTreeSet<String> {
+        CLASSES.iter().map(|name| name.to_string()).collect()
     }
 
     /// Every environment name available with `vocabulary` loaded.

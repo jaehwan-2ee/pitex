@@ -28,6 +28,22 @@ pub enum CompletionContextKind {
     Reference,
     /// Inside `\begin{…}` or `\end{…}` — candidates are environment names.
     Environment,
+    /// Inside `\input{…}`-style groups — candidates are project .tex paths
+    /// without the extension.
+    Input,
+    /// Inside `\includegraphics{…}` — candidates are project image paths.
+    Graphic,
+    /// Inside `\bibliography{…}` — candidates are .bib paths without the
+    /// extension.
+    Bibliography,
+    /// Inside `\addbibresource{…}` — candidates are .bib paths.
+    #[serde(rename = "bibresource")]
+    BibResource,
+    /// Inside `\usepackage{…}` / `\RequirePackage{…}`.
+    Package,
+    /// Inside `\documentclass{…}`.
+    #[serde(rename = "documentclass")]
+    DocumentClass,
 }
 
 /// What accepting an environment name in `\begin{name|` inserts: the UTF-16
@@ -106,6 +122,21 @@ impl CompletionContextDetector {
 
     /// Commands whose `{…}` argument names an environment.
     pub const ENVIRONMENT_COMMANDS: &'static [&'static str] = &["begin", "end"];
+
+    /// Commands whose `{…}` argument names a file, package or class, and
+    /// whether the argument is a comma list.
+    pub const ARGUMENT_COMMANDS: &'static [(&'static str, CompletionContextKind, bool)] = &[
+        ("input", CompletionContextKind::Input, false),
+        ("include", CompletionContextKind::Input, false),
+        ("subfile", CompletionContextKind::Input, false),
+        ("includeonly", CompletionContextKind::Input, true),
+        ("includegraphics", CompletionContextKind::Graphic, false),
+        ("bibliography", CompletionContextKind::Bibliography, true),
+        ("addbibresource", CompletionContextKind::BibResource, false),
+        ("usepackage", CompletionContextKind::Package, true),
+        ("RequirePackage", CompletionContextKind::Package, true),
+        ("documentclass", CompletionContextKind::DocumentClass, false),
+    ];
 
     /// After an environment name is accepted in `\begin{name|`, the text
     /// that closes the group and the environment: `}`, an empty body line at
@@ -194,7 +225,10 @@ impl CompletionContextDetector {
                 {
                     Some(CompletionContextKind::Environment)
                 } else {
-                    None
+                    Self::ARGUMENT_COMMANDS
+                        .iter()
+                        .find(|(name, _, list)| *name == command && (*list || scan == prefix_start))
+                        .map(|(_, kind, _)| *kind)
                 };
                 if let Some(kind) = kind {
                     return Some(CompletionContext {
@@ -320,13 +354,16 @@ fn is_whitespace(unit: u8) -> bool {
 impl LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
-    /// the supplied project key sets (every project .bib key / \label).
-    /// Deterministically ordered like `ProjectLanguageIndex::completions`.
+    /// the supplied project key sets (every project .bib key / \label); file
+    /// contexts filter `files`, '/'-separated paths relative to the build
+    /// root's directory. Deterministically ordered like
+    /// `ProjectLanguageIndex::completions`.
     pub fn completions(
         context: &CompletionContext,
         labels: &BTreeSet<String>,
         citation_keys: &BTreeSet<String>,
         vocabulary: &CompletionVocabulary,
+        files: &[String],
     ) -> Vec<LanguageCompletion> {
         match context.kind {
             CompletionContextKind::Command => Self::command_completions(&context.prefix, vocabulary),
@@ -354,6 +391,40 @@ impl LanguageIndex {
                     kind: CompletionKind::Label,
                 })
                 .collect(),
+            CompletionContextKind::Input => file_completions(&context.prefix, files, &["tex"], true),
+            CompletionContextKind::Graphic => {
+                file_completions(&context.prefix, files, &["png", "jpg", "jpeg", "pdf", "eps", "svg"], false)
+            }
+            CompletionContextKind::Bibliography => file_completions(&context.prefix, files, &["bib"], true),
+            CompletionContextKind::BibResource => file_completions(&context.prefix, files, &["bib"], false),
+            CompletionContextKind::Package => name_completions(&context.prefix, CommandCatalogue::packages()),
+            CompletionContextKind::DocumentClass => name_completions(&context.prefix, CommandCatalogue::classes()),
         }
     }
+}
+
+fn file_completions(prefix: &str, files: &[String], extensions: &[&str], strip_extension: bool) -> Vec<LanguageCompletion> {
+    files
+        .iter()
+        .filter_map(|path| {
+            let (stem, extension) = path.rsplit_once('.')?;
+            extensions
+                .iter()
+                .any(|e| extension.eq_ignore_ascii_case(e))
+                .then(|| if strip_extension { stem } else { path.as_str() })
+        })
+        .filter(|text| text.starts_with(prefix))
+        .map(String::from)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|text| LanguageCompletion { text, kind: CompletionKind::File })
+        .collect()
+}
+
+fn name_completions(prefix: &str, names: BTreeSet<String>) -> Vec<LanguageCompletion> {
+    names
+        .into_iter()
+        .filter(|name| name.starts_with(prefix))
+        .map(|text| LanguageCompletion { text, kind: CompletionKind::Package })
+        .collect()
 }

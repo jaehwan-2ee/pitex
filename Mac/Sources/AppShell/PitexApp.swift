@@ -2556,11 +2556,15 @@ final class WorkspaceModel: ObservableObject {
             in: text,
             caretUTF16Offset: caretUTF16Offset
         ) else { return nil }
+        // shortcut: files outside the build root's directory are left out rather than offered as `../` paths.
+        let base = buildSourceURL()?.deletingLastPathComponent() ?? projectURL
+        let files = base.map { base in projectFiles.compactMap { try? Self.relativePath(for: $0, root: base).rawValue } } ?? []
         let items = LanguageIndex.completions(
             for: context,
             labels: projectLabels,
             citationKeys: citationKeys,
-            vocabulary: projectVocabulary
+            vocabulary: projectVocabulary,
+            projectFiles: files
         )
         return (
             NSRange(
