@@ -291,9 +291,11 @@ enum RemoteScripts {
             + prune + #" -o -path "*$n*" -o -type f -size -\#(RemoteSyncRules.maximumFileSize)c -print0 | xargs -0 stat "$o" "$m" /dev/null"#
     }
 
-    /// `hash  ./path` for each newline-separated `./path` on stdin.
+    /// `hash  ./path` for each newline-separated `./path` on stdin that is
+    /// still a file: one deleted since `statTree`, or a non-UTF-8 name that
+    /// came back lossy, is left out rather than failing the pull.
     static var hashPaths: String {
-        #"cd -- "$1" || exit 3; "# + hashCommand + #"; tr '\n' '\0' | xargs -0 $h"#
+        #"cd -- "$1" || exit 3; "# + hashCommand + #"; while IFS= read -r p; do [ -f "$p" ] && printf '%s\n' "$p"; done | tr '\n' '\0' | xargs -0 $h"#
     }
 
     /// For each newline-separated relative path on stdin: `H<hash>/path`,

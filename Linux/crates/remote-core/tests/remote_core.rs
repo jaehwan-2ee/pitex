@@ -791,6 +791,49 @@ fn pull_rehashes_only_changed_remote_files() {
     assert_eq!(read(&mirror.root().join("sec07.tex")).as_deref(), Some("edit"));
 }
 
+/// A device name that is not UTF-8 comes back lossy and cannot be hashed
+/// by that name: the pull still takes every other file, on every pull.
+#[cfg(target_os = "linux")]
+#[test]
+fn pull_survives_a_device_name_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = TempDir::new("stat-latin1");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    std::fs::write(remote.join(std::ffi::OsStr::from_bytes(b"caf\xe9.tex")), "latin1").unwrap();
+    let client = hash_logging_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    assert_eq!(sync.pull().unwrap().downloaded, ["main.tex"]);
+    assert_eq!(read(&mirror.root().join("main.tex")).as_deref(), Some("base"));
+    assert!(sync.pull().unwrap().downloaded.is_empty());
+}
+
+/// A listed file deleted before the hashing session reaches it is only
+/// missing from the hashes: the files that are still there hash.
+#[cfg(unix)]
+#[test]
+fn hash_paths_skips_a_file_deleted_since_the_listing() {
+    let directory = TempDir::new("hash-vanished");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base");
+    let client = hash_logging_client(&directory);
+    let result = client
+        .run_checked(
+            &remote_scripts::hash_paths(),
+            &[remote.to_str().unwrap().to_string()],
+            Some(b"./.main.tex.swp\n./main.tex\n"),
+            None,
+        )
+        .unwrap();
+    let hashes = remote_scripts::parse_hashes(&result.stdout_text());
+    assert_eq!(hashes.keys().collect::<Vec<_>>(), ["main.tex"]);
+}
+
 /// A file changed within the device's last seconds can still change again
 /// in the same timestamp tick: its stat is not trusted on the next pull.
 #[cfg(unix)]

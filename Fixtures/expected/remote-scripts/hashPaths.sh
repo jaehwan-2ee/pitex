@@ -1,1 +1,1 @@
-cd -- "$1" || exit 3; if command -v sha256sum >/dev/null 2>&1; then h=sha256sum; else h='shasum -a 256'; fi; tr '\n' '\0' | xargs -0 $h
+cd -- "$1" || exit 3; if command -v sha256sum >/dev/null 2>&1; then h=sha256sum; else h='shasum -a 256'; fi; while IFS= read -r p; do [ -f "$p" ] && printf '%s\n' "$p"; done | tr '\n' '\0' | xargs -0 $h

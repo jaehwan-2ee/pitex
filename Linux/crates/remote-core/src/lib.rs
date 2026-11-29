@@ -1658,9 +1658,11 @@ pub mod remote_scripts {
         )
     }
 
-    /// `hash  ./path` for each newline-separated `./path` on stdin.
+    /// `hash  ./path` for each newline-separated `./path` on stdin that is
+    /// still a file: one deleted since `stat_tree`, or a non-UTF-8 name that
+    /// came back lossy, is left out rather than failing the pull.
     pub fn hash_paths() -> String {
-        format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; tr '\\n' '\\0' | xargs -0 $h")
+        format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; while IFS= read -r p; do [ -f \"$p\" ] && printf '%s\\n' \"$p\"; done | tr '\\n' '\\0' | xargs -0 $h")
     }
 
     /// For each newline-separated relative path on stdin: `H<hash>/path`,
