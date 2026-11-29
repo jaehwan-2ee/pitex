@@ -326,7 +326,7 @@ struct WorkspaceView: View {
             Image(systemName: "plusminus")
         }
         .buttonStyle(.borderless)
-        .help(workspace.documentSnapshot?.saveState == .conflicted
+        .help(workspace.documentSaveState == .conflicted
               ? String(localized: "editor.disk_changed")
               : String(localized: "editor.disk_unchanged"))
         .accessibilityIdentifier("pitex.editor.diskStatus")
@@ -373,7 +373,7 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private var conflictBanner: some View {
-        if let snapshot = workspace.documentSnapshot, snapshot.saveState == .conflicted {
+        if workspace.documentSaveState == .conflicted {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                 VStack(alignment: .leading, spacing: 2) {
@@ -496,7 +496,7 @@ struct WorkspaceView: View {
                     .truncationMode(.head)
             }
             Spacer()
-            Text(verbatim: workspace.documentSnapshot == nil
+            Text(verbatim: workspace.documentSaveState == nil
                  ? "— \(String(localized: "editor.words_unit"))"
                  : "\(workspace.wordCount) \(String(localized: "editor.words_unit"))")
         }

@@ -276,13 +276,20 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var environment: AppEnvironment? {
         didSet { observeEditorSelection() }
     }
-    @Published private(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
+    /// Replaced on every acknowledged keystroke, so not @Published: views
+    /// observe `documentSaveState`, and the Markdown preview `liveText`.
+    private(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
+            if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
+            liveText.text = documentSnapshot?.text ?? ""
             scheduleStructureRefresh()
             scheduleAutosave()
             noteLiveCompileEdit(oldValue: oldValue)
         }
     }
+    /// The active document's save state; nil while no document is open.
+    @Published private(set) var documentSaveState: DocumentSaveState?
+    let liveText = LiveDocumentText()
     @Published var buildLogText = ""
     /// Buffered build-log chunks; flushed into buildLogText on a ~100 ms
     /// cadence by BuildSupport.scheduleLogFlush.
@@ -2353,41 +2360,101 @@ final class WorkspaceModel: ObservableObject {
                     ?? url.lastPathComponent)
                 : nil
         }
+        let active = activeDocumentURL
+        let files = projectFiles
+        let bibliographyMain = buildSourceURL() ?? active
+        let buildMain = automaticBuildTarget
+        let diskCache = resolverDiskCache
+        let cachedBibliographyKey = bibliographyCache?.key
+        let indexMain = buildSourceURL()
+        let sessions = registeredSessions
+        let bibtexCache = bibtexSnapshotCache
         Task { @MainActor [weak self] in
-            let (count, todos) = await Task.detached(priority: .userInitiated) {
-                (text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count,
-                 activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) })
-            }.value
-            guard let self, projectURL == root,
-                  documentSnapshot?.documentID == snapshot?.documentID,
-                  documentSnapshot?.revision == snapshot?.revision else { return }
+            // Dirty non-active buffers feed the language index, which is built
+            // off-actor with the disk reads.
             var buffers: [URL: String] = [:]
             if let root {
-                for session in registeredSessions {
+                for session in sessions {
                     let open = await session.snapshot()
                     guard open.saveState != .clean, open.documentID != snapshot?.documentID else { continue }
                     let url = root.appendingPathComponent(open.path.rawValue)
                     buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
                 }
             }
-            guard projectURL == root, documentSnapshot?.revision == snapshot?.revision else { return }
+            let (count, todos, disk) = await Task.detached(priority: .userInitiated) {
+                (text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count,
+                 activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) },
+                 Self.readProjectDisk(
+                     active: active, activeText: snapshot == nil ? nil : text, bibliographyMain: bibliographyMain,
+                     indexMain: indexMain, buildMain: buildMain, root: root, files: files, diskCache: diskCache,
+                     bufferTexts: buffers, bibtexCache: bibtexCache, cachedBibliographyKey: cachedBibliographyKey
+                 ))
+            }.value
+            guard let self, projectURL == root,
+                  documentSnapshot?.documentID == snapshot?.documentID,
+                  documentSnapshot?.revision == snapshot?.revision else { return }
             openBufferTexts = buffers
+            bibtexSnapshotCache = disk.bibtexCache
             if wordCount != count { wordCount = count }
             // Outline, labels and static issues come from the project index
             // built alongside the bibliography list.
-            refreshBibliography()
-            refreshTodos(activeItems: todos)
-            refreshCompletionKeys(text: text)
+            refreshBibliography(disk, resolverInputsCurrent: automaticBuildTarget == buildMain && projectFiles == files)
+            refreshTodos(activeItems: todos, mtimes: disk.mtimes)
+            refreshCompletionKeys(text: text, mtimes: disk.mtimes)
         }
+    }
+
+    /// What a structure refresh needs from disk. On a 2,000-file project the
+    /// stats alone cost ~30 ms, so it is gathered off the main actor.
+    private struct ProjectDisk: Sendable {
+        var project: DocumentProject
+        var diskCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        var bibliographyKey: [String]
+        /// nil when `bibliographyKey` matches the cached parse.
+        var bibliography: [BibliographyItem]?
+        /// Modification time of every project .tex file.
+        var mtimes: [URL: Double]
+        var indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?
+        var bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+    }
+
+    nonisolated private static func readProjectDisk(
+        active: URL?, activeText: String?, bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
+        files: [URL], diskCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)],
+        bufferTexts: [URL: String], bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)],
+        cachedBibliographyKey: [String]?
+    ) -> ProjectDisk {
+        var resolver = TeXProjectResolver()
+        resolver.diskCache = diskCache
+        if let active, let activeText { resolver.activeText = (active, activeText) }
+        let bibFiles = resolver.bibliographyFiles(main: bibliographyMain, files: files)
+        let project = resolver.documentProject(active: active, main: buildMain, root: root, files: files)
+        resolver.bufferTexts = bufferTexts
+        var bibtexCache = bibtexCache
+        let indexed = resolver.languageIndex(main: indexMain, active: active, bibliographies: bibFiles,
+                                             bibtexCache: &bibtexCache)
+        let key = bibFiles.map { "\($0.path)#\(modificationTime($0))" }
+        let tex = files.filter { $0.pathExtension.lowercased() == "tex" }
+        return ProjectDisk(
+            project: project, diskCache: resolver.diskCache, bibliographyKey: key,
+            bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
+            mtimes: Dictionary(tex.map { ($0, modificationTime($0)) }, uniquingKeysWith: { first, _ in first }),
+            indexed: indexed, bibtexCache: bibtexCache
+        )
+    }
+
+    nonisolated private static func modificationTime(_ file: URL) -> Double {
+        (try? file.resourceValues(forKeys: [.contentModificationDateKey])
+            .contentModificationDate?.timeIntervalSince1970) ?? 0
     }
 
     /// Completion key sets: labels merge every project .tex file
     /// (mtime-cached disk reads) with the active buffer, which may hold
     /// unsaved edits; citations merge every project .bib file via
     /// `bibliographyItems` with the active buffer when a .bib is open.
-    private func refreshCompletionKeys(text: String) {
+    private func refreshCompletionKeys(text: String, mtimes: [URL: Double]) {
         let activeIsTex = activeDocumentURL?.pathExtension.lowercased() == "tex"
-        var labels = cachedProjectLabels()
+        var labels = cachedProjectLabels(mtimes: mtimes)
         if activeIsTex {
             labels.formUnion(labelItems.map(\.name))
         }
@@ -2407,7 +2474,7 @@ final class WorkspaceModel: ObservableObject {
     /// for its labels.
     private var projectLabelCache: [URL: (key: Double, labels: Set<String>)] = [:]
 
-    private func cachedProjectLabels() -> Set<String> {
+    private func cachedProjectLabels(mtimes: [URL: Double]) -> Set<String> {
         let activePath = activeDocumentURL?.standardizedFileURL.path
         let files = projectFiles.filter {
             $0.pathExtension.lowercased() == "tex"
@@ -2415,8 +2482,7 @@ final class WorkspaceModel: ObservableObject {
         }
         var labels = Set<String>()
         for file in files {
-            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey])
-                .contentModificationDate?.timeIntervalSince1970) ?? 0
+            let modified = mtimes[file] ?? Self.modificationTime(file)
             if let entry = projectLabelCache[file], entry.key == modified {
                 labels.formUnion(entry.labels)
                 continue
@@ -2609,31 +2675,17 @@ final class WorkspaceModel: ObservableObject {
     /// every .bib on each document snapshot.
     private var bibliographyCache: (key: [String], items: [BibliographyItem])?
 
-    private func refreshBibliography() {
-        var resolver = TeXProjectResolver()
-        resolver.diskCache = resolverDiskCache
-        if let url = activeDocumentURL, let text = documentSnapshot?.text { resolver.activeText = (url, text) }
-        let files = resolver.bibliographyFiles(main: buildSourceURL() ?? activeDocumentURL, files: projectFiles)
-        let project = resolver.documentProject(active: activeDocumentURL, main: automaticBuildTarget,
-                                               root: projectURL, files: projectFiles)
-        if documentProject != project { documentProject = project }
-        resolver.bufferTexts = openBufferTexts
-        let indexed = resolver.languageIndex(main: buildSourceURL(), active: activeDocumentURL,
-                                             bibliographies: files, bibtexCache: &bibtexSnapshotCache)
-        resolverDiskCache = resolver.diskCache
-        applyLanguageIndex(indexed)
-        let key = files.map { file in
-            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey])
-                .contentModificationDate?.timeIntervalSince1970) ?? 0
-            return "\(file.path)#\(modified)"
+    private func refreshBibliography(_ disk: ProjectDisk, resolverInputsCurrent: Bool) {
+        // refreshBuildTarget may have set a newer project while the read ran.
+        if resolverInputsCurrent {
+            if documentProject != disk.project { documentProject = disk.project }
+            resolverDiskCache = disk.diskCache
         }
-        if let cache = bibliographyCache, cache.key == key {
-            if bibliographyItems != cache.items { bibliographyItems = cache.items }
-            return
-        }
-        let items = Self.parseBibliography(files: files, root: projectURL)
-        bibliographyCache = (key, items)
-        if bibliographyItems != items { bibliographyItems = items }
+        applyLanguageIndex(disk.indexed)
+        if let items = disk.bibliography { bibliographyCache = (disk.bibliographyKey, items) }
+        // A newer refresh already replaced the cache this result was read against.
+        guard let cache = bibliographyCache, cache.key == disk.bibliographyKey else { return }
+        if bibliographyItems != cache.items { bibliographyItems = cache.items }
     }
 
     /// The active file's todos parse from the live snapshot (keyed by
@@ -2641,7 +2693,7 @@ final class WorkspaceModel: ObservableObject {
     /// refresh re-reads only the file that changed.
     private var todoCache: [URL: (key: String, items: [DocumentTodoItem])] = [:]
 
-    private func refreshTodos(activeItems: [DocumentTodoItem]? = nil) {
+    private func refreshTodos(activeItems: [DocumentTodoItem]? = nil, mtimes: [URL: Double] = [:]) {
         let active = activeDocumentURL
         let revision = documentSnapshot?.revision ?? 0
         let texFiles = projectFiles.filter { $0.pathExtension.lowercased() == "tex" }
@@ -2652,9 +2704,7 @@ final class WorkspaceModel: ObservableObject {
             if isActive {
                 key = "r\(revision)"
             } else {
-                let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey])
-                    .contentModificationDate?.timeIntervalSince1970) ?? 0
-                key = "m\(modified)"
+                key = "m\(mtimes[file] ?? Self.modificationTime(file))"
             }
             if let entry = todoCache[file], entry.key == key {
                 items.append(contentsOf: entry.items)
@@ -2896,7 +2946,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated private static let labelRegex = try? NSRegularExpression(pattern: #"\\label\{([^}]*)\}"#)
-    private static let bibliographyRegex = try? NSRegularExpression(
+    nonisolated private static let bibliographyRegex = try? NSRegularExpression(
         pattern: #"@([A-Za-z]+)\s*\{\s*([^,\s]+)"#
     )
 
@@ -2960,7 +3010,7 @@ final class WorkspaceModel: ObservableObject {
             .map { nsText.substring(with: $0.range(at: 2)) })
     }
 
-    static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
+    nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
         guard let regex = bibliographyRegex else { return [] }
         var items: [BibliographyItem] = []
         for file in files {
@@ -3300,7 +3350,7 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    static func relativePath(for url: URL, root: URL) throws -> NormalizedRelativePath {
+    nonisolated static func relativePath(for url: URL, root: URL) throws -> NormalizedRelativePath {
         let rootPath = root.standardizedFileURL.path
         let filePath = url.standardizedFileURL.path
         let prefix = rootPath == "/" ? "/" : rootPath + "/"
@@ -3455,7 +3505,7 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.canSave)
             Button("command.save_as") { Task { await workspace.saveAs() } }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(workspace.documentSnapshot == nil)
+                .disabled(workspace.documentSaveState == nil)
             Button("command.save_all") { Task { await workspace.saveAll() } }
                 .keyboardShortcut("s", modifiers: [.command, .option])
                 .disabled(!workspace.hasProject)
@@ -3464,7 +3514,7 @@ private struct WorkspaceCommandContent: Commands {
             Divider()
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut("/", modifiers: [.command])
-                .disabled(workspace.documentSnapshot == nil)
+                .disabled(workspace.documentSaveState == nil)
             Divider()
             Button("command.send_selection_ai") { workspace.sendSelectionToAssistant() }
                 .keyboardShortcut("a", modifiers: [.command, .shift])

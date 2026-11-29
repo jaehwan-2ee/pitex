@@ -298,6 +298,34 @@ func check(_ value: Bool, _ message: String = "check failed", line: Int = #line)
         let before = median { _ = render(old) }
         let after = median { check(render(new) == image) }
         check(new.rebuilds == 1, "unchanged/scroll redraw rebuilt the document")
+        // A full relayout of this document is the machine-speed yardstick.
+        let layout = view.layoutManager!
+        let whole = NSRange(location:0,length:view.textStorage!.length)
+        layout.invalidateLayout(forCharacterRange:whole,actualCharacterRange:nil)
+        var start = DispatchTime.now().uptimeNanoseconds
+        layout.ensureLayout(for:view.textContainer!)
+        let fullLayout = Double(DispatchTime.now().uptimeNanoseconds-start)/1_000_000
+        // Let any frame-change rebuild land before the typed edit.
+        try await Task.sleep(for:.milliseconds(800))
+        _ = render(new)
+        // One typed character at the top shifts every line below it. The
+        // rebuild after the pause is one main-thread draw; it took 7-10% of a
+        // tenth of a full relayout while each row asked TextKit for its
+        // glyph bounding rect.
+        let typedBase = new.rebuilds
+        view.textStorage!.replaceCharacters(in:NSRange(location:0,length:0),with:"x")
+        var stall = 0.0
+        for _ in 0..<400 where new.rebuilds == typedBase {
+            try await Task.sleep(for:.milliseconds(25))
+            start = DispatchTime.now().uptimeNanoseconds
+            let typedImage = render(new)
+            stall = max(stall, Double(DispatchTime.now().uptimeNanoseconds-start)/1_000_000)
+            if new.rebuilds > typedBase { check(typedImage.contains { $0 != 0 }, "typed rebuild drew nothing") }
+        }
+        check(new.rebuilds > typedBase, "typed edit never rebuilt the minimap")
+        print("{\"operation\":\"minimap rebuild after one typed character\",\"full_layout_ms\":\(fullLayout),\"max_draw_ms\":\(stall),\"image_checksum\":\(image.reduce(0) { $0 &* 31 &+ Int($1) })}")
+        check(stall < fullLayout / 20, "minimap rebuild stalled \(stall) ms; a full relayout costs \(fullLayout) ms")
+        let rebuilt = new.rebuilds
         view.string = "\\section{새 문서}\n한글 👩🏽‍💻\n"
         // AppKit can deliver layout/frame notifications after the edit,
         // restarting the debounce. Await the actual rebuild, not one fixed delay.
@@ -305,10 +333,10 @@ func check(_ value: Bool, _ message: String = "check failed", line: Int = #line)
         for _ in 0..<60 {
             try await Task.sleep(for:.milliseconds(50))
             editedImage = render(new)
-            if new.rebuilds > 1 { break }
+            if new.rebuilds > rebuilt { break }
         }
         check(editedImage != image, "edit did not invalidate the minimap")
-        check(new.rebuilds == 2)
+        check(new.rebuilds == rebuilt + 1)
         print("{\"operation\":\"minimap redraw\",\"before_ms\":\(before),\"after_ms\":\(after),\"speedup\":\(before/after)}")
         print("PASS minimap cache/edit invalidation and Unicode completion parity")
     }
