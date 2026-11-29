@@ -12,9 +12,12 @@
 // this conversation (CLAUDE_MODES); bypassPermissions is never offered.
 //
 // Chat sessions load what Claude Code loads for the user: settingSources
-// ["user"] brings the user's CLAUDE.md, settings, MCP servers and skills. The
-// project's CLAUDE.md comes in through add-dir of the cwd with
-// CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. Project and local settings
+// ["user"] brings the user's CLAUDE.md, settings, MCP servers and skills.
+// The opened folder's CLAUDE.md and .claude/CLAUDE.md come in through add-dir
+// of the cwd with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. Measured on
+// CLI 2.1.332: that folder's CLAUDE.local.md and the CLAUDE.md of its parent
+// folders do not load. Parents are not added as add-dirs, because an add-dir
+// also widens the folders Claude's tools may touch. Project and local settings
 // stay unloaded: a repo's .claude/settings.json can set env (an API base URL
 // that would receive the user's login token), hooks and helper commands.
 // managedSettings makes only managed allow rules and hooks count, so no user
@@ -120,7 +123,7 @@ export interface ClaudeQueryOptions {
   strictMcpConfig?: true;
   mcpServers?: Record<string, never>;
   managedSettings?: { allowManagedPermissionRulesOnly: true; allowManagedHooksOnly: true };
-  /** The cwd, so Claude Code loads the project's CLAUDE.md (with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD). */
+  /** The cwd, so Claude Code loads its CLAUDE.md and .claude/CLAUDE.md, not CLAUDE.local.md or parents' (with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD). */
   additionalDirectories?: string[];
   plugins?: { type: "local"; path: string; skipMcpDiscovery: true }[];
   persistSession: boolean;

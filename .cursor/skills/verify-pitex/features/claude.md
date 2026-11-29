@@ -24,6 +24,10 @@ The parent environment contains probe values for `ANTHROPIC_API_KEY`, `ANTHROPIC
 
 The window command is `gtk --provider claude`.
 
+## What a chat loads
+
+User settings, `~/.claude/CLAUDE.md`, the user's MCP servers and skills, and Pitex's bundled skills (a local plugin). Of the opened folder it loads `CLAUDE.md` and `.claude/CLAUDE.md`. Measured with CLI 2.1.332: `CLAUDE.local.md` and the `CLAUDE.md` of parent folders do not load, and project or local `.claude/settings*.json` stay off. The fakes cannot show this. A proof needs the real `claude`, the real `HOME` for its login, and a project folder whose `CLAUDE.md` holds a codeword.
+
 ## Gotchas
 
 Claude Code runs a built-in set of read-only Bash commands, including `echo`, without an approval row. The fake does that when the prompt contains `READONLY`, and the result text is `pitex-ok`. A prompt that contains `TOUCH` asks before `touch pitex-ok` and does not finish until the decision. A file write takes the same approval path in the adapter.

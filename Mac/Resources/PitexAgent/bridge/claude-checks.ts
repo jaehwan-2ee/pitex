@@ -304,7 +304,8 @@ test("claude adapter sources do not reference credential files", () => {
   assert.match(adapter, /permissionMode: this\.mode,/);
   assert.deepEqual(CLAUDE_MODES.map((mode) => mode.id), ["default", "acceptEdits", "plan"]);
   // Project and local settings stay unloaded: a repo's .claude/settings.json can set env, hooks and helpers.
-  assert.equal(/settingSources: [^;,]*"(project|local)"/.test(adapter), false);
+  // [^\n]* spans the whole line, so ["user", "project"] after a comma or a ternary still fails.
+  assert.equal(/settingSources:[^\n]*"(project|local)"/.test(adapter), false);
 });
 
 test("claude child env drops API-key and billing overrides", () => {
