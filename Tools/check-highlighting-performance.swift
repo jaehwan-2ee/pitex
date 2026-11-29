@@ -301,6 +301,9 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         }
         checkColors()
         print("{\"operation\":\"macOS highlighting after one-character edits\",\"before_ms\":\(baseline),\"after_ms\":\(optimized),\"speedup\":\(baseline / optimized)}")
+        // Copying the bridged text with makeContiguousUTF8 held the pass to
+        // about 7x the v1.4.2 baseline; now about 20x on an M4 but 9x on a
+        // hosted macOS runner, so no ratio gate separates the two everywhere.
         before.textView.textStorage!.replaceCharacters(in: NSRange(location: 5, length: 0), with: "한글 👩🏽‍💻 ")
         after.textView.textStorage!.replaceCharacters(in: NSRange(location: 5, length: 0), with: "한글 👩🏽‍💻 ")
         old.highlightNow(); new.highlightNow(); checkColors()
@@ -390,13 +393,14 @@ do {
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     let path = "Mac/Sources/Features/SyntaxHighlighting.swift"
     let current = try read(path)
+    let editorText = stripImports(try read("Packages/TexApp/Sources/EditorMacAdapter/EditorText.swift"))
     let prior = try read("Fixtures/baselines/v1.4.2/\(path).txt")
         .replacingOccurrences(of: "SyntaxHighlighter", with: "BaselineSyntaxHighlighter")
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     try temporary("pitex-highlighting-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")
-        try write(core + oldLexer + stripImports(current) + stripImports(prior) + host, to: source)
+        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + host, to: source)
         try run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", source.path, "-o", executable.path])
         try run([executable.path, repoPath + "/Fixtures/projects/large/main.tex"], timeout: 120)
     }

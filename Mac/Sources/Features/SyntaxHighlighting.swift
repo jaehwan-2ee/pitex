@@ -39,7 +39,7 @@ final class EditorAnalysis {
 
     func tokens(for dialect: TeXDialect) -> [LanguageToken] {
         if let tokens = cachedTokens[dialect] { return tokens }
-        let tokens = DeterministicTeXLexer.tokenize(storage?.string ?? "", dialect: dialect)
+        let tokens = DeterministicTeXLexer.tokenize((storage?.string as NSString?)?.nativeCopy() ?? "", dialect: dialect)
         cachedTokens[dialect] = tokens
         return tokens
     }
@@ -143,12 +143,11 @@ final class SyntaxHighlighter {
         guard let textView = adapter?.textView, let storage = textView.textStorage else { return }
         // NSTextView bridges an NSString: UTF-8 offsets otherwise walk from
         // the beginning for every token, making even small documents quadratic.
-        var text = textView.string
-        text.makeContiguousUTF8()
+        let text = (textView.string as NSString).nativeCopy()
         // Loaded text keeps NSTextView's default color until painted, so a
         // document without tokens still takes the body color everywhere.
         let tokens = lexes ? EditorAnalysis.shared(for: storage).tokens(for: dialect) : []
-        let fullRange = NSRange(location: 0, length: (text as NSString).length)
+        let fullRange = NSRange(location: 0, length: storage.length)
 
         // Lexer ranges are ordered. Advance one scalar cursor for their
         // UTF-16 boundaries instead of allocating two document-sized maps
