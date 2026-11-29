@@ -19,6 +19,37 @@ use std::time::{Duration, Instant, SystemTime};
 const MAX_PUBLICATIONS: usize = 4;
 const PASS_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PASSES: u8 = 3;
+// The app's walk caps (Mac/Sources/AppShell/FolderScanLimits.swift). A
+// bigger project is refused instead of copied into %TEMP% without a bound.
+const MAX_SCAN_ENTRIES: usize = 50_000;
+const MAX_SCAN_DIRECTORIES: usize = 2_000;
+const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
+
+/// What one snapshot walk has seen and counted against the caps.
+#[derive(Default)]
+struct Walk {
+    seen: HashSet<PathBuf>,
+    entries: usize,
+    directories: usize,
+    bytes: u64,
+}
+
+impl Walk {
+    fn check(&self) -> io::Result<()> {
+        let over = if self.entries > MAX_SCAN_ENTRIES {
+            format!("{MAX_SCAN_ENTRIES} files and folders")
+        } else if self.directories > MAX_SCAN_DIRECTORIES {
+            format!("{MAX_SCAN_DIRECTORIES} folders")
+        } else if self.bytes > MAX_SNAPSHOT_BYTES {
+            format!("{} MiB of files", MAX_SNAPSHOT_BYTES >> 20)
+        } else {
+            return Ok(());
+        };
+        Err(io::Error::other(format!(
+            "The project folder is too large: the preview copies at most {over}. Open the folder that holds the document."
+        )))
+    }
+}
 
 fn emit(value: Value) {
     let mut stdout = io::stdout().lock();
@@ -283,10 +314,14 @@ impl Session {
     fn snapshot_directory(
         &mut self,
         directory: &Path,
-        seen: &mut HashSet<PathBuf>,
+        walk: &mut Walk,
     ) -> io::Result<()> {
+        walk.directories += 1;
+        walk.check()?;
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
+            walk.entries += 1;
+            walk.check()?;
             let path = entry.path();
             let relative = path.strip_prefix(&self.cfg.root).unwrap().to_path_buf();
             let name = entry.file_name();
@@ -312,9 +347,9 @@ impl Session {
             // unrelated trees). File symlinks are materialized as normal files.
             if kind.is_dir() && !kind.is_symlink() {
                 fs::create_dir_all(self.work.join(&relative))?;
-                self.snapshot_directory(&path, seen)?;
+                self.snapshot_directory(&path, walk)?;
             } else if path.is_file() {
-                seen.insert(relative.clone());
+                walk.seen.insert(relative.clone());
                 // Under the canonical root only a symlink can resolve elsewhere.
                 let canonical_relative = kind
                     .is_symlink()
@@ -331,6 +366,8 @@ impl Session {
                         .and_then(|path| self.overrides.get(path))
                 });
                 if let Some(text) = override_text {
+                    walk.bytes += text.len() as u64;
+                    walk.check()?;
                     // A file symlink is materialized in the snapshot. Every
                     // alias must use the override for its canonical target.
                     let stamp = Stamp::Buffer(text.clone());
@@ -345,6 +382,8 @@ impl Session {
                     continue;
                 }
                 let meta = fs::metadata(&path)?;
+                walk.bytes += meta.len();
+                walk.check()?;
                 let stamp = Stamp::Disk(meta.len(), meta.modified().ok());
                 if self.stamps.get(&relative) != Some(&stamp) {
                     let target = self.work.join(&relative);
@@ -368,8 +407,9 @@ impl Session {
 
     fn snapshot(&mut self) -> io::Result<()> {
         fs::create_dir_all(&self.work)?;
-        let mut seen = HashSet::new();
-        self.snapshot_directory(&self.cfg.root.clone(), &mut seen)?;
+        let mut walk = Walk::default();
+        self.snapshot_directory(&self.cfg.root.clone(), &mut walk)?;
+        let mut seen = walk.seen;
         for (path, text) in &self.overrides {
             seen.insert(path.clone());
             let stamp = Stamp::Buffer(text.clone());
@@ -795,5 +835,19 @@ fn main() {
             Err(RecvTimeoutError::Timeout) => {}
         }
         session.tick();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn walk_caps_match_the_app() {
+        let swift = include_str!("../../../Mac/Sources/AppShell/FolderScanLimits.swift");
+        for line in [
+            format!("static let maxScanEntries = {}", super::MAX_SCAN_ENTRIES),
+            format!("static let maxScanDirectories = {}", super::MAX_SCAN_DIRECTORIES),
+        ] {
+            assert!(swift.replace('_', "").contains(&line), "{line}");
+        }
     }
 }

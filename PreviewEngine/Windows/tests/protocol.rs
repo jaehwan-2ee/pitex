@@ -833,3 +833,57 @@ fn verify_native_synctex(root: &Path, publication: &Value) {
         "{inverse_text}"
     );
 }
+
+// FolderScanLimits.swift caps the app's walk at 50,000 names and 2,000
+// directories; the snapshot copy also stops at 1 GiB of sources.
+fn refused_then_recovers(root: &Path, out: &Path, undo: impl FnOnce()) {
+    let mut peer = Peer::new(root, out, compiler());
+    peer.update(1, json!([]), json!([]));
+    let refused = peer.event();
+    assert_eq!(refused["event"], "failed", "{refused}");
+    assert_eq!(refused["generation"], 1);
+    assert!(refused["message"].as_str().unwrap().contains("preview copies at most"), "{refused}");
+    assert_eq!(compiler_runs(out), 0, "an oversized project never compiles");
+    undo();
+    peer.update(2, json!([]), json!([]));
+    let recovered = peer.published(2);
+    assert!(body(&recovered).contains("disk chapter"));
+    peer.quit();
+}
+
+#[test]
+fn oversized_source_bytes_are_refused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let out = temp.0.join("preview");
+    let big = root.join("video.bin");
+    // Sparse: no 1 GiB write on the test machine, only on the old helper's copy.
+    fs::File::create(&big).unwrap().set_len((1 << 30) + 1).unwrap();
+    refused_then_recovers(&root, &out, || fs::remove_file(&big).unwrap());
+    assert!(!out.join("sources").join("video.bin").exists());
+}
+
+#[test]
+fn too_many_directories_are_refused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let out = temp.0.join("preview");
+    let tree = root.join("tree");
+    for i in 0..2_000 {
+        fs::create_dir_all(tree.join(i.to_string())).unwrap();
+    }
+    refused_then_recovers(&root, &out, || fs::remove_dir_all(&tree).unwrap());
+}
+
+#[test]
+fn too_many_names_are_refused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let out = temp.0.join("preview");
+    let names = root.join("names");
+    fs::create_dir(&names).unwrap();
+    for i in 0..50_000 {
+        fs::File::create(names.join(i.to_string())).unwrap();
+    }
+    refused_then_recovers(&root, &out, || fs::remove_dir_all(&names).unwrap());
+}
