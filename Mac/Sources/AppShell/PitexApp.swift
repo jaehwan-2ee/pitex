@@ -146,19 +146,24 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-/// One row in the document outline (a sectioning command in the active file).
+/// One row in the project outline: a sectioning command in the root
+/// document or a file it includes.
 struct DocumentOutlineItem: Identifiable, Hashable, Sendable {
-    let id: Int
+    let id: String
     let title: String
     let level: Int
     let line: Int
+    /// The file the heading is in (nil: the active document).
+    var file: URL? = nil
 }
 
-/// One \label{…} entry in the active document.
+/// One \label{…} entry in the project (or the active document).
 struct DocumentLabelItem: Identifiable, Hashable, Sendable {
-    let id: Int
+    let id: String
     let name: String
     let line: Int
+    /// The file the label is in (nil: the active document).
+    var file: URL? = nil
 }
 
 /// One @entry{key,…} row collected from the project's .bib files.
@@ -451,6 +456,31 @@ final class WorkspaceModel: ObservableObject {
     /// mtime-keyed caches — never reparsed per keystroke.
     @Published private(set) var projectLabels: Set<String> = []
     @Published private(set) var citationKeys: Set<String> = []
+    /// Undefined references and citations, duplicate labels and bib keys,
+    /// and include cycles from the project index — kept apart from
+    /// `buildIssues`, which a build clears.
+    @Published private(set) var staticIssues: [BuildIssueRecord] = []
+    private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
+    /// Unsaved text of open tabs other than the active one, by canonical
+    /// URL, gathered at each structure refresh for the project index.
+    private var openBufferTexts: [URL: String] = [:]
+
+    /// Build issues followed by static ones — what the Issues pane, the
+    /// gutter and Next/Previous Issue show.
+    var allIssues: [BuildIssueRecord] { buildIssues + staticIssues }
+
+    /// The active document's issues by 0-based line (errors win), for the
+    /// editor gutter.
+    var activeIssueLines: [Int: BuildIssueSeverity] {
+        guard let url = activeDocumentURL, let root = projectURL,
+              let path = try? Self.relativePath(for: url, root: root).rawValue else { return [:] }
+        var lines: [Int: BuildIssueSeverity] = [:]
+        for issue in allIssues where issue.file == path {
+            guard let line = issue.line, line > 0 else { continue }
+            if lines[line - 1] != .error { lines[line - 1] = issue.severity }
+        }
+        return lines
+    }
 
     var capabilityBroker: (any FileCapabilityBroker)?
     var capabilityLease: FileAccessLease?
@@ -1611,6 +1641,9 @@ final class WorkspaceModel: ObservableObject {
         consoleSection = .assistant
         outlineItems = []
         labelItems = []
+        staticIssues = []
+        bibtexSnapshotCache = [:]
+        openBufferTexts = [:]
         bibliographyItems = []
         todoItems = []
         gitStatus = nil
@@ -2270,19 +2303,27 @@ final class WorkspaceModel: ObservableObject {
                 : nil
         }
         Task { @MainActor [weak self] in
-            let (outline, labels, count, todos) = await Task.detached(priority: .userInitiated) {
-                let starts = Self.lineStartOffsets(text as NSString)
-                return (Self.parseOutline(text, lineStarts: starts),
-                        Self.parseLabels(text, lineStarts: starts),
-                        text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count,
-                        activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) })
+            let (count, todos) = await Task.detached(priority: .userInitiated) {
+                (text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count,
+                 activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) })
             }.value
             guard let self, projectURL == root,
                   documentSnapshot?.documentID == snapshot?.documentID,
                   documentSnapshot?.revision == snapshot?.revision else { return }
-            if outlineItems != outline { outlineItems = outline }
-            if labelItems != labels { labelItems = labels }
+            var buffers: [URL: String] = [:]
+            if let root {
+                for session in registeredSessions {
+                    let open = await session.snapshot()
+                    guard open.saveState != .clean, open.documentID != snapshot?.documentID else { continue }
+                    let url = root.appendingPathComponent(open.path.rawValue)
+                    buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
+                }
+            }
+            guard projectURL == root, documentSnapshot?.revision == snapshot?.revision else { return }
+            openBufferTexts = buffers
             if wordCount != count { wordCount = count }
+            // Outline, labels and static issues come from the project index
+            // built alongside the bibliography list.
             refreshBibliography()
             refreshTodos(activeItems: todos)
             refreshCompletionKeys(text: text)
@@ -2378,6 +2419,140 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
+    /// Publishes the project index as the outline, the labels list and the
+    /// static issues. Index IDs are canonical paths; rows carry the
+    /// project's own URL form so a click activates the file like a tab.
+    private func applyLanguageIndex(_ indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?) {
+        guard let indexed, let projectURL else {
+            if !outlineItems.isEmpty { outlineItems = [] }
+            if !labelItems.isEmpty { labelItems = [] }
+            if !staticIssues.isEmpty { staticIssues = [] }
+            return
+        }
+        let index = indexed.index
+        let rootPrefix = projectURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        func relative(_ id: String) -> String? { id.hasPrefix(rootPrefix) ? String(id.dropFirst(rootPrefix.count)) : nil }
+        func url(_ id: String) -> URL { relative(id).map { projectURL.appendingPathComponent($0) } ?? URL(fileURLWithPath: id) }
+        // UTF-8 offsets of line starts per indexed file, built once.
+        let lineStarts: [String: [Int]] = index.snapshots.mapValues { snapshot in
+            var starts = [0]
+            for (offset, byte) in snapshot.source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
+            return starts
+        }
+        // 1-based line and UTF-16 column of a UTF-8 offset in an indexed file.
+        func position(_ id: String, _ utf8Offset: Int) -> (line: Int, column: Int) {
+            guard let source = index.snapshots[id]?.source, let starts = lineStarts[id] else { return (1, 0) }
+            var lo = 0, hi = starts.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if starts[mid] <= utf8Offset { lo = mid } else { hi = mid - 1 }
+            }
+            let prefix = source.utf8.dropFirst(starts[lo]).prefix(max(0, utf8Offset - starts[lo]))
+            return (lo + 1, String(decoding: prefix, as: UTF8.self).utf16.count)
+        }
+
+        let outline = index.recursiveOutline(from: indexed.root).map { item in
+            DocumentOutlineItem(
+                id: "\(item.sourceID)#\(item.record.range.utf8Offset)", title: item.record.title,
+                level: item.record.depth, line: position(item.sourceID, item.record.range.utf8Offset).line,
+                file: url(item.sourceID))
+        }
+        let labels = index.references.filter { $0.record.kind == .label }.map { item in
+            DocumentLabelItem(
+                id: "\(item.sourceID)#\(item.record.range.utf8Offset)", name: item.record.key,
+                line: position(item.sourceID, item.record.range.utf8Offset).line, file: url(item.sourceID))
+        }
+        var issues: [BuildIssueRecord] = []
+        func add(_ key: String, _ argument: String, sourceID: String, utf8Offset: Int?) {
+            let place = utf8Offset.map { position(sourceID, $0) }
+            issues.append(BuildIssueRecord(
+                sequence: UInt64(issues.count), severity: .warning,
+                message: String(format: String(localized: String.LocalizationValue(key)), argument),
+                file: relative(sourceID), line: place?.line, column: place?.column))
+        }
+        for diagnostic in index.diagnostics {
+            switch diagnostic {
+            // Indexed alone, the active file cannot see labels and
+            // bibliographies elsewhere in the project.
+            case let .missingLabel(key, use) where indexed.isProject:
+                add("issues.undefined_reference", key, sourceID: use.sourceID, utf8Offset: use.range.utf8Offset)
+            case let .missingCitation(key, use) where indexed.isProject:
+                add("issues.undefined_citation", key, sourceID: use.sourceID, utf8Offset: use.range.utf8Offset)
+            case .missingLabel, .missingCitation:
+                continue
+            case let .duplicateLabel(key, definitions):
+                for definition in definitions {
+                    add("issues.duplicate_label", key, sourceID: definition.sourceID, utf8Offset: definition.range.utf8Offset)
+                }
+            case let .duplicateCitation(key, definitions):
+                for definition in definitions {
+                    add("issues.duplicate_citation", key, sourceID: definition.sourceID, utf8Offset: definition.range.utf8Offset)
+                }
+            case let .includeCycle(cycle):
+                guard let first = cycle.first else { continue }
+                add("issues.include_cycle", cycle.map { relative($0) ?? $0 }.joined(separator: " → "),
+                    sourceID: first, utf8Offset: nil)
+            case .malformedGroup:
+                continue
+            }
+        }
+        if outlineItems != outline { outlineItems = outline }
+        if labelItems != labels { labelItems = labels }
+        if staticIssues != issues { staticIssues = issues }
+    }
+
+    /// Opens `file` (when it is not the active document) and moves the
+    /// caret to `line`/`column` — outline, label and issue clicks.
+    func reveal(file: URL?, line: Int, column: Int = 0) async {
+        if let file, file.standardizedFileURL != activeDocumentURL?.standardizedFileURL {
+            await activateDocument(file)
+            guard activeDocumentURL?.standardizedFileURL == file.standardizedFileURL else { return }
+        }
+        jumpTo(line: line, column: column)
+    }
+
+    func open(_ issue: BuildIssueRecord) async {
+        guard let file = issue.file, let root = projectURL else { return }
+        await reveal(file: root.appendingPathComponent(file), line: issue.line ?? 1, column: issue.column ?? 0)
+    }
+
+    /// Next/Previous Issue: the nearest clickable issue after (before) the
+    /// caret in the active document; past its last (first) one, the issue
+    /// that follows (precedes) the active document's issues in list order,
+    /// wrapping around.
+    func goToIssue(forward: Bool) async {
+        // Only issues that can be opened: a file outside the project's file
+        // list would never activate, and stepping would stall on it.
+        let openable = Set(projectFiles.map(\.standardizedFileURL))
+        let issues = allIssues.filter { issue in
+            guard issue.isClickable, let file = issue.file, let root = projectURL else { return false }
+            let url = root.appendingPathComponent(file).standardizedFileURL
+            return openable.contains(url) || url == activeDocumentURL?.standardizedFileURL
+        }
+        guard !issues.isEmpty else { return }
+        let active = activeDocumentURL.flatMap { url in projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } }
+        var caret = (0, 0)
+        if let textView = environment?.editor.textView {
+            let text = textView.string as NSString
+            let location = min(textView.selectedRange().location, text.length)
+            let newline = text.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: location))
+            let lineStart = newline.location == NSNotFound ? 0 : NSMaxRange(newline)
+            let line = text.substring(to: location).utf16.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+            caret = (line, location - lineStart)
+        }
+        func place(_ index: Int) -> (Int, Int) { (issues[index].line ?? 0, issues[index].column ?? 0) }
+        let here = issues.indices.filter { issues[$0].file == active }
+        let target: Int
+        if forward {
+            target = here.filter { place($0) > caret }.min { place($0) < place($1) }
+                ?? ((here.last ?? -1) + 1) % issues.count
+        } else {
+            target = here.filter { place($0) < caret }.max { place($0) < place($1) }
+                ?? ((here.first ?? 0) - 1 + issues.count) % issues.count
+        }
+        await open(issues[target])
+    }
+
     /// .bib items come from disk, not the editor buffer: re-parse only when
     /// the file list or a .bib modification date changes instead of reading
     /// every .bib on each document snapshot.
@@ -2391,7 +2566,11 @@ final class WorkspaceModel: ObservableObject {
         let project = resolver.documentProject(active: activeDocumentURL, main: automaticBuildTarget,
                                                root: projectURL, files: projectFiles)
         if documentProject != project { documentProject = project }
+        resolver.bufferTexts = openBufferTexts
+        let indexed = resolver.languageIndex(main: buildSourceURL(), active: activeDocumentURL,
+                                             bibliographies: files, bibtexCache: &bibtexSnapshotCache)
         resolverDiskCache = resolver.diskCache
+        applyLanguageIndex(indexed)
         let key = files.map { file in
             let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey])
                 .contentModificationDate?.timeIntervalSince1970) ?? 0
@@ -2665,9 +2844,6 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    nonisolated private static let outlineRegex = try? NSRegularExpression(
-        pattern: #"\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\{([^}]*)\}"#
-    )
     nonisolated private static let labelRegex = try? NSRegularExpression(pattern: #"\\label\{([^}]*)\}"#)
     private static let bibliographyRegex = try? NSRegularExpression(
         pattern: #"@([A-Za-z]+)\s*\{\s*([^,\s]+)"#
@@ -2694,29 +2870,13 @@ final class WorkspaceModel: ObservableObject {
         return lo + 1
     }
 
-    nonisolated static func parseOutline(_ text: String, lineStarts suppliedStarts: [Int]? = nil) -> [DocumentOutlineItem] {
-        guard let regex = outlineRegex else { return [] }
-        let nsText = text as NSString
-        let lineStarts = suppliedStarts ?? lineStartOffsets(nsText)
-        let levels = ["part": 0, "chapter": 1, "section": 2, "subsection": 3, "subsubsection": 4, "paragraph": 5]
-        return regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)).map { match in
-            let name = nsText.substring(with: match.range(at: 1)).lowercased()
-            let title = nsText.substring(with: match.range(at: 2))
-            return DocumentOutlineItem(
-                id: match.range.location, title: title,
-                level: levels[name] ?? 2,
-                line: lineNumber(at: match.range.location, lineStarts: lineStarts)
-            )
-        }
-    }
-
     nonisolated static func parseLabels(_ text: String, lineStarts suppliedStarts: [Int]? = nil) -> [DocumentLabelItem] {
         guard let regex = labelRegex else { return [] }
         let nsText = text as NSString
         let lineStarts = suppliedStarts ?? lineStartOffsets(nsText)
         return regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)).map { match in
             DocumentLabelItem(
-                id: match.range.location, name: nsText.substring(with: match.range(at: 1)),
+                id: String(match.range.location), name: nsText.substring(with: match.range(at: 1)),
                 line: lineNumber(at: match.range.location, lineStarts: lineStarts)
             )
         }
@@ -2780,6 +2940,8 @@ final class WorkspaceModel: ObservableObject {
         let restartPreview = embeddedPreviewComesBack
         pinnedBuildTarget = pinnedBuildTarget == url ? nil : url
         refreshBuildTarget()
+        // The outline and static issues follow the build root.
+        scheduleStructureRefresh()
         // Pin/unpin switches the build context: live work for the old
         // target is dead, and its retained preview is not this target's.
         performLiveRequests(liveScheduler.invalidate())
@@ -3274,6 +3436,13 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.sync_forward") { Task { await workspace.syncForward() } }
                 .keyboardShortcut("j", modifiers: [.command, .shift])
                 .disabled(workspace.syncTeXBinding == nil)
+            Divider()
+            Button("command.next_issue") { Task { await workspace.goToIssue(forward: true) } }
+                .keyboardShortcut("'", modifiers: .command)
+                .disabled(!workspace.allIssues.contains(where: \.isClickable))
+            Button("command.previous_issue") { Task { await workspace.goToIssue(forward: false) } }
+                .keyboardShortcut("'", modifiers: [.command, .shift])
+                .disabled(!workspace.allIssues.contains(where: \.isClickable))
             Divider()
             // Compiles only the equation at the caret/pointer, with the
             // project's engine — the fast preview never runs TeX.

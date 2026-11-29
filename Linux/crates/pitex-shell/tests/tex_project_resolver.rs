@@ -148,10 +148,10 @@ fn unsaved_active_text_drives_resolution() {
     let chapter = write(&root.join("chapter.tex"), "\\section{C}\n");
     let files = vec![main.clone(), chapter.clone()];
     let mut resolver = TeXProjectResolver::new();
-    resolver.active_text = Some((
+    resolver.open_texts.insert(
         chapter.clone(),
         "% !TeX root = main.tex\n\\section{C}\n".to_string(),
-    ));
+    );
     let resolved = resolver
         .resolve(Some(&chapter), &files, None)
         .unwrap();

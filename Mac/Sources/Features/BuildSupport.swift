@@ -145,6 +145,9 @@ enum WorkspaceBuildError: LocalizedError {
 struct TeXProjectResolver {
     private var snapshots: [URL: LanguageFileSnapshot] = [:]
     var activeText: (url: URL, text: String)?
+    /// Unsaved text of other open tabs, by canonical URL — read like
+    /// `activeText` instead of the file on disk.
+    var bufferTexts: [URL: String] = [:]
 
     /// Caller-owned cache of disk-parsed files that survives a single
     /// resolution: refreshBuildTarget hands it in and takes it back, so
@@ -166,8 +169,8 @@ struct TeXProjectResolver {
     private mutating func snapshot(_ url: URL) -> LanguageFileSnapshot? {
         let file = canonical(url)
         if let cached = snapshots[file] { return cached }
-        if let override = activeText, canonical(override.url) == file {
-            guard let parsed = try? LanguageFileSnapshot(sourceID: file.path, revision: 0, source: override.text)
+        if let text = activeText.flatMap({ canonical($0.url) == file ? $0.text : nil }) ?? bufferTexts[file] {
+            guard let parsed = try? LanguageFileSnapshot(sourceID: file.path, revision: 0, source: text)
             else { return nil }
             snapshots[file] = parsed
             return parsed
@@ -338,6 +341,52 @@ struct TeXProjectResolver {
         if !linked.isEmpty { return linked.sorted { $0.path < $1.path } }
         return files.filter { $0.pathExtension.lowercased() == "bib"
             && (main == nil || $0.deletingLastPathComponent() == main?.deletingLastPathComponent()) }
+    }
+
+    /// The language index behind the outline, labels and static
+    /// diagnostics: `main` and every .tex file it includes, plus
+    /// `bibliographies` parsed as BibTeX. When there is no main, or the
+    /// active .tex file is outside its tree, the active file alone is
+    /// indexed (`isProject` false: references to other files cannot be
+    /// checked). `bibtexCache` keeps .bib parses across refreshes the way
+    /// `diskCache` keeps LaTeX ones.
+    mutating func languageIndex(
+        main: URL?,
+        active: URL?,
+        bibliographies: [URL],
+        bibtexCache: inout [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+    ) -> (index: ProjectLanguageIndex, root: String, isProject: Bool)? {
+        let activeFile = active.map(canonical).flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
+        var root = main.map(canonical)
+        var files = root.map { dependencies(of: $0).filter { $0.pathExtension.lowercased() == "tex" } } ?? []
+        var isProject = true
+        if let activeFile, !files.contains(activeFile) {
+            root = activeFile
+            files = [activeFile]
+            isProject = false
+        }
+        guard let root else { return nil }
+        var snapshots = files.sorted { $0.path < $1.path }.compactMap { snapshot($0) }
+        for bib in Set(bibliographies.map(canonical)).sorted(by: { $0.path < $1.path }) {
+            if let text = activeText.flatMap({ canonical($0.url) == bib ? $0.text : nil }) ?? bufferTexts[bib] {
+                if let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex) {
+                    snapshots.append(parsed)
+                }
+                continue
+            }
+            guard let key = Self.diskKey(bib), key.size <= WorkspaceModel.maxTextBytes else { continue }
+            if let entry = bibtexCache[bib], entry.mtime == key.mtime, entry.size == key.size {
+                snapshots.append(entry.snapshot)
+                continue
+            }
+            guard let text = try? String(contentsOf: bib, encoding: .utf8),
+                  let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex)
+            else { continue }
+            bibtexCache[bib] = (key.mtime, key.size, parsed)
+            snapshots.append(parsed)
+        }
+        guard let index = try? ProjectLanguageIndex(snapshots: snapshots) else { return nil }
+        return (index, root.path, isProject)
     }
 
     private mutating func dependencies(of main: URL) -> Set<URL> {

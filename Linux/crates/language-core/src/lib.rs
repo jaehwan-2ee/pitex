@@ -293,6 +293,7 @@ pub enum OutlineKind {
     Section,
     Subsection,
     Subsubsection,
+    Paragraph,
     Bibliography,
 }
 
@@ -687,6 +688,9 @@ pub struct LanguageFileSnapshot {
     #[serde(rename = "minimapRanges")]
     pub minimap_ranges: Vec<MinimapRange>,
     pub diagnostics: Vec<LanguageDiagnostic>,
+    /// `\bibliography{…}` / `\addbibresource{…}` targets as written.
+    #[serde(rename = "bibliographyResources", default)]
+    pub bibliography_resources: Vec<String>,
 }
 
 impl LanguageFileSnapshot {
@@ -718,6 +722,7 @@ impl LanguageFileSnapshot {
             bibliography: parsed.bibliography,
             minimap_ranges,
             diagnostics: parsed.diagnostics,
+            bibliography_resources: parsed.bibliography_resources,
         })
     }
 
@@ -877,8 +882,10 @@ impl ProjectLanguageIndex {
         }
         let mut sorted_label_uses = label_uses;
         sorted_label_uses.sort_by(|a, b| language_parser::key_location_order(a, b));
+        // Labels that packages write to the .aux (lastpage) never appear in source.
+        const PACKAGE_LABELS: &[&str] = &["LastPage", "LastPages", "VeryLastPage"];
         for (key, location) in sorted_label_uses {
-            if !labels.contains_key(&key) {
+            if !labels.contains_key(&key) && !PACKAGE_LABELS.contains(&key.as_str()) {
                 result.push(LanguageDiagnostic::MissingLabel {
                     key,
                     use_location: location,
@@ -887,8 +894,42 @@ impl ProjectLanguageIndex {
         }
         let mut sorted_citation_uses = citation_uses;
         sorted_citation_uses.sort_by(|a, b| language_parser::key_location_order(a, b));
+        // A citation is only known missing when every bibliography the
+        // project declares is in the index (one in TEXMF or a reference
+        // manager's folder can hold any key), or, with none declared, when
+        // \bibitem entries are the bibliography.
+        let bibliography_ids: Vec<&str> = self
+            .snapshots
+            .values()
+            .filter(|s| s.dialect == TeXDialect::Bibtex)
+            .map(|s| s.source_id())
+            .collect();
+        let declared: Vec<(&String, &String)> = self
+            .snapshots
+            .iter()
+            .flat_map(|(id, s)| s.bibliography_resources.iter().map(move |r| (id, r)))
+            .collect();
+        let indexed_bibliography = declared.iter().all(|(id, resource)| {
+            let target = if resource.ends_with(".bib") {
+                resource.to_string()
+            } else {
+                format!("{resource}.bib")
+            };
+            let joined = Self::join_with_extension(&target, id, "bib");
+            let suffix = format!("/{target}");
+            bibliography_ids
+                .iter()
+                .any(|b| *b == joined || *b == target || b.ends_with(&suffix))
+        });
+        let can_report_citations = if declared.is_empty() {
+            self.references()
+                .iter()
+                .any(|(_, r)| r.kind == ReferenceKind::BibliographyEntry)
+        } else {
+            indexed_bibliography
+        };
         for (key, location) in sorted_citation_uses {
-            if !citations.contains_key(&key) {
+            if can_report_citations && !citations.contains_key(&key) {
                 result.push(LanguageDiagnostic::MissingCitation {
                     key,
                     use_location: location,
@@ -954,6 +995,7 @@ impl ProjectLanguageIndex {
         let mut active: HashSet<String> = HashSet::new();
         fn visit(
             id: &str,
+            root: &str,
             index: &ProjectLanguageIndex,
             active: &mut HashSet<String>,
             result: &mut Vec<ProjectOutlineRecord>,
@@ -980,7 +1022,8 @@ impl ProjectLanguageIndex {
                     }),
                     Event::Include(include) => {
                         visit(
-                            &index.resolve(&include.target, id),
+                            &index.resolve(&include.target, id, root),
+                            root,
                             index,
                             active,
                             result,
@@ -990,7 +1033,7 @@ impl ProjectLanguageIndex {
             }
             active.remove(id);
         }
-        visit(source_id, self, &mut active, &mut result);
+        visit(source_id, source_id, self, &mut active, &mut result);
         result
     }
 
@@ -1037,6 +1080,7 @@ impl ProjectLanguageIndex {
             if !active.insert(id.to_string()) {
                 return;
             }
+            let root = path.first().cloned().unwrap_or_else(|| id.to_string());
             path.push(id.to_string());
             let mut includes = snapshot.includes.clone();
             includes.sort_by(|a, b| {
@@ -1044,7 +1088,7 @@ impl ProjectLanguageIndex {
             });
             for include in includes {
                 visit(
-                    &index.resolve(&include.target, id),
+                    &index.resolve(&include.target, id, &root),
                     index,
                     path,
                     active,
@@ -1063,10 +1107,28 @@ impl ProjectLanguageIndex {
         cycles.into_iter().collect()
     }
 
-    fn resolve(&self, target: &str, source_id: &str) -> String {
+    /// TeX resolves `\input` paths against the root document's directory;
+    /// an include written relative to the including file is honoured when
+    /// only that file exists in the index.
+    fn resolve(&self, target: &str, source_id: &str, root: &str) -> String {
+        let from_root = Self::join(target, root);
+        let from_includer = Self::join(target, source_id);
+        if !self.snapshots.contains_key(&from_root) && self.snapshots.contains_key(&from_includer) {
+            from_includer
+        } else {
+            from_root
+        }
+    }
+
+    fn join(target: &str, source_id: &str) -> String {
+        Self::join_with_extension(target, source_id, "tex")
+    }
+
+    fn join_with_extension(target: &str, source_id: &str, extension: &str) -> String {
         let mut resolved_target = target.to_string();
-        if !resolved_target.ends_with(".tex") {
-            resolved_target.push_str(".tex");
+        if !resolved_target.ends_with(&format!(".{extension}")) {
+            resolved_target.push('.');
+            resolved_target.push_str(extension);
         }
         if resolved_target.starts_with('/') {
             return resolved_target;
@@ -1087,7 +1149,12 @@ impl ProjectLanguageIndex {
                 components.push(component);
             }
         }
-        components.join("/")
+        let joined = components.join("/");
+        if directory.starts_with('/') {
+            format!("/{joined}")
+        } else {
+            joined
+        }
     }
 }
 
@@ -1145,6 +1212,7 @@ mod language_parser {
         pub bibliography: Vec<BibTeXEntry>,
         pub minimap: Vec<MinimapRange>,
         pub diagnostics: Vec<LanguageDiagnostic>,
+        pub bibliography_resources: Vec<String>,
     }
 
     pub fn key_location_order(
@@ -1179,10 +1247,14 @@ mod language_parser {
             bibliography: Vec::new(),
             minimap: Vec::new(),
             diagnostics: Vec::new(),
+            bibliography_resources: Vec::new(),
         };
         let mut index = 0usize;
-        let verbatim_names: HashSet<&str> = ["verbatim", "verbatim*", "Verbatim", "lstlisting"]
-            .into_iter()
+        let verbatim_names: HashSet<&str> = [
+            "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim",
+            "lstlisting", "lstlisting*", "minted", "comment",
+        ]
+        .into_iter()
             .collect();
         while index < bytes.len() {
             if bytes[index] == b'%' {
@@ -1222,16 +1294,44 @@ mod language_parser {
                 }
                 continue;
             }
-            const COMMANDS: &[&str] = &[
-                "section", "subsection", "subsubsection", "include", "input", "label", "ref",
-                "pageref", "cite", "citep", "citet", "begin",
+            // Macro definitions: their bodies are not document content.
+            const DEFINITION_COMMANDS: &[&str] = &[
+                "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
+                "NewDocumentCommand", "RenewDocumentCommand", "ProvideDocumentCommand",
+                "DeclareDocumentCommand", "newenvironment", "renewenvironment",
+                "NewDocumentEnvironment", "RenewDocumentEnvironment", "def", "gdef", "edef",
+                "xdef", "let",
             ];
-            if !COMMANDS.contains(&command.as_str()) {
+            if DEFINITION_COMMANDS.contains(&command.as_str()) {
+                index = skip_definition(index, bytes);
+                continue;
+            }
+            let reference_command = CompletionContextDetector::REFERENCE_COMMANDS.contains(&command.as_str());
+            let citation_command = CompletionContextDetector::CITATION_COMMANDS.contains(&command.as_str());
+            let sectioning = match command.as_str() {
+                "part" => Some((OutlineKind::Part, 0)),
+                "chapter" => Some((OutlineKind::Chapter, 1)),
+                "section" => Some((OutlineKind::Section, 2)),
+                "subsection" => Some((OutlineKind::Subsection, 3)),
+                "subsubsection" => Some((OutlineKind::Subsubsection, 4)),
+                "paragraph" => Some((OutlineKind::Paragraph, 5)),
+                _ => None,
+            };
+            if sectioning.is_none()
+                && !reference_command
+                && !citation_command
+                && ![
+                    "include", "input", "subfile", "label", "bibitem", "begin", "bibliography",
+                    "addbibresource",
+                ]
+                .contains(&command.as_str())
+            {
                 continue;
             }
             if index < bytes.len() && bytes[index] == b'*' {
                 index += 1;
             }
+            index = skip_optional_arguments(index, bytes);
             let Some(group) = group_after(index, bytes) else {
                 let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
@@ -1253,69 +1353,65 @@ mod language_parser {
                 });
                 continue;
             }
-            match command.as_str() {
-                "section" | "subsection" | "subsubsection" => {
-                    let (kind, depth) = match command.as_str() {
-                        "section" => (OutlineKind::Section, 0),
-                        "subsection" => (OutlineKind::Subsection, 1),
-                        _ => (OutlineKind::Subsubsection, 2),
-                    };
-                    result.outline.push(OutlineRecord::new(
-                        kind,
-                        value,
-                        command_range,
-                        depth,
-                    )?);
+            // Keys built from macro parameters or expansions (`#1`,
+            // `\thesection`) are only known after expansion.
+            let keys: Vec<String> = value
+                .split(',')
+                .map(trimmed)
+                .filter(|k| !k.is_empty() && *k != "*" && !k.contains('#') && !k.contains('\\'))
+                .map(str::to_string)
+                .collect();
+            if let Some((kind, depth)) = sectioning {
+                let title = trimmed(&without_labels(&value)).to_string();
+                if !title.is_empty() {
+                    result.outline.push(OutlineRecord::new(kind, title, command_range, depth)?);
                     result.minimap.push(MinimapRange {
                         kind: MinimapRangeKind::Outline,
                         range: command_range,
                     });
                 }
-                "include" | "input" => {
+                // `\section{Intro\label{sec:intro}}`: the title may hold labels.
+                index = group.0;
+                continue;
+            }
+            if reference_command || citation_command {
+                let kind = if citation_command {
+                    ReferenceKind::Citation
+                } else {
+                    ReferenceKind::Reference
+                };
+                for key in keys {
+                    result.references.push(ReferenceRecord::new(kind, key, command_range)?);
+                }
+                result.minimap.push(MinimapRange {
+                    kind: MinimapRangeKind::Use,
+                    range: command_range,
+                });
+                continue;
+            }
+            let single_key = keys.len() == 1 && keys[0] == value;
+            match command.as_str() {
+                "include" | "input" | "subfile" if !value.contains('\\') => {
                     result.includes.push(IncludeRecord::new(value, command_range)?);
                     result.minimap.push(MinimapRange {
                         kind: MinimapRangeKind::Include,
                         range: command_range,
                     });
                 }
-                "label" => {
-                    result.references.push(ReferenceRecord::new(
-                        ReferenceKind::Label,
-                        value,
-                        command_range,
-                    )?);
+                "label" | "bibitem" if single_key => {
+                    let kind = if command == "label" {
+                        ReferenceKind::Label
+                    } else {
+                        ReferenceKind::BibliographyEntry
+                    };
+                    result.references.push(ReferenceRecord::new(kind, value, command_range)?);
                     result.minimap.push(MinimapRange {
                         kind: MinimapRangeKind::Definition,
                         range: command_range,
                     });
                 }
-                "ref" | "pageref" => {
-                    result.references.push(ReferenceRecord::new(
-                        ReferenceKind::Reference,
-                        value,
-                        command_range,
-                    )?);
-                    result.minimap.push(MinimapRange {
-                        kind: MinimapRangeKind::Use,
-                        range: command_range,
-                    });
-                }
-                "cite" | "citep" | "citet" => {
-                    for key in value
-                        .split(',')
-                        .map(trimmed)
-                        .filter(|k| !k.is_empty())
-                    {
-                        result.references.push(ReferenceRecord::new(
-                            ReferenceKind::Citation,
-                            key.to_string(),
-                            command_range,
-                        )?);
-                    }
-                    result.minimap.push(MinimapRange {
-                        kind: MinimapRangeKind::Use,
-                        range: command_range,
-                    });
+                "bibliography" | "addbibresource" => {
+                    result.bibliography_resources.extend(keys);
                 }
                 "begin" if verbatim_names.contains(value.as_str()) => {
                     let marker = format!("\\end{{{value}}}").into_bytes();
@@ -1338,6 +1434,7 @@ mod language_parser {
             bibliography: Vec::new(),
             minimap: Vec::new(),
             diagnostics: Vec::new(),
+            bibliography_resources: Vec::new(),
         };
         let mut index = 0usize;
         while index < bytes.len() {
@@ -1419,6 +1516,126 @@ mod language_parser {
     }
 
     /// (contentStart, contentEnd, end) of a `{…}` group after `start`.
+    /// Skips `[…]` optional arguments (and whitespace before each), so
+    /// `\section[Short]{Long}` and `\cite[p.~5]{key}` reach their group.
+    /// End of a macro definition: the defined name (`\name` or `{…}`),
+    /// `\def` parameter text, and every following `[…]`/`{…}` argument.
+    fn skip_definition(start: usize, bytes: &[u8]) -> usize {
+        let skip_space = |mut i: usize| {
+            while i < bytes.len() && is_whitespace(bytes[i]) {
+                i += 1;
+            }
+            i
+        };
+        let mut index = skip_space(start);
+        if index < bytes.len() && bytes[index] == b'*' {
+            index = skip_space(index + 1);
+        }
+        if index < bytes.len() && bytes[index] == b'{' {
+            if let Some(name) = group_after(index, bytes) {
+                index = name.2;
+            }
+        } else if index < bytes.len() && bytes[index] == b'\\' {
+            index += 1;
+            if index < bytes.len() && is_letter(bytes[index]) {
+                while index < bytes.len() && is_letter(bytes[index]) {
+                    index += 1;
+                }
+            } else if index < bytes.len() {
+                index += 1;
+            }
+        }
+        loop {
+            let mut cursor = skip_space(index);
+            if cursor >= bytes.len() {
+                return cursor;
+            }
+            match bytes[cursor] {
+                b'[' => {
+                    let next = skip_optional_arguments(cursor, bytes);
+                    if next <= cursor {
+                        return index;
+                    }
+                    index = next;
+                }
+                b'{' => {
+                    let Some(body) = group_after(cursor, bytes) else { return index };
+                    index = body.2;
+                }
+                b'#' => {
+                    // `\def\name#1#2{…}`: parameter text up to the body.
+                    while cursor < bytes.len() && bytes[cursor] != b'{' && bytes[cursor] != b'\n' {
+                        cursor += 1;
+                    }
+                    if cursor >= bytes.len() || bytes[cursor] != b'{' {
+                        return index;
+                    }
+                    index = cursor;
+                }
+                _ => return index,
+            }
+        }
+    }
+
+    /// A heading title without the `\label{…}` it may carry.
+    fn without_labels(title: &str) -> String {
+        let mut result = title.to_string();
+        while let Some(start) = result.find("\\label{") {
+            let mut depth = 1;
+            let mut end = start + "\\label{".len();
+            for (offset, ch) in result[end..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    end += offset + 1;
+                    break;
+                }
+            }
+            if depth != 0 {
+                end = result.len();
+            }
+            result.replace_range(start..end, "");
+        }
+        result
+    }
+
+    fn skip_optional_arguments(start: usize, bytes: &[u8]) -> usize {
+        let mut index = start;
+        loop {
+            let mut cursor = index;
+            while cursor < bytes.len() && is_whitespace(bytes[cursor]) {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() || bytes[cursor] != b'[' {
+                return index;
+            }
+            let mut depth = 0i32;
+            while cursor < bytes.len() {
+                if bytes[cursor] == b'\\' {
+                    cursor += 2;
+                    continue;
+                }
+                if bytes[cursor] == b'[' {
+                    depth += 1;
+                }
+                if bytes[cursor] == b']' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                return index;
+            }
+            index = cursor + 1;
+        }
+    }
+
     fn group_after(start: usize, bytes: &[u8]) -> Option<(usize, usize, usize)> {
         let mut index = start;
         while index < bytes.len() && is_whitespace(bytes[index]) {

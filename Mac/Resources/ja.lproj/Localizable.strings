@@ -176,6 +176,13 @@
 "console.terminal" = "ターミナル";
 "console.no_issues" = "問題なし";
 "console.no_issues_detail" = "前回のビルドでエラーや警告はありませんでした。";
+"command.next_issue" = "次の問題";
+"command.previous_issue" = "前の問題";
+"issues.undefined_reference" = "未定義のラベル “%@” を参照しています";
+"issues.undefined_citation" = "不明な参考文献キー “%@” を引用しています";
+"issues.duplicate_label" = "ラベル “%@” が複数回定義されています";
+"issues.duplicate_citation" = "参考文献キー “%@” が複数回定義されています";
+"issues.include_cycle" = "ファイルが循環して互いを読み込んでいます: %@";
 "console.build_command_help" = "ビルドコマンド。{file}=ソースファイル、{filename}=.tex を除いたソース、{outdir}=出力フォルダ（ライブコンパイルに必須）";
 "console.build_run_help" = "ビルド (⌘B)";
 "console.custom_command_help" = "プロジェクトディレクトリで実行するカスタムコマンド";

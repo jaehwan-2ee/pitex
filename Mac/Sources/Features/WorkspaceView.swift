@@ -451,7 +451,8 @@ struct WorkspaceView: View {
                     Task { await workspace.startBuild() }
                 },
                 scrollSync: workspace.activeDocumentIsMarkdown ? workspace.markdownScrollSync : nil,
-                equationPreview: workspace.equationPreview
+                equationPreview: workspace.equationPreview,
+                issueLines: workspace.activeIssueLines
             )
                 .id(ObjectIdentifier(environment.editor))
                 .accessibilityIdentifier("pitex.editor")

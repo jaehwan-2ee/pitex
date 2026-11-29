@@ -147,7 +147,7 @@ struct ProjectSidebarView: View {
             } else {
                 List(workspace.outlineItems) { item in
                     Button {
-                        workspace.jumpTo(line: item.line, column: 0)
+                        Task { await workspace.reveal(file: item.file, line: item.line) }
                     } label: {
                         Text(verbatim: item.title)
                             .lineLimit(1)
@@ -173,7 +173,7 @@ struct ProjectSidebarView: View {
             } else {
                 List(workspace.labelItems) { item in
                     Button {
-                        workspace.jumpTo(line: item.line, column: 0)
+                        Task { await workspace.reveal(file: item.file, line: item.line) }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "tag")
@@ -181,7 +181,7 @@ struct ProjectSidebarView: View {
                             Text(verbatim: item.name)
                                 .lineLimit(1)
                             Spacer()
-                            Text(verbatim: "\(item.line)")
+                            Text(verbatim: item.file.map { "\($0.lastPathComponent):\(item.line)" } ?? "\(item.line)")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }

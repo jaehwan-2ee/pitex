@@ -1,0 +1,310 @@
+//! The sidebar outline/labels and the Issues pane's static diagnostics come
+//! from the project index: `\input` files are followed, comments and
+//! verbatim are skipped, and the active buffer's unsaved text wins over its
+//! file on disk.
+
+use build_core::{BuildIssueRecord, BuildIssueSeverity};
+use document_session_core::{DocumentMutation, DocumentSession};
+use pitex_shell::l10n::tr1;
+use pitex_shell::model::{standardize, WorkspaceMessage, WorkspaceModel};
+use project_core::ProjectFile;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+use tex_domain::{NormalizedRelativePath, StableDocumentID};
+
+const MAIN: &str = "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\n\\input{chapters/a}\n\\bibliography{refs}\n\\end{document}\n";
+const CHAPTER: &str = "\\section{Methods}\n% \\section{Commented}\n% \\label{sec:commented}\n\\label{sec:methods}\n\\begin{verbatim}\n\\label{sec:verbatim}\n\\end{verbatim}\n\\label{dup}\n\\label{dup}\nSee \\ref{sec:missing} and \\cite{nokey}, \\cite{known}.\n";
+const BIB: &str = "@article{known, title={Known}}\n";
+
+fn write(path: &Path, text: &str) -> PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    standardize(path.to_path_buf())
+}
+
+struct Project {
+    root: PathBuf,
+    main: PathBuf,
+    chapter: PathBuf,
+    model: WorkspaceModel,
+}
+
+/// main.tex → \input{chapters/a} → chapters/a.tex, plus refs.bib; the
+/// chapter is the active document.
+fn project(tag: &str) -> Project {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-index-{tag}-{}-{nanos}", std::process::id()));
+    let main = write(&root.join("main.tex"), MAIN);
+    let chapter = write(&root.join("chapters/a.tex"), CHAPTER);
+    let bib = write(&root.join("refs.bib"), BIB);
+    let root = standardize(root);
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = vec![main.clone(), chapter.clone(), bib];
+    model.automatic_build_target = Some(main.clone());
+    model.active_document_url = Some(chapter.clone());
+    let mut project = Project { root, main, chapter, model };
+    project.edit(CHAPTER);
+    project
+}
+
+impl Project {
+    /// Replaces the active buffer text without saving it.
+    fn edit(&mut self, text: &str) {
+        let file = ProjectFile {
+            document_id: StableDocumentID::new("chapter").unwrap(),
+            path: NormalizedRelativePath::new("chapters/a.tex").unwrap(),
+        };
+        self.model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
+        self.model.refresh_structure();
+    }
+
+    /// Activates `url` the way a tab or sidebar click does.
+    fn activate(&mut self, url: &Path) {
+        let (tx, rx) = channel();
+        self.model.activate_document(url.to_path_buf(), tx);
+        match rx.recv_timeout(Duration::from_secs(10)).expect("activation reported back") {
+            WorkspaceMessage::ActivateFinished { generation, root, result } => {
+                assert!(self.model.finish_activate(generation, root, result).is_some_and(|r| r.is_ok()));
+            }
+            other => panic!("expected ActivateFinished, got {other:?}"),
+        }
+    }
+
+    fn outline(&self) -> Vec<(String, PathBuf, usize, usize)> {
+        self.model
+            .outline_items
+            .iter()
+            .map(|i| (i.title.clone(), i.file.clone(), i.line, i.level))
+            .collect()
+    }
+
+    fn labels(&self) -> Vec<(String, PathBuf, usize)> {
+        self.model
+            .label_items
+            .iter()
+            .map(|i| (i.name.clone(), i.file.clone(), i.line))
+            .collect()
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn column(text: &str, line: usize, needle: &str) -> i64 {
+    text.lines().nth(line - 1).unwrap().find(needle).unwrap() as i64
+}
+
+#[test]
+fn outline_and_labels_follow_inputs_and_skip_comments_and_verbatim() {
+    let p = project("outline");
+    assert_eq!(
+        p.outline(),
+        vec![
+            ("Intro".into(), p.main.clone(), 3, 2),
+            ("Methods".into(), p.chapter.clone(), 1, 2),
+        ]
+    );
+    assert_eq!(
+        p.labels(),
+        vec![
+            ("sec:methods".into(), p.chapter.clone(), 4),
+            ("dup".into(), p.chapter.clone(), 8),
+            ("dup".into(), p.chapter.clone(), 9),
+        ]
+    );
+}
+
+#[test]
+fn static_issues_report_duplicates_and_undefined_keys() {
+    let p = project("issues");
+    let warning = |template: &str, key: &str, line: i64, column: i64| BuildIssueRecord {
+        sequence: 0,
+        severity: BuildIssueSeverity::Warning,
+        message: tr1("en", template, key),
+        file: Some("chapters/a.tex".into()),
+        line: Some(line),
+        column: Some(column),
+    };
+    let mut expected = vec![
+        warning("issues.duplicate_label", "dup", 8, 0),
+        warning("issues.duplicate_label", "dup", 9, 0),
+        warning("issues.undefined_reference", "sec:missing", 10, column(CHAPTER, 10, "\\ref")),
+        warning("issues.undefined_citation", "nokey", 10, column(CHAPTER, 10, "\\cite{nokey}")),
+    ];
+    let mut actual = p.model.static_issues.clone();
+    for issue in &mut actual {
+        issue.sequence = 0;
+    }
+    let order = |i: &BuildIssueRecord| (i.line, i.column);
+    actual.sort_by_key(order);
+    expected.sort_by_key(order);
+    assert_eq!(actual, expected);
+    for (issue, key) in actual.iter().zip(["dup", "dup", "sec:missing", "nokey"]) {
+        assert!(issue.message.contains(key), "{issue:?}");
+    }
+    // A build wipes its own issues, never the static ones.
+    assert!(p.model.build_issues.is_empty());
+}
+
+#[test]
+fn unsaved_buffer_and_disk_edits_refresh_the_index() {
+    let mut p = project("unsaved");
+    let edited = CHAPTER.replacen("\\label{dup}\n", "\\section{Results}\n", 1);
+    p.edit(&edited);
+    assert_eq!(
+        p.outline(),
+        vec![
+            ("Intro".into(), p.main.clone(), 3, 2),
+            ("Methods".into(), p.chapter.clone(), 1, 2),
+            ("Results".into(), p.chapter.clone(), 8, 2),
+        ]
+    );
+    assert!(p.model.static_issues.iter().all(|i| !i.message.contains("dup")), "{:?}", p.model.static_issues);
+    assert_eq!(std::fs::read_to_string(&p.chapter).unwrap(), CHAPTER, "the edit stays unsaved");
+
+    // A changed file on disk is re-read on the next refresh.
+    std::fs::write(&p.main, MAIN.replace("\\section{Intro}", "\\section{Overview}")).unwrap();
+    let modified = std::fs::metadata(&p.main).unwrap().modified().unwrap();
+    std::fs::File::open(&p.main)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(modified + std::time::Duration::from_secs(5)))
+        .unwrap();
+    p.edit(&edited);
+    assert_eq!(p.outline()[0].0, "Overview");
+}
+
+#[test]
+fn an_active_file_the_build_target_does_not_reach_is_indexed_alone() {
+    let mut p = project("orphan");
+    let notes = write(&p.root.join("notes.tex"), "\\section{Note}\n\\label{note}\n");
+    p.model.project_files.push(notes.clone());
+    p.model.active_document_url = Some(notes.clone());
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("notes").unwrap(),
+        path: NormalizedRelativePath::new("notes.tex").unwrap(),
+    };
+    // Its keys may live anywhere in the project it was never indexed with.
+    let text = "\\section{Note}\n\\label{note}\nSee \\ref{sec:methods} and \\cite{known}.\n\\begin{thebibliography}{1}\n\\bibitem{other} Other.\n\\end{thebibliography}\n";
+    p.model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
+    p.model.refresh_structure();
+    assert_eq!(p.outline(), vec![("Note".into(), notes.clone(), 1, 2)]);
+    assert_eq!(p.labels(), vec![("note".into(), notes, 2)]);
+    assert!(p.model.static_issues.is_empty(), "{:?}", p.model.static_issues);
+}
+
+#[test]
+fn unsaved_edits_in_an_inactive_tab_feed_the_index() {
+    let mut p = project("inactive-tab");
+    let (main, chapter) = (p.main.clone(), p.chapter.clone());
+    p.activate(&main);
+    p.activate(&chapter);
+    let session = p.model.registered_sessions.iter().find(|s| s.path().raw_value() == "chapters/a.tex").unwrap().clone();
+    let draft = CHAPTER.replacen("\\label{dup}\n", "\\section{Draft}\n", 1);
+    session.apply(DocumentMutation::ReplaceText(draft), session.snapshot().revision).unwrap();
+    p.activate(&main);
+    assert_eq!(
+        p.outline(),
+        vec![
+            ("Intro".into(), main, 3, 2),
+            ("Methods".into(), chapter.clone(), 1, 2),
+            ("Draft".into(), chapter.clone(), 8, 2),
+        ]
+    );
+    assert!(p.model.static_issues.iter().all(|i| !i.message.contains("dup")), "{:?}", p.model.static_issues);
+    assert_eq!(std::fs::read_to_string(&chapter).unwrap(), CHAPTER, "the draft stays unsaved");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_include_through_a_symlinked_directory_stays_in_the_outline() {
+    let mut p = project("symlink");
+    std::os::unix::fs::symlink(p.root.join("chapters"), p.root.join("linked")).unwrap();
+    std::fs::write(&p.main, MAIN.replace("\\input{chapters/a}", "\\input{linked/a}")).unwrap();
+    p.edit(CHAPTER);
+    assert_eq!(
+        p.outline(),
+        vec![
+            ("Intro".into(), p.main.clone(), 3, 2),
+            ("Methods".into(), p.chapter.clone(), 1, 2),
+        ]
+    );
+}
+
+#[test]
+fn next_and_previous_issue_start_at_the_caret_and_wrap() {
+    let mut p = project("step");
+    p.model.build_issues = vec![BuildIssueRecord {
+        sequence: 1,
+        severity: BuildIssueSeverity::Error,
+        message: "Undefined control sequence.".into(),
+        file: Some("main.tex".into()),
+        line: Some(2),
+        column: None,
+    }];
+    let at = |issue: Option<BuildIssueRecord>| {
+        let issue = issue.expect("an issue");
+        (issue.file.unwrap(), issue.line.unwrap(), issue.column.unwrap_or(0))
+    };
+    let chapter = |line: i64, column: i64| ("chapters/a.tex".to_string(), line, column);
+    let cite = column(CHAPTER, 10, "\\cite{nokey}");
+    assert_eq!(at(p.model.step_issue((1, 0), true)), chapter(8, 0));
+    assert_eq!(at(p.model.step_issue((8, 0), true)), chapter(9, 0));
+    assert_eq!(at(p.model.step_issue((10, 4), true)), chapter(10, cite));
+    // Past the active file's last issue: the next one in list order, wrapping.
+    assert_eq!(at(p.model.step_issue((10, cite), true)), ("main.tex".into(), 2, 0));
+    assert_eq!(at(p.model.step_issue((10, cite), false)), chapter(10, 4));
+    assert_eq!(at(p.model.step_issue((1, 0), false)), ("main.tex".into(), 2, 0));
+    p.model.build_issues.clear();
+    p.model.static_issues.clear();
+    assert!(p.model.step_issue((1, 0), true).is_none());
+}
+
+/// A build issue in a file outside the project (a TEXMF class, say).
+fn unreachable_issue() -> BuildIssueRecord {
+    BuildIssueRecord {
+        sequence: 1,
+        severity: BuildIssueSeverity::Error,
+        message: "Option clash.".into(),
+        file: Some("texmf/vendor.cls".into()),
+        line: Some(7),
+        column: None,
+    }
+}
+
+#[test]
+fn next_issue_skips_issues_in_files_pitex_cannot_open() {
+    let mut p = project("step-unreachable");
+    p.model.build_issues = vec![unreachable_issue()];
+    let cite = column(CHAPTER, 10, "\\cite{nokey}");
+    let at = |issue: Option<BuildIssueRecord>| {
+        let issue = issue.expect("an issue");
+        (issue.file.unwrap(), issue.line.unwrap(), issue.column.unwrap_or(0))
+    };
+    // Past the chapter's last issue the walk wraps to its first, not to a
+    // file that would never open (and pin Next Issue there).
+    assert_eq!(at(p.model.step_issue((10, cite), true)), ("chapters/a.tex".into(), 8, 0));
+    assert_eq!(at(p.model.step_issue((1, 0), false)), ("chapters/a.tex".into(), 10, cite));
+}
+
+#[test]
+fn opening_an_issue_pitex_cannot_open_leaves_no_jump_behind() {
+    let mut p = project("jump-unreachable");
+    let jumps = Rc::new(RefCell::new(Vec::new()));
+    let sink = jumps.clone();
+    p.model.on_jump_to = Some(Box::new(move |line, column| sink.borrow_mut().push((line, column))));
+    let (tx, _rx) = channel();
+    p.model.activate_document_at_line(p.root.join("texmf/vendor.cls"), 7, 0, tx);
+    let main = p.main.clone();
+    p.activate(&main);
+    assert!(jumps.borrow().is_empty(), "a later activation replayed the refused jump: {:?}", jumps.borrow());
+}

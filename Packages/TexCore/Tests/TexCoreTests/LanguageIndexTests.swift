@@ -56,7 +56,7 @@ final class LanguageIndexTests: XCTestCase {
         let outline = index.recursiveOutline(from: "main.tex")
         XCTAssertEqual(outline.map { $0.sourceID }, ["main.tex", "chapters/a.tex", "chapters/b.tex", "main.tex"])
         XCTAssertEqual(outline.map { $0.record.title }, ["Before", "A", "B", "After"])
-        XCTAssertEqual(outline.map { $0.record.depth }, [0, 1, 2, 0])
+        XCTAssertEqual(outline.map { $0.record.depth }, [2, 3, 4, 2])
     }
 
     func testBibTeXIndexHandlesNestedGroupsAndIgnoresSpecialEntries() throws {
@@ -98,7 +98,7 @@ final class LanguageIndexTests: XCTestCase {
         let b = try LanguageFileSnapshot(
             sourceID: "b.tex",
             revision: 1,
-            source: "\\label{same}\\input{a}"
+            source: "\\label{same}\\input{a}\\bibitem{present}"
         )
         let index = try ProjectLanguageIndex(snapshots: [b, a])
         let diagnostics = index.diagnostics
@@ -109,6 +109,81 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertTrue(diagnostics.contains { if case .missingLabel(key: "missing", use: _) = $0 { true } else { false } })
         XCTAssertTrue(diagnostics.contains { if case .missingCitation(key: "absent", use: _) = $0 { true } else { false } })
         XCTAssertTrue(diagnostics.contains { if case .includeCycle(["a.tex", "b.tex", "a.tex"]) = $0 { true } else { false } })
+    }
+
+    func testParserReadsHeadingLevelsOptionalArgumentsAndReferenceFamilies() throws {
+        let source = """
+        \\part{P}\\chapter*{C}\\section[Short]{Long \\emph{x} y}\\paragraph{Par}
+        % \\section{Dead}\\label{dead}
+        \\label{eq:1}\\eqref{eq:1}\\cref{eq:1, fig:2}\\autoref{fig:2}
+        \\cite[p.~5]{knuth}\\citep[see][]{a,b}\\nocite{*}\\parencite{c}
+        \\bibitem[K]{knuth}
+        \\newcommand{\\r}[1]{\\ref{#1}}\\label{sec:\\thesection}\\input{\\jobname-extra}
+        """
+        let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+        XCTAssertEqual(snapshot.outline.map(\.title), ["P", "C", "Long \\emph{x} y", "Par"])
+        XCTAssertEqual(snapshot.outline.map(\.kind), [.part, .chapter, .section, .paragraph])
+        XCTAssertEqual(snapshot.outline.map(\.depth), [0, 1, 2, 5])
+        XCTAssertEqual(snapshot.diagnostics, [])
+        XCTAssertEqual(snapshot.includes, [])
+        XCTAssertEqual(snapshot.references.map { "\($0.kind.rawValue):\($0.key)" }, [
+            "label:eq:1", "reference:eq:1", "reference:eq:1", "reference:fig:2", "reference:fig:2",
+            "citation:knuth", "citation:a", "citation:b", "citation:c", "bibliographyEntry:knuth",
+        ])
+        let index = try ProjectLanguageIndex(snapshots: [snapshot])
+        XCTAssertEqual(index.diagnostics.map { diagnostic -> String in
+            switch diagnostic {
+            case let .missingLabel(key, _): return "label:\(key)"
+            case let .missingCitation(key, _): return "cite:\(key)"
+            default: return "\(diagnostic)"
+            }
+        }, ["label:fig:2", "label:fig:2", "cite:a", "cite:b", "cite:c"])
+    }
+
+    func testRecursiveOutlineResolvesInputsAgainstTheRootWithAbsoluteIDs() throws {
+        let main = try LanguageFileSnapshot(sourceID: "/p/main.tex", revision: 1, source: "\\section{Intro}\\input{chapters/a}")
+        // TeX reads `chapters/b` from the root's directory, not chapters/chapters/.
+        let a = try LanguageFileSnapshot(sourceID: "/p/chapters/a.tex", revision: 1, source: "\\section{A}\\input{chapters/b}")
+        let b = try LanguageFileSnapshot(sourceID: "/p/chapters/b.tex", revision: 1, source: "\\section{B}")
+        let outline = try ProjectLanguageIndex(snapshots: [main, a, b]).recursiveOutline(from: "/p/main.tex")
+        XCTAssertEqual(outline.map(\.sourceID), ["/p/main.tex", "/p/chapters/a.tex", "/p/chapters/b.tex"])
+        XCTAssertEqual(outline.map(\.record.title), ["Intro", "A", "B"])
+    }
+
+    func testMissingCitationsNeedEveryDeclaredBibliographyInTheIndex() throws {
+        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\cite{external}\\bibliography{refs}")
+        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [main]).diagnostics, [], "refs.bib is not indexed")
+        let bib = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: "@book{local, title={T}}", dialect: .bibtex)
+        let diagnostics = try ProjectLanguageIndex(snapshots: [main, bib]).diagnostics
+        XCTAssertEqual(diagnostics.count, 1)
+        guard case .missingCitation(key: "external", use: _) = diagnostics.first else { return XCTFail("\(diagnostics)") }
+        // A second resource outside the project (a reference manager's
+        // library) may hold any key.
+        let zotero = try LanguageFileSnapshot(
+            sourceID: "main.tex", revision: 1,
+            source: "\\cite{local}\\cite{zotero}\\addbibresource{refs.bib}\\addbibresource{/Users/me/Zotero/library.bib}")
+        XCTAssertEqual(try ProjectLanguageIndex(snapshots: [zotero, bib]).diagnostics, [])
+    }
+
+    func testHeadingLabelsMacroBodiesCommentsPackageLabelsAndSubfiles() throws {
+        let main = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: """
+        \\newcommand{\\chapterref}[1]{\\ref{#1}}
+        \\renewcommand\\paragraph{\\section*{Not a heading}}
+        \\def\\x#1{\\label{macro}}
+        \\chapter{Intro\\label{chap:intro}}
+        \\section{Body}
+        \\begin{comment}
+        \\label{chap:intro}\\ref{gone}
+        \\end{comment}
+        See \\ref{chap:intro} on \\pageref{LastPage}.
+        \\subfile{chapters/one}
+        """)
+        let one = try LanguageFileSnapshot(sourceID: "chapters/one.tex", revision: 1, source: "\\section{One}")
+        XCTAssertEqual(main.outline.map(\.title), ["Intro", "Body"])
+        XCTAssertEqual(main.references.map(\.key), ["chap:intro", "chap:intro", "LastPage"])
+        let index = try ProjectLanguageIndex(snapshots: [main, one])
+        XCTAssertEqual(index.diagnostics, [])
+        XCTAssertEqual(index.recursiveOutline(from: "main.tex").map(\.record.title), ["Intro", "Body", "One"])
     }
 
     func testStaleSuppressionAndLargeEditRevisionReplacement() throws {
