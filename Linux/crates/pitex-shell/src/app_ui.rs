@@ -8411,9 +8411,7 @@ fn build_symbols_popover() -> gtk4::Popover {
                     button.clipboard().set_text(command);
                     popover.popdown();
                 });
-                // `insert(-1)` appends — `FlowBox::append` needs gtk4 v4_6,
-                // absent from the Ubuntu 22.04 no-default-features build.
-                flow.insert(&button, -1);
+                flow.append(&button);
             }
         }
     };

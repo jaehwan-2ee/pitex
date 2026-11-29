@@ -1563,7 +1563,7 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
     }
 
     // Context meter: bar and "38% · 76k/200k"; the popover lists tokens and cost.
-    // A plain button and popover: MenuButton::set_child needs GTK 4.6 bindings.
+    // A plain button with its own popover.
     let meter = gtk4::Button::new();
     meter.set_valign(gtk4::Align::End);
     meter.set_has_frame(false);
