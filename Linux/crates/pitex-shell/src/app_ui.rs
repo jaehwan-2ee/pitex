@@ -3762,15 +3762,7 @@ impl AppState {
                     let open_label = tr(lang, "sidebar.bib_open_entry");
                     compat::initial_tooltip(&open, &open_label);
                     open.update_property(&[gtk4::accessible::Property::Label(&open_label)]);
-                    open.connect_clicked(move |_| {
-                        STATE.with(|s| {
-                            if let Some(state) = s.borrow().as_ref() {
-                                if let Ok(mut s) = state.try_borrow_mut() {
-                                    s.bibliography_action(i, true);
-                                }
-                            }
-                        });
-                    });
+                    open.connect_clicked(move |_| with_app_state_mut(move |s| s.bibliography_action(i, true)));
                     row.append(&open);
                     row.set_margin_start(8);
                     row.set_margin_end(8);
@@ -8721,9 +8713,11 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
             a11y(&filter, "pitex.sidebar.bibtex.filter", "sidebar.bib_filter");
             let state = state.clone();
             filter.connect_search_changed(move |entry| {
-                let Ok(mut s) = state.try_borrow_mut() else { return };
-                s.bibliography_filter = entry.text().to_string();
-                s.refresh_sidebar();
+                let text = entry.text().to_string();
+                with_state_mut(&state, move |s| {
+                    s.bibliography_filter = text;
+                    s.refresh_sidebar();
+                });
             });
             page.append(&filter);
             ui.bib_filter.replace(Some(filter));
@@ -10043,6 +10037,10 @@ mod state_borrow_tests {
         STATE.with(|s| s.borrow_mut().take());
         state.borrow_mut().shutdown_agent();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod bibliography_filter_tests {
     use super::*;
 
