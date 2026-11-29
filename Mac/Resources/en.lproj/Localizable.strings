@@ -434,9 +434,7 @@
 "settings.ai.agent" = "Pitex Agent";
 "settings.ai.backend" = "Assistant backend";
 "settings.ai.backend_pi" = "pi (provider sign-in)";
-"settings.ai.backend_codex" = "Codex CLI (your login)";
 "settings.ai.backend_claude" = "Claude Code (your login)";
-"settings.ai.backend_grok" = "Grok CLI (your login)";
 "settings.ai.backend_agy" = "Antigravity CLI (your login)";
 "settings.ai.backend_note" = "pi signs in through its own provider login. Claude Code uses `claude` and Antigravity CLI uses `agy` on this computer. Pitex never reads those credential files. Antigravity CLI asks before it runs a command, but it edits files in the project without asking.";
 "settings.ai.backend_apple_fm" = "Apple Foundation Models (on this Mac)";

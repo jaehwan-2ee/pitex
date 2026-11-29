@@ -1,11 +1,11 @@
 ---
 name: verify-pitex
-description: Drive the Pitex GTK window and the pitex-agent-bridge adapters for Codex, Claude Code, Grok, and Antigravity, then keep the evidence. Use when changing AI provider selection, the bridge, or an adapter, or when a provider journey needs a proof.
+description: Drive the Pitex GTK window and the pitex-agent-bridge adapters for Claude Code and Antigravity, then keep the evidence. Use when changing AI provider selection, the bridge, or an adapter, or when a provider journey needs a proof.
 ---
 
 # Verify Pitex
 
-The window is the user surface. Settings, then AI, then Assistant backend lists pi, Claude Code, and Antigravity CLI. The window does not list Codex CLI or Grok CLI. A stored `codex` or `grok` reads as pi and starts the built-in runtime. Codex, Claude Code, Grok, and Antigravity launch `Mac/Resources/PitexAgent/bridge/cli.ts`. This skill drives that window when `Linux/target/debug/pitex` exists. It also drives the bridge on stdin for abort, resume, a missing CLI, a signed-out CLI, the Claude child environment, the Grok file jail, and the Antigravity mode, import, and Always allow rules.
+The window is the user surface. Settings, then AI, then Assistant backend lists pi, Claude Code, and Antigravity CLI. Codex and Grok models run through pi's own providers (`openai-codex`, `xai`); the direct Codex and Grok adapters are gone, and a stored `codex` or `grok` reads as pi and starts the built-in runtime. Claude Code and Antigravity launch `Mac/Resources/PitexAgent/bridge/cli.ts`. This skill drives that window when `Linux/target/debug/pitex` exists. It also drives the bridge on stdin for abort, resume, a missing CLI, a signed-out CLI, the Claude child environment, and the Antigravity mode, import, and Always allow rules.
 
 The programs in `helpers/fakes/` stand in for the vendor CLIs. They are not logins. Do not read or copy `~/.codex`, `~/.claude`, `~/.grok`, `~/.gemini`, or any token file. Every drive uses a new `HOME` under `/tmp/pitex-verify/`.
 
@@ -27,7 +27,7 @@ Two Pitex processes share one app id on a session bus. Run the window drive insi
 node .cursor/skills/verify-pitex/helpers/verify-pitex.mjs doctor
 ```
 
-Doctor checks that the bridge file and the Codex, Claude Code, Grok, and Antigravity fakes exist. It does not start Pitex.
+Doctor checks that the bridge file and the Claude Code and Antigravity fakes exist. It does not start Pitex.
 
 ## Drive
 
@@ -37,7 +37,7 @@ Bridge journeys:
 node .cursor/skills/verify-pitex/helpers/verify-pitex.mjs drive --provider all
 ```
 
-`drive --provider all` drives Codex, Claude Code, Grok, and Antigravity. One provider is `--provider codex`, `claude`, `grok`, or `agy`.
+`drive --provider all` drives Claude Code and Antigravity. One provider is `--provider claude` or `agy`.
 
 Window journey, after the binary exists. The clickable provider is `claude`. `agy` is written to the preferences before launch instead of clicked, then runs the same prompt and Approve.
 
@@ -77,7 +77,7 @@ node .cursor/skills/verify-pitex/helpers/verify-pitex.mjs gtk --provider stale-g
 
 `stale-codex` writes `{"ai.agentProvider":"codex"}` before launch. `stale-grok` writes `grok`. Each command opens Settings, the AI page, and the backend dropdown. It does not click a menu row. It dismisses the menu, closes Settings, opens the assistant, types `Fix the title`, and presses Return. It does not click Approve. Pass means the menu shot was taken while the stored value was still that id. The saved value afterwards is that id or `pi`. The sent screenshot shows the assistant composer. The fake CLI record does not contain `Fix the title`. No descendant of the Pitex pid has `cli.ts` in its command line. The composer check reads that screenshot with `tesseract`.
 
-`gtk --provider codex` and `gtk --provider grok` are usage errors. The bridge journey is `drive --provider codex` or `drive --provider grok`. The stored-value journey is `gtk --provider stale-codex` or `gtk --provider stale-grok`.
+`gtk --provider codex` and `gtk --provider grok` are usage errors. The stored-value journey is `gtk --provider stale-codex` or `gtk --provider stale-grok`.
 
 On GTK 4.14, AT-SPI lists the frame and no child widgets. The helper then clicks inside the default 720 by 560 Settings window. If that window size changes, the clicks miss and `gtk-result.json` names the failed check.
 
@@ -103,6 +103,6 @@ Cleanup signals only pids listed in `evidence/*/pids.json` whose command line is
 
 ## Helpers
 
-`helpers/verify-pitex.mjs` is the command above. `helpers/gtk-drive.py` is the window script. `helpers/fakes/*.mjs` are the CLIs the bridge execs. The helper sets `CODEX_PATH`, `CLAUDE_PATH`, `GROK_PATH`, or `AGY_PATH` to those files.
+`helpers/verify-pitex.mjs` is the command above. `helpers/gtk-drive.py` is the window script. `helpers/fakes/*.mjs` are the CLIs the bridge execs. The helper sets `CLAUDE_PATH` or `AGY_PATH` to those files.
 
 Keep the map current with `/maintain-verification-skill` when the app changes. The map is `features/`.

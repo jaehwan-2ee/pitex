@@ -5,7 +5,6 @@ import test from "node:test";
 
 import { closeTurn, createStreamState, mapSessionUpdate } from "./acp-map.ts";
 import { cancelOpenTools, createClaudeStreamState, mapClaudeMessage } from "./claude-map.ts";
-import { createStreamState as createCodexState, mapNotification } from "./codex-map.ts";
 import { DIFF_CAP, DIFF_TOO_LARGE, unifiedDiff } from "./tool-detail.ts";
 
 type Json = Record<string, unknown>;
@@ -190,54 +189,4 @@ test("agy run_command is a shell card; a call open at cancel ends as canceled", 
   const end = closed.find((event) => event.type === "tool_execution_end") as Json;
   assert.equal(end.status, "canceled");
   assert.equal(end.turnId, start.turnId);
-});
-
-test("Codex fileChange carries its diff; commandExecution its exit code; interrupt cancels open items", () => {
-  const state = createCodexState();
-  const diff = "@@ -1,1 +1,1 @@\n-a\n+b";
-  const file = mapNotification(
-    "item/completed",
-    { item: { type: "fileChange", id: "f", status: "completed", changes: [{ path: "/p/a.tex", kind: { type: "update" }, diff }] } },
-    state
-  ).find((event) => event.type === "tool_execution_end") as Json;
-  assert.deepEqual(file.detail, { kind: "edit", path: "/p/a.tex", diff });
-  const added = mapNotification(
-    "item/completed",
-    { item: { type: "fileChange", id: "n", status: "completed", changes: [{ path: "/p/b.bib", kind: { type: "add" }, diff: "@x{y}\n" }] } },
-    state
-  ).find((event) => event.type === "tool_execution_end") as Json;
-  assert.deepEqual(added.detail, { kind: "write", path: "/p/b.bib", diff: "@@ -0,0 +1,1 @@\n+@x{y}" });
-  // Several files: headers dropped, a diff --git line before each file.
-  const multi = mapNotification(
-    "item/completed",
-    {
-      item: {
-        type: "fileChange", id: "m", status: "completed",
-        changes: [
-          { path: "/p/a.tex", kind: { type: "update" }, diff: "--- a/a.tex\n+++ b/a.tex\n" + diff },
-          { path: "/p/c.tex", kind: { type: "update" }, diff: "--- a/c.tex\n+++ b/c.tex\n" + diff },
-        ],
-      },
-    },
-    state
-  ).find((event) => event.type === "tool_execution_end") as Json;
-  assert.equal(
-    (multi.detail as Json).diff,
-    `diff --git a//p/a.tex b//p/a.tex\n${diff}\ndiff --git a//p/c.tex b//p/c.tex\n${diff}`
-  );
-  const shell = mapNotification(
-    "item/completed",
-    { item: { type: "commandExecution", id: "s", command: "make", cwd: "/p", status: "completed", exitCode: 2, aggregatedOutput: "err" } },
-    state
-  ).find((event) => event.type === "tool_execution_end") as Json;
-  assert.equal(shell.status, "failed");
-  assert.deepEqual(shell.detail, { kind: "shell", command: "make", cwd: "/p", exitCode: 2 });
-
-  mapNotification("item/started", { item: { type: "commandExecution", id: "open", command: "sleep 9" } }, state);
-  const closed = mapNotification("turn/completed", { turn: { status: "interrupted" } }, state);
-  assert.deepEqual(
-    closed.filter((event) => event.type === "tool_execution_end").map((event) => [event.toolCallId, event.status]),
-    [["open", "canceled"]]
-  );
-  assert.ok(closed.filter((event) => event.type !== "agent_end").every((event) => typeof event.turnId === "string"));
 });

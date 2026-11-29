@@ -1,4 +1,4 @@
-// Todo list (`todo_update`) mapping for Claude Code, ACP plans and Codex.
+// Todo list (`todo_update`) mapping for Claude Code and ACP plans.
 // Run through test.ts: node --test Mac/Resources/PitexAgent/bridge/test.ts
 
 import assert from "node:assert/strict";
@@ -6,7 +6,6 @@ import test from "node:test";
 
 import { closeTurn, createHistory, createStreamState, historyMessages, mapSessionUpdate, recordSessionUpdate } from "./acp-map.ts";
 import { createClaudeStreamState, mapClaudeMessage, messagesFromState, type Json } from "./claude-map.ts";
-import { createStreamState as createCodexState, mapNotification } from "./codex-map.ts";
 import { foldClaudeTodo, withoutTodoTools } from "./todos.ts";
 
 function tool(id: string, name: string, input: Json): Json {
@@ -157,29 +156,4 @@ test("an ACP plan becomes todo_update, not a plan tool card, live and in history
   assert.deepEqual(history.todos, items);
   assert.equal(JSON.stringify(historyMessages(history)).includes("acp-plan"), false);
   assert.deepEqual(historyMessages(history).map((message) => message.role), ["user", "assistant"]);
-});
-
-test("a Codex turn/plan/updated becomes todo_update", () => {
-  const state = createCodexState();
-  const events = mapNotification(
-    "turn/plan/updated",
-    {
-      threadId: "th",
-      turnId: "tu",
-      explanation: null,
-      plan: [
-        { step: "Read main.tex", status: "completed" },
-        { step: "Fix the citation", status: "inProgress" },
-        { step: "Rebuild", status: "pending" },
-      ],
-    },
-    state
-  );
-  assert.deepEqual(todoEvents(events), [
-    [
-      { text: "Read main.tex", status: "completed" },
-      { text: "Fix the citation", status: "in_progress" },
-      { text: "Rebuild", status: "pending" },
-    ],
-  ]);
 });

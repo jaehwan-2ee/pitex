@@ -1,7 +1,11 @@
 // Per-CLI settings for the shared ACP adapter (acp-adapter.ts). Each profile
 // names one official CLI that speaks the Agent Client Protocol on stdio and
 // signs in through its own login. Pitex never reads that CLI's credential
-// or session files.
+// or session files. Every profile: no authenticate call (an auth error from
+// session/new, session/load or session/prompt reads as signed out), no client
+// fs or terminal methods, models and effort only from the `model` and
+// `thought_level` config options, and editor instructions through
+// `_meta.antigravity.systemPrompt.append` when `initialize` advertises it.
 
 export interface AcpProfile {
   /** Adapter id (PITEX_CLI_ADAPTER) and the provider label on models and commands. */
@@ -12,21 +16,6 @@ export interface AcpProfile {
   /** Environment variable that names an explicit binary. */
   pathEnv: string;
   args: readonly string[];
-  /**
-   * `cached_token`: `initialize` must offer that method and Pitex calls `authenticate`.
-   * `cli`: no authenticate call; the CLI uses its own sign-in, and an auth error
-   * from session/new, session/load or session/prompt reads as signed out.
-   */
-  auth: "cached_token" | "cli";
-  clientCapabilities: Record<string, unknown>;
-  /**
-   * `all`: config options, `models.availableModels`, and the `x.ai/models/list` probe.
-   * `config`: only the `model` and `thought_level` config options. Effort is
-   * re-read after every model change and hidden when the model has none.
-   */
-  modelSource: "all" | "config";
-  /** `rules`: `_meta.rules`. `antigravity`: `_meta.antigravity.systemPrompt.append`, when `initialize` advertises it. */
-  instructions: "rules" | "antigravity";
   /**
    * Permission mode forced (and checked) after session/new, session/load and before every
    * prompt, unless the user picked another one of `modes` for this conversation.
@@ -48,30 +37,6 @@ export interface AcpProfile {
   noResume: string;
 }
 
-export const GROK: AcpProfile = {
-  id: "grok",
-  displayName: "Grok CLI",
-  binary: "grok",
-  pathEnv: "GROK_PATH",
-  args: ["--no-auto-update", "agent", "stdio"],
-  auth: "cached_token",
-  // Filesystem reads and writes are implemented and jailed to the project.
-  // terminal/create refuses a cwd outside the project and waits for the
-  // approval row before the process starts.
-  clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
-  modelSource: "all",
-  instructions: "rules",
-  forceMode: null,
-  modes: [],
-  importSessions: false,
-  replayQuietMs: 0,
-  deferTurnOnRunningTools: false,
-  missing: "Grok CLI was not found. Install the official Grok CLI, then run `grok login`.",
-  signedOut: "Grok CLI is not logged in. Run `grok login` in a terminal, then try again.",
-  noResume:
-    "This Grok CLI cannot resume a saved session (it does not advertise loadSession). Start a new conversation.",
-};
-
 /**
  * `agy acp` (Antigravity CLI 1.5 or later). agy runs its own tools and asks
  * through session/request_permission, so Pitex advertises no fs or terminal
@@ -84,10 +49,6 @@ export const AGY: AcpProfile = {
   binary: "agy",
   pathEnv: "AGY_PATH",
   args: ["acp", "--sandbox", "--disable-telemetry"],
-  auth: "cli",
-  clientCapabilities: {},
-  modelSource: "config",
-  instructions: "antigravity",
   forceMode: "default",
   // agy acp advertises exactly these; its `auto` and --dangerously-skip-permissions are never offered.
   modes: ["default", "accept-edits", "plan"],

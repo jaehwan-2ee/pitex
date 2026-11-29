@@ -128,8 +128,6 @@ pub fn cli_name(provider: &str) -> &str {
     match provider {
         "claude" => "Claude Code",
         "agy" => "Antigravity",
-        "codex" => "Codex",
-        "grok" => "Grok",
         "pi" => "Pitex Agent",
         other => other,
     }

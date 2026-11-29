@@ -434,9 +434,7 @@
 "settings.ai.agent" = "Pitex Agent";
 "settings.ai.backend" = "助手后端";
 "settings.ai.backend_pi" = "pi（提供商登录）";
-"settings.ai.backend_codex" = "Codex CLI（你的登录）";
 "settings.ai.backend_claude" = "Claude Code（你的登录）";
-"settings.ai.backend_grok" = "Grok CLI（你的登录）";
 "settings.ai.backend_agy" = "Antigravity CLI（你的登录）";
 "settings.ai.backend_note" = "pi 使用自己的提供商登录。Claude Code 使用本机 `claude`，Antigravity CLI 使用本机 `agy`。Pitex 不会读取这些凭据文件。Antigravity CLI 运行命令前会询问，但编辑项目中的文件时不会询问。";
 "settings.ai.backend_apple_fm" = "Apple Foundation Models（在这台 Mac 上）";

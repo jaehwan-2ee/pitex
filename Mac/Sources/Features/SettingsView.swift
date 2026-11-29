@@ -7,19 +7,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum ShippedAgentProvider: String, CaseIterable {
-    case pi, codex, claude, agy, grok
+    case pi, claude, agy
     case appleFM = "apple-fm"
-
-    /// Direct Codex and Grok rows. Flip this one line to show both again.
-    /// Stored "codex" and "grok" read as "pi" while this is false.
-    static let showDirectCodexAndGrok = false
-
-    var isSelectable: Bool {
-        switch self {
-        case .codex, .grok: Self.showDirectCodexAndGrok
-        case .pi, .claude, .agy, .appleFM: true
-        }
-    }
 
     static var selectableCases: [ShippedAgentProvider] {
         let canRunAppleFM: Bool
@@ -29,17 +18,15 @@ enum ShippedAgentProvider: String, CaseIterable {
             canRunAppleFM = false
         }
         return allCases.filter { provider in
-            provider.isSelectable && (provider != .appleFM || canRunAppleFM)
+            provider != .appleFM || canRunAppleFM
         }
     }
 
     var label: LocalizedStringKey {
         switch self {
         case .pi: "settings.ai.backend_pi"
-        case .codex: "settings.ai.backend_codex"
         case .claude: "settings.ai.backend_claude"
         case .agy: "settings.ai.backend_agy"
-        case .grok: "settings.ai.backend_grok"
         case .appleFM: "settings.ai.backend_apple_fm"
         }
     }
@@ -47,7 +34,7 @@ enum ShippedAgentProvider: String, CaseIterable {
     var bridgeAdapterID: String? {
         switch self {
         case .pi, .appleFM: nil
-        case .codex, .claude, .agy, .grok: rawValue
+        case .claude, .agy: rawValue
         }
     }
 }
@@ -193,7 +180,8 @@ final class SettingsStore: ObservableObject {
         }
     }
     static func agentProviderValue(_ stored: String?) -> String {
-        guard let stored, let provider = ShippedAgentProvider(rawValue: stored), provider.isSelectable else {
+        // A retired direct "codex" or "grok" has no case and reads as "pi".
+        guard let stored, let provider = ShippedAgentProvider(rawValue: stored) else {
             return "pi"
         }
         return provider.rawValue

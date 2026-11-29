@@ -686,7 +686,7 @@ pub enum PiRPCCommand {
         images: Vec<crate::composer::AgentImage>,
         streaming_behavior: Option<String>,
     },
-    /// pi's own `steer`: into the running turn now (Claude Code, Codex).
+    /// pi's own `steer`: into the running turn now.
     Steer {
         message: String,
         images: Vec<crate::composer::AgentImage>,
@@ -1817,11 +1817,13 @@ pub struct AgentSessionSummary {
     pub path: PathBuf,
     pub modified: std::time::SystemTime,
     pub title: String,
-    /// The backend that owns it (`session_source`): pi, claude, agy, codex, or grok.
+    /// The backend that owns it (`session_source`): pi, claude, agy, or a retired codex or grok.
     pub source: &'static str,
 }
 
 /// Bridge mirrors are named `<backend>-<id>.jsonl`; any other file is pi's own.
+/// `codex` and `grok` are retired direct backends, recognised only so their old
+/// mirrors stay out of the history list instead of opening as pi sessions.
 pub fn session_source(path: &Path) -> &'static str {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     ["claude", "agy", "codex", "grok"]
@@ -1835,8 +1837,6 @@ pub fn session_source_label(source: &str) -> &'static str {
     match source {
         "claude" => "Claude Code",
         "agy" => "Antigravity",
-        "codex" => "Codex",
-        "grok" => "Grok",
         _ => "pi",
     }
 }
@@ -1978,12 +1978,10 @@ fn bridge_script() -> Option<PathBuf> {
 fn bridge_missing_message(provider: &str) -> String {
     if provider == "claude" {
         "The Claude Code bridge is not installed with this Pitex build.".to_string()
-    } else if provider == "grok" {
-        "The Grok CLI bridge is not installed with this Pitex build.".to_string()
     } else if provider == "agy" {
         "The Antigravity CLI bridge is not installed with this Pitex build.".to_string()
     } else {
-        "The Codex bridge is not installed with this Pitex build.".to_string()
+        "The CLI bridge is not installed with this Pitex build.".to_string()
     }
 }
 
@@ -3357,7 +3355,7 @@ impl AgentCoordinator {
             .flatten()
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
-        // Mirrors of hidden backends (direct Codex and Grok) cannot be opened from any setting.
+        // Mirrors of retired backends (direct Codex and Grok) cannot be opened from any setting.
         self.past_sessions = files
             .filter_map(|p| session_summary(&p))
             .filter(|s| crate::settings::visible_agent_providers().any(|c| c.id == s.source))
@@ -5942,8 +5940,8 @@ mod toolchain_tests {
     }
 
     #[test]
-    fn codex_launch_plan_runs_the_bridge_with_session_env() {
-        let home = home("launchcodex");
+    fn agy_launch_plan_runs_the_bridge_with_session_env() {
+        let home = home("launchagy");
         let node = home.join("bin/node");
         executable(&node, "#!/bin/sh\n");
         let script = bridge_script().expect("bundled bridge");
@@ -5955,20 +5953,6 @@ mod toolchain_tests {
             npm: None,
         };
         let sessions = home.join("sessions");
-        let plan = AgentCoordinator::plan_launch("codex", Path::new("pi"), &sessions, &tools)
-            .expect("plan");
-        assert_eq!(plan.executable, node);
-        assert!(plan.arguments.iter().any(|arg| arg.ends_with("bridge/cli.ts")));
-        assert!(!plan.arguments.iter().any(|arg| arg == "--mode"));
-        assert_eq!(
-            plan.environment.get("PITEX_CLI_ADAPTER").map(String::as_str),
-            Some("codex")
-        );
-        assert_eq!(
-            plan.environment.get("PITEX_SESSION_DIR").map(String::as_str),
-            Some(sessions.to_str().unwrap())
-        );
-        assert!(plan.environment.contains_key("PITEX_DEVELOPER_INSTRUCTIONS"));
         let pi = AgentCoordinator::plan_launch("pi", &node, &sessions, &tools).expect("pi plan");
         assert!(pi.arguments.iter().any(|arg| arg == "--mode"));
         assert!(!pi.environment.contains_key("PITEX_CLI_ADAPTER"));
@@ -5984,10 +5968,34 @@ mod toolchain_tests {
             agy.environment.get("PITEX_SESSION_DIR").map(String::as_str),
             Some(sessions.to_str().unwrap())
         );
+        assert!(agy.environment.contains_key("PITEX_DEVELOPER_INSTRUCTIONS"));
         assert_eq!(
             bridge_missing_message("agy"),
             "The Antigravity CLI bridge is not installed with this Pitex build."
         );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stored_codex_and_grok_launch_pi() {
+        // Codex and Grok run as pi providers (openai-codex, xai); the retired direct ids launch pi.
+        let home = home("launchretired");
+        let node = home.join("bin/node");
+        executable(&node, "#!/bin/sh\n");
+        let tools = PiToolchain {
+            environment: HashMap::new(),
+            bun: None,
+            node: Some(node.clone()),
+            npm: None,
+        };
+        let sessions = home.join("sessions");
+        for retired in ["codex", "grok"] {
+            let plan = AgentCoordinator::plan_launch(retired, &node, &sessions, &tools)
+                .expect("pi plan");
+            assert!(plan.arguments.windows(2).any(|pair| pair[0] == "--mode" && pair[1] == "rpc"), "{retired}");
+            assert!(!plan.arguments.iter().any(|arg| arg.ends_with("bridge/cli.ts")), "{retired}");
+            assert!(!plan.environment.contains_key("PITEX_CLI_ADAPTER"), "{retired}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -6022,41 +6030,8 @@ mod toolchain_tests {
             "The Claude Code bridge is not installed with this Pitex build."
         );
         assert_eq!(
-            bridge_missing_message("codex"),
-            "The Codex bridge is not installed with this Pitex build."
-        );
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn grok_launch_plan_runs_the_bridge_with_session_env() {
-        let home = home("launchgrok");
-        let node = home.join("bin/node");
-        executable(&node, "#!/bin/sh\n");
-        let tools = PiToolchain {
-            environment: HashMap::new(),
-            bun: None,
-            node: Some(node.clone()),
-            npm: None,
-        };
-        let sessions = home.join("sessions");
-        let plan = AgentCoordinator::plan_launch("grok", Path::new("pi"), &sessions, &tools)
-            .expect("plan");
-        assert_eq!(plan.executable, node);
-        assert!(plan.arguments.iter().any(|arg| arg.ends_with("bridge/cli.ts")));
-        assert!(!plan.arguments.iter().any(|arg| arg == "--mode"));
-        assert_eq!(
-            plan.environment.get("PITEX_CLI_ADAPTER").map(String::as_str),
-            Some("grok")
-        );
-        assert_eq!(
-            plan.environment.get("PITEX_SESSION_DIR").map(String::as_str),
-            Some(sessions.to_str().unwrap())
-        );
-        assert!(plan.environment.contains_key("PITEX_DEVELOPER_INSTRUCTIONS"));
-        assert_eq!(
-            bridge_missing_message("grok"),
-            "The Grok CLI bridge is not installed with this Pitex build."
+            bridge_missing_message("other"),
+            "The CLI bridge is not installed with this Pitex build."
         );
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -7072,7 +7047,7 @@ now please"), "the envelope wraps the text");
                 .iter()
                 .map(|choice| choice.id)
                 .collect::<Vec<_>>(),
-            ["pi", "codex", "claude", "agy", "grok", "apple-fm"]
+            ["pi", "claude", "agy", "apple-fm"]
         );
         assert_eq!(
             crate::settings::visible_agent_providers()
@@ -7086,7 +7061,7 @@ now please"), "the envelope wraps the text");
                 .filter(|choice| choice.transport == crate::settings::AgentTransport::CliBridge)
                 .map(|choice| choice.id)
                 .collect::<Vec<_>>(),
-            ["codex", "claude", "agy", "grok"]
+            ["claude", "agy"]
         );
         let mut store = crate::settings::SettingsStore::new(Default::default());
         assert_eq!(store.agent_provider(), "pi");
@@ -7986,12 +7961,10 @@ now please"), "the envelope wraps the text");
             "PiAgentProcess.desiredVersion"
         );
         let settings = include_str!("../../../../Mac/Sources/Features/SettingsView.swift");
-        let flag = if crate::settings::SHOW_DIRECT_CODEX_AND_GROK {
-            "true"
-        } else {
-            "false"
-        };
-        assert!(settings.contains(&format!("static let showDirectCodexAndGrok = {flag}")));
+        assert!(
+            settings.contains("    case pi, claude, agy\n    case appleFM = \"apple-fm\"\n"),
+            "ShippedAgentProvider lists the same backends as AGENT_PROVIDER_CHOICES"
+        );
         let notice: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../Mac/Resources/PitexAgent/NOTICE-PROVENANCE.json"
         ))

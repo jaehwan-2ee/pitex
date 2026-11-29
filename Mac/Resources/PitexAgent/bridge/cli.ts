@@ -1,10 +1,8 @@
 #!/usr/bin/env node
 // PITEX_SESSION_DIR              per-project session folder
 // PITEX_DEVELOPER_INSTRUCTIONS   editor instructions forwarded to the CLI
-// PITEX_CLI_ADAPTER              adapter id: "codex" (default), "claude", "grok", or "agy".
-// CODEX_PATH                     optional explicit Codex CLI binary
+// PITEX_CLI_ADAPTER              adapter id: "claude" or "agy" (required).
 // CLAUDE_PATH                    optional explicit Claude Code CLI binary
-// GROK_PATH                      optional explicit Grok CLI binary
 // AGY_PATH                       optional explicit Antigravity CLI binary
 
 import readline from "node:readline";
@@ -31,7 +29,7 @@ const host: AdapterHost = {
   },
 };
 
-const adapter = await createAdapter(process.env.PITEX_CLI_ADAPTER || "codex");
+const adapter = await createAdapter(process.env.PITEX_CLI_ADAPTER ?? "");
 await adapter.start({
   cwd: process.cwd(),
   sessionDir: process.env.PITEX_SESSION_DIR || process.cwd(),

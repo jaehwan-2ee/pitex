@@ -12,7 +12,7 @@ Settings, AI, Assistant backend, Claude Code. The bridge spawns `claude` and str
 
 ## How to get to it (user POV)
 
-Same Settings path as Codex. Choose Claude Code (your login). The assistant banner is Approve, Deny, or Always allow for a Bash command.
+Settings, AI, Assistant backend. Choose Claude Code (your login). The assistant banner is Approve, Deny, or Always allow for a Bash command.
 
 ## Driving it with verify-pitex
 

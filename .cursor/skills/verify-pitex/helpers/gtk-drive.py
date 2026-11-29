@@ -847,11 +847,9 @@ def shot(path):
 def approval_reached(provider, record):
     if provider == "claude":
         return "user_temporary" in record and "allow" in record
-    if provider == "grok":
-        return "allow-once" in record
     if provider == "agy":
         return '"permission":"allow"' in record
-    return 'decision\\":\\"accept' in record or '"decision":"accept"' in record
+    return False
 
 
 def wait_window(pattern):

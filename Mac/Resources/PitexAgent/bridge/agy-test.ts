@@ -16,11 +16,19 @@ import { AcpAdapter, cliLaunchSpec, findCli } from "./acp-adapter.ts";
 import {
   approvalFromPermission,
   approvalKey,
+  cancelledPermission,
   catalogFromAcp,
+  closeTurn,
+  createHistory,
   createStreamState,
+  historyMessages,
   mapSessionUpdate,
   permissionActions,
+  permissionResult,
   permissionResultForAction,
+  pushUserMessage,
+  recordSessionUpdate,
+  visibleModels,
 } from "./acp-map.ts";
 import { AGY } from "./acp-profiles.ts";
 import { importListedSessions, loadIndex, rememberSession, writeSessionPrelude } from "./session-index.ts";
@@ -45,6 +53,7 @@ let created = 0;
 let permissionId = 500;
 let promptId = null;
 let pendingPermission = null;
+let late = false;
 
 function configOptions() {
   const options = [{
@@ -133,6 +142,8 @@ function prompt(msg) {
     }, 150);
     return;
   }
+  // "late": a reply chunk still arrives after the user stopped the turn.
+  late = text.startsWith("late");
   update({ sessionUpdate: "session_info_update", title: "Touch a file" });
   update(runCommand("tc-1", "in_progress"));
   pendingPermission = permissionId++;
@@ -172,7 +183,7 @@ function handle(msg) {
       reply({
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: true,
+          loadSession: process.env.FAKE_NO_LOAD !== "1",
           promptCapabilities: { image: process.env.FAKE_NO_IMAGE !== "1" },
           sessionCapabilities: { list: {}, load: {}, resume: {}, close: {} },
           _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
@@ -238,7 +249,10 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on("line
     return;
   }
   if (!Object.prototype.hasOwnProperty.call(msg, "id")) {
-    if (msg.method === "session/cancel") finish("cancelled");
+    if (msg.method === "session/cancel") {
+      finish("cancelled");
+      if (late) setTimeout(() => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after stop" } }), 30);
+    }
     return;
   }
   handle(msg);
@@ -921,4 +935,286 @@ test("agy usage_update and the prompt result usage are pushed as pi usage_update
   } finally {
     await shutdown(booted);
   }
+});
+
+test("ACP session updates become pi transcript events", () => {
+  const state = createStreamState();
+  const events = [
+    ...mapSessionUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Think" } }, state),
+    ...mapSessionUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello" } }, state),
+    ...mapSessionUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: " there" } }, state),
+    ...mapSessionUpdate(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "c1",
+        kind: "execute",
+        status: "pending",
+        rawInput: { command: "latexmk" },
+      },
+      state
+    ),
+    ...mapSessionUpdate(
+      { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "in_progress", rawOutput: "ok" },
+      state
+    ),
+    ...mapSessionUpdate(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "c1",
+        kind: "execute",
+        status: "completed",
+        rawInput: { command: "latexmk" },
+        rawOutput: "ok",
+      },
+      state
+    ),
+    ...mapSessionUpdate(
+      { sessionUpdate: "plan", entries: [{ content: "Write", status: "pending" }] },
+      state
+    ),
+    ...mapSessionUpdate({ sessionUpdate: "future_update", content: { type: "text", text: "nope" } }, state),
+    ...closeTurn(state, "end_turn"),
+  ];
+  assert.deepEqual(
+    events.map((event) => event.type).filter((type) => type !== "message_update"),
+    [
+      "agent_start",
+      "message_start",
+      "tool_execution_start",
+      "tool_execution_update",
+      "tool_execution_end",
+      "todo_update",
+      "message_end",
+      "turn_end",
+      "agent_end",
+    ]
+  );
+  const deltas = events
+    .map((event) => event.assistantMessageEvent as { type?: string; delta?: string } | undefined)
+    .filter((delta) => delta?.type === "thinking_delta" || delta?.type === "text_delta")
+    .map((delta) => delta?.delta);
+  assert.deepEqual(deltas, ["Think", "Hello", " there"]);
+  const tool = events.find((event) => event.type === "tool_execution_start" && event.toolCallId === "c1");
+  assert.equal(tool?.toolName, "bash");
+  assert.deepEqual(tool?.args, { command: "latexmk" });
+  const plan = events.find((event) => event.type === "todo_update");
+  assert.deepEqual(plan?.items, [{ text: "Write", status: "pending" }]);
+  assert.equal(events.some((event) => event.toolCallId === "acp-plan" || event.toolName === "plan"), false);
+  const end = events.find((event) => event.type === "message_end");
+  assert.equal((end?.message as { stopReason?: string }).stopReason, "stop");
+  assert.equal(state.turnOpen, false);
+
+  const again = mapSessionUpdate(
+    { sessionUpdate: "plan", entries: [{ content: "Next", status: "pending" }] },
+    state
+  );
+  assert.deepEqual(again, [{ type: "todo_update", items: [{ text: "Next", status: "pending" }], turnId: state.turnId }]);
+  const cancelled = closeTurn(state, "cancelled");
+  const failed = cancelled.find((event) => event.type === "message_end");
+  assert.equal((failed?.message as { stopReason?: string; errorMessage?: string }).stopReason, "error");
+  assert.equal((failed?.message as { errorMessage?: string }).errorMessage, "The turn was cancelled.");
+
+  const edit = mapSessionUpdate(
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "e1",
+      kind: "edit",
+      status: "pending",
+      locations: [{ path: "main.tex" }],
+    },
+    createStreamState()
+  );
+  assert.equal(edit[2]?.toolName, "edit");
+  assert.deepEqual(edit[2]?.args, { path: "main.tex" });
+
+  const history = createHistory();
+  pushUserMessage(history, "Hi");
+  recordSessionUpdate(history, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Think" } });
+  recordSessionUpdate(history, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello" } });
+  recordSessionUpdate(history, {
+    sessionUpdate: "tool_call",
+    toolCallId: "c1",
+    kind: "execute",
+    status: "completed",
+    rawInput: { command: "ls" },
+    rawOutput: "main.tex",
+  });
+  const messages = historyMessages(history);
+  assert.deepEqual(messages[0], { role: "user", content: [{ type: "text", text: "Hi" }] });
+  const assistant = messages[1] as { role: string; content: { type: string }[] };
+  assert.equal(assistant.role, "assistant");
+  assert.deepEqual(
+    assistant.content.map((block) => block.type),
+    ["thinking", "text", "toolCall"]
+  );
+  const result = messages[2] as {
+    role: string;
+    toolCallId: string;
+    toolName: string;
+    isError: boolean;
+    content: { type: string; text: string }[];
+  };
+  assert.equal(result.role, "toolResult");
+  assert.equal(result.toolCallId, "c1");
+  assert.equal(result.toolName, "bash");
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.content, [{ type: "text", text: "main.tex" }]);
+  assert.equal((messages[2] as { status?: string }).status, "completed");
+
+  // A call still in progress when the replayed turn ends was canceled, as in a Claude replay.
+  recordSessionUpdate(history, { sessionUpdate: "tool_call", toolCallId: "c2", kind: "edit", status: "in_progress", rawInput: { path: "a.tex" } });
+  const open = historyMessages(history).at(-1) as { status?: string; isError?: boolean };
+  assert.equal(open.status, "canceled");
+  assert.equal(open.isError, true);
+});
+
+test("permission decisions select an offered ACP option", () => {
+  const options = [
+    { optionId: "allow-once", kind: "allow_once" },
+    { optionId: "allow-always", kind: "allow_always" },
+    { optionId: "reject-once", kind: "reject_once" },
+  ];
+  const view = approvalFromPermission(42, {
+    toolCall: { kind: "execute", title: "Run latexmk", rawInput: { command: "latexmk main.tex" } },
+    options,
+  });
+  assert.equal(view.id, "42");
+  assert.equal(view.kind, "command");
+  assert.match(view.detail, /latexmk main\.tex/);
+  assert.deepEqual(permissionResult("approve", options), { outcome: { outcome: "selected", optionId: "allow-once" } });
+  assert.deepEqual(permissionResult("always_allow", options), {
+    outcome: { outcome: "selected", optionId: "allow-always" },
+  });
+  assert.deepEqual(permissionResult("deny", options), { outcome: { outcome: "selected", optionId: "reject-once" } });
+  assert.deepEqual(permissionResult("nope", options), { outcome: { outcome: "selected", optionId: "reject-once" } });
+  assert.deepEqual(permissionResult("approve", [{ optionId: "always", kind: "allow_always" }]), {
+    outcome: { outcome: "selected", optionId: "always" },
+  });
+  assert.deepEqual(permissionResult("deny", [{ optionId: "once", kind: "allow_once" }]), {
+    outcome: { outcome: "cancelled" },
+  });
+  assert.deepEqual(cancelledPermission(), { outcome: { outcome: "cancelled" } });
+});
+
+test("the model catalog comes only from config options", () => {
+  const config = catalogFromAcp({
+    configOptions: [
+      {
+        id: "model",
+        category: "model",
+        currentValue: "gemini-x",
+        options: [
+          { value: "gemini-x", name: "Gemini X" },
+          { value: "orch", name: "Orchestrator" },
+        ],
+      },
+      {
+        id: "thought",
+        category: "thought_level",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ],
+    // agy folds the effort into these ids; they must not mix into the config ids.
+    models: { currentModelId: "gemini-x-high", availableModels: [{ modelId: "gemini-x-high", name: "Gemini X (High)" }] },
+  }, AGY);
+  assert.equal(config.modelConfigId, "model");
+  assert.equal(config.effortConfigId, "thought");
+  assert.equal(config.currentModelId, "gemini-x");
+  assert.deepEqual(config.efforts, ["low", "high"]);
+  assert.equal(config.currentEffort, "high");
+  assert.deepEqual(visibleModels(config.models), [
+    { id: "gemini-x", provider: "agy", name: "Gemini X" },
+    { id: "orch", provider: "agy", name: "Orchestrator" },
+  ]);
+  assert.deepEqual(catalogFromAcp({ models: { availableModels: [{ modelId: "only-here" }] } }, AGY).models, []);
+});
+
+test("a prompt or steer sent mid-turn waits and runs after the turn ends", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events, responses, record } = booted;
+  const prompts = () => traffic(record).filter((line) => line.method === "session/prompt");
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "First" }, host);
+    await waitUntil("approval 1", () => count(events, "approval_request") === 1);
+    await adapter.handleCommand({ type: "steer", id: "later", message: "Queued follow-up" }, host);
+    assert.equal(response(responses, "later").success, true);
+    assert.deepEqual(response(responses, "later").data, { queued: true });
+    assert.equal(prompts().length, 1);
+    const first = events.find((event) => event.type === "approval_request");
+    await adapter.handleCommand({ type: "approval_response", id: String(first?.id), decision: "approve" }, host);
+    await waitUntil("approval 2", () => count(events, "approval_request") === 2);
+    assert.equal(prompts()[1]?.params.prompt[0].text, "Queued follow-up");
+    const firstEnd = events.findIndex((event) => event.type === "agent_end");
+    const secondStart = events.findIndex((event, index) => index > firstEnd && event.type === "agent_start");
+    assert.ok(firstEnd >= 0 && secondStart > firstEnd);
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "Dropped" }, host);
+    await adapter.handleCommand({ type: "abort", id: "stop" }, host);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(prompts().length, 2);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("resume degrades when the CLI does not advertise loadSession", { timeout: 20_000 }, async () => {
+  const booted = await boot(prepare({ FAKE_NO_LOAD: "1" }));
+  const { adapter, host, events, responses, record, sessionDir } = booted;
+  try {
+    assert.equal(adapter.unavailableReason, null, adapter.unavailableReason ?? "");
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "Hello" }, host);
+    await waitUntil("approval", () => count(events, "approval_request") === 1);
+    const approval = events.find((event) => event.type === "approval_request");
+    await adapter.handleCommand({ type: "approval_response", id: String(approval?.id), decision: "approve" }, host);
+    await waitUntil("turn", () => count(events, "agent_end") === 1);
+    const sessionPath = join(sessionDir, readdirSync(sessionDir).find((name) => name.endsWith(".jsonl")) ?? "");
+    await adapter.handleCommand(
+      { type: "switch_session", id: "missing", sessionPath: join(sessionDir, "missing.jsonl") },
+      host
+    );
+    assert.match(String(response(responses, "missing").error), /no Antigravity CLI session/);
+    await adapter.handleCommand({ type: "switch_session", id: "saved", sessionPath }, host);
+    assert.equal(response(responses, "saved").success, false);
+    assert.equal(response(responses, "saved").error, AGY.noResume);
+    assert.equal(traffic(record).some((line) => line.method === "session/load"), false);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("a session update after abort does not reopen the turn", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events } = booted;
+  try {
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "late reply" }, host);
+    await waitUntil("approval", () => count(events, "approval_request") === 1);
+    await adapter.handleCommand({ type: "abort", id: "stop" }, host);
+    await waitUntil("cancelled", () => count(events, "agent_end") === 1);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(JSON.stringify(events).includes("after stop"), false);
+    const end = events.findLastIndex((event) => event.type === "agent_end");
+    assert.equal(events.slice(end + 1).some((event) => event.type === "agent_start"), false);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("closeTurn marks an unfinished tool as an error", () => {
+  const state = createStreamState();
+  mapSessionUpdate(
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "c1",
+      kind: "execute",
+      status: "pending",
+      rawInput: { command: "latexmk" },
+    },
+    state
+  );
+  const end = closeTurn(state, "end_turn").find((event) => event.type === "tool_execution_end");
+  assert.equal(end?.toolCallId, "c1");
+  assert.equal(end?.isError, true);
 });

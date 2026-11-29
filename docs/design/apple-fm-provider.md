@@ -4,7 +4,7 @@ A Mac with Apple Intelligence should offer Apple Foundation Models in the assist
 
 ## What is wrong with the current shape
 
-Every shipped provider is a subprocess. pi is `pi --mode rpc`. Codex, Claude, and Grok are the bundled `pitex-agent-bridge` process with `PITEX_CLI_ADAPTER` set. The host stores that fact as a boolean, `uses_bridge`, and the launch plan has two branches. Anything that is not a bridge falls through to pi, including a stored id the shell does not know.
+Every shipped provider is a subprocess. pi is `pi --mode rpc`. Claude Code and the Antigravity CLI are the bundled `pitex-agent-bridge` process with `PITEX_CLI_ADAPTER` set. The host stores that fact as a boolean, `uses_bridge`, and the launch plan has two branches. Anything that is not a bridge falls through to pi, including a stored id the shell does not know.
 
 Apple Foundation Models is not a CLI. It is the `FoundationModels` framework, `SystemLanguageModel`, and `LanguageModelSession`, on macOS 26 or later, on Apple silicon, with Apple Intelligence turned on. A boolean that means "subprocess or other subprocess" cannot name that.
 
@@ -21,12 +21,12 @@ AgentTransport = Pi | CliBridge | OnDevice
 | id | transport | Where it runs |
 | --- | --- | --- |
 | `pi` | `Pi` | `pi --mode rpc` |
-| `codex`, `claude`, `grok`, `agy` | `CliBridge` | `pitex-agent-bridge` |
+| `claude`, `agy` | `CliBridge` | `pitex-agent-bridge` |
 | `apple-fm` | `OnDevice` | `LanguageModelSession` inside the Mac app |
 
-Each row also has `selectable`. `SHOW_DIRECT_CODEX_AND_GROK` is false, so `codex` and `grok` stay in the registry for launch plans and read back as `pi`. The raw preference is left on disk until the user picks a row. `normalize_agent_provider` accepts every selectable id. That includes `apple-fm`. `agy` (Antigravity CLI) is a selectable bridge row. Unknown ids read as `pi`.
+The direct `codex` and `grok` rows are gone; Codex and Grok models run through pi's own providers (`openai-codex`, `xai`). A stored `codex` or `grok` reads back as `pi` and launches pi. The raw preference is left on disk until the user picks a row. `normalize_agent_provider` accepts every registry id. That includes `apple-fm`. `agy` (Antigravity CLI) is a bridge row. Unknown ids read as `pi`.
 
-The menu is one function, `visible_agent_providers()`. A row is listed when `selectable` is true and this shell can start the transport. The GTK shell cannot start `OnDevice`, so its menu is `pi`, `claude` and `agy`. A stored `apple-fm` value stays stored. The menu shows pi until the user picks a row, and the caption is the unavailable sentence. `plan_launch("apple-fm")` returns that sentence and does not start pi.
+The menu is one function, `visible_agent_providers()`. A row is listed when this shell can start the transport. The GTK shell cannot start `OnDevice`, so its menu is `pi`, `claude` and `agy`. A stored `apple-fm` value stays stored. The menu shows pi until the user picks a row, and the caption is the unavailable sentence. `plan_launch("apple-fm")` returns that sentence and does not start pi.
 
 The Mac picker uses `ShippedAgentProvider.selectableCases` and the same rule. `pi`, `claude` and `agy` are listed. `apple-fm` is listed only when `AppleFMRuntime.availability()` is `.available`. Otherwise the picker keeps the pi, Claude Code and Antigravity CLI rows and shows that availability sentence. A stored `apple-fm` id is not rewritten to `pi`.
 

@@ -1,6 +1,6 @@
 // The agent's todo list (`todo_update`), from Claude Code's TodoWrite and
-// TaskCreate/TaskUpdate/TaskList, an ACP `plan` update, or Codex's
-// `turn/plan/updated`. Every event carries the whole list.
+// TaskCreate/TaskUpdate/TaskList, or an ACP `plan` update. Every event
+// carries the whole list.
 //
 // The Claude task folding follows Paseo
 // (packages/server/src/server/agent/providers/claude/task-state.ts).
@@ -37,11 +37,11 @@ function status(value: unknown): TodoStatus | "deleted" {
   return "pending";
 }
 
-/** One row from any source: Claude `content`/`subject`, ACP `content`, Codex `step`. */
+/** One row from any source: Claude `content`/`subject`, ACP `content`. */
 function toItem(value: unknown): TodoItem | null {
   const row = asObject(value);
   if (!row) return null;
-  const label = text(row.content) ?? text(row.subject) ?? text(row.step) ?? text(row.text);
+  const label = text(row.content) ?? text(row.subject) ?? text(row.text);
   const state = status(row.status);
   if (!label || state === "deleted") return null;
   const id = text(row.id) ?? text(row.taskId);
@@ -119,11 +119,6 @@ export function foldClaudeTodo(
 /** The checklist rows of an ACP `plan` session update. */
 export function todosFromAcpPlan(update: Json): TodoItem[] {
   return todoItems(update.entries);
-}
-
-/** The checklist rows of a Codex `turn/plan/updated` notification. */
-export function todosFromCodexPlan(params: Json): TodoItem[] {
-  return todoItems(params.plan);
 }
 
 /**

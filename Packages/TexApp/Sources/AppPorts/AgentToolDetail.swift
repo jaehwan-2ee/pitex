@@ -1,7 +1,7 @@
 import Foundation
 
 /// The optional `detail` object a bridge backend puts on `tool_execution_*`
-/// events (Claude Code, Antigravity, Grok, Codex). pi's own provider sends
+/// events (Claude Code, Antigravity). pi's own provider sends
 /// none, and its rows keep the plain name + detail rendering.
 ///
 /// `oldText` and `newText` are not kept: the diff carries the change.

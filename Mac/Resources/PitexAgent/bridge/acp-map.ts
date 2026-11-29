@@ -1,22 +1,18 @@
-// Maps ACP notifications (Grok CLI, Antigravity CLI) onto the pi RPC events
+// Maps ACP notifications (Antigravity CLI) onto the pi RPC events
 // the Mac and GTK transcript UIs already render.
 //
-// Protocol checked against the Grok CLI ACP guide
-// (https://docs.x.ai/build/cli/headless-scripting), ACP v1
-// (https://agentclientprotocol.com/protocol/v1/prompt-turn), and the wire of
+// Protocol checked against ACP v1
+// (https://agentclientprotocol.com/protocol/v1/prompt-turn) and the wire of
 // `agy acp` 1.5.15: session/update variants agent_message_chunk,
 // agent_thought_chunk, tool_call, tool_call_update, and plan;
 // session/request_permission option kinds allow_once, allow_always,
 // reject_once, reject_always. agy tool calls carry `name` (run_command,
 // write_file, ...) and capitalised arguments (CommandLine, Path, Content).
 //
-// The event shape follows Pitex's Codex adapter, which was adapted from
+// The event shape follows Pitex's earlier CLI adapters, which were adapted from
 // T3 Code v0.1.4 (MIT), Copyright (c) 2026 T3 Tools Inc.
 // https://github.com/pingdotgg/t3code
-// This file is original Pitex code, not a copy of T3's Grok driver.
-
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+// This file is original Pitex code.
 
 import type { AcpProfile } from "./acp-profiles.ts";
 import { markOutcome, type ApprovalAction, type ErrorCode, type ModeState } from "./adapter.ts";
@@ -81,8 +77,6 @@ export interface AcpCatalog {
   /** Standard ACP config option id for session/set_config_option. */
   modelConfigId: string | null;
   effortConfigId: string | null;
-  /** Grok publishes reasoning effort as a session mode (`session/set_mode`). */
-  effortUsesMode: boolean;
   /** Permission mode config option (agy: default, accept-edits, plan). */
   modeConfigId: string | null;
   currentMode: string | null;
@@ -98,7 +92,6 @@ export function emptyCatalog(): AcpCatalog {
     currentEffort: null,
     modelConfigId: null,
     effortConfigId: null,
-    effortUsesMode: false,
     modeConfigId: null,
     currentMode: null,
     modes: [],
@@ -450,7 +443,7 @@ function endTool(state: StreamState, id: string, update: Json, failed: boolean, 
 
 /**
  * Project one `session/update` payload into pi events.
- * Unknown `sessionUpdate` values produce nothing so a newer Grok can add
+ * Unknown `sessionUpdate` values produce nothing so a newer CLI can add
  * notifications without breaking the transcript.
  */
 export function mapSessionUpdate(update: Json, state: StreamState): Json[] {
@@ -654,51 +647,6 @@ function addModel(catalog: AcpCatalog, model: AcpModel): void {
   if (model.isDefault) existing.isDefault = true;
 }
 
-function effortNames(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const names: string[] = [];
-  for (const item of value) {
-    if (typeof item === "string" && item.length > 0) {
-      names.push(item);
-      continue;
-    }
-    const row = asObject(item);
-    const name = asString(row?.id) ?? asString(row?.value) ?? asString(row?.reasoningEffort) ?? asString(row?.name);
-    if (name) names.push(name);
-  }
-  return names;
-}
-
-function modelFromEntry(row: Json, provider: string): AcpModel | null {
-  const id = asString(row.modelId) ?? asString(row.id) ?? asString(row.value);
-  if (!id) return null;
-  const meta = asObject(row._meta);
-  const efforts = [
-    ...effortNames(row.reasoningEfforts),
-    ...effortNames(row.supportedReasoningEfforts),
-    ...effortNames(meta?.reasoningEfforts),
-  ];
-  return {
-    id,
-    provider,
-    name: asString(row.name) ?? asString(row.displayName) ?? asString(row.label) ?? id,
-    isDefault: row.isDefault === true || row.selected === true || row.default === true,
-    efforts,
-  };
-}
-
-function modelRows(value: unknown): Json[] {
-  if (Array.isArray(value)) {
-    return value.map((item) => asObject(item)).filter((item): item is Json => item !== null);
-  }
-  const obj = asObject(value);
-  if (!obj) return [];
-  for (const key of ["availableModels", "models", "data"]) {
-    if (Array.isArray(obj[key])) return modelRows(obj[key]);
-  }
-  return [];
-}
-
 function selectValues(options: unknown): { value: string; name: string }[] {
   if (!Array.isArray(options)) return [];
   const values: { value: string; name: string }[] = [];
@@ -750,50 +698,12 @@ function absorbConfigOptions(options: unknown, catalog: AcpCatalog, provider: st
   }
 }
 
-function absorbFlatSessionConfig(options: unknown, catalog: AcpCatalog, provider: string): void {
-  if (!Array.isArray(options)) return;
-  for (const raw of options) {
-    const row = asObject(raw);
-    if (!row) continue;
-    const category = asString(row.category);
-    const id = asString(row.id) ?? asString(row.value);
-    if (!id) continue;
-    const name = asString(row.label) ?? asString(row.name) ?? id;
-    if (category === "model") {
-      addModel(catalog, {
-        id,
-        provider,
-        name,
-        isDefault: row.selected === true,
-        efforts: effortNames(row.reasoningEfforts),
-      });
-      if (row.selected === true) catalog.currentModelId = id;
-    } else if (category === "mode" || category === "thought_level") {
-      if (!catalog.efforts.includes(id)) catalog.efforts.push(id);
-      if (row.selected === true) catalog.currentEffort = id;
-      if (category === "mode") catalog.effortUsesMode = true;
-    }
-  }
-}
-
-function absorbModelState(state: Json | null, catalog: AcpCatalog, provider: string): void {
-  if (!state) return;
-  for (const row of modelRows(state.availableModels ?? state.models ?? state)) {
-    const model = modelFromEntry(row, provider);
-    if (model) addModel(catalog, model);
-  }
-  const current = asString(state.currentModelId) ?? asString(state.defaultModelId);
-  if (current) catalog.currentModelId = current;
-  const efforts = effortNames(state.reasoningEfforts);
-  if (efforts.length > 0 && catalog.efforts.length === 0) catalog.efforts = efforts;
-}
-
 /**
- * Models and reasoning efforts from initialize, session/new, or `x.ai/models/list`.
- * A `config` profile reads only config options: agy's `models.availableModels`
- * folds the effort into the id (`gemini-4-neon-high`) and would mix two id schemes.
+ * Models and reasoning efforts from initialize, session/new, or a config reply.
+ * Only config options are read: agy's `models.availableModels` folds the effort
+ * into the id (`gemini-4-neon-high`) and would mix two id schemes.
  */
-export function catalogFromAcp(payload: unknown, profile: Pick<AcpProfile, "id" | "modelSource">): AcpCatalog {
+export function catalogFromAcp(payload: unknown, profile: Pick<AcpProfile, "id">): AcpCatalog {
   const catalog = emptyCatalog();
   const root = asObject(payload);
   if (!root) return catalog;
@@ -809,30 +719,6 @@ export function catalogFromAcp(payload: unknown, profile: Pick<AcpProfile, "id" 
       const id = asString(row?.id);
       return id ? [{ id, label: asString(row?.name) ?? id }] : [];
     });
-  }
-  if (profile.modelSource === "config") return catalog;
-  const modelObject = asObject(root.models);
-  for (const row of modelRows(modelObject ?? root.models ?? root.availableModels ?? root.data)) {
-    const model = modelFromEntry(row, provider);
-    if (model) addModel(catalog, model);
-  }
-  const current =
-    asString(modelObject?.currentModelId) ?? asString(root.currentModelId) ?? asString(root.defaultModelId);
-  if (current) catalog.currentModelId = current;
-  const meta = asObject(root._meta);
-  if (meta) {
-    absorbModelState(asObject(meta.modelState), catalog, provider);
-    const sessionConfig = asObject(meta["x.ai/sessionConfig"]);
-    absorbFlatSessionConfig(sessionConfig?.options, catalog, provider);
-  }
-  absorbModelState(asObject(root.modelState), catalog, provider);
-  if (catalog.efforts.length === 0 && catalog.currentModelId) {
-    const currentModel = catalog.models.find((model) => model.id === catalog.currentModelId);
-    if (currentModel && currentModel.efforts.length > 0) catalog.efforts = [...currentModel.efforts];
-  }
-  if (catalog.currentModelId) {
-    const match = catalog.models.find((model) => model.id === catalog.currentModelId);
-    if (match) match.isDefault = true;
   }
   return catalog;
 }
@@ -961,100 +847,4 @@ export function historyMessages(history: HistoryState): Json[] {
   copy.tools = structuredClone(history.tools);
   commitTimeline(copy);
   return copy.messages;
-}
-
-export interface ScopedText {
-  ok: true;
-  content: string;
-}
-
-export interface ScopedError {
-  ok: false;
-  error: string;
-}
-
-/**
- * Absolute path that stays inside `root` after symlink resolution.
- * Relative paths and paths that escape the project are rejected.
- */
-export function resolveInsideProject(root: string, requested: string): string | null {
-  if (!requested || requested.includes("\0") || !isAbsolute(requested)) return null;
-  let rootReal: string;
-  try {
-    rootReal = realpathSync(resolve(root));
-  } catch {
-    return null;
-  }
-  const candidate = resolve(requested);
-  const missing: string[] = [];
-  let existing = candidate;
-  while (!existsSync(existing)) {
-    const parent = dirname(existing);
-    if (parent === existing) return null;
-    missing.push(existing.slice(parent.length).replace(/^[/\\]/, ""));
-    existing = parent;
-  }
-  let realExisting: string;
-  try {
-    realExisting = realpathSync(existing);
-  } catch {
-    return null;
-  }
-  const rebuilt = missing.reduceRight((dir, name) => resolve(dir, name), realExisting);
-  const fromRoot = relative(rootReal, rebuilt);
-  if (fromRoot.startsWith("..") || isAbsolute(fromRoot)) return null;
-  return rebuilt;
-}
-
-function sliceLines(content: string, line: number | undefined, limit: number | undefined): string {
-  if (line === undefined && limit === undefined) return content;
-  const lines = content.split("\n");
-  const start = Math.max(0, (line ?? 1) - 1);
-  const end = limit !== undefined ? start + Math.max(0, limit) : lines.length;
-  return lines.slice(start, end).join("\n");
-}
-
-export function readProjectFile(
-  root: string,
-  requested: string,
-  line?: number,
-  limit?: number
-): ScopedText | ScopedError {
-  const path = resolveInsideProject(root, requested);
-  if (!path) return { ok: false, error: "That path is outside this project." };
-  try {
-    if (!statSync(path).isFile()) return { ok: false, error: "That path is not a file." };
-    const content = readFileSync(path, "utf8");
-    return { ok: true, content: sliceLines(content, line, limit) };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "The file could not be read.";
-    return { ok: false, error: message };
-  }
-}
-
-export function writeProjectFile(root: string, requested: string, content: string): ScopedText | ScopedError {
-  const path = resolveInsideProject(root, requested);
-  if (!path) return { ok: false, error: "That path is outside this project." };
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, content, "utf8");
-    return { ok: true, content: "" };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "The file could not be written.";
-    return { ok: false, error: message };
-  }
-}
-
-/** Directory for `terminal/create`. Omitted cwd means the project root. */
-export function terminalWorkingDirectory(root: string, cwd: unknown): string | null {
-  const requested = typeof cwd === "string" && cwd.length > 0 ? cwd : resolve(root);
-  if (!isAbsolute(requested)) return null;
-  const path = resolveInsideProject(root, requested);
-  if (!path) return null;
-  try {
-    if (!statSync(path).isDirectory()) return null;
-  } catch {
-    return null;
-  }
-  return path;
 }

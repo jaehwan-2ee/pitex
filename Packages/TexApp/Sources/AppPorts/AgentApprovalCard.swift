@@ -119,7 +119,7 @@ public struct AgentPermissionMode: Equatable, Sendable {
         self.options = options
     }
 
-    /// Nil without a mode or with no options (pi, Codex): the picker hides.
+    /// Nil without a mode or with no options (pi): the picker hides.
     public init?(_ value: Any?) {
         guard let object = value as? [String: Any], let id = object["id"] as? String,
               let rows = object["options"] as? [[String: Any]] else { return nil }

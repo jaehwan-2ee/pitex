@@ -1,14 +1,12 @@
-// usage_update from Claude, ACP and Codex; agent_end outcome and error codes;
+// usage_update from Claude and ACP; agent_end outcome and error codes;
 // one assistant row per text segment. Run through test.ts.
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { errorCode, type AdapterHost } from "./adapter.ts";
+import { errorCode } from "./adapter.ts";
 import { closeTurn as acpCloseTurn, createStreamState as acpState, mapSessionUpdate } from "./acp-map.ts";
 import { claudeModelName, createClaudeStreamState, mapClaudeMessage, messagesFromState, replayClaudeMessages } from "./claude-map.ts";
-import { CodexAdapter } from "./codex-adapter.ts";
-import { createStreamState as codexState, mapNotification } from "./codex-map.ts";
 
 type Json = Record<string, unknown>;
 
@@ -178,37 +176,4 @@ test("ACP turn ends: cancelled is canceled, a refusal is failed with its code", 
   const network = acpCloseTurn(state, "refusal", "connect ECONNREFUSED 127.0.0.1").find((event) => event.type === "agent_end") as Json;
   assert.equal(network.code, "network");
   assert.equal((acpCloseTurn(state, "end_turn").find((event) => event.type === "agent_end") as Json).outcome, "completed");
-});
-
-test("codex token counts become usage_update and a failed turn carries its code", () => {
-  const events: Json[] = [];
-  const host: AdapterHost = { emit: (event) => events.push(event), respond: () => {} };
-  const adapter = new CodexAdapter() as unknown as { host: AdapterHost; onNotification(method: string, params: Json): void };
-  adapter.host = host;
-  adapter.onNotification("thread/tokenUsage/updated", {
-    tokenUsage: {
-      total: { totalTokens: 9000, inputTokens: 8000, cachedInputTokens: 100, outputTokens: 1000, reasoningOutputTokens: 300 },
-      last: { totalTokens: 4000, inputTokens: 3500, cachedInputTokens: 50, outputTokens: 500, reasoningOutputTokens: 120 },
-      modelContextWindow: 272_000,
-    },
-  });
-  const usage = events.find((event) => event.type === "usage_update") as Json;
-  assert.deepEqual(
-    [usage.inputTokens, usage.cachedInputTokens, usage.outputTokens, usage.thinkingTokens, usage.contextUsed, usage.contextMax],
-    [3500, 50, 500, 120, 4000, 272_000]
-  );
-
-  const state = codexState();
-  mapNotification("turn/started", { turn: { id: "t1" } }, state);
-  const failed = mapNotification(
-    "turn/completed",
-    { turn: { id: "t1", status: "failed", error: { message: "context exceeded", codexErrorInfo: "contextWindowExceeded" } } },
-    state
-  ).find((event) => event.type === "agent_end") as Json;
-  assert.deepEqual([failed.outcome, failed.code], ["failed", "context_full"]);
-  mapNotification("turn/started", { turn: { id: "t2" } }, state);
-  const stopped = mapNotification("turn/completed", { turn: { id: "t2", status: "interrupted" } }, state).find(
-    (event) => event.type === "agent_end"
-  ) as Json;
-  assert.equal(stopped.outcome, "canceled");
 });

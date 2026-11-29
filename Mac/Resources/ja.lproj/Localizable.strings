@@ -435,9 +435,7 @@
 "settings.ai.agent" = "Pitex Agent";
 "settings.ai.backend" = "アシスタントの実行方法";
 "settings.ai.backend_pi" = "pi（プロバイダのサインイン）";
-"settings.ai.backend_codex" = "Codex CLI（ご自身のログイン）";
 "settings.ai.backend_claude" = "Claude Code（ご自身のログイン）";
-"settings.ai.backend_grok" = "Grok CLI（ご自身のログイン）";
 "settings.ai.backend_agy" = "Antigravity CLI（ご自身のログイン）";
 "settings.ai.backend_note" = "pi は自身のプロバイダログインを使います。Claude Code は `claude` を、Antigravity CLI は `agy` をこのコンピュータで使います。Pitex はそれらの資格情報ファイルを読みません。Antigravity CLI はコマンドを実行する前に確認しますが、プロジェクト内のファイルは確認せずに編集します。";
 "settings.ai.backend_apple_fm" = "Apple Foundation Models（この Mac 上）";

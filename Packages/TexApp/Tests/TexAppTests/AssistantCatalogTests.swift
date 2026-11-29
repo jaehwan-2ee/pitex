@@ -67,6 +67,28 @@ final class AssistantCatalogTests: XCTestCase {
         ])
     }
 
+    func testPiListsCodexAndGrokModelsUnderThePiSlot() {
+        // Codex and Grok are pi providers (openai-codex, xai); no direct backend of their own.
+        let slots = [ready("pi", [
+            model("gpt-5.5-codex", "openai-codex", "GPT-5.5 Codex"),
+            model("grok-4", "xai", "Grok 4"),
+        ])]
+        let current = model("gpt-5.5-codex", "openai-codex", "GPT-5.5 Codex")
+        let built = AssistantCatalog.menu(facts: facts(slots, active: "pi", current: current), title: titles)
+        XCTAssertEqual(built.rows.map(\.label), [
+            "pi (provider sign-in) · GPT-5.5 Codex (gpt-5.5-codex) · openai-codex",
+            "pi (provider sign-in) · Grok 4 (grok-4) · xai",
+        ])
+        XCTAssertEqual(built.rows.map(\.id.backend), ["pi", "pi"])
+        XCTAssertEqual(built.selection?.backend, "pi")
+        let decided = AssistantCatalog.effect(
+            intent: .row(built.rows[1].id),
+            facts: facts(slots, active: "pi", current: current),
+            shownGeneration: built.generation
+        )
+        XCTAssertEqual(decided, .setModel(model("grok-4", "xai", "Grok 4")))
+    }
+
     func testUnavailableBackendIsOmitted() {
         let slots = [
             ready("pi", [model("sonnet", "anthropic", "Sonnet")]),

@@ -486,6 +486,35 @@ mod tests {
     }
 
     #[test]
+    fn pi_lists_codex_and_grok_models_under_the_pi_slot() {
+        // Codex and Grok are pi providers (openai-codex, xai); no direct backend of their own.
+        let slots = vec![ready(
+            "pi",
+            vec![
+                model("gpt-5.5-codex", "openai-codex", "GPT-5.5 Codex"),
+                model("grok-4", "xai", "Grok 4"),
+            ],
+        )];
+        let current = model("gpt-5.5-codex", "openai-codex", "GPT-5.5 Codex");
+        let built = menu(&facts(&slots, "pi", Some(current.clone())), titles);
+        assert_eq!(
+            built.rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+            [
+                "pi (provider sign-in) · GPT-5.5 Codex (gpt-5.5-codex) · openai-codex",
+                "pi (provider sign-in) · Grok 4 (grok-4) · xai",
+            ]
+        );
+        assert!(built.rows.iter().all(|row| row.id.backend == "pi"));
+        assert_eq!(built.selection.as_ref().map(|id| id.backend.as_str()), Some("pi"));
+        let picked = effect(
+            &SelectionIntent::Row(built.rows[1].id.clone()),
+            &facts(&slots, "pi", Some(current)),
+            built.generation,
+        );
+        assert!(matches!(picked, PickEffect::SetModel(ref model) if model.provider == "xai"));
+    }
+
+    #[test]
     fn unavailable_backend_is_omitted() {
         let slots = vec![
             ready("pi", vec![model("sonnet", "anthropic", "Sonnet")]),
