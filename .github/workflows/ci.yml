@@ -91,9 +91,11 @@ jobs:
 
   macos:
     name: macOS app and native editor checks
-    # Stays on a hosted runner: the rendered sidebar suite needs Vision OCR,
-    # which does not work in the macOS 27 virtual Mac the window job uses.
-    runs-on: macos-latest
+    # Same routing as the Golden Gate window job below: the macOS 27 virtual
+    # Mac on the owner's M4, or a hosted runner for fork pull requests. The
+    # rendered sidebar suite is the `macos-sidebar-ocr` job, because the
+    # Vision OCR it reads the screen with does not work in the virtual Mac.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -128,15 +130,6 @@ jobs:
           name: document-layout-${{ github.job }}
           path: /tmp/pitex-document-layout-current/
           if-no-files-found: warn
-      - name: Sidebar UI checks (English and Korean)
-        run: python3 Tools/check-sidebar-ui.py build/Build/Products/Release
-      - name: Sidebar UI screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sidebar-ui-screenshots
-          path: /tmp/pitex-sidebar-*.png
-          if-no-files-found: warn
       - name: Native editor regression checks
         run: swift test --package-path Packages/TexApp --build-system native
       # The whole package: the Ubuntu job cannot see Darwin-only Foundation
@@ -159,7 +152,8 @@ jobs:
         id: tex
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          brew install --cask basictex
+          # The virtual Mac has BasicTeX installed.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Native SyncTeX harness
         run: python3 Tools/check-macos-synctex.py build/Build/Products/Release
@@ -252,11 +246,35 @@ jobs:
         if: ${{ always() && steps.document_layout.outcome == 'failure' }}
         run: exit 1
 
+  macos-sidebar-ocr:
+    # Split from `macos` so that job can leave the hosted queue. Not a
+    # required check: it reports, and a long queue wait here blocks no merge.
+    name: macOS sidebar OCR checks (hosted)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release app
+        run: |
+          xcodebuild -project Mac/Pitex.xcodeproj -scheme Pitex \
+            -configuration Release -derivedDataPath build \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
+      - name: Sidebar UI checks (English and Korean)
+        run: python3 Tools/check-sidebar-ui.py build/Build/Products/Release
+      - name: Sidebar UI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidebar-ui-screenshots
+          path: /tmp/pitex-sidebar-*.png
+          if-no-files-found: warn
+
   macos-window-checks:
     name: Golden Gate window and SyncTeX checks
     # xcode-27 runs the macOS 27 ("Golden Gate") image — the OS where the
     # external-open regression was reported. Only the two window-focused
-    # native harnesses run here; macos-latest keeps the full suite.
+    # native harnesses run here; the `macos` job keeps the full suite.
     # These checks open real app windows, so for the same events as the macOS
     # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
     # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
@@ -310,7 +328,7 @@ jobs:
       - name: Native editor mutation regression checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: swift test --package-path Packages/TexApp --build-system native --filter EditorMacAdapterMutationTests
-      # Vision OCR is unavailable on Golden Gate; the macos job retains
+      # Vision OCR is unavailable on Golden Gate; the macos-sidebar-ocr job has
       # the full rendered/localization/tint suite. Measure actual layout here.
       - name: Sidebar native geometry checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
