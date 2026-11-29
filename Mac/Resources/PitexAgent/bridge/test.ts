@@ -19,7 +19,7 @@ import "./branch-test.ts";
 
 import { forceKillPlan, stopChild } from "./acp-adapter.ts";
 import { createAdapter } from "./adapter.ts";
-import { redactSecrets } from "./jsonrpc.ts";
+import { parseRecord, redactSecrets } from "./jsonrpc.ts";
 import {
   appendUserMessage,
   rememberSession,
@@ -27,6 +27,11 @@ import {
   writeSessionPrelude,
 } from "./session-index.ts";
 import "./claude-checks.ts";
+
+test("parseRecord skips non-object lines and redacts an object", () => {
+  for (const line of ["null", "[]", "7", '"text"', "not json", ""]) assert.equal(parseRecord(line), null, line);
+  assert.deepEqual(parseRecord('{"id":1,"result":{"apiKey":"k","ok":true}}'), { id: 1, result: { ok: true } });
+});
 
 test("session index maps a Pitex file to a CLI session and stays out of the history list", () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-index-"));

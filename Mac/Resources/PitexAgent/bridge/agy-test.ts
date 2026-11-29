@@ -395,6 +395,11 @@ test("findCli and cliLaunchSpec use AGY_PATH and the fixed acp arguments", () =>
     assert.equal(findCli(AGY, { AGY_PATH: binary, PATH: "", HOME: dir }), binary);
     assert.equal(findCli(AGY, { PATH: dir, HOME: dir }), binary);
     assert.equal(findCli(AGY, { AGY_PATH: join(dir, "missing"), PATH: "", HOME: dir }), null);
+    const exe = join(dir, "agy.exe");
+    writeFileSync(exe, "", { mode: 0o755 });
+    assert.equal(findCli(AGY, { PATH: dir, HOME: dir }, "win32"), exe);
+    assert.deepEqual(cliLaunchSpec(AGY, exe, "win32"), { command: exe, args: ["acp", "--sandbox", "--disable-telemetry"] });
+    assert.deepEqual(cliLaunchSpec(AGY, binary, "win32"), { command: binary, args: ["acp", "--sandbox", "--disable-telemetry"] });
     assert.deepEqual(cliLaunchSpec(AGY, binary, "linux"), { command: binary, args: ["acp", "--sandbox", "--disable-telemetry"] });
     const cmd = join(dir, "agy.cmd");
     writeFileSync(cmd, "@ECHO off\r\n");
