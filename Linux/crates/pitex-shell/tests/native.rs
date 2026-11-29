@@ -245,6 +245,19 @@ fn completion_provider_answers_the_popup() {
     let result = gtk4::glib::MainContext::default().block_on(provider.populate_future(&context));
     assert!(result.is_ok(), "populate_finish failed: {result:?}");
 
+    // Key and path characters end GtkSourceView's word; inside an open
+    // argument they must re-trigger so `\ref{sec:` keeps its popup.
+    let trigger = |text: &str, ch: char| {
+        let buffer = gtk4::TextBuffer::new(None);
+        buffer.set_text(text);
+        provider.is_trigger(&buffer.end_iter(), ch)
+    };
+    assert!(trigger("See \\ref{sec:", ':'));
+    assert!(trigger("\\input{chapters/", '/'));
+    assert!(trigger("\\ref{eq:a-", '-'));
+    assert!(!trigger("Ratio 3:", ':'), "prose never opens the popup");
+    assert!(!trigger("\\ref{a} and/", '/'), "a closed group is prose again");
+
     // A second interactive session (here after a first one, as after an
     // accepted proposal) must still present the popup: GtkSourceView hides
     // the rows on reset and GDK refuses a zero-width popup.

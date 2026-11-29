@@ -136,9 +136,20 @@ mod provider_imp {
         }
 
         /// Interactive triggers: `\` starts a command prefix, `{` enters a
-        /// group argument, `,` starts the next citation key.
-        fn is_trigger(&self, _iter: &gtk4::TextIter, ch: char) -> bool {
-            matches!(ch, '\\' | '{' | ',')
+        /// group argument, `,` starts the next citation key. Key and path
+        /// characters end GtkSourceView's word and would close the popup,
+        /// so inside a `{` group still open on this line they trigger too.
+        fn is_trigger(&self, iter: &gtk4::TextIter, ch: char) -> bool {
+            match ch {
+                '\\' | '{' | ',' => true,
+                ':' | '/' | '.' | '-' => {
+                    let mut line_start = iter.clone();
+                    line_start.set_line_offset(0);
+                    let line = line_start.text(iter);
+                    line.rfind('{').is_some_and(|open| !line[open..].contains('}'))
+                }
+                _ => false,
+            }
         }
 
         /// Only Return/Tab/Escape keep their defaults — every other key is
