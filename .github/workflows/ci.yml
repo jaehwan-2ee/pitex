@@ -385,6 +385,13 @@ jobs:
       - name: Routed Open asks before replacing a dirty workspace
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib routed_open_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Actions that hit a busy state are queued, not dropped
+        # GTK initialises once per process, so each window test runs alone.
+        run: |
+          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved; do
+            GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::state_borrow_tests::$test" -- --ignored --exact --nocapture
+          done
+        working-directory: Linux
       - name: Native GTK editing and PDF worker checks
         run: xvfb-run -a cargo test -p pitex-shell --test native -- --ignored
         working-directory: Linux
