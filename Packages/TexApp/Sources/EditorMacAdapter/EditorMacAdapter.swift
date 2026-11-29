@@ -330,7 +330,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
                 forName: name, object: nativeUndoManager, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !Self.sameText(self.desiredText, self.textView.string) else { return }
+                    guard let self, !Self.sameText(self.desiredText, (self.textView.string as NSString).nativeCopy()) else { return }
                     self.textDidChange(Notification(name: NSText.didChangeNotification, object: self.textView))
                 }
             })
@@ -477,9 +477,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         guard !isApplyingSessionSnapshot else { return }
         // The text view bridges an NSString; a native copy keeps equality
         // and hashing off the slow foreign path on every keystroke.
-        var text = textView.string
-        text.makeContiguousUTF8()
-        desiredText = text
+        desiredText = (textView.string as NSString).nativeCopy()
         inputVersion += 1
         scrollLineStarts = nil
         sessionTextView.findController?.contentDidChange()
@@ -635,7 +633,8 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         guard snapshot.revision >= committed.revision else { return }
         committed = snapshot
         desiredText = pending ?? snapshot.text
-        guard !Self.sameText(textView.string, desiredText) else { return }
+        var current = (textView.string as NSString).nativeCopy()
+        guard !Self.sameText(current, desiredText) else { return }
 
         scrollLineStarts = nil
         // The flag goes up before discarding the composition — a delegate
@@ -645,8 +644,9 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         if textView.hasMarkedText() {
             textView.inputContext?.discardMarkedText()
             textView.unmarkText()
+            current = (textView.string as NSString).nativeCopy()
         }
-        let (range, replacement) = Self.differingRange(from: textView.string, to: desiredText)
+        let (range, replacement) = Self.differingRange(from: current, to: desiredText)
         let selection = textView.selectedRange()
         sessionTextView.findController?.finder.noteClientStringWillChange()
         // A session-applied snapshot is not a user edit — registering it
@@ -669,29 +669,58 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Swift `==` is canonical equivalence, but the session saves and hashes
     /// bytes, so a normalization-only edit must still count as a change.
     static func sameText(_ a: String, _ b: String) -> Bool {
-        a.utf8.count == b.utf8.count && a.utf8.elementsEqual(b.utf8)
+        guard a.utf8.count == b.utf8.count else { return false }
+        let same = a.utf8.withContiguousStorageIfAvailable { x in
+            b.utf8.withContiguousStorageIfAvailable { y in
+                x.isEmpty || x.baseAddress == y.baseAddress || memcmp(x.baseAddress!, y.baseAddress!, x.count) == 0
+            }
+        }
+        return (same ?? nil) ?? a.utf8.elementsEqual(b.utf8)
     }
 
     /// Common-prefix/suffix shrink of a full-text replacement, in UTF-16
-    /// units (NSTextStorage coordinates); a surrogate pair is never split.
+    /// units (NSTextStorage coordinates); a scalar (so a surrogate pair) is
+    /// never split. Scans UTF-8 bytes in bulk: copying both texts to UTF-16
+    /// arrays cost about 5 ms per MB on every keystroke.
     static func differingRange(from old: String, to new: String) -> (range: NSRange, replacement: String) {
-        let oldUnits = Array(old.utf16)
-        let newUnits = Array(new.utf16)
+        let old = native(old), new = native(new)
+        return old.utf8.withContiguousStorageIfAvailable { a in
+            new.utf8.withContiguousStorageIfAvailable { b in
+                differingRange(old, a, b)
+            }
+        }!!
+    }
+
+    private static func native(_ text: String) -> String {
+        text.utf8.withContiguousStorageIfAvailable { _ in text } ?? (text as NSString).nativeCopy()
+    }
+
+    private static func differingRange(_ old: String, _ a: UnsafeBufferPointer<UInt8>,
+                                       _ b: UnsafeBufferPointer<UInt8>) -> (range: NSRange, replacement: String) {
+        func isContinuation(_ byte: UInt8) -> Bool { byte & 0xC0 == 0x80 }
+        let limit = min(a.count, b.count)
+        let chunk = 4096
         var prefix = 0
-        while prefix < oldUnits.count, prefix < newUnits.count,
-              oldUnits[prefix] == newUnits[prefix] { prefix += 1 }
-        if prefix > 0, prefix < oldUnits.count, UTF16.isLeadSurrogate(oldUnits[prefix - 1]) {
-            prefix -= 1
-        }
+        while prefix + chunk <= limit,
+              memcmp(a.baseAddress! + prefix, b.baseAddress! + prefix, chunk) == 0 { prefix += chunk }
+        while prefix < limit, a[prefix] == b[prefix] { prefix += 1 }
+        while prefix > 0, prefix < a.count, isContinuation(a[prefix]) { prefix -= 1 }
         var suffix = 0
-        while suffix < oldUnits.count - prefix, suffix < newUnits.count - prefix,
-              oldUnits[oldUnits.count - 1 - suffix] == newUnits[newUnits.count - 1 - suffix] { suffix += 1 }
-        if suffix > 0, suffix < oldUnits.count,
-           UTF16.isLeadSurrogate(oldUnits[oldUnits.count - suffix - 1]) {
-            suffix -= 1
+        let suffixLimit = limit - prefix
+        while suffix + chunk <= suffixLimit,
+              memcmp(a.baseAddress! + a.count - suffix - chunk, b.baseAddress! + b.count - suffix - chunk, chunk) == 0 {
+            suffix += chunk
         }
-        let range = NSRange(location: prefix, length: oldUnits.count - prefix - suffix)
-        return (range, String(decoding: newUnits[prefix ..< newUnits.count - suffix], as: UTF16.self))
+        while suffix < suffixLimit, a[a.count - 1 - suffix] == b[b.count - 1 - suffix] { suffix += 1 }
+        while suffix > 0, isContinuation(a[a.count - suffix]) { suffix -= 1 }
+        // Both ends sit on scalar boundaries of `old`; the bytes on either
+        // side of the change are shared, so their UTF-16 lengths are too.
+        let start = old.utf8.index(old.startIndex, offsetBy: prefix)
+        let end = old.utf8.index(old.endIndex, offsetBy: -suffix)
+        let location = old.utf16.distance(from: old.startIndex, to: start)
+        let length = old.utf16.distance(from: start, to: end)
+        let replacement = String(decoding: UnsafeBufferPointer(rebasing: b[prefix ..< b.count - suffix]), as: UTF8.self)
+        return (NSRange(location: location, length: length), replacement)
     }
 
     /// Maps a UTF-16 selection across a replaceCharacters edit: before the

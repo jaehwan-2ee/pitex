@@ -72,3 +72,17 @@ enum EditorText {
         return NSRange(location: lower, length: upper - lower)
     }
 }
+
+extension NSString {
+    /// A native UTF-8 copy of this string. `makeContiguousUTF8()` on a
+    /// bridged text-storage string transcodes one unit at a time (about
+    /// 18 ms per MB); one bulk UTF-16 copy and decode costs about 1 ms per MB.
+    public func nativeCopy() -> String {
+        let count = length
+        guard count > 0 else { return "" }
+        let units = UnsafeMutableBufferPointer<unichar>.allocate(capacity: count)
+        defer { units.deallocate() }
+        getCharacters(units.baseAddress!, range: NSRange(location: 0, length: count))
+        return String(decoding: units, as: UTF16.self)
+    }
+}
