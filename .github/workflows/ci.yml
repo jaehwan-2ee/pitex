@@ -85,11 +85,9 @@ jobs:
 
   macos:
     name: macOS app and native editor checks
-    # These checks open real app windows, so for the same events as the macOS
-    # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
-    # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
-    # runner's job hook waits until no other GUI session holds it.
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
+    # Stays on a hosted runner: the rendered sidebar suite needs Vision OCR,
+    # which does not work in the macOS 27 virtual Mac the window job uses.
+    runs-on: macos-latest
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -155,8 +153,7 @@ jobs:
         id: tex
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          # The virtual Mac has BasicTeX installed.
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
+          brew install --cask basictex
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Native SyncTeX harness
         run: python3 Tools/check-macos-synctex.py build/Build/Products/Release
@@ -254,7 +251,10 @@ jobs:
     # xcode-27 runs the macOS 27 ("Golden Gate") image — the OS where the
     # external-open regression was reported. Only the two window-focused
     # native harnesses run here; macos-latest keeps the full suite.
-    # Same routing as `macos`; the virtual Mac is macOS 27 as well.
+    # These checks open real app windows, so for the same events as the macOS
+    # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
+    # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
+    # runner's job hook waits until no other GUI session holds it.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'xcode-27' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
     timeout-minutes: 60
     steps:
