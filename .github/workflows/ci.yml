@@ -15,6 +15,31 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    # Lets the three macOS window jobs skip pull requests that cannot affect
+    # them; a skipped required job counts as passed. Runs where it does not
+    # wait in the hosted queue, as the macOS leg of `updates` does.
+    name: Changed paths
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.paths.outputs.mac }}
+    steps:
+      - id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Pushes and manual runs always run the window jobs.
+          mac=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            grep -qE '^(Mac|Packages|Tools)/|^\.github/workflows/ci\.yml$' <<<"$files" || mac=false
+          fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+
   updates:
     name: Update installers (${{ matrix.os }})
     strategy:
@@ -91,9 +116,14 @@ jobs:
 
   macos:
     name: macOS app and native editor checks
-    # Stays on a hosted runner: the rendered sidebar suite needs Vision OCR,
-    # which does not work in the macOS 27 virtual Mac the window job uses.
-    runs-on: macos-latest
+    # Same routing as the Golden Gate window job below: the macOS 27 virtual
+    # Mac on the owner's M4, or a hosted runner for fork pull requests. The
+    # rendered sidebar suite is the `macos-sidebar-ocr` job, because the
+    # Vision OCR it reads the screen with does not work in the virtual Mac.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
+    # Runs unless `changes` said no, so a failed `changes` cannot skip it.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -128,15 +158,6 @@ jobs:
           name: document-layout-${{ github.job }}
           path: /tmp/pitex-document-layout-current/
           if-no-files-found: warn
-      - name: Sidebar UI checks (English and Korean)
-        run: python3 Tools/check-sidebar-ui.py build/Build/Products/Release
-      - name: Sidebar UI screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sidebar-ui-screenshots
-          path: /tmp/pitex-sidebar-*.png
-          if-no-files-found: warn
       - name: Native editor regression checks
         run: swift test --package-path Packages/TexApp --build-system native
       # The whole package: the Ubuntu job cannot see Darwin-only Foundation
@@ -159,7 +180,8 @@ jobs:
         id: tex
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          brew install --cask basictex
+          # The virtual Mac has BasicTeX installed.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Native SyncTeX harness
         run: python3 Tools/check-macos-synctex.py build/Build/Products/Release
@@ -189,6 +211,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # sshd below needs root, and its host key goes into ~/.ssh/known_hosts.
+          # A runner without passwordless sudo for sshd skips this step.
+          if ! sudo -n -l /usr/sbin/sshd >/dev/null 2>&1; then
+            echo "::notice::Skipped: this runner cannot start sshd as root."
+            exit 0
+          fi
           preview_ssh_dir=$(mktemp -d "$RUNNER_TEMP/pitex-preview-ssh.XXXXXX")
           preview_sshd_pid=""
           trap 'if [ -n "$preview_sshd_pid" ]; then sudo kill "$preview_sshd_pid" || true; fi; hdiutil detach "$preview_ssh_dir/dmg" >/dev/null 2>&1 || true' EXIT
@@ -252,16 +280,46 @@ jobs:
         if: ${{ always() && steps.document_layout.outcome == 'failure' }}
         run: exit 1
 
+  macos-sidebar-ocr:
+    # Split from `macos` so that job can leave the hosted queue. Not a
+    # required check: it reports, and a long queue wait here blocks no merge.
+    name: macOS sidebar OCR checks (hosted)
+    runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release app
+        run: |
+          xcodebuild -project Mac/Pitex.xcodeproj -scheme Pitex \
+            -configuration Release -derivedDataPath build \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
+      - name: Sidebar UI checks (English and Korean)
+        run: python3 Tools/check-sidebar-ui.py build/Build/Products/Release
+      - name: Sidebar UI screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidebar-ui-screenshots
+          path: /tmp/pitex-sidebar-*.png
+          if-no-files-found: warn
+
   macos-window-checks:
     name: Golden Gate window and SyncTeX checks
     # xcode-27 runs the macOS 27 ("Golden Gate") image — the OS where the
     # external-open regression was reported. Only the two window-focused
-    # native harnesses run here; macos-latest keeps the full suite.
+    # native harnesses run here; the `macos` job keeps the full suite.
     # These checks open real app windows, so for the same events as the macOS
     # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
     # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
     # runner's job hook waits until no other GUI session holds it.
+    # There the `macos` job runs on the same macOS 27, so the steps both jobs
+    # share are hosted-only here: one guest cannot afford them twice per run.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'xcode-27' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -285,7 +343,7 @@ jobs:
       - name: Document layout native regression checks
         id: document_layout
         continue-on-error: true
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-document-layout.py build/Build/Products/Release
       - name: Document layout logs and screenshots
         if: always()
@@ -295,22 +353,22 @@ jobs:
           path: /tmp/pitex-document-layout-current/
           if-no-files-found: warn
       - name: Native completion checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         shell: bash
         run: |
           set -o pipefail
           python3 Tools/check-native-completion.py build/Build/Products/Release 2>&1 | tee /tmp/pitex-native-completion-golden.log
       - name: Native completion log
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         uses: actions/upload-artifact@v4
         with:
           name: native-completion-log-golden-gate
           path: /tmp/pitex-native-completion-golden.log
           if-no-files-found: error
       - name: Native editor mutation regression checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: swift test --package-path Packages/TexApp --build-system native --filter EditorMacAdapterMutationTests
-      # Vision OCR is unavailable on Golden Gate; the macos job retains
+      # Vision OCR is unavailable on Golden Gate; the macos-sidebar-ocr job has
       # the full rendered/localization/tint suite. Measure actual layout here.
       - name: Sidebar native geometry checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -327,24 +385,23 @@ jobs:
       # xdvipdfmx through it. The article-class fixture needs no tlmgr.
       - name: Install BasicTeX
         id: tex
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: |
-          # The virtual Mac has BasicTeX installed.
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
+          brew install --cask basictex
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Workspace navigation and detached preview checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-workspace-navigation.py build/Build/Products/Release
       - name: Find bar overlay checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-find-bar.py build/Build/Products/Release
       - name: Settings menu checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-settings-menu.py build/Build/Products/Release
       # The window-routing probe runs last so its result can't mask the
       # navigation/detached-preview evidence above.
       - name: External open routing checks
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-external-open.py build/Build/Products/Release
       - name: Require document layout acceptance
         if: ${{ always() && steps.document_layout.outcome == 'failure' }}
