@@ -151,113 +151,152 @@ struct AgentPanel: View {
     /// Header controls: model popup on the left; the attach-active-document
     /// toggle and clear-conversation button on the right — mirroring the
     /// reference panel's single control row.
+    /// The widest layout that fits the pane, so a narrow pane never scrolls sideways
+    /// (Claude's reasoning and mode pickers made one fixed row wider than the pane).
     private var controlRow: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "wand.and.stars")
-                .foregroundStyle(.secondary)
-
-            Picker(selection: modelBinding) {
-                if coordinator.catalogMenu.selection == nil || coordinator.catalogMenu.rows.isEmpty {
-                    Text("assistant.model_placeholder").tag(Optional<AssistantCatalog.RowID>.none)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                primaryControls
+                Spacer(minLength: 4)
+                secondaryControls(attachLabel: true)
+            }
+            HStack(spacing: 8) {
+                primaryControls
+                Spacer(minLength: 4)
+                secondaryControls(attachLabel: false)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "wand.and.stars")
+                        .foregroundStyle(.secondary)
+                    modelPicker
                 }
-                ForEach(catalogSections) { section in
-                    Section {
-                        ForEach(section.rows) { row in
-                            Text(verbatim: rowTitle(row, among: section.rows)).tag(Optional(row.id))
-                        }
-                    } header: {
-                        Text(verbatim: section.title)
+                HStack(spacing: 8) {
+                    sessionPickers
+                    Spacer(minLength: 4)
+                    secondaryControls(attachLabel: false)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var primaryControls: some View {
+        Image(systemName: "wand.and.stars")
+            .foregroundStyle(.secondary)
+        modelPicker
+        sessionPickers
+    }
+
+    private var modelPicker: some View {
+        Picker(selection: modelBinding) {
+            if coordinator.catalogMenu.selection == nil || coordinator.catalogMenu.rows.isEmpty {
+                Text("assistant.model_placeholder").tag(Optional<AssistantCatalog.RowID>.none)
+            }
+            ForEach(catalogSections) { section in
+                Section {
+                    ForEach(section.rows) { row in
+                        Text(verbatim: rowTitle(row, among: section.rows)).tag(Optional(row.id))
                     }
+                } header: {
+                    Text(verbatim: section.title)
+                }
+            }
+        } label: {
+            EmptyView()
+        }
+        .labelsHidden()
+        .frame(maxWidth: 320)
+        .disabled(!coordinator.catalogMenu.acceptsPicks)
+        .accessibilityIdentifier("pitex.assistantModel")
+    }
+
+    /// Reasoning level and permission mode, when the backend reports them.
+    @ViewBuilder
+    private var sessionPickers: some View {
+        if coordinator.connection == .ready, !coordinator.thinkingLevels.isEmpty {
+            Picker(selection: thinkingBinding) {
+                ForEach(coordinator.thinkingLevels, id: \.self) { level in
+                    Text(verbatim: level).tag(level)
                 }
             } label: {
                 EmptyView()
             }
             .labelsHidden()
-            .frame(maxWidth: 320)
-            .disabled(!coordinator.catalogMenu.acceptsPicks)
-            .accessibilityIdentifier("pitex.assistantModel")
+            .fixedSize()
+            .disabled(coordinator.thinkingLevels.count < 2 || coordinator.isUpdatingModelSettings)
+            .help(String(localized: "assistant.reasoning_help"))
+            .accessibilityIdentifier("pitex.assistantReasoning")
+        }
 
-            if coordinator.connection == .ready, !coordinator.thinkingLevels.isEmpty {
-                Picker(selection: thinkingBinding) {
-                    ForEach(coordinator.thinkingLevels, id: \.self) { level in
-                        Text(verbatim: level).tag(level)
-                    }
-                } label: {
-                    EmptyView()
+        // Ask before edits / Accept edits / Plan, when the backend reports modes.
+        if coordinator.connection == .ready, let mode = coordinator.permissionMode {
+            Picker(selection: Binding(get: { mode.id }, set: { coordinator.selectPermissionMode($0) })) {
+                ForEach(mode.options) { option in
+                    Text(verbatim: Self.modeTitle(option)).tag(option.id)
                 }
-                .labelsHidden()
-                .fixedSize()
-                .disabled(coordinator.thinkingLevels.count < 2 || coordinator.isUpdatingModelSettings)
-                .help(String(localized: "assistant.reasoning_help"))
-                .accessibilityIdentifier("pitex.assistantReasoning")
+            } label: {
+                EmptyView()
             }
+            .labelsHidden()
+            .fixedSize()
+            // Edits apply without asking: tint the picker so it stays noticed.
+            .padding(2)
+            .background(mode.autoAppliesEdits ? Color.orange.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .help(mode.autoAppliesEdits ? String(localized: "assistant.mode.edits_auto_help") : String(localized: "assistant.mode.help"))
+            .accessibilityLabel(Text("assistant.mode.help"))
+            .accessibilityIdentifier("pitex.assistantMode")
+        }
+    }
 
-            // Ask before edits / Accept edits / Plan, when the backend reports modes.
-            if coordinator.connection == .ready, let mode = coordinator.permissionMode {
-                Picker(selection: Binding(get: { mode.id }, set: { coordinator.selectPermissionMode($0) })) {
-                    ForEach(mode.options) { option in
-                        Text(verbatim: Self.modeTitle(option)).tag(option.id)
-                    }
-                } label: {
-                    EmptyView()
-                }
-                .labelsHidden()
-                .fixedSize()
-                // Edits apply without asking: tint the picker so it stays noticed.
-                .padding(2)
-                .background(mode.autoAppliesEdits ? Color.orange.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .help(mode.autoAppliesEdits ? String(localized: "assistant.mode.edits_auto_help") : String(localized: "assistant.mode.help"))
-                .accessibilityLabel(Text("assistant.mode.help"))
-                .accessibilityIdentifier("pitex.assistantMode")
-            }
-
-            Spacer(minLength: 4)
-
+    @ViewBuilder
+    private func secondaryControls(attachLabel: Bool) -> some View {
+        if attachLabel {
             Text("assistant.attach_document")
                 .font(.callout)
                 .lineLimit(1)
                 .fixedSize()
-            Toggle(isOn: $coordinator.attachActiveDocument) {
-                EmptyView()
-            }
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .help("Include the currently active document so the assistant can reference it.")
-            .accessibilityIdentifier("pitex.assistantContext")
+        }
+        Toggle(isOn: $coordinator.attachActiveDocument) {
+            Text("assistant.attach_document")
+        }
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .help("Include the currently active document so the assistant can reference it.")
+        .accessibilityIdentifier("pitex.assistantContext")
 
-            Button {
-                coordinator.newSession()
-            } label: {
-                Image(systemName: "trash")
-            }
-            .buttonStyle(.borderless)
-            .disabled(coordinator.connection != .ready)
-            .help(String(localized: "assistant.clear"))
-            .accessibilityIdentifier("pitex.agent.newSession")
+        Button {
+            coordinator.newSession()
+        } label: {
+            Image(systemName: "trash")
+        }
+        .buttonStyle(.borderless)
+        .disabled(coordinator.connection != .ready)
+        .help(String(localized: "assistant.clear"))
+        .accessibilityIdentifier("pitex.agent.newSession")
 
-            // Past conversations of this project; `/resume` opens it too.
-            Button {
-                coordinator.showSessionHistory()
-            } label: {
-                Image(systemName: "clock.arrow.circlepath")
-            }
-            .buttonStyle(.borderless)
-            // Open while the backend is down too: its rows can switch to another backend.
-            .disabled(coordinator.isRunning)
-            .help(String(localized: "assistant.history"))
-            .popover(isPresented: $coordinator.showingSessionHistory, arrowEdge: .bottom) {
-                AgentSessionHistoryList(coordinator: coordinator, settings: settings)
-            }
+        // Past conversations of this project; `/resume` opens it too.
+        Button {
+            coordinator.showSessionHistory()
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+        }
+        .buttonStyle(.borderless)
+        // Open while the backend is down too: its rows can switch to another backend.
+        .disabled(coordinator.isRunning)
+        .help(String(localized: "assistant.history"))
+        .popover(isPresented: $coordinator.showingSessionHistory, arrowEdge: .bottom) {
+            AgentSessionHistoryList(coordinator: coordinator, settings: settings)
+        }
 
-            if let usage = usageText {
-                Text(String(format: String(localized: "assistant.usage"), usage))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .accessibilityIdentifier("pitex.assistant.usage")
-            }
+        if let usage = usageText {
+            Text(String(format: String(localized: "assistant.usage"), usage))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .accessibilityIdentifier("pitex.assistant.usage")
         }
     }
 
