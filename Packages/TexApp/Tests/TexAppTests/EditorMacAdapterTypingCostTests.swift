@@ -88,10 +88,14 @@ final class EditorMacAdapterTypingCostTests: XCTestCase {
             }
         }
         var rng = SeededRNG(state: 0x7E57)
-        let pieces = ["a", "b", "\n", "한", "👩🏽‍💻", "e", "\u{301}", "é", "𝔸", "\\cmd", " ", "😀"]
+        var pieces = ["a", "b", "\n", "한", "👩🏽‍💻", "e", "\u{301}", "é", "𝔸", "\\cmd", " ", "😀"]
         func random(_ count: Int) -> String {
             (0..<count).map { _ in pieces[Int.random(in: 0..<pieces.count, using: &rng)] }.joined()
         }
+        // A piece over 4 KB, so the bulk memcmp chunks run at both ends.
+        let long = random(2000)
+        XCTAssertGreaterThan(long.utf8.count, 4096)
+        pieces.append(long)
         for round in 0..<4000 {
             let base = random(Int.random(in: 0...6, using: &rng))
             var edited = base
