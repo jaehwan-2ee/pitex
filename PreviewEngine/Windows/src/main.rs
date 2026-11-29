@@ -54,7 +54,10 @@ struct Config {
     root: PathBuf,
     main: PathBuf,
     out: PathBuf,
-    engine: OsString,
+    /// An explicit executable (`--engine`, `PITEX_PREVIEW_TEX_ENGINE`).
+    engine: Option<OsString>,
+    /// The build command's engine the app passes, as to the Unix helper.
+    program: Option<String>,
 }
 
 fn config() -> Result<Config, String> {
@@ -96,8 +99,36 @@ fn config() -> Result<Config, String> {
         root,
         main,
         out,
-        engine: engine.unwrap_or_else(|| "xelatex".into()),
+        engine,
+        program: std::env::var("PITEX_PREVIEW_PROGRAM")
+            .ok()
+            .filter(|p| p == "pdflatex" || p == "xelatex"),
     })
+}
+
+/// `% !TEX program = x` or `% !TEX TS-program = x` among the leading comment
+/// lines, as the Unix engine reads it.
+fn magic_program(source: &str) -> Option<String> {
+    for line in source.lines() {
+        let line = line.trim().to_ascii_lowercase();
+        if line.is_empty() {
+            continue;
+        }
+        let comment = line.strip_prefix('%')?;
+        let Some(rest) = comment.trim_start().strip_prefix("!tex") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("ts-").unwrap_or(rest);
+        let Some(value) = rest
+            .strip_prefix("program")
+            .and_then(|r| r.trim_start().strip_prefix('='))
+        else {
+            continue;
+        };
+        return value.split_whitespace().next().map(str::to_string);
+    }
+    None
 }
 
 /// Existing files resolve through symlinks; new buffers use a lexical path
@@ -132,7 +163,9 @@ enum Stamp {
 struct Running {
     tree: ProcessTree,
     generation: u64,
+    /// The TeX pass this run is, or precedes when it is the bibliography tool.
     pass: u8,
+    bibliography: bool,
     started: Instant,
     total_started: Instant,
 }
@@ -360,9 +393,85 @@ impl Session {
         fs::create_dir_all(&self.build)
     }
 
+    /// The executable for this generation; only the allowlisted names come
+    /// from the app or the document.
+    fn engine(&self) -> OsString {
+        if let Some(engine) = &self.cfg.engine {
+            return engine.clone();
+        }
+        let pdflatex = match &self.cfg.program {
+            Some(program) => program == "pdflatex",
+            None => {
+                let source = fs::read(self.work.join(&self.cfg.main)).unwrap_or_default();
+                magic_program(&String::from_utf8_lossy(&source)).as_deref() == Some("pdflatex")
+            }
+        };
+        if pdflatex { "pdflatex" } else { "xelatex" }.into()
+    }
+
+    /// `name` searches the source snapshot first, then the distribution
+    /// (trailing separator). No original source is overwritten, even if an
+    /// unsaved include is compiled.
+    fn search_path(&self, command: &mut Command, name: &str, from_build: bool) {
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        // Windows BibTeX reads the variable in the ANSI code page, so the
+        // tools in the build directory get the ASCII path to its sibling.
+        let source_search = if from_build {
+            format!("../{}", self.work.file_name().unwrap().to_string_lossy())
+        } else {
+            self.work.to_string_lossy().replace('\\', "/")
+        };
+        command.env(
+            name,
+            format!(
+                "{source_search}//{separator}{}{separator}",
+                std::env::var(name).unwrap_or_default()
+            ),
+        );
+    }
+
+    fn spawn(&mut self, mut command: Command, pass: u8, bibliography: bool, total_started: Instant) -> io::Result<()> {
+        self.running = Some(Running {
+            tree: ProcessTree::spawn(&mut command)?,
+            generation: self.generation,
+            pass,
+            bibliography,
+            started: Instant::now(),
+            total_started,
+        });
+        Ok(())
+    }
+
+    /// BibTeX for `\bibdata` (natbib, biblatex's bibtex backend), else Biber
+    /// for a biblatex control file, as the Unix engine converges citations.
+    fn bibliography_tool(&self) -> Option<&'static str> {
+        let aux = fs::read(self.artifact("aux")).unwrap_or_default();
+        if aux.windows(9).any(|w| w == b"\\bibdata{") {
+            Some("bibtex")
+        } else if self.artifact("bcf").is_file() {
+            Some("biber")
+        } else {
+            None
+        }
+    }
+
+    fn start_bibliography(&mut self, tool: &str, total_started: Instant) -> io::Result<()> {
+        let capture = File::create(self.build.join("bibliography-output.log"))?;
+        let mut command = Command::new(tool);
+        command
+            .current_dir(&self.build)
+            .arg(self.cfg.main.file_stem().unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(capture.try_clone()?))
+            .stderr(Stdio::from(capture));
+        self.search_path(&mut command, "BIBINPUTS", true);
+        self.search_path(&mut command, "BSTINPUTS", true);
+        self.spawn(command, 2, true, total_started)
+    }
+
     fn start_pass(&mut self, pass: u8, total_started: Instant) -> io::Result<()> {
         let capture = File::create(self.build.join("compiler-output.log"))?;
-        let mut command = Command::new(&self.cfg.engine);
+        let mut command = Command::new(self.engine());
         command
             .current_dir(&self.work)
             .arg("-interaction=nonstopmode")
@@ -376,26 +485,8 @@ impl Session {
             .stdin(Stdio::null())
             .stdout(Stdio::from(capture.try_clone()?))
             .stderr(Stdio::from(capture));
-        // Use the source snapshot first; distribution lookups retain their
-        // default path via the trailing separator. No original source is
-        // overwritten, even if an unsaved include is compiled.
-        let separator = if cfg!(windows) { ";" } else { ":" };
-        let source_search = self.work.to_string_lossy().replace('\\', "/");
-        command.env(
-            "TEXINPUTS",
-            format!(
-                "{source_search}//{separator}{}{separator}",
-                std::env::var("TEXINPUTS").unwrap_or_default()
-            ),
-        );
-        self.running = Some(Running {
-            tree: ProcessTree::spawn(&mut command)?,
-            generation: self.generation,
-            pass,
-            started: Instant::now(),
-            total_started,
-        });
-        Ok(())
+        self.search_path(&mut command, "TEXINPUTS", false);
+        self.spawn(command, pass, false, total_started)
     }
 
     fn artifact(&self, extension: &str) -> PathBuf {
@@ -436,7 +527,9 @@ impl Session {
             }
             if let Err(e) = self.start_pass(1, Instant::now()) {
                 if e.kind() == io::ErrorKind::NotFound {
-                    error("no_tex", format!("XeLaTeX is unavailable: {e}. Install TeX Live or MiKTeX and make xelatex available."));
+                    let engine = self.engine();
+                    let engine = engine.to_string_lossy();
+                    error("no_tex", format!("{engine} is unavailable: {e}. Install TeX Live or MiKTeX and make {engine} available."));
                 } else {
                     self.failed(self.generation, "io", e);
                 }
@@ -467,6 +560,14 @@ impl Session {
         match run.tree.child.try_wait() {
             Ok(Some(status)) => {
                 let run = self.running.take().unwrap();
+                if run.bibliography {
+                    // Its warnings and errors still leave TeX to report what
+                    // is missing; the database log lands in the .blg file.
+                    if let Err(e) = self.start_pass(run.pass, run.total_started) {
+                        self.failed(run.generation, "io", e);
+                    }
+                    return;
+                }
                 let log = self.log();
                 // Nonstop TeX can finish a valid document with recoverable
                 // errors (exit 1). Publish that PDF with error status, as the
@@ -478,6 +579,20 @@ impl Session {
                         .unwrap_or("Preview compiler stopped without producing a document");
                     self.failed(run.generation, "crashed", message);
                     return;
+                }
+                if run.pass == 1 {
+                    if let Some(tool) = self.bibliography_tool() {
+                        match self.start_bibliography(tool, run.total_started) {
+                            Ok(()) => return,
+                            // A distribution without the tool keeps `[?]`, as
+                            // its own build would; publish what TeX made.
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                self.failed(run.generation, "io", e);
+                                return;
+                            }
+                        }
+                    }
                 }
                 let rerun = status.success()
                     && run.pass < MAX_PASSES

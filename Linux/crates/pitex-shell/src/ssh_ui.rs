@@ -14,7 +14,7 @@ use remote_core::{
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::app_ui::{a11y, main_window, STATE};
+use crate::app_ui::{a11y, main_window, with_app_state_mut, STATE};
 use crate::l10n::{tr, tr1};
 
 /// Shared sheet chrome — the SwiftUI `SheetHeader` (title left, close
@@ -63,16 +63,6 @@ fn saved_connections() -> Vec<SshConnection> {
             .map(|st| st.borrow().store.ssh_connections())
             .unwrap_or_default()
     })
-}
-
-fn save_connections(connections: &[SshConnection]) {
-    STATE.with(|s| {
-        if let Some(st) = s.borrow().as_ref() {
-            if let Ok(mut st) = st.try_borrow_mut() {
-                st.store.set_ssh_connections(connections);
-            }
-        }
-    });
 }
 
 /// A `Rc<RefCell<Option<Rc<dyn Fn()>>>>` lets a rebuild closure run
@@ -446,10 +436,15 @@ pub fn present_add_connection(
                 };
                 SshConnection::from_config_host(&entry)
             };
-            let mut connections = saved_connections();
-            connections.push(connection.clone());
-            save_connections(&connections);
-            on_added(connection);
+            let on_added = on_added.clone();
+            with_app_state_mut(move |st| {
+                let mut connections = st.store.ssh_connections();
+                connections.push(connection.clone());
+                st.store.set_ssh_connections(&connections);
+                // on_added re-reads the devices through STATE, so it runs
+                // once this borrow ends.
+                glib::idle_add_local_once(move || on_added(connection));
+            });
             window.close();
         }
     });
@@ -1013,13 +1008,8 @@ pub fn present_open_via_ssh(lang: &'static str) {
             let Some(remote_root) = folder.borrow().clone() else { return };
             // `openRemote` — remember the device, prepare the mirror and
             // route it like any folder open.
-            STATE.with(|s| {
-                if let Some(st) = s.borrow().as_ref() {
-                    if let Ok(mut st) = st.try_borrow_mut() {
-                        st.store.set_last_ssh_connection(&connection.id);
-                    }
-                }
-            });
+            let id = connection.id.clone();
+            with_app_state_mut(move |st| st.store.set_last_ssh_connection(&id));
             window.close();
             match RemoteMirror::prepare(
                 RemoteProject::new(connection, remote_root),
@@ -1027,22 +1017,13 @@ pub fn present_open_via_ssh(lang: &'static str) {
             ) {
                 Ok(mirror) => {
                     let root = mirror.root();
-                    STATE.with(|s| {
-                        if let Some(st) = s.borrow().as_ref() {
-                            if let Ok(mut st) = st.try_borrow_mut() {
-                                st.open_routed(root);
-                            }
-                        }
-                    });
+                    with_app_state_mut(move |st| st.open_routed(root));
                 }
                 Err(error) => {
-                    STATE.with(|s| {
-                        if let Some(st) = s.borrow().as_ref() {
-                            if let Ok(mut st) = st.try_borrow_mut() {
-                                st.model.open_failed(error.to_string());
-                                st.refresh_phase();
-                            }
-                        }
+                    let message = error.to_string();
+                    with_app_state_mut(move |st| {
+                        st.model.open_failed(message);
+                        st.refresh_phase();
                     });
                 }
             }

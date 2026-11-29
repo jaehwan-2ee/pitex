@@ -295,12 +295,7 @@ pub fn build(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'static str) 
     a11y(&close, "pitex.git.diff.close", "command.close");
     {
         let state = state.clone();
-        close.connect_clicked(move |_| {
-            let Ok(mut s) = state.try_borrow_mut() else {
-                return;
-            };
-            s.git_close_diff();
-        });
+        close.connect_clicked(move |_| crate::app_ui::with_state_mut(&state, |s| s.git_close_diff()));
     }
     header.append(&close);
     container.append(&header);
