@@ -194,14 +194,14 @@ fn is_executable(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// Login-shell PATH probes by (home, environment). An interactive shell
-/// sources rc files and can take seconds, so each input probes once until
-/// discovery misses a tool.
+/// Successful login-shell PATH probes by (home, environment). An interactive
+/// shell sources rc files and can take seconds, so each input probes once
+/// until discovery misses a tool. A failed or timed-out probe is not stored.
 #[cfg(unix)]
 static LOGIN_SHELL_PATHS: Mutex<LoginShellPaths> = Mutex::new(std::collections::BTreeMap::new());
 #[cfg(unix)]
 type LoginShellPaths =
-    std::collections::BTreeMap<(PathBuf, std::collections::BTreeMap<String, String>), Option<String>>;
+    std::collections::BTreeMap<(PathBuf, std::collections::BTreeMap<String, String>), String>;
 
 /// `PiToolchain` — an app launched from a desktop session misses the PATH
 /// entries shell startup files and version managers add. Discover once per
@@ -369,12 +369,11 @@ impl PiToolchain {
                 .cloned()
                 .unwrap_or_else(|| "/bin/bash".into());
             // The lock is held across the probe so concurrent discovers share one shell.
-            let probed = LOGIN_SHELL_PATHS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(probe_key.clone())
-                .or_insert_with(|| {
-                    run_probe(
+            let mut cache = LOGIN_SHELL_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            let probed = match cache.get(&probe_key) {
+                Some(path) => Some(path.clone()),
+                None => {
+                    let path = run_probe(
                         &shell,
                         &[
                             "-ilc".into(),
@@ -390,9 +389,14 @@ impl PiToolchain {
                             .next()
                             .and_then(|s| s.lines().next())
                             .map(|s| s.to_string())
-                    })
-                })
-                .clone();
+                    });
+                    if let Some(path) = &path {
+                        cache.insert(probe_key.clone(), path.clone());
+                    }
+                    path
+                }
+            };
+            drop(cache);
             if let Some(path) = probed {
                 let mut shell_paths: Vec<String> =
                     std::env::split_paths(std::ffi::OsStr::new(&path))
@@ -5569,14 +5573,14 @@ pub mod pi_installer {
     // Windows port exercises the same functions through its own PATH/PATHEXT
     // branches at build time.
     #[cfg(all(test, unix))]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
 
         /// `PI_CODING_AGENT_DIR` is process-global: serialize tests that
-        /// mutate it so parallel tests can't observe a transient value.
-        fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        /// mutate or depend on it so they can't observe a transient value.
+        pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
             static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
             LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
         }
@@ -6048,7 +6052,10 @@ mod toolchain_tests {
 
     #[test]
     fn discover_reuses_login_shell_path_until_a_tool_is_missing() {
+        let _env = pi_installer::tests::env_lock();
         let home = home("probe-once");
+        // Keep a real pinned Node or app-local pi out of the "no runtime" steps.
+        std::env::set_var("PI_CODING_AGENT_DIR", home.join("pi"));
         let counter = home.join("probes");
         let shell_only = home.join("shell-only/bin");
         std::fs::create_dir_all(&shell_only).unwrap();
@@ -6085,6 +6092,29 @@ mod toolchain_tests {
         env.insert("OTHER".into(), "1".into());
         PiToolchain::discover(env, &home, &[]);
         assert_eq!(probes(), 4, "different inputs must probe again");
+        std::env::remove_var("PI_CODING_AGENT_DIR");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn discover_retries_a_failed_login_shell_probe_even_when_tools_are_found() {
+        let home = home("probe-failed");
+        let counter = home.join("probes");
+        let shell = home.join("failing-shell");
+        executable(&shell, "#!/bin/sh\necho x >> \"$COUNTER\"\nexit 1\n");
+        executable(&home.join(".bun/bin/bun"), "#!/bin/sh\n");
+        let pi = home.join("pi");
+        executable(&pi, "#!/bin/sh\n");
+        let mut env = environment("/nonexistent");
+        env.insert("SHELL".into(), shell.to_string_lossy().into_owned());
+        env.insert("COUNTER".into(), counter.to_string_lossy().into_owned());
+        env.insert("PI_AGENT_PATH".into(), pi.to_string_lossy().into_owned());
+
+        for _ in 0..2 {
+            assert!(PiToolchain::discover(env.clone(), &home, &[]).bun.is_some());
+        }
+        let probes = std::fs::read_to_string(&counter).unwrap_or_default().lines().count();
+        assert_eq!(probes, 2, "a failed probe must not pin a PATH without rc-added entries");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -287,6 +287,15 @@ import BuildCore
         _ = await PiToolchain.discover(environment: probeEnvironment, home: probeHome, systemDirectories: [])
         precondition(probes() == 4, "Different inputs must probe again: \(probes())")
         print("PASS login-shell PATH probed once per input until a tool is missing"); fflush(nil)
+        try script(probeHome.appendingPathComponent("failing-shell"), "#!/bin/sh\necho x >> \"$COUNTER\"\nexit 1\n")
+        probeEnvironment["SHELL"] = probeHome.appendingPathComponent("failing-shell").path
+        probeEnvironment["PATH"] = shellOnly.path
+        for _ in 0..<2 {
+            let found = await PiToolchain.discover(environment: probeEnvironment, home: probeHome, systemDirectories: [])
+            precondition(found.bun != nil, "The failed-probe fixture must still find Bun")
+        }
+        precondition(probes() == 6, "A failed probe must be retried even when tools are found: \(probes())")
+        print("PASS a failed login-shell probe is retried"); fflush(nil)
         var selected: PiToolchain?
         if mode == "bun" {
             for layout in ["opt/homebrew/bin", "usr/local/bin", ".bun/bin", ".npm-global/bin"] {

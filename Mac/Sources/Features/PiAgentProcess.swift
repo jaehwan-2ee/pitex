@@ -52,9 +52,10 @@ enum AgentBridge {
     }
 }
 
-/// Login-shell PATH probes by home and environment. An interactive shell
-/// sources rc files and can take seconds, so each input probes once until
-/// discovery misses a tool. Concurrent callers share one in-flight probe.
+/// Successful login-shell PATH probes by home and environment. An interactive
+/// shell sources rc files and can take seconds, so each input probes once
+/// until discovery misses a tool. Concurrent callers share one in-flight
+/// probe; a failed or timed-out one is not kept.
 private actor LoginShellPATH {
     static let shared = LoginShellPATH()
     private var probes: [[String: String]: Task<String?, Never>] = [:]
@@ -63,7 +64,9 @@ private actor LoginShellPATH {
         if let running = probes[key] { return await running.value }
         let task = Task { await probe() }
         probes[key] = task
-        return await task.value
+        let path = await task.value
+        if path == nil, probes[key] == task { probes[key] = nil }
+        return path
     }
 
     func forget(_ key: [String: String]) { probes[key] = nil }
