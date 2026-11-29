@@ -442,7 +442,7 @@ struct ProjectSidebarView: View {
             // Debounce typing; a newer query cancels this task.
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
-            workspace.projectSearchNote = nil
+            if workspace.projectSearchNote != nil { workspace.projectSearchNote = nil }
             await workspace.searchProject(searchOptions)
         }
         // The previewed replacement must be the one applied.

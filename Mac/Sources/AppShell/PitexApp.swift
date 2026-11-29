@@ -3016,11 +3016,13 @@ final class WorkspaceModel: ObservableObject {
     /// the debounced search landing after Replace All does not cancel it.
     func searchProject(_ options: SearchOptions) async {
         projectSearchRequest = options
-        if options != projectSearchOptions { projectReplacePreview = nil }
+        // Write only changes: each publish re-renders the workspace, which
+        // can close an open completion popup.
+        if options != projectSearchOptions, projectReplacePreview != nil { projectReplacePreview = nil }
         guard !options.query.isEmpty else {
-            projectSearchOptions = nil
-            projectSearchResults = []
-            projectSearchInvalid = false
+            if projectSearchOptions != nil { projectSearchOptions = nil }
+            if !projectSearchResults.isEmpty { projectSearchResults = [] }
+            if projectSearchInvalid { projectSearchInvalid = false }
             return
         }
         let result = await scanProject(options)
