@@ -333,7 +333,7 @@ fn save_before_publication_keeps_synctex(gate: &Path) {
     let session = fx.model.registered_sessions.iter().find(|s| s.path().raw_value() == "main.tex").unwrap();
     let snap = session.snapshot();
     assert_eq!(snap.save_state, DocumentSaveState::Clean, "the save landed first");
-    let expected = std::collections::HashMap::from([(main, snap.content_hash.raw_value)]);
+    let expected = std::collections::HashMap::from([(main, snap.content_hash().raw_value)]);
     assert_eq!(
         fx.model.embedded.bound_snapshot.as_ref(),
         Some(&expected),

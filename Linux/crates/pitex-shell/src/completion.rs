@@ -92,18 +92,13 @@ mod provider_imp {
 
     impl TexCompletionProvider {
         /// Shared context detection → candidates. `context.bounds()` end is
-        /// the caret; the detector only scans backwards, so the text before
-        /// it is all that is needed (and all that is copied).
+        /// the caret.
         fn candidates_for(
             &self,
             context: &sourceview5::CompletionContext,
         ) -> Option<Vec<LanguageCompletion>> {
             let (_begin, end) = context.bounds()?;
-            let buffer = context.buffer()?;
-            let start = buffer.start_iter();
-            let before = buffer.text(&start, &end, true);
-            let caret_utf16 = before.encode_utf16().count();
-            let ctx = CompletionContextDetector::context(&before, caret_utf16)?;
+            let (ctx, _) = super::context_before(&end)?;
             let candidates = self.candidates.borrow();
             let items = candidates.as_ref()?(&ctx);
             if items.is_empty() {
@@ -204,15 +199,8 @@ mod provider_imp {
             let Some((mut begin, mut end)) = context.bounds() else { return };
             let Some(buffer) = context.buffer() else { return };
             let Some(proposal) = proposal.downcast_ref::<TexProposal>() else { return };
-            let start = buffer.start_iter();
-            let before = buffer.text(&start, &end, true);
-            let caret_utf16 = before.encode_utf16().count();
-            if let Some(ctx) = CompletionContextDetector::context(&before, caret_utf16) {
-                let char_offset = gtk_editor_adapter::utf16_offset_to_char_offset(
-                    &before,
-                    ctx.prefix_utf16_offset,
-                );
-                begin = buffer.iter_at_offset(char_offset as i32);
+            if let Some((_, prefix_start)) = super::context_before(&end) {
+                begin = buffer.iter_at_offset(prefix_start);
             }
             let text = proposal.text();
             buffer.begin_user_action();
@@ -245,6 +233,20 @@ mod provider_imp {
     }
 }
 
+/// The detector only scans backwards from the caret, so only a window of
+/// text before it is copied out of the buffer, not the whole prefix.
+/// Returns the context and the buffer char offset where its prefix starts.
+/// shortcut: a context reaching back more than 4096 chars (a huge `\cite{`
+/// key list) is not detected; widen the window if that is ever reported.
+fn context_before(caret: &gtk4::TextIter) -> Option<(CompletionContext, i32)> {
+    let buffer = caret.buffer();
+    let start = buffer.iter_at_offset((caret.offset() - 4096).max(0));
+    let before = buffer.text(&start, caret, true);
+    let ctx = CompletionContextDetector::context(&before, before.encode_utf16().count())?;
+    let prefix = gtk_editor_adapter::utf16_offset_to_char_offset(&before, ctx.prefix_utf16_offset);
+    Some((ctx, start.offset() + prefix as i32))
+}
+
 glib::wrapper! {
     pub struct TexCompletionProvider(ObjectSubclass<provider_imp::TexCompletionProvider>)
         @implements sourceview5::CompletionProvider;
@@ -258,5 +260,37 @@ impl TexCompletionProvider {
         *obj.imp().candidates.borrow_mut() = Some(candidates);
         *obj.imp().title.borrow_mut() = title.to_string();
         obj
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GTK display; run alone"]
+    fn context_is_found_from_a_window_before_the_caret() {
+        gtk4::init().unwrap();
+        let buffer = gtk4::TextBuffer::new(None);
+        for (text, prefix_start) in [
+            (format!("{}\\cite{{ab", "x".repeat(10_000)), 10_006),
+            (format!("{}😀 \\cite{{ab", "x".repeat(10_000)), 10_008),
+            ("\\sec".to_string(), 0),
+        ] {
+            buffer.set_text(&text);
+            let (ctx, start) = context_before(&buffer.end_iter()).unwrap();
+            assert_eq!(start, prefix_start);
+            let prefix: String = text.chars().skip(start as usize).collect();
+            assert_eq!(ctx.prefix, prefix);
+        }
+        // Typing with the popup open must not copy everything before the caret.
+        buffer.set_text(&format!("{}\\sec", "x".repeat(8 << 20)));
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            assert!(context_before(&buffer.end_iter()).is_some());
+        }
+        let elapsed = started.elapsed();
+        eprintln!("context_before at 8 MB caret: {:.1} us/call", elapsed.as_secs_f64() * 1e6 / 200.0);
+        assert!(elapsed < std::time::Duration::from_millis(400), "200 lookups took {elapsed:?}");
     }
 }

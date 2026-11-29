@@ -603,7 +603,7 @@ impl SessionWrites {
         };
         // Recorded before the rename so the watcher event it causes is
         // recognized; restored if the disk never received these bytes.
-        let previous_own = self.own().insert(session.path().clone(), snapshot.content_hash);
+        let previous_own = self.own().insert(session.path().clone(), snapshot.content_hash());
         let restore_own = || {
             let mut own = self.own();
             match previous_own {
@@ -614,7 +614,7 @@ impl SessionWrites {
         match AtomicDocumentStore::new().save(&snapshot.text, url, Some(baseline)) {
             DocumentSaveOutcome::Saved(document) => {
                 let resolving = if resolving { snapshot.conflict } else { None };
-                match session.commit_written_save(document.hash, snapshot.revision, resolving) {
+                match session.commit_written_save(&document, snapshot.revision, resolving) {
                     Ok(_) => SaveResult::Saved,
                     Err(e) => SaveResult::CommitFailed(e.to_string()),
                 }
@@ -1369,7 +1369,7 @@ pub struct WorkspaceModel {
     /// `(path, content hash)` of the committed text the last live note
     /// recorded. Save/snapshot republishes carry the same hash — only a
     /// real text change may queue a live build.
-    live_edit_signature: Option<(NormalizedRelativePath, DiskContentHash)>,
+    live_edit_signature: Option<(NormalizedRelativePath, u64)>,
     /// `(resolved build source, command)` captured when the pending edit
     /// was noted — a target or command change before the timer fires
     /// re-arms the edit against the new context instead of building the
@@ -4440,7 +4440,7 @@ impl WorkspaceModel {
 
     /// A committed-session change arrived via `syncSnapshotFromSession`.
     /// Only a real text change counts: saves and snapshot republishes
-    /// carry the same `(path, content hash)` and must not re-arm the
+    /// carry the same `(path, text revision)` and must not re-arm the
     /// debounce — that is what stops an own-save → live-compile loop.
     pub fn note_source_edit(&mut self, store: &SettingsStore) -> Vec<LiveRequest> {
         // Borrow the snapshot's identity fields only — cloning the whole
@@ -4460,7 +4460,7 @@ impl WorkspaceModel {
         {
             return Vec::new();
         }
-        let signature = (snapshot.path.clone(), snapshot.content_hash);
+        let signature = (snapshot.path.clone(), snapshot.text_revision);
         if self.live_edit_signature.as_ref() == Some(&signature) {
             return Vec::new();
         }
@@ -4583,7 +4583,7 @@ impl WorkspaceModel {
                 let snap = session.snapshot();
                 (
                     root.join(snap.path.raw_value()),
-                    snap.content_hash.raw_value,
+                    snap.content_hash().raw_value,
                     snap.text,
                     snap.save_state != DocumentSaveState::Clean,
                 )
