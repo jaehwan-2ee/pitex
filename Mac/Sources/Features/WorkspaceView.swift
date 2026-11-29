@@ -445,6 +445,7 @@ struct WorkspaceView: View {
                 foldingEnabled: settingsStore.codeFolding,
                 tabWidth: Int(settingsStore.settings.editor.tabWidth),
                 wrapsLines: settingsStore.settings.editor.wrapsLines,
+                spellCheckEnabled: settingsStore.spellCheck,
                 completion: workspace.completion,
                 onSyncRequest: { line, column in
                     Task { await workspace.syncForward(line: line, column: column) }

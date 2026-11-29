@@ -5,13 +5,15 @@
 #   bash Windows/build.sh [output-name]
 #
 # Requires: mingw-w64-ucrt-x86_64-{gcc,rust,pkgconf,gtk4,libadwaita,
-# gtksourceview5,poppler,librsvg,adwaita-icon-theme,hicolor-icon-theme}
+# gtksourceview5,poppler,librsvg,adwaita-icon-theme,hicolor-icon-theme,
+# enchant,hunspell-en}
 #
 # Layout (everything resolves relative to the DLLs — no env, no installer):
 #   dist/pitex/bin/pitex.exe + *.dll
 #   dist/pitex/etc/fonts/fonts.conf      minimal, points at Windows fonts
 #   dist/pitex/share/icons/{Adwaita,hicolor}
 #   dist/pitex/lib/{gdk-pixbuf-2.0,gtk-4.0}  dynamic modules, if present
+#   dist/pitex/lib/enchant-2/enchant_hunspell.dll + share/hunspell/en_US.*
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,6 +87,13 @@ for module_dir in \
         cp "$PREFIX/$module_dir"/*.dll "$DIST/$module_dir/" 2>/dev/null || true
     fi
 done
+# Spell checking: pitex loads libenchant-2-2.dll at runtime. The relocatable
+# Enchant finds its providers in lib/enchant-2 and GLib's data dirs give
+# Hunspell share/hunspell, both under the bundle prefix.
+cp "$PREFIX/bin/libenchant-2-2.dll" "$BIN/"
+mkdir -p "$DIST/lib/enchant-2" "$DIST/share/hunspell"
+cp "$PREFIX/lib/enchant-2/enchant_hunspell.dll" "$DIST/lib/enchant-2/"
+cp "$PREFIX/share/hunspell/en_US.aff" "$PREFIX/share/hunspell/en_US.dic" "$DIST/share/hunspell/"
 
 # Seed the dependency closure with executables and dynamically loaded
 # modules, then include the dependencies of every newly copied DLL.
@@ -133,6 +142,9 @@ fi
 NOTICES="$DIST/share/doc/$PITEX_BUNDLE"
 mkdir -p "$NOTICES/equation-preview/mathjax" "$NOTICES/equation-preview/mathjax-tex-font"
 cp "$HERE/../LICENSE" "$NOTICES/LICENSE"
+cp "$PREFIX/share/licenses/hunspell-en/Copyright_en_US" "$NOTICES/hunspell-en_US-COPYRIGHT"
+cp "$PREFIX/share/licenses/enchant/COPYING.LIB" "$NOTICES/enchant-COPYING.LIB"
+cp "$PREFIX/share/licenses/hunspell/COPYING.LESSER" "$NOTICES/hunspell-COPYING.LESSER"
 cp "$HERE/../PreviewEngine/Windows/README.md" "$NOTICES/editing-preview.md"
 cp "$HERE/../PreviewEngine/Windows/THIRD-PARTY-NOTICES.txt" "$NOTICES/editing-preview-THIRD-PARTY-NOTICES.txt"
 cp "$HERE/../PreviewEngine/licenses/Rust-MIT.txt" \

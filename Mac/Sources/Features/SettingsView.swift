@@ -115,6 +115,24 @@ final class SettingsStore: ObservableObject {
     @Published var minimap: Bool {
         didSet { UserDefaults.standard.set(minimap, forKey: "pitex.pref.editor.minimap") }
     }
+    @Published var spellCheck: Bool {
+        didSet { UserDefaults.standard.set(spellCheck, forKey: "pitex.pref.editor.spellCheck") }
+    }
+    /// A spell-checker language code, or "" to identify the language automatically.
+    @Published var spellCheckLanguage: String {
+        didSet {
+            UserDefaults.standard.set(spellCheckLanguage, forKey: "pitex.pref.editor.spellCheckLanguage")
+            Self.applySpellCheckLanguage(spellCheckLanguage)
+        }
+    }
+
+    /// NSSpellChecker's language is app-wide, so it follows the setting here
+    /// rather than per text view.
+    static func applySpellCheckLanguage(_ language: String) {
+        let checker = NSSpellChecker.shared
+        checker.automaticallyIdentifiesLanguages = language.isEmpty
+        if !language.isEmpty { _ = checker.setLanguage(language) }
+    }
     @Published var inverseSyncHighlight: Bool {
         didSet { UserDefaults.standard.set(inverseSyncHighlight, forKey: "pitex.pref.synctex.inverseHighlight") }
     }
@@ -273,6 +291,8 @@ final class SettingsStore: ObservableObject {
         restoreSession = false
         codeFolding = true
         minimap = true
+        spellCheck = true
+        spellCheckLanguage = ""
         inverseSyncHighlight = false
         forwardSyncHighlight = false
         autoSave = false
@@ -329,6 +349,9 @@ final class SettingsStore: ObservableObject {
         restoreSession = defaults.object(forKey: "pitex.pref.editor.restoreSession") as? Bool ?? false
         codeFolding = defaults.object(forKey: "pitex.pref.editor.codeFolding") as? Bool ?? true
         minimap = defaults.object(forKey: "pitex.pref.editor.minimap") as? Bool ?? true
+        spellCheck = defaults.object(forKey: "pitex.pref.editor.spellCheck") as? Bool ?? true
+        spellCheckLanguage = defaults.string(forKey: "pitex.pref.editor.spellCheckLanguage") ?? ""
+        Self.applySpellCheckLanguage(spellCheckLanguage)
         inverseSyncHighlight = defaults.bool(forKey: "pitex.pref.synctex.inverseHighlight")
         forwardSyncHighlight = defaults.bool(forKey: "pitex.pref.synctex.forwardHighlight")
         autoSave = defaults.object(forKey: "pitex.pref.editor.autoSave") as? Bool ?? false
@@ -751,6 +774,14 @@ struct SettingsView: View {
                 Toggle("settings.editor.confirm_overwrite", isOn: $store.confirmOverwrite)
                 Toggle("settings.editor.autocomplete", isOn: completesDelimitersBinding)
                 Toggle("settings.editor.folding", isOn: $store.codeFolding)
+                Toggle("settings.editor.spellcheck", isOn: $store.spellCheck)
+                Picker("settings.editor.spellcheck_language", selection: $store.spellCheckLanguage) {
+                    Text("settings.editor.spellcheck_automatic").tag("")
+                    ForEach(spellCheckLanguages, id: \.self) { code in
+                        Text(Locale.current.localizedString(forIdentifier: code) ?? code).tag(code)
+                    }
+                }
+                .disabled(!store.spellCheck)
                 Toggle("settings.editor.minimap", isOn: $store.minimap)
             }
             Section("settings.editor.session") {
@@ -1400,6 +1431,13 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+
+    /// The stored code stays selectable when its dictionary is gone, like Linux.
+    private var spellCheckLanguages: [String] {
+        let available = NSSpellChecker.shared.availableLanguages
+        let stored = store.spellCheckLanguage
+        return stored.isEmpty || available.contains(stored) ? available : available + [stored]
     }
 
     private var completesDelimitersBinding: Binding<Bool> {

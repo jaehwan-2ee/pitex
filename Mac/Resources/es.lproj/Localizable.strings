@@ -404,6 +404,10 @@
 "settings.editor.confirm_overwrite" = "Confirmar antes de sobrescribir cambios externos";
 "settings.editor.autocomplete" = "Autocompletado";
 "settings.editor.folding" = "Plegado de código";
+"settings.editor.spellcheck" = "Revisar ortografía";
+"settings.editor.spellcheck_language" = "Idioma de ortografía";
+"settings.editor.spellcheck_automatic" = "Automático";
+"settings.editor.spellcheck_unavailable" = "No disponible: no se encontró un diccionario de Enchant para este idioma";
 "settings.editor.minimap" = "Minimapa";
 "settings.editor.session" = "Sesión";
 "settings.editor.restore" = "Reabrir el último proyecto al iniciar";

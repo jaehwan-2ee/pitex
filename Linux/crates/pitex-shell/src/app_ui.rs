@@ -1119,6 +1119,9 @@ impl AppState {
             DeterministicTeXLexer::tokenize(&snapshot.text, dialect)
         };
         if let Some(fold) = &self.fold { fold.recompute_with_tokens(&snapshot.text, &tokens); }
+        let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !tokens.is_empty())
+            .then(|| self.store.spell_check_language());
+        crate::spell::underline(editor.buffer().upcast_ref(), &snapshot.text, &tokens, spell_language.as_deref());
         let decorations = tokens
             .into_iter()
             .map(|t| editor_feature::EditorDecoration {

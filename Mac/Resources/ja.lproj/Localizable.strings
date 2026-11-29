@@ -404,6 +404,10 @@
 "settings.editor.confirm_overwrite" = "外部の変更を上書きする前に確認";
 "settings.editor.autocomplete" = "自動補完";
 "settings.editor.folding" = "コード折りたたみ";
+"settings.editor.spellcheck" = "スペルチェック";
+"settings.editor.spellcheck_language" = "スペルチェックの言語";
+"settings.editor.spellcheck_automatic" = "自動";
+"settings.editor.spellcheck_unavailable" = "利用できません：この言語の Enchant 辞書が見つかりません";
 "settings.editor.minimap" = "ミニマップ";
 "settings.editor.session" = "セッション";
 "settings.editor.restore" = "起動時に前回のプロジェクトを開く";

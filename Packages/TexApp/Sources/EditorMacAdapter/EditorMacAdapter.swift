@@ -284,6 +284,10 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// popup closed — the data source stays outside this adapter.
     public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [String])?)?
 
+    /// Whether a misspelling mark may cover this UTF-16 range. Nil allows
+    /// every mark; the app limits marks to TeX prose through it.
+    public var spellingAllowed: (@MainActor (NSRange) -> Bool)?
+
     private let session: any DocumentSessionPort
     private let sessionTextView: SessionTextView
     private var committed: DocumentSnapshot
@@ -471,6 +475,21 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
                          replacementString: String?) -> Bool {
         sessionTextView.findController?.finder.noteClientStringWillChange()
         return true
+    }
+
+    /// Turns continuous spell checking on or off. AppKit marks nothing on
+    /// enable until the next edit, so enabling checks the whole text now.
+    public func setSpellChecking(_ enabled: Bool) {
+        guard textView.isContinuousSpellCheckingEnabled != enabled else { return }
+        textView.isContinuousSpellCheckingEnabled = enabled
+        guard enabled else { return }
+        let whole = NSRange(location: 0, length: (textView.string as NSString).length)
+        textView.checkText(in: whole, types: NSTextCheckingResult.CheckingType.spelling.rawValue, options: [:])
+    }
+
+    public func textView(_ textView: NSTextView, shouldSetSpellingState value: Int,
+                         range affectedCharRange: NSRange) -> Int {
+        return spellingAllowed?(affectedCharRange) == false ? 0 : value
     }
 
     public func textDidChange(_ notification: Notification) {

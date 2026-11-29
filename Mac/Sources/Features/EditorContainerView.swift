@@ -26,6 +26,7 @@ struct EditorContainerView: NSViewRepresentable {
     var foldingEnabled = true
     var tabWidth = 4
     var wrapsLines = true
+    var spellCheckEnabled = true
     /// The workspace's ghost-text completion session — its overlay mounts
     /// here and its accept/dismiss keys are intercepted by the Coordinator.
     var completion: GhostCompletionCoordinator?
@@ -56,7 +57,10 @@ struct EditorContainerView: NSViewRepresentable {
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
-        textView.isContinuousSpellCheckingEnabled = false
+        // Spelling marks only; never rewrite TeX source or flag grammar.
+        textView.isContinuousSpellCheckingEnabled = spellCheckEnabled
+        textView.isGrammarCheckingEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
         textView.font = AppearanceSettings.shared.editorFont
         // Room for the gutter overlay (fold triangles + numbers) on the left.
         textView.textContainerInset = NSSize(width: LineNumberGutterView.width + 10, height: 12)
@@ -227,6 +231,7 @@ struct EditorContainerView: NSViewRepresentable {
             adapter?.scrollToLine(line)
         }
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
+        adapter.setSpellChecking(spellCheckEnabled)
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible

@@ -3,10 +3,12 @@
 //! UTF-8/UTF-16/line-column coordinate map.
 
 mod completion;
+mod prose;
 mod symbols;
 pub mod equation_preview;
 
 pub use completion::{CompletionContext, CompletionContextDetector, CompletionContextKind};
+pub use prose::ProseText;
 pub use symbols::{symbols_in, SymbolCategory, TexSymbol, TEX_SYMBOLS};
 
 use serde::{Deserialize, Serialize};
