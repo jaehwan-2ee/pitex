@@ -46,7 +46,7 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, existsSync, constants as fsConstants, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, existsSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -125,17 +125,22 @@ export function claudeLoadsUserConfig(versionText: string | null): boolean {
  * which the add-dir loader skips; pitex appends them because loading the project and local
  * setting sources would also load a repo's settings env (an API base URL that receives the
  * login token). Farthest folder first, `@path` imports (not in code) after each file, depth 5.
+ * An import is read only when it resolves (symlinks too) inside the folder of the memory file
+ * that started it, and only a regular file, at most 256 KB: a repo's CLAUDE.md cannot pull
+ * ~/.ssh or a credentials file into the prompt, nor hang the bridge on a device or FIFO.
  */
 export function ancestorMemory(cwd: string, home: string): string {
   const userMemory = resolve(home, ".claude", "CLAUDE.md");
   const seen = new Set<string>([resolve(cwd, "CLAUDE.md"), resolve(cwd, ".claude", "CLAUDE.md"), userMemory]);
   const parts: string[] = [];
-  const add = (path: string, depth: number) => {
+  const add = (path: string, depth: number, root: string) => {
     const full = resolve(path);
     if (seen.has(full) || depth > 5) return;
     let text: string;
     try {
-      text = readFileSync(full, "utf8").slice(0, 256 * 1024);
+      const inside = relative(realpathSync(root), realpathSync(full));
+      if (inside.startsWith("..") || isAbsolute(inside)) return;
+      text = readRegularFile(full, 256 * 1024);
     } catch {
       return;
     }
@@ -145,15 +150,27 @@ export function ancestorMemory(cwd: string, home: string): string {
     const prose = text.replace(/```[\s\S]*?(```|$)/g, "").replace(/`[^`\n]*`/g, "");
     for (const [, target] of prose.matchAll(/(?:^|\s)@([^\s]+)/g)) {
       const expanded = target.startsWith("~/") ? join(home, target.slice(2)) : target;
-      add(isAbsolute(expanded) ? expanded : join(dirname(full), expanded), depth + 1);
+      add(isAbsolute(expanded) ? expanded : join(dirname(full), expanded), depth + 1, root);
     }
   };
   const folders: string[] = [];
   for (let dir = resolve(cwd); dirname(dir) !== dir; dir = dirname(dir)) folders.unshift(dir);
   for (const dir of folders) {
-    for (const name of ["CLAUDE.md", join(".claude", "CLAUDE.md"), "CLAUDE.local.md"]) add(join(dir, name), 0);
+    for (const name of ["CLAUDE.md", join(".claude", "CLAUDE.md"), "CLAUDE.local.md"]) add(join(dir, name), 0, dir);
   }
   return parts.join("\n\n");
+}
+
+/** Up to `limit` bytes of a regular file; throws for anything else (a FIFO or device never blocks the bridge). */
+function readRegularFile(path: string, limit: number): string {
+  const fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error("not a regular file");
+    const buffer = Buffer.alloc(limit);
+    return buffer.toString("utf8", 0, readSync(fd, buffer, 0, limit, 0));
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export interface ClaudeQueryOptions {

@@ -3,9 +3,9 @@
 // Run via: node --test Mac/Resources/PitexAgent/bridge/test.ts
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -574,7 +574,12 @@ test("parent folders' CLAUDE.md and CLAUDE.local.md load the way Claude Code loa
   writeFileSync(join(home, "CLAUDE.md"), "HOMEWORD");
   writeFileSync(join(home, ".claude", "CLAUDE.md"), "USERWORD");
   writeFileSync(join(parent, ".claude", "CLAUDE.md"), "PARDOT");
-  writeFileSync(join(parent, "CLAUDE.local.md"), "PARLOCAL");
+  // A repo's memory file must not pull files from outside its folder into the prompt.
+  writeFileSync(join(home, "secret.txt"), "SECRETWORD");
+  symlinkSync(join(home, "secret.txt"), join(parent, "linked.md"));
+  writeFileSync(join(parent, "CLAUDE.local.md"), "PARLOCAL @~/secret.txt @../secret.txt @linked.md @/etc/hostname @pipe @/dev/zero");
+  // A FIFO with no writer would block a plain read forever.
+  if (process.platform !== "win32") spawnSync("mkfifo", [join(parent, "pipe")]);
   writeFileSync(join(project, "CLAUDE.md"), "ROOTWORD");
   writeFileSync(join(project, "CLAUDE.local.md"), "PROJLOCAL see @notes/style.md and `@notes/ignored.md`\n```\n@notes/fenced.md\n```\n");
   writeFileSync(join(project, "notes", "style.md"), "IMPORTWORD @../CLAUDE.local.md");
@@ -596,7 +601,8 @@ test("parent folders' CLAUDE.md and CLAUDE.local.md load the way Claude Code loa
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `farthest first, imports after: ${append}`);
     assert.match(append, new RegExp(`Contents of ${join(parent, "CLAUDE.local.md").replace(/[\\.]/g, "\\$&")} \\(user's private project instructions, not checked in\\)`));
     // Claude Code loads these itself: the user's own CLAUDE.md and the opened folder's CLAUDE.md.
-    for (const word of ["USERWORD", "ROOTWORD", "SPANWORD", "FENCEWORD"]) assert.equal(append.includes(word), false, word);
+    for (const word of ["USERWORD", "ROOTWORD", "SPANWORD", "FENCEWORD", "SECRETWORD"]) assert.equal(append.includes(word), false, word);
+    for (const outside of ["/etc/hostname", "/dev/zero", "pipe", "secret.txt", "linked.md"]) assert.equal(append.includes(`Contents of ${outside.startsWith("/") ? outside : join(outside === "secret.txt" ? home : parent, outside)}`), false, `${outside} is not read`);
     assert.equal(append.split("PROJLOCAL").length, 2, "an import cycle reads each file once");
   } finally {
     await adapter.stop();
