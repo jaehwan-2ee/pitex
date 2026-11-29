@@ -28,7 +28,8 @@ terminal-core = { path = "../terminal-core" }
 # surface — only used by the non-VTE embedded terminal.
 pangocairo = "0.19"
 remote-core = { path = "../remote-core" }
-gtk4.workspace = true
+# v4_6: Texture::from_bytes and save_to_png_bytes for agent images; Ubuntu 22.04 ships GTK 4.6.
+gtk4 = { workspace = true, features = ["v4_6"] }
 libadwaita.workspace = true
 sourceview5.workspace = true
 

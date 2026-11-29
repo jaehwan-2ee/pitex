@@ -1523,8 +1523,6 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
         });
         entry.add_controller(keys);
     }
-    // shortcut: paste and drop of images need GTK 4.6+ bindings; Ubuntu 22.04 builds attach images with the button only.
-    #[cfg(feature = "modern-gtk")]
     {
         // A pasted image becomes a chip; text pastes as usual.
         let state = state.clone();
@@ -1544,7 +1542,6 @@ fn build_assistant_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::
             });
         });
     }
-    #[cfg(feature = "modern-gtk")]
     {
         // Dropped image files become chips; other files go in as paths.
         let drop = gtk4::DropTarget::new(gtk4::gdk::FileList::static_type(), gtk4::gdk::DragAction::COPY);
