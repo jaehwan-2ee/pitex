@@ -134,7 +134,7 @@ jobs:
         id: build
         run: |
           xcodebuild -project Mac/Pitex.xcodeproj -scheme Pitex \
-            -configuration Release -derivedDataPath build -jobs 4 \
+            -configuration Release -derivedDataPath build \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
       - uses: actions/setup-node@v4
@@ -159,12 +159,12 @@ jobs:
           path: /tmp/pitex-document-layout-current/
           if-no-files-found: warn
       - name: Native editor regression checks
-        run: swift test --package-path Packages/TexApp --build-system native --jobs 4
+        run: swift test --package-path Packages/TexApp --build-system native
       # The whole package: the Ubuntu job cannot see Darwin-only Foundation
       # behavior such as /private-prefixed enumeration of /var and /tmp.
       - name: TexCore, Git and subprocess regression checks
         run: |
-          swift test --package-path Packages/TexCore --build-system native --jobs 4
+          swift test --package-path Packages/TexCore --build-system native
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin check-git-performance --
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin check-ime-completion --
       - name: Native highlighting checks
@@ -335,7 +335,7 @@ jobs:
         id: build
         run: |
           xcodebuild -project Mac/Pitex.xcodeproj -scheme Pitex \
-            -configuration Release -derivedDataPath build -jobs 4 \
+            -configuration Release -derivedDataPath build \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
       # Keep the older checks running if this new regression fails; the
