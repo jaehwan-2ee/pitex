@@ -14,7 +14,6 @@ let package = Package(
         .library(name: "LanguageCore", targets: ["LanguageCore"]),
         .library(name: "BuildCore", targets: ["BuildCore"]),
         .library(name: "SyncTeXCore", targets: ["SyncTeXCore"]),
-        .library(name: "AICore", targets: ["AICore"]),
         .library(name: "GitCore", targets: ["GitCore"]),
         .library(name: "RemoteCore", targets: ["RemoteCore"])
     ],
@@ -34,10 +33,6 @@ let package = Package(
             name: "SyncTeXCore",
             dependencies: ["TexDomain", "ProjectCore"]
         ),
-        .target(
-            name: "AICore",
-            dependencies: ["TexDomain", "DocumentSessionCore"]
-        ),
         .target(name: "GitCore"),
         .target(name: "RemoteCore", dependencies: ["BuildCore", "TexDomain"]),
         .testTarget(
@@ -49,7 +44,6 @@ let package = Package(
                 "LanguageCore",
                 "BuildCore",
                 "SyncTeXCore",
-                "AICore",
                 "GitCore",
                 "RemoteCore"
             ]

@@ -7,5 +7,4 @@ rust-version.workspace = true
 serde.workspace = true
 document-session-core = { path = "../document-session-core" }
 language-core = { path = "../language-core" }
-ai-core = { path = "../ai-core" }
 app-ports = { path = "../app-ports" }

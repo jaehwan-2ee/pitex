@@ -16,7 +16,8 @@ It has a text editor, PDF preview, project builds, and a Pi AI assistant.
 ### Pi AI assistant
 
 Use the Pi assistant to work on project files in the bottom console.
-Review each proposed edit before you accept or reject it.
+The assistant edits project files directly, and Pitex reloads the files it changes.
+With Claude Code in **Ask before edits** mode, you approve each file change after you see its diff.
 Pitex includes eight skills for citations, scientific writing, submission checks, and TeX tasks.
 
 [Assistant guide and included skills](Docs/features/pi-ai-assistant/README.md)

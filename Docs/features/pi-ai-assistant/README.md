@@ -7,9 +7,12 @@ Pitex manages a Pi **1.0.2** runtime.
 Pitex updates an older runtime when the application starts.
 Select **Settings → AI → Agent update** to install the latest stable Pi version.
 The assistant shows streamed text, thinking and tool-call rows, a model selector, and document attachments.
-The assistant can edit project files.
-Each proposed edit applies to a specified file revision.
-You can accept or reject the edit.
+The assistant edits project files directly.
+Pitex saves open files before each message, so the assistant reads what the editor shows.
+Pitex reloads the files that the assistant changes.
+If a file that you edited after that save changes on disk, Pitex marks it as a conflict when **Confirm before overwriting external changes** is on.
+Pi and Antigravity CLI change files without asking first.
+Claude Code in **Ask before edits** mode shows each file change as a diff, and you approve or deny it.
 
 The assistant includes these eight skills:
 

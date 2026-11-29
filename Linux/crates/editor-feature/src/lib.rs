@@ -3,7 +3,6 @@
 pub mod fold;
 pub mod equation_preview;
 
-use ai_core::{EditProposalState, NativeUndoTransactionDescriptor, RevisionBoundEditApplication};
 use app_ports::{DocumentMutation, DocumentTextRange};
 use language_core::{LanguageTokenKind, SourceRange};
 use serde::{Deserialize, Serialize};
@@ -15,7 +14,6 @@ pub enum EditorFeatureError {
     SelectionOutsideDocument,
     StaleDecorationRevision { expected: u64, received: u64 },
     StaleMutationRevision { expected: u64, received: u64 },
-    InvalidAITransaction,
 }
 impl fmt::Display for EditorFeatureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -217,64 +215,10 @@ impl EditorMutationIntent {
     }
 }
 
-/// An explicit user intent emitted only after a revision-bound AI proposal was
-/// accepted and applied.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EditorAIApplyIntent {
-    pub proposal_id: String,
-    pub base_revision: u64,
-    pub replacement_text: String,
-    pub undo_transaction: NativeUndoTransactionDescriptor,
-}
-impl EditorAIApplyIntent {
-    pub fn new(
-        application: &RevisionBoundEditApplication,
-    ) -> Result<Self, EditorFeatureError> {
-        let proposal = &application.transaction.proposal;
-        let applied_ok = matches!(
-            &application.transaction.state,
-            EditProposalState::Applied { id } if *id == proposal.proposal_id
-        );
-        if !applied_ok
-            || proposal.proposal_id != application.undo_transaction.proposal_id
-            || proposal.base_revision != application.undo_transaction.base_revision
-        {
-            return Err(EditorFeatureError::InvalidAITransaction);
-        }
-        Ok(Self {
-            proposal_id: proposal.proposal_id.clone(),
-            base_revision: proposal.base_revision,
-            replacement_text: application.replacement_text.clone(),
-            undo_transaction: application.undo_transaction.clone(),
-        })
-    }
-
-    pub fn checked(
-        &self,
-        presentation: &EditorPresentationSnapshot,
-    ) -> Result<EditorMutationIntent, EditorFeatureError> {
-        if self.base_revision != presentation.document_revision {
-            return Err(EditorFeatureError::StaleMutationRevision {
-                expected: presentation.document_revision,
-                received: self.base_revision,
-            });
-        }
-        Ok(EditorMutationIntent {
-            base_revision: self.base_revision,
-            range: EditorTextRange::new(0, presentation.utf16_length)?,
-            replacement: self.replacement_text.clone(),
-            undo_policy: EditorUndoPolicy::Register {
-                action_name: self.undo_transaction.action_name.clone(),
-            },
-        })
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EditorUserIntent {
     Mutate(EditorMutationIntent),
-    ApplyAI(EditorAIApplyIntent),
     SetSelection(EditorSelection),
     SetMarkedText(Option<MarkedTextPresentation>),
     Undo,

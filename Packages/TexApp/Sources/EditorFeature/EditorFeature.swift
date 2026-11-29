@@ -1,4 +1,3 @@
-import AICore
 import AppPorts
 import DocumentSessionCore
 import LanguageCore
@@ -8,7 +7,6 @@ public enum EditorFeatureError: Error, Equatable, Sendable {
     case selectionOutsideDocument
     case staleDecorationRevision(expected: UInt64, received: UInt64)
     case staleMutationRevision(expected: UInt64, received: UInt64)
-    case invalidAITransaction
 }
 
 public struct EditorTextRange: Hashable, Codable, Sendable {
@@ -154,53 +152,8 @@ public struct EditorMutationIntent: Hashable, Codable, Sendable {
     }
 }
 
-/// An explicit user intent emitted only after a revision-bound AI proposal was accepted and applied.
-public struct EditorAIApplyIntent: Hashable, Codable, Sendable {
-    public let proposalID: String
-    public let baseRevision: UInt64
-    public let replacementText: String
-    public let undoTransaction: NativeUndoTransactionDescriptor
-
-    public init(application: RevisionBoundEditApplication) throws {
-        guard case let .applied(appliedProposalID) =
-                application.transaction.state,
-              appliedProposalID == application.transaction.proposal.proposalID,
-              application.transaction.proposal.proposalID
-                == application.undoTransaction.proposalID,
-              application.transaction.proposal.baseRevision
-                == application.undoTransaction.baseRevision else {
-            throw EditorFeatureError.invalidAITransaction
-        }
-        self.proposalID = application.transaction.proposal.proposalID
-        self.baseRevision = application.transaction.proposal.baseRevision
-        self.replacementText = application.replacementText
-        self.undoTransaction = application.undoTransaction
-    }
-
-    public func checked(
-        for presentation: EditorPresentationSnapshot
-    ) throws -> EditorMutationIntent {
-        guard baseRevision == presentation.documentRevision else {
-            throw EditorFeatureError.staleMutationRevision(
-                expected: presentation.documentRevision,
-                received: baseRevision
-            )
-        }
-        return EditorMutationIntent(
-            baseRevision: baseRevision,
-            range: try EditorTextRange(
-                location: 0,
-                length: presentation.utf16Length
-            ),
-            replacement: replacementText,
-            undoPolicy: .register(actionName: undoTransaction.actionName)
-        )
-    }
-}
-
 public enum EditorUserIntent: Hashable, Codable, Sendable {
     case mutate(EditorMutationIntent)
-    case applyAI(EditorAIApplyIntent)
     case setSelection(EditorSelection)
     case setMarkedText(MarkedTextPresentation?)
     case undo

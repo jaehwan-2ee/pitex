@@ -49,7 +49,6 @@
 		100000000000000000000045 /* SSHViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000044 /* SSHViews.swift */; };
 		1000000000000000000000E1 /* EmbeddedPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2000000000000000000000E1 /* EmbeddedPreview.swift */; };
 		100000000000000000000019 /* SyncTeXCore in Frameworks */ = {isa = PBXBuildFile; productRef = 30000000000000000000000D /* SyncTeXCore */; };
-		10000000000000000000001A /* AICore in Frameworks */ = {isa = PBXBuildFile; productRef = 30000000000000000000000E /* AICore */; };
 		10000000000000000000001B /* EditorFeature in Frameworks */ = {isa = PBXBuildFile; productRef = 30000000000000000000000F /* EditorFeature */; };
 		10000000000000000000001C /* ProjectFeature in Frameworks */ = {isa = PBXBuildFile; productRef = 300000000000000000000010 /* ProjectFeature */; };
 		10000000000000000000001D /* PDFFeature in Frameworks */ = {isa = PBXBuildFile; productRef = 300000000000000000000011 /* PDFFeature */; };
@@ -126,7 +125,6 @@
 				100000000000000000000017 /* LanguageCore in Frameworks */,
 				100000000000000000000018 /* BuildCore in Frameworks */,
 				100000000000000000000019 /* SyncTeXCore in Frameworks */,
-				10000000000000000000001A /* AICore in Frameworks */,
 				100000000000000000000029 /* GitCore in Frameworks */,
 				100000000000000000000043 /* RemoteCore in Frameworks */,
 			);
@@ -255,7 +253,6 @@
 				30000000000000000000000B /* LanguageCore */,
 				30000000000000000000000C /* BuildCore */,
 				30000000000000000000000D /* SyncTeXCore */,
-				30000000000000000000000E /* AICore */,
 				30000000000000000000000F /* EditorFeature */,
 				300000000000000000000010 /* ProjectFeature */,
 				300000000000000000000011 /* PDFFeature */,
@@ -520,11 +517,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 800000000000000000000001 /* XCLocalSwiftPackageReference "../../Packages/TexCore" */;
 			productName = SyncTeXCore;
-		};
-		30000000000000000000000E /* AICore */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 800000000000000000000001 /* XCLocalSwiftPackageReference "../../Packages/TexCore" */;
-			productName = AICore;
 		};
 		30000000000000000000000F /* EditorFeature */ = {
 			isa = XCSwiftPackageProductDependency;
