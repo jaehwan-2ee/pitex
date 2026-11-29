@@ -9460,14 +9460,6 @@ struct ProjectSearchState {
     note: Option<String>,
 }
 
-fn with_state(f: impl FnOnce(&mut AppState)) {
-    if let Some(state) = STATE.with(|s| s.borrow().clone()) {
-        if let Ok(mut st) = state.try_borrow_mut() {
-            f(&mut st);
-        }
-    }
-}
-
 fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     page.set_margin_start(8);
@@ -9486,14 +9478,14 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     );
     for toggle in &toggles {
         options.append(toggle);
-        toggle.connect_toggled(|_| with_state(|st| st.new_project_search()));
+        toggle.connect_toggled(|_| with_app_state_mut(move |st| st.new_project_search()));
     }
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     options.append(&spacer);
     let replace_all = gtk4::Button::with_label(&tr(lang, "search.project.replace_all"));
     a11y(&replace_all, "pitex.sidebar.search.replaceAll", "search.project.replace_all");
-    replace_all.connect_clicked(|_| with_state(|st| st.request_replace_preview()));
+    replace_all.connect_clicked(|_| with_app_state_mut(move |st| st.request_replace_preview()));
     options.append(&replace_all);
     let status = gtk4::Label::new(None);
     status.set_xalign(0.0);
@@ -9505,11 +9497,11 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     confirm.set_halign(gtk4::Align::End);
     confirm.set_visible(false);
     let cancel = gtk4::Button::with_label(&tr(lang, "search.project.cancel"));
-    cancel.connect_clicked(|_| with_state(|st| st.cancel_replace_preview()));
+    cancel.connect_clicked(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
     let apply = gtk4::Button::with_label(&tr(lang, "editor.replace"));
     apply.add_css_class("suggested-action");
     a11y(&apply, "pitex.sidebar.search.confirm", "editor.replace");
-    apply.connect_clicked(|_| with_state(|st| st.confirm_project_replace()));
+    apply.connect_clicked(|_| with_app_state_mut(move |st| st.confirm_project_replace()));
     confirm.append(&cancel);
     confirm.append(&apply);
     let scroll = gtk4::ScrolledWindow::new();
@@ -9522,13 +9514,13 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
         let name = row.child().map(|c| c.widget_name().to_string()).unwrap_or_default();
         let mut parts = name.strip_prefix("search-").unwrap_or("").split('-').map(|n| n.parse::<usize>().ok());
         if let (Some(Some(file)), Some(Some(hit))) = (parts.next(), parts.next()) {
-            with_state(|st| st.open_search_match(file, hit));
+            with_app_state_mut(move |st| st.open_search_match(file, hit));
         }
     });
     scroll.set_child(Some(&results));
-    query.connect_search_changed(|_| with_state(|st| st.new_project_search()));
+    query.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
     // The previewed replacement must be the one applied.
-    replace.connect_changed(|_| with_state(|st| st.cancel_replace_preview()));
+    replace.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
     for widget in [query.upcast_ref::<gtk4::Widget>(), replace.upcast_ref(), options.upcast_ref(), status.upcast_ref(), confirm.upcast_ref(), scroll.upcast_ref()] {
         page.append(widget);
     }
