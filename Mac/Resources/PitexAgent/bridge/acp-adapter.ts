@@ -1,24 +1,23 @@
 // ACP adapter for official CLIs that speak the Agent Client Protocol on stdio
-// (JSON-RPC, one message per line): the Grok CLI (`grok --no-auto-update agent
-// stdio`) and the Antigravity CLI (`agy acp`). Per-CLI differences live in
-// acp-profiles.ts. Each CLI keeps its own login. This file never reads,
-// copies, or parses credential or session files, and it never refreshes tokens.
+// (JSON-RPC, one message per line): the Antigravity CLI (`agy acp`). Per-CLI
+// differences live in acp-profiles.ts. Each CLI keeps its own login. This file
+// never reads, copies, or parses credential or session files, and it never
+// refreshes tokens.
 //
-// Protocol: Grok CLI ACP guide, https://docs.x.ai/build/cli/headless-scripting
-// (initialize, authenticate with methodId "cached_token", session/new,
-// session/prompt, session/update, session/request_permission, session/cancel,
-// session/load when advertised, session/set_model). ACP v1 filesystem and
-// terminal methods are enabled for Grok and jailed to the project directory.
-// agy (1.5.15, measured on the wire) needs no authenticate call, runs its own
-// tools, asks through session/request_permission, and lists its sessions with
-// session/list. The agy quirks handled here (late history replay after
-// session/load, end_turn while a command still runs) follow Paseo's
-// Antigravity provider (github.com/getpaseo/paseo, plugins/antigravity-provider).
+// Protocol: ACP v1 (https://agentclientprotocol.com) as `agy acp` 1.5.15
+// speaks it on the wire: initialize, session/new, session/prompt,
+// session/update, session/request_permission, session/cancel, session/load,
+// session/list, session/set_config_option. agy needs no authenticate call,
+// runs its own tools, and asks through session/request_permission, so Pitex
+// advertises no client fs or terminal methods. The agy quirks handled here
+// (late history replay after session/load, end_turn while a command still
+// runs) follow Paseo's Antigravity provider (github.com/getpaseo/paseo,
+// plugins/antigravity-provider).
 //
-// The adapter shape follows Pitex's Codex adapter, which was adapted from
-// T3 Code v0.1.4 (MIT), Copyright (c) 2026 T3 Tools Inc.
+// The adapter shape follows Pitex's earlier CLI adapters, which were adapted
+// from T3 Code v0.1.4 (MIT), Copyright (c) 2026 T3 Tools Inc.
 // https://github.com/pingdotgg/t3code
-// This file is original Pitex code, not a copy of T3's Grok driver.
+// This file is original Pitex code.
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -28,7 +27,6 @@ import { delimiter, join, resolve } from "node:path";
 
 import { mergeUsage, promptImages, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import type { AcpProfile } from "./acp-profiles.ts";
-import { stopCodexChild } from "./codex-adapter.ts";
 import {
   approvalFromPermission,
   approvalKey,
@@ -45,11 +43,8 @@ import {
   permissionResult,
   permissionResultForAction,
   pushUserMessage,
-  readProjectFile,
   recordSessionUpdate,
-  terminalWorkingDirectory,
   visibleModels,
-  writeProjectFile,
   type AcpCatalog,
   type AcpModel,
   type HistoryState,
@@ -104,8 +99,7 @@ export interface CliLaunchSpec {
 }
 
 /**
- * The profile's fixed ACP arguments (`grok --no-auto-update agent stdio`,
- * `agy acp --sandbox --disable-telemetry`).
+ * The profile's fixed ACP arguments (`agy acp --sandbox --disable-telemetry`).
  * Windows CreateProcess cannot run a shebang. A node or bun shebang is
  * started with this process's node. The check reads only the first 128
  * bytes of the executable. A `.cmd` / `.bat` shim is started through
@@ -157,10 +151,6 @@ function asObject(value: unknown): Json | null {
 
 function asString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function optionalInt(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : undefined;
 }
 
 function isMethodNotFound(error: unknown): boolean {
@@ -328,98 +318,87 @@ class AcpRpc {
 }
 
 interface PendingApproval {
-  kind: "permission" | "terminal";
   rpcId: string | number;
   options: PermissionOption[];
-  terminal?: Json;
   /** approvalKey of the request, for the session-only "Always allow" fallback. */
   key?: string;
 }
 
-interface LiveTerminal {
-  id: string;
-  child: ChildProcess;
-  output: string;
-  truncated: boolean;
-  limit: number;
-  exited: boolean;
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  done: Promise<void>;
-  settle: () => void;
-}
-
-function authMethodIds(init: Json): string[] {
-  const methods = Array.isArray(init.authMethods) ? init.authMethods : [];
-  const ids: string[] = [];
-  for (const method of methods) {
-    if (typeof method === "string" && method.length > 0) {
-      ids.push(method);
-      continue;
-    }
-    const row = asObject(method);
-    const id = asString(row?.id) ?? asString(row?.methodId);
-    if (id) ids.push(id);
-  }
-  return ids;
-}
-
-function rememberTerminalOutput(term: LiveTerminal, chunk: Buffer): void {
-  term.output += chunk.toString("utf8");
-  const size = Buffer.byteLength(term.output);
-  if (size <= term.limit) return;
-  term.truncated = true;
-  const bytes = Buffer.from(term.output);
-  let offset = Math.max(0, bytes.length - term.limit);
-  while (offset < bytes.length && (bytes[offset] & 0xc0) === 0x80) offset += 1;
-  term.output = bytes.subarray(offset).toString("utf8");
-}
-
-/**
- * `terminal/create` arrives in two shapes. A filled `args` list is the
- * program plus its argv, and those strings are not a shell line. An empty
- * list means `command` is the whole shell command, which is what the Grok
- * CLI sends (`/bin/bash -lc 'echo pitex-ok'`).
- */
-export function terminalSpawnSpec(
-  command: string,
-  args: readonly string[],
+/** How to finish a child that ignored the graceful stop. */
+export function forceKillPlan(
+  pid: number,
   platform = process.platform
-): { command: string; args: string[]; verbatim: boolean } {
-  if (args.length > 0) return { command, args: [...args], verbatim: false };
-  if (platform === "win32") {
-    return { command: "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`], verbatim: true };
+): { command: string; args: string[] } | { signal: "SIGKILL" } {
+  if (platform === "win32" && Number.isInteger(pid) && pid > 0) {
+    return { command: "taskkill", args: ["/PID", String(pid), "/T", "/F"] };
   }
-  return { command: "/bin/sh", args: ["-c", command], verbatim: false };
+  return { signal: "SIGKILL" };
 }
 
-/** SIGKILL the terminal's process group. The shell and a background child share that group. */
-export function killProcessGroup(child: ChildProcess): void {
-  const pid = child.pid;
-  if (pid && process.platform !== "win32") {
-    try {
-      process.kill(-pid, "SIGKILL");
-      return;
-    } catch {
-    }
+export async function stopChild(child: ChildProcess, graceMs = 2000): Promise<void> {
+  child.stdin?.on("error", () => {
+    // Closing stdin after the CLI has gone raises EPIPE. Shutdown handles it.
+  });
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.stdin?.end();
+  } catch {
+    // The pipe is already closed when the CLI exits on its own.
   }
   try {
-    child.kill("SIGKILL");
+    child.kill();
   } catch {
-    // Already exited.
+    // Exit won the race with the graceful signal.
   }
+  await waitForChildExit(child, graceMs);
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    await forceKillChild(child);
+  } catch {
+    // The process can exit between the check and the signal.
+  }
+  await waitForChildExit(child, graceMs);
 }
 
-function terminalEnv(base: NodeJS.ProcessEnv, requested: unknown): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  if (!Array.isArray(requested)) return env;
-  for (const entry of requested) {
-    const row = asObject(entry);
-    const name = asString(row?.name);
-    if (!name || typeof row?.value !== "string") continue;
-    env[name] = row.value;
+function waitForChildExit(child: ChildProcess, graceMs: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, graceMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+function forceKillChild(child: ChildProcess): Promise<void> {
+  const plan = forceKillPlan(child.pid ?? 0);
+  if ("signal" in plan) {
+    try {
+      child.kill(plan.signal);
+    } catch {
+      // Already exited.
+    }
+    return Promise.resolve();
   }
-  return env;
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const killer = spawn(plan.command, plan.args, { windowsHide: true, stdio: "ignore" });
+    killer.once("exit", done);
+    killer.once("error", () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+      done();
+    });
+  });
 }
 
 export class AcpAdapter implements CliAdapter {
@@ -447,7 +426,6 @@ export class AcpAdapter implements CliAdapter {
   private efforts: string[] = [];
   private modelConfigId: string | null = null;
   private effortConfigId: string | null = null;
-  private effortUsesMode = false;
   private modeConfigId: string | null = null;
   private currentMode: string | null = null;
   /** The CLI's permission modes (catalog), filtered to profile.modes for the picker. */
@@ -460,8 +438,6 @@ export class AcpAdapter implements CliAdapter {
   private imagePrompts = false;
   private systemPromptAppend = false;
   private pending = new Map<string, PendingApproval>();
-  private terminals = new Map<string, LiveTerminal>();
-  private terminalAlways = false;
   /** Session-only "Always allow" for a CLI that offers no allow_always option. */
   private allowRules = new Set<string>();
   private commands: Json[] = [];
@@ -540,7 +516,7 @@ export class AcpAdapter implements CliAdapter {
       await this.rpc.request("initialize", {
         protocolVersion: 1,
         clientInfo: { name: "pitex", title: "Pitex", version: "0.1.0" },
-        clientCapabilities: profile.clientCapabilities,
+        clientCapabilities: {},
       })
     );
     if (!init) throw new Error(profile.missing);
@@ -555,29 +531,12 @@ export class AcpAdapter implements CliAdapter {
     this.listSessions = listing !== undefined && listing !== null && listing !== false;
     const antigravity = asObject(asObject(capabilities?._meta)?.antigravity);
     this.systemPromptAppend = asObject(antigravity?.systemPrompt)?.append === true;
-    if (profile.auth === "cached_token") {
-      // Official ACP example: CLI login is methodId "cached_token".
-      // Pitex does not select an API-key method and does not read token files.
-      if (!authMethodIds(init).includes("cached_token")) throw new Error(profile.signedOut);
-      try {
-        await this.rpc.request("authenticate", { methodId: "cached_token", _meta: { headless: true } });
-      } catch {
-        throw new Error(profile.signedOut);
-      }
-    }
     this.mergeCatalog(catalogFromAcp(init, profile));
-    if (profile.modelSource === "all" && this.models.length === 0) {
-      try {
-        this.mergeCatalog(catalogFromAcp(await this.rpc.request("x.ai/models/list", {}, 3_000), profile));
-      } catch {
-        // The extension is optional. Session setup can still advertise models.
-      }
-    }
     // The host's model-menu check runs with a throwaway session folder; it only needs the catalog.
     if (env.PITEX_CATALOG_PROBE !== "1") await this.importSessions();
     // Config-option models arrive only with a session. A session that never
     // gets a prompt is not saved by agy, so this leaves nothing in its history.
-    if (profile.modelSource === "config") await this.openSession(null);
+    await this.openSession(null);
   }
 
   private markClosed(message: string): void {
@@ -712,7 +671,6 @@ export class AcpAdapter implements CliAdapter {
     this.acceptClose = false;
     this.clearDeferred();
     this.queue = [];
-    this.killTerminals();
     const child = this.child;
     this.dropPending();
     this.rpc?.close();
@@ -720,7 +678,7 @@ export class AcpAdapter implements CliAdapter {
     this.rpc = null;
     if (!child) return;
     try {
-      await stopCodexChild(child);
+      await stopChild(child);
     } catch {
       // Stop still finishes when the final signal cannot be delivered.
     }
@@ -858,7 +816,6 @@ export class AcpAdapter implements CliAdapter {
     this.queue = [];
     this.ignoreUpdates = true;
     this.denyOutstanding("cancelled");
-    await this.killTerminals();
     if (this.rpc && this.sessionId) this.rpc.notify("session/cancel", { sessionId: this.sessionId });
     if (this.running) this.completeTurn("cancelled");
     else if (waiting || this.stream.turnOpen) {
@@ -873,7 +830,6 @@ export class AcpAdapter implements CliAdapter {
     this.queue = [];
     this.ignoreUpdates = true;
     this.denyOutstanding("cancelled");
-    await this.killTerminals();
     if (this.rpc && this.sessionId && this.running) {
       this.rpc.notify("session/cancel", { sessionId: this.sessionId });
     }
@@ -882,7 +838,6 @@ export class AcpAdapter implements CliAdapter {
     this.sessionPath = null;
     this.history = createHistory();
     this.stream = createStreamState();
-    this.terminalAlways = false;
     this.allowRules.clear();
     this.asked.clear();
     // A new conversation starts in the profile's mode; accept-edits is picked again per chat.
@@ -943,7 +898,7 @@ export class AcpAdapter implements CliAdapter {
   }
 
   private async setEffort(command: PiCommand, host: AdapterHost): Promise<void> {
-    if (this.profile.modelSource === "config" && this.sessionId && !this.effortConfigId) {
+    if (this.sessionId && !this.effortConfigId) {
       host.respond("set_thinking_level", false, undefined, "This model has no thinking level.", command.id);
       return;
     }
@@ -1083,56 +1038,31 @@ export class AcpAdapter implements CliAdapter {
 
   private sessionMeta(): Json {
     if (!this.developerInstructions) return {};
-    if (this.profile.instructions === "rules") return { _meta: { rules: this.developerInstructions } };
     // shortcut: an agy that does not advertise systemPrompt.append gets no editor instructions; prefix the first prompt if one ever ships.
     if (!this.systemPromptAppend) return {};
     return { _meta: { antigravity: { systemPrompt: { append: this.developerInstructions } } } };
   }
 
   private async pushModel(modelId: string): Promise<void> {
-    if (!this.rpc || !this.sessionId) return;
-    if (this.profile.modelSource === "config") {
-      if (!this.modelConfigId) return;
-      const result = await this.rpc.request("session/set_config_option", {
-        sessionId: this.sessionId,
-        configId: this.modelConfigId,
-        value: modelId,
-      });
-      // The reply lists the new model's thought_level, or none (Orchestrator).
-      this.mergeCatalog(catalogFromAcp(result, this.profile));
-      return;
-    }
-    try {
-      await this.rpc.request("session/set_model", { sessionId: this.sessionId, modelId });
-    } catch (error) {
-      if (this.modelConfigId && isMethodNotFound(error)) {
-        await this.rpc.request("session/set_config_option", {
-          sessionId: this.sessionId,
-          configId: this.modelConfigId,
-          value: modelId,
-        });
-        return;
-      }
-      if (isMethodNotFound(error)) return;
-      throw error;
-    }
+    if (!this.rpc || !this.sessionId || !this.modelConfigId) return;
+    const result = await this.rpc.request("session/set_config_option", {
+      sessionId: this.sessionId,
+      configId: this.modelConfigId,
+      value: modelId,
+    });
+    // The reply lists the new model's thought_level, or none (Orchestrator).
+    this.mergeCatalog(catalogFromAcp(result, this.profile));
   }
 
   private async pushEffort(level: string): Promise<void> {
-    if (!this.rpc || !this.sessionId) return;
+    if (!this.rpc || !this.sessionId || !this.effortConfigId) return;
     try {
-      if (this.effortConfigId) {
-        const result = await this.rpc.request("session/set_config_option", {
-          sessionId: this.sessionId,
-          configId: this.effortConfigId,
-          value: level,
-        });
-        if (this.profile.modelSource === "config") this.mergeCatalog(catalogFromAcp(result, this.profile));
-        return;
-      }
-      if (this.effortUsesMode || this.efforts.length > 0) {
-        await this.rpc.request("session/set_mode", { sessionId: this.sessionId, modeId: level });
-      }
+      const result = await this.rpc.request("session/set_config_option", {
+        sessionId: this.sessionId,
+        configId: this.effortConfigId,
+        value: level,
+      });
+      this.mergeCatalog(catalogFromAcp(result, this.profile));
     } catch (error) {
       if (isMethodNotFound(error)) return;
       throw error;
@@ -1169,47 +1099,20 @@ export class AcpAdapter implements CliAdapter {
     if (catalog.modeConfigId) this.modeConfigId = catalog.modeConfigId;
     if (catalog.currentMode) this.currentMode = catalog.currentMode;
     if (catalog.modes.length > 0) this.modeOptions = catalog.modes;
-    if (this.profile.modelSource === "config") {
-      // Each config payload is the whole picture: the model list, and the
-      // thought_level of the selected model or none at all.
-      if (!catalog.modelConfigId) return;
-      this.models = catalog.models;
-      this.modelConfigId = catalog.modelConfigId;
-      if (catalog.currentModelId && (!this.modelTouched || !this.models.some((model) => model.id === this.modelId))) {
-        this.modelId = catalog.currentModelId;
-      }
-      this.efforts = catalog.efforts;
-      this.effortConfigId = catalog.effortConfigId;
-      if (!this.effortConfigId) this.effort = null;
-      else if (!this.effortTouched || !this.effort || !this.efforts.includes(this.effort)) {
-        this.effort = catalog.currentEffort ?? this.efforts[0] ?? null;
-      }
-      return;
+    // Each config payload is the whole picture: the model list, and the
+    // thought_level of the selected model or none at all.
+    if (!catalog.modelConfigId) return;
+    this.models = catalog.models;
+    this.modelConfigId = catalog.modelConfigId;
+    if (catalog.currentModelId && (!this.modelTouched || !this.models.some((model) => model.id === this.modelId))) {
+      this.modelId = catalog.currentModelId;
     }
-    for (const model of catalog.models) {
-      const existing = this.models.find((item) => item.id === model.id);
-      if (!existing) this.models.push(model);
-      else {
-        if (model.name && model.name !== model.id) existing.name = model.name;
-        if (model.efforts.length > 0) existing.efforts = model.efforts;
-        if (model.isDefault) existing.isDefault = true;
-      }
+    this.efforts = catalog.efforts;
+    this.effortConfigId = catalog.effortConfigId;
+    if (!this.effortConfigId) this.effort = null;
+    else if (!this.effortTouched || !this.effort || !this.efforts.includes(this.effort)) {
+      this.effort = catalog.currentEffort ?? this.efforts[0] ?? null;
     }
-    if (!this.modelTouched && catalog.currentModelId) this.modelId = catalog.currentModelId;
-    if (!this.modelId) {
-      const preferred = this.models.find((model) => model.isDefault) ?? this.models[0];
-      if (preferred) this.modelId = preferred.id;
-    }
-    if (catalog.efforts.length > 0) this.efforts = catalog.efforts;
-    else if (this.modelId) {
-      const current = this.models.find((model) => model.id === this.modelId);
-      if (current && current.efforts.length > 0) this.efforts = current.efforts;
-    }
-    if (!this.effortTouched && catalog.currentEffort) this.effort = catalog.currentEffort;
-    if (!this.effort) this.effort = this.efforts[0] ?? "medium";
-    if (catalog.modelConfigId) this.modelConfigId = catalog.modelConfigId;
-    if (catalog.effortConfigId) this.effortConfigId = catalog.effortConfigId;
-    if (catalog.effortUsesMode) this.effortUsesMode = true;
   }
 
   private stateData(): Json {
@@ -1218,7 +1121,7 @@ export class AcpAdapter implements CliAdapter {
       model: this.modelId
         ? { id: this.modelId, provider: this.profile.id, name: current?.name ?? this.modelId }
         : null,
-      thinkingLevel: this.effort ?? (this.profile.modelSource === "config" ? null : "medium"),
+      thinkingLevel: this.effort,
       ...(this.modeState() ? { mode: this.modeState() } : {}),
       // ACP has no steer: mid-turn text waits for the turn to end.
       capabilities: { steer: false, images: this.imagePrompts },
@@ -1226,11 +1129,7 @@ export class AcpAdapter implements CliAdapter {
   }
 
   private thinkingLevels(): string[] {
-    if (this.profile.modelSource === "config") return [...this.efforts];
-    const levels = this.efforts.length > 0 ? [...this.efforts] : [this.effort ?? "medium"];
-    const selected = this.effort ?? levels[0];
-    if (selected && !levels.includes(selected)) levels.unshift(selected);
-    return levels;
+    return [...this.efforts];
   }
 
   private projectRoot(): string {
@@ -1293,7 +1192,7 @@ export class AcpAdapter implements CliAdapter {
    * finishes without one means the CLI's own settings skipped Pitex's approval; say so once.
    */
   private noteUnasked(update: Json): void {
-    if (this.unaskedWarned || this.profile.clientCapabilities.terminal === true) return;
+    if (this.unaskedWarned) return;
     if (update.kind !== "execute" || update.status !== "completed") return;
     const id = asString(update.toolCallId);
     if (!id || this.asked.has(id)) return;
@@ -1341,49 +1240,16 @@ export class AcpAdapter implements CliAdapter {
   }
 
   private onServerRequest(method: string, id: string | number, params: Json): void {
-    // Only the file and terminal methods this profile advertised are served.
-    if (!this.advertises(method)) method = `unadvertised ${method}`;
-    switch (method) {
-      case "session/request_permission":
-        this.askPermission(id, params);
-        return;
-      case "fs/read_text_file":
-        this.readFile(id, params);
-        return;
-      case "fs/write_text_file":
-        this.writeFile(id, params);
-        return;
-      case "terminal/create":
-        this.createTerminal(id, params);
-        return;
-      case "terminal/output":
-        this.terminalOutput(id, params);
-        return;
-      case "terminal/wait_for_exit":
-        this.terminalWait(id, params);
-        return;
-      case "terminal/kill":
-        this.terminalKill(id, params, false);
-        return;
-      case "terminal/release":
-        this.terminalKill(id, params, true);
-        return;
-      default:
-        this.rpc?.fail(id, `Pitex cannot answer this ${this.displayName} request.`);
-        this.host?.emit({
-          type: "extension_error",
-          error: `Skipped an unsupported ${this.displayName} request (${method}).`,
-        });
+    // Pitex advertises no client fs or terminal methods; any such request is refused.
+    if (method === "session/request_permission") {
+      this.askPermission(id, params);
+      return;
     }
-  }
-
-  private advertises(method: string): boolean {
-    const caps = this.profile.clientCapabilities;
-    const fs = asObject(caps.fs);
-    if (method === "fs/read_text_file") return fs?.readTextFile === true;
-    if (method === "fs/write_text_file") return fs?.writeTextFile === true;
-    if (method.startsWith("terminal/")) return caps.terminal === true;
-    return true;
+    this.rpc?.fail(id, `Pitex cannot answer this ${this.displayName} request.`);
+    this.host?.emit({
+      type: "extension_error",
+      error: `Skipped an unsupported ${this.displayName} request (${method}).`,
+    });
   }
 
   private askPermission(id: string | number, params: Json): void {
@@ -1396,158 +1262,12 @@ export class AcpAdapter implements CliAdapter {
       return;
     }
     const approval = approvalFromPermission(id, params, this.displayName);
-    this.pending.set(String(id), { kind: "permission", rpcId: id, options, key });
+    this.pending.set(String(id), { rpcId: id, options, key });
     this.host?.emit({
       type: "approval_request",
       ...approval,
       actions: permissionActions(options, key !== ""),
     });
-  }
-
-  private readFile(id: string | number, params: Json): void {
-    const path = asString(params.path);
-    if (!path) {
-      this.rpc?.fail(id, "The file path was missing.");
-      return;
-    }
-    const result = readProjectFile(this.projectRoot(), path, optionalInt(params.line), optionalInt(params.limit));
-    if (!result.ok) this.rpc?.fail(id, result.error);
-    else this.rpc?.respond(id, { content: result.content });
-  }
-
-  private writeFile(id: string | number, params: Json): void {
-    const path = asString(params.path);
-    if (!path || typeof params.content !== "string") {
-      this.rpc?.fail(id, "The file write was missing a path or text.");
-      return;
-    }
-    const result = writeProjectFile(this.projectRoot(), path, params.content);
-    if (!result.ok) this.rpc?.fail(id, result.error);
-    else this.rpc?.respond(id, {});
-  }
-
-  private createTerminal(id: string | number, params: Json): void {
-    const cwd = terminalWorkingDirectory(this.projectRoot(), params.cwd);
-    if (!cwd) {
-      this.rpc?.fail(id, "That path is outside this project.");
-      return;
-    }
-    const command = asString(params.command);
-    if (!command) {
-      this.rpc?.fail(id, "The terminal command was missing.");
-      return;
-    }
-    if (this.terminalAlways) {
-      this.spawnTerminal(id, params, cwd, command);
-      return;
-    }
-    const args = Array.isArray(params.args)
-      ? params.args.filter((part): part is string => typeof part === "string")
-      : [];
-    this.pending.set(String(id), { kind: "terminal", rpcId: id, options: [], terminal: params });
-    this.host?.emit({
-      type: "approval_request",
-      id: String(id),
-      kind: "command",
-      title: "Run command",
-      detail: [command, ...args].join(" "),
-    });
-  }
-
-  private spawnTerminal(id: string | number, params: Json, cwd: string, command: string): void {
-    const args = Array.isArray(params.args)
-      ? params.args.filter((part): part is string => typeof part === "string")
-      : [];
-    const limit = optionalInt(params.outputByteLimit);
-    const term = this.startTerminal(command, args, cwd, limit && limit > 0 ? limit : 1_000_000, params.env);
-    this.rpc?.respond(id, { terminalId: term.id });
-  }
-
-  private startTerminal(
-    command: string,
-    args: string[],
-    cwd: string,
-    limit: number,
-    env: unknown
-  ): LiveTerminal {
-    let settle = () => {};
-    const done = new Promise<void>((resolve) => {
-      settle = resolve;
-    });
-    const launch = terminalSpawnSpec(command, args);
-    const child = spawn(launch.command, launch.args, {
-      cwd,
-      env: terminalEnv(this.env, env),
-      shell: false,
-      detached: true,
-      windowsHide: true,
-      windowsVerbatimArguments: launch.verbatim,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const term: LiveTerminal = {
-      id: `term-${randomUUID()}`,
-      child,
-      output: "",
-      truncated: false,
-      limit,
-      exited: false,
-      exitCode: null,
-      signal: null,
-      done,
-      settle,
-    };
-    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (term.exited) return;
-      term.exited = true;
-      term.exitCode = code;
-      term.signal = signal;
-      term.settle();
-    };
-    child.stdout?.on("data", (chunk: Buffer) => rememberTerminalOutput(term, chunk));
-    child.stderr?.on("data", (chunk: Buffer) => rememberTerminalOutput(term, chunk));
-    child.on("error", (error) => {
-      rememberTerminalOutput(term, Buffer.from(error.message));
-      finish(127, null);
-    });
-    child.on("exit", (code, signal) => finish(code, signal));
-    this.terminals.set(term.id, term);
-    return term;
-  }
-
-  private terminalOutput(id: string | number, params: Json): void {
-    const term = this.terminals.get(asString(params.terminalId) ?? "");
-    if (!term) {
-      this.rpc?.fail(id, "That terminal is not running.");
-      return;
-    }
-    const result: Json = { output: term.output, truncated: term.truncated };
-    if (term.exited) result.exitStatus = { exitCode: term.exitCode, signal: term.signal };
-    this.rpc?.respond(id, result);
-  }
-
-  private terminalWait(id: string | number, params: Json): void {
-    const term = this.terminals.get(asString(params.terminalId) ?? "");
-    if (!term) {
-      this.rpc?.fail(id, "That terminal is not running.");
-      return;
-    }
-    void term.done.then(() => {
-      this.rpc?.respond(id, { exitCode: term.exitCode, signal: term.signal });
-    });
-  }
-
-  private terminalKill(id: string | number, params: Json, release: boolean): void {
-    const key = asString(params.terminalId) ?? "";
-    const term = this.terminals.get(key);
-    if (term && !term.exited) {
-      try {
-        term.child.kill();
-      } catch {
-        // The process can exit between the check and the signal.
-      }
-    }
-    if (release) this.terminals.delete(key);
-    this.rpc?.respond(id, {});
   }
 
   /** Settles every open request without the user; the host drops those cards on approval_resolved. */
@@ -1556,14 +1276,10 @@ export class AcpAdapter implements CliAdapter {
     this.dropPending(reason === "cancelled" ? "cancelled" : "denied");
     if (!this.rpc) return;
     for (const pending of outstanding) {
-      if (pending.kind === "permission") {
-        this.rpc.respond(
-          pending.rpcId,
-          reason === "cancelled" ? cancelledPermission() : permissionResult("deny", pending.options)
-        );
-      } else {
-        this.rpc.fail(pending.rpcId, "The turn was cancelled.");
-      }
+      this.rpc.respond(
+        pending.rpcId,
+        reason === "cancelled" ? cancelledPermission() : permissionResult("deny", pending.options)
+      );
     }
   }
 
@@ -1578,47 +1294,11 @@ export class AcpAdapter implements CliAdapter {
     const pending = this.pending.get(id);
     if (!pending || !this.rpc) return;
     this.pending.delete(id);
-    if (pending.kind === "permission") {
-      // No allow_always on offer (agy): allow once now, and let this session repeat the answer.
-      const offersAlways = pending.options.some((option) => option.kind === "allow_always");
-      const always = command.actionId ? command.actionId === "always_allow" : command.decision === "always_allow";
-      if (always && !offersAlways && pending.key) this.allowRules.add(pending.key);
-      this.rpc.respond(pending.rpcId, permissionResultForAction(command.actionId, command.decision, pending.options));
-      return;
-    }
-    const decision = command.decision === "approve" || command.decision === "always_allow" ? command.decision : "deny";
-    if (decision === "deny") {
-      this.rpc.fail(pending.rpcId, "The user denied the terminal request.");
-      return;
-    }
-    if (decision === "always_allow") this.terminalAlways = true;
-    const params = pending.terminal ?? {};
-    const cwd = terminalWorkingDirectory(this.projectRoot(), params.cwd);
-    const commandText = asString(params.command);
-    if (!cwd || !commandText) {
-      this.rpc.fail(pending.rpcId, "That path is outside this project.");
-      return;
-    }
-    this.spawnTerminal(pending.rpcId, params, cwd, commandText);
-  }
-
-  private async killTerminals(): Promise<void> {
-    const waits: Promise<void>[] = [];
-    for (const term of this.terminals.values()) {
-      if (term.exited) continue;
-      killProcessGroup(term.child);
-      waits.push(
-        new Promise((resolve) => {
-          const timer = setTimeout(resolve, 500);
-          term.child.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        })
-      );
-    }
-    this.terminals.clear();
-    await Promise.all(waits);
+    // No allow_always on offer (agy): allow once now, and let this session repeat the answer.
+    const offersAlways = pending.options.some((option) => option.kind === "allow_always");
+    const always = command.actionId ? command.actionId === "always_allow" : command.decision === "always_allow";
+    if (always && !offersAlways && pending.key) this.allowRules.add(pending.key);
+    this.rpc.respond(pending.rpcId, permissionResultForAction(command.actionId, command.decision, pending.options));
   }
 }
 

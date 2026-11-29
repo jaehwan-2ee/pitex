@@ -25,7 +25,7 @@ enum PiJSON {
 /// Outbound commands accepted by the pi rpc subprocess.
 enum PiRPCCommand {
     case prompt(message: String, images: [AgentImage] = [], streamingBehavior: String?)
-    /// pi's own `steer`: into the running turn now (Claude Code, Codex).
+    /// pi's own `steer`: into the running turn now.
     case steer(message: String, images: [AgentImage] = [])
     case abort
     case newSession

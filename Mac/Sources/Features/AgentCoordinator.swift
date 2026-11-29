@@ -99,7 +99,7 @@ struct AgentSessionSummary: Identifiable {
     let url: URL
     let date: Date
     let title: String
-    /// The backend that owns it (`AgentSessionHistory.source`): pi, claude, agy, codex, or grok.
+    /// The backend that owns it (`AgentSessionHistory.source`): pi, claude, agy, or a retired codex or grok.
     var source: String { AgentSessionHistory.source(fileName: url.lastPathComponent) }
     var id: URL { url }
 }
@@ -211,7 +211,7 @@ final class AgentCoordinator: ObservableObject {
     /// Later requests wait in `approvalQueue`. pi never sets this; its
     /// extension prompts stay auto-cancelled.
     @Published private(set) var pendingApproval: AgentApprovalItem?
-    /// Bridge backends' permission mode; nil hides the picker (pi, Codex).
+    /// Bridge backends' permission mode; nil hides the picker (pi).
     @Published private(set) var permissionMode: AgentPermissionMode?
     /// The conversation's todo list; empty hides the checklist above the composer.
     @Published private(set) var todos: [AgentTodoItem] = []
@@ -693,13 +693,10 @@ final class AgentCoordinator: ObservableObject {
         if adapter == "claude" {
             return "The Claude Code bridge is not installed with this Pitex build."
         }
-        if adapter == "grok" {
-            return "The Grok CLI bridge is not installed with this Pitex build."
-        }
         if adapter == "agy" {
             return "The Antigravity CLI bridge is not installed with this Pitex build."
         }
-        return "The Codex bridge is not installed with this Pitex build."
+        return "The CLI bridge is not installed with this Pitex build."
     }
 
     private func spawnAppleFM(root: URL) {
@@ -1093,7 +1090,7 @@ final class AgentCoordinator: ObservableObject {
         try? process?.send(.setMode(modeID: id))
     }
 
-    /// Stop and new-session must unblock every Codex request, including
+    /// Stop and new-session must unblock every bridge request, including
     /// ones the panel has not shown yet.
     private func denyQueuedApprovals() {
         let queued = approvalQueue.drain()
@@ -1369,8 +1366,8 @@ final class AgentCoordinator: ObservableObject {
         pastSessions = files
             .filter { $0.pathExtension == "jsonl" }
             .compactMap(Self.sessionSummary)
-            // Mirrors of hidden backends (direct Codex and Grok) cannot be opened from any setting.
-            .filter { ShippedAgentProvider(rawValue: $0.source)?.isSelectable ?? true }
+            // Mirrors of retired backends (direct Codex and Grok) cannot be opened from any setting.
+            .filter { ShippedAgentProvider(rawValue: $0.source) != nil }
             .sorted { $0.date > $1.date }
         showingSessionHistory = true
     }
@@ -1542,10 +1539,6 @@ final class AgentCoordinator: ObservableObject {
             String(localized: "settings.ai.backend_agy")
         case ShippedAgentProvider.appleFM.rawValue:
             String(localized: "settings.ai.backend_apple_fm")
-        case ShippedAgentProvider.codex.rawValue:
-            String(localized: "settings.ai.backend_codex")
-        case ShippedAgentProvider.grok.rawValue:
-            String(localized: "settings.ai.backend_grok")
         default:
             backend
         }

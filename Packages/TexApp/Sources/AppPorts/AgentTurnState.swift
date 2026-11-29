@@ -111,8 +111,6 @@ public enum AgentErrorCode: String, Equatable, Sendable {
         switch provider {
         case "claude": "Claude Code"
         case "agy": "Antigravity"
-        case "codex": "Codex"
-        case "grok": "Grok"
         case "pi": "Pitex Agent"
         case "apple-fm": "Apple Foundation Models"
         default: provider

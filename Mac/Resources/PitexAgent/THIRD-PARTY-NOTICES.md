@@ -29,14 +29,14 @@ their notices in their respective skill directories and provenance in
 
 Copyright (c) 2026 T3 Tools Inc.
 
-The Codex CLI adapter in `bridge/` follows the shape of T3 Code v0.1.4
-(MIT): `packages/effect-codex-app-server` and
+The CLI adapter interface in `bridge/adapter.ts` follows the shape of
+T3 Code v0.1.4 (MIT): `packages/effect-codex-app-server` and
 `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`. Pitex does
 not include T3 Code source and does not include its managed ChatGPT OAuth
-broker. The ACP adapter for the Grok CLI and the Antigravity CLI
+broker. The ACP adapter for the Antigravity CLI
 (`bridge/acp-adapter.ts`, `bridge/acp-map.ts`, `bridge/acp-profiles.ts`)
-uses that same Pitex adapter shape. It is original Pitex code and does not
-include T3 Code's Grok driver. The MIT license is in
+uses that same Pitex adapter shape. It is original Pitex code. The MIT
+license is in
 [licenses/t3code-MIT.txt](licenses/t3code-MIT.txt).
 Source: <https://github.com/pingdotgg/t3code/tree/v0.1.4>.
 

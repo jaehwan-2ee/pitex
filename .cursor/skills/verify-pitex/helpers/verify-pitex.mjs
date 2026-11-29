@@ -11,10 +11,10 @@ const EVIDENCE_ROOT = join(REPO, ".cursor/skills/verify-pitex/evidence");
 const FAKES = join(HERE, "fakes");
 const INSTRUCTIONS = "Pitex verification instructions.";
 
-const PROVIDERS = ["codex", "claude", "grok", "agy"];
+const PROVIDERS = ["claude", "agy"];
 const GTK_PROVIDERS = ["claude", "claude-toolcards", "claude-markdown", "claude-approvals", "claude-todos", "claude-composer", "claude-usage", "claude-branch", "pi-fit", "agy-branch", "agy", "agy-signin", "stale-codex", "stale-grok"];
-const PATH_ENV = { codex: "CODEX_PATH", claude: "CLAUDE_PATH", grok: "GROK_PATH", agy: "AGY_PATH" };
-const FAKE_BIN = { codex: "codex.mjs", claude: "claude.mjs", grok: "grok.mjs", agy: "agy.mjs" };
+const PATH_ENV = { claude: "CLAUDE_PATH", agy: "AGY_PATH" };
+const FAKE_BIN = { claude: "claude.mjs", agy: "agy.mjs" };
 
 const PROBE = {
   ANTHROPIC_API_KEY: "pitex-verify-probe-api-key",
@@ -50,21 +50,15 @@ const MUST_STRIP = [
 ];
 
 const MISSING = {
-  codex: "Codex CLI was not found",
   claude: "Claude Code was not found",
-  grok: "Grok CLI was not found",
   agy: "Antigravity CLI was not found",
 };
 
 function usage() {
   console.log(`verify-pitex doctor
-verify-pitex drive --provider <codex|claude|grok|agy|all>
+verify-pitex drive --provider <claude|agy|all>
 verify-pitex cleanup
 verify-pitex gtk --provider <claude|claude-toolcards|agy|stale-codex|stale-grok>`);
-}
-
-function hiddenGtkProvider(provider) {
-  return provider === "codex" || provider === "grok";
 }
 
 function check(id, pass, observed) {
@@ -232,17 +226,13 @@ function prepareRun(provider, journey) {
   const id = `${Date.now()}-${provider}-${journey}`;
   const home = join("/tmp", "pitex-verify", id);
   const project = join(home, "project");
-  const outside = join(home, "outside");
   const sessions = join(home, "sessions");
   const evidence = join(EVIDENCE_ROOT, id);
   mkdirSync(project, { recursive: true });
-  mkdirSync(outside, { recursive: true });
   mkdirSync(sessions, { recursive: true });
   mkdirSync(evidence, { recursive: true });
   writeFileSync(join(project, "main.tex"), "\\documentclass{article}\\begin{document}Title\\end{document}\n");
-  writeFileSync(join(project, "note.txt"), "inside-note\n");
-  writeFileSync(join(outside, "marker.txt"), "outside-marker\n");
-  return { id, home, project, outside, sessions, evidence, provider, journey };
+  return { id, home, project, sessions, evidence, provider, journey };
 }
 
 function bridgeEnv(run, mode) {
@@ -254,12 +244,7 @@ function bridgeEnv(run, mode) {
     PITEX_SESSION_DIR: run.sessions,
     PITEX_DEVELOPER_INSTRUCTIONS: INSTRUCTIONS,
     FAKE_RECORD: join(run.evidence, "cli-record.jsonl"),
-    FAKE_INSIDE: join(run.project, "note.txt"),
-    FAKE_OUTSIDE_FILE: join(run.outside, "marker.txt"),
-    FAKE_OUTSIDE_DIR: run.outside,
     FAKE_ROOT: run.project,
-    FAKE_NODE: process.execPath,
-    FAKE_CWD_FILE: join(run.project, "terminal-cwd.txt"),
   };
   for (const [key, value] of Object.entries(PROBE)) env[key] = value;
   if (PATH_ENV[run.provider]) env.PITEX_CLI_ADAPTER = run.provider;
@@ -326,7 +311,6 @@ async function driveSession(provider) {
     checks.push(...first);
     checks.push(...(await oneTurn(bridge, run, { message: "DENY the build", decision: "deny", text: "Hello", tool: true, approval: true })).filter((item) => item.id === "approval-decision"));
     checks.push(...(await oneTurn(bridge, run, { message: "ALWAYS allow the build", decision: "always_allow", text: "Hello", tool: true, approval: true })).filter((item) => item.id === "approval-decision"));
-    if (provider === "grok") checks.push(...(await jailTurn(bridge, run)));
     if (provider === "agy") checks.push(...(await agyTurn(bridge, run)));
     checks.push(...(await abortTurn(bridge)));
     checks.push(...(await resumeTurn(bridge, run, provider)));
@@ -382,31 +366,6 @@ function decisionSeen(decision, recorded) {
 function decisionSnippet(recorded) {
   const lines = recorded.split("\n").filter((line) => /decision|optionId|behavior|accept|decline|allow-|reject-/.test(line));
   return lines.slice(-4).join(" | ").slice(0, 500);
-}
-
-async function jailTurn(bridge, run) {
-  const from = bridge.messages.length;
-  bridge.send({ type: "prompt", id: "jail", message: "JAIL the tools" });
-  await bridge.waitFor(() => recordText(run).includes("outside this project"), 10000, "jail error");
-  await bridge.waitFor(() => bridge.events("approval_request", from).length > 0, 10000, "terminal approval");
-  const approval = bridge.events("approval_request", from)[0];
-  bridge.send({ type: "approval_response", id: approval.id, decision: "approve" });
-  await bridge.waitFor(() => bridge.events("agent_end", from).length > 0, 10000, "jail end");
-  bridge.sample();
-  const recorded = recordText(run);
-  const insideFile = existsSync(join(run.project, "from-grok.txt")) ? readFileSync(join(run.project, "from-grok.txt"), "utf8") : "";
-  const outsideWritten = existsSync(join(run.outside, "pwned.txt"));
-  const outsideMarker = readFileSync(join(run.outside, "marker.txt"), "utf8");
-  const cwdFile = join(run.project, "terminal-cwd.txt");
-  const terminalCwd = existsSync(cwdFile) ? readFileSync(cwdFile, "utf8").trim() : "";
-  const cwdHit = bridge.procs.some((fact) => fact.cwd === run.project && fact.cmdline.some((part) => part.includes("FAKE_CWD_FILE") || part.includes("scoped-ok")));
-  return [
-    check("jail-outside-read", recorded.includes("outside this project") && recorded.includes("inside-note"), "record has the inside note and the outside refusal"),
-    check("jail-outside-write", insideFile.includes("written-inside") && !outsideWritten, `inside=${JSON.stringify(insideFile)} outsideWritten=${outsideWritten}`),
-    check("jail-outside-marker", outsideMarker === "outside-marker\n", outsideMarker),
-    check("jail-terminal-cwd", terminalCwd === run.project && recorded.includes("scoped-ok"), `terminalCwd=${terminalCwd} proc=${cwdHit}`),
-    check("grok-cwd", bridge.procs.some((fact) => fact.cmdline.some((part) => part.endsWith("grok.mjs")) && fact.cwd === run.project), "grok process cwd"),
-  ];
 }
 
 /** agy: mode forced to default, home sessions mirrored for this project only, and the session-only Always allow. */
@@ -480,7 +439,7 @@ async function resumeTurn(bridge, run, provider) {
   bridge.send({ type: "get_messages", id: "history" });
   await bridge.waitFor(() => bridge.responses("get_messages", fromSwitch).length > 0, 10000, "get_messages");
   const history = JSON.stringify(bridge.responses("get_messages", fromSwitch)[0]?.data ?? {});
-  const restored = provider === "grok" || provider === "agy" ? history.includes("Restored") || history.includes("Fix the title") : history.includes("Fix the title") || history.includes("Hello");
+  const restored = provider === "agy" ? history.includes("Restored") || history.includes("Fix the title") : history.includes("Fix the title") || history.includes("Hello");
   checks.push(check("resumed-messages", restored, history.slice(0, 400)));
   return checks;
 }
@@ -686,13 +645,6 @@ async function main() {
   if (args.command === "cleanup") process.exit(cleanup());
   if (args.command === "gtk") {
     const provider = args.provider;
-    if (hiddenGtkProvider(provider)) {
-      console.error(
-        `gtk --provider ${provider} is a usage error. Prove that adapter with drive --provider ${provider}. A stored ${provider} is gtk --provider stale-${provider}.`
-      );
-      usage();
-      process.exit(2);
-    }
     if (!GTK_PROVIDERS.includes(provider)) {
       usage();
       process.exit(2);

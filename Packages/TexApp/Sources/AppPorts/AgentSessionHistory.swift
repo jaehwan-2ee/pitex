@@ -4,6 +4,8 @@ import Foundation
 /// which backend owns a saved chat, how old it is, and the title search.
 public enum AgentSessionHistory {
     /// Bridge mirrors are named `<backend>-<id>.jsonl`; any other file is pi's own.
+    /// `codex` and `grok` are retired direct backends, recognised only so their old
+    /// mirrors stay out of the history list instead of opening as pi sessions.
     public static func source(fileName: String) -> String {
         ["claude", "agy", "codex", "grok"].first { fileName.hasPrefix("\($0)-") } ?? "pi"
     }
@@ -13,8 +15,6 @@ public enum AgentSessionHistory {
         switch source {
         case "claude": "Claude Code"
         case "agy": "Antigravity"
-        case "codex": "Codex"
-        case "grok": "Grok"
         default: "pi"
         }
     }

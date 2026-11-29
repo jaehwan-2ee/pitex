@@ -1,5 +1,5 @@
 // Per-project map from a Pitex session file to a CLI conversation id
-// (Codex thread id, Claude session id, Grok or Antigravity ACP session id).
+// (Claude session id, Antigravity ACP session id).
 // The history list keeps scanning *.jsonl; this index is not a jsonl file,
 // so it never shows up as its own conversation.
 
@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 
 import { storedTodos, type TodoItem } from "./todos.ts";
 
+// Name kept from the first bridge backend: renaming it would orphan every saved Claude and agy mapping.
 export const INDEX_NAME = "codex-session-index.json";
 
 export interface SessionRecord {
@@ -15,7 +16,7 @@ export interface SessionRecord {
   model?: string;
   /** Permission mode the user picked for this conversation; absent means default. */
   mode?: string;
-  /** The last todo list, for CLIs whose own history does not replay it (Claude Code, Codex). */
+  /** The last todo list, for CLIs whose own history does not replay it (Claude Code). */
   todos?: TodoItem[];
   /** Claude Code: the message a rewound conversation resumes at, until the next prompt branches from it. */
   resumeAt?: string;
@@ -129,8 +130,11 @@ export function appendUserMessage(sessionPath: string, userText: string): void {
   });
 }
 
-/** Bridge backends whose session files are named `<id>-<uuid>.jsonl`. */
-const BRIDGE_BACKENDS = ["claude", "codex", "grok", "agy"];
+/**
+ * Bridge backends whose session files are named `<id>-<uuid>.jsonl`. `codex` and `grok` are
+ * retired direct backends, kept so their old mirrors still read as another assistant's.
+ */
+const BRIDGE_BACKENDS = ["claude", "agy", "codex", "grok"];
 
 /** The bridge backend that wrote a session file, or null for any other name (pi's own files). */
 export function sessionBackend(sessionPath: string): string | null {

@@ -442,9 +442,7 @@
 "settings.ai.agent" = "Pitex Agent";
 "settings.ai.backend" = "Motor del asistente";
 "settings.ai.backend_pi" = "pi (inicio de sesión del proveedor)";
-"settings.ai.backend_codex" = "Codex CLI (tu inicio de sesión)";
 "settings.ai.backend_claude" = "Claude Code (tu inicio de sesión)";
-"settings.ai.backend_grok" = "Grok CLI (tu inicio de sesión)";
 "settings.ai.backend_agy" = "Antigravity CLI (tu inicio de sesión)";
 "settings.ai.backend_note" = "pi inicia sesión con su propio proveedor. Claude Code usa `claude` y Antigravity CLI usa `agy` en este equipo. Pitex no lee esos archivos de credenciales. Antigravity CLI pide permiso antes de ejecutar un comando, pero edita archivos del proyecto sin preguntar.";
 "settings.ai.backend_apple_fm" = "Apple Foundation Models (en este Mac)";

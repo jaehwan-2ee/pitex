@@ -442,9 +442,7 @@
 "settings.ai.agent" = "Pitex Agent";
 "settings.ai.backend" = "Cách chạy trợ lý";
 "settings.ai.backend_pi" = "pi (đăng nhập nhà cung cấp)";
-"settings.ai.backend_codex" = "Codex CLI (đăng nhập của bạn)";
 "settings.ai.backend_claude" = "Claude Code (đăng nhập của bạn)";
-"settings.ai.backend_grok" = "Grok CLI (đăng nhập của bạn)";
 "settings.ai.backend_agy" = "Antigravity CLI (đăng nhập của bạn)";
 "settings.ai.backend_note" = "pi đăng nhập bằng nhà cung cấp của chính nó. Claude Code dùng `claude` và Antigravity CLI dùng `agy` trên máy này. Pitex không đọc các tệp thông tin đăng nhập đó. Antigravity CLI hỏi trước khi chạy lệnh, nhưng sửa tệp trong dự án mà không hỏi.";
 "settings.ai.backend_apple_fm" = "Apple Foundation Models (trên Mac này)";

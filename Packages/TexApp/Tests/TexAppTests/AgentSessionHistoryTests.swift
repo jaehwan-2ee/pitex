@@ -6,6 +6,7 @@ final class AgentSessionHistoryTests: XCTestCase {
     func testTheBadgeComesFromTheFilePrefix() {
         XCTAssertEqual(AgentSessionHistory.source(fileName: "claude-0b1c.jsonl"), "claude")
         XCTAssertEqual(AgentSessionHistory.source(fileName: "agy-x.jsonl"), "agy")
+        // Retired direct backends: recognised so their old mirrors stay hidden, never opened as pi.
         XCTAssertEqual(AgentSessionHistory.source(fileName: "codex-x.jsonl"), "codex")
         XCTAssertEqual(AgentSessionHistory.source(fileName: "grok-x.jsonl"), "grok")
         XCTAssertEqual(AgentSessionHistory.source(fileName: "2026-11-20T10-00-00_abc.jsonl"), "pi")

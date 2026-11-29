@@ -265,7 +265,7 @@ export function approvalPresentation(
   const command = textField(input, "command");
   const filePath = filePathOf(input);
   const kind = toolName === "Bash" ? "command" : FILE_TOOLS.has(toolName) ? "file" : "permissions";
-  // displayName is the raw tool name ("Bash"). Codex and Grok cards use a
+  // displayName is the raw tool name ("Bash"). The other cards use a
   // human title, and the detail is the command or path rather than the
   // model's short description of that action.
   const explicit = options.title?.trim() ?? "";
