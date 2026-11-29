@@ -6,6 +6,12 @@ on:
   pull_request:
     paths: ['Linux/**', '.github/workflows/ibus-compat.yml', 'Tools/audit-ibus-capslock.py', 'Tools/IBusCompatProbe/**']
   workflow_dispatch:
+# A newer push to a pull request cancels that PR's older run. Runs on main, tags,
+# manual dispatches and reusable calls each get their own group and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   caps:
     runs-on: ubuntu-24.04
