@@ -39,7 +39,7 @@ impl Drop for Temp {
 
 // Native subprocess fixture: no shell quoting/PowerShell/MSYS dependency.
 const COMPILER: &str = r#"
-use std::{env, fs, path::PathBuf, process::Command, thread, time::Duration};
+use std::{env, fs, io::Write, path::PathBuf, process::Command, thread, time::Duration};
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let tool = env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
@@ -63,6 +63,9 @@ fn main() {
     let stem = main.file_stem().unwrap();
     let log = out.join(stem).with_extension("log");
     let text = fs::read_to_string(&main).unwrap_or_default();
+    // One line per pass, outside the build directory the helper resets.
+    fs::OpenOptions::new().create(true).append(true).open(out.parent().unwrap().join("compiler-runs.txt")).unwrap().write_all(b"pass\n").unwrap();
+    if text.contains("NOLOG") { std::process::exit(1); }
     if text.contains("LOOP") {
         let child = Command::new(env::current_exe().unwrap()).arg("--descendant").spawn().unwrap();
         fs::write(out.join("descendant.pid"), child.id().to_string()).unwrap();
@@ -74,9 +77,18 @@ fn main() {
         fs::write(log, "! Fixture compilation failed.\nNo pages of output.\n").unwrap();
         std::process::exit(1);
     }
-    if text.contains("CITE") {
-        fs::write(out.join(stem).with_extension("aux"), "\\citation{key}\n\\bibdata{refs}\n").unwrap();
-    }
+    // Like TeX: read the previous .aux, then rewrite it on every pass. Lines
+    // another engine or a removed package (PKG) wrote break this pass.
+    let aux = out.join(stem).with_extension("aux");
+    let previous = fs::read_to_string(&aux).ok();
+    let foreign = previous.as_deref().is_some_and(|p| {
+        !p.starts_with(&format!("% {tool}\n")) || (p.contains("PKG") && !text.contains("PKG"))
+    });
+    let mut next = format!("% {tool}\n");
+    if text.contains("PKG") { next += "PKG\n"; }
+    if text.contains("CITE") { next += "\\citation{key}\n\\bibdata{refs}\n"; }
+    if text.contains("LABELS") { next += "\\newlabel{draft}{{1}{1}}\n"; }
+    fs::write(&aux, next).unwrap();
     if text.contains("BIBLATEX") {
         fs::write(out.join(stem).with_extension("bcf"), "BIB=refs\n").unwrap();
     }
@@ -84,10 +96,15 @@ fn main() {
     let body = format!("engine={tool} {} {} {bbl}", text, chapter.unwrap_or_default());
     fs::write(out.join(stem).with_extension("pdf"), format!("%PDF-1.4\n/Type /Page\n{body}\n%%EOF\n")).unwrap();
     let cwd = env::current_dir().unwrap();
-    fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(main).display(), cwd.join("chapter.tex").display())).unwrap();
-    let recoverable = if text.contains("ERROR_PDF") { "! Undefined control sequence.\n" } else { "" };
-    fs::write(log, format!("{recoverable}Output written on main.pdf (1 page).\n")).unwrap();
-    if text.contains("ERROR_PDF") { std::process::exit(1); }
+    fs::write(out.join(stem).with_extension("synctex"), format!("SyncTeX Version:1\nInput:1:{}\nInput:2:{}\nContent:\n", cwd.join(&main).display(), cwd.join("chapter.tex").display())).unwrap();
+    let error = text.contains("ERROR_PDF") || foreign;
+    let recoverable = if error { "! Undefined control sequence.\n" } else { "" };
+    // References settle once an earlier pass left the .aux.
+    let rerun = if text.contains("LABELS") && previous.is_none() {
+        "LaTeX Warning: Label(s) may have changed. Rerun to get cross-references right.\n"
+    } else { "" };
+    fs::write(log, format!("{recoverable}{rerun}Output written on main.pdf (1 page).\n")).unwrap();
+    if error { std::process::exit(1); }
 }
 "#;
 
@@ -500,6 +517,128 @@ fn helper_crash_closes_job_and_stops_the_compiler_tree() {
     assert_stopped(descendant);
 }
 
+fn compiler_runs(out: &Path) -> usize {
+    fs::read_to_string(out.join("compiler-runs.txt"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn unchanged_references_reuse_auxiliaries() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    peer.update(
+        1,
+        json!([{ "path":main, "text":"LABELS first" }]),
+        json!([]),
+    );
+    let first = peer.published(1);
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2, "a cold build reruns for references");
+    peer.update(
+        2,
+        json!([{ "path":main, "text":"LABELS second" }]),
+        json!([]),
+    );
+    assert!(body(&peer.published(2)).contains("LABELS second"));
+    assert_eq!(compiler_runs(&out), 3, "an edit reuses the settled .aux");
+    peer.quit();
+}
+
+#[test]
+fn auxiliaries_of_another_engine_are_never_reused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+    peer.update(1, json!([{ "path":main, "text":"% !TEX program = pdflatex\nLABELS" }]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2);
+    peer.update(2, json!([{ "path":main, "text":"LABELS xelatex" }]), json!([]));
+    let second = peer.published(2);
+    assert_eq!(second["errors"], 0, "{}", body(&second));
+    assert!(body(&second).contains("engine=xelatex"));
+    assert_eq!(compiler_runs(&out), 4, "an engine change starts cold");
+    peer.quit();
+}
+
+#[test]
+fn warm_pass_that_fails_is_redone_cold() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    peer.update(1, json!([{ "path":main, "text":"LABELS PKG" }]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    // The removed package's .aux lines break the warm pass; cold is clean.
+    peer.update(2, json!([{ "path":main, "text":"LABELS" }]), json!([]));
+    let second = peer.published(2);
+    assert_eq!(second["errors"], 0, "{}", body(&second));
+    assert_eq!(compiler_runs(&out), 5);
+    peer.quit();
+}
+
+#[test]
+fn dropped_biblatex_does_not_run_biber_on_a_warm_pass() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let bin = tex_tools(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    fs::write(root.join("refs.bib"), "saved entry").unwrap();
+    let mut peer = Peer::from_path(&root, &out, &bin, None);
+    peer.update(1, json!([{ "path":main, "text":"BIBLATEX" }]), json!([]));
+    let first = peer.published(1);
+    peer.release(&first);
+    assert_eq!(compiler_runs(&out), 2);
+    peer.update(2, json!([{ "path":main, "text":"plain" }]), json!([]));
+    peer.published(2);
+    assert_eq!(compiler_runs(&out), 3, "a stale .bcf must not start biber");
+    peer.quit();
+}
+
+#[test]
+fn stale_output_is_never_republished_and_failure_restarts_cold() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let main = root.join("main.tex");
+    let out = temp.0.join("preview");
+    let mut peer = Peer::new(&root, &out, compiler());
+    peer.update(
+        1,
+        json!([{ "path":main, "text":"LABELS first" }]),
+        json!([]),
+    );
+    let first = peer.published(1);
+    peer.release(&first);
+    // The compiler dies without a log or PDF: generation 1's must not stand in.
+    peer.update(2, json!([{ "path":main, "text":"NOLOG" }]), json!([]));
+    let failed = peer.event();
+    assert_eq!(failed["event"], "failed", "{failed}");
+    assert_eq!(failed["generation"], 2);
+    peer.update(
+        3,
+        json!([{ "path":main, "text":"LABELS third" }]),
+        json!([]),
+    );
+    assert!(body(&peer.published(3)).contains("LABELS third"));
+    assert_eq!(
+        compiler_runs(&out),
+        6,
+        "the failed warm pass is redone cold and leaves no reusable .aux"
+    );
+    peer.quit();
+}
+
 #[test]
 fn invalid_override_cannot_modify_outside_project_and_can_recover() {
     let temp = Temp::new();
@@ -576,6 +715,10 @@ fn real_tex() {
     peer.update(2, json!([]), json!([root.join("chapter.tex")]));
     let second = peer.published(2);
     assert_eq!(second["errors"], 0);
+    eprintln!(
+        "real_tex elapsed_ms first={} second={}",
+        first["elapsed_ms"], second["elapsed_ms"]
+    );
     peer.quit();
 }
 
@@ -689,4 +832,58 @@ fn verify_native_synctex(root: &Path, publication: &Value) {
         Some("1"),
         "{inverse_text}"
     );
+}
+
+// FolderScanLimits.swift caps the app's walk at 50,000 names and 2,000
+// directories; the snapshot copy also stops at 1 GiB of sources.
+fn refused_then_recovers(root: &Path, out: &Path, undo: impl FnOnce()) {
+    let mut peer = Peer::new(root, out, compiler());
+    peer.update(1, json!([]), json!([]));
+    let refused = peer.event();
+    assert_eq!(refused["event"], "failed", "{refused}");
+    assert_eq!(refused["generation"], 1);
+    assert!(refused["message"].as_str().unwrap().contains("preview copies at most"), "{refused}");
+    assert_eq!(compiler_runs(out), 0, "an oversized project never compiles");
+    undo();
+    peer.update(2, json!([]), json!([]));
+    let recovered = peer.published(2);
+    assert!(body(&recovered).contains("disk chapter"));
+    peer.quit();
+}
+
+#[test]
+fn oversized_source_bytes_are_refused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let out = temp.0.join("preview");
+    let big = root.join("video.bin");
+    // Sparse: no 1 GiB write on the test machine, only on the old helper's copy.
+    fs::File::create(&big).unwrap().set_len((1 << 30) + 1).unwrap();
+    refused_then_recovers(&root, &out, || fs::remove_file(&big).unwrap());
+    assert!(!out.join("sources").join("video.bin").exists());
+}
+
+#[test]
+fn too_many_directories_are_refused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let out = temp.0.join("preview");
+    let tree = root.join("tree");
+    for i in 0..2_000 {
+        fs::create_dir_all(tree.join(i.to_string())).unwrap();
+    }
+    refused_then_recovers(&root, &out, || fs::remove_dir_all(&tree).unwrap());
+}
+
+#[test]
+fn too_many_names_are_refused() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let out = temp.0.join("preview");
+    let names = root.join("names");
+    fs::create_dir(&names).unwrap();
+    for i in 0..50_000 {
+        fs::File::create(names.join(i.to_string())).unwrap();
+    }
+    refused_then_recovers(&root, &out, || fs::remove_dir_all(&names).unwrap());
 }

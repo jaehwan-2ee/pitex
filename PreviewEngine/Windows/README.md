@@ -12,6 +12,9 @@ on every update. Sources and compiler outputs stay in the session directory;
 the project is never modified. VCS metadata, `.pitex-live`, `.pitex-preview`,
 `node_modules`, and Python environment/cache directories are excluded.
 Directory symlinks/junctions are not traversed; file symlinks are copied.
+Only files whose size or modification time changed are copied again. A
+project past the app's folder-walk caps (50,000 names, 2,000 directories) or
+over 1 GiB of sources fails the generation instead of being copied.
 Absolute `\input` paths and source dependencies outside the workspace cannot
 receive unsaved overrides. Relative project inputs receive overrides normally.
 
