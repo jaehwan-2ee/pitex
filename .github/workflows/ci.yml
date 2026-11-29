@@ -14,7 +14,13 @@ jobs:
     strategy:
       matrix:
         os: [macos-latest, ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # The macOS leg runs on the owner's M2 (self-hosted runner "mini-m2") for
+    # pushes, manual runs and pull requests from branches of this repository;
+    # hosted macOS runners wait hours in the queue. Fork pull requests stay on
+    # GitHub-hosted runners, and repository settings hold every outside
+    # contributor's run for approval. The runner takes one job at a time and
+    # its job hooks empty the workspace before and after each job.
+    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted","macOS","pitex-m2"]') || matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
