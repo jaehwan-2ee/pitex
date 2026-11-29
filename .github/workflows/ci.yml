@@ -15,6 +15,31 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    # Lets the three macOS window jobs skip pull requests that cannot affect
+    # them; a skipped required job counts as passed. Runs where it does not
+    # wait in the hosted queue, as the macOS leg of `updates` does.
+    name: Changed paths
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.paths.outputs.mac }}
+    steps:
+      - id: paths
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # Pushes and manual runs always run the window jobs.
+          mac=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PULL_REQUEST/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            grep -qE '^(Mac|Packages|Tools)/|^\.github/workflows/ci\.yml$' <<<"$files" || mac=false
+          fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+
   updates:
     name: Update installers (${{ matrix.os }})
     strategy:
@@ -96,6 +121,9 @@ jobs:
     # rendered sidebar suite is the `macos-sidebar-ocr` job, because the
     # Vision OCR it reads the screen with does not work in the virtual Mac.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
+    # Runs unless `changes` said no, so a failed `changes` cannot skip it.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +134,7 @@ jobs:
         id: build
         run: |
           xcodebuild -project Mac/Pitex.xcodeproj -scheme Pitex \
-            -configuration Release -derivedDataPath build \
+            -configuration Release -derivedDataPath build -jobs 4 \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
       - uses: actions/setup-node@v4
@@ -131,12 +159,12 @@ jobs:
           path: /tmp/pitex-document-layout-current/
           if-no-files-found: warn
       - name: Native editor regression checks
-        run: swift test --package-path Packages/TexApp --build-system native
+        run: swift test --package-path Packages/TexApp --build-system native --jobs 4
       # The whole package: the Ubuntu job cannot see Darwin-only Foundation
       # behavior such as /private-prefixed enumeration of /var and /tmp.
       - name: TexCore, Git and subprocess regression checks
         run: |
-          swift test --package-path Packages/TexCore --build-system native
+          swift test --package-path Packages/TexCore --build-system native --jobs 4
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin check-git-performance --
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin check-ime-completion --
       - name: Native highlighting checks
@@ -183,6 +211,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # sshd below needs root, and its host key goes into ~/.ssh/known_hosts.
+          # A runner without passwordless sudo for sshd skips this step.
+          if ! sudo -n -l /usr/sbin/sshd >/dev/null 2>&1; then
+            echo "::notice::Skipped: this runner cannot start sshd as root."
+            exit 0
+          fi
           preview_ssh_dir=$(mktemp -d "$RUNNER_TEMP/pitex-preview-ssh.XXXXXX")
           preview_sshd_pid=""
           trap 'if [ -n "$preview_sshd_pid" ]; then sudo kill "$preview_sshd_pid" || true; fi; hdiutil detach "$preview_ssh_dir/dmg" >/dev/null 2>&1 || true' EXIT
@@ -251,6 +285,8 @@ jobs:
     # required check: it reports, and a long queue wait here blocks no merge.
     name: macOS sidebar OCR checks (hosted)
     runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -279,9 +315,11 @@ jobs:
     # leg of `updates` they run in a macOS 27 virtual Mac on the owner's M4
     # (runner "mini-m4-vm"), not on his desktop. The VM is shared: the
     # runner's job hook waits until no other GUI session holds it.
-    # There the `macos` job runs on the same guest, so the steps both jobs
+    # There the `macos` job runs on the same macOS 27, so the steps both jobs
     # share are hosted-only here: one guest cannot afford them twice per run.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'xcode-27' || fromJSON('["self-hosted","macOS","pitex-gui"]') }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -297,7 +335,7 @@ jobs:
         id: build
         run: |
           xcodebuild -project Mac/Pitex.xcodeproj -scheme Pitex \
-            -configuration Release -derivedDataPath build \
+            -configuration Release -derivedDataPath build -jobs 4 \
             -skipPackagePluginValidation -skipMacroValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
       # Keep the older checks running if this new regression fails; the
