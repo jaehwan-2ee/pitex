@@ -471,6 +471,10 @@ final class WorkspaceModel: ObservableObject {
     /// Unsaved text of open tabs other than the active one, by canonical
     /// URL, gathered at each structure refresh for the project index.
     private var openBufferTexts: [URL: String] = [:]
+    /// The last index covered a build root's tree, not the active file alone.
+    private var indexedAsProject = false
+    /// `\bibitem` keys from the last index.
+    private var indexedBibitems: [String] = []
 
     /// Build issues followed by static ones — what the Issues pane, the
     /// gutter and Next/Previous Issue show.
@@ -2467,21 +2471,22 @@ final class WorkspaceModel: ObservableObject {
             .contentModificationDate?.timeIntervalSince1970) ?? 0
     }
 
-    /// Completion key sets: labels merge every project .tex file
-    /// (mtime-cached disk reads) with the active buffer, which may hold
-    /// unsaved edits; citations merge every project .bib file via
-    /// `bibliographyItems` with the active buffer when a .bib is open.
+    /// Completion key sets: labels are the index's (the build root's tree,
+    /// unsaved buffers included); with the active file indexed alone, the
+    /// lexed labels of every other project .tex (mtime-cached) join them.
+    /// Citations merge every project .bib file via `bibliographyItems`,
+    /// `\bibitem` keys, and the active buffer when a .bib is open.
     private func refreshCompletionKeys(text: String, mtimes: [URL: Double]) {
-        let activeIsTex = activeDocumentURL?.pathExtension.lowercased() == "tex"
-        var (labels, vocabulary) = cachedProjectLabels(mtimes: mtimes)
-        if activeIsTex {
-            labels.formUnion(labelItems.map(\.name))
+        var (scanned, vocabulary) = cachedProjectLabels(mtimes: mtimes)
+        var labels = Set(labelItems.map(\.name))
+        if !indexedAsProject { labels.formUnion(scanned) }
+        if activeDocumentURL?.pathExtension.lowercased() == "tex" {
             vocabulary.formUnion(CompletionVocabulary.scan(text))
         }
         if projectLabels != labels { projectLabels = labels }
         projectVocabulary = vocabulary
 
-        var citations = Set(bibliographyItems.map(\.key))
+        var citations = Set(bibliographyItems.map(\.key)).union(indexedBibitems)
         if activeDocumentURL?.pathExtension.lowercased() == "bib" {
             citations.formUnion(Self.parseBibliographyKeys(text))
         }
@@ -2511,7 +2516,9 @@ final class WorkspaceModel: ObservableObject {
                 continue
             }
             let text = try? Self.readExactUTF8(file)
-            let parsed = text.map { Set(Self.parseLabels($0).map(\.name)) } ?? []
+            // The lexer's labels, so comments and verbatim stay out.
+            let parsed = text.flatMap { try? LanguageFileSnapshot(sourceID: "labels", revision: 0, source: $0) }
+                .map { Set($0.references.filter { $0.kind == .label }.map(\.key)) } ?? []
             let scanned = text.map(CompletionVocabulary.scan) ?? CompletionVocabulary()
             projectLabelCache[file] = (modified, parsed, scanned)
             labels.formUnion(parsed)
@@ -2568,6 +2575,8 @@ final class WorkspaceModel: ObservableObject {
     /// static issues. Index IDs are canonical paths; rows carry the
     /// project's own URL form so a click activates the file like a tab.
     private func applyLanguageIndex(_ indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?) {
+        indexedAsProject = indexed?.isProject ?? false
+        indexedBibitems = indexed?.index.references.filter { $0.record.kind == .bibliographyEntry }.map(\.record.key) ?? []
         guard let indexed, let projectURL else {
             if !outlineItems.isEmpty { outlineItems = [] }
             if !labelItems.isEmpty { labelItems = [] }
@@ -2988,43 +2997,9 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    nonisolated private static let labelRegex = try? NSRegularExpression(pattern: #"\\label\{([^}]*)\}"#)
     nonisolated private static let bibliographyRegex = try? NSRegularExpression(
         pattern: #"@([A-Za-z]+)\s*\{\s*([^,\s]+)"#
     )
-
-    /// UTF-16 offsets of every line start, built in one pass. Line numbers
-    /// are then a binary search instead of a rescan from offset 0 per match.
-    nonisolated private static func lineStartOffsets(_ text: NSString) -> [Int] {
-        var starts = [0]
-        for index in 0..<text.length where text.character(at: index) == 0x0A {
-            starts.append(index + 1)
-        }
-        return starts
-    }
-
-    /// 1-based line containing `location` — the count of '\n' strictly
-    /// before it, plus one.
-    nonisolated private static func lineNumber(at location: Int, lineStarts: [Int]) -> Int {
-        var lo = 0, hi = lineStarts.count - 1
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2
-            if lineStarts[mid] <= location { lo = mid } else { hi = mid - 1 }
-        }
-        return lo + 1
-    }
-
-    nonisolated static func parseLabels(_ text: String, lineStarts suppliedStarts: [Int]? = nil) -> [DocumentLabelItem] {
-        guard let regex = labelRegex else { return [] }
-        let nsText = text as NSString
-        let lineStarts = suppliedStarts ?? lineStartOffsets(nsText)
-        return regex.matches(in: text, range: NSRange(location: 0, length: nsText.length)).map { match in
-            DocumentLabelItem(
-                id: String(match.range.location), name: nsText.substring(with: match.range(at: 1)),
-                line: lineNumber(at: match.range.location, lineStarts: lineStarts)
-            )
-        }
-    }
 
     /// `%[ \t]*(TODO|DONE):[ \t]*(…)` — one item per comment line, in file
     /// order like the reference editor's checklist.
