@@ -16,6 +16,16 @@ final class AgentSessionHistoryTests: XCTestCase {
         XCTAssertEqual(AgentSessionHistory.sourceLabel("pi"), "pi")
     }
 
+    func testARestartReopensOnlyASavedChatOfTheSameBackend() {
+        let saved: (String) -> Bool = { $0 != "/s/claude-new.jsonl" }
+        XCTAssertEqual(AgentSessionHistory.reopenable(sessionFile: "/s/claude-a.jsonl", backend: "claude", exists: saved), "/s/claude-a.jsonl")
+        XCTAssertEqual(AgentSessionHistory.reopenable(sessionFile: "/s/2026_abc.jsonl", backend: "pi", exists: saved), "/s/2026_abc.jsonl")
+        XCTAssertNil(AgentSessionHistory.reopenable(sessionFile: "/s/claude-a.jsonl", backend: "agy", exists: saved), "another backend")
+        XCTAssertNil(AgentSessionHistory.reopenable(sessionFile: "/s/claude-new.jsonl", backend: "claude", exists: saved), "nothing on disk yet")
+        XCTAssertNil(AgentSessionHistory.reopenable(sessionFile: nil, backend: "claude", exists: saved))
+        XCTAssertNil(AgentSessionHistory.reopenable(sessionFile: "", backend: "pi", exists: saved))
+    }
+
     func testRelativeAge() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         func ago(_ seconds: TimeInterval) -> AgentSessionHistory.Age {

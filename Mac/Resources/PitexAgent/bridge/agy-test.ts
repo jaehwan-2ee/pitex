@@ -519,6 +519,8 @@ test("agy approvals: deny, allow once, and a session-only always allow without a
   const answers = () => traffic(record).filter((line) => !line.method && line.result?.outcome);
   try {
     await adapter.handleCommand({ type: "prompt", id: "p1", message: "touch it" }, host);
+    const file = String((responses.find((item) => item.id === "p1")?.data as { sessionFile?: string } | undefined)?.sessionFile ?? "");
+    assert.match(file, /agy-.*\.jsonl$/, "the prompt reply names the file the host reopens after a crash");
     await waitUntil("approval 1", () => count(events, "approval_request") === 1);
     const approval = events.find((event) => event.type === "approval_request");
     assert.equal(approval?.kind, "command");

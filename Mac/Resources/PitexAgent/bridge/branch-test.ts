@@ -245,6 +245,10 @@ test("fork_session copies the first turns into a new Claude session and switches
   try {
     await adapter.handleCommand({ type: "get_state", id: "s" }, collected.host);
     assert.deepEqual((reply("get_state").data as Json).capabilities, { steer: false, images: true, fork: true, rewind: { conversation: true, files: true } });
+    // The host reopens this file after a crash or restart.
+    const sessionFile = (reply("get_state").data as Json).sessionFile as string;
+    assert.match(sessionFile, /claude-.*\.jsonl$/);
+    assert.equal((reply("prompt").data as Json).sessionFile, sessionFile);
     const original = readFileSync(join(dir, (await import("node:fs")).readdirSync(dir).find((name) => name.startsWith("claude-") && name.endsWith(".jsonl"))!), "utf8");
 
     // The host shows a third prompt the bridge never saw (a crash restart): no cut at all.

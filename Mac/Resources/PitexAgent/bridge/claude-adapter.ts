@@ -705,7 +705,8 @@ export class ClaudeAdapter implements CliAdapter {
       this.resumeAt = null;
       this.remember();
     }
-    host.respond(command.type, true, {}, undefined, command.id);
+    // The host reopens this file after a crash or restart.
+    host.respond(command.type, true, { sessionFile: this.sessionPath }, undefined, command.id);
   }
 
   private async abort(host: AdapterHost, id?: string): Promise<void> {
@@ -1026,6 +1027,7 @@ export class ClaudeAdapter implements CliAdapter {
         : null,
       thinkingLevel: this.thinkingLevel(),
       mode: this.modeState(),
+      ...(this.sessionPath ? { sessionFile: this.sessionPath } : {}),
       // A message pushed mid-turn becomes its own turn after this one (seen live), not a steer.
       capabilities: { steer: false, images: true, fork: true, rewind: { conversation: true, files: true } },
     };
