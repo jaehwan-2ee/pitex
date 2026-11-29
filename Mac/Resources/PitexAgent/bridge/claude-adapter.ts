@@ -9,8 +9,21 @@
 //
 // SDK 0.3.312: permissionMode is always passed (an omitted mode can start
 // in "auto"). It is "default" unless the user picked acceptEdits or plan for
-// this conversation (CLAUDE_MODES); bypassPermissions is never offered. settingSources [] is
-// the SDK's isolation mode so filesystem settings cannot pre-approve tools.
+// this conversation (CLAUDE_MODES); bypassPermissions is never offered.
+//
+// Chat sessions load what Claude Code loads for the user: settingSources
+// ["user"] brings the user's CLAUDE.md, settings, MCP servers and skills. The
+// project's CLAUDE.md comes in through add-dir of the cwd with
+// CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1. Project and local settings
+// stay unloaded: a repo's .claude/settings.json can set env (an API base URL
+// that would receive the user's login token), hooks and helper commands.
+// managedSettings makes only managed allow rules and hooks count, so no user
+// or plugin allow rule or settings hook can approve a tool past canUseTool;
+// pitex's own SDK hook (shellHook) still runs. Pitex's bundled LaTeX skills
+// load as a local plugin (the PitexAgent folder) with no MCP discovery. No
+// skills or allowedTools are passed, so the Skill tool still asks.
+// The catalog probe only lists models and keeps the SDK's isolation mode
+// (settingSources [], strict empty MCP config), so it starts no MCP server.
 // interrupt() and the session AbortController require streaming input.
 // Resume passes the session id to options.resume.
 //
@@ -31,6 +44,7 @@ import { randomUUID } from "node:crypto";
 import { accessSync, existsSync, constants as fsConstants, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { promptImages, statsFromUsage, type AdapterHost, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import {
@@ -82,13 +96,15 @@ export const CLAUDE_SIGNED_OUT =
   "Claude Code is not logged in. Run `claude auth login` in a terminal, then try again.";
 
 const SDK_URL = new URL("./vendor/claude-agent-sdk/sdk.mjs", import.meta.url);
+/** The PitexAgent folder (bridge/ and skills/): a Claude Code plugin whose skills are pitex's bundled ones. */
+const PITEX_AGENT_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 export interface ClaudeQueryOptions {
   cwd: string;
   pathToClaudeCodeExecutable: string;
   permissionMode: string;
   includePartialMessages: boolean;
-  settingSources: [];
+  settingSources: [] | ["user"];
   canUseTool: (
     toolName: string,
     input: Record<string, unknown>,
@@ -100,8 +116,13 @@ export interface ClaudeQueryOptions {
   systemPrompt: { type: "preset"; preset: "claude_code"; append?: string };
   resume?: string;
   stderr: (data: string) => void;
-  strictMcpConfig: boolean;
-  mcpServers: Record<string, never>;
+  /** Catalog probe only: no MCP server starts. Chat omits both so the CLI loads the user's servers. */
+  strictMcpConfig?: true;
+  mcpServers?: Record<string, never>;
+  managedSettings?: { allowManagedPermissionRulesOnly: true; allowManagedHooksOnly: true };
+  /** The cwd, so Claude Code loads the project's CLAUDE.md (with CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD). */
+  additionalDirectories?: string[];
+  plugins?: { type: "local"; path: string; skipMcpDiscovery: true }[];
   persistSession: boolean;
   env: Record<string, string>;
   hooks: { PreToolUse: { matcher: string; hooks: (() => Promise<Json>)[] }[] };
@@ -129,7 +150,7 @@ export interface ClaudeQueryHandle extends AsyncIterable<unknown> {
   setPermissionMode?(mode: string): Promise<void>;
   applyFlagSettings?(settings: Record<string, unknown>): Promise<void>;
   supportedModels(): Promise<SdkModelInfo[]>;
-  /** The slash commands this CLI offers; with `settingSources: []` only Claude Code's built-in ones. */
+  /** The slash commands this CLI offers: built-in ones, the user's, and the bundled skills. */
   supportedCommands?(): Promise<SdkSlashCommand[]>;
   /** Restores the checkpointed files to their state at that user message (`dryRun` only lists them). */
   rewindFiles?(userMessageId: string, options?: { dryRun?: boolean }): Promise<unknown>;
@@ -597,7 +618,7 @@ export class ClaudeAdapter implements CliAdapter {
       pathToClaudeCodeExecutable: binary,
       permissionMode: this.mode,
       includePartialMessages: true,
-      settingSources: [],
+      settingSources: this.catalogProbe ? [] : ["user"],
       canUseTool: (toolName, input, toolOptions) => this.onCanUseTool(toolName, input, toolOptions),
       abortController: controller,
       systemPrompt: {
@@ -608,14 +629,23 @@ export class ClaudeAdapter implements CliAdapter {
       stderr: () => {
         // CLI diagnostics stay off the pi event stream.
       },
-      strictMcpConfig: true,
-      mcpServers: {},
       persistSession: !this.catalogProbe,
       env: this.childEnv,
       enableFileCheckpointing: !this.catalogProbe,
       // Every shell tool the CLI has (PowerShell is an opt-in preview on Windows).
       hooks: { PreToolUse: [{ matcher: "Bash|PowerShell|Monitor", hooks: [async () => this.shellHook()] }] },
     };
+    if (this.catalogProbe) {
+      options.strictMcpConfig = true;
+      options.mcpServers = {};
+    } else {
+      options.managedSettings = { allowManagedPermissionRulesOnly: true, allowManagedHooksOnly: true };
+      options.additionalDirectories = [this.cwd];
+      options.env = { ...this.childEnv, CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: "1" };
+      if (existsSync(join(PITEX_AGENT_ROOT, "skills"))) {
+        options.plugins = [{ type: "local", path: PITEX_AGENT_ROOT, skipMcpDiscovery: true }];
+      }
+    }
     if (this.modelId) options.model = this.modelId;
     if (this.effort) options.effort = this.effort;
     if (resumeId) options.resume = resumeId;

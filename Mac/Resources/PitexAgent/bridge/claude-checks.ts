@@ -303,7 +303,8 @@ test("claude adapter sources do not reference credential files", () => {
   assert.match(adapter, /private mode = "default";/);
   assert.match(adapter, /permissionMode: this\.mode,/);
   assert.deepEqual(CLAUDE_MODES.map((mode) => mode.id), ["default", "acceptEdits", "plan"]);
-  assert.match(adapter, /settingSources: \[\]/);
+  // Project and local settings stay unloaded: a repo's .claude/settings.json can set env, hooks and helpers.
+  assert.equal(/settingSources: [^;,]*"(project|local)"/.test(adapter), false);
 });
 
 test("claude child env drops API-key and billing overrides", () => {
@@ -509,8 +510,17 @@ test("a catalog probe does not persist a claude session", async () => {
       sessionDir: dir,
       env: { PATH: "", HOME: dir, CLAUDE_PATH: binary, PITEX_CATALOG_PROBE: "1" },
     });
-    assert.equal(opened[0].options.persistSession, false);
-    assert.equal(opened[0].options.cwd, dir);
+    const probe = opened[0].options;
+    assert.equal(probe.persistSession, false);
+    assert.equal(probe.cwd, dir);
+    // Listing models must not load settings, spawn MCP servers, or read any CLAUDE.md.
+    assert.deepEqual(probe.settingSources, []);
+    assert.equal(probe.strictMcpConfig, true);
+    assert.deepEqual(probe.mcpServers, {});
+    assert.equal("plugins" in probe, false);
+    assert.equal("additionalDirectories" in probe, false);
+    assert.equal("managedSettings" in probe, false);
+    assert.equal(Object.hasOwn(probe.env, "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD"), false);
   } finally {
     await adapter.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -559,12 +569,22 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     await waitUntil(() => opened[0]?.query.modesSet.includes("default") === true, "permission mode reset");
     const first = opened[0].options;
     assert.equal(first.permissionMode, "default");
-    assert.deepEqual(first.settingSources, []);
+    // User CLAUDE.md, MCP servers and skills load as in Claude Code; project settings do not.
+    assert.deepEqual(first.settingSources, ["user"]);
+    assert.deepEqual(first.managedSettings, { allowManagedPermissionRulesOnly: true, allowManagedHooksOnly: true });
     assert.equal(first.cwd, dir);
     assert.equal(first.pathToClaudeCodeExecutable, binary);
     assert.equal(first.resume, undefined);
-    assert.equal(first.strictMcpConfig, true);
-    assert.deepEqual(first.mcpServers, {});
+    assert.equal("strictMcpConfig" in first, false);
+    assert.equal("mcpServers" in first, false);
+    // The project's CLAUDE.md comes in through Claude Code's own add-dir loader.
+    assert.deepEqual(first.additionalDirectories, [dir]);
+    assert.equal(first.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD, "1");
+    // The bundled LaTeX skills load as a plugin with no MCP discovery.
+    assert.equal(first.plugins?.length, 1);
+    assert.equal(first.plugins?.[0].type, "local");
+    assert.equal(first.plugins?.[0].skipMcpDiscovery, true);
+    assert.ok(existsSync(join(first.plugins?.[0].path ?? "", "skills", "latex-compile", "SKILL.md")));
     assert.equal(first.persistSession, true);
     assert.equal(first.includePartialMessages, true);
     assert.equal(first.systemPrompt.preset, "claude_code");
@@ -576,7 +596,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(Object.hasOwn(first.env, "CLAUDE_CODE_OAUTH_TOKEN"), false);
     assert.equal(Object.hasOwn(first.env, "ANTHROPIC_BASE_URL"), false);
     assert.equal("allowedTools" in first, false);
-    assert.equal("additionalDirectories" in first, false);
+    assert.equal("skills" in first, false);
 
     await adapter.handleCommand({ type: "get_available_models", id: "models" }, collected.host);
     const models = (response(collected.responses, "get_available_models").data as { models: { id: string; provider: string }[] }).models;
@@ -635,7 +655,8 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(response(collected.responses, "switch_session").success, true);
     assert.equal(opened[1].options.resume, "sess-1");
     assert.equal(opened[1].options.permissionMode, "default");
-    assert.deepEqual(opened[1].options.settingSources, []);
+    assert.deepEqual(opened[1].options.settingSources, ["user"]);
+    assert.deepEqual(opened[1].options.additionalDirectories, [dir]);
     assert.equal(opened[1].options.cwd, dir);
     assert.equal(opened[1].options.pathToClaudeCodeExecutable, binary);
     assert.equal(opened[1].options.model, "claude-opus-4-7");
@@ -650,7 +671,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(response(collected.responses, "new_session").success, true);
     assert.equal(opened[2].options.resume, undefined);
     assert.equal(opened[2].options.permissionMode, "default");
-    assert.deepEqual(opened[2].options.settingSources, []);
+    assert.deepEqual(opened[2].options.settingSources, ["user"]);
     assert.equal(opened[2].options.cwd, dir);
 
     const blob = JSON.stringify({ events: collected.events, responses: collected.responses, permissions: opened.map((item) => item.query.permissions) });
