@@ -26,7 +26,7 @@ The window command is `gtk --provider claude`.
 
 ## What a chat loads
 
-User settings, `~/.claude/CLAUDE.md`, the user's MCP servers and skills, and Pitex's bundled skills (a local plugin). Of the opened folder it loads `CLAUDE.md` and `.claude/CLAUDE.md`. Measured with CLI 2.1.332: `CLAUDE.local.md` and the `CLAUDE.md` of parent folders do not load, and project or local `.claude/settings*.json` stay off. The fakes cannot show this. A proof needs the real `claude`, the real `HOME` for its login, and a project folder whose `CLAUDE.md` holds a codeword.
+User settings, `~/.claude/CLAUDE.md`, the user's MCP servers and skills, and Pitex's bundled skills (a local plugin). Of the opened folder Claude Code loads `CLAUDE.md` and `.claude/CLAUDE.md`; the bridge appends the rest that Claude Code itself loads: `CLAUDE.local.md` and the `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` of every parent folder, farthest first, with their `@imports`. Project or local `.claude/settings*.json` stay off. A Claude Code older than 2.1.118 has no `--managed-settings`, so the bridge runs it isolated (no settings, MCP servers or memory) and the chat shows an "update Claude Code" notice: `FAKE_VERSION=2.1.117 ... gtk --provider claude` shows it in `03-assistant.png`. The fakes cannot show the memory files. A proof needs the real `claude`, the real `HOME` for its login, and a project folder whose `CLAUDE.md` holds a codeword.
 
 ## Gotchas
 

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -528,6 +528,82 @@ test("a catalog probe does not persist a claude session", async () => {
   }
 });
 
+test("a Claude Code older than 2.1.118 runs isolated and says to update it", async () => {
+  for (const reported of ["2.1.117 (Claude Code)", "not a version", null]) {
+    const dir = mkdtempSync(join(tmpdir(), "pitex-claude-old-"));
+    const binary = join(dir, "claude");
+    writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const opened: Opened[] = [];
+    const adapter = new ClaudeAdapter({
+      query: scriptedQuery(opened, "script"),
+      authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+      version: async () => reported,
+    });
+    const collected = collect();
+    try {
+      await adapter.start({ cwd: dir, sessionDir: dir, env: { PATH: "", HOME: dir, CLAUDE_PATH: binary } });
+      assert.equal(adapter.unavailableReason, null, "the chat still works");
+      const options = opened[0].options;
+      // --managed-settings is unknown before 2.1.118: without it user allow rules could pass canUseTool.
+      assert.deepEqual(options.settingSources, []);
+      assert.equal(options.strictMcpConfig, true);
+      assert.deepEqual(options.mcpServers, {});
+      assert.equal("managedSettings" in options, false);
+      assert.equal("plugins" in options, false);
+      assert.equal("additionalDirectories" in options, false);
+      await adapter.handleCommand({ type: "get_state", id: "s" }, collected.host);
+      await adapter.handleCommand({ type: "get_state", id: "s2" }, collected.host);
+      const notices = collected.events.filter((event) => event.type === "extension_ui_request" && event.method === "notify");
+      assert.equal(notices.length, 1, `${reported}: one notice`);
+      assert.match(String(notices[0].message), /older than 2\.1\.118[\s\S]*update Claude Code/);
+    } finally {
+      await adapter.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("parent folders' CLAUDE.md and CLAUDE.local.md load the way Claude Code loads them", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pitex-claude-memory-"));
+  const home = join(root, "home");
+  const parent = join(home, "papers");
+  const project = join(parent, "thesis");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  mkdirSync(join(parent, ".claude"), { recursive: true });
+  mkdirSync(join(project, "notes"), { recursive: true });
+  writeFileSync(join(home, "CLAUDE.md"), "HOMEWORD");
+  writeFileSync(join(home, ".claude", "CLAUDE.md"), "USERWORD");
+  writeFileSync(join(parent, ".claude", "CLAUDE.md"), "PARDOT");
+  writeFileSync(join(parent, "CLAUDE.local.md"), "PARLOCAL");
+  writeFileSync(join(project, "CLAUDE.md"), "ROOTWORD");
+  writeFileSync(join(project, "CLAUDE.local.md"), "PROJLOCAL see @notes/style.md and `@notes/ignored.md`\n```\n@notes/fenced.md\n```\n");
+  writeFileSync(join(project, "notes", "style.md"), "IMPORTWORD @../CLAUDE.local.md");
+  writeFileSync(join(project, "notes", "ignored.md"), "SPANWORD");
+  writeFileSync(join(project, "notes", "fenced.md"), "FENCEWORD");
+  const binary = join(root, "claude");
+  writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const opened: Opened[] = [];
+  const adapter = new ClaudeAdapter({
+    query: scriptedQuery(opened, "script"),
+    authStatus: async () => ({ stdout: '{"loggedIn":true}', code: 0 }),
+    version: async () => "2.1.332 (Claude Code)",
+  });
+  try {
+    await adapter.start({ cwd: project, sessionDir: root, developerInstructions: "Be brief", env: { PATH: "", HOME: home, CLAUDE_PATH: binary } });
+    const append = String(opened[0].options.systemPrompt.append);
+    assert.ok(append.startsWith("Be brief\n\n"), append);
+    const order = ["HOMEWORD", "PARDOT", "PARLOCAL", "PROJLOCAL", "IMPORTWORD"].map((word) => append.indexOf(word));
+    assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `farthest first, imports after: ${append}`);
+    assert.match(append, new RegExp(`Contents of ${join(parent, "CLAUDE.local.md").replace(/[\\.]/g, "\\$&")} \\(user's private project instructions, not checked in\\)`));
+    // Claude Code loads these itself: the user's own CLAUDE.md and the opened folder's CLAUDE.md.
+    for (const word of ["USERWORD", "ROOTWORD", "SPANWORD", "FENCEWORD"]) assert.equal(append.includes(word), false, word);
+    assert.equal(append.split("PROJLOCAL").length, 2, "an import cycle reads each file once");
+  } finally {
+    await adapter.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("claude fake query round trip approves, resumes, and starts a clean session", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pitex-claude-round-"));
   const binary = join(dir, "claude");
@@ -547,6 +623,7 @@ test("claude fake query round trip approves, resumes, and starts a clean session
         code: 0,
       };
     },
+    version: async () => "2.1.332 (Claude Code)",
   });
   const collected = collect();
   try {
@@ -589,7 +666,8 @@ test("claude fake query round trip approves, resumes, and starts a clean session
     assert.equal(first.persistSession, true);
     assert.equal(first.includePartialMessages, true);
     assert.equal(first.systemPrompt.preset, "claude_code");
-    assert.equal(first.systemPrompt.append, "Be brief");
+    // Any CLAUDE.md in the temp folder's parents follows the developer instructions.
+    assert.match(String(first.systemPrompt.append), /^Be brief(\n\nContents of [\s\S]*)?$/);
     assert.equal(first.env.PITEX_TEST, "1");
     assert.equal(first.env.HOME, dir);
     assert.equal(Object.hasOwn(first.env, "ANTHROPIC_API_KEY"), false);
