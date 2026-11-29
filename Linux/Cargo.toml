@@ -8,7 +8,6 @@ members = [
     "crates/git-core",
     "crates/build-core",
     "crates/synctex-core",
-    "crates/ai-core",
     "crates/app-ports",
     "crates/project-feature",
     "crates/editor-feature",

@@ -29,7 +29,6 @@
   "language-core": "LanguageCore",
   "build-core": "BuildCore",
   "synctex-core": "SyncTeXCore",
-  "ai-core": "AICore",
   "git-core": "GitCore",
   "app-ports": "AppPorts",
   "project-feature": "ProjectFeature",
@@ -75,12 +74,6 @@
     "project-core"
    ]
   },
-  "ai-core": {
-   "dependencies": [
-    "tex-domain",
-    "document-session-core"
-   ]
-  },
   "git-core": {
    "dependencies": []
   },
@@ -104,7 +97,6 @@
    "dependencies": [
     "document-session-core",
     "language-core",
-    "ai-core",
     "app-ports"
    ]
   },

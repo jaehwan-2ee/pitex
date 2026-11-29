@@ -32,8 +32,7 @@ let package = Package(
                 .product(name: "ProjectCore", package: "TexCore"),
                 .product(name: "DocumentSessionCore", package: "TexCore"),
                 .product(name: "BuildCore", package: "TexCore"),
-                .product(name: "SyncTeXCore", package: "TexCore"),
-                .product(name: "AICore", package: "TexCore")
+                .product(name: "SyncTeXCore", package: "TexCore")
             ]
         ),
         .target(
@@ -49,7 +48,6 @@ let package = Package(
             dependencies: [
                 .product(name: "DocumentSessionCore", package: "TexCore"),
                 .product(name: "LanguageCore", package: "TexCore"),
-                .product(name: "AICore", package: "TexCore"),
                 "AppPorts"
             ]
         ),

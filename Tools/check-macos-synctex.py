@@ -273,7 +273,7 @@ final class EquationPreviewController {
         + editor + ghost_stub + check
     )
     modules = ["BuildCore", "SyncTeXCore", "TexDomain", "DocumentSessionCore", "ProjectCore",
-               "EditorMacAdapter", "EditorFeature", "AppPorts", "LanguageCore", "AICore"]
+               "EditorMacAdapter", "EditorFeature", "AppPorts", "LanguageCore"]
     # SyntaxHighlighting.swift provides the real EditorAnalysis the
     # editor Coordinator uses for line math — production source, not a
     # stub. Its AppearanceSettings dependency comes from

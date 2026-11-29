@@ -18,15 +18,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-core"
-version = "0.0.0"
-dependencies = [
- "document-session-core",
- "serde",
- "tex-domain",
-]
-
-[[package]]
 name = "alacritty_terminal"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -221,7 +212,6 @@ dependencies = [
 name = "editor-feature"
 version = "0.0.0"
 dependencies = [
- "ai-core",
  "app-ports",
  "document-session-core",
  "language-core",
