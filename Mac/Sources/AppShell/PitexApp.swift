@@ -1774,7 +1774,8 @@ final class WorkspaceModel: ObservableObject {
                 // A restored/existing PDF has no build identifier; the
                 // .synctex fingerprint still keeps stale results failing closed.
                 buildID: activeBuildID?.rawValue ?? "existing-pdf",
-                mainRelativePath: sourceRelativePath
+                mainRelativePath: sourceRelativePath,
+                displayedPDF: retainedPDF?.data
             )
             // The await may have raced a build start, workspace switch or
             // target change — this binding belongs to the older context.
@@ -2932,6 +2933,10 @@ final class WorkspaceModel: ObservableObject {
         let stem = (relative as NSString).deletingPathExtension
         BuildOutputCleaner.clean(stem: stem, extensions: Self.generatedOutputExtensions, in: root)
         latestBuiltPDFName = nil
+        // The binding's PDF and .synctex are gone; an editing preview's live in its session.
+        if retainedPDF?.isEmbeddedPreview != true {
+            invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
+        }
         terminalSession.feed("\u{001B}[90mcleaned generated files for \(stem)\u{001B}[0m\r\n")
         consoleSection = .terminal
         bottomPanelVisible = true

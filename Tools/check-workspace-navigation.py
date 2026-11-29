@@ -645,6 +645,39 @@ import SyncTeXCore
         require(large < small * 1.5 + 3,
                 "A bound Cmd-click must not scale with PDF size: median \(large) ms vs \(small) ms")
         print("PASS bound Cmd-click cost is independent of PDF size")
+
+        // ── Binding must match the displayed bytes ───────────────────
+        // An external writer (latexmk -pvc in the terminal) can rewrite
+        // the PDF between a build capturing its bytes and the bind hashing
+        // the file; clicks must not then map through a PDF not on screen.
+        try original.write(to: pdfURL)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: synctexGZ.path)
+        let raced = WorkspaceModel()
+        await raced.open(main)
+        require(raced.syncTeXBinding != nil, "raced: open must bind SyncTeX")
+        try (original + Data(" ".utf8)).write(to: pdfURL)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: synctexGZ.path)
+        await raced.refreshSyncTeXBinding(pdfURL: pdfURL, sourceRelativePath: raced.buildSourceRelativePath()!)
+        await raced.syncForward(line: 105, column: 0)
+        require(raced.syncTeXBinding == nil,
+                "A binding whose PDF differs from the displayed bytes must be refused")
+        await raced.close()
+        print("PASS binding to a PDF that is not on screen is refused")
+
+        // ── Build > Clean drops the binding ──────────────────────────
+        try original.write(to: pdfURL)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: synctexGZ.path)
+        let cleaned = WorkspaceModel()
+        await cleaned.open(main)
+        require(cleaned.syncTeXBinding != nil, "cleaned: open must bind SyncTeX")
+        cleaned.cleanBuildArtifacts()
+        await cleaned.syncForward(line: 105, column: 0)
+        require(cleaned.syncTeXBinding == nil, "Clean must drop the SyncTeX binding to the deleted PDF")
+        if case .unavailable = cleaned.buildState {} else {
+            require(false, "After Clean the next click must clear the preview, got \(cleaned.buildState)")
+        }
+        await cleaned.close()
+        print("PASS Build > Clean drops the binding and clears the preview")
     }
 }
 '''
