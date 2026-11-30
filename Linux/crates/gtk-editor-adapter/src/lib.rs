@@ -285,6 +285,18 @@ impl GtkEditorAdapter {
                 length: (end.offset() - start.offset()) as i64,
             };
         }
+        // `desired_text` mirrors the buffer between edits: its rope counts
+        // the UTF-16 units without copying the text before the caret.
+        {
+            let desired = self.shared.desired_text.borrow();
+            if self.shared.pending_edit.borrow().is_none() && desired.char_len() == self.buffer.char_count() as usize {
+                let location = desired.char_to_utf16(start.offset() as usize);
+                return EditorTextRange {
+                    location: location as i64,
+                    length: (desired.char_to_utf16(end.offset() as usize) - location) as i64,
+                };
+            }
+        }
         let buf_start = self.buffer.start_iter();
         let text = self.buffer.text(&buf_start, &end, true).to_string();
         let location = char_offset_to_utf16(&text, start.offset() as usize);
