@@ -482,11 +482,13 @@ struct StepDelay: ExpressibleByFloatLiteral {
         }
 
         driver.steps = [
-            // B: continue 'in' — two candidates, still literal.
-            (0.05, {
+            // B: continue 'in' — two candidates, still literal. Gated like
+            // the later popup checks: when a system event ends AppKit's
+            // loop, the editor shows the popup again a moment later.
+            gated(0.05, "\\", visible: true) {
                 requirePopup("before prefix edit")
                 type("in")
-            }),
+            },
             // AppKit closes the bare-backslash popup before redispatching
             // the typed key. Allow the production 200ms debounce to show
             // the automatically filtered popup before testing liveness.

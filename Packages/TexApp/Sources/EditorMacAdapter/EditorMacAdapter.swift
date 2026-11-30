@@ -71,6 +71,8 @@ private final class SessionTextView: NSTextView {
     /// AppKit ended its popup loop on an event it does not handle, without
     /// an acceptance.
     private var completionEndedBySystemEvent = false
+    /// Popups reopened in a row after a system event ended them.
+    private var systemEndedReopens = 0
 
     override func complete(_ sender: Any?) {
         guard !isCompleting, !hasMarkedText() else { return }
@@ -92,11 +94,26 @@ private final class SessionTextView: NSTextView {
         super.complete(sender)
         // The popup window's own move notice can reach AppKit's loop after
         // it starts (a slow machine), ending it with nothing chosen. Show
-        // the popup again, a bounded number of times.
-        for _ in 0..<3 where completionEndedBySystemEvent && string == originalText && selectedRange() == originalSelection {
-            completionEndedBySystemEvent = false
-            completionHandledInput = false
-            super.complete(sender)
+        // the popup again once that event is handled; reopening here would
+        // see it again and end at once.
+        // AppKit may also end the loop on such an event without any callback.
+        let endingEvent = ownerWindow?.currentEvent?.type
+        let endedBySystem = completionEndedBySystemEvent
+            || (!completionHandledInput && (endingEvent == .appKitDefined || endingEvent == .systemDefined))
+        if endedBySystem, string == originalText, selectedRange() == originalSelection,
+           ownerWindow?.isKeyWindow == true, systemEndedReopens < 3 {
+            systemEndedReopens += 1
+            // A run-loop callback, like the typing trigger: a tracking loop
+            // inside a MainActor job would starve fresh tasks.
+            RunLoop.main.add(Timer(timeInterval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.string == originalText, self.selectedRange() == originalSelection,
+                          self.window?.firstResponder === self else { return }
+                    self.complete(nil)
+                }
+            }, forMode: .common)
+        } else {
+            systemEndedReopens = 0
         }
 
         // With no selected row AppKit consumes Return to close its popup,
@@ -136,7 +153,7 @@ private final class SessionTextView: NSTextView {
         if movement == NSTextMovement.other.rawValue {
             let event = window?.currentEvent?.type
             guard event == .leftMouseUp || event == .leftMouseDown else {
-                if isCompleting, event != .keyDown { completionEndedBySystemEvent = true }
+                if isCompleting, event == .appKitDefined || event == .systemDefined { completionEndedBySystemEvent = true }
                 return
             }
         }
