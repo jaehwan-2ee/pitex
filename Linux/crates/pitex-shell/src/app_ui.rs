@@ -1436,6 +1436,7 @@ impl AppState {
             }
             if let Some(map) = &map {
                 map.set_view(editor.view());
+                editor.track_view(map);
             }
             if let Some(overlay) = ui.editor_overlay.borrow().as_ref() {
                 if let Some(old) = self.fold_chip.borrow_mut().take() {

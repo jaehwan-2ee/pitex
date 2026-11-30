@@ -9,7 +9,7 @@
 
 use app_ports::{merge_pending_edit, DocumentMutation, DocumentMutationResult, DocumentSnapshot};
 use document_session_core::DocumentText;
-use editor_feature::{EditorDecorationSnapshot, EditorTextRange};
+use editor_feature::{EditorDecoration, EditorDecorationSnapshot, EditorTextRange};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -37,9 +37,19 @@ pub fn utf16_offset_to_char_offset(text: &str, utf16_offset: usize) -> usize {
     count
 }
 
+/// Decoration tags cover the visible lines and this many on either side.
+/// Tagging all 2.4M tokens of an 8 MB file held the UI for 3.3 s.
+const TAGGED_MARGIN_LINES: i32 = 1000;
+
 struct Shared {
     committed: RefCell<DocumentSnapshot>,
     decorations: RefCell<Option<(usize, EditorDecorationSnapshot)>>,
+    /// The only spans holding decoration tags; the marks move with edits.
+    tagged: RefCell<Vec<(gtk4::TextMark, gtk4::TextMark)>>,
+    retag_queued: Cell<bool>,
+    /// The editor and every view showing its buffer (the minimap), with
+    /// the signal handlers that follow their scrolling.
+    views: RefCell<Vec<(gtk4::glib::WeakRef<sourceview5::View>, Rc<RefCell<Vec<Handler>>>)>>,
     /// Mirrors the buffer: `committed` plus `unsent`.
     desired_text: RefCell<DocumentText>,
     unsent: RefCell<Unsent>,
@@ -61,6 +71,8 @@ struct Shared {
     /// applies it to `desired_text` instead of copying the whole buffer.
     pending_edit: RefCell<Option<(i32, i32, String, i32)>>,
 }
+
+type Handler = (gtk4::glib::WeakRef<gtk4::glib::Object>, gtk4::glib::SignalHandlerId);
 
 /// What `desired_text` holds beyond the committed text.
 enum Unsent {
@@ -138,6 +150,9 @@ impl GtkEditorAdapter {
         let shared = Rc::new(Shared {
             committed: RefCell::new(snapshot.clone()),
             decorations: RefCell::new(None),
+            tagged: RefCell::new(Vec::new()),
+            retag_queued: Cell::new(false),
+            views: RefCell::new(Vec::new()),
             desired_text: RefCell::new(snapshot.text.clone()),
             unsent: RefCell::new(Unsent::Nothing),
             is_submitting: Cell::new(false),
@@ -171,6 +186,8 @@ impl GtkEditorAdapter {
             });
         }
 
+        Self::follow(&shared, &view);
+
         let adapter = Self {
             view,
             buffer,
@@ -183,6 +200,52 @@ impl GtkEditorAdapter {
 
     pub fn view(&self) -> &sourceview5::View {
         &self.view
+    }
+
+    /// Keeps decoration colors on the lines `other` (the minimap) shows.
+    pub fn track_view(&self, other: &impl IsA<sourceview5::View>) {
+        Self::follow(&self.shared, other.as_ref());
+    }
+
+    /// Scrolling, a jump, a search hit or the minimap moves the lines
+    /// `view` shows: tag them before the next paint.
+    fn follow(shared: &Rc<Shared>, view: &sourceview5::View) {
+        let handlers: Rc<RefCell<Vec<Handler>>> = Rc::default();
+        let weak = Rc::downgrade(shared);
+        let watch = {
+            let handlers = Rc::downgrade(&handlers);
+            move |adjustment: &gtk4::Adjustment| {
+                let weak = weak.clone();
+                let schedule = move |_: &gtk4::Adjustment| {
+                    let Some(shared) = weak.upgrade() else { return };
+                    if shared.retag_queued.replace(true) {
+                        return;
+                    }
+                    let weak = weak.clone();
+                    gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH_IDLE, move || {
+                        if let Some(shared) = weak.upgrade() {
+                            shared.retag_queued.set(false);
+                            Self::retag(&shared);
+                        }
+                        gtk4::glib::ControlFlow::Break
+                    });
+                };
+                let Some(handlers) = handlers.upgrade() else { return };
+                let object = adjustment.upcast_ref::<gtk4::glib::Object>().downgrade();
+                handlers.borrow_mut().push((object.clone(), adjustment.connect_value_changed(schedule.clone())));
+                handlers.borrow_mut().push((object, adjustment.connect_changed(schedule)));
+            }
+        };
+        if let Some(adjustment) = view.vadjustment() {
+            watch(&adjustment);
+        }
+        let id = view.connect_vadjustment_notify(move |view| {
+            if let Some(adjustment) = view.vadjustment() {
+                watch(&adjustment);
+            }
+        });
+        handlers.borrow_mut().push((view.upcast_ref::<gtk4::glib::Object>().downgrade(), id));
+        shared.views.borrow_mut().push((view.downgrade(), handlers));
     }
 
     /// Dies with the adapter's shared state (document copies, decoration
@@ -521,63 +584,193 @@ impl GtkEditorAdapter {
         }
     }
 
-    /// Applies syntax decorations as buffer `TextTag`s keyed by token kind.
-    /// Range inputs are UTF-8 (language-core `SourceRange`), converted to char
-    /// offsets through the committed text — the buffer holds exactly that
-    /// revision (checked below), so no document copy out of GTK is needed.
-    /// The snapshot is kept for the next diff, so it is taken by value.
+    /// Applies syntax decorations as buffer `TextTag`s keyed by token kind,
+    /// to the visible lines and a margin around them (`retag` follows the
+    /// view). Range inputs are UTF-8 (language-core `SourceRange`), converted
+    /// to char offsets through the committed text: the buffer holds exactly
+    /// that revision (checked below). The snapshot is kept for the next diff
+    /// and for retagging, so it is taken by value.
     pub fn apply_decorations(&self, snapshot: EditorDecorationSnapshot) {
-        let committed = self.shared.committed.borrow();
+        let shared = &self.shared;
+        let committed = shared.committed.borrow();
         if snapshot.document_revision != committed.revision {
             return; // stale decoration revision — dropped, matching checked()
         }
-        let text = committed.text.as_str();
-        let changed = self.shared.decorations.borrow().as_ref()
-            .map(|(len, old)| snapshot.changed_tokens(old, text.len() as i64 - *len as i64))
-            .unwrap_or(0..snapshot.decorations.len());
-        if !changed.is_empty() {
-            let decorations = &snapshot.decorations[changed];
-            let first = decorations.first().unwrap().range.utf8_offset.max(0) as usize;
-            let last = decorations.last().unwrap().range;
-            let end = (last.utf8_offset + last.utf8_length).max(0) as usize;
-            if first <= end && end <= text.len() && text.is_char_boundary(first) && text.is_char_boundary(end) {
-                let start_char = text[..first].chars().count() as i32;
-                let end_char = start_char + text[first..end].chars().count() as i32;
-                let begin = self.buffer.iter_at_offset(start_char);
-                let finish = self.buffer.iter_at_offset(end_char);
-                let table = self.buffer.tag_table();
-                table.foreach(|tag| {
-                    if tag.name().map(|n| n.starts_with("pitex.decoration.")).unwrap_or(false) {
-                        self.buffer.remove_tag(tag, &begin, &finish);
+        let text = &committed.text;
+        let tagged = Self::tagged_spans(&self.buffer, shared);
+        match shared.decorations.borrow_mut().take() {
+            Some((len, old)) if !tagged.is_empty() => {
+                let changed = snapshot.changed_tokens(&old, text.len() as i64 - len as i64);
+                if !changed.is_empty() {
+                    let first = &snapshot.decorations[changed.start].range;
+                    let last = &snapshot.decorations[changed.end - 1].range;
+                    let from = text.byte_to_char(first.utf8_offset.max(0) as usize) as i32;
+                    let to = text.byte_to_char((last.utf8_offset + last.utf8_length).max(0) as usize) as i32;
+                    for (start, end) in tagged {
+                        let (from, to) = (from.max(start), to.min(end));
+                        if from < to {
+                            Self::tag_span(&self.buffer, text, &snapshot.decorations, from, to);
+                        }
                     }
-                });
-                let mut tags = std::collections::HashMap::new();
-                let mut chars = text[first..end].chars();
-                let (mut byte, mut offset) = (first, start_char);
-                let mut position = |target: usize| {
-                    while byte < target {
-                        let ch = chars.next()?;
-                        byte += ch.len_utf8(); offset += 1;
-                    }
-                    (byte == target).then_some(offset)
-                };
-                for decoration in decorations {
-                    let start = decoration.range.utf8_offset.max(0) as usize;
-                    let end = (decoration.range.utf8_offset + decoration.range.utf8_length).max(0) as usize;
-                    if start >= end || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) { continue; }
-                    let (Some(start), Some(end)) = (position(start), position(end)) else { continue; };
-                    let name = editor_feature::decoration_tag_name(&decoration.token_kind);
-                    let tag = tags.entry(name).or_insert_with(|| table.lookup(name).unwrap_or_else(|| {
-                        let tag = gtk4::TextTag::new(Some(name));
-                        table.add(&tag);
-                        tag
-                    }));
-                    self.buffer.apply_tag(&*tag, &self.buffer.iter_at_offset(start), &self.buffer.iter_at_offset(end));
                 }
+            }
+            _ => {
+                let (start, end) = self.buffer.bounds();
+                Self::remove_decoration_tags(&self.buffer, &start, &end);
+                let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
+                for &(start, end) in &spans {
+                    Self::tag_span(&self.buffer, text, &snapshot.decorations, start, end);
+                }
+                Self::set_tagged_spans(&self.buffer, shared, &spans);
             }
         }
         let length = text.len();
         drop(committed);
-        *self.shared.decorations.borrow_mut() = Some((length, snapshot));
+        *shared.decorations.borrow_mut() = Some((length, snapshot));
+        Self::retag(shared);
+    }
+
+    /// Moves the tagged spans to the lines the views show once those leave
+    /// them. Waits for the next decorations while they describe an older
+    /// revision.
+    fn retag(shared: &Shared) {
+        let Some(buffer) = Self::live_views(shared).first().map(|view| view.buffer()) else { return };
+        let tagged = Self::tagged_spans(&buffer, shared);
+        let shown = Self::wanted_spans(shared, 0);
+        if shown.iter().all(|&(start, end)| tagged.iter().any(|&(from, to)| from <= start && end <= to)) {
+            return;
+        }
+        let committed = shared.committed.borrow();
+        let decorations = shared.decorations.borrow();
+        let Some((_, snapshot)) = decorations.as_ref() else { return };
+        if snapshot.document_revision != committed.revision {
+            return;
+        }
+        for (start, end) in tagged {
+            Self::remove_decoration_tags(&buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        }
+        let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
+        for &(start, end) in &spans {
+            Self::tag_span(&buffer, &committed.text, &snapshot.decorations, start, end);
+        }
+        Self::set_tagged_spans(&buffer, shared, &spans);
+    }
+
+    fn live_views(shared: &Shared) -> Vec<sourceview5::View> {
+        shared.views.borrow().iter().filter_map(|(view, _)| view.upgrade()).collect()
+    }
+
+    /// Char spans of the lines each view shows, `margin` lines wider on
+    /// either side, sorted with overlaps merged.
+    fn wanted_spans(shared: &Shared, margin: i32) -> Vec<(i32, i32)> {
+        let mut spans: Vec<(i32, i32)> = Self::live_views(shared)
+            .iter()
+            .map(|view| {
+                let buffer = view.buffer();
+                let rect = view.visible_rect();
+                let (top, _) = view.line_at_y(rect.y());
+                let (bottom, _) = view.line_at_y(rect.y() + rect.height());
+                let start = buffer.iter_at_line((top.line() - margin).max(0)).map_or(0, |i| i.offset());
+                let mut end = buffer.iter_at_line(bottom.line() + margin).unwrap_or_else(|| buffer.end_iter());
+                if !end.ends_line() {
+                    end.forward_to_line_end();
+                }
+                (start, end.offset())
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(i32, i32)> = Vec::new();
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
+    }
+
+    fn tagged_spans(buffer: &impl IsA<gtk4::TextBuffer>, shared: &Shared) -> Vec<(i32, i32)> {
+        let buffer = buffer.as_ref();
+        let offset = |mark: &gtk4::TextMark| buffer.iter_at_mark(mark).offset();
+        shared.tagged.borrow().iter().map(|(start, end)| (offset(start), offset(end))).collect()
+    }
+
+    fn set_tagged_spans(buffer: &impl IsA<gtk4::TextBuffer>, shared: &Shared, spans: &[(i32, i32)]) {
+        let buffer = buffer.as_ref();
+        let mut tagged = shared.tagged.borrow_mut();
+        for (start, end) in tagged.drain(..) {
+            buffer.delete_mark(&start);
+            buffer.delete_mark(&end);
+        }
+        for &(start, end) in spans {
+            tagged.push((
+                buffer.create_mark(None, &buffer.iter_at_offset(start), true),
+                buffer.create_mark(None, &buffer.iter_at_offset(end), false),
+            ));
+        }
+    }
+
+    fn remove_decoration_tags(buffer: &impl IsA<gtk4::TextBuffer>, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+        let buffer = buffer.as_ref();
+        buffer.tag_table().foreach(|tag| {
+            if tag.name().map(|n| n.starts_with("pitex.decoration.")).unwrap_or(false) {
+                buffer.remove_tag(tag, start, end);
+            }
+        });
+    }
+
+    /// Replaces the decoration tags in chars `start..end` with the tokens
+    /// that fall in it, clipped to it. `decorations` is sorted and its
+    /// tokens do not overlap.
+    fn tag_span(
+        buffer: &impl IsA<gtk4::TextBuffer>,
+        text: &DocumentText,
+        decorations: &[EditorDecoration],
+        start: i32,
+        end: i32,
+    ) {
+        let buffer = buffer.as_ref();
+        Self::remove_decoration_tags(buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        let (start_byte, end_byte) = (text.char_to_byte(start as usize), text.char_to_byte(end as usize));
+        let flat = text.as_str();
+        let token_end = |d: &EditorDecoration| (d.range.utf8_offset + d.range.utf8_length).max(0) as usize;
+        let first = decorations.partition_point(|d| token_end(d) <= start_byte);
+        let table = buffer.tag_table();
+        let mut tags = std::collections::HashMap::new();
+        for decoration in &decorations[first..] {
+            let from = decoration.range.utf8_offset.max(0) as usize;
+            if from >= end_byte {
+                break;
+            }
+            let to = token_end(decoration);
+            if from >= to || to > flat.len() || !flat.is_char_boundary(from) || !flat.is_char_boundary(to) {
+                continue;
+            }
+            let (from, to) = (from.max(start_byte), to.min(end_byte));
+            let name = editor_feature::decoration_tag_name(&decoration.token_kind);
+            let tag = tags.entry(name).or_insert_with(|| table.lookup(name).unwrap_or_else(|| {
+                let tag = gtk4::TextTag::new(Some(name));
+                table.add(&tag);
+                tag
+            }));
+            buffer.apply_tag(
+                &*tag,
+                &buffer.iter_at_offset(text.byte_to_char(from) as i32),
+                &buffer.iter_at_offset(text.byte_to_char(to) as i32),
+            );
+        }
+    }
+}
+
+impl Drop for GtkEditorAdapter {
+    /// The minimap outlives the editor: its handlers go with the editor.
+    fn drop(&mut self) {
+        for (_, handlers) in self.shared.views.borrow().iter() {
+            for (object, id) in handlers.borrow_mut().drain(..) {
+                if let Some(object) = object.upgrade() {
+                    object.disconnect(id);
+                }
+            }
+        }
     }
 }
