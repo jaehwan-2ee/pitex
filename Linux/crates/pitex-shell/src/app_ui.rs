@@ -6078,6 +6078,9 @@ pub(crate) fn row_list(store: &gio::ListStore, activate: impl Fn(u32) + 'static)
         text.set_wrap(data.wrap);
         text.set_ellipsize(if data.wrap { gtk4::pango::EllipsizeMode::None } else { gtk4::pango::EllipsizeMode::End });
         if data.dim { text.add_css_class("dim-label") } else { text.remove_css_class("dim-label") }
+        // The empty-list placeholder sits centered, a little below the top.
+        text.set_xalign(if data.dim { 0.5 } else { 0.0 });
+        row.set_margin_top(if data.dim { 20 } else { 3 });
         detail.set_text(&data.detail);
         detail.set_visible(!data.detail.is_empty());
         row.set_margin_start(data.indent);
