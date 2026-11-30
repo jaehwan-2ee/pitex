@@ -23,3 +23,15 @@ fn cyclic_form_refs_fail_fast_in_bounded_memory() {
         assert!(peak_kib < 256 * 1024, "peak RSS {peak_kib} KiB");
     }
 }
+
+/// Hundreds of thousands of empty boxes cost the parser more than its
+/// budget; the refused allocation once landed on an unchecked upstream
+/// handle and crashed. It must answer or refuse, never crash.
+#[test]
+fn a_refused_allocation_mid_parse_does_not_crash() {
+    let pdf = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../Fixtures/synctex/corrupt/dense-hboxes/main.pdf");
+    if let Some(index) = SyncTeXIndex::open(&pdf) {
+        index.edit(1, 100.0, 100.0, "main.pdf").unwrap();
+    }
+}

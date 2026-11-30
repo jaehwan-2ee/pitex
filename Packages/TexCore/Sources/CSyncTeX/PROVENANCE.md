@@ -18,6 +18,8 @@ Local changes, each marked `pitex patch` in the source:
 - `upstream/synctex_parser.c`, `_synctex_post_process_proxy`: when such a ref
   is the last node of the last sheet, upstream walked past the root and read
   through NULL (the CLI segfaults too). The walk now stops at the root.
+- `upstream/synctex_parser.c`, `__synctex_parse_sfi`: check the handle
+  allocation, which the budget below can refuse.
 - `upstream/synctex_parser.c`, `_synctex_smallest_container_v2`: compute box
   areas in `long long`. Upstream uses `long`, which is 32 bits on Windows, so
   line-box areas overflowed there and inverse search picked the wrong box.
@@ -31,7 +33,7 @@ pitex's own files:
 - Allocation budget: `synctex_parser_local.h` routes the parser's
   `_synctex_malloc` through `pitex_synctex_malloc`, which charges each node to a
   per-call budget (16 MiB + 16 bytes per byte of `.synctex` text for a parse,
-  16 MiB per query). A corrupt file with cyclic form refs once grew the parser
+  16 MiB + the parse's own use per query). A corrupt file with cyclic form refs once grew the parser
   without end. It now fails in about 0.1 s, and the app falls back to the CLI
   (`Fixtures/synctex/corrupt/cyclic-form-ref`).
 - `synctex_parser_local.h` is the embedding header upstream includes under

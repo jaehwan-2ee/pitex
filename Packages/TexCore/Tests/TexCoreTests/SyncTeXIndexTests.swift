@@ -93,6 +93,16 @@ final class SyncTeXIndexTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 10)
     }
 
+    /// A refused allocation mid-parse once hit an unchecked upstream handle.
+    func testRefusedAllocationMidParseDoesNotCrash() {
+        var pdf = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { pdf.deleteLastPathComponent() }
+        pdf.appendPathComponent("Fixtures/synctex/corrupt/dense-hboxes/main.pdf")
+        if let index = SyncTeXIndex(outputURL: pdf) {
+            XCTAssertNotNil(index.edit(page: 1, x: 100, y: 100, outputLabel: "main.pdf"))
+        }
+    }
+
     func testMissingSyncTeXFileYieldsNil() {
         let pdf = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("main.pdf")

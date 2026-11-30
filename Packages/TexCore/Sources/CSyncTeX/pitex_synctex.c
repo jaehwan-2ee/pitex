@@ -20,15 +20,16 @@
 
 struct pitex_synctex {
     synctex_scanner_p scanner;
+    size_t parse_bytes; /* node bytes the parse used; bounds each query too */
 };
 
-/* Node bytes allowed per query, and per parse on top of 16 bytes per byte of
- * .synctex text (the 400-page test book needs 47 MB for 14 MB of text). Only
- * a runaway (cyclic form refs in a corrupt file) reaches them; a failed open
- * then falls back to the CLI. */
+/* Node bytes allowed: a parse gets the base plus 16 per byte of .synctex text
+ * (real engine output needs about 3.4), a query the base plus what the parse
+ * used (a query's 48-byte handles never outnumber the 72+-byte nodes they
+ * point to). Only a runaway (cyclic form refs in a corrupt file) reaches
+ * them; a failed open then falls back to the CLI. */
 #define BUDGET_BASE ((size_t)16 << 20)
 #define BUDGET_PER_BYTE 16
-#define QUERY_BUDGET ((size_t)16 << 20)
 
 void *_synctex_malloc(size_t size);
 static _Thread_local size_t budget_left;
@@ -248,8 +249,10 @@ pitex_synctex *pitex_synctex_open(const char *output)
         return NULL;
     }
     scope = enter_c_locale();
-    start_budget(BUDGET_BASE + BUDGET_PER_BYTE * synctex_text_size(output));
+    size_t budget = BUDGET_BASE + BUDGET_PER_BYTE * synctex_text_size(output);
+    start_budget(budget);
     handle->scanner = synctex_scanner_new_with_output_file(output, NULL, 1);
+    handle->parse_bytes = budget - budget_left;
     leave_c_locale(scope);
     if (budget_spent && handle->scanner) {
         synctex_scanner_free(handle->scanner);
@@ -276,7 +279,7 @@ char *pitex_synctex_view(pitex_synctex *handle, const char *input, int line, int
     text_buffer buffer = {NULL, 0, 0, 0};
     synctex_node_p node;
     c_locale_scope scope = enter_c_locale();
-    start_budget(QUERY_BUDGET);
+    start_budget(BUDGET_BASE + handle->parse_bytes);
     if (synctex_display_query(handle->scanner, input, line, column, 0) > 0 && (node = synctex_scanner_next_result(handle->scanner)) != NULL) {
         append(&buffer, "SyncTeX result begin\n");
         do {
@@ -309,7 +312,7 @@ char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, co
     synctex_node_p node;
     const char *input;
     c_locale_scope scope = enter_c_locale();
-    start_budget(QUERY_BUDGET);
+    start_budget(BUDGET_BASE + handle->parse_bytes);
     if (synctex_edit_query(handle->scanner, page, (float)x, (float)y) > 0 && (node = synctex_scanner_next_result(handle->scanner)) != NULL &&
         (input = synctex_scanner_get_name(handle->scanner, synctex_node_tag(node))) != NULL) {
         append(&buffer, "SyncTeX result begin\n");

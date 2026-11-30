@@ -6290,7 +6290,9 @@ _synctex_make_hbox_contain_box(parent,_synctex_data_box(child));
                 }
                 if (synctex_node_type(child) == synctex_node_type_box_bdry || _synctex_tree_target(x_handle)) {
                     child = _synctex_tree_reset_child(x_handle);
-                    child = _synctex_new_handle_with_child(child);
+                    if (!(child = _synctex_new_handle_with_child(child))) { /* pitex patch: allocations can be refused */
+                        SYNCTEX_RETURN(SYNCTEX_STATUS_ERROR);
+                    }
                     __synctex_tree_set_sibling(child, x_handle);
                     x_handle = child;
                     _synctex_tree_set_target(x_handle, ns.node);
