@@ -155,6 +155,14 @@ fn random_editing_keeps_the_session_equal_to_the_buffer() {
                 assert_eq!(session.snapshot().text.to_string(), buffer_text(&buffer), "document {seed}, step {step}");
             }
             assert_eq!(adapter.text(), buffer_text(&buffer));
+            // The selection in UTF-16 units, as a walk over the buffer text counts it.
+            let from = rng.next(buffer.char_count() as usize + 1) as i32;
+            let to = (from + rng.next(6) as i32).min(buffer.char_count());
+            buffer.select_range(&buffer.iter_at_offset(from), &buffer.iter_at_offset(to));
+            let shown = buffer_text(&buffer);
+            let units = |chars: i32| shown.chars().take(chars as usize).map(char::len_utf16).sum::<usize>() as i64;
+            let range = adapter.selected_range();
+            assert_eq!((range.location, range.length), (units(from), units(to) - units(from)), "document {seed}, step {step}");
         }
     }
 }

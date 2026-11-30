@@ -102,7 +102,7 @@ impl Host {
             }
             self.now = self.now.max(deadline);
             let text = self.text.clone();
-            let commands = self.engine.poll(self.now, &|| text.clone());
+            let commands = self.engine.poll(self.now, &|| DocumentText::from(text.clone()));
             self.record(commands);
         }
         self.now = end;

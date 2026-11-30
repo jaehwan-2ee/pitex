@@ -122,8 +122,8 @@ pub struct UiHandles {
     pub remote_conflict_rows: RefCell<Option<gtk4::Box>>,
     pub sidebar_stack: RefCell<Option<gtk4::Stack>>,
     pub sidebar_section_dropdown: RefCell<Option<gtk4::DropDown>>,
-    pub outline_list: RefCell<Option<gtk4::ListBox>>,
-    pub labels_list: RefCell<Option<gtk4::ListBox>>,
+    pub outline_list: RefCell<Option<gio::ListStore>>,
+    pub labels_list: RefCell<Option<gio::ListStore>>,
     pub bib_list: RefCell<Option<gtk4::ListBox>>,
     pub bib_filter: RefCell<Option<gtk4::SearchEntry>>,
     pub todo_list: RefCell<Option<gtk4::ListBox>>,
@@ -149,7 +149,7 @@ pub struct UiHandles {
     pub console_section_dropdown: RefCell<Option<gtk4::DropDown>>,
     pub console_stack: RefCell<Option<gtk4::Stack>>,
     pub terminal: RefCell<Option<compat::ShellTerminal>>,
-    pub issues_list: RefCell<Option<gtk4::ListBox>>,
+    pub issues_list: RefCell<Option<gio::ListStore>>,
     pub issue_filter: RefCell<Option<gtk4::DropDown>>,
     pub build_log_view: RefCell<Option<gtk4::TextView>>,
     /// The `build_preview_pane` column holding the SyncTeX/PDF widgets —
@@ -1128,7 +1128,11 @@ impl AppState {
     /// `rehighlight()` — re-tokenize and push decorations + structure.
     pub fn rehighlight(&self) {
         let Some(editor) = &self.editor else { return };
-        let Some(snapshot) = &self.model.document_snapshot else { return };
+        // The editor's session, not the published snapshot: a reload or an
+        // outside edit reaches the session before the model, and tokens of
+        // an older revision are dropped by the adapter.
+        let newest = self.active_session.as_ref().map(|session| session.snapshot());
+        let Some(snapshot) = newest.as_ref().or(self.model.document_snapshot.as_ref()) else { return };
         let dialect = dialect_for(self.model.active_document_url.as_deref());
         // Markdown gets no lexer — the LaTeX tokenizer would grey out
         // everything after a `%`.
@@ -1389,6 +1393,10 @@ impl AppState {
             self.equation_preview.set_project_root(self.model.project_url.clone());
             self.equation_preview.set_document(self.model.active_document_url.clone());
             self.equation_preview.attach(adapter.view(), adapter.buffer());
+            let editor = Rc::downgrade(&adapter);
+            self.equation_preview.set_text_source(Rc::new(move || {
+                editor.upgrade().map(|editor| editor.shown_text()).unwrap_or_default()
+            }));
         }
         self.rebind_editor_widget();
         self.apply_editor_preferences();
@@ -1436,6 +1444,7 @@ impl AppState {
             }
             if let Some(map) = &map {
                 map.set_view(editor.view());
+                editor.track_view(map);
             }
             if let Some(overlay) = ui.editor_overlay.borrow().as_ref() {
                 if let Some(old) = self.fold_chip.borrow_mut().take() {
@@ -1708,6 +1717,14 @@ impl AppState {
     /// Re-highlight once typing pauses. The slot is a thread-local, not
     /// AppState: this runs while STATE is already borrowed (snapshot
     /// submission), so it must not borrow it again.
+    /// The editor shows the session's newest text; a changed text gets
+    /// highlighted again (an older revision's tokens are dropped with it).
+    pub(crate) fn refresh_editor_from_session(&self) {
+        if self.editor.as_ref().is_some_and(|editor| editor.refresh_from_session()) {
+            self.schedule_rehighlight();
+        }
+    }
+
     fn schedule_rehighlight(&self) {
         restart_timer(&HIGHLIGHT_SOURCE, ANALYSIS_DEBOUNCE, || {
             with_app_state_mut(|st| st.rehighlight());
@@ -2123,17 +2140,13 @@ impl AppState {
     pub fn reload_active(&mut self) {
         let confirm = self.store.confirm_overwrite();
         self.model.reload_active_document_from_disk(confirm);
-        if let Some(editor) = &self.editor {
-            editor.refresh_from_session();
-        }
+        self.refresh_editor_from_session();
         self.refresh_after_document_change();
     }
 
     pub fn resolve_conflict(&mut self, use_disk: bool) {
         self.model.resolve_conflict(use_disk);
-        if let Some(editor) = &self.editor {
-            editor.refresh_from_session();
-        }
+        self.refresh_editor_from_session();
         self.refresh_after_document_change();
     }
 
@@ -3626,9 +3639,8 @@ impl AppState {
 
     pub fn refresh_sidebar(&mut self) {
         let lang = self.language;
+        let structure_dirty = self.model.structure_revision != self.rendered_structure_revision.get();
         UI.with(|ui| {
-            let structure_dirty =
-                self.model.structure_revision != self.rendered_structure_revision.get();
             let files_dirty =
                 self.model.files_revision != self.rendered_files_revision.get();
             if structure_dirty {
@@ -3680,55 +3692,32 @@ impl AppState {
             }
             if changed[0] {
             if let Some(list) = ui.outline_list.borrow().as_ref() {
-                clear_list(list);
-                for (i, item) in self.model.outline_items.iter().enumerate() {
-                    let row = gtk4::Label::new(Some(&item.title));
-                    row.set_xalign(0.0);
-                    row.set_margin_start(8 + item.level as i32 * 10);
-                    row.set_margin_top(3);
-                    row.set_margin_bottom(3);
-                    row.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                    row.set_widget_name(&format!("outline-{i}"));
-                    list.append(&row);
+                let mut rows: Vec<ListRow> = self.model.outline_items.iter()
+                    .map(|item| ListRow { indent: 8 + item.level as i32 * 10, ..ListRow::text(&item.title) })
+                    .collect();
+                if rows.is_empty() {
+                    rows.push(ListRow::empty(&tr(lang, "sidebar.no_outline")));
                 }
-                if self.model.outline_items.is_empty() {
-                    let row = gtk4::Label::new(Some(&tr(lang, "sidebar.no_outline")));
-                    row.add_css_class("dim-label");
-                    row.set_margin_top(20);
-                    list.append(&row);
-                }
+                set_rows(list, rows);
             }
             }
             if changed[1] {
             if let Some(list) = ui.labels_list.borrow().as_ref() {
-                clear_list(list);
                 let items = &self.model.label_items;
                 let several_files = items.iter().any(|item| item.file != items[0].file);
-                for (i, item) in items.iter().enumerate() {
-                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                    let name = gtk4::Label::new(Some(&item.name));
-                    name.set_xalign(0.0);
-                    name.set_hexpand(true);
-                    let line = gtk4::Label::new(Some(&match item.file.file_name() {
-                        Some(file) if several_files => format!("{}:{}", file.to_string_lossy(), item.line),
-                        _ => item.line.to_string(),
-                    }));
-                    line.add_css_class("dim-label");
-                    row.append(&name);
-                    row.append(&line);
-                    row.set_margin_start(8);
-                    row.set_margin_end(8);
-                    row.set_margin_top(3);
-                    row.set_margin_bottom(3);
-                    row.set_widget_name(&format!("label-{i}"));
-                    list.append(&row);
+                let mut rows: Vec<ListRow> = items.iter()
+                    .map(|item| ListRow {
+                        detail: match item.file.file_name() {
+                            Some(file) if several_files => format!("{}:{}", file.to_string_lossy(), item.line),
+                            _ => item.line.to_string(),
+                        },
+                        ..ListRow::text(&item.name)
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    rows.push(ListRow::empty(&tr(lang, "sidebar.no_labels")));
                 }
-                if self.model.label_items.is_empty() {
-                    let row = gtk4::Label::new(Some(&tr(lang, "sidebar.no_labels")));
-                    row.add_css_class("dim-label");
-                    row.set_margin_top(20);
-                    list.append(&row);
-                }
+                set_rows(list, rows);
             }
             }
             if changed[2] {
@@ -3871,8 +3860,11 @@ impl AppState {
                 });
             }
         });
-        // Static issues come from the same structure refresh.
-        self.refresh_issues();
+        // Static issues come from the same structure refresh. Hashing the
+        // issue lists on every keystroke cost milliseconds in a large file.
+        if structure_dirty {
+            self.refresh_issues();
+        }
     }
 
     pub fn refresh_footer(&self) {
@@ -4136,43 +4128,26 @@ impl AppState {
         let lang = self.language;
         UI.with(|ui| {
             if let Some(list) = ui.issues_list.borrow().as_ref() {
-                clear_list(list);
-                if issues.is_empty() {
-                    let row = gtk4::Label::new(Some(&tr(lang, "console.no_issues")));
-                    row.add_css_class("dim-label");
-                    row.set_margin_top(20);
-                    list.append(&row);
-                    return;
+                let mut rows: Vec<ListRow> = issues.iter()
+                    .map(|issue| ListRow {
+                        icon: Some(match issue.severity {
+                            build_core::BuildIssueSeverity::Error => "dialog-error-symbolic",
+                            build_core::BuildIssueSeverity::Warning => "dialog-warning-symbolic",
+                        }),
+                        detail: match (&issue.file, issue.line) {
+                            (Some(f), Some(l)) => format!("{f}:{l}"),
+                            (Some(f), None) => f.clone(),
+                            _ => String::new(),
+                        },
+                        wrap: true,
+                        enabled: issue.is_clickable(),
+                        ..ListRow::text(&issue.message)
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    rows.push(ListRow::empty(&tr(lang, "console.no_issues")));
                 }
-                for (i, issue) in issues.iter().enumerate() {
-                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-                    let icon = gtk4::Image::from_icon_name(match issue.severity {
-                        build_core::BuildIssueSeverity::Error => "dialog-error-symbolic",
-                        build_core::BuildIssueSeverity::Warning => "dialog-warning-symbolic",
-                    });
-                    let text = gtk4::Label::new(Some(&issue.message));
-                    text.set_xalign(0.0);
-                    text.set_hexpand(true);
-                    text.set_wrap(true);
-                    let loc = gtk4::Label::new(Some(&match (&issue.file, issue.line) {
-                        (Some(f), Some(l)) => format!("{f}:{l}"),
-                        (Some(f), None) => f.clone(),
-                        _ => String::new(),
-                    }));
-                    loc.add_css_class("dim-label");
-                    row.append(&icon);
-                    row.append(&text);
-                    row.append(&loc);
-                    row.set_margin_start(8);
-                    row.set_margin_end(8);
-                    row.set_margin_top(4);
-                    row.set_margin_bottom(4);
-                    row.set_widget_name(&format!("issue-{i}"));
-                    if !issue.is_clickable() {
-                        row.set_sensitive(false);
-                    }
-                    list.append(&row);
-                }
+                set_rows(list, rows);
             }
         });
     }
@@ -5114,9 +5089,7 @@ impl AppState {
         if self.agent_activity_pending.replace(false) {
             let confirm = self.store.confirm_overwrite();
             self.model.refresh_after_agent_activity(confirm);
-            if let Some(editor) = &self.editor {
-                editor.refresh_from_session();
-            }
+            self.refresh_editor_from_session();
             self.refresh_after_document_change();
         }
         self.refresh_assistant();
@@ -5201,9 +5174,7 @@ impl AppState {
                                 st.model.refresh_structure();
                             }
                             if p == *st.model.active_document_url.as_ref().unwrap_or(&PathBuf::new()) {
-                                if let Some(editor) = &st.editor {
-                                    editor.refresh_from_session();
-                                }
+                                st.refresh_editor_from_session();
                             }
                             st.refresh_after_document_change();
                             // TeX may have read it (an unopened \input, a
@@ -5504,9 +5475,7 @@ impl AppState {
             WorkspaceMessage::AgentActivityFinished => {
                 let confirm = self.store.confirm_overwrite();
                 self.model.refresh_after_agent_activity(confirm);
-                if let Some(editor) = &self.editor {
-                    editor.refresh_from_session();
-                }
+                self.refresh_editor_from_session();
                 self.refresh_after_document_change();
                 self.arm_embedded_timer();
 
@@ -5524,9 +5493,7 @@ impl AppState {
                     // change in every open session.
                     let confirm = self.store.confirm_overwrite();
                     self.model.refresh_after_agent_activity(confirm);
-                    if let Some(editor) = &self.editor {
-                        editor.refresh_from_session();
-                    }
+                    self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                     self.arm_embedded_timer();
                 }
@@ -5540,9 +5507,7 @@ impl AppState {
                 if self.model.apply_remote_resolve(&root, keep_local, result) {
                     let confirm = self.store.confirm_overwrite();
                     self.model.refresh_after_agent_activity(confirm);
-                    if let Some(editor) = &self.editor {
-                        editor.refresh_from_session();
-                    }
+                    self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                     self.arm_embedded_timer();
                 }
@@ -6059,6 +6024,82 @@ fn view_key(value: &impl std::hash::Hash) -> u64 {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(value, &mut hash);
     hash.finish()
+}
+
+/// One row of a `row_list`: icon, text and a dimmed detail.
+pub(crate) struct ListRow {
+    text: String,
+    detail: String,
+    icon: Option<&'static str>,
+    indent: i32,
+    wrap: bool,
+    dim: bool,
+    enabled: bool,
+}
+
+impl ListRow {
+    fn text(text: &str) -> Self {
+        Self { text: text.to_owned(), detail: String::new(), icon: None, indent: 8, wrap: false, dim: false, enabled: true }
+    }
+
+    /// The placeholder an empty list shows; activating it does nothing.
+    fn empty(text: &str) -> Self {
+        Self { dim: true, enabled: false, ..Self::text(text) }
+    }
+}
+
+/// A list that builds widgets only for the rows on screen and reuses them
+/// while scrolling: with one ListBox row per entry, the outline and labels
+/// of a document with 70k sections held 70k widgets each. Activating a row
+/// passes its position.
+pub(crate) fn row_list(store: &gio::ListStore, activate: impl Fn(u32) + 'static) -> gtk4::ListView {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let text = gtk4::Label::new(None);
+        text.set_xalign(0.0);
+        text.set_hexpand(true);
+        let detail = gtk4::Label::new(None);
+        detail.add_css_class("dim-label");
+        row.append(&gtk4::Image::new());
+        row.append(&text);
+        row.append(&detail);
+        row.set_margin_end(8);
+        row.set_margin_top(3);
+        row.set_margin_bottom(3);
+        item.downcast_ref::<gtk4::ListItem>().unwrap().set_child(Some(&row));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let (Some(row), Some(data)) = (item.child(), item.item().and_downcast::<glib::BoxedAnyObject>()) else { return };
+        let data = data.borrow::<ListRow>();
+        let icon = row.first_child().and_downcast::<gtk4::Image>().unwrap();
+        let text = icon.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        let detail = text.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        icon.set_icon_name(data.icon);
+        icon.set_visible(data.icon.is_some());
+        text.set_text(&data.text);
+        text.set_wrap(data.wrap);
+        text.set_ellipsize(if data.wrap { gtk4::pango::EllipsizeMode::None } else { gtk4::pango::EllipsizeMode::End });
+        if data.dim { text.add_css_class("dim-label") } else { text.remove_css_class("dim-label") }
+        // The empty-list placeholder sits centered, a little below the top.
+        text.set_xalign(if data.dim { 0.5 } else { 0.0 });
+        row.set_margin_top(if data.dim { 20 } else { 3 });
+        detail.set_text(&data.detail);
+        detail.set_visible(!data.detail.is_empty());
+        row.set_margin_start(data.indent);
+        row.set_sensitive(data.enabled || data.dim);
+        item.set_activatable(data.enabled);
+    });
+    let view = gtk4::ListView::new(Some(gtk4::NoSelection::new(Some(store.clone()))), Some(factory));
+    view.set_single_click_activate(true);
+    view.connect_activate(move |_, position| activate(position));
+    view
+}
+
+pub(crate) fn set_rows(store: &gio::ListStore, rows: Vec<ListRow>) {
+    let rows: Vec<glib::BoxedAnyObject> = rows.into_iter().map(glib::BoxedAnyObject::new).collect();
+    store.splice(0, store.n_items(), &rows);
 }
 
 fn clear_list(list: &gtk4::ListBox) {
@@ -8660,82 +8701,67 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     // Section content stack.
     let stack = gtk4::Stack::new();
     stack.set_vexpand(true);
-    for (name, handle) in [
-        ("outline", &ui.outline_list),
-        ("labels", &ui.labels_list),
-        ("bibtex", &ui.bib_list),
-    ] {
+    for (name, handle) in [("outline", &ui.outline_list), ("labels", &ui.labels_list)] {
+        let scroll = gtk4::ScrolledWindow::new();
+        scroll.set_vexpand(true);
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let state = state.clone();
+        let outline = name == "outline";
+        let list = row_list(&store, move |index| {
+            with_state_mut(&state, move |s| {
+                let index = index as usize;
+                let target = if outline {
+                    s.model.outline_items.get(index).map(|i| (i.file.clone(), i.line))
+                } else {
+                    s.model.label_items.get(index).map(|i| (i.file.clone(), i.line))
+                };
+                if let Some((file, line)) = target {
+                    s.open_at(file, line, 0);
+                }
+            });
+        });
+        list.add_css_class("navigation-sidebar");
+        a11y(&list, if outline { "pitex.sidebar.outline" } else { "pitex.sidebar.labels" }, "sidebar.outline");
+        scroll.set_child(Some(&list));
+        handle.replace(Some(store));
+        stack.add_named(&scroll, Some(name));
+    }
+    {
         let scroll = gtk4::ScrolledWindow::new();
         scroll.set_vexpand(true);
         let list = gtk4::ListBox::new();
         list.set_selection_mode(gtk4::SelectionMode::None);
         list.add_css_class("navigation-sidebar");
-        a11y(
-            &list,
-            match name {
-                "outline" => "pitex.sidebar.outline",
-                "labels" => "pitex.sidebar.labels",
-                _ => "pitex.sidebar.bibtex",
-            },
-            "sidebar.outline",
-        );
+        a11y(&list, "pitex.sidebar.bibtex", "sidebar.outline");
         {
             let state = state.clone();
-            let section = name.to_string();
             list.connect_row_activated(move |_, row| {
-                let name = row
-                    .child()
-                    .map(|c| c.widget_name().to_string())
-                    .unwrap_or_default();
-                let idx = name
-                    .rsplit('-')
-                    .next()
-                    .and_then(|n| n.parse::<usize>().ok())
-                    .unwrap_or(0);
-                let section = section.clone();
-                with_state_mut(&state, move |s| {
-                    if section == "bibtex" {
-                        if name.starts_with("bib-") {
-                            s.bibliography_action(idx, false);
-                        }
-                        return;
-                    }
-                    let target = match section.as_str() {
-                        "outline" => s.model.outline_items.get(idx).map(|i| (i.file.clone(), i.line)),
-                        "labels" => s.model.label_items.get(idx).map(|i| (i.file.clone(), i.line)),
-                        _ => None,
-                    };
-                    if let Some((file, line)) = target {
-                        s.open_at(file, line, 0);
-                    }
-                });
+                let name = row.child().map(|c| c.widget_name().to_string()).unwrap_or_default();
+                let Some(index) = name.strip_prefix("bib-").and_then(|n| n.parse::<usize>().ok()) else { return };
+                with_state_mut(&state, move |s| s.bibliography_action(index, false));
             });
         }
         scroll.set_child(Some(&list));
-        handle.replace(Some(list));
-        if name == "bibtex" {
-            let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-            let filter = gtk4::SearchEntry::new();
-            filter.set_placeholder_text(Some(&tr(lang, "sidebar.bib_filter")));
-            filter.set_margin_start(6);
-            filter.set_margin_end(6);
-            filter.set_margin_bottom(4);
-            a11y(&filter, "pitex.sidebar.bibtex.filter", "sidebar.bib_filter");
-            let state = state.clone();
-            filter.connect_search_changed(move |entry| {
-                let text = entry.text().to_string();
-                with_state_mut(&state, move |s| {
-                    s.bibliography_filter = text;
-                    s.refresh_sidebar();
-                });
+        ui.bib_list.replace(Some(list));
+        let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let filter = gtk4::SearchEntry::new();
+        filter.set_placeholder_text(Some(&tr(lang, "sidebar.bib_filter")));
+        filter.set_margin_start(6);
+        filter.set_margin_end(6);
+        filter.set_margin_bottom(4);
+        a11y(&filter, "pitex.sidebar.bibtex.filter", "sidebar.bib_filter");
+        let state = state.clone();
+        filter.connect_search_changed(move |entry| {
+            let text = entry.text().to_string();
+            with_state_mut(&state, move |s| {
+                s.bibliography_filter = text;
+                s.refresh_sidebar();
             });
-            page.append(&filter);
-            ui.bib_filter.replace(Some(filter));
-            page.append(&scroll);
-            stack.add_named(&page, Some(name));
-        } else {
-            stack.add_named(&scroll, Some(name));
-        }
+        });
+        page.append(&filter);
+        ui.bib_filter.replace(Some(filter));
+        page.append(&scroll);
+        stack.add_named(&page, Some("bibtex"));
     }
 
     // TODOs shares the lower pane with Project; task actions stay unchanged.
@@ -10210,6 +10236,10 @@ mod parity_shots;
 mod typing_cost_tests;
 
 #[cfg(test)]
+#[path = "../tests/support/large_document.rs"]
+mod large_document_tests;
+
+#[cfg(test)]
 mod image_picture_tests {
     use super::*;
 
@@ -11403,6 +11433,8 @@ mod issue_navigation_tests {
             }];
             s.refresh_issues();
         }
+        let rows = UI.with(|ui| ui.issues_list.borrow().as_ref().map(|list| list.n_items() as usize));
+        assert_eq!(rows, Some(state.borrow().filtered_issues().len()), "one issue row per issue");
 
         let editor = || state.borrow().editor.as_ref().unwrap().clone();
         let marks = |line: i32, category: Option<&str>| editor().buffer().source_marks_at_line(line, category);

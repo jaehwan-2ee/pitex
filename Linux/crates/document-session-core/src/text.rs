@@ -69,6 +69,11 @@ impl DocumentText {
         self.rope.char_to_byte(chars.min(self.rope.len_chars()))
     }
 
+    /// Char index of byte `bytes`, clamped to the end.
+    pub fn byte_to_char(&self, bytes: usize) -> usize {
+        self.rope.byte_to_char(bytes.min(self.rope.len_bytes()))
+    }
+
     /// The text with chars `start..end` replaced by `text`.
     pub fn replacing_chars(&self, start: usize, end: usize, text: &str) -> Self {
         let mut rope = self.rope.clone();
@@ -318,6 +323,8 @@ mod tests {
         assert_eq!(text.char_to_utf16(2), 3);
         assert_eq!(text.char_to_utf16(99), 5);
         assert_eq!(text.char_to_byte(2), 5);
+        assert_eq!(text.byte_to_char(5), 2);
+        assert_eq!(text.byte_to_char(99), 4);
         assert!(text == "a\u{1F600}b\u{00E9}" && text != "a");
         assert_eq!(serde_json::to_string(&text).unwrap(), "\"a\u{1F600}b\u{00E9}\"");
         let back: DocumentText = serde_json::from_str("\"a\u{1F600}b\u{00E9}\"").unwrap();

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use build_core::equation_exact::{ExactEquationProfile, ExactEquationRenderer};
 use build_core::CancellationToken;
 use editor_feature::equation_preview::{
-    EquationPreviewAppearance, EquationPreviewCommand, EquationPreviewContent, EquationPreviewEngine,
+    DocumentText, EquationPreviewAppearance, EquationPreviewCommand, EquationPreviewContent, EquationPreviewEngine,
     EquationPreviewPlacement, EquationPreviewPresentation, EquationPreviewScheme, EquationPreviewSettings,
     EquationPreviewUnavailableReason, EquationRenderFailure, EquationRenderOutcome, EquationRenderRequest,
     ExactEquationOutcome, ExactEquationRequest,
@@ -128,6 +128,9 @@ pub struct EquationPreviewHost {
     engine: RefCell<EquationPreviewEngine>,
     view: RefCell<glib::WeakRef<sourceview5::View>>,
     buffer: RefCell<glib::WeakRef<sourceview5::Buffer>>,
+    /// The buffer's text as the editor already holds it. Without one, the
+    /// buffer is copied out of GTK (80 ms at 8 MB) on every fire.
+    text: RefCell<Option<Rc<dyn Fn() -> DocumentText>>>,
     renderer: RefCell<Option<Rc<Renderer>>>,
     #[cfg(unix)]
     context: webkit6::WebContext,
@@ -238,6 +241,7 @@ impl EquationPreviewHost {
             )),
             view: RefCell::new(glib::WeakRef::new()),
             buffer: RefCell::new(glib::WeakRef::new()),
+            text: RefCell::new(None),
             renderer: RefCell::new(None),
             renderer_failures: Cell::new(0),
             #[cfg(unix)]
@@ -527,6 +531,11 @@ impl EquationPreviewHost {
 
     /// Rebind to the session's fresh view/buffer, mirroring
     /// `GhostCompletionCoordinator::attach`.
+    /// Where fires read the buffer's text from instead of copying it.
+    pub fn set_text_source(&self, source: Rc<dyn Fn() -> DocumentText>) {
+        *self.text.borrow_mut() = Some(source);
+    }
+
     pub fn attach(self: &Rc<Self>, view: &sourceview5::View, buffer: &sourceview5::Buffer) {
         self.hide_popover();
         if self.popover.parent().is_some() {
@@ -1092,7 +1101,11 @@ impl EquationPreviewHost {
                     glib::g_warning!("pitex", "equation-preview: engine borrow failed, poll dropped");
                     return;
                 };
-                let text = || buffer.as_ref().map(|b| b.text(&b.start_iter(), &b.end_iter(), true).to_string()).unwrap_or_default();
+                let source = host.text.borrow().clone();
+                let text = || match &source {
+                    Some(source) => source(),
+                    None => buffer.as_ref().map(|b| b.text(&b.start_iter(), &b.end_iter(), true).to_string()).unwrap_or_default().into(),
+                };
                 engine.poll(now, &text)
             };
             host.apply(commands);
@@ -1574,7 +1587,7 @@ mod tests {
                   EquationPreviewAppearance { scheme: EquationPreviewScheme::Light, font_size: 16.0 },
                   "pdflatex -no-shell-escape {file}", Some(root.clone()));
         drop(caller);
-        let text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        let text = || DocumentText::from(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string());
         assert!(pump(|| ROOT_DEFINITION_OBSERVATION.with(|seen| {
             let Some((generation, true, false)) = seen.get() else { return false };
             host.presentation.borrow().as_ref().is_some_and(|presentation|

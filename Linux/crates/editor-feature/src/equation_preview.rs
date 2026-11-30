@@ -13,6 +13,7 @@ use language_core::equation_preview::{
     MathRegion, MathSourceScan, MathSourceScanner,
 };
 use language_core::SourceRange;
+pub use document_session_core::DocumentText;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -348,28 +349,22 @@ impl<K: Eq + std::hash::Hash + Clone, V> Lru<K, V> {
 struct Snapshot {
     revision: u64,
     file_id: String,
-    text: String,
+    /// Shared with the editor; its rope converts host offsets (Unicode
+    /// scalars on GTK) without a per-revision table of every boundary.
+    text: DocumentText,
     scan: MathSourceScan,
-    /// Char boundaries for host-unit conversion (Unicode scalars on GTK).
-    char_boundaries: Vec<usize>,
 }
 
 impl Snapshot {
     /// Host char offset -> UTF-8 byte offset (clamped).
     fn utf8_for_char(&self, offset: usize) -> usize {
-        self.char_boundaries
-            .get(offset.min(self.char_boundaries.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(self.text.len())
+        self.text.char_to_byte(offset)
     }
 
     /// UTF-8 byte offset -> host char offset; a mid-scalar byte rounds down
     /// to its scalar's index (Swift drops a dangling surrogate half).
     fn char_for_utf8(&self, offset: usize) -> usize {
-        match self.char_boundaries.binary_search(&offset) {
-            Ok(i) => i,
-            Err(i) => i - 1,
-        }
+        self.text.byte_to_char(offset)
     }
 }
 
@@ -1041,7 +1036,7 @@ impl EquationPreviewEngine {
 
     // MARK: Clock
 
-    pub fn poll(&mut self, now_ms: u64, text: &dyn Fn() -> String) -> Vec<EquationPreviewCommand> {
+    pub fn poll(&mut self, now_ms: u64, text: &dyn Fn() -> DocumentText) -> Vec<EquationPreviewCommand> {
         let mut commands = Vec::new();
         if let Some(deadline) = self.hover_grace_deadline {
             if deadline <= now_ms {
@@ -1136,24 +1131,18 @@ impl EquationPreviewEngine {
         commands
     }
 
-    fn current_snapshot(&mut self, text: &str) -> Option<Arc<Snapshot>> {
+    fn current_snapshot(&mut self, text: &DocumentText) -> Option<Arc<Snapshot>> {
         let file_id = self.file_id.clone()?;
         if let Some(snapshot) = &self.snapshot {
             if snapshot.revision == self.text_revision && snapshot.file_id == file_id {
                 return self.snapshot.clone();
             }
         }
-        let char_boundaries: Vec<usize> = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(std::iter::once(text.len()))
-            .collect();
         self.snapshot = Some(Arc::new(Snapshot {
             revision: self.text_revision,
             file_id,
-            text: text.to_string(),
+            text: text.clone(),
             scan: MathSourceScanner::scan(text),
-            char_boundaries,
         }));
         self.snapshot.clone()
     }
@@ -1195,7 +1184,7 @@ impl EquationPreviewEngine {
         }
     }
 
-    fn fire(&mut self, now_ms: u64, text: &str) -> Vec<EquationPreviewCommand> {
+    fn fire(&mut self, now_ms: u64, text: &DocumentText) -> Vec<EquationPreviewCommand> {
         if !self.settings.enabled
             || self.composing
             || (self.renderer_version.is_none() && self.renderer_failed)
@@ -1509,5 +1498,46 @@ impl EquationPreviewEngine {
             placement: self.settings.placement,
             trigger: target.trigger,
         })]
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    /// The table of every char boundary the snapshot used to build per
+    /// revision, as the reference for the rope conversions.
+    fn boundaries(text: &str) -> Vec<usize> {
+        text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect()
+    }
+
+    #[test]
+    fn offset_conversions_match_the_boundary_table_on_a_real_document() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Fixtures/projects/large/main.tex");
+        let large = std::fs::read_to_string(path).unwrap();
+        let mut cut = 30_000;
+        while !large.is_char_boundary(cut) {
+            cut += 1;
+        }
+        for source in [&large[..cut], "a\u{1F9ED}b\u{00E9}\r\n\u{D55C}", ""] {
+            let table = boundaries(source);
+            let snapshot = Snapshot {
+                revision: 0,
+                file_id: String::new(),
+                text: DocumentText::from(source),
+                scan: MathSourceScanner::scan(source),
+            };
+            for offset in 0..table.len() + 3 {
+                let old = table.get(offset.min(table.len() - 1)).copied().unwrap_or(source.len());
+                assert_eq!(snapshot.utf8_for_char(offset), old, "char {offset}");
+            }
+            for byte in 0..source.len() + 3 {
+                let old = match table.binary_search(&byte) {
+                    Ok(i) => i,
+                    Err(i) => i - 1,
+                };
+                assert_eq!(snapshot.char_for_utf8(byte), old, "byte {byte}");
+            }
+        }
     }
 }

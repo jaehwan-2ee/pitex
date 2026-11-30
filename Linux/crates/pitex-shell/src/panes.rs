@@ -203,28 +203,20 @@ fn build_issues_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Wid
 
     let scroll = gtk4::ScrolledWindow::new();
     scroll.set_vexpand(true);
-    let list = gtk4::ListBox::new();
-    list.set_selection_mode(gtk4::SelectionMode::None);
-    list.add_css_class("boxed-list");
+    let store = gtk4::gio::ListStore::new::<gtk4::glib::BoxedAnyObject>();
+    let list = {
+        let state = state.clone();
+        crate::app_ui::row_list(&store, move |index| {
+            with_state_mut(&state, move |s| s.jump_to_issue(index as usize));
+        })
+    };
+    list.add_css_class("rich-list");
     list.set_margin_start(8);
     list.set_margin_end(8);
     list.set_margin_bottom(8);
     a11y(&list, "pitex.issues", "build.issues");
-    {
-        let state = state.clone();
-        list.connect_row_activated(move |_, row| {
-            let index = row
-                .child()
-                .map(|c| c.widget_name().to_string())
-                .and_then(|n| n.strip_prefix("issue-").map(str::to_string))
-                .and_then(|n| n.parse::<usize>().ok());
-            if let Some(index) = index {
-                with_state_mut(&state, move |s| s.jump_to_issue(index));
-            }
-        });
-    }
     scroll.set_child(Some(&list));
-    ui.issues_list.replace(Some(list.clone()));
+    ui.issues_list.replace(Some(store));
     root.append(&scroll);
     root.upcast()
 }
