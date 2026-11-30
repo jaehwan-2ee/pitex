@@ -243,6 +243,9 @@ import AppKit
     let textView = NSTextView()
     var onTextDidChange: (() -> Void)? // set by the v1.4.2 baseline only
     var spellingAllowed: (@MainActor (NSRange) -> Bool)?
+    static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
+        EditorText.clampedCharacterRange(start: start, end: end, limit: limit)
+    }
 }
 enum AppearanceColorRole { case bodyText, commands, comments, braces, environments, math, lineNumbers }
 @MainActor final class AppearanceSettings {
@@ -393,25 +396,41 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         old.attach(to: before, fileExtension: "bib"); new.attach(to: after, fileExtension: "bib"); settle(new)
         checkColors()
         randomEdits(60, ["@book{k,", "title={", "}", ",\n", "x", "한", "👩🏽‍💻", "\n"])
-        // A typing pause in an 8 MB document re-lexes and recolors only what
-        // the edit changed. The whole-document pass took 130 ms on an M4.
+        // A typing pause in an 8 MB document (highlighting, the fold pass
+        // and the spell checker's prose test) touches only what the edit
+        // changed. Before, it took about 130 + 250 + 200 ms on an M4.
         let bytes = Array(String(repeating: source, count: 8 * 1_048_576 / source.utf8.count + 1).utf8.prefix(8 * 1_048_576))
         // A stray $ up front stays unmatched: edits that cannot close it
         // must still re-lex only near themselves.
         let large = "$ stray\n" + String(decoding: bytes[...bytes.lastIndex(of: 10)!], as: UTF8.self)
         let big = EditorMacAdapter()
+        // Laid out like the app's editor: TextKit 1, in a scroll view.
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        big.textView.frame = scroll.bounds
+        big.textView.isVerticallyResizable = true
+        big.textView.textContainer!.widthTracksTextView = true
+        big.textView.layoutManager!.allowsNonContiguousLayout = false
+        scroll.documentView = big.textView
         big.textView.string = large
         var start = DispatchTime.now().uptimeNanoseconds
         new.attach(to: big, fileExtension: "tex")
+        let fold = FoldEngine()
+        fold.attach(to: big.textView)
+        _ = EditorAnalysis.shared(for: big.textView.textStorage!).isProse(NSRange(location: 0, length: 1))
         let attachMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-        var pauses: [Double] = []
+        var pauses: [Double] = [], parts: [[Double]] = []
         var location = (large as NSString).length / 2
         for edit in ["x", "$", "\\(", "%", "\n", "}", "y"] {
             big.textView.textStorage!.replaceCharacters(in: NSRange(location: location, length: 0), with: edit)
-            location += (edit as NSString).length + 997
+            var part: [Double] = []
+            func lap() { let now = DispatchTime.now().uptimeNanoseconds; part.append(Double(now - start) / 1_000_000); start = now }
             start = DispatchTime.now().uptimeNanoseconds
-            new.highlightChanges()
-            pauses.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            new.highlightChanges(); lap()
+            fold.recompute(); lap()
+            _ = EditorAnalysis.shared(for: big.textView.textStorage!).isProse(NSRange(location: location, length: 1)); lap()
+            parts.append(part)
+            pauses.append(part.reduce(0, +))
+            location += (edit as NSString).length + 997
         }
         let pause = pauses.sorted()[pauses.count / 2]
         // Same colors as a fresh full highlight of the edited text.
@@ -419,7 +438,7 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         fresh.textView.string = big.textView.string
         full.attach(to: fresh, fileExtension: "tex")
         checkColors(fresh.textView, big.textView)
-        print("{\"operation\":\"macOS highlighting at 8 MB\",\"bytes\":\(large.utf8.count),\"attach_ms\":\(attachMs),\"pause_ms\":\(pause),\"pauses_ms\":\(pauses)}")
+        print("{\"operation\":\"macOS highlighting at 8 MB\",\"bytes\":\(large.utf8.count),\"attach_ms\":\(attachMs),\"pause_ms\":\(pause),\"pauses_ms\":\(pauses),\"highlight_fold_prose_ms\":\(parts)}")
         precondition(pause < 16, "a typing pause at 8 MB took \(pause) ms; the budget is 16 ms")
         print("PASS native TextKit: identical colors, Unicode offsets, preserved attributes and edit/rebind behavior")
     }
@@ -431,20 +450,21 @@ do {
     let corePath = "Packages/TexCore/Sources/LanguageCore/LanguageCore.swift"
     // SyntaxHighlighting limits spelling to ProseText ranges.
     let core = try read(corePath) + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/ProseText.swift")) + "\n"
-        + stripImports(try read("Packages/TexCore/Sources/LanguageCore/HighlightRuns.swift")) + "\n"
+        + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSyntaxIndex.swift")) + "\n"
     let oldCore = try read("Fixtures/baselines/v1.4.2/\(corePath).txt")
     let oldLexer = try slice(oldCore, from: "public enum DeterministicTeXLexer", to: "public enum OutlineKind")
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     let path = "Mac/Sources/Features/SyntaxHighlighting.swift"
     let current = try read(path)
     let editorText = stripImports(try read("Packages/TexApp/Sources/EditorMacAdapter/EditorText.swift"))
+    let folding = try slice(read("Mac/Sources/Features/EditorFolding.swift"), from: "struct FoldRegion", to: "/// Paints the reference editor")
     let prior = try read("Fixtures/baselines/v1.4.2/\(path).txt")
         .replacingOccurrences(of: "SyntaxHighlighter", with: "BaselineSyntaxHighlighter")
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     try temporary("pitex-highlighting-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")
-        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + host, to: source)
+        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + "\n" + folding + host, to: source)
         try run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", source.path, "-o", executable.path])
         try run([executable.path, repoPath + "/Fixtures/projects/large/main.tex"], timeout: 120)
     }

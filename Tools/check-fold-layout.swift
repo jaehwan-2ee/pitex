@@ -277,8 +277,17 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         let new = FoldEngine()
         old.attach(to: before)
         new.attach(to: after)
+        func sameRegions(_ label: String) {
+            func describe(_ list: [(Int, ClosedRange<Int>, Bool)]) -> [String] { list.map { "\($0.0) \($0.1) \($0.2)" } }
+            check(describe(old.regions.map { ($0.headerLine, $0.hiddenLineRange, $0.folded) })
+                  == describe(new.regions.map { ($0.headerLine, $0.hiddenLineRange, $0.folded) }),
+                  "\(label): fold regions differ")
+            check(EditorAnalysis.shared(for: after.textStorage!).lineStarts == FoldEngine.computeLineStarts(after.string as NSString),
+                  "\(label): line starts differ from a rescan")
+        }
         func compare(_ label: String) {
             check(before.string == after.string, "\(label): texts diverged")
+            sameRegions(label)
             let la = before.layoutManager!, lb = after.layoutManager!
             la.ensureLayout(for: before.textContainer!)
             lb.ensureLayout(for: after.textContainer!)
@@ -377,6 +386,27 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         // invalidation must repair layout produced under the stale delegate.
         scenario(1)
         scenario(2)
+        // Seeded random edits, the regions compared after each recompute.
+        var seed: UInt64 = 0x5EED
+        func random(_ bound: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(max(bound, 1)))
+        }
+        let snippets = ["\\section{R}\n", "\\subsection{S}\n", "\\begin{itemize}\n", "\\end{itemize}\n", "\\begin{x}",
+                        "\\end{x}", "\n", "x", "%", "$", "\\paragraph{P}", "한글 👩🏽‍💻", "\\chapter{C}\n", "}"]
+        for round in 0..<300 {
+            let location = random(length() + 1)
+            let removed = min(random(30), length() - location)
+            let range = NSRange(location: location, length: removed)
+            let insert = snippets[random(snippets.count)]
+            before.textStorage!.replaceCharacters(in: range, with: insert)
+            after.textStorage!.replaceCharacters(in: range, with: insert)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.001))
+            old.recompute()
+            new.recompute()
+            sameRegions("random round \(round)")
+        }
+        compare("after random edits")
         func median(_ action: () -> Void) -> Double {
             var times: [Double] = []
             for _ in 0..<5 {
@@ -414,8 +444,11 @@ do {
     let prior = try slice(read("Fixtures/baselines/v1.8.1/\(folding).txt"), from: "struct FoldRegion", to: "/// Paints the reference editor")
         .replacingOccurrences(of: "FoldRegion", with: "BaselineFoldRegion")
         .replacingOccurrences(of: "FoldEngine", with: "BaselineFoldEngine")
+        .replacingOccurrences(of: "tokens: analysis?.tokens(for: .latex)", with: "tokens: nil")
     let analysis = try slice(read(highlighting), from: "/// A text storage owns", to: "/// Applies deterministic")
-    let core = try read("Packages/TexCore/Sources/LanguageCore/LanguageCore.swift")
+    // The baseline engine lexes the text itself, the String way.
+    let core = try read("Packages/TexCore/Sources/LanguageCore/LanguageCore.swift") + "\n"
+        + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSyntaxIndex.swift"))
     let editorText = try stripImports(try read("Packages/TexApp/Sources/EditorMacAdapter/EditorText.swift"))
     try temporary("pitex-fold-") { root in
         let source = root.appendingPathComponent("Check.swift")

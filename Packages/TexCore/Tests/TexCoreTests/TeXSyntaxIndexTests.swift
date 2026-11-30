@@ -2,7 +2,7 @@ import Foundation
 import LanguageCore
 import XCTest
 
-final class HighlightRunsTests: XCTestCase {
+final class TeXSyntaxIndexTests: XCTestCase {
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }
@@ -23,11 +23,11 @@ final class HighlightRunsTests: XCTestCase {
         }
     }
 
-    private func lexed(_ units: [UInt16], _ dialect: TeXDialect) -> HighlightRuns {
-        units.withUnsafeBufferPointer { HighlightRuns($0, dialect: dialect) }
+    private func lexed(_ units: [UInt16], _ dialect: TeXDialect) -> TeXSyntaxIndex {
+        units.withUnsafeBufferPointer { TeXSyntaxIndex($0, dialect: dialect) }
     }
 
-    private func roles(_ runs: HighlightRuns) -> [HighlightRole] {
+    private func roles(_ runs: TeXSyntaxIndex) -> [HighlightRole] {
         var roles: [HighlightRole] = []
         roles.reserveCapacity(runs.length)
         for (index, run) in runs.runs.enumerated() {
@@ -67,11 +67,61 @@ final class HighlightRunsTests: XCTestCase {
         return roles
     }
 
+    /// UTF-16 offset of every UTF-8 offset at a scalar boundary.
+    private func utf16Offsets(_ text: String) -> [Int] {
+        var map = [Int](repeating: 0, count: text.utf8.count + 1)
+        var utf8 = 0, utf16 = 0
+        for scalar in text.unicodeScalars {
+            utf8 += scalar.utf8.count
+            utf16 += scalar.utf16.count
+            map[utf8] = utf16
+        }
+        return map
+    }
+
+    /// The fold commands the v1.2.1 FoldEngine read from String tokens.
+    private func stringLexerOutline(_ text: String) -> [TeXSyntaxIndex.OutlineMark] {
+        let levels = ["part": 0, "chapter": 1, "section": 2, "subsection": 3, "subsubsection": 4, "paragraph": 5]
+        let map = utf16Offsets(text)
+        let tokens = DeterministicTeXLexer.tokenize(text)
+        var marks: [TeXSyntaxIndex.OutlineMark] = []
+        for (i, token) in tokens.enumerated() {
+            guard case let .controlSequence(name) = token.kind else { continue }
+            let start = map[token.range.utf8Offset]
+            if name == "begin" || name == "end" {
+                var j = i + 1
+                lookahead: while j < tokens.count, j < i + 4 {
+                    switch tokens[j].kind {
+                    case let .environmentName(env):
+                        marks.append(.init(start: start, kind: name == "begin" ? .begin(env) : .end(env)))
+                        break lookahead
+                    case .whitespace, .leftBrace: j += 1
+                    default: break lookahead
+                    }
+                }
+            } else if let level = levels[name] {
+                marks.append(.init(start: start, kind: .section(level)))
+            }
+        }
+        return marks
+    }
+
+    /// `ProseText.ranges` in UTF-16 offsets.
+    private func stringProse(_ text: String) -> [Range<Int>] {
+        let map = utf16Offsets(text)
+        return ProseText.ranges(tokens: DeterministicTeXLexer.tokenize(text), source: text)
+            .map { map[$0.utf8Offset]..<map[$0.endUTF8Offset] }
+    }
+
     func testRunsMatchTheStringLexerOnEveryFixture() throws {
         for fixture in try fixtures() {
             let runs = lexed(Array(fixture.text.utf16), fixture.dialect)
             XCTAssertEqual(runs.length, fixture.text.utf16.count)
             XCTAssertTrue(roles(runs) == stringLexerRoles(fixture.text, fixture.dialect), fixture.name)
+            if fixture.dialect == .latex {
+                XCTAssertEqual(runs.outline, stringLexerOutline(fixture.text), fixture.name)
+                XCTAssertEqual(runs.proseRanges, stringProse(fixture.text), fixture.name)
+            }
         }
     }
 
@@ -91,7 +141,9 @@ final class HighlightRunsTests: XCTestCase {
         }
         let snippets = ["x", "한", "👩🏽‍💻", "e\u{301}", "\\cmd", "{", "}", "$", "$$", "\\(", "\\)", "\\[", "\\]",
                         "%", "% note\n", "\n", "\r\n", "\n\n  ", "\t", "\\begin{itemize}", "\\end{x}", "\\begin  {a b}\n",
-                        "\\", "\\$", "\\\\", "@article{k,", "=", "\"", "(", ")", "#", ",\n", "\\section{T}\n", ""]
+                        "\\", "\\$", "\\\\", "@article{k,", "=", "\"", "(", ")", "#", ",\n", "\\section{T}\n", "",
+                        "\\verb|x|", "\\verb", "|", "\\verb*!a", "\\begin{verbatim}", "\\end{verbatim}", "\\begin{document}",
+                        "\\end{document}", "\\label{", "\\cite[p]{k}", "*", "\\\\[2pt]", "\\begin{table}[h]", "\\subsection{S}"]
         var rng = SeededRNG(state: 0x5EED)
         var checkedRounds = 0
         for fixture in try fixtures() {
@@ -125,9 +177,13 @@ final class HighlightRunsTests: XCTestCase {
                     let index = runs.runs.indices.first { $0 >= full.runs.count || runs.runs[$0] != full.runs[$0] } ?? runs.runs.count
                     return XCTFail("\(fixture.name) round \(round): run \(index) differs from a full lex")
                 }
-                if round % 25 == 0 {
+                if round % (text.count > 200_000 ? 25 : 5) == 0 {
                     let string = String(decoding: text, as: UTF16.self)
                     XCTAssertTrue(roles(runs) == stringLexerRoles(string, fixture.dialect), "\(fixture.name) round \(round)")
+                    if fixture.dialect == .latex {
+                        XCTAssertEqual(runs.outline, stringLexerOutline(string), "\(fixture.name) round \(round)")
+                        XCTAssertEqual(runs.proseRanges, stringProse(string), "\(fixture.name) round \(round)")
+                    }
                 }
                 checkedRounds += 1
             }
