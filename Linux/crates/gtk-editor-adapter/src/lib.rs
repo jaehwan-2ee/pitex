@@ -259,8 +259,14 @@ impl GtkEditorAdapter {
         &self.buffer
     }
 
-    /// What the buffer shows, shared (no copy out of GTK).
+    /// What the buffer shows, shared (no copy out of GTK). With nothing
+    /// unsent it is the session's own text, so readers of one revision
+    /// (highlighting, the equation preview, saving) build its flat string
+    /// once between them.
     pub fn shown_text(&self) -> DocumentText {
+        if matches!(*self.shared.unsent.borrow(), Unsent::Nothing) {
+            return self.shared.committed.borrow().text.clone();
+        }
         self.shared.desired_text.borrow().clone()
     }
 
