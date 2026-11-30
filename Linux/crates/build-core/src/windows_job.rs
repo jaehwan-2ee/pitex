@@ -25,14 +25,16 @@ use windows_sys::Win32::{
 
 // The owned integer makes sharing the job across the runner's wait/cancel
 // threads explicit; only Drop closes it, and the handle is never inherited.
-pub(crate) struct WindowsJob(usize);
+pub struct WindowsJob(usize);
 
 impl WindowsJob {
     fn handle(&self) -> HANDLE {
         self.0 as HANDLE
     }
 
-    pub(crate) fn spawn(command: &mut Command) -> io::Result<(Child, Arc<Self>)> {
+    /// Spawns `command` (hidden console) inside a new job closed with
+    /// the last `Arc`, so dropping it or exiting the app kills the tree.
+    pub fn spawn(command: &mut Command) -> io::Result<(Child, Arc<Self>)> {
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());

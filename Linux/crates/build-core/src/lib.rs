@@ -23,6 +23,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub mod equation_exact;
 #[cfg(windows)]
 mod windows_job;
+/// A child owned by a kill-on-close job: it dies with the app.
+#[cfg(windows)]
+pub use windows_job::WindowsJob;
 
 // ===========================================================================
 // BuildCore.swift

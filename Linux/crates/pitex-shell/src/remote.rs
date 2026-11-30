@@ -45,6 +45,14 @@ pub struct RemoteWorkspace {
     pub last_pull: Option<Instant>,
 }
 
+/// Closing the project ends its SSH logins; a window still sharing the
+/// engine logs in again on its next command.
+impl Drop for RemoteWorkspace {
+    fn drop(&mut self) {
+        self.sync.client.close_sessions();
+    }
+}
+
 impl RemoteWorkspace {
     pub fn new(mirror: RemoteMirror) -> Self {
         let sync = RemoteSync::shared(mirror.clone(), Some(Arc::new(SharedGate)));
