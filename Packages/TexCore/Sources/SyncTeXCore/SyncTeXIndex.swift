@@ -1,4 +1,4 @@
-import CSyncTeX
+@_implementationOnly import CSyncTeX
 import Foundation
 
 /// A .synctex(.gz) parsed once and queried in process. Each query returns

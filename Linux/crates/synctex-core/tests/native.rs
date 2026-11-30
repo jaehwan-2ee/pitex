@@ -69,11 +69,16 @@ fn missing_metadata_does_not_parse() {
 
 /// The parser runs inside the app, so a corrupt `.synctex` must never take
 /// it down. A ref as the first child of a sheet was a use-after-free (the
-/// unpatched parser and the TeX Live 2023 CLI segfault on it); an empty
+/// unpatched parser and the TeX Live 2023 CLI segfault on it), a ref last
+/// in the last sheet read through NULL, and an empty
 /// `Input:` name was a heap over-read.
 #[test]
 fn corrupt_metadata_is_answered_without_crashing() {
-    for (doc, input) in [("ref-first-in-sheet", "./main.tex"), ("empty-input-name", "other.tex")] {
+    for (doc, input) in [
+        ("ref-first-in-sheet", "./main.tex"),
+        ("ref-last-in-sheet", "./main.tex"),
+        ("empty-input-name", "other.tex"),
+    ] {
         let index = SyncTeXIndex::open(&fixtures().join("corrupt").join(doc).join("main.pdf")).unwrap();
         for page in 0..3 {
             for (x, y) in [(0.0, 0.0), (5.0, 5.0), (50.0, 90.0)] {

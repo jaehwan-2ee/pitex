@@ -6484,9 +6484,9 @@ static SYNCTEX_INLINE synctex_status_t _synctex_post_process_proxy(synctex_node_
          *  without creating new nodes. */
         if (!halt) {
             synctex_node_p parent = _synctex_tree_parent(proxy);
-            halt = __synctex_tree_sibling(parent);
-            while (!halt && parent) {
-                parent = _synctex_tree_parent(parent);
+            /* pitex patch: a ref last in the last sheet has no next node, stop at the root */
+            halt = parent ? __synctex_tree_sibling(parent) : NULL;
+            while (!halt && parent && (parent = _synctex_tree_parent(parent))) {
                 halt = __synctex_tree_sibling(parent);
             }
         }

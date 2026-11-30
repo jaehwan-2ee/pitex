@@ -13,6 +13,17 @@
 #define SYNCTEX_INLINE inline
 #endif
 
+#include <stddef.h>
+/* Every node the parser allocates is charged to the shim's per-call budget,
+ * so a corrupt file whose form refs expand without end fails instead of
+ * growing until the process is killed. */
+void *pitex_synctex_malloc(size_t size);
+#define _synctex_malloc pitex_synctex_malloc
+/* Upstream reports each refused allocation; once the budget is spent those
+ * reports would flood stderr, so the shim drops them. */
+int pitex_synctex_error(const char *reason, ...);
+#define _synctex_error pitex_synctex_error
+
 #include <zlib.h>
 #if defined(_WIN32)
 /* gzopen takes ANSI paths on Windows; pitex passes UTF-8. */

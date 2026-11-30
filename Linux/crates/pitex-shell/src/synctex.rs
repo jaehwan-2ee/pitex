@@ -258,8 +258,12 @@ impl SyncTeXRunner {
         let source_paths =
             map_source_paths(&root, &source_root, original_root.as_deref(), &inputs);
         // An index parsed from a file that changed under us would answer
-        // for another build; drop it and let the CLI path validate.
-        let index = SyncTeXIndex::open(&pdf)
+        // for another build; drop it and let the CLI path validate. Windows'
+        // CLI path refuses non-UTF-8 metadata (ANSI-code-page Input paths),
+        // so the index must not answer differently there.
+        let index = (!cfg!(windows) || std::str::from_utf8(&metadata).is_ok())
+            .then(|| SyncTeXIndex::open(&pdf))
+            .flatten()
             .filter(|_| self.synctex_fingerprint(&pdf).ok() == Some(fingerprint))
             .map(Arc::new);
         Ok(SyncTeXBinding {

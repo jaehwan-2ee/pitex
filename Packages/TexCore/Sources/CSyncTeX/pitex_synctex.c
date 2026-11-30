@@ -22,6 +22,47 @@ struct pitex_synctex {
     synctex_scanner_p scanner;
 };
 
+/* Node bytes allowed per query, and per parse on top of 16 bytes per byte of
+ * .synctex text (the 400-page test book needs 47 MB for 14 MB of text). Only
+ * a runaway (cyclic form refs in a corrupt file) reaches them; a failed open
+ * then falls back to the CLI. */
+#define BUDGET_BASE ((size_t)16 << 20)
+#define BUDGET_PER_BYTE 16
+#define QUERY_BUDGET ((size_t)16 << 20)
+
+void *_synctex_malloc(size_t size);
+static _Thread_local size_t budget_left;
+static _Thread_local int budget_spent;
+
+void *pitex_synctex_malloc(size_t size)
+{
+    if (size > budget_left) {
+        budget_spent = 1;
+        return NULL;
+    }
+    budget_left -= size;
+    return _synctex_malloc(size);
+}
+
+int pitex_synctex_error(const char *reason, ...)
+{
+    va_list arguments;
+    int written;
+    if (budget_spent) {
+        return 0;
+    }
+    va_start(arguments, reason);
+    written = fprintf(stderr, "! SyncTeX Error : ") + vfprintf(stderr, reason, arguments) + fprintf(stderr, "\n");
+    va_end(arguments);
+    return written;
+}
+
+static void start_budget(size_t bytes)
+{
+    budget_left = bytes;
+    budget_spent = 0;
+}
+
 /* The CLI runs in the "C" locale; switch only this thread so strtod while
  * parsing and %f while printing match it without touching other threads. */
 #if defined(_WIN32)
@@ -50,21 +91,41 @@ static void leave_c_locale(c_locale_scope scope)
     _configthreadlocale(scope.previous_mode);
 }
 
-gzFile pitex_synctex_gzopen_utf8(const char *path, const char *mode)
+static wchar_t *wide_path(const char *path)
 {
-    gzFile file = NULL;
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     wchar_t *wide;
     if (length <= 0 || NULL == (wide = malloc(sizeof(wchar_t) * (size_t)length))) {
         return NULL;
     }
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, length) == length) {
-        file = gzopen_w(wide, mode);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, length) != length) {
+        free(wide);
+        return NULL;
     }
+    return wide;
+}
+
+gzFile pitex_synctex_gzopen_utf8(const char *path, const char *mode)
+{
+    wchar_t *wide = wide_path(path);
+    gzFile file = wide ? gzopen_w(wide, mode) : NULL;
+    free(wide);
+    return file;
+}
+
+static FILE *open_read(const char *path)
+{
+    wchar_t *wide = wide_path(path);
+    FILE *file = wide ? _wfopen(wide, L"rb") : NULL;
     free(wide);
     return file;
 }
 #else
+static FILE *open_read(const char *path)
+{
+    return fopen(path, "rb");
+}
+
 typedef locale_t c_locale_scope;
 static locale_t c_locale = (locale_t)0;
 static pthread_once_t c_locale_once = PTHREAD_ONCE_INIT;
@@ -130,6 +191,10 @@ static void append(text_buffer *buffer, const char *format, ...)
 
 static char *finish(text_buffer *buffer)
 {
+    if (budget_spent) { /* a runaway query answers nothing */
+        free(buffer->bytes);
+        return calloc(1, 1);
+    }
     if (buffer->failed) {
         free(buffer->bytes);
         return NULL;
@@ -140,6 +205,41 @@ static char *finish(text_buffer *buffer)
     return buffer->bytes;
 }
 
+/* The .synctex text size upstream will read for `output`: it tries
+ * "<base>.synctex" first, then "<base>.synctex.gz" (gzip ISIZE trailer). */
+static size_t synctex_text_size(const char *output)
+{
+    size_t length = strlen(output), base = length, size = 0;
+    char *name = malloc(length + sizeof ".synctex.gz");
+    FILE *file;
+    if (NULL == name) {
+        return 0;
+    }
+    while (base > 0 && output[base - 1] != '.' && output[base - 1] != '/' && output[base - 1] != '\\') {
+        --base;
+    }
+    base = (base > 0 && output[base - 1] == '.') ? base - 1 : length;
+    memcpy(name, output, base);
+    strcpy(name + base, ".synctex");
+    if (NULL == (file = open_read(name))) {
+        strcpy(name + base, ".synctex.gz");
+        if (NULL != (file = open_read(name))) {
+            unsigned char trailer[4];
+            if (0 == fseek(file, -4, SEEK_END) && 4 == fread(trailer, 1, 4, file)) {
+                size = (size_t)trailer[0] | (size_t)trailer[1] << 8 | (size_t)trailer[2] << 16 | (size_t)trailer[3] << 24;
+            }
+        }
+    } else if (0 == fseek(file, 0, SEEK_END)) {
+        long end = ftell(file);
+        size = end > 0 ? (size_t)end : 0;
+    }
+    if (file) {
+        fclose(file);
+    }
+    free(name);
+    return size;
+}
+
 pitex_synctex *pitex_synctex_open(const char *output)
 {
     pitex_synctex *handle;
@@ -148,8 +248,13 @@ pitex_synctex *pitex_synctex_open(const char *output)
         return NULL;
     }
     scope = enter_c_locale();
+    start_budget(BUDGET_BASE + BUDGET_PER_BYTE * synctex_text_size(output));
     handle->scanner = synctex_scanner_new_with_output_file(output, NULL, 1);
     leave_c_locale(scope);
+    if (budget_spent && handle->scanner) {
+        synctex_scanner_free(handle->scanner);
+        handle->scanner = NULL;
+    }
     if (NULL == handle->scanner) {
         free(handle);
         return NULL;
@@ -171,6 +276,7 @@ char *pitex_synctex_view(pitex_synctex *handle, const char *input, int line, int
     text_buffer buffer = {NULL, 0, 0, 0};
     synctex_node_p node;
     c_locale_scope scope = enter_c_locale();
+    start_budget(QUERY_BUDGET);
     if (synctex_display_query(handle->scanner, input, line, column, 0) > 0 && (node = synctex_scanner_next_result(handle->scanner)) != NULL) {
         append(&buffer, "SyncTeX result begin\n");
         do {
@@ -203,6 +309,7 @@ char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, co
     synctex_node_p node;
     const char *input;
     c_locale_scope scope = enter_c_locale();
+    start_budget(QUERY_BUDGET);
     if (synctex_edit_query(handle->scanner, page, (float)x, (float)y) > 0 && (node = synctex_scanner_next_result(handle->scanner)) != NULL &&
         (input = synctex_scanner_get_name(handle->scanner, synctex_node_tag(node))) != NULL) {
         append(&buffer, "SyncTeX result begin\n");

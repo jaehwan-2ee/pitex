@@ -62,12 +62,13 @@ final class SyncTeXIndexTests: XCTestCase {
     }
 
     /// A ref first in a sheet was a use-after-free in the parser (the app
-    /// would crash); an empty Input name was a heap over-read.
+    /// would crash), so did a ref last in the last sheet; an empty Input name
+    /// was a heap over-read.
     func testCorruptMetadataIsAnsweredWithoutCrashing() throws {
         var fixtures = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { fixtures.deleteLastPathComponent() }
         fixtures.appendPathComponent("Fixtures/synctex/corrupt")
-        for (document, input) in [("ref-first-in-sheet", "./main.tex"), ("empty-input-name", "other.tex")] {
+        for (document, input) in [("ref-first-in-sheet", "./main.tex"), ("ref-last-in-sheet", "./main.tex"), ("empty-input-name", "other.tex")] {
             let pdf = fixtures.appendingPathComponent(document).appendingPathComponent("main.pdf")
             let index = try XCTUnwrap(SyncTeXIndex(outputURL: pdf), document)
             for page in 0..<3 {
@@ -79,6 +80,17 @@ final class SyncTeXIndexTests: XCTestCase {
                 XCTAssertNotNil(index.view(input: input, line: line, column: 0, outputLabel: "main.pdf"))
             }
         }
+    }
+
+    /// Cyclic form refs once grew the parser to 33 GB; the open now fails
+    /// fast (the allocation budget), and the app falls back to the CLI.
+    func testRunawayFormExpansionFailsFast() {
+        var pdf = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { pdf.deleteLastPathComponent() }
+        pdf.appendPathComponent("Fixtures/synctex/corrupt/cyclic-form-ref/main.pdf")
+        let started = Date()
+        XCTAssertNil(SyncTeXIndex(outputURL: pdf))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
     }
 
     func testMissingSyncTeXFileYieldsNil() {

@@ -1,0 +1,5 @@
+module CSyncTeX {
+    header "pitex_synctex.h"
+    link "z"
+    export *
+}

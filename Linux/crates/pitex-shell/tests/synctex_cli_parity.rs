@@ -70,7 +70,9 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
                 // and overflows on line boxes, so inverse lookups there may
                 // differ where it is wrong. The golden replay pins Windows
                 // to the 64-bit CLI's answers byte for byte instead.
-                if cfg!(windows) && format!("{ours:?}") != format!("{theirs:?}") {
+                // Only a wrong-box pick: both found a location in the same file.
+                let overflow_shape = matches!((&ours, &theirs), (Ok(a), Ok(b)) if a.source.path == b.source.path);
+                if cfg!(windows) && overflow_shape && format!("{ours:?}") != format!("{theirs:?}") {
                     eprintln!("page {page} at {x},{y}: in-process {ours:?}, Windows CLI {theirs:?}");
                 } else {
                     assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "page {page} at {x},{y}");
@@ -87,7 +89,13 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
 #[ignore = "requires TeX and the synctex CLI"]
 fn in_process_lookups_match_the_cli_on_real_documents() {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Fixtures/synctex/corpus");
-    let base = std::env::temp_dir().join(format!("pitex-synctex-parité-{}", std::process::id()));
+    // Windows engines record a non-ASCII directory in the ANSI code page, which
+    // both paths refuse, so Windows builds in an ASCII directory.
+    let base = std::env::temp_dir().join(format!(
+        "pitex-synctex-{}-{}",
+        if cfg!(windows) { "parity" } else { "parité" },
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&base);
     let runner = SyncTeXRunner::new();
     let mut built = Vec::new();
