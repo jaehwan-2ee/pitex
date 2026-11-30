@@ -533,6 +533,16 @@ fn save_state_matches_hashing_the_text_over_random_edits() {
         state ^= state << 17;
         (state % bound.max(1) as u64) as usize
     };
+    let check = |after: &DocumentSnapshot, step: usize| {
+        let expected = if after.conflict.is_some() {
+            DocumentSaveState::Conflicted
+        } else if DiskContentHash::hashing(&after.text) != after.disk_baseline_hash {
+            DocumentSaveState::Dirty
+        } else {
+            DocumentSaveState::Clean
+        };
+        assert_eq!(after.save_state, expected, "step {step}");
+    };
     for (initial, baseline) in [
         (&large[..cut], None),
         ("ab\u{1F600}c\r\n", None),
@@ -540,12 +550,28 @@ fn save_state_matches_hashing_the_text_over_random_edits() {
     ] {
         let session = DocumentSession::new(&main_file(), initial.to_string(), baseline);
         let mut undo: Vec<(usize, usize, String)> = Vec::new();
+        let mut history: Vec<(u64, String)> = Vec::new();
         for step in 0..2000 {
             let snapshot = session.snapshot();
             let text = snapshot.text.to_string();
             let units = text.encode_utf16().count();
-            let mutation = match next(20) {
+            history.push((snapshot.revision, text.clone()));
+            if next(25) == 0 {
+                // A background save of an older revision lands while typing.
+                let (revision, written) = history[next(history.len())].clone();
+                let document = PersistedDocument::new(written, None);
+                if let Ok(after) = session.commit_written_save(&document, revision, None) {
+                    check(&after, step);
+                }
+                continue;
+            }
+            let mutation = match next(21) {
                 0 => DocumentMutation::CommitSave { written_disk_hash: DiskContentHash::hashing(&text) },
+                20 => DocumentMutation::ResolveConflict {
+                    // Restoring a recovery copy over the disk text we hold.
+                    text: format!("{text}?"),
+                    disk_baseline_hash: snapshot.disk_baseline_hash,
+                },
                 1 => DocumentMutation::ReplaceText(format!("{text}!")),
                 2 if snapshot.conflict.is_none() => DocumentMutation::RecordExternalChange {
                     observed_disk_hash: DiskContentHash::new(step as u64),
@@ -570,18 +596,14 @@ fn save_state_matches_hashing_the_text_over_random_edits() {
                     DocumentMutation::ReplaceRange { utf16_offset: offset, utf16_length: length, text: inserted }
                 }
             };
-            if matches!(mutation, DocumentMutation::ReplaceText(_) | DocumentMutation::CommitSave { .. }) {
+            if matches!(
+                mutation,
+                DocumentMutation::ReplaceText(_) | DocumentMutation::CommitSave { .. } | DocumentMutation::ResolveConflict { .. }
+            ) {
                 undo.clear();
             }
             let Ok(after) = session.apply(mutation, snapshot.revision) else { continue };
-            let expected = if after.conflict.is_some() {
-                DocumentSaveState::Conflicted
-            } else if DiskContentHash::hashing(&after.text) != after.disk_baseline_hash {
-                DocumentSaveState::Dirty
-            } else {
-                DocumentSaveState::Clean
-            };
-            assert_eq!(after.save_state, expected, "step {step}");
+            check(&after, step);
         }
     }
 }

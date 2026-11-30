@@ -412,7 +412,6 @@ impl GtkEditorAdapter {
                     // The session applied our edit to the text we hold at the
                     // same revision, so it holds `submitted`; the O(1)
                     // lengths are what can be checked without comparing 8 MB.
-                    debug_assert!(!was_same || snapshot.text == submitted);
                     if was_same
                         && (snapshot.text.len() != submitted.len()
                             || snapshot.text.char_len() != submitted.char_len())

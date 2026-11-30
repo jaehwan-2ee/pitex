@@ -181,7 +181,7 @@ pub struct DocumentSnapshot {
 impl DocumentSnapshot {
     /// O(document): hashes `text` on every call.
     pub fn content_hash(&self) -> DiskContentHash {
-        DiskContentHash::hashing(&self.text)
+        self.text.content_hash()
     }
 }
 
@@ -245,17 +245,22 @@ struct SessionInner {
 /// The saved text, so dirtiness is decided without hashing the document.
 enum Baseline {
     /// `text` is the saved text; `text` and the session text share their
-    /// first `prefix` and last `suffix` bytes. Edits shrink the two, so only
-    /// the span the edits touched is ever compared.
+    /// first `prefix` and last `suffix` bytes. Edits shrink the two and a
+    /// comparison grows `prefix` to the first difference, so a keystroke
+    /// compares only what changed since the last one.
     Text { text: DocumentText, prefix: usize, suffix: usize },
-    /// Only the saved byte length: another length is dirty without hashing.
-    Length(usize),
+    /// The saved text is not known: dirtiness hashes the session text.
     Unknown,
 }
 
 impl Baseline {
     fn saved(text: &DocumentText) -> Self {
         Self::Text { text: text.clone(), prefix: text.len(), suffix: text.len() }
+    }
+
+    /// A saved text with nothing known yet about what it shares.
+    fn unrelated(text: DocumentText) -> Self {
+        Self::Text { text, prefix: 0, suffix: 0 }
     }
 
     /// Bytes `start..end` of the session text (`len` bytes long before the
@@ -270,18 +275,29 @@ impl Baseline {
 
 impl SessionInner {
     fn content_hash(&mut self) -> DiskContentHash {
-        *self.content_hash.get_or_insert_with(|| DiskContentHash::hashing(&self.text))
+        *self.content_hash.get_or_insert_with(|| self.text.content_hash())
     }
 
     fn is_dirty(&mut self) -> bool {
-        match &self.baseline {
+        match &mut self.baseline {
             Baseline::Text { text, prefix, suffix } => {
                 let len = self.text.len();
-                len != text.len()
-                    || (*prefix + *suffix < len && !self.text.same_bytes(text, *prefix, len - *suffix))
-            }
-            Baseline::Length(len) => {
-                *len != self.text.len() || self.content_hash() != self.disk_baseline_hash
+                if len != text.len() {
+                    return true;
+                }
+                if *prefix + *suffix >= len {
+                    return false;
+                }
+                match self.text.first_difference(text, *prefix, len - *suffix) {
+                    Some(at) => {
+                        *prefix = at;
+                        true
+                    }
+                    None => {
+                        *prefix = len;
+                        false
+                    }
+                }
             }
             Baseline::Unknown => self.content_hash() != self.disk_baseline_hash,
         }
@@ -411,7 +427,7 @@ impl DocumentSession {
             return Err(DocumentSessionError::RevisionExhausted);
         }
         inner.disk_baseline_hash = written.hash;
-        inner.baseline = Baseline::Length(written.text.len());
+        inner.baseline = Baseline::unrelated(DocumentText::from(written.text.as_str()));
         inner.conflict = None;
         inner.revision += 1;
         Ok(self.make_snapshot(&mut inner))
@@ -495,6 +511,13 @@ impl DocumentSession {
                 let text = DocumentText::new(text);
                 inner.baseline = if content_hash == disk_baseline_hash {
                     Baseline::saved(&text)
+                } else if disk_baseline_hash == inner.disk_baseline_hash {
+                    // The disk still holds the saved text we know (a
+                    // restored recovery copy, Keep Mine).
+                    match std::mem::replace(&mut inner.baseline, Baseline::Unknown) {
+                        Baseline::Text { text, .. } => Baseline::unrelated(text),
+                        Baseline::Unknown => Baseline::Unknown,
+                    }
                 } else {
                     Baseline::Unknown
                 };

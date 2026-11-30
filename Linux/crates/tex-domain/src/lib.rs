@@ -317,8 +317,13 @@ pub fn hex_lower(data: &[u8]) -> String {
 /// FNV-1a 64-bit — the `DiskContentHash`/`SnapshotRevision` fingerprint
 /// function. Same constants as the Swift implementation.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_chunks([bytes])
+}
+
+/// `fnv1a64` of the chunks' concatenation.
+pub fn fnv1a64_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     let mut hash: u64 = 14_695_981_039_346_656_037;
-    for byte in bytes {
+    for byte in chunks.into_iter().flatten() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(1_099_511_628_211);
     }

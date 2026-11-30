@@ -85,13 +85,35 @@ impl DocumentText {
         Some(self.replacing_chars(start, end, text))
     }
 
-    /// Whether bytes `start..end` here equal bytes `start..end` of `other`.
-    /// Both bounds must be char boundaries in both texts.
-    pub fn same_bytes(&self, other: &Self, start: usize, end: usize) -> bool {
-        fn slice(rope: &Rope, start: usize, end: usize) -> ropey::RopeSlice<'_> {
-            rope.slice(rope.byte_to_char(start)..rope.byte_to_char(end))
+    /// The first byte in `start..end` where this text and `other` differ.
+    /// `end` is at most both lengths.
+    pub fn first_difference(&self, other: &Self, start: usize, end: usize) -> Option<usize> {
+        fn from(rope: &Rope, start: usize) -> impl Iterator<Item = &[u8]> {
+            let (chunks, chunk_start, _, _) = rope.chunks_at_byte(start);
+            chunks.enumerate().map(move |(i, c)| &c.as_bytes()[if i == 0 { start - chunk_start } else { 0 }..])
         }
-        slice(&self.rope, start, end) == slice(&other.rope, start, end)
+        let (mut a, mut b) = (from(&self.rope, start), from(&other.rope, start));
+        let (mut x, mut y): (&[u8], &[u8]) = (&[], &[]);
+        let mut at = start;
+        while at < end {
+            if x.is_empty() {
+                x = a.next()?;
+            }
+            if y.is_empty() {
+                y = b.next()?;
+            }
+            let n = x.len().min(y.len()).min(end - at);
+            if let Some(i) = x[..n].iter().zip(&y[..n]).position(|(p, q)| p != q) {
+                return Some(at + i);
+            }
+            (x, y, at) = (&x[n..], &y[n..], at + n);
+        }
+        None
+    }
+
+    /// `DiskContentHash::hashing(self)`, without building the flat string.
+    pub fn content_hash(&self) -> crate::DiskContentHash {
+        crate::DiskContentHash::new(tex_domain::fnv1a64_chunks(self.rope.chunks().map(str::as_bytes)))
     }
 
     /// The text's pieces in order; together they are `as_str()`.
@@ -301,8 +323,9 @@ mod tests {
         let back: DocumentText = serde_json::from_str("\"a\u{1F600}b\u{00E9}\"").unwrap();
         assert_eq!(back, text);
         let edited = text.replacing_chars(1, 2, "xy");
-        assert!(edited.same_bytes(&DocumentText::from("axyb\u{00E9}"), 0, edited.len()));
-        assert!(!edited.same_bytes(&DocumentText::from("axzb\u{00E9}"), 0, edited.len()));
-        assert!(edited.same_bytes(&DocumentText::from("axzb\u{00E9}"), 3, edited.len()));
+        assert_eq!(edited.first_difference(&DocumentText::from("axyb\u{00E9}"), 0, edited.len()), None);
+        assert_eq!(edited.first_difference(&DocumentText::from("axzb\u{00E9}"), 0, edited.len()), Some(2));
+        assert_eq!(edited.first_difference(&DocumentText::from("axzb\u{00E9}"), 3, edited.len()), None);
+        assert_eq!(edited.content_hash(), crate::DiskContentHash::hashing(edited.as_str()));
     }
 }
