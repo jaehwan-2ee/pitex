@@ -28,7 +28,7 @@ use super::{lock, CancelScope, SshClient, SshCommandResult, SshError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ pub(crate) struct Sessions {
     commands: Mutex<Vec<Session>>,
     terminals: Mutex<Vec<Session>>,
     /// Open workspaces using the project (`hold`/`release`).
-    holders: AtomicUsize,
+    holders: Mutex<usize>,
     /// The last holder released: sessions retire instead of idling.
     closed: AtomicBool,
     /// The device cannot run the session servers: one-shot ssh it is.
@@ -233,14 +233,18 @@ impl Sessions {
 
     /// A workspace opened the project: keep sessions between commands.
     pub(crate) fn hold(&self) {
-        self.holders.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.holders) += 1;
         self.closed.store(false, Ordering::SeqCst);
     }
 
     /// A workspace closed the project. After the last one, idle sessions
     /// close and ones still in use close when they come back.
     pub(crate) fn release(&self) {
-        let last = self.holders.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1);
+        let last = {
+            let mut holders = lock(&self.holders);
+            *holders = holders.saturating_sub(1);
+            *holders == 0
+        };
         if last {
             self.closed.store(true, Ordering::SeqCst);
             let mut idle = std::mem::take(&mut *lock(&self.commands));

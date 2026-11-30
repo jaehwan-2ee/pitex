@@ -754,6 +754,8 @@ jobs:
           test -s ../.ssh-test/known_hosts || { echo "::error::sshd in WSL did not start"; exit 1; }
           cat ../.ssh-test/env
           set -a; . ../.ssh-test/env; set +a
+          # A device path, not one MSYS2 should turn into C:/msys64/...
+          export MSYS2_ENV_CONV_EXCL=PITEX_TEST_SSHD_LOG
           export PITEX_TEST_SSH_KEY="$(cygpath -w "$keys/identity")" PITEX_TEST_SSH_KNOWN_HOSTS="$(cygpath -m "$PWD/../.ssh-test/known_hosts")"
           for transport in 0 1; do
             PITEX_TEST_SSH_SESSION=$transport cargo test -p remote-core --test session_live -- --nocapture 2>&1 | tee ../.ssh-test/run.log
