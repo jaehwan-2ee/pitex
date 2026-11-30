@@ -259,6 +259,11 @@ impl GtkEditorAdapter {
         &self.buffer
     }
 
+    /// What the buffer shows, shared (no copy out of GTK).
+    pub fn shown_text(&self) -> DocumentText {
+        self.shared.desired_text.borrow().clone()
+    }
+
     /// `textView.string` — authoritative text.
     pub fn text(&self) -> String {
         let (start, end) = self.buffer.bounds();

@@ -1393,6 +1393,10 @@ impl AppState {
             self.equation_preview.set_project_root(self.model.project_url.clone());
             self.equation_preview.set_document(self.model.active_document_url.clone());
             self.equation_preview.attach(adapter.view(), adapter.buffer());
+            let editor = Rc::downgrade(&adapter);
+            self.equation_preview.set_text_source(Rc::new(move || {
+                editor.upgrade().map(|editor| editor.shown_text()).unwrap_or_default()
+            }));
         }
         self.rebind_editor_widget();
         self.apply_editor_preferences();
