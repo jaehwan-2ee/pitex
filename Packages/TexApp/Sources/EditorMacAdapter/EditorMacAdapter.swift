@@ -68,6 +68,9 @@ private final class SessionTextView: NSTextView {
     private(set) var isCompleting = false
     var completionWillStart: (() -> Void)?
     private var completionHandledInput = false
+    /// AppKit ended its popup loop on an event it does not handle, without
+    /// an acceptance.
+    private var completionEndedBySystemEvent = false
 
     override func complete(_ sender: Any?) {
         guard !isCompleting, !hasMarkedText() else { return }
@@ -84,8 +87,17 @@ private final class SessionTextView: NSTextView {
         defer {
             isCompleting = false
             completionHandledInput = false
+            completionEndedBySystemEvent = false
         }
         super.complete(sender)
+        // The popup window's own move notice can reach AppKit's loop after
+        // it starts (a slow machine), ending it with nothing chosen. Show
+        // the popup again, a bounded number of times.
+        for _ in 0..<3 where completionEndedBySystemEvent && string == originalText && selectedRange() == originalSelection {
+            completionEndedBySystemEvent = false
+            completionHandledInput = false
+            super.complete(sender)
+        }
 
         // With no selected row AppKit consumes Return to close its popup,
         // without calling insertCompletion or doCommand. Give only that
@@ -119,8 +131,16 @@ private final class SessionTextView: NSTextView {
         // leave the prefix as typed; `\in` must not turn into `\include`.
         guard flag else { return }
         if isCompleting { completionHandledInput = true }
-        let typedPast = movement == NSTextMovement.other.rawValue && window?.currentEvent?.type == .keyDown
-        guard movement != NSTextMovement.cancel.rawValue, !typedPast else { return }
+        // A final `.other` is a click on a row, typing past the popup, or
+        // AppKit ending its loop on some other event; only the click accepts.
+        if movement == NSTextMovement.other.rawValue {
+            let event = window?.currentEvent?.type
+            guard event == .leftMouseUp || event == .leftMouseDown else {
+                if isCompleting, event != .keyDown { completionEndedBySystemEvent = true }
+                return
+            }
+        }
+        guard movement != NSTextMovement.cancel.rawValue else { return }
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
         guard !hasMarkedText(),
               let followUp = completionFollowUp?(string, selectedRange().location),

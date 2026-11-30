@@ -99,6 +99,36 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         await assertSession(session, equals: "\\section")
     }
 
+    /// AppKit ends its popup loop on events it does not handle, such as the
+    /// popup window's own move notice, with a final `.other` movement. That
+    /// is not an acceptance: the typed prefix stays. A click on a row is.
+    @MainActor
+    func testCompletionEndedBySystemEventKeepsThePrefix() async throws {
+        let session = GatedEditorSession(text: "\\")
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        let prefix = NSRange(location: 0, length: 1)
+        view.setSelectedRange(NSRange(location: 1, length: 0))
+        func dispatch(_ event: NSEvent?) throws {
+            NSApp.postEvent(try XCTUnwrap(event), atStart: true)
+            _ = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true)
+        }
+
+        try dispatch(NSEvent.otherEvent(with: .appKitDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                        windowNumber: window.windowNumber, context: nil, subtype: 4, data1: 0, data2: 0))
+        XCTAssertEqual(window.currentEvent?.type, .appKitDefined)
+        view.insertCompletion("\\Alph", forPartialWordRange: prefix, movement: NSTextMovement.other.rawValue, isFinal: true)
+        assertNative(view, "\\", caret: 1)
+
+        try dispatch(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+                                        windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                        clickCount: 1, pressure: 0))
+        view.insertCompletion("\\Alph", forPartialWordRange: prefix, movement: NSTextMovement.other.rawValue, isFinal: true)
+        XCTAssertEqual(view.string, "\\Alph") // AppKit places the caret for a click
+    }
+
     @MainActor
     func testActualNativeBufferWinsOverAnIncompleteChangeProposal() async throws {
         let original = paragraph + "\n\n" + following
