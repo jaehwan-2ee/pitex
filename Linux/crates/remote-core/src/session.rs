@@ -6,8 +6,10 @@
 //! a one-shot ssh would get, then its stdin. The server pipes exactly that
 //! many bytes into the command, in chunks, and drains what it leaves unread.
 //! It streams stdout back as `o <bytes>\n<bytes>` chunks, then
-//! `e <status> <stderr bytes>\n<stderr>`. Nothing large touches the device's
-//! temporary directory.
+//! `e <status> <stderr bytes>\n<stderr>`. Only stderr and one 64 KiB chunk
+//! at a time touch the device's temporary directory; a chunk that cannot be
+//! staged ends the session (`kill $$` reaches the `exit 1` trap), so a full
+//! disk reads as a dropped connection, never as a short reply.
 //!
 //! A build terminal is `ssh -tt` with stdin null, exactly like a one-shot
 //! build, waiting on a private FIFO. A command session hands it the job and
@@ -41,9 +43,9 @@ const PING_LIMIT: Duration = Duration::from_secs(5);
 const KEEP_IDLE: usize = 2;
 const STDERR_LIMIT: usize = 64 * 1024;
 
-const COMMAND_SERVER: &str = r#"d=$(mktemp -d) || exit 1; trap 'rm -rf -- "$d"' 0; trap 'exit 1' 1 2 15; r() { n=$1; while [ "$n" -gt 0 ]; do b=$n; [ "$b" -gt 65536 ] && b=65536; dd bs="$b" count=1 2>/dev/null >"$d/r"; k=$(($(wc -c <"$d/r"))); [ "$k" -gt 0 ] || { : >"$d/x"; return 1; }; cat -- "$d/r" 2>/dev/null; n=$((n - k)); done; }; f() { while dd bs=65536 count=1 2>/dev/null >"$d/p"; k=$(($(wc -c <"$d/p"))); [ "$k" -gt 0 ]; do printf 'o %s\n' "$k"; cat -- "$d/p"; done; }; printf '%s\n' "$1"; while read -r c i; do r "$c" >"$d/c" || exit 1; { r "$i" | { (. "$d/c") 2>"$d/e"; echo "$?" >"$d/s"; }; } | f; [ -e "$d/x" ] && exit 1; printf 'e %s %s\n' "$(cat -- "$d/s")" $(($(wc -c <"$d/e"))); cat -- "$d/e"; done"#;
+const COMMAND_SERVER: &str = r#"d=$(mktemp -d) || exit 1; trap 'rm -rf -- "$d"' 0; trap 'exit 1' 1 2 15; r() { n=$1; while [ "$n" -gt 0 ]; do b=$n; [ "$b" -gt 65536 ] && b=65536; dd bs="$b" count=1 2>/dev/null >"$d/r" || kill $$; k=$(($(wc -c <"$d/r"))); [ "$k" -gt 0 ] || kill $$; cat -- "$d/r" 2>/dev/null; n=$((n - k)); done; }; f() { while dd bs=65536 count=1 2>/dev/null >"$d/p" || kill $$; k=$(($(wc -c <"$d/p"))); [ "$k" -gt 0 ]; do printf 'o %s\n' "$k"; cat -- "$d/p" || kill $$; done; }; printf '%s\n' "$1"; while read -r c i; do r "$c" >"$d/c"; [ $(($(wc -c <"$d/c"))) = "$c" ] || exit 1; { r "$i" | { (. "$d/c") 2>"$d/e"; echo "$?" >"$d/s"; }; } | f; printf 'e %s %s\n' "$(cat -- "$d/s")" $(($(wc -c <"$d/e"))); cat -- "$d/e"; done"#;
 
-const TERMINAL_SERVER: &str = r#"for x in "${TMPDIR:-/tmp}"/pitex-term.*; do [ -f "$x/pid" ] && ! kill -0 "$(cat "$x/pid")" 2>/dev/null && rm -rf -- "$x" 2>/dev/null; done; d=$(mktemp -d "${TMPDIR:-/tmp}/pitex-term.XXXXXX") || exit 1; trap 'rm -rf -- "$d"' 0; echo "$$" >"$d/pid"; mkfifo "$d/f" || exit 1; exec 3<>"$d/f"; printf '%s %s\n' "$1" "$d"; while read -r x m <&3; do [ "$x" = go ] && mv -f -- "$d/c" "$d/j" || exit 1; printf '%s\n' "$m"; (. "$d/j") 3<&- 2>&1; s=$?; if [ "$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')" = "$$" ]; then trap '' 1; kill -HUP 0 2>/dev/null; trap - 1; fi; printf '%s %s\n' "$m" "$s"; done"#;
+const TERMINAL_SERVER: &str = r#"for x in "${TMPDIR:-/tmp}"/pitex-term.*; do [ -f "$x/pid" ] && ! kill -0 "$(cat "$x/pid")" 2>/dev/null && rm -rf -- "$x" 2>/dev/null; done; d=$(mktemp -d "${TMPDIR:-/tmp}/pitex-term.XXXXXX") || exit 1; trap 'rm -rf -- "$d"' 0; echo "$$" >"$d/q" && mv -f -- "$d/q" "$d/pid" || exit 1; mkfifo "$d/f" || exit 1; exec 3<>"$d/f"; printf '%s %s\n' "$1" "$d"; while read -r x m <&3; do [ "$x" = go ] && mv -f -- "$d/c" "$d/j" || exit 1; printf '%s\n' "$m"; (. "$d/j") 3<&- 2>&1; s=$?; if [ "$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')" = "$$" ]; then trap '' 1; kill -HUP 0 2>/dev/null; trap - 1; fi; printf '%s %s\n' "$m" "$s"; done"#;
 
 /// `$1` terminal directory, `$2` remote command, `$3` marker. `1<>` never
 /// blocks, even on a FIFO whose terminal is gone.
@@ -233,20 +235,19 @@ impl Sessions {
 
     /// A workspace opened the project: keep sessions between commands.
     pub(crate) fn hold(&self) {
-        *lock(&self.holders) += 1;
+        let mut holders = lock(&self.holders);
+        *holders += 1;
         self.closed.store(false, Ordering::SeqCst);
     }
 
     /// A workspace closed the project. After the last one, idle sessions
     /// close and ones still in use close when they come back.
     pub(crate) fn release(&self) {
-        let last = {
-            let mut holders = lock(&self.holders);
-            *holders = holders.saturating_sub(1);
-            *holders == 0
-        };
-        if last {
+        let mut holders = lock(&self.holders);
+        *holders = holders.saturating_sub(1);
+        if *holders == 0 {
             self.closed.store(true, Ordering::SeqCst);
+            drop(holders);
             let mut idle = std::mem::take(&mut *lock(&self.commands));
             idle.append(&mut lock(&self.terminals));
             retire(idle);
