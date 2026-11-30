@@ -204,13 +204,18 @@ jobs:
       - name: System dependencies
         timeout-minutes: 25
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev \
-            libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
-            libvte-2.91-gtk4-dev libpoppler-glib-dev libwebkitgtk-6.0-dev \
-            libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
-            libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev \
-            dpkg-dev
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            sudo apt-get update &&
+            sudo apt-get install -y build-essential pkg-config libssl-dev \
+              libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
+              libvte-2.91-gtk4-dev libpoppler-glib-dev libwebkitgtk-6.0-dev \
+              libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
+              libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev \
+              dpkg-dev
+          }
+          deps || { sleep 60; deps; }
       # PreviewEngine/rust-toolchain.toml selects nightly only for helpers.
       # Keep the application workspace and cargo-deb on stable.
       - uses: dtolnay/rust-toolchain@nightly
@@ -276,13 +281,18 @@ jobs:
       - name: System dependencies
         timeout-minutes: 25
         run: |
-          apt-get update
-          apt-get install -y build-essential pkg-config libssl-dev curl \
-            ca-certificates git dpkg-dev \
-            libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
-            libpoppler-glib-dev libwebkitgtk-6.0-dev \
-            libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
-            libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            apt-get update &&
+            apt-get install -y build-essential pkg-config libssl-dev curl \
+              ca-certificates git dpkg-dev \
+              libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
+              libpoppler-glib-dev libwebkitgtk-6.0-dev \
+              libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
+              libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev
+          }
+          deps || { sleep 60; deps; }
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-10-04
@@ -721,6 +731,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
           sudo apt-get update -qq
           # The repository's first release has no earlier deb; it still
           # installs this deb so the profile checks below run.
@@ -802,9 +813,9 @@ jobs:
           # J3: each deb goes into its own Ubuntu release; 24.04 deps do not
           # exist on 22.04, so the 24.04 deb there is meaningless.
           docker run --rm -v "$PWD/dist":/d ubuntu:24.04 sh -e -c \
-            'apt-get update -qq >/dev/null; apt-get install -y /d/*ubuntu24.04*.deb >/dev/null; echo "24.04 ok"'
+            'apt-get -o Acquire::Retries=5 update -qq >/dev/null; apt-get -o Acquire::Retries=5 install -y /d/*ubuntu24.04*.deb >/dev/null; echo "24.04 ok"'
           docker run --rm -v "$PWD/dist":/d ubuntu:22.04 sh -e -c \
-            'apt-get update -qq >/dev/null; apt-get install -y /d/*ubuntu22.04*.deb >/dev/null; echo "22.04 ok"'
+            'apt-get -o Acquire::Retries=5 update -qq >/dev/null; apt-get -o Acquire::Retries=5 install -y /d/*ubuntu22.04*.deb >/dev/null; echo "22.04 ok"'
 
   publish:
     name: Publish GitHub Release
