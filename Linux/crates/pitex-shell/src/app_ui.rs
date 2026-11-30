@@ -3627,9 +3627,8 @@ impl AppState {
 
     pub fn refresh_sidebar(&mut self) {
         let lang = self.language;
+        let structure_dirty = self.model.structure_revision != self.rendered_structure_revision.get();
         UI.with(|ui| {
-            let structure_dirty =
-                self.model.structure_revision != self.rendered_structure_revision.get();
             let files_dirty =
                 self.model.files_revision != self.rendered_files_revision.get();
             if structure_dirty {
@@ -3849,8 +3848,11 @@ impl AppState {
                 });
             }
         });
-        // Static issues come from the same structure refresh.
-        self.refresh_issues();
+        // Static issues come from the same structure refresh. Hashing the
+        // issue lists on every keystroke cost milliseconds in a large file.
+        if structure_dirty {
+            self.refresh_issues();
+        }
     }
 
     pub fn refresh_footer(&self) {

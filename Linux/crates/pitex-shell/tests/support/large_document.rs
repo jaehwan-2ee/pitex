@@ -134,6 +134,22 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
     });
     UI.with(|ui| *ui.outline_list.borrow_mut() = Some(outline.clone()));
     state.borrow_mut().refresh_sidebar();
+    // A keystroke with the whole structure in place: the idle after it must
+    // not walk the outline or the issue lists.
+    let mut costs = Vec::new();
+    for _ in 0..21 {
+        let started = Instant::now();
+        buffer.insert_at_cursor("x");
+        let context = glib::MainContext::default();
+        while context.pending() {
+            context.iteration(false);
+        }
+        costs.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+    costs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let issues = state.borrow().model.static_issues.len();
+    println!("keystroke with {issues} static issues: median {:.2} ms", costs[10]);
+    assert!(costs[10] < 1.5, "a keystroke cost {:.2} ms with {issues} static issues", costs[10]);
     let sections = state.borrow().model.outline_items.len();
     assert!(sections > 5_000, "only {sections} sections");
     assert_eq!(outline.n_items() as usize, sections);
