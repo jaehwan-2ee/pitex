@@ -85,7 +85,12 @@ impl EditorSearch {
         let weak_context = context.downgrade();
         let weak_label = label.downgrade();
         let tag_for_mark = current_tag.clone();
-        buffer.connect_mark_set(move |_, _, _| {
+        // Only the caret and selection move the count; GtkTextView moves its
+        // own marks while it lays out and scrolls a large file.
+        buffer.connect_mark_set(move |buffer, _, mark| {
+            if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
+                return;
+            }
             if let (Some(context), Some(label)) = (weak_context.upgrade(), weak_label.upgrade()) {
                 update_count(&context, &label, &tag_for_mark);
             }

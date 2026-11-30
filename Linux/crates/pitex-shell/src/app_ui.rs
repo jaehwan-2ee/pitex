@@ -10210,6 +10210,10 @@ mod parity_shots;
 mod typing_cost_tests;
 
 #[cfg(test)]
+#[path = "../tests/support/large_document.rs"]
+mod large_document_tests;
+
+#[cfg(test)]
 mod image_picture_tests {
     use super::*;
 
