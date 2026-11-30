@@ -211,12 +211,11 @@ fn incremental_highlight_matches_a_full_one_under_random_edits() {
         }
         assert_eq!(regions, expected, "{label}: folds");
         let hidden = buffer.tag_table().lookup("pitex.fold.hidden").unwrap();
-        for region in regions.iter().filter(|r| r.folded) {
-            for line in region.hidden_line_range.0..=region.hidden_line_range.1.min(buffer.line_count() as usize - 1) {
-                let start = buffer.iter_at_line(line as i32).unwrap();
-                if !start.ends_line() {
-                    assert!(start.has_tag(&hidden), "{label}: folded line {line} is shown");
-                }
+        let in_fold = |line: usize| regions.iter().any(|r| r.folded && (r.hidden_line_range.0..=r.hidden_line_range.1).contains(&line));
+        for line in 0..buffer.line_count() as usize {
+            let start = buffer.iter_at_line(line as i32).unwrap();
+            if !start.ends_line() {
+                assert_eq!(start.has_tag(&hidden), in_fold(line), "{label}: line {line} hidden");
             }
         }
     }

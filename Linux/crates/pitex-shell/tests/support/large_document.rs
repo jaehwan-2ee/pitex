@@ -177,13 +177,20 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
     // 16 ms in the release build CI runs; the debug build's allocations
     // cost about twice that.
     let budget = if cfg!(debug_assertions) { 64.0 } else { 16.0 };
+    // The median of five pauses, so one scheduler hiccup does not decide.
     for (what, typed) in [("word", "qzxv "), ("line break", "\n")] {
-        buffer.insert_at_cursor(typed);
-        pump(Duration::from_millis(50));
-        let started = Instant::now();
-        state.borrow().rehighlight();
-        let cost = started.elapsed().as_secs_f64() * 1e3;
-        println!("highlight pass after a {what}: {cost:.2} ms");
+        let mut costs: Vec<f64> = (0..5)
+            .map(|_| {
+                buffer.insert_at_cursor(typed);
+                pump(Duration::from_millis(50));
+                let started = Instant::now();
+                state.borrow().rehighlight();
+                started.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        costs.sort_by(f64::total_cmp);
+        let cost = costs[2];
+        println!("highlight pass after a {what}: median {cost:.2} ms of {costs:.2?}");
         assert!(cost < budget, "the highlight pass after a {what} took {cost:.2} ms at 8 MB");
     }
     window.close();

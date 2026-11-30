@@ -36,6 +36,9 @@ pub struct FoldEngine {
     regions: RefCell<Vec<FoldRegion>>,
     hidden_lines: RefCell<HashSet<usize>>,
     header_lines: RefCell<HashSet<usize>>,
+    /// Whether the hidden tag may be on the buffer; removing it from all
+    /// 8 MB costs milliseconds even when no line carries it.
+    tagged: Rc<Cell<bool>>,
     enabled: Cell<bool>,
     recompute_source: RefCell<Option<glib::SourceId>>,
     dialect: TeXDialect,
@@ -58,11 +61,23 @@ impl FoldEngine {
 
         // Collapse tag — `invisible` removes the range from layout entirely.
         let table = buffer.tag_table();
-        if table.lookup(FOLD_TAG).is_none() {
+        let existed = table.lookup(FOLD_TAG).is_some();
+        if !existed {
             let tag = gtk4::TextTag::new(Some(FOLD_TAG));
             tag.set_invisible(true);
             table.add(&tag);
         }
+        // Folding, or a paste of hidden text, puts the tag on the buffer.
+        let tagged = Rc::new(Cell::new(existed));
+        let fold_tag = table.lookup(FOLD_TAG).unwrap();
+        buffer.connect_apply_tag({
+            let tagged = tagged.clone();
+            move |_, tag, _, _| {
+                if *tag == fold_tag {
+                    tagged.set(true);
+                }
+            }
+        });
 
         // Chip layer: a draw-only overlay the caller hosts over the
         // ScrolledWindow (never inside it — a non-Scrollable child would
@@ -82,6 +97,7 @@ impl FoldEngine {
             regions: RefCell::new(Vec::new()),
             hidden_lines: RefCell::new(HashSet::new()),
             header_lines: RefCell::new(HashSet::new()),
+            tagged,
             enabled: Cell::new(enabled),
             recompute_source: RefCell::new(None),
             dialect,
@@ -246,7 +262,7 @@ impl FoldEngine {
         self.cancel_scheduled_recompute();
         if !self.enabled.get() { return; }
         let marks = index.marks();
-        let lines: Vec<(usize, Mark)> = marks.iter().map(|mark| (mark.line, mark.mark.clone())).collect();
+        let lines: Vec<(usize, &Mark)> = marks.iter().map(|mark| (mark.line, &mark.mark)).collect();
         let regions = regions_from_marks(&lines, index.line_count(), |command, line| {
             let start = marks[marks.partition_point(|mark| mark.line < line)].line_start;
             let end = text[start..].find('\n').map_or(text.len(), |i| start + i + 1);
@@ -279,7 +295,7 @@ impl FoldEngine {
     fn apply_folds(&self) {
         let (buf_start, buf_end) = self.buffer.bounds();
         let tag = self.buffer.tag_table().lookup(FOLD_TAG);
-        if let Some(tag) = &tag {
+        if let Some(tag) = tag.as_ref().filter(|_| self.tagged.replace(false)) {
             self.buffer.remove_tag(tag, &buf_start, &buf_end);
         }
         let mut lines = HashSet::new();

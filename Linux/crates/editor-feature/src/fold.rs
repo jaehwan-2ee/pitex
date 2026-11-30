@@ -78,10 +78,11 @@ pub fn find_regions(
 }
 
 pub fn find_regions_with_tokens(text: &str, line_starts: &[(usize, usize)], tokens: &[LanguageToken]) -> Vec<FoldRegion> {
-    let marks: Vec<(usize, Mark)> = marks_of(tokens)
-        .into_iter()
+    let marks = marks_of(tokens);
+    let marks: Vec<(usize, &Mark)> = marks
+        .iter()
         .filter(|(at, _)| *at < text.len())
-        .map(|(at, mark)| (line_index(line_starts, at), mark))
+        .map(|(at, mark)| (line_index(line_starts, *at), mark))
         .collect();
     regions_from_marks(&marks, line_starts.len(), |command, line| header_signature(text, line_starts, command, line))
 }
@@ -89,13 +90,21 @@ pub fn find_regions_with_tokens(text: &str, line_starts: &[(usize, usize)], toke
 /// Fold regions from the marks (0-based line, mark) in text order, in a
 /// text of `line_count` lines; `signature(command, line)` names a header.
 pub fn regions_from_marks(
-    marks: &[(usize, Mark)],
+    marks: &[(usize, &Mark)],
     line_count: usize,
     mut signature: impl FnMut(&str, usize) -> String,
 ) -> Vec<FoldRegion> {
     let mut regions: Vec<FoldRegion> = Vec::new();
-    let mut env_stack: Vec<(String, usize, String)> = Vec::new();
+    let mut env_stack: Vec<(&str, usize, String)> = Vec::new();
     let mut open_sections: Vec<(i32, usize, String)> = Vec::new();
+    // One buffer for the `begin:`/`section:` command of every header.
+    let mut command = String::new();
+    fn named<'a>(command: &'a mut String, kind: &str, name: &str) -> &'a str {
+        command.clear();
+        command.push_str(kind);
+        command.push_str(name);
+        command
+    }
 
     fn close_sections(
         open_sections: &mut Vec<(i32, usize, String)>,
@@ -119,14 +128,13 @@ pub fn regions_from_marks(
         }
     }
 
-    for (line, mark) in marks {
-        let line = *line;
+    for &(line, mark) in marks {
         match mark {
             Mark::Begin(env_name) => {
-                env_stack.push((env_name.clone(), line, signature(&format!("begin:{env_name}"), line)));
+                env_stack.push((env_name, line, signature(named(&mut command, "begin:", env_name), line)));
             }
             Mark::End(env_name) => {
-                if let Some(match_index) = env_stack.iter().rposition(|e| e.0 == *env_name) {
+                if let Some(match_index) = env_stack.iter().rposition(|e| e.0 == env_name) {
                     let entry = env_stack.remove(match_index);
                     if entry.1 + 1 < line {
                         regions.push(FoldRegion {
@@ -140,7 +148,7 @@ pub fn regions_from_marks(
             }
             Mark::Section(name, level) => {
                 close_sections(&mut open_sections, &mut regions, *level, line);
-                open_sections.push((*level, line, signature(&format!("section:{name}"), line)));
+                open_sections.push((*level, line, signature(named(&mut command, "section:", name), line)));
             }
         }
     }

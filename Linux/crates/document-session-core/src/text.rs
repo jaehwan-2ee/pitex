@@ -29,7 +29,7 @@ impl DocumentText {
     }
 
     pub fn as_str(&self) -> &str {
-        self.flat.get_or_init(|| self.rope.to_string())
+        self.flat.get_or_init(|| String::from(&self.rope))
     }
 
     /// Byte length, without building the flat string.
@@ -165,8 +165,8 @@ impl From<&str> for DocumentText {
 impl From<DocumentText> for String {
     fn from(text: DocumentText) -> Self {
         match Arc::try_unwrap(text.flat) {
-            Ok(flat) => flat.into_inner().unwrap_or_else(|| text.rope.to_string()),
-            Err(flat) => flat.get().cloned().unwrap_or_else(|| text.rope.to_string()),
+            Ok(flat) => flat.into_inner().unwrap_or_else(|| String::from(&text.rope)),
+            Err(flat) => flat.get().cloned().unwrap_or_else(|| String::from(&text.rope)),
         }
     }
 }
