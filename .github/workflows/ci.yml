@@ -743,6 +743,7 @@ jobs:
         timeout-minutes: 15
         working-directory: Windows
         run: |
+          set -o pipefail
           keys="$USERPROFILE/pitex-ssh-test"
           mkdir -p "$keys" ../.ssh-test
           /c/Windows/System32/OpenSSH/ssh-keygen.exe -q -t ed25519 -N '' -f "$(cygpath -w "$keys/identity")"
