@@ -151,9 +151,7 @@ impl AppState {
         if restored.is_empty() {
             return;
         }
-        if let Some(editor) = &self.editor {
-            editor.refresh_from_session();
-        }
+        self.refresh_editor_from_session();
         self.refresh_after_document_change();
         // This window's own copies first, then the crashed ones can go.
         if !self.record_recovery() {

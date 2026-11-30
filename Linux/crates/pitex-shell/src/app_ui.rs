@@ -1128,7 +1128,11 @@ impl AppState {
     /// `rehighlight()` — re-tokenize and push decorations + structure.
     pub fn rehighlight(&self) {
         let Some(editor) = &self.editor else { return };
-        let Some(snapshot) = &self.model.document_snapshot else { return };
+        // The editor's session, not the published snapshot: a reload or an
+        // outside edit reaches the session before the model, and tokens of
+        // an older revision are dropped by the adapter.
+        let newest = self.active_session.as_ref().map(|session| session.snapshot());
+        let Some(snapshot) = newest.as_ref().or(self.model.document_snapshot.as_ref()) else { return };
         let dialect = dialect_for(self.model.active_document_url.as_deref());
         // Markdown gets no lexer — the LaTeX tokenizer would grey out
         // everything after a `%`.
@@ -1709,6 +1713,14 @@ impl AppState {
     /// Re-highlight once typing pauses. The slot is a thread-local, not
     /// AppState: this runs while STATE is already borrowed (snapshot
     /// submission), so it must not borrow it again.
+    /// The editor shows the session's newest text; a changed text gets
+    /// highlighted again (an older revision's tokens are dropped with it).
+    pub(crate) fn refresh_editor_from_session(&self) {
+        if self.editor.as_ref().is_some_and(|editor| editor.refresh_from_session()) {
+            self.schedule_rehighlight();
+        }
+    }
+
     fn schedule_rehighlight(&self) {
         restart_timer(&HIGHLIGHT_SOURCE, ANALYSIS_DEBOUNCE, || {
             with_app_state_mut(|st| st.rehighlight());
@@ -2124,17 +2136,13 @@ impl AppState {
     pub fn reload_active(&mut self) {
         let confirm = self.store.confirm_overwrite();
         self.model.reload_active_document_from_disk(confirm);
-        if let Some(editor) = &self.editor {
-            editor.refresh_from_session();
-        }
+        self.refresh_editor_from_session();
         self.refresh_after_document_change();
     }
 
     pub fn resolve_conflict(&mut self, use_disk: bool) {
         self.model.resolve_conflict(use_disk);
-        if let Some(editor) = &self.editor {
-            editor.refresh_from_session();
-        }
+        self.refresh_editor_from_session();
         self.refresh_after_document_change();
     }
 
@@ -5077,9 +5085,7 @@ impl AppState {
         if self.agent_activity_pending.replace(false) {
             let confirm = self.store.confirm_overwrite();
             self.model.refresh_after_agent_activity(confirm);
-            if let Some(editor) = &self.editor {
-                editor.refresh_from_session();
-            }
+            self.refresh_editor_from_session();
             self.refresh_after_document_change();
         }
         self.refresh_assistant();
@@ -5164,9 +5170,7 @@ impl AppState {
                                 st.model.refresh_structure();
                             }
                             if p == *st.model.active_document_url.as_ref().unwrap_or(&PathBuf::new()) {
-                                if let Some(editor) = &st.editor {
-                                    editor.refresh_from_session();
-                                }
+                                st.refresh_editor_from_session();
                             }
                             st.refresh_after_document_change();
                             // TeX may have read it (an unopened \input, a
@@ -5467,9 +5471,7 @@ impl AppState {
             WorkspaceMessage::AgentActivityFinished => {
                 let confirm = self.store.confirm_overwrite();
                 self.model.refresh_after_agent_activity(confirm);
-                if let Some(editor) = &self.editor {
-                    editor.refresh_from_session();
-                }
+                self.refresh_editor_from_session();
                 self.refresh_after_document_change();
                 self.arm_embedded_timer();
 
@@ -5487,9 +5489,7 @@ impl AppState {
                     // change in every open session.
                     let confirm = self.store.confirm_overwrite();
                     self.model.refresh_after_agent_activity(confirm);
-                    if let Some(editor) = &self.editor {
-                        editor.refresh_from_session();
-                    }
+                    self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                     self.arm_embedded_timer();
                 }
@@ -5503,9 +5503,7 @@ impl AppState {
                 if self.model.apply_remote_resolve(&root, keep_local, result) {
                     let confirm = self.store.confirm_overwrite();
                     self.model.refresh_after_agent_activity(confirm);
-                    if let Some(editor) = &self.editor {
-                        editor.refresh_from_session();
-                    }
+                    self.refresh_editor_from_session();
                     self.refresh_after_document_change();
                     self.arm_embedded_timer();
                 }

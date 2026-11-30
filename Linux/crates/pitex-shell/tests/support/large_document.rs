@@ -22,8 +22,14 @@ fn pump(duration: Duration) {
     }
 }
 
-/// Every token that starts on a line `view` shows carries its kind's tag.
 fn assert_visible_tokens_tagged(view: &impl IsA<gtk4::TextView>, text: &str, tokens: &[LanguageToken], what: &str) {
+    if let Err(problem) = visible_tokens_tagged(view, text, tokens, what) {
+        panic!("{problem}");
+    }
+}
+
+/// Every token that starts on a line `view` shows carries its kind's tag.
+fn visible_tokens_tagged(view: &impl IsA<gtk4::TextView>, text: &str, tokens: &[LanguageToken], what: &str) -> Result<(), String> {
     let view = view.as_ref();
     let buffer = view.buffer();
     let rect = view.visible_rect();
@@ -37,11 +43,25 @@ fn assert_visible_tokens_tagged(view: &impl IsA<gtk4::TextView>, text: &str, tok
     let mut checked = 0;
     for token in tokens.iter().filter(|t| (first_byte..last_byte).contains(&(t.range.utf8_offset as usize))) {
         let offset = (first + text[first_byte..token.range.utf8_offset as usize].chars().count()) as i32;
-        let tag = table.lookup(editor_feature::decoration_tag_name(&token.kind)).unwrap();
-        assert!(buffer.iter_at_offset(offset).has_tag(&tag), "{what}: token at char {offset} has no {:?} tag", token.kind);
+        let tagged = table.lookup(editor_feature::decoration_tag_name(&token.kind))
+            .is_some_and(|tag| buffer.iter_at_offset(offset).has_tag(&tag));
+        if !tagged {
+            return Err(format!("{what}: token at char {offset} has no {:?} tag", token.kind));
+        }
         checked += 1;
     }
-    assert!(checked > 50, "{what}: only {checked} tokens on screen (lines {}..{})", top.line(), bottom.line());
+    if checked <= 50 {
+        return Err(format!("{what}: only {checked} tokens on screen (lines {}..{})", top.line(), bottom.line()));
+    }
+    Ok(())
+}
+
+fn scroll_to_line(view: &sourceview5::View, line: i32) {
+    let buffer = view.buffer();
+    let mut at = buffer.iter_at_line(line).unwrap();
+    buffer.place_cursor(&at);
+    view.scroll_to_iter(&mut at, 0.0, true, 0.0, 0.5);
+    pump(Duration::from_millis(1500));
 }
 
 #[test]
@@ -106,12 +126,31 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
     assert_visible_tokens_tagged(&view, &text, &tokens, "top");
     for (what, line) in [("middle", lines / 2), ("end", lines - 5), ("start", 3), ("three quarters", lines * 3 / 4)] {
         // What a jump, a search hit or a minimap click does: scroll the view.
-        let mut at = buffer.iter_at_line(line).unwrap();
-        buffer.place_cursor(&at);
-        view.scroll_to_iter(&mut at, 0.0, true, 0.0, 0.5);
-        pump(Duration::from_millis(1500));
+        scroll_to_line(&view, line);
         assert_visible_tokens_tagged(&view, &text, &tokens, what);
         assert_visible_tokens_tagged(&minimap, &text, &tokens, &format!("{what} (minimap)"));
+    }
+
+    // A save bumps the revision of the same text: colors still follow.
+    let session = state.borrow().active_session.clone().unwrap();
+    let saved = session.snapshot();
+    session.apply(DocumentMutation::CommitSave { written_disk_hash: saved.content_hash() }, saved.revision).unwrap();
+    state.borrow().refresh_editor_from_session();
+    scroll_to_line(&view, lines / 3);
+    assert_visible_tokens_tagged(&view, &text, &tokens, "after a save");
+
+    // An outside edit replaces the text: it is highlighted again.
+    let before_edit = session.snapshot().revision;
+    session.apply(DocumentMutation::ReplaceRange { utf16_offset: 0, utf16_length: 0, text: "% outside\n".into() }, before_edit).unwrap();
+    state.borrow().refresh_editor_from_session();
+    let edited = session.snapshot().text.to_string();
+    let edited_tokens = DeterministicTeXLexer::tokenize(&edited, TeXDialect::Latex);
+    // Far from the lines/3 the view and the minimap were last tagged around.
+    scroll_to_line(&view, lines / 8);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while let Err(problem) = visible_tokens_tagged(&view, &edited, &edited_tokens, "after an outside edit") {
+        assert!(Instant::now() < deadline, "{problem}");
+        pump(Duration::from_millis(500));
     }
     window.close();
 

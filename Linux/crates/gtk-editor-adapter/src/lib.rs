@@ -360,9 +360,10 @@ impl GtkEditorAdapter {
     /// Submit is synchronous here (the session applies on the calling
     /// thread), so unlike the macOS async path this can never land while a
     /// change is in flight — no `needsRefresh` coalescing is needed.
-    pub fn refresh_from_session(&self) {
+    /// Returns whether the buffer text changed, which drops the decorations.
+    pub fn refresh_from_session(&self) -> bool {
         let snapshot = self.session.snapshot();
-        self.apply(snapshot);
+        Self::apply_snapshot(&self.shared, &self.buffer, Some(&self.view), snapshot, None)
     }
 
     fn install_change_hook(&self) {
@@ -522,10 +523,11 @@ impl GtkEditorAdapter {
         snapshot: DocumentSnapshot,
         // Text the buffer keeps on top of the snapshot, still to be submitted.
         pending: Option<String>,
-    ) {
+    ) -> bool {
         let (s, e) = buffer.bounds();
         let current = buffer.text(&s, &e, true).to_string();
-        shared.unsent.replace(if pending.is_some() { Unsent::Diff } else { Unsent::Nothing });
+        let merging = pending.is_some();
+        shared.unsent.replace(if merging { Unsent::Diff } else { Unsent::Nothing });
         let shown = pending.map(DocumentText::from).unwrap_or_else(|| snapshot.text.clone());
         *shared.desired_text.borrow_mut() = shown.clone();
         if shown != current {
@@ -561,9 +563,21 @@ impl GtkEditorAdapter {
             buffer.end_irreversible_action();
             shared.suppress_change.set(false);
         }
+        let changed = shown != current;
+        if !changed && !merging {
+            // A save bumps the revision of the same text: the decorations of
+            // the old revision still describe it, so retagging goes on.
+            let committed = shared.committed.borrow();
+            if let Some((_, decorations)) = shared.decorations.borrow_mut().as_mut() {
+                if decorations.document_revision == committed.revision && committed.text == snapshot.text {
+                    decorations.document_revision = snapshot.revision;
+                }
+            }
+        }
         // Move (not clone) the snapshot into committed — nothing observes
         // it between the edits above and here on the same thread.
         shared.committed.replace(snapshot);
+        changed
     }
 
     /// `apply(_:)` — push a snapshot into the buffer, preserving a clamped
