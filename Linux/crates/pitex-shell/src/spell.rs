@@ -3,7 +3,7 @@
 //! dictionary spell checking is simply unavailable.
 
 use gtk4::prelude::*;
-use language_core::{LanguageToken, ProseText, SourceRange};
+use language_core::SourceRange;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -42,6 +42,50 @@ pub fn misspelled(source: &str, prose: &[SourceRange], mut is_correct: impl FnMu
 }
 
 /// Dictionary tags Enchant offers, sorted; `None` when Enchant is missing.
+fn misspelled_tag(buffer: &gtk4::TextBuffer) -> gtk4::TextTag {
+    let table = buffer.tag_table();
+    table.lookup(MISSPELLED_TAG).unwrap_or_else(|| {
+        let tag = gtk4::TextTag::new(Some(MISSPELLED_TAG));
+        tag.set_underline(gtk4::pango::Underline::Error);
+        tag.set_underline_rgba(Some(&gtk4::gdk::RGBA::new(0.86, 0.15, 0.15, 1.0)));
+        table.add(&tag);
+        tag
+    })
+}
+
+/// Removes the spelling marks in `start..end`.
+pub fn clear(buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+    if let Some(tag) = buffer.tag_table().lookup(MISSPELLED_TAG) {
+        buffer.remove_tag(&tag, start, end);
+    }
+}
+
+/// The misspelled words of `prose` in `language`, if it has a dictionary.
+#[cfg(test)]
+pub(crate) fn check(text: &str, prose: &[SourceRange], language: &str) -> Option<Vec<Range<usize>>> {
+    with_speller(language, |speller| misspelled(text, prose, |word| speller.dict.check(word)))
+}
+
+/// Marks the misspelled words of `prose`, ranges of `text`, which the
+/// buffer holds.
+pub fn underline_range(buffer: &gtk4::TextBuffer, text: &document_session_core::DocumentText, prose: &[SourceRange], language: &str) {
+    let Some(words) = with_speller(language, |speller| {
+        misspelled(text, prose, |word| {
+            if speller.cache.len() > 50_000 {
+                speller.cache.clear();
+            }
+            *speller.cache.entry(word.to_string()).or_insert_with(|| speller.dict.check(word))
+        })
+    }) else {
+        return;
+    };
+    let tag = misspelled_tag(buffer);
+    for word in words {
+        let (from, to) = (text.byte_to_char(word.start) as i32, text.byte_to_char(word.end) as i32);
+        buffer.apply_tag(&tag, &buffer.iter_at_offset(from), &buffer.iter_at_offset(to));
+    }
+}
+
 pub fn available_languages() -> Option<Vec<String>> {
     enchant::list_dicts()
 }
@@ -96,52 +140,6 @@ pub fn dictionary_available(setting: &str) -> bool {
     with_speller(setting, |_| ()).is_some()
 }
 
-/// Recomputes the misspelling underline over `buffer`, which holds `text`.
-/// `language` is the spell-check setting, or `None` to clear the marks.
-pub fn underline(buffer: &gtk4::TextBuffer, text: &str, tokens: &[LanguageToken], language: Option<&str>) {
-    let table = buffer.tag_table();
-    let tag = table.lookup(MISSPELLED_TAG).unwrap_or_else(|| {
-        let tag = gtk4::TextTag::new(Some(MISSPELLED_TAG));
-        tag.set_underline(gtk4::pango::Underline::Error);
-        tag.set_underline_rgba(Some(&gtk4::gdk::RGBA::new(0.86, 0.15, 0.15, 1.0)));
-        table.add(&tag);
-        tag
-    });
-    let (start, end) = buffer.bounds();
-    buffer.remove_tag(&tag, &start, &end);
-    let Some(language) = language else { return };
-    let prose = ProseText::ranges(tokens, text);
-    let Some(words) = with_speller(language, |speller| {
-        misspelled(text, &prose, |word| {
-            if speller.cache.len() > 50_000 {
-                speller.cache.clear();
-            }
-            *speller.cache.entry(word.to_string()).or_insert_with(|| speller.dict.check(word))
-        })
-    }) else {
-        return;
-    };
-    if words.is_empty() {
-        return;
-    }
-    // Byte offsets to char offsets in one forward walk.
-    let mut chars = 0i32;
-    let mut walked = 0usize;
-    let mut char_ranges = Vec::with_capacity(words.len());
-    for word in words {
-        chars += text[walked..word.start].chars().count() as i32;
-        let length = text[word.clone()].chars().count() as i32;
-        char_ranges.push((chars, chars + length));
-        chars += length;
-        walked = word.end;
-    }
-    if chars + text[walked..].chars().count() as i32 != buffer.char_count() {
-        return; // the buffer moved past this snapshot; the next pass marks it
-    }
-    for (from, to) in char_ranges {
-        buffer.apply_tag(&tag, &buffer.iter_at_offset(from), &buffer.iter_at_offset(to));
-    }
-}
 
 mod enchant {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -246,7 +244,7 @@ mod enchant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use language_core::{DeterministicTeXLexer, TeXDialect};
+    use language_core::{DeterministicTeXLexer, ProseText, TeXDialect};
 
     fn prose(source: &str) -> Vec<SourceRange> {
         ProseText::ranges(&DeterministicTeXLexer::tokenize(source, TeXDialect::Latex), source)

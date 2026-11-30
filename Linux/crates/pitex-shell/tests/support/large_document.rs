@@ -3,7 +3,7 @@
 //! while GTK lays it out, and wherever the view goes (scrolling, a jump, a
 //! search hit, the minimap) the lines on screen carry the token colors.
 use super::*;
-use language_core::LanguageToken;
+use language_core::{DeterministicTeXLexer, LanguageToken};
 use std::time::Instant;
 
 fn rss_mb() -> usize {
@@ -39,14 +39,14 @@ fn visible_tokens_tagged(view: &impl IsA<gtk4::TextView>, text: &str, tokens: &[
     let first = top.offset() as usize;
     let byte = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b);
     let (first_byte, last_byte) = (byte(first), byte(bottom.offset() as usize));
-    let table = buffer.tag_table();
     let mut checked = 0;
     for token in tokens.iter().filter(|t| (first_byte..last_byte).contains(&(t.range.utf8_offset as usize))) {
         let offset = (first + text[first_byte..token.range.utf8_offset as usize].chars().count()) as i32;
-        let tagged = table.lookup(editor_feature::decoration_tag_name(&token.kind))
-            .is_some_and(|tag| buffer.iter_at_offset(offset).has_tag(&tag));
-        if !tagged {
-            return Err(format!("{what}: token at char {offset} has no {:?} tag", token.kind));
+        // Exactly its kind's tag: a stale tag from an older paint fails too.
+        let tags: Vec<_> = buffer.iter_at_offset(offset).tags().iter()
+            .filter_map(|tag| tag.name()).filter(|name| name.starts_with("pitex.decoration.")).collect();
+        if tags.len() != 1 || tags[0] != editor_feature::decoration_tag_name(&token.kind) {
+            return Err(format!("{what}: token at char {offset} ({:?}) has tags {tags:?}", token.kind));
         }
         checked += 1;
     }
@@ -56,12 +56,26 @@ fn visible_tokens_tagged(view: &impl IsA<gtk4::TextView>, text: &str, tokens: &[
     Ok(())
 }
 
-fn scroll_to_line(view: &sourceview5::View, line: i32) {
+/// Scrolls to `line` and waits until the view shows it: GTK applies a
+/// scroll once the layout around the target is validated.
+pub(crate) fn scroll_to_line(view: &sourceview5::View, line: i32) {
     let buffer = view.buffer();
-    let mut at = buffer.iter_at_line(line).unwrap();
-    buffer.place_cursor(&at);
-    view.scroll_to_iter(&mut at, 0.0, true, 0.0, 0.5);
-    pump(Duration::from_millis(1500));
+    buffer.place_cursor(&buffer.iter_at_line(line).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // GTK scrolls by estimated line heights while the layout there is
+        // unvalidated, so ask again until the line is on screen.
+        view.scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.5);
+        pump(Duration::from_millis(200));
+        let rect = view.visible_rect();
+        let (top, _) = view.line_at_y(rect.y());
+        let (bottom, _) = view.line_at_y(rect.y() + rect.height());
+        if (top.line()..=bottom.line()).contains(&line) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the view never showed line {line}");
+    }
+    pump(Duration::from_millis(500));
 }
 
 #[test]
@@ -151,6 +165,33 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
     while let Err(problem) = visible_tokens_tagged(&view, &edited, &edited_tokens, "after an outside edit") {
         assert!(Instant::now() < deadline, "{problem}");
         pump(Duration::from_millis(500));
+    }
+
+    // A typing pause after a word, and after a line break: the highlight
+    // pass covers what changed, not the 8 MB. One pass first, so the view
+    // has settled on the caret.
+    buffer.insert_at_cursor("x");
+    pump(Duration::from_millis(50));
+    state.borrow().rehighlight();
+    pump(Duration::from_millis(500));
+    // 16 ms in the release build CI runs; the debug build's allocations
+    // cost about twice that.
+    let budget = if cfg!(debug_assertions) { 64.0 } else { 16.0 };
+    // The median of five pauses, so one scheduler hiccup does not decide.
+    for (what, typed) in [("word", "qzxv "), ("line break", "\n")] {
+        let mut costs: Vec<f64> = (0..5)
+            .map(|_| {
+                buffer.insert_at_cursor(typed);
+                pump(Duration::from_millis(50));
+                let started = Instant::now();
+                state.borrow().rehighlight();
+                started.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        costs.sort_by(f64::total_cmp);
+        let cost = costs[2];
+        println!("highlight pass after a {what}: median {cost:.2} ms of {costs:.2?}");
+        assert!(cost < budget, "the highlight pass after a {what} took {cost:.2} ms at 8 MB");
     }
     window.close();
 

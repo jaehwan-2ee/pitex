@@ -28,7 +28,7 @@ use crate::compat;
 use settings_feature::{BuildPreferences, EditorPreferences, PersistedSettings, ShellExecutionPreference};
 
 use gtk_editor_adapter::{FnSessionClient, GtkEditorAdapter, SessionClient};
-use language_core::{DeterministicTeXLexer, TeXDialect};
+use language_core::TeXDialect;
 
 use crate::agent::{AgentCoordinator, AgentSelectionAttachment};
 use crate::ghost_completion::{CompletionContext, GhostCompletionCoordinator};
@@ -342,6 +342,8 @@ pub struct AppState {
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
+    /// The syntax index of the editor's text (see `rehighlight`).
+    highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
     /// never touches the chat transcript. Rebound per session in
     /// `attach_session`, shut down with the workspace.
@@ -544,6 +546,7 @@ impl AppState {
             search: None,
             project_search: ProjectSearchState::default(),
             fold: None,
+            highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
             equation_preview: crate::equation_preview::EquationPreviewHost::new(),
@@ -1126,36 +1129,49 @@ impl AppState {
     pub fn sync_equation_preview(&self) {}
 
     /// `rehighlight()` — re-tokenize and push decorations + structure.
+    /// Colors, spelling and folds after a typing pause. The syntax index
+    /// re-lexes only around what changed since the last pass, the editor
+    /// repaints only that range on the lines it shows, and the folds are
+    /// rebuilt from the index's marks only when a mark or a line break
+    /// changed.
     pub fn rehighlight(&self) {
         let Some(editor) = &self.editor else { return };
         // The editor's session, not the published snapshot: a reload or an
-        // outside edit reaches the session before the model, and tokens of
-        // an older revision are dropped by the adapter.
+        // outside edit reaches the session before the model.
         let newest = self.active_session.as_ref().map(|session| session.snapshot());
         let Some(snapshot) = newest.as_ref().or(self.model.document_snapshot.as_ref()) else { return };
+        // The editor paints only the revision it holds; the index must not
+        // move past it while its painter is in use. A save moves the
+        // session's revision ahead of the editor's with the same text.
+        let revision = editor.committed_revision();
+        if revision != snapshot.revision && editor.committed_text() != snapshot.text {
+            self.apply_tag_colors();
+            return;
+        }
         let dialect = dialect_for(self.model.active_document_url.as_deref());
         // Markdown gets no lexer — the LaTeX tokenizer would grey out
         // everything after a `%`.
-        let tokens = if self.model.active_is_markdown() {
-            Vec::new()
-        } else {
-            DeterministicTeXLexer::tokenize(&snapshot.text, dialect)
-        };
-        if let Some(fold) = &self.fold { fold.recompute_with_tokens(&snapshot.text, &tokens); }
-        let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !tokens.is_empty())
+        if self.model.active_is_markdown() {
+            self.highlight.replace(None);
+            if let Some(fold) = &self.fold { fold.recompute_with_tokens(&snapshot.text, &[]); }
+            let painter = Rc::new(crate::highlight::Highlighter { index: None, spell: None });
+            editor.apply_highlight(revision, painter, None);
+            self.apply_tag_colors();
+            return;
+        }
+        let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !snapshot.text.is_empty())
             .then(|| self.store.spell_check_language());
-        crate::spell::underline(editor.buffer().upcast_ref(), &snapshot.text, &tokens, spell_language.as_deref());
-        let decorations = tokens
-            .into_iter()
-            .map(|t| editor_feature::EditorDecoration {
-                range: t.range,
-                token_kind: t.kind,
-            })
-            .collect();
-        editor.apply_decorations(editor_feature::EditorDecorationSnapshot::new(
-            snapshot.revision,
-            decorations,
-        ));
+        let mut highlight = self.highlight.borrow_mut();
+        let update = crate::highlight::Highlight::update(&mut highlight, &snapshot.text, dialect, spell_language);
+        let current = highlight.as_ref().unwrap();
+        if let Some(fold) = &self.fold {
+            match &update {
+                Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
+                _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
+            }
+        }
+        editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
+        drop(highlight);
         self.apply_tag_colors();
     }
 
@@ -1380,6 +1396,7 @@ impl AppState {
         }));
         self.editor = Some(adapter.clone());
         self.fold = Some(fold);
+        self.highlight.replace(None);
         self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
         // FoldEngine — `completion.attach(to:)` in the Swift workspace.
@@ -10238,6 +10255,10 @@ mod typing_cost_tests;
 #[cfg(test)]
 #[path = "../tests/support/large_document.rs"]
 mod large_document_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/highlight_parity.rs"]
+mod highlight_parity_tests;
 
 #[cfg(test)]
 mod image_picture_tests {

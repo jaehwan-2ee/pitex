@@ -12,6 +12,7 @@ use document_session_core::DocumentText;
 use editor_feature::{EditorDecoration, EditorDecorationSnapshot, EditorTextRange};
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 /// UTF-16 code units in `text` before `char_offset` unichars.
@@ -38,12 +39,17 @@ pub fn utf16_offset_to_char_offset(text: &str, utf16_offset: usize) -> usize {
 }
 
 /// Decoration tags cover the visible lines and this many on either side.
-/// Tagging all 2.4M tokens of an 8 MB file held the UI for 3.3 s.
-const TAGGED_MARGIN_LINES: i32 = 1000;
+/// Tagging all 2.4M tokens of an 8 MB file held the UI for 3.3 s; a scroll
+/// paints only the lines it reaches.
+const TAGGED_MARGIN_LINES: i32 = 300;
 
 struct Shared {
     committed: RefCell<DocumentSnapshot>,
-    decorations: RefCell<Option<(usize, EditorDecorationSnapshot)>>,
+    /// What paints the tagged spans, and the revision it describes.
+    painter: RefCell<Option<(u64, Rc<dyn SpanPainter>)>>,
+    /// Text inserted since the last paint: GTK inserts it untagged, even
+    /// where it equals what it replaced (retyping, undo).
+    inserted: RefCell<Option<(gtk4::TextMark, gtk4::TextMark)>>,
     /// The only spans holding decoration tags; the marks move with edits.
     tagged: RefCell<Vec<(gtk4::TextMark, gtk4::TextMark)>>,
     retag_queued: Cell<bool>,
@@ -73,6 +79,49 @@ struct Shared {
 }
 
 type Handler = (gtk4::glib::WeakRef<gtk4::glib::Object>, gtk4::glib::SignalHandlerId);
+
+/// Paints tag layers (syntax colors, spelling) over ranges of the text.
+pub trait SpanPainter {
+    /// Tags bytes `range` of `text`; its own tags there were cleared.
+    fn paint(&self, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>);
+    /// Removes its own tags in `start..end`.
+    fn clear(&self, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter);
+}
+
+/// The parts of the sorted, disjoint `spans` that `minus` (sorted,
+/// disjoint) does not cover.
+fn subtract(spans: &[(i32, i32)], minus: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut parts = Vec::new();
+    for &(start, end) in spans {
+        let mut from = start;
+        for &(cut_start, cut_end) in minus {
+            if cut_end <= from || cut_start >= end {
+                continue;
+            }
+            if cut_start > from {
+                parts.push((from, cut_start));
+            }
+            from = from.max(cut_end);
+        }
+        if from < end {
+            parts.push((from, end));
+        }
+    }
+    parts
+}
+
+/// Paints a whole decoration list.
+struct DecorationPainter(Vec<EditorDecoration>);
+
+impl SpanPainter for DecorationPainter {
+    fn paint(&self, buffer: &gtk4::TextBuffer, text: &DocumentText, range: Range<usize>) {
+        GtkEditorAdapter::paint_decorations(buffer, text, &self.0, range);
+    }
+
+    fn clear(&self, buffer: &gtk4::TextBuffer, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+        GtkEditorAdapter::clear_decorations(buffer, start, end);
+    }
+}
 
 /// What `desired_text` holds beyond the committed text.
 enum Unsent {
@@ -149,7 +198,8 @@ impl GtkEditorAdapter {
         let snapshot = session.snapshot();
         let shared = Rc::new(Shared {
             committed: RefCell::new(snapshot.clone()),
-            decorations: RefCell::new(None),
+            painter: RefCell::new(None),
+            inserted: RefCell::new(None),
             tagged: RefCell::new(Vec::new()),
             retag_queued: Cell::new(false),
             views: RefCell::new(Vec::new()),
@@ -431,6 +481,7 @@ impl GtkEditorAdapter {
                     return false;
                 }
                 *desired = desired.replacing_chars(start, end, &text);
+                Self::note_inserted(buffer.upcast_ref(), &shared, start as i32, (start + text.chars().count()) as i32);
                 let mut unsent = shared.unsent.borrow_mut();
                 *unsent = match *unsent {
                     Unsent::Nothing => Unsent::Edit { start, end, text },
@@ -442,6 +493,7 @@ impl GtkEditorAdapter {
                 let (start, end) = buffer.bounds();
                 *shared.desired_text.borrow_mut() = buffer.text(&start, &end, true).to_string().into();
                 shared.unsent.replace(Unsent::Diff);
+                Self::note_inserted(buffer.upcast_ref(), &shared, 0, buffer.char_count());
             }
             Self::submit_pending_change(session.as_ref(), shared.clone(), buffer, &view);
         });
@@ -563,7 +615,7 @@ impl GtkEditorAdapter {
                 }
             }
             shared.suppress_change.set(true);
-            shared.decorations.borrow_mut().take();
+            shared.painter.borrow_mut().take();
             buffer.begin_irreversible_action();
             // `DocumentMutation::between` hands back the UTF-16 span that
             // differs; the buffer edits just that range.
@@ -588,12 +640,12 @@ impl GtkEditorAdapter {
         }
         let changed = shown != current;
         if !changed && !merging {
-            // A save bumps the revision of the same text: the decorations of
-            // the old revision still describe it, so retagging goes on.
+            // A save bumps the revision of the same text: the painter of the
+            // old revision still describes it, so retagging goes on.
             let committed = shared.committed.borrow();
-            if let Some((_, decorations)) = shared.decorations.borrow_mut().as_mut() {
-                if decorations.document_revision == committed.revision && committed.text == snapshot.text {
-                    decorations.document_revision = snapshot.revision;
+            if let Some((revision, _)) = shared.painter.borrow_mut().as_mut() {
+                if *revision == committed.revision && committed.text == snapshot.text {
+                    *revision = snapshot.revision;
                 }
             }
         }
@@ -621,55 +673,99 @@ impl GtkEditorAdapter {
         }
     }
 
-    /// Applies syntax decorations as buffer `TextTag`s keyed by token kind,
-    /// to the visible lines and a margin around them (`retag` follows the
-    /// view). Range inputs are UTF-8 (language-core `SourceRange`), converted
-    /// to char offsets through the committed text: the buffer holds exactly
-    /// that revision (checked below). The snapshot is kept for the next diff
-    /// and for retagging, so it is taken by value.
+    /// The revision the buffer holds.
+    pub fn committed_revision(&self) -> u64 {
+        self.shared.committed.borrow().revision
+    }
+
+    /// The text of that revision.
+    pub fn committed_text(&self) -> DocumentText {
+        self.shared.committed.borrow().text.clone()
+    }
+
+    /// Applies syntax decorations as buffer `TextTag`s keyed by token kind
+    /// to the lines the views show (see `apply_highlight`).
     pub fn apply_decorations(&self, snapshot: EditorDecorationSnapshot) {
+        let revision = snapshot.document_revision;
+        self.apply_highlight(revision, Rc::new(DecorationPainter(snapshot.decorations)), None);
+    }
+
+    /// Paints the text at `revision` with `painter`, on the lines each view
+    /// shows and 1,000 lines around them; `retag` follows the views. With
+    /// `changed`, the bytes outside it already carry this painter's tags
+    /// from the last call, so only `changed` is repainted. A revision the
+    /// buffer no longer holds is dropped.
+    pub fn apply_highlight(&self, revision: u64, painter: Rc<dyn SpanPainter>, changed: Option<Range<usize>>) {
         let shared = &self.shared;
         let committed = shared.committed.borrow();
-        if snapshot.document_revision != committed.revision {
+        if revision != committed.revision {
             return; // stale decoration revision — dropped, matching checked()
         }
         let text = &committed.text;
         let tagged = Self::tagged_spans(&self.buffer, shared);
-        match shared.decorations.borrow_mut().take() {
-            Some((len, old)) if !tagged.is_empty() => {
-                let changed = snapshot.changed_tokens(&old, text.len() as i64 - len as i64);
-                if !changed.is_empty() {
-                    let first = &snapshot.decorations[changed.start].range;
-                    let last = &snapshot.decorations[changed.end - 1].range;
-                    let from = text.byte_to_char(first.utf8_offset.max(0) as usize) as i32;
-                    let to = text.byte_to_char((last.utf8_offset + last.utf8_length).max(0) as usize) as i32;
-                    for (start, end) in tagged {
+        let buffer = self.buffer.upcast_ref::<gtk4::TextBuffer>();
+        let previous = shared.painter.borrow_mut().replace((revision, painter.clone()));
+        let inserted = shared.inserted.borrow_mut().take().map(|(start, end)| {
+            let range = (buffer.iter_at_mark(&start).offset(), buffer.iter_at_mark(&end).offset());
+            buffer.delete_mark(&start);
+            buffer.delete_mark(&end);
+            range
+        });
+        match changed {
+            Some(changed) if previous.is_some() && !tagged.is_empty() => {
+                let changed = (text.byte_to_char(changed.start) as i32, text.byte_to_char(changed.end) as i32);
+                for (from, to) in [Some(changed), inserted].into_iter().flatten() {
+                    for &(start, end) in &tagged {
                         let (from, to) = (from.max(start), to.min(end));
                         if from < to {
-                            Self::tag_span(&self.buffer, text, &snapshot.decorations, from, to);
+                            Self::paint_span(&painter, buffer, text, from, to);
                         }
                     }
                 }
             }
             _ => {
-                let (start, end) = self.buffer.bounds();
-                Self::remove_decoration_tags(&self.buffer, &start, &end);
+                let (start, end) = buffer.bounds();
+                painter.clear(buffer, &start, &end);
                 let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
                 for &(start, end) in &spans {
-                    Self::tag_span(&self.buffer, text, &snapshot.decorations, start, end);
+                    Self::paint_span(&painter, buffer, text, start, end);
                 }
-                Self::set_tagged_spans(&self.buffer, shared, &spans);
+                Self::set_tagged_spans(buffer, shared, &spans);
             }
         }
-        let length = text.len();
         drop(committed);
-        *shared.decorations.borrow_mut() = Some((length, snapshot));
         Self::retag(shared);
     }
 
+    /// Widens the inserted range to cover chars `start..end`.
+    fn note_inserted(buffer: &gtk4::TextBuffer, shared: &Shared, start: i32, end: i32) {
+        if start >= end {
+            return;
+        }
+        let mut inserted = shared.inserted.borrow_mut();
+        match inserted.as_ref() {
+            Some((from, to)) => {
+                let (old_start, old_end) = (buffer.iter_at_mark(from).offset(), buffer.iter_at_mark(to).offset());
+                buffer.move_mark(from, &buffer.iter_at_offset(old_start.min(start)));
+                buffer.move_mark(to, &buffer.iter_at_offset(old_end.max(end)));
+            }
+            None => {
+                *inserted = Some((
+                    buffer.create_mark(None, &buffer.iter_at_offset(start), true),
+                    buffer.create_mark(None, &buffer.iter_at_offset(end), false),
+                ));
+            }
+        }
+    }
+
+    fn paint_span(painter: &Rc<dyn SpanPainter>, buffer: &gtk4::TextBuffer, text: &DocumentText, start: i32, end: i32) {
+        painter.clear(buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        painter.paint(buffer, text, text.char_to_byte(start as usize)..text.char_to_byte(end as usize));
+    }
+
     /// Moves the tagged spans to the lines the views show once those leave
-    /// them. Waits for the next decorations while they describe an older
-    /// revision.
+    /// them. Waits for the next highlight while the painter describes an
+    /// older revision.
     fn retag(shared: &Shared) {
         let Some(buffer) = Self::live_views(shared).first().map(|view| view.buffer()) else { return };
         let tagged = Self::tagged_spans(&buffer, shared);
@@ -678,17 +774,18 @@ impl GtkEditorAdapter {
             return;
         }
         let committed = shared.committed.borrow();
-        let decorations = shared.decorations.borrow();
-        let Some((_, snapshot)) = decorations.as_ref() else { return };
-        if snapshot.document_revision != committed.revision {
+        let Some((revision, painter)) = shared.painter.borrow().clone() else { return };
+        if revision != committed.revision {
             return;
         }
-        for (start, end) in tagged {
-            Self::remove_decoration_tags(&buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
-        }
+        // The tags where old and new spans overlap stand: clear only what
+        // the views left and paint only what they reached.
         let spans = Self::wanted_spans(shared, TAGGED_MARGIN_LINES);
-        for &(start, end) in &spans {
-            Self::tag_span(&buffer, &committed.text, &snapshot.decorations, start, end);
+        for (start, end) in subtract(&tagged, &spans) {
+            painter.clear(&buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
+        }
+        for (start, end) in subtract(&spans, &tagged) {
+            Self::paint_span(&painter, &buffer, &committed.text, start, end);
         }
         Self::set_tagged_spans(&buffer, shared, &spans);
     }
@@ -747,7 +844,8 @@ impl GtkEditorAdapter {
         }
     }
 
-    fn remove_decoration_tags(buffer: &impl IsA<gtk4::TextBuffer>, start: &gtk4::TextIter, end: &gtk4::TextIter) {
+    /// Removes every decoration tag in `start..end`.
+    pub fn clear_decorations(buffer: &impl IsA<gtk4::TextBuffer>, start: &gtk4::TextIter, end: &gtk4::TextIter) {
         let buffer = buffer.as_ref();
         buffer.tag_table().foreach(|tag| {
             if tag.name().map(|n| n.starts_with("pitex.decoration.")).unwrap_or(false) {
@@ -756,19 +854,16 @@ impl GtkEditorAdapter {
         });
     }
 
-    /// Replaces the decoration tags in chars `start..end` with the tokens
-    /// that fall in it, clipped to it. `decorations` is sorted and its
-    /// tokens do not overlap.
-    fn tag_span(
+    /// Tags the decorations that fall in bytes `range` of `text`, clipped to
+    /// it. `decorations` is sorted and its tokens do not overlap.
+    pub fn paint_decorations(
         buffer: &impl IsA<gtk4::TextBuffer>,
         text: &DocumentText,
         decorations: &[EditorDecoration],
-        start: i32,
-        end: i32,
+        range: Range<usize>,
     ) {
         let buffer = buffer.as_ref();
-        Self::remove_decoration_tags(buffer, &buffer.iter_at_offset(start), &buffer.iter_at_offset(end));
-        let (start_byte, end_byte) = (text.char_to_byte(start as usize), text.char_to_byte(end as usize));
+        let (start_byte, end_byte) = (range.start, range.end);
         let flat = text.as_str();
         let token_end = |d: &EditorDecoration| (d.range.utf8_offset + d.range.utf8_length).max(0) as usize;
         let first = decorations.partition_point(|d| token_end(d) <= start_byte);
@@ -809,5 +904,19 @@ impl Drop for GtkEditorAdapter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod subtract_tests {
+    use super::subtract;
+
+    #[test]
+    fn subtract_leaves_the_uncovered_parts() {
+        assert_eq!(subtract(&[(0, 10)], &[]), vec![(0, 10)]);
+        assert_eq!(subtract(&[(0, 10)], &[(3, 5)]), vec![(0, 3), (5, 10)]);
+        assert_eq!(subtract(&[(0, 10), (20, 30)], &[(5, 25)]), vec![(0, 5), (25, 30)]);
+        assert_eq!(subtract(&[(0, 10)], &[(0, 10)]), vec![]);
+        assert_eq!(subtract(&[(5, 10)], &[(0, 6), (8, 20)]), vec![(6, 8)]);
     }
 }
