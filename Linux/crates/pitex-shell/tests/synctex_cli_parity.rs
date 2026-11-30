@@ -113,10 +113,19 @@ fn in_process_lookups_match_the_cli_on_real_documents() {
         let binding = runner
             .refresh_binding(&dir, &dir.join("main.pdf"), "parity", "main.tex")
             .unwrap();
-        assert!(binding.index.is_some(), "{name}: in-process parse failed");
+        // Windows engines record non-ASCII names in the ANSI code page; both
+        // paths then refuse the metadata (the app answers through the CLI).
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(
+            &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(dir.join("main.synctex.gz")).unwrap()),
+            &mut text,
+        )
+        .unwrap();
+        let ansi = cfg!(windows) && std::str::from_utf8(&text).is_err();
+        assert_eq!(binding.index.is_some(), !ansi, "{name}: in-process parse (ANSI metadata: {ansi})");
         let (forward, inverse, hits) = compare(&runner, &dir, &binding);
         eprintln!("{name}: {forward} forward and {inverse} inverse lookups identical, {hits} found a location");
-        assert!(hits * 2 > forward + inverse, "{name}: too few lookups found anything");
+        assert!(ansi || hits * 2 > forward + inverse, "{name}: too few lookups found anything");
         built.push(name);
     }
     let _ = std::fs::remove_dir_all(&base);
