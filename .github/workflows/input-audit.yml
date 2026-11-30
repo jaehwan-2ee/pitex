@@ -35,9 +35,14 @@ jobs:
       - uses: actions/checkout@v4
       - timeout-minutes: 25
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config libssl-dev curl ca-certificates git libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libpoppler-glib-dev libwebkitgtk-6.0-dev xvfb gdb dbus-x11
-          if [ "${{ matrix.ubuntu }}" = "24.04" ]; then apt-get install -y libvte-2.91-gtk4-dev; fi
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            apt-get update &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config libssl-dev curl ca-certificates git libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev libpoppler-glib-dev libwebkitgtk-6.0-dev xvfb gdb dbus-x11 &&
+            if [ "${{ matrix.ubuntu }}" = "24.04" ]; then apt-get install -y libvte-2.91-gtk4-dev; fi
+          }
+          deps || { sleep 60; deps; }
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p git-core && cargo test -p pitex-shell --lib ${{ matrix.features }}
         working-directory: Linux
@@ -77,8 +82,13 @@ jobs:
       - name: Install native input stack
         timeout-minutes: 25
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-gtksource-5 libglib2.0-bin ibus-hangul ibus-gtk4 dbus-x11 xvfb xdotool
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            apt-get update &&
+            DEBIAN_FRONTEND=noninteractive apt-get install -y python3-gi gir1.2-gtk-4.0 gir1.2-gtksource-5 libglib2.0-bin ibus-hangul ibus-gtk4 dbus-x11 xvfb xdotool
+          }
+          deps || { sleep 60; deps; }
       - name: Compare forwarded and native key handling
         timeout-minutes: 8
         run: |

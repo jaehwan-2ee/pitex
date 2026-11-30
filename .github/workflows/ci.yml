@@ -412,11 +412,16 @@ jobs:
       - name: System dependencies
         timeout-minutes: 25
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev \
-            libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
-            libvte-2.91-gtk4-dev libpoppler-glib-dev libwebkitgtk-6.0-dev \
-            xvfb gdb dbus-x11 openssh-server
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            sudo apt-get update &&
+            sudo apt-get install -y build-essential pkg-config libssl-dev \
+              libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
+              libvte-2.91-gtk4-dev libpoppler-glib-dev libwebkitgtk-6.0-dev \
+              xvfb gdb dbus-x11 openssh-server
+          }
+          deps || { sleep 60; deps; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -542,14 +547,19 @@ jobs:
       - name: System dependencies
         timeout-minutes: 25
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y build-essential pkg-config libssl-dev curl \
-            ca-certificates git unzip \
-            libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
-            libpoppler-glib-dev poppler-utils libwebkitgtk-6.0-dev xvfb xdotool \
-            ibus-hangul dbus-x11 texlive-xetex texlive-fonts-recommended \
-            libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
-            libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            apt-get update &&
+            DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y build-essential pkg-config libssl-dev curl \
+              ca-certificates git unzip \
+              libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
+              libpoppler-glib-dev poppler-utils libwebkitgtk-6.0-dev xvfb xdotool \
+              ibus-hangul dbus-x11 texlive-xetex texlive-fonts-recommended \
+              libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
+              libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev
+          }
+          deps || { sleep 60; deps; }
       - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-10-04
@@ -810,18 +820,23 @@ jobs:
       - name: System dependencies
         timeout-minutes: 25
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config \
-            libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
-            libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev \
-            texlive-xetex texlive-latex-extra texlive-science texlive-pstricks \
-            texlive-fonts-recommended texlive-fonts-extra texlive-bibtex-extra biber \
-            texlive-lang-korean texlive-lang-cjk \
-            texlive-publishers texlive-lang-french texlive-lang-german \
-            texlive-lang-greek texlive-lang-cyrillic texlive-lang-european latexmk \
-            fonts-noto-cjk fonts-sil-padauk fonts-arphic-uming \
-            fonts-dejavu-core fonts-dejavu-extra fonts-lato \
-            poppler-utils mupdf-tools ghostscript
+          # Retry each download, then the whole install once more after a pause, so an Ubuntu mirror blip does not fail the job.
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80-retries >/dev/null
+          deps() {
+            sudo apt-get update &&
+            sudo apt-get install -y build-essential pkg-config \
+              libteckit-dev libharfbuzz-dev libgraphite2-dev libicu-dev \
+              libfreetype-dev libfontconfig-dev libpng-dev zlib1g-dev \
+              texlive-xetex texlive-latex-extra texlive-science texlive-pstricks \
+              texlive-fonts-recommended texlive-fonts-extra texlive-bibtex-extra biber \
+              texlive-lang-korean texlive-lang-cjk \
+              texlive-publishers texlive-lang-french texlive-lang-german \
+              texlive-lang-greek texlive-lang-cyrillic texlive-lang-european latexmk \
+              fonts-noto-cjk fonts-sil-padauk fonts-arphic-uming \
+              fonts-dejavu-core fonts-dejavu-extra fonts-lato \
+              poppler-utils mupdf-tools ghostscript
+          }
+          deps || { sleep 60; deps; }
       - name: Build helpers
         run: make -C PreviewEngine BUILD_DIR="$RUNNER_TEMP/pitex-preview-engine"
       - name: Boundary selftest (specials/cmap/truncation)
