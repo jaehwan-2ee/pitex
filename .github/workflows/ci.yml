@@ -750,11 +750,13 @@ jobs:
           # The sleep keeps the WSL instance, and with it sshd, running.
           wsl.exe -d Ubuntu-24.04 -u root --cd "$(cygpath -w "$GITHUB_WORKSPACE")" -- sh -c 'Tools/start-test-sshd.sh /root/pitex-sshd 22471 .ssh-test/identity.pub > .ssh-test/env && cp /root/pitex-sshd/known_hosts .ssh-test/known_hosts && exec sleep 1800' &
           for attempt in $(seq 1 60); do [ -s ../.ssh-test/known_hosts ] && break; sleep 1; done
+          test -s ../.ssh-test/known_hosts || { echo "::error::sshd in WSL did not start"; exit 1; }
           cat ../.ssh-test/env
           set -a; . ../.ssh-test/env; set +a
           export PITEX_TEST_SSH_KEY="$(cygpath -w "$keys/identity")" PITEX_TEST_SSH_KNOWN_HOSTS="$(cygpath -m "$PWD/../.ssh-test/known_hosts")"
           for transport in 0 1; do
-            PITEX_TEST_SSH_SESSION=$transport cargo test -p remote-core --test session_live -- --nocapture
+            PITEX_TEST_SSH_SESSION=$transport cargo test -p remote-core --test session_live -- --nocapture 2>&1 | tee ../.ssh-test/run.log
+            grep -q "sessions=" ../.ssh-test/run.log || { echo "::error::the live session test did not run"; exit 1; }
           done
       - name: Git polling, diff caching, and Open screen policy
         run: |
