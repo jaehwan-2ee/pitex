@@ -206,7 +206,14 @@ impl Sessions {
                 return Some(Err(SshError::Cancelled));
             };
             let marker = token();
-            let status = match terminal.dispatch(client, command, &marker) {
+            // The dispatch's own command session is what a cancel kills now.
+            drop(watch);
+            let dispatched = terminal.dispatch(client, command, &marker, Some(cancel));
+            // Cancelled meanwhile: the job may be starting, so the terminal goes.
+            let Some(watch) = Watch::new(Some(cancel), &terminal.child) else {
+                return Some(Err(SshError::Cancelled));
+            };
+            let status = match dispatched {
                 Ok(true) => terminal.relay(&marker, output),
                 // The terminal was gone before the job reached it.
                 Ok(false) if attempt == 0 && !cancel.is_cancelled() => continue,
@@ -272,12 +279,7 @@ impl Sessions {
                 continue;
             }
             if session.last_used.elapsed() > IDLE_CHECK {
-                let Some(watch) = Watch::new(cancel, &session.child) else {
-                    self.checkin(session);
-                    return Some(Err(SshError::Cancelled));
-                };
-                let answered = session.answers(client);
-                drop(watch);
+                let answered = session.answers(client, cancel);
                 if cancelled(cancel) {
                     return Some(Err(SshError::Cancelled));
                 }
@@ -455,16 +457,20 @@ impl Session {
         SshClient::first_line(&self.stderr_text()).unwrap_or_else(|| "The connection closed.".to_string())
     }
 
-    /// A no-op round trip within `PING_LIMIT`.
-    fn answers(&mut self, client: &SshClient) -> bool {
+    /// A no-op round trip within `PING_LIMIT`; a `cancel` stops it.
+    fn answers(&mut self, client: &SshClient, cancel: Option<&CancelScope>) -> bool {
         let child = self.child.clone();
         match self.kind {
-            Kind::Commands => within(&child, PING_LIMIT, || self.call("", &[], None).is_ok()),
+            Kind::Commands => {
+                let Some(_watch) = Watch::new(cancel, &child) else { return false };
+                within(&child, PING_LIMIT, || self.call("", &[], None).is_ok())
+            }
             Kind::Terminal => {
                 let marker = token();
-                if !matches!(self.dispatch(client, ":", &marker), Ok(true)) {
+                if !matches!(self.dispatch(client, ":", &marker, cancel), Ok(true)) {
                     return false;
                 }
+                let Some(_watch) = Watch::new(cancel, &child) else { return false };
                 within(&child, PING_LIMIT, || self.relay(&marker, &mut |_, _| {}) == Some(0))
             }
         }
@@ -525,9 +531,20 @@ impl Session {
 
     /// Hands `command` to this terminal. Ok(false): its FIFO is gone, so
     /// the job never started.
-    fn dispatch(&self, client: &SshClient, command: &str, marker: &str) -> Result<bool, SshError> {
+    /// A `cancel` stops the command session's login or idle check too.
+    fn dispatch(&self, client: &SshClient, command: &str, marker: &str, cancel: Option<&CancelScope>) -> Result<bool, SshError> {
         let arguments = [self.directory.clone(), command.to_string(), marker.to_string()];
-        Ok(client.run(DISPATCH, &arguments, None, None)?.status == 0)
+        let session = client.sessions.as_ref().and_then(|sessions| {
+            sessions.run(client, &SshClient::remote_command(DISPATCH, &arguments), None, None, cancel)
+        });
+        let result = match session {
+            Some(result) => result?,
+            None => client.run(DISPATCH, &arguments, None, None)?,
+        };
+        if result.status == 255 {
+            return Err(SshError::Connection(SshClient::first_line(&result.stderr_text()).unwrap_or_default()));
+        }
+        Ok(result.status == 0)
     }
 
     /// Passes the job's terminal output to `output` until its end marker;

@@ -232,12 +232,17 @@ fn lifecycle(
 
     // A build job keeps default signals, and what it leaves running in the
     // background is hung up when it ends, as with a one-shot terminal.
-    let (status, text) = build(executor, &build_request(mirror, "signals", r#"grep SigIgn /proc/self/status; (sleep 30; echo leftover) & printf '%%PDF-sig' > .pitex-live/main/main.pdf"#));
+    // The leftover's argv carries this run's token: other processes on the device may sleep too.
+    let leftover_tag = format!("pitex-leftover-{}", std::process::id());
+    let script = format!(r#"grep SigIgn /proc/self/status; sh -c 'sleep 30; :' {leftover_tag} & printf '%%PDF-sig' > .pitex-live/main/main.pdf"#);
+    let (status, text) = build(executor, &build_request(mirror, "signals", &script));
     assert_eq!(status, 0, "{text}");
     let ignored = text.lines().find_map(|line| line.trim().strip_prefix("SigIgn:")).map(|mask| u64::from_str_radix(mask.trim(), 16).unwrap());
     assert_eq!(ignored.map(|mask| mask & 0b110), Some(0), "SIGINT and SIGQUIT are not ignored: {text}");
     std::thread::sleep(Duration::from_millis(500));
-    let leftover = probe.run(r#"pgrep -f 'sleep 3[0]'"#, &[], None, None).unwrap();
+    // `[r]` keeps the probe's own shell, whose argv holds the pattern, out of the match.
+    let pattern = leftover_tag.replace("leftover", "leftove[r]");
+    let leftover = probe.run(r#"pgrep -f "$1""#, &[pattern], None, None).unwrap();
     assert_ne!(leftover.status, 0, "the job's background leftover was hung up");
 
     // Closing the project ends every session on the device, also one a

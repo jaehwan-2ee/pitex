@@ -857,6 +857,46 @@ fn session_commands_stream_large_input_and_output_exactly() {
     assert_eq!(spawned, 1, "one session carried all of it");
 }
 
+/// Cancelling a build while its dispatch is still logging in a command
+/// session stops that login too: the build ends at once, not after it.
+#[cfg(unix)]
+#[test]
+fn session_cancel_stops_a_slow_dispatch_login() {
+    let directory = TempDir::new("session-slow-login");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base\n");
+    let executable = directory.join("ssh-slow-commands");
+    // Only the command server's login is slow; the terminal starts at once.
+    write_test_executable(&executable, "#!/bin/sh\nfor argument do command=$argument; done\ncase \"$command\" in *'while read -r c i'*) [ -e \"$SLOW\" ] && sleep 10 </dev/null >/dev/null 2>&1 ;; esac\nexec /bin/sh -c \"exec $command\"\n", 0o700);
+    let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    let client = client.with_sessions();
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    std::env::set_var("SLOW", directory.join("slow"));
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client.clone(), None));
+    sync.pull().unwrap();
+    // The pull's command session goes; the next one logs in slowly.
+    sync.client.hold_sessions();
+    sync.client.release_sessions();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    write(&directory.join("slow"), "");
+    let scope = Arc::new(remote_core::CancelScope::new());
+    let canceller = scope.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        canceller.cancel();
+    });
+    let started = std::time::Instant::now();
+    let result = client.stream("echo never", &[], true, &scope, &mut |_, _| {});
+    assert!(matches!(result, Err(remote_core::SshError::Cancelled)), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
 /// A build's terminal output reaches the log as it is written, not when
 /// more follows: the first line arrives while the job still sleeps. (The
 /// fake ssh's job outlives the kill and holds the pipe; a real ssh's does
