@@ -17,10 +17,10 @@ concurrency:
 jobs:
   changes:
     # Lets the three macOS window jobs skip pull requests that cannot affect
-    # them; a skipped required job counts as passed. Runs where it does not
-    # wait in the hosted queue, as the macOS leg of `updates` does.
+    # them; a skipped required job counts as passed. A hosted Linux runner,
+    # so no required job waits on a self-hosted Mac to decide whether to skip.
     name: Changed paths
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       mac: ${{ steps.paths.outputs.mac }}
@@ -45,13 +45,9 @@ jobs:
     strategy:
       matrix:
         os: [macos-latest, ubuntu-24.04, windows-latest]
-    # The macOS leg runs on the owner's M2 (self-hosted runner "mini-m2") for
-    # pushes, manual runs and pull requests from branches of this repository;
-    # hosted macOS runners wait hours in the queue. Fork pull requests stay on
-    # GitHub-hosted runners, and repository settings hold every outside
-    # contributor's run for approval. The runner takes one job at a time and
-    # its job hooks empty the workspace before and after each job.
-    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted","macOS","pitex-m2"]') || matrix.os }}
+    # Back on GitHub-hosted runners while the owner's M2 (self-hosted runner
+    # "mini-m2", label pitex-m2) is offline.
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -841,8 +837,9 @@ jobs:
 
   macos-preview-engine:
     name: macOS embedded preview helpers
-    # Same routing as the macOS leg of `updates`.
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
+    # Hosted while the M2 runner is offline; the dependency step below
+    # installs everything a hosted image lacks.
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
