@@ -66,7 +66,15 @@ fn compare(runner: &SyncTeXRunner, dir: &Path, binding: &SyncTeXBinding) -> (usi
                 let point = PDFPoint::new(x as f64 + 0.25, y as f64 + 0.5).unwrap();
                 let ours = runner.inverse(binding, page, &point);
                 let theirs = runner.inverse(&cli, page, &point);
-                assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "page {page} at {x},{y}");
+                // Windows' synctex.exe computes box areas in a 32-bit `long`
+                // and overflows on line boxes, so inverse lookups there may
+                // differ where it is wrong. The golden replay pins Windows
+                // to the 64-bit CLI's answers byte for byte instead.
+                if cfg!(windows) && format!("{ours:?}") != format!("{theirs:?}") {
+                    eprintln!("page {page} at {x},{y}: in-process {ours:?}, Windows CLI {theirs:?}");
+                } else {
+                    assert_eq!(format!("{ours:?}"), format!("{theirs:?}"), "page {page} at {x},{y}");
+                }
                 hits += usize::from(ours.is_ok());
                 inverse += 1;
             }

@@ -5,10 +5,23 @@ at commit `04cf8e3e8665ff203248d7af78ee1129afbc1b64` (2026-06-06, parser 1.31),
 MIT licensed (`upstream/LICENSE`, and the notice at the top of each file).
 Only the library files are vendored; the CLI (`synctex_main.c`) is not.
 
-One local change, in `upstream/synctex_parser_utils.c` (`_synctex_base_name`):
-an early return for an empty path, which upstream reads past its terminator
-when a `.synctex` file carries an empty `Input:` name. Found by mutation
-fuzzing under AddressSanitizer. Every other file is byte-identical to upstream.
+Local changes, each marked `pitex patch` in the source:
+
+- `upstream/synctex_parser_utils.c`, `_synctex_base_name`: return early on an
+  empty path. Upstream reads past the terminator when a `.synctex` carries an
+  empty `Input:` name (found by fuzzing under AddressSanitizer).
+- `upstream/synctex_parser.c`, `__synctex_replace_ref`: a corrupt file can put
+  a form ref first (or last) in a sheet. Upstream then left the parent pointing
+  at the ref it frees, a use-after-free that the TeX Live 2023 CLI also
+  crashes on. The ref is now unlinked from the child and last slots too
+  (`Fixtures/synctex/corrupt`).
+- `upstream/synctex_parser.c`, `_synctex_smallest_container_v2`: compute box
+  areas in `long long`. Upstream uses `long`, which is 32 bits on Windows, so
+  line-box areas overflowed there and inverse search picked the wrong box.
+  On 64-bit Linux and macOS, `long long` and `long` are the same, so results
+  there are unchanged. Windows now gets those answers too.
+
+Valid files give byte-identical results to upstream on Linux and macOS.
 
 pitex's own files:
 
