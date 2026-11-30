@@ -114,5 +114,48 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
         assert_visible_tokens_tagged(&minimap, &text, &tokens, &format!("{what} (minimap)"));
     }
     window.close();
+
+    // Its 7,000 sections: the outline holds widgets only for the rows on screen.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-large-outline-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("main.tex"), &text).unwrap();
+    {
+        let mut st = state.borrow_mut();
+        st.model.project_url = Some(root.clone());
+        st.model.active_document_url = Some(root.join("main.tex"));
+        st.model.refresh_structure();
+    }
+    let outline = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let activated = Rc::new(std::cell::Cell::new(None));
+    let list = row_list(&outline, {
+        let activated = activated.clone();
+        move |index| activated.set(Some(index))
+    });
+    UI.with(|ui| *ui.outline_list.borrow_mut() = Some(outline.clone()));
+    state.borrow_mut().refresh_sidebar();
+    let sections = state.borrow().model.outline_items.len();
+    assert!(sections > 5_000, "only {sections} sections");
+    assert_eq!(outline.n_items() as usize, sections);
+    let sidebar = gtk4::ScrolledWindow::builder().child(&list).build();
+    let window = gtk4::Window::builder().default_width(300).default_height(800).child(&sidebar).build();
+    window.present();
+    pump(Duration::from_secs(1));
+    fn widgets(widget: &gtk4::Widget) -> usize {
+        let mut count = 1;
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            count += widgets(&current);
+            child = current.next_sibling();
+        }
+        count
+    }
+    let built = widgets(list.upcast_ref());
+    println!("outline: {sections} sections, {built} widgets");
+    assert!(built < 2000, "{built} widgets for {sections} outline rows");
+    list.emit_by_name::<()>("activate", &[&7u32]);
+    assert_eq!(activated.get(), Some(7));
+    window.close();
+    let _ = std::fs::remove_dir_all(&root);
     STATE.with(|s| s.borrow_mut().take());
 }
