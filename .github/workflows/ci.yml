@@ -513,8 +513,11 @@ jobs:
       - name: Keystroke cost does not grow with the document
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib typing_cost_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
-      - name: An 8 MB document keeps memory bounded and its colors on screen
-        run: GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test -p pitex-shell --lib large_document_tests -- --ignored --nocapture --test-threads=1
+      - name: An 8 MB document keeps memory, colors and the highlight pass in budget
+        run: GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test --release -p pitex-shell --lib large_document_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: The incremental highlight pass matches a full one under random edits
+        run: GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test -p pitex-shell --lib highlight_parity_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
       - name: Full window startup and small project check
         run: |

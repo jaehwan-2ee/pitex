@@ -10,13 +10,13 @@
 
 use gtk4::prelude::*;
 use gtk4::glib;
-use language_core::{DeterministicTeXLexer, LanguageToken, TeXDialect};
+use language_core::{DeterministicTeXLexer, LanguageToken, Mark, SyntaxIndex, TeXDialect};
 use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
-use editor_feature::fold::{compute_line_starts, find_regions_with_tokens, FoldRegion};
+use editor_feature::fold::{compute_line_starts, find_regions_with_tokens, regions_from_marks, FoldRegion};
 
 const FOLD_TAG: &str = "pitex.fold.hidden";
 /// A beat after the highlight pass (`ANALYSIS_DEBOUNCE`), whose
@@ -34,8 +34,6 @@ pub struct FoldEngine {
     view: sourceview5::View,
     buffer: sourceview5::Buffer,
     regions: RefCell<Vec<FoldRegion>>,
-    /// (byte offset, char offset) per line — rebuilt with `regions`.
-    line_starts: RefCell<Vec<(usize, usize)>>,
     hidden_lines: RefCell<HashSet<usize>>,
     header_lines: RefCell<HashSet<usize>>,
     enabled: Cell<bool>,
@@ -82,7 +80,6 @@ impl FoldEngine {
             view: view.clone(),
             buffer,
             regions: RefCell::new(Vec::new()),
-            line_starts: RefCell::new(Vec::new()),
             hidden_lines: RefCell::new(HashSet::new()),
             header_lines: RefCell::new(HashSet::new()),
             enabled: Cell::new(enabled),
@@ -122,6 +119,11 @@ impl FoldEngine {
             self.apply_folds();
             self.on_change();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn regions(&self) -> Vec<FoldRegion> {
+        self.regions.borrow().clone()
     }
 
     /// `isLineHidden` — exposed for parity; the gutter and line-number
@@ -218,7 +220,7 @@ impl FoldEngine {
         *self.recompute_source.borrow_mut() = Some(id);
     }
 
-    fn cancel_scheduled_recompute(&self) {
+    pub fn cancel_scheduled_recompute(&self) {
         if let Some(id) = self.recompute_source.borrow_mut().take() {
             id.remove();
         }
@@ -236,6 +238,25 @@ impl FoldEngine {
         self.cancel_scheduled_recompute();
         if !self.enabled.get() { return; }
         let starts = compute_line_starts(&text);
+        self.set_regions(find_regions_with_tokens(text, &starts, tokens));
+    }
+
+    /// The regions from the index's marks, without walking the text.
+    pub fn recompute_from_index(&self, index: &SyntaxIndex, text: &str) {
+        self.cancel_scheduled_recompute();
+        if !self.enabled.get() { return; }
+        let marks = index.marks();
+        let lines: Vec<(usize, Mark)> = marks.iter().map(|mark| (mark.line, mark.mark.clone())).collect();
+        let regions = regions_from_marks(&lines, index.line_count(), |command, line| {
+            let start = marks[marks.partition_point(|mark| mark.line < line)].line_start;
+            let end = text[start..].find('\n').map_or(text.len(), |i| start + i + 1);
+            format!("{command}|{}", text[start..end].trim())
+        });
+        self.set_regions(regions);
+    }
+
+    /// The regions with the folded state carried over by signature.
+    fn set_regions(&self, mut regions: Vec<FoldRegion>) {
         let previous: Vec<String> = self
             .regions
             .borrow()
@@ -243,13 +264,11 @@ impl FoldEngine {
             .filter(|r| r.folded)
             .map(|r| r.signature.clone())
             .collect();
-        let mut regions = find_regions_with_tokens(text, &starts, tokens);
         for region in regions.iter_mut() {
             if previous.iter().any(|s| *s == region.signature) {
                 region.folded = true;
             }
         }
-        *self.line_starts.borrow_mut() = starts;
         *self.regions.borrow_mut() = regions;
         self.apply_folds();
         self.on_change();
@@ -269,26 +288,23 @@ impl FoldEngine {
         // full text's — no document copy needed.
         let total_chars = self.buffer.char_count();
         {
-            let line_starts = self.line_starts.borrow();
+            let line_count = self.buffer.line_count() as usize;
+            let line_char = |line: usize| self.buffer.iter_at_line(line as i32).map_or(total_chars, |iter| iter.offset());
             for region in self.regions.borrow().iter() {
                 header_lines.insert(region.header_line);
                 if !self.enabled.get() || !region.folded {
                     continue;
                 }
                 let (lo, hi) = region.hidden_line_range;
-                if region.header_line + 1 >= line_starts.len() {
+                if region.header_line + 1 >= line_count {
                     continue;
                 }
-                let last_line = hi.min(line_starts.len() - 1);
-                if lo >= line_starts.len() {
+                let last_line = hi.min(line_count - 1);
+                if lo >= line_count {
                     continue;
                 }
-                let first_char = line_starts[lo].1 as i32;
-                let end_char = if last_line + 1 < line_starts.len() {
-                    line_starts[last_line + 1].1 as i32
-                } else {
-                    total_chars
-                };
+                let first_char = line_char(lo);
+                let end_char = if last_line + 1 < line_count { line_char(last_line + 1) } else { total_chars };
                 if end_char <= first_char {
                     continue;
                 }

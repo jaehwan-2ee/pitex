@@ -3,7 +3,7 @@
 //! to a GtkSourceView; everything here is text-in/regions-out so the scan is
 //! verifiable without a display.
 
-use language_core::{DeterministicTeXLexer, LanguageToken, LanguageTokenKind, TeXDialect};
+use language_core::{marks_of, DeterministicTeXLexer, LanguageToken, Mark, TeXDialect};
 
 /// One foldable region (verbatim `FoldRegion`): `hidden_line_range` is the
 /// closed line range collapsed while folded — everything after the header
@@ -78,24 +78,25 @@ pub fn find_regions(
 }
 
 pub fn find_regions_with_tokens(text: &str, line_starts: &[(usize, usize)], tokens: &[LanguageToken]) -> Vec<FoldRegion> {
+    let marks: Vec<(usize, Mark)> = marks_of(tokens)
+        .into_iter()
+        .filter(|(at, _)| *at < text.len())
+        .map(|(at, mark)| (line_index(line_starts, at), mark))
+        .collect();
+    regions_from_marks(&marks, line_starts.len(), |command, line| header_signature(text, line_starts, command, line))
+}
+
+/// Fold regions from the marks (0-based line, mark) in text order, in a
+/// text of `line_count` lines; `signature(command, line)` names a header.
+pub fn regions_from_marks(
+    marks: &[(usize, Mark)],
+    line_count: usize,
+    mut signature: impl FnMut(&str, usize) -> String,
+) -> Vec<FoldRegion> {
     let mut regions: Vec<FoldRegion> = Vec::new();
     let mut env_stack: Vec<(String, usize, String)> = Vec::new();
     let mut open_sections: Vec<(i32, usize, String)> = Vec::new();
 
-    let section_level = |name: &str| -> Option<i32> {
-        match name {
-            "part" => Some(0),
-            "chapter" => Some(1),
-            "section" => Some(2),
-            "subsection" => Some(3),
-            "subsubsection" => Some(4),
-            "paragraph" => Some(5),
-            _ => None,
-        }
-    };
-
-    // `closeSections(atOrAbove:endLine:)` — pops every open section at or
-    // above `level`, emitting a region when the body spans >1 hidden line.
     fn close_sections(
         open_sections: &mut Vec<(i32, usize, String)>,
         regions: &mut Vec<FoldRegion>,
@@ -118,51 +119,14 @@ pub fn find_regions_with_tokens(text: &str, line_starts: &[(usize, usize)], toke
         }
     }
 
-    let mut i = 0usize;
-    while i < tokens.len() {
-        let token = &tokens[i];
-        let name = match &token.kind {
-            LanguageTokenKind::ControlSequence(name) => name.as_str(),
-            _ => {
-                i += 1;
-                continue;
+    for (line, mark) in marks {
+        let line = *line;
+        match mark {
+            Mark::Begin(env_name) => {
+                env_stack.push((env_name.clone(), line, signature(&format!("begin:{env_name}"), line)));
             }
-        };
-        if name == "begin" || name == "end" {
-            // The environment name follows as the next environmentName token.
-            let mut name_value: Option<String> = None;
-            let mut j = i + 1;
-            while j < tokens.len() && j < i + 4 {
-                match &tokens[j].kind {
-                    LanguageTokenKind::EnvironmentName(env) => {
-                        name_value = Some(env.clone());
-                        break;
-                    }
-                    LanguageTokenKind::Whitespace(_) | LanguageTokenKind::LeftBrace => j += 1,
-                    _ => break,
-                }
-            }
-            let start = token.range.utf8_offset.max(0) as usize;
-            if start >= text.len() {
-                i += 1;
-                continue;
-            }
-            let line = line_index(line_starts, start);
-            if name == "begin" {
-                if let Some(env_name) = name_value {
-                    env_stack.push((
-                        env_name.clone(),
-                        line,
-                        header_signature(
-                            text,
-                            line_starts,
-                            &format!("begin:{env_name}"),
-                            line,
-                        ),
-                    ));
-                }
-            } else if let Some(env_name) = name_value {
-                if let Some(match_index) = env_stack.iter().rposition(|e| e.0 == env_name) {
+            Mark::End(env_name) => {
+                if let Some(match_index) = env_stack.iter().rposition(|e| e.0 == *env_name) {
                     let entry = env_stack.remove(match_index);
                     if entry.1 + 1 < line {
                         regions.push(FoldRegion {
@@ -174,21 +138,13 @@ pub fn find_regions_with_tokens(text: &str, line_starts: &[(usize, usize)], toke
                     }
                 }
             }
-        } else if let Some(level) = section_level(name) {
-            let start = token.range.utf8_offset.max(0) as usize;
-            if start < text.len() {
-                let line = line_index(line_starts, start);
-                close_sections(&mut open_sections, &mut regions, level, line);
-                open_sections.push((
-                    level,
-                    line,
-                    header_signature(text, line_starts, &format!("section:{name}"), line),
-                ));
+            Mark::Section(name, level) => {
+                close_sections(&mut open_sections, &mut regions, *level, line);
+                open_sections.push((*level, line, signature(&format!("section:{name}"), line)));
             }
         }
-        i += 1;
     }
-    close_sections(&mut open_sections, &mut regions, -1, line_starts.len());
+    close_sections(&mut open_sections, &mut regions, -1, line_count);
     regions.sort_by_key(|r| r.header_line);
     regions
 }

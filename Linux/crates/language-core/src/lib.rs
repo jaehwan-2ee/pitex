@@ -4,6 +4,7 @@
 
 mod completion;
 mod prose;
+mod syntax_index;
 mod symbols;
 mod vocabulary;
 pub mod equation_preview;
@@ -12,7 +13,8 @@ pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };
 pub use vocabulary::{CommandCatalogue, CompletionVocabulary};
-pub use prose::ProseText;
+pub use prose::{ProseEvent, ProseScanner, ProseState, ProseText};
+pub use syntax_index::{marks_of, section_level, Mark, MarkAt, SyntaxIndex, Update};
 pub use symbols::{symbols_in, SymbolCategory, TexSymbol, TEX_SYMBOLS};
 
 use serde::{Deserialize, Serialize};
