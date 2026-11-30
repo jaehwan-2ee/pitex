@@ -64,6 +64,39 @@ fn keystroke_ms(state: &Rc<RefCell<AppState>>, text: &str) -> (f64, f64) {
     (median(typed), median(erased))
 }
 
+/// Ctrl+S right after typing, before the idle that publishes the snapshot
+/// has run (GTK layout of a large file starves idles for minutes): the
+/// typed text reaches the disk.
+fn save_right_after_typing(state: &Rc<RefCell<AppState>>) {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-typing-save-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let url = root.join("main.tex");
+    std::fs::write(&url, "\\section{A}\nbody\n").unwrap();
+    let file = project_core::ProjectFile {
+        document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+        path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    let session = DocumentSession::new(&file, std::fs::read_to_string(&url).unwrap(), None);
+    {
+        let mut st = state.borrow_mut();
+        st.model.project_url = Some(root.clone());
+        st.model.active_document_url = Some(url.clone());
+        st.model.registered_sessions = vec![session.clone()];
+        st.model.read_write = true;
+        st.model.document_snapshot = Some(session.snapshot());
+        st.attach_session(session.clone());
+    }
+    drain();
+    let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+    buffer.place_cursor(&buffer.end_iter());
+    buffer.insert_at_cursor("typed");
+    state.borrow_mut().save_action();
+    state.borrow_mut().model.wait_for_pending_writes();
+    assert_eq!(std::fs::read_to_string(&url).unwrap(), "\\section{A}\nbody\ntyped");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 #[ignore = "requires a GTK display"]
 fn keystroke_cost_does_not_grow_with_the_document() {
@@ -92,5 +125,6 @@ fn keystroke_cost_does_not_grow_with_the_document() {
     for (small, large) in [(small_typed, large_typed), (small_erased, large_erased)] {
         assert!(large < small * 2.0 + 0.5, "8 MB {large:.3} ms vs 256 KB {small:.3} ms");
     }
+    save_right_after_typing(&state);
     STATE.with(|s| s.borrow_mut().take());
 }
