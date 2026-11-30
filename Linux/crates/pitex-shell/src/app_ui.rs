@@ -10867,6 +10867,9 @@ mod remote_save_lifecycle_tests {
                 std::env::var("PITEX_TEST_SSH_KNOWN_HOSTS").expect("private fixture known hosts")
             ),
         ]);
+        // PITEX_TEST_SSH_SESSION=1: the Windows transport, persistent sessions.
+        let sessions = std::env::var("PITEX_TEST_SSH_SESSION").is_ok_and(|value| value == "1");
+        let client = if sessions { client.with_sessions() } else { client };
         remote_core::RemoteSync::install(
             mirror.clone(),
             client,
@@ -10983,6 +10986,17 @@ mod remote_save_lifecycle_tests {
         });
         assert_eq!(read(device.join("main.tex")), project_text);
         assert!(window.is_visible());
+        if sessions {
+            // The device is this machine: closing the project ends its logins.
+            let running = || {
+                let found = std::process::Command::new("pgrep")
+                    .args(["-f", "-c", r#"while read -r c i|mkfifo "\$d/f""#])
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&found.stdout).trim().parse::<usize>().unwrap_or(0)
+            };
+            drive_until("closed project's sessions ended", || running() == 0);
+        }
 
         state.borrow_mut().open_selected(mirror.root());
         drive_until("SSH project reopened", || {

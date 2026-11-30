@@ -178,12 +178,9 @@ fn arguments_quote_the_script_and_keep_destination_after_double_dash() {
         Some(2200),
         Some("/k/id".into()),
     );
-    let client = SshClient {
-        connection,
-        ssh_executable: PathBuf::from("/usr/bin/ssh"),
-        control_directory: None,
-        extra_arguments: vec![],
-    };
+    let mut client = SshClient::new(connection);
+    client.ssh_executable = PathBuf::from("/usr/bin/ssh");
+    client.control_directory = None;
     let argv = client
         .arguments(r#"echo "$1""#, &["it's here".to_string()], false)
         .unwrap();
@@ -655,7 +652,7 @@ fn git_command_waits_for_mirror_transfer() {
          *'find . '*) : > {}; count=0; while [ ! -f {} ]; do\n\
          count=$((count+1)); [ \"$count\" -lt 500 ] || exit 9; sleep 0.02; done ;;\n\
          *GIT_TERMINAL_PROMPT=0*) : > {} ;;\n\
-         esac\nexec /bin/sh -c \"$command\"\n",
+         esac\nexec /bin/sh -c \"exec $command\"\n",
         quote(&started), quote(&release), quote(&git_started),
     ), 0o700);
     let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
@@ -687,18 +684,29 @@ fn git_command_waits_for_mirror_transfer() {
     assert!(git_started.exists());
 }
 
+/// PITEX_TEST_SSH_SESSION=1 runs the fixture clients over persistent
+/// sessions: the same suite then checks both transports.
+#[cfg(unix)]
+fn transport(client: SshClient) -> SshClient {
+    if std::env::var("PITEX_TEST_SSH_SESSION").is_ok_and(|value| value == "1") {
+        client.with_sessions()
+    } else {
+        client
+    }
+}
+
 /// A client whose "ssh" runs the command on this machine: the production
 /// remote scripts against a local folder.
 #[cfg(unix)]
 fn local_shell_client(directory: &TempDir) -> SshClient {
     use std::os::unix::fs::PermissionsExt;
     let executable = directory.join("ssh-local");
-    write(&executable, "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"$command\"\n");
+    write(&executable, "#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"exec $command\"\n");
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
     client.ssh_executable = executable;
     client.control_directory = None;
-    client
+    transport(client)
 }
 
 /// R03: a mirror edit that keeps the file's size and modification time
@@ -748,14 +756,192 @@ fn hash_logging_client(directory: &TempDir) -> SshClient {
     ), 0o700);
     let executable = directory.join("ssh-logging");
     write_test_executable(&executable, &format!(
-        "#!/bin/sh\nfor argument do command=$argument; done\necho >> {spawned}\nPATH={shims}:$PATH exec /bin/sh -c \"$command\"\n",
+        "#!/bin/sh\nfor argument do command=$argument; done\necho >> {spawned}\nPATH={shims}:$PATH exec /bin/sh -c \"exec $command\"\n",
         spawned = quote(&directory.join("spawned")),
         shims = quote(&shims),
     ), 0o700);
     let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
     client.ssh_executable = executable;
     client.control_directory = None;
-    client
+    transport(client)
+}
+
+/// Saves and builds over persistent sessions open one connection per
+/// session kind: one for commands, one for the build terminal. Each line
+/// in `spawned` is one ssh process, so one handshake with a real ssh.
+#[cfg(unix)]
+#[test]
+fn sessions_carry_saves_and_builds_over_one_connection_each() {
+    let directory = TempDir::new("sessions");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base\n");
+    let client = hash_logging_client(&directory).with_sessions();
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+    for index in 0..5 {
+        let text = format!("save {index}\n");
+        write(&mirror.root().join("main.tex"), &text);
+        assert_eq!(sync.push().unwrap().uploaded, ["main.tex"]);
+        sync.verify_uploaded(&HashMap::from([("main.tex".to_string(), sha(&text))])).unwrap();
+        assert_eq!(read(&remote.join("main.tex")).as_deref(), Some(text.as_str()));
+    }
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    let pdf = ".pitex-live/main/main.pdf";
+    executor.set_outputs(vec![pdf.to_string()], Some(pdf.to_string()));
+    for index in 0..3 {
+        let plan = build_core::DirectCommandPlan::new(
+            "/bin/sh",
+            vec![
+                "-c".to_string(),
+                r#"echo "pass $1"; echo warn >&2; printf '%%PDF-%s' "$1" > .pitex-live/main/main.pdf; exit 2"#.to_string(),
+                "sh".to_string(),
+                index.to_string(),
+            ],
+            build_core::WorkingDirectoryPolicy::ProjectRoot,
+            build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+        )
+        .unwrap();
+        let request = build_core::BuildProcessRequest {
+            build_id: build_core::BuildID::new(&format!("b{index}")).unwrap(),
+            stage_index: 0,
+            command: build_core::BuildProcessCommand::Direct(plan),
+            project_root: mirror.root(),
+            source_directory: mirror.root(),
+        };
+        let text = Mutex::new(String::new());
+        let result = build_core::BuildProcessExecuting::execute(&executor, &request, &mut |output| {
+            text.lock().unwrap().push_str(&String::from_utf8_lossy(&output.bytes));
+        })
+        .unwrap();
+        let text = text.into_inner().unwrap();
+        assert_eq!(result.exit_code, 2, "{text}");
+        assert!(text.contains(&format!("pass {index}")) && text.contains("warn"), "{text}");
+        assert_eq!(read(&mirror.root().join(pdf)), Some(format!("%PDF-{index}")));
+    }
+    let spawned = read(&directory.join("spawned")).unwrap_or_default().lines().count();
+    assert_eq!(spawned, 2, "one command session and one build session");
+    // A clone with other ssh settings never borrows these logins.
+    let mut other = sync.client.clone();
+    other.ssh_executable = PathBuf::from("/bin/false");
+    assert_eq!(other.run("true", &[], None, None).unwrap().status, 1, "it ran its own ssh");
+}
+
+/// A command session moves stdin and stdout byte for byte in both
+/// directions at once, and a command that stops reading early leaves the
+/// session in step for the next one.
+#[cfg(unix)]
+#[test]
+fn session_commands_stream_large_input_and_output_exactly() {
+    let directory = TempDir::new("session-stream");
+    std::fs::create_dir_all(directory.path()).unwrap();
+    let client = hash_logging_client(&directory).with_sessions();
+    let input: Vec<u8> = (0..5_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let echoed = client.run("cat; echo done >&2; exit 4", &[], Some(&input), None).unwrap();
+    assert_eq!(echoed.status, 4);
+    assert!(echoed.standard_output == input, "stdout came back byte for byte");
+    assert_eq!(echoed.stderr_text(), "done\n");
+    let early = client.run("head -c 10 >/dev/null; echo early", &[], Some(&input), None).unwrap();
+    assert_eq!(early.stdout_text(), "early\n");
+    let file = directory.join("out.bin");
+    client.run(r#"cat"#, &[], Some(&input), Some(&file)).unwrap();
+    assert!(std::fs::read(&file).unwrap() == input, "an output file gets the same bytes");
+    let unwritable = directory.join("missing/out.bin");
+    assert!(client.run("cat", &[], Some(&input), Some(&unwritable)).is_err());
+    assert_eq!(client.run(r#"printf '%s' "$1""#, &["after".to_string()], None, None).unwrap().stdout_text(), "after");
+    let spawned = read(&directory.join("spawned")).unwrap_or_default().lines().count();
+    assert_eq!(spawned, 1, "one session carried all of it");
+}
+
+/// Cancelling a build while its dispatch is still logging in a command
+/// session stops that login too: the build ends at once, not after it.
+#[cfg(unix)]
+#[test]
+fn session_cancel_stops_a_slow_dispatch_login() {
+    let directory = TempDir::new("session-slow-login");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base\n");
+    let executable = directory.join("ssh-slow-commands");
+    // Only the command server's login is slow; the terminal starts at once.
+    write_test_executable(&executable, "#!/bin/sh\nfor argument do command=$argument; done\ncase \"$command\" in *'while read -r c i'*) [ -e \"$SLOW\" ] && sleep 10 </dev/null >/dev/null 2>&1 ;; esac\nexec /bin/sh -c \"exec $command\"\n", 0o700);
+    let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
+    client.ssh_executable = executable;
+    client.control_directory = None;
+    let client = client.with_sessions();
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    std::env::set_var("SLOW", directory.join("slow"));
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client.clone(), None));
+    sync.pull().unwrap();
+    // The pull's command session goes; the next one logs in slowly.
+    sync.client.hold_sessions();
+    sync.client.release_sessions();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    write(&directory.join("slow"), "");
+    let scope = Arc::new(remote_core::CancelScope::new());
+    let canceller = scope.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        canceller.cancel();
+    });
+    let started = std::time::Instant::now();
+    let result = client.stream("echo never", &[], true, &scope, &mut |_, _| {});
+    assert!(matches!(result, Err(remote_core::SshError::Cancelled)), "{result:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+}
+
+/// A build's terminal output reaches the log as it is written, not when
+/// more follows: the first line arrives while the job still sleeps. (The
+/// fake ssh's job outlives the kill and holds the pipe; a real ssh's does
+/// not, see `session_live`.)
+#[cfg(unix)]
+#[test]
+fn session_build_output_arrives_before_the_job_ends() {
+    let directory = TempDir::new("session-cancel");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "base\n");
+    let client = local_shell_client(&directory).with_sessions();
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    let plan = build_core::DirectCommandPlan::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "echo started; sleep 5".to_string()],
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
+        build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+    )
+    .unwrap();
+    let request = build_core::BuildProcessRequest {
+        build_id: build_core::BuildID::new("b1").unwrap(),
+        stage_index: 0,
+        command: build_core::BuildProcessCommand::Direct(plan),
+        project_root: mirror.root(),
+        source_directory: mirror.root(),
+    };
+    let started = std::time::Instant::now();
+    let mut first_line = None;
+    let result = build_core::BuildProcessExecuting::execute(&executor, &request, &mut |output| {
+        if first_line.is_none() && String::from_utf8_lossy(&output.bytes).contains("started") {
+            first_line = Some(started.elapsed());
+            build_core::BuildProcessExecuting::cancel(&executor, &request.build_id);
+        }
+    })
+    .unwrap();
+    assert_eq!(result.exit_code, 130);
+    let first_line = first_line.expect("the job's output arrived");
+    assert!(first_line < std::time::Duration::from_secs(3), "{first_line:?}");
 }
 
 /// Files `pull` handed to the device's hasher since the last call, and
@@ -921,24 +1107,28 @@ fn pull_perf_large_tree() {
     }
 }
 
-/// A local-shell "ssh" that rewrites `remote/main.tex` to `torn` right
-/// before the next `tar` read, once per `arm` file: the archived bytes no
-/// longer match the listing the pull planned from, as with a file
+/// A local-shell "ssh" whose device `tar` rewrites `remote/main.tex` to
+/// `torn` right before it archives, once per `arm` file: the archived bytes
+/// no longer match the listing the pull planned from, as with a file
 /// truncated or rewritten while tar read it.
 #[cfg(unix)]
 fn tearing_client(directory: &TempDir, remote: &Path, arm: &Path) -> SshClient {
-    let executable = directory.join("ssh-tearing");
+    let shims = directory.join("tear-shims");
+    std::fs::create_dir_all(&shims).unwrap();
     let quote = |path: &Path| SshClient::quote(path.to_str().unwrap());
-    write_test_executable(&executable, &format!(
-        "#!/bin/sh\nfor argument do command=$argument; done\n\
-         case \"$command\" in *'tar -cf'*) if [ -f {arm} ]; then rm {arm}; printf torn > {file}; fi ;; esac\n\
-         exec /bin/sh -c \"$command\"\n",
+    write_test_executable(&shims.join("tar"), &format!(
+        "#!/bin/sh\ncase \"$1\" in -cf) if [ -f {arm} ]; then rm {arm}; printf torn > {file}; fi ;; esac\nexec /usr/bin/tar \"$@\"\n",
         arm = quote(arm), file = quote(&remote.join("main.tex")),
+    ), 0o700);
+    let executable = directory.join("ssh-tearing");
+    write_test_executable(&executable, &format!(
+        "#!/bin/sh\nfor argument do command=$argument; done\nPATH={shims}:$PATH exec /bin/sh -c \"exec $command\"\n",
+        shims = quote(&shims),
     ), 0o700);
     let mut client = SshClient::new(SshConnection::new("fixture", "fixture", None, None, None));
     client.ssh_executable = executable;
     client.control_directory = None;
-    client
+    transport(client)
 }
 
 /// A download whose bytes differ from the listed hash is not the file the
@@ -1094,7 +1284,7 @@ fn live_client() -> Option<SshClient> {
     // The default control directory exercises multiplexing like the app.
     let mut client = SshClient::new(SshConnection::new("test", destination, None, port, None));
     client.extra_arguments = extra;
-    Some(client)
+    Some(transport(client))
 }
 
 #[cfg(unix)]

@@ -1,8 +1,11 @@
 //! SSH remote editing: `~/.ssh/config` parsing, the `ssh` client wrapper,
 //! mirror bookkeeping and the three-way sync engine, plus the remote build
 //! executor. Port of `Packages/TexCore/Sources/RemoteCore`. Portable —
-//! Windows uses the bundled OpenSSH `ssh.exe` (no ControlMaster) and the
+//! Windows uses the bundled OpenSSH `ssh.exe` (no ControlMaster, so a
+//! project keeps persistent sessions instead, see `session`) and the
 //! bundled bsdtar `tar.exe`; the device-side sh scripts are unchanged.
+
+mod session;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -701,7 +704,8 @@ impl Default for CancelScope {
 /// Runs scripts on one connection through the system `ssh`. Every call is
 /// non-interactive (`BatchMode`: key/agent auth only, never a password or
 /// host-key prompt that would hang the app), keeps strict host key
-/// checking, and reuses one multiplexed connection per host.
+/// checking, and reuses one multiplexed connection per host — ControlMaster
+/// on Unix, persistent sessions (`with_sessions`) where ssh has none.
 ///
 /// Scripts always run as `/bin/sh -c SCRIPT pitex ARGS…` on the remote:
 /// paths travel as positional parameters, never spliced into shell text,
@@ -714,6 +718,7 @@ pub struct SshClient {
     pub control_directory: Option<PathBuf>,
     /// Extra `-o`/`-i` arguments (tests point at a private sshd).
     pub extra_arguments: Vec<String>,
+    sessions: Option<Arc<session::Sessions>>,
 }
 
 impl SshClient {
@@ -723,6 +728,30 @@ impl SshClient {
             ssh_executable: default_ssh_executable(),
             control_directory: Self::default_control_directory(),
             extra_arguments: Vec::new(),
+            sessions: None,
+        }
+    }
+
+    /// Runs this client's commands and builds over persistent sessions
+    /// shared by its clones, instead of one ssh login each.
+    pub fn with_sessions(mut self) -> Self {
+        self.sessions = Some(Arc::default());
+        self
+    }
+
+    /// A workspace opened this client's project: its sessions stay logged
+    /// in between commands until every holder has released them.
+    pub fn hold_sessions(&self) {
+        if let Some(sessions) = &self.sessions {
+            sessions.hold();
+        }
+    }
+
+    /// A workspace closed the project. After the last holder, idle sessions
+    /// log out and ones still running a command log out when it ends.
+    pub fn release_sessions(&self) {
+        if let Some(sessions) = &self.sessions {
+            sessions.release();
         }
     }
 
@@ -820,16 +849,19 @@ impl SshClient {
         argv.push(if tty { "-tt" } else { "-T" }.to_string());
         argv.extend(self.extra_arguments.iter().cloned());
         argv.extend(self.connection.connection_arguments());
-        // The remote login shell parses this one string; everything inside
-        // is single-quoted, so only /bin/sh interprets the script.
-        let remote = ["/bin/sh".to_string(), "-c".to_string(), script.to_string(), "pitex".to_string()]
-            .into_iter()
-            .chain(arguments.iter().cloned())
-            .map(|word| Self::quote(&word))
-            .collect::<Vec<_>>()
-            .join(" ");
-        argv.extend(["--".to_string(), self.connection.destination.clone(), remote]);
+        argv.extend(["--".to_string(), self.connection.destination.clone(), Self::remote_command(script, arguments)]);
         Ok(argv)
+    }
+
+    /// The remote login shell parses this one string; everything inside
+    /// is single-quoted, so only /bin/sh interprets the script.
+    fn remote_command(script: &str, arguments: &[String]) -> String {
+        ["/bin/sh", "-c", script, "pitex"]
+            .into_iter()
+            .chain(arguments.iter().map(String::as_str))
+            .map(Self::quote)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// POSIX single-quoting: `'` → `'\''`.
@@ -847,8 +879,16 @@ impl SshClient {
         input: Option<&[u8]>,
         output_file: Option<&Path>,
     ) -> Result<SshCommandResult, SshError> {
-        let argv = self.arguments(script, arguments, false)?;
-        let result = run_process(&self.ssh_executable, &argv, input, output_file, None, &[])?;
+        let session = self.sessions.as_ref().and_then(|sessions| {
+            sessions.run(self, &Self::remote_command(script, arguments), input, output_file, None)
+        });
+        let result = match session {
+            Some(result) => result?,
+            None => {
+                let argv = self.arguments(script, arguments, false)?;
+                run_process(&self.ssh_executable, &argv, input, output_file, None, &[])?
+            }
+        };
         if result.status == 255 {
             return Err(SshError::Connection(
                 Self::first_line(&result.stderr_text())
@@ -921,6 +961,30 @@ impl SshClient {
         output: &mut dyn FnMut(&[u8], bool),
     ) -> Result<i32, SshError> {
         ignore_sigpipe();
+        if let Some(sessions) = &self.sessions {
+            let command = Self::remote_command(script, arguments);
+            if tty {
+                if let Some(result) = sessions.stream(self, &command, cancel, output) {
+                    return result;
+                }
+            } else {
+                // Short setup scripts: their output arrives whole.
+                match sessions.run(self, &command, None, None, Some(cancel)) {
+                    Some(Ok(result)) => {
+                        output(&result.standard_output, false);
+                        output(&result.standard_error, true);
+                        return if cancel.is_cancelled() { Err(SshError::Cancelled) } else { Ok(result.status) };
+                    }
+                    Some(Err(SshError::Cancelled)) => return Err(SshError::Cancelled),
+                    // A one-shot ssh that cannot connect prints why and exits 255.
+                    Some(Err(error)) => {
+                        output(format!("{error}\n").as_bytes(), true);
+                        return if cancel.is_cancelled() { Err(SshError::Cancelled) } else { Ok(255) };
+                    }
+                    None => {}
+                }
+            }
+        }
         let argv = self.arguments(script, arguments, tty)?;
         let mut command = Command::new(&self.ssh_executable);
         command
@@ -1997,11 +2061,11 @@ impl RemoteSync {
         if let Some(engine) = engines.get(&key) {
             return engine.clone();
         }
-        let engine = Arc::new(RemoteSync::new(
-            mirror.clone(),
-            SshClient::new(mirror.project.connection.clone()),
-            gate,
-        ));
+        let client = SshClient::new(mirror.project.connection.clone());
+        // Win32-OpenSSH has no ControlMaster: keep the project's logins open.
+        #[cfg(windows)]
+        let client = client.with_sessions();
+        let engine = Arc::new(RemoteSync::new(mirror.clone(), client, gate));
         engines.insert(key, engine.clone());
         engine
     }

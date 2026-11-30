@@ -6,3 +6,6 @@ Mac/Resources/PitexAgent/** text eol=lf
 
 # SyncTeX fixtures are compared byte for byte with CLI output on every OS.
 Fixtures/synctex/** -text
+
+# Run inside WSL by the Windows CI job: a CRLF shebang does not start.
+Tools/start-test-sshd.sh text eol=lf

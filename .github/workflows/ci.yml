@@ -416,7 +416,7 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libssl-dev \
             libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev \
             libvte-2.91-gtk4-dev libpoppler-glib-dev libwebkitgtk-6.0-dev \
-            xvfb gdb dbus-x11
+            xvfb gdb dbus-x11 openssh-server
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -445,6 +445,21 @@ jobs:
           sysctl kernel.apparmor_restrict_unprivileged_userns
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sysctl kernel.apparmor_restrict_unprivileged_userns
+      - name: SSH over one-shot logins and persistent sessions (private sshd)
+        # Windows has no ControlMaster, so it keeps persistent sessions. The
+        # live remote suite, the handshake budget and the real GTK save/close
+        # flow run over both transports against the same device.
+        timeout-minutes: 15
+        working-directory: Linux
+        run: |
+          ../Tools/start-test-sshd.sh "$RUNNER_TEMP/sshd" 22471 > "$RUNNER_TEMP/sshd.env"
+          set -a; . "$RUNNER_TEMP/sshd.env"; set +a
+          for transport in 0 1; do
+            echo "::group::PITEX_TEST_SSH_SESSION=$transport"
+            PITEX_TEST_SSH_SESSION=$transport cargo test -p remote-core --test remote_core --test session_live -- --nocapture
+            PITEX_TEST_SSH_SESSION=$transport GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::remote_save_lifecycle_tests::ssh_save_and_close_wait_for_remote_sources -- --ignored --exact --nocapture
+            echo "::endgroup::"
+          done
       - name: Agent update through the real Settings button (Bun and npm)
         timeout-minutes: 10
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib agent_update_tests -- --ignored --nocapture --test-threads=1
@@ -724,6 +739,34 @@ jobs:
       - name: Remote sync core (OpenSSH/bsdtar path logic)
         run: cargo test -p remote-core
         working-directory: Windows
+      - uses: Vampire/setup-wsl@v7
+        with:
+          distribution: Ubuntu-24.04
+          additional-packages: openssh-server procps
+      - name: Persistent SSH sessions through Windows OpenSSH (sshd in WSL)
+        # The app's own ssh.exe against a POSIX device: handshakes and
+        # latency per save and build, one-shot logins versus sessions.
+        timeout-minutes: 15
+        working-directory: Windows
+        run: |
+          set -o pipefail
+          keys="$USERPROFILE/pitex-ssh-test"
+          mkdir -p "$keys" ../.ssh-test
+          /c/Windows/System32/OpenSSH/ssh-keygen.exe -q -t ed25519 -N '' -f "$(cygpath -w "$keys/identity")"
+          cp "$keys/identity.pub" ../.ssh-test/identity.pub
+          # The sleep keeps the WSL instance, and with it sshd, running.
+          wsl.exe -d Ubuntu-24.04 -u root --cd "$(cygpath -w "$GITHUB_WORKSPACE")" -- sh -c 'Tools/start-test-sshd.sh /root/pitex-sshd 22471 .ssh-test/identity.pub > .ssh-test/env && cp /root/pitex-sshd/known_hosts .ssh-test/known_hosts && exec sleep 1800' &
+          for attempt in $(seq 1 60); do [ -s ../.ssh-test/known_hosts ] && break; sleep 1; done
+          test -s ../.ssh-test/known_hosts || { echo "::error::sshd in WSL did not start"; exit 1; }
+          cat ../.ssh-test/env
+          set -a; . ../.ssh-test/env; set +a
+          # A device path, not one MSYS2 should turn into C:/msys64/...
+          export MSYS2_ENV_CONV_EXCL=PITEX_TEST_SSHD_LOG
+          export PITEX_TEST_SSH_KEY="$(cygpath -w "$keys/identity")" PITEX_TEST_SSH_KNOWN_HOSTS="$(cygpath -m "$PWD/../.ssh-test/known_hosts")"
+          for transport in 0 1; do
+            PITEX_TEST_SSH_SESSION=$transport cargo test -p remote-core --test session_live -- --nocapture 2>&1 | tee ../.ssh-test/run.log
+            grep -q "sessions=" ../.ssh-test/run.log || { echo "::error::the live session test did not run"; exit 1; }
+          done
       - name: Git polling, diff caching, and Open screen policy
         run: |
           cargo test -p git-core

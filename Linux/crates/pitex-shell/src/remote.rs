@@ -45,9 +45,18 @@ pub struct RemoteWorkspace {
     pub last_pull: Option<Instant>,
 }
 
+/// Closing the project ends its SSH logins once no other window has the
+/// same remote folder open.
+impl Drop for RemoteWorkspace {
+    fn drop(&mut self) {
+        self.sync.client.release_sessions();
+    }
+}
+
 impl RemoteWorkspace {
     pub fn new(mirror: RemoteMirror) -> Self {
         let sync = RemoteSync::shared(mirror.clone(), Some(Arc::new(SharedGate)));
+        sync.client.hold_sessions();
         let executor = Arc::new(RemoteBuildExecutor::new(sync.clone()));
         Self {
             project: mirror.project.clone(),
