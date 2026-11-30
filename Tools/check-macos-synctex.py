@@ -272,7 +272,7 @@ final class EquationPreviewController {
         + preview[preview.index("private struct PDFDocumentView:"):]
         + editor + ghost_stub + check
     )
-    modules = ["BuildCore", "SyncTeXCore", "TexDomain", "DocumentSessionCore", "ProjectCore",
+    modules = ["BuildCore", "SyncTeXCore", "CSyncTeX", "TexDomain", "DocumentSessionCore", "ProjectCore",
                "EditorMacAdapter", "EditorFeature", "AppPorts", "LanguageCore"]
     # SyntaxHighlighting.swift provides the real EditorAnalysis the
     # editor Coordinator uses for line math — production source, not a

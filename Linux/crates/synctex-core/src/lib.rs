@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 pub mod cli_workspace;
+pub mod native;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncTeXError {

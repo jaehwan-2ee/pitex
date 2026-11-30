@@ -1,11 +1,12 @@
-//! Port of `SyncTeXSupport.swift` — the `synctex` CLI runner with raw-output
-//! normalization into the strict `SyncTeXQueryParser` record shape, and the
-//! fingerprint binding derived from the `.synctex(.gz)` bytes.
+//! Port of `SyncTeXSupport.swift` — in-process SyncTeX queries (the `synctex`
+//! CLI only when the parse failed) with raw-output normalization into the
+//! strict `SyncTeXQueryParser` record shape, and the fingerprint binding
+//! derived from the `.synctex(.gz)` bytes.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use build_core::{
@@ -17,6 +18,7 @@ use synctex_core::{
     PDFLocation, PDFPoint, SourceLocation, SyncTeXOutputBinding, SyncTeXQueryCandidate,
     SyncTeXQueryParser, SyncTeXRevision, SyncTeXInput,
 };
+use synctex_core::native::SyncTeXIndex;
 
 #[cfg(windows)]
 use synctex_core::windows_spelling_to_parser_path;
@@ -89,6 +91,9 @@ pub struct SyncTeXBinding {
     pub source_root: PathBuf,
     /// Raw `Input:` path → relocated file under the project root.
     pub source_paths: HashMap<String, PathBuf>,
+    /// The `.synctex` parsed once for this build; queries answer from it.
+    /// `None` when the in-process parse failed: queries run the CLI.
+    pub index: Option<Arc<SyncTeXIndex>>,
 }
 
 /// mtime alone can't flag a rewrite that restores it; the inode + ctime
@@ -252,6 +257,15 @@ impl SyncTeXRunner {
         let original_root = derive_original_root(main_relative, &inputs);
         let source_paths =
             map_source_paths(&root, &source_root, original_root.as_deref(), &inputs);
+        // An index parsed from a file that changed under us would answer
+        // for another build; drop it and let the CLI path validate. Windows'
+        // CLI path refuses non-UTF-8 metadata (ANSI-code-page Input paths),
+        // so the index must not answer differently there.
+        let index = (!cfg!(windows) || std::str::from_utf8(&metadata).is_ok())
+            .then(|| SyncTeXIndex::open(&pdf))
+            .flatten()
+            .filter(|_| self.synctex_fingerprint(&pdf).ok() == Some(fingerprint))
+            .map(Arc::new);
         Ok(SyncTeXBinding {
             revision: SyncTeXRevision::new(build_id, fingerprint)
                 .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
@@ -260,6 +274,7 @@ impl SyncTeXRunner {
             project_root: root,
             source_root,
             source_paths,
+            index,
         })
     }
 
@@ -271,21 +286,47 @@ impl SyncTeXRunner {
         line: i64,
         column: i64,
     ) -> Result<SyncTeXQueryCandidate, SyncTeXSupportError> {
-        let synctex = self.resolved_tool()?;
         let resolved_source = standardize(source_url.to_path_buf());
-        self.validate(binding)?;
         let input_path = binding
             .source_paths
             .iter()
             .find(|(_, v)| **v == resolved_source)
             .map(|(k, _)| k.clone())
             .unwrap_or_else(|| resolved_source.to_string_lossy().into_owned());
+        let stdout = match &binding.index {
+            Some(index) => {
+                self.validate(binding)?;
+                index
+                    .view(&input_path, line, column, &binding.pdf_url.to_string_lossy())
+                    .ok_or_else(|| SyncTeXSupportError::Query("SyncTeX query failed".into()))?
+            }
+            None => self.cli_view(binding, &input_path, line, column)?,
+        };
+        Self::forward_candidate(
+            &stdout,
+            binding,
+            &resolved_source,
+            line,
+            column,
+        )
+    }
+
+    /// Fallback when the in-process parse failed: the `synctex view` CLI.
+    fn cli_view(
+        &self,
+        binding: &SyncTeXBinding,
+        input_path: &str,
+        line: i64,
+        column: i64,
+    ) -> Result<String, SyncTeXSupportError> {
+        let synctex = self.resolved_tool()?;
+        self.validate(binding)?;
         #[cfg(windows)]
         let workspace = CliWorkspace::prepare(&binding.pdf_url, &binding.source_root)
             .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
         #[cfg(windows)]
         let (input_path, output_path, query_directory) = (
-            workspace.input_alias(&input_path).map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
+            workspace.input_alias(input_path).map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
             PDF_FILE.to_owned(),
             workspace.directory().to_string_lossy().into_owned(),
         );
@@ -323,17 +364,11 @@ impl SyncTeXRunner {
             )
             .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
         self.validate(binding)?;
-        let stdout = String::from_utf8_lossy(&result.standard_output);
+        let stdout = String::from_utf8_lossy(&result.standard_output).into_owned();
         #[cfg(windows)]
         let stdout = workspace.restore(&stdout)
             .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
-        Self::forward_candidate(
-            &stdout,
-            binding,
-            &resolved_source,
-            line,
-            column,
-        )
+        Ok(stdout)
     }
 
     /// Parse and select the `synctex view` result for the bound PDF.
@@ -444,6 +479,25 @@ impl SyncTeXRunner {
         page: i64,
         point: &PDFPoint,
     ) -> Result<SyncTeXQueryCandidate, SyncTeXSupportError> {
+        let stdout = match &binding.index {
+            Some(index) => {
+                self.validate(binding)?;
+                index
+                    .edit(page, point.x, point.y, &binding.pdf_url.to_string_lossy())
+                    .ok_or_else(|| SyncTeXSupportError::Query("SyncTeX query failed".into()))?
+            }
+            None => self.cli_edit(binding, page, point)?,
+        };
+        Self::inverse_candidate(&stdout, binding, page, point)
+    }
+
+    /// Fallback when the in-process parse failed: the `synctex edit` CLI.
+    fn cli_edit(
+        &self,
+        binding: &SyncTeXBinding,
+        page: i64,
+        point: &PDFPoint,
+    ) -> Result<String, SyncTeXSupportError> {
         let synctex = self.resolved_tool()?;
         self.validate(binding)?;
         #[cfg(windows)]
@@ -487,12 +541,22 @@ impl SyncTeXRunner {
             )
             .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
         self.validate(binding)?;
-        let stdout = String::from_utf8_lossy(&result.standard_output);
+        let stdout = String::from_utf8_lossy(&result.standard_output).into_owned();
         #[cfg(windows)]
         let stdout = workspace.restore(&stdout)
             .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?;
+        Ok(stdout)
+    }
+
+    /// Parse and select the `synctex edit` result for the bound PDF.
+    fn inverse_candidate(
+        stdout: &str,
+        binding: &SyncTeXBinding,
+        page: i64,
+        point: &PDFPoint,
+    ) -> Result<SyncTeXQueryCandidate, SyncTeXSupportError> {
         let normalized = Self::normalize(
-            &stdout,
+            stdout,
             &[
                 ("Column", "0".to_string()),
                 ("Page", page.to_string()),
@@ -1063,6 +1127,7 @@ mod binding_tests {
             project_root: root.clone(),
             source_root: root,
             source_paths: HashMap::from([(main.to_string_lossy().into_owned(), main.clone())]),
+            index: None,
         };
         let stdout = format!(
             "This is SyncTeX command line utility, version 1.5\nSyncTeX result begin\n\

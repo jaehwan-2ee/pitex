@@ -151,6 +151,7 @@ cp "$HERE/../PreviewEngine/licenses/Rust-MIT.txt" \
     "$HERE/../PreviewEngine/licenses/Rust-APACHE.txt" \
     "$HERE/../PreviewEngine/licenses/Rust-standard-library-COPYRIGHT.html" "$NOTICES/"
 cp "$HERE/../Assets/equation-preview/vendor/mathjax/LICENSE" "$NOTICES/equation-preview/mathjax/"
+cp "$HERE/../Packages/TexCore/Sources/CSyncTeX/upstream/LICENSE" "$NOTICES/synctex-LICENSE"
 cp "$HERE/../Assets/equation-preview/vendor/mathjax/mathjax-tex-font/OFL-1.1.txt" \
     "$NOTICES/equation-preview/mathjax-tex-font/"
 cp "$HERE/../Assets/equation-preview/vendor/VERSIONS" \

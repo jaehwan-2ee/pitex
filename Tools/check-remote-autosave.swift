@@ -537,7 +537,10 @@ for product in products {
     for directory in children(product).filter({ $0.lastPathComponent.hasSuffix(".build") }) {
         let name = directory.lastPathComponent
         if !name.contains("Test") && !name.contains("-tool") {
-            let objectFiles = rawChildren(directory.path).filter { $0.hasSuffix(".swift.o") }
+            // C targets (CSyncTeX) compile to .c.o, also one level down (upstream/).
+            let entries = rawChildren(directory.path)
+            let objectFiles = entries.filter { $0.hasSuffix(".swift.o") }
+                + (entries + entries.flatMap(rawChildren)).filter { $0.hasSuffix(".c.o") }
             if !objectFiles.isEmpty && !objects.contains(where: { $0.0 == name }) { objects.append((name, objectFiles)) }
         }
     }

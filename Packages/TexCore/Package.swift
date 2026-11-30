@@ -30,8 +30,18 @@ let package = Package(
             dependencies: ["TexDomain", "ProjectCore"]
         ),
         .target(
+            name: "CSyncTeX",
+            exclude: ["upstream/LICENSE"],
+            cSettings: [
+                .define("SYNCTEX_USE_LOCAL_HEADER"),
+                .headerSearchPath("."),
+                .headerSearchPath("upstream")
+            ],
+            linkerSettings: [.linkedLibrary("z")]
+        ),
+        .target(
             name: "SyncTeXCore",
-            dependencies: ["TexDomain", "ProjectCore"]
+            dependencies: ["TexDomain", "ProjectCore", "CSyncTeX"]
         ),
         .target(name: "GitCore"),
         .target(name: "RemoteCore", dependencies: ["BuildCore", "TexDomain"]),

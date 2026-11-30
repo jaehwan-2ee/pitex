@@ -62,7 +62,7 @@ else:
         includes.append(products / 'Modules')
         for target in products.glob('*.build'):
             if 'Test' not in target.name and '-tool' not in target.name:
-                files = list(target.glob('*.swift.o'))
+                files = list(target.glob('*.swift.o')) + list(target.rglob('*.c.o'))  # C targets: CSyncTeX
                 if files:
                     targets.setdefault(target.name, files)
     objects = [p for files in targets.values() for p in files]

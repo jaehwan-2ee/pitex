@@ -70,6 +70,12 @@ assets = [
         "usr/share/doc/pitex/equation-preview/mathjax/LICENSE",
         "644",
     ],
+    # In-process SyncTeX queries link the vendored SyncTeX parser (MIT).
+    [
+        "../../../Packages/TexCore/Sources/CSyncTeX/upstream/LICENSE",
+        "usr/share/doc/pitex/synctex/LICENSE",
+        "644",
+    ],
     [
         "../../../Assets/equation-preview/vendor/mathjax/mathjax-tex-font/OFL-1.1.txt",
         "usr/share/doc/pitex/equation-preview/mathjax-tex-font/OFL-1.1.txt",
@@ -166,6 +172,12 @@ assets = [
         "usr/share/doc/pitex/equation-preview/mathjax/LICENSE",
         "644",
     ],
+    # In-process SyncTeX queries link the vendored SyncTeX parser (MIT).
+    [
+        "../../../Packages/TexCore/Sources/CSyncTeX/upstream/LICENSE",
+        "usr/share/doc/pitex/synctex/LICENSE",
+        "644",
+    ],
     [
         "../../../Assets/equation-preview/vendor/mathjax/mathjax-tex-font/OFL-1.1.txt",
         "usr/share/doc/pitex/equation-preview/mathjax-tex-font/OFL-1.1.txt",
@@ -238,6 +250,12 @@ assets = [
     [
         "../../../Assets/equation-preview/vendor/mathjax/LICENSE",
         "usr/share/doc/pitex-nightly/equation-preview/mathjax/LICENSE",
+        "644",
+    ],
+    # In-process SyncTeX queries link the vendored SyncTeX parser (MIT).
+    [
+        "../../../Packages/TexCore/Sources/CSyncTeX/upstream/LICENSE",
+        "usr/share/doc/pitex-nightly/synctex/LICENSE",
         "644",
     ],
     [
@@ -314,6 +332,12 @@ assets = [
     [
         "../../../Assets/equation-preview/vendor/mathjax/LICENSE",
         "usr/share/doc/pitex-nightly/equation-preview/mathjax/LICENSE",
+        "644",
+    ],
+    # In-process SyncTeX queries link the vendored SyncTeX parser (MIT).
+    [
+        "../../../Packages/TexCore/Sources/CSyncTeX/upstream/LICENSE",
+        "usr/share/doc/pitex-nightly/synctex/LICENSE",
         "644",
     ],
     [

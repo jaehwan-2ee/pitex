@@ -97,6 +97,9 @@ actor SyncTeXRunner {
     private let runner = ProcessRunner()
     private var toolPath: String?
     private var digestCache: [URL: (stamp: [Int64], digest: String)] = [:]
+    /// The bound .synctex parsed in process. Queries without a matching one
+    /// (its parse failed) run the synctex CLI.
+    private var parsed: (pdfURL: URL, fingerprint: UInt64, index: SyncTeXIndex)?
 
     /// Fields the normalized record format admits. Everything else in raw
     /// synctex output (Offset, Context, before/offset/kern/glue lines, Post x/y)
@@ -113,7 +116,6 @@ actor SyncTeXRunner {
     /// (rewritten after the build captured it) is refused.
     func refreshBinding(projectRoot: URL, pdfURL: URL, buildID: String,
                         mainRelativePath: String, displayedPDF: Data? = nil) async throws -> SyncTeXBinding {
-        _ = try await resolvedTool()
         // synctex reports canonicalized paths (e.g. /private/tmp/... for a
         // project opened as /tmp/...), so the binding stores resolved URLs and
         // every query path is formed against the resolved root.
@@ -123,6 +125,14 @@ actor SyncTeXRunner {
         let outputHash = try fileDigest(pdf)
         if let displayedPDF, Self.hexDigest(displayedPDF) != outputHash { throw SyncTeXQueryError.staleResult }
         let fingerprint = try syncTeXFingerprint(pdfURL: pdf)
+        // Parse once per build. A failed parse, or a .synctex rewritten
+        // during it, keeps no index: queries then run the CLI.
+        parsed = nil
+        if let index = SyncTeXIndex(outputURL: pdf), (try? syncTeXFingerprint(pdfURL: pdf)) == fingerprint {
+            parsed = (pdf, fingerprint, index)
+        } else {
+            _ = try await resolvedTool()
+        }
         let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
         let gz = plain.appendingPathExtension("gz")
         let metadata: Data
@@ -177,28 +187,16 @@ actor SyncTeXRunner {
         line: Int,
         column: Int
     ) async throws -> SyncTeXQueryCandidate {
-        let synctex = try await resolvedTool()
         let resolvedSource = sourceURL.resolvingSymlinksInPath().standardizedFileURL
         try validate(binding)
         let inputPath = binding.sourcePaths.first { $0.value == resolvedSource }?.key ?? resolvedSource.path
-        let result = try await runner.run(
-            try DirectCommandPlan(
-                executable: synctex,
-                arguments: [
-                    "view",
-                    "-i", "\(line):\(column):\(inputPath)",
-                    "-o", binding.pdfURL.path,
-                ],
-                // Recorded relative inputs resolve against the known
-                // source directory, not the PDF's (hidden live) folder.
-                workingDirectory: .explicit(binding.sourceRoot.path)
-            ),
-            projectRoot: binding.projectRoot,
-            timeout: .seconds(15)
-        )
+        let output = try await synctexOutput(
+            binding: binding,
+            arguments: ["view", "-i", "\(line):\(column):\(inputPath)", "-o", binding.pdfURL.path]
+        ) { $0.view(input: inputPath, line: line, column: column, outputLabel: binding.pdfURL.path) }
         try validate(binding)
         let normalized = Self.normalize(
-            String(decoding: result.standardOutput, as: UTF8.self),
+            output,
             queryFields: [
                 "Input": resolvedSource.path,
                 "Line": "\(line)",
@@ -235,23 +233,14 @@ actor SyncTeXRunner {
         page: Int,
         point: SyncTeXCore.PDFPoint
     ) async throws -> SyncTeXQueryCandidate {
-        let synctex = try await resolvedTool()
         try validate(binding)
-        let result = try await runner.run(
-            try DirectCommandPlan(
-                executable: synctex,
-                arguments: [
-                    "edit",
-                    "-o", "\(page):\(point.x):\(point.y):\(binding.pdfURL.path)",
-                ],
-                workingDirectory: .explicit(binding.sourceRoot.path)
-            ),
-            projectRoot: binding.projectRoot,
-            timeout: .seconds(15)
-        )
+        let output = try await synctexOutput(
+            binding: binding,
+            arguments: ["edit", "-o", "\(page):\(point.x):\(point.y):\(binding.pdfURL.path)"]
+        ) { $0.edit(page: page, x: point.x, y: point.y, outputLabel: binding.pdfURL.path) }
         try validate(binding)
         let normalized = Self.normalize(
-            String(decoding: result.standardOutput, as: UTF8.self),
+            output,
             queryFields: [
                 // `synctex edit` reports Column:-1 (whole line); the normalized
                 // format requires a nonnegative column.
@@ -285,6 +274,32 @@ actor SyncTeXRunner {
             outputHash: binding.outputHash,
             coordinateEpsilon: 2
         )
+    }
+
+    /// The stdout of `synctex <arguments>`, answered by `inProcess` from the
+    /// binding's parsed index when there is one.
+    private func synctexOutput(
+        binding: SyncTeXBinding,
+        arguments: [String],
+        inProcess: (SyncTeXIndex) -> String?
+    ) async throws -> String {
+        if let parsed, parsed.pdfURL == binding.pdfURL, parsed.fingerprint == binding.revision.fingerprint,
+           let output = inProcess(parsed.index) {
+            return output
+        }
+        let synctex = try await resolvedTool()
+        let result = try await runner.run(
+            try DirectCommandPlan(
+                executable: synctex,
+                arguments: arguments,
+                // Recorded relative inputs resolve against the known
+                // source directory, not the PDF's (hidden live) folder.
+                workingDirectory: .explicit(binding.sourceRoot.path)
+            ),
+            projectRoot: binding.projectRoot,
+            timeout: .seconds(15)
+        )
+        return String(decoding: result.standardOutput, as: UTF8.self)
     }
 
     /// The `Input:` lines of a decompressed .synctex file, joined by \n —
