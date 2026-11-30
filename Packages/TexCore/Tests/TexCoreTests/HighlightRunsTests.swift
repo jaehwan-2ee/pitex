@@ -180,6 +180,26 @@ final class HighlightRunsTests: XCTestCase {
         }
     }
 
+    /// An unmatched opener early in the text must not make every later
+    /// edit re-lex from it, unless the edit could close it.
+    func testEditsThatCannotCloseAnEarlierOpenerStayLocal() {
+        let filler = String(repeating: "word \\cmd text\n", count: 8_000)
+        for opener in ["$", "$$", "\\(", "\\["] {
+            var text = Array("\(opener) stray\n\(filler)".utf16)
+            var runs = lexed(text, .latex)
+            for (offset, insert) in [(100_000, "x"), (100_010, "x y\n"), (100_020, "\\)"), (100_030, "$")] {
+                let units = Array(insert.utf16)
+                text.insert(contentsOf: units, at: offset)
+                let rebuilt = runs.update(editStart: offset, unchangedTail: text.count - offset - units.count,
+                                          newLength: text.count) { Array(text[$0]) }
+                XCTAssertEqual(runs, lexed(text, .latex), "\(opener) \(insert)")
+                if !insert.contains(where: { "\\$)]".contains($0) }) {
+                    XCTAssertLessThan(rebuilt.count, 4_096, "\(opener) \(insert) re-lexed \(rebuilt)")
+                }
+            }
+        }
+    }
+
     /// An unmatched opener reads to the end of the text, so closing it later
     /// recolors everything after it.
     func testClosingAnUnmatchedOpenerRecolorsTheRest() {

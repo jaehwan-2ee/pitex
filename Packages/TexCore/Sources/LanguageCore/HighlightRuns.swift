@@ -10,8 +10,8 @@ public enum HighlightRole: UInt8, Sendable {
 /// An anchor is a lexing step that follows a step containing a line break.
 /// No step reads past the start of the next one except an unmatched math
 /// opener, which reads to the end of the text. So lexing restarts at the
-/// last anchor before the edit (and not after the first unmatched opener),
-/// and stops at an anchor past the edit where the old lex had an anchor.
+/// last anchor before the edit (and not after the first unmatched opener
+/// when the edit could close it), and stops at an anchor past the edit where the old lex had an anchor.
 /// The lexer's only state, the closers known to be missing, never changes
 /// a token: a failed closer search covers every later search for that
 /// closer. Anchors always start a run, so the runs are the same as a full
@@ -64,7 +64,12 @@ public struct HighlightRuns: Equatable, Sendable {
         var restart = 0
         if editStart > 0, !runs.isEmpty {
             var limit = editStart - 1
-            if let first = openers.first { limit = min(limit, first) }
+            // A pure insertion leaves the old search standing where the new
+            // one leaves the edit, so the unit after it needs no check.
+            let checked = length - unchangedTail == editStart ? editEnd : min(newLength, editEnd + 1)
+            if let first = openers.first, first < limit, Self.mayClose(units(editStart - 1..<checked)) {
+                limit = first
+            }
             var index = runIndex(containing: max(limit, 0))
             while index > 0, !runs[index].isAnchor || runs[index].start > limit { index -= 1 }
             restart = runs[index].start
@@ -103,6 +108,15 @@ public struct HighlightRuns: Equatable, Sendable {
         openers.replaceSubrange(oldOpeners..<keptOpeners, with: lexed.openers)
         length = newLength
         return restart..<(converged ? stop + delta : newLength)
+    }
+
+    /// Whether an edit can match an unmatched opener before it. Closer
+    /// searches step over `\` pairs in step with the lexer, and the old ones
+    /// found no closer after the opener. With no `\` or `$` from the unit
+    /// before the edit through the unit after it, a new search crosses the
+    /// edit one unit at a time and rejoins the old one past it.
+    private static func mayClose(_ units: [UInt16]) -> Bool {
+        units.contains { $0 == 92 || $0 == 36 }
     }
 
     /// Lexes `units`, the text from UTF-16 offset `base` (an anchor), until

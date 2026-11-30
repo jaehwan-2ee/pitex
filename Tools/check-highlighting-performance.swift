@@ -396,7 +396,9 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         // A typing pause in an 8 MB document re-lexes and recolors only what
         // the edit changed. The whole-document pass took 130 ms on an M4.
         let bytes = Array(String(repeating: source, count: 8 * 1_048_576 / source.utf8.count + 1).utf8.prefix(8 * 1_048_576))
-        let large = String(decoding: bytes[...bytes.lastIndex(of: 10)!], as: UTF8.self)
+        // A stray $ up front stays unmatched: edits that cannot close it
+        // must still re-lex only near themselves.
+        let large = "$ stray\n" + String(decoding: bytes[...bytes.lastIndex(of: 10)!], as: UTF8.self)
         let big = EditorMacAdapter()
         big.textView.string = large
         var start = DispatchTime.now().uptimeNanoseconds
