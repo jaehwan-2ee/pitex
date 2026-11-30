@@ -435,6 +435,16 @@ jobs:
           mkdir "$mount/mirror"
           chattr +F "$mount/mirror"
           PITEX_TEST_CASEFOLD_DIR="$mount/mirror" cargo test -p remote-core --test remote_core case_only -- --nocapture
+      - name: Allow unprivileged user namespaces for the WebKit sandbox
+        # WebKitGTK's bubblewrap sandbox needs unprivileged userns; the GitHub
+        # ubuntu-24.04 runner restricts them (apparmor_restrict_unprivileged_
+        # userns=1), so WebKitWebView creation aborts. Enable them for this
+        # job. The sandbox itself stays ON — no WEBKIT_DISABLE_SANDBOX and no
+        # test is skipped.
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sysctl kernel.apparmor_restrict_unprivileged_userns
       - name: SSH over one-shot logins and persistent sessions (private sshd)
         # Windows has no ControlMaster, so it keeps persistent sessions. The
         # live remote suite, the handshake budget and the real GTK save/close
@@ -450,16 +460,6 @@ jobs:
             PITEX_TEST_SSH_SESSION=$transport GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::remote_save_lifecycle_tests::ssh_save_and_close_wait_for_remote_sources -- --ignored --exact --nocapture
             echo "::endgroup::"
           done
-      - name: Allow unprivileged user namespaces for the WebKit sandbox
-        # WebKitGTK's bubblewrap sandbox needs unprivileged userns; the GitHub
-        # ubuntu-24.04 runner restricts them (apparmor_restrict_unprivileged_
-        # userns=1), so WebKitWebView creation aborts. Enable them for this
-        # job. The sandbox itself stays ON — no WEBKIT_DISABLE_SANDBOX and no
-        # test is skipped.
-        run: |
-          sysctl kernel.apparmor_restrict_unprivileged_userns
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sysctl kernel.apparmor_restrict_unprivileged_userns
       - name: Agent update through the real Settings button (Bun and npm)
         timeout-minutes: 10
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib agent_update_tests -- --ignored --nocapture --test-threads=1
