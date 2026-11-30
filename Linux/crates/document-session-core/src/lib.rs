@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use tex_domain::{fnv1a64, NormalizedRelativePath, StableDocumentID};
 
 mod recovery;
+mod text;
 pub use recovery::{Orphans, RecoveredBuffer, RecoveryStore};
+pub use text::DocumentText;
 
 // ---------------------------------------------------------------------------
 // DiskContentHash
@@ -98,11 +100,6 @@ pub fn utf16_to_byte(text: &str, utf16: usize) -> Option<usize> {
     byte_at_weight(text, utf16, utf16_units)
 }
 
-/// Byte offset of char `chars`, clamped to the end.
-pub fn char_to_byte(text: &str, chars: usize) -> usize {
-    byte_at_weight(text, chars, is_lead).unwrap_or(text.len())
-}
-
 impl fmt::Display for DiskContentHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.raw_value)
@@ -169,7 +166,7 @@ pub struct DocumentSnapshot {
     pub document_id: StableDocumentID,
     pub path: NormalizedRelativePath,
     pub revision: u64,
-    pub text: String,
+    pub text: DocumentText,
     /// The revision that last changed `text`; saves and conflict records
     /// bump `revision` only.
     #[serde(rename = "textRevision")]
@@ -184,7 +181,7 @@ pub struct DocumentSnapshot {
 impl DocumentSnapshot {
     /// O(document): hashes `text` on every call.
     pub fn content_hash(&self) -> DiskContentHash {
-        DiskContentHash::hashing(&self.text)
+        self.text.content_hash()
     }
 }
 
@@ -235,25 +232,75 @@ impl std::error::Error for DocumentSessionError {}
 struct SessionInner {
     revision: u64,
     text_revision: u64,
-    text: String,
+    text: DocumentText,
     /// FNV hash of `text`, hashed on demand: an edit clears it, so typing
     /// does not hash the document per keystroke.
     content_hash: Option<DiskContentHash>,
     disk_baseline_hash: DiskContentHash,
-    /// Byte length of the text `disk_baseline_hash` hashes, when known. A
-    /// text of another length is dirty without hashing it.
-    disk_baseline_len: Option<usize>,
+    /// What is known of the text `disk_baseline_hash` hashes.
+    baseline: Baseline,
     conflict: Option<DocumentConflict>,
+}
+
+/// The saved text, so dirtiness is decided without hashing the document.
+enum Baseline {
+    /// `text` is the saved text; `text` and the session text share their
+    /// first `prefix` and last `suffix` bytes. Edits shrink the two and a
+    /// comparison grows `prefix` to the first difference, so a keystroke
+    /// compares only what changed since the last one.
+    Text { text: DocumentText, prefix: usize, suffix: usize },
+    /// The saved text is not known: dirtiness hashes the session text.
+    Unknown,
+}
+
+impl Baseline {
+    fn saved(text: &DocumentText) -> Self {
+        Self::Text { text: text.clone(), prefix: text.len(), suffix: text.len() }
+    }
+
+    /// A saved text with nothing known yet about what it shares.
+    fn unrelated(text: DocumentText) -> Self {
+        Self::Text { text, prefix: 0, suffix: 0 }
+    }
+
+    /// Bytes `start..end` of the session text (`len` bytes long before the
+    /// edit) were just replaced.
+    fn note_edit(&mut self, start: usize, end: usize, len: usize) {
+        if let Self::Text { prefix, suffix, .. } = self {
+            *prefix = (*prefix).min(start);
+            *suffix = (*suffix).min(len - end);
+        }
+    }
 }
 
 impl SessionInner {
     fn content_hash(&mut self) -> DiskContentHash {
-        *self.content_hash.get_or_insert_with(|| DiskContentHash::hashing(&self.text))
+        *self.content_hash.get_or_insert_with(|| self.text.content_hash())
     }
 
     fn is_dirty(&mut self) -> bool {
-        self.disk_baseline_len.is_some_and(|len| len != self.text.len())
-            || self.content_hash() != self.disk_baseline_hash
+        match &mut self.baseline {
+            Baseline::Text { text, prefix, suffix } => {
+                let len = self.text.len();
+                if len != text.len() {
+                    return true;
+                }
+                if *prefix + *suffix >= len {
+                    return false;
+                }
+                match self.text.first_difference(text, *prefix, len - *suffix) {
+                    Some(at) => {
+                        *prefix = at;
+                        true
+                    }
+                    None => {
+                        *prefix = len;
+                        false
+                    }
+                }
+            }
+            Baseline::Unknown => self.content_hash() != self.disk_baseline_hash,
+        }
     }
 }
 
@@ -279,14 +326,18 @@ impl DocumentSession {
             inner: Arc::new(Mutex::new({
                 let content_hash = DiskContentHash::hashing(&initial_text);
                 let disk_baseline_hash = disk_baseline_hash.unwrap_or(content_hash);
+                let text = DocumentText::new(initial_text);
                 SessionInner {
                     revision: 0,
                     text_revision: 0,
-                    disk_baseline_len: (disk_baseline_hash == content_hash)
-                        .then_some(initial_text.len()),
+                    baseline: if disk_baseline_hash == content_hash {
+                        Baseline::saved(&text)
+                    } else {
+                        Baseline::Unknown
+                    },
                     content_hash: Some(content_hash),
                     disk_baseline_hash,
-                    text: initial_text,
+                    text,
                     conflict: None,
                 }
             })),
@@ -376,7 +427,7 @@ impl DocumentSession {
             return Err(DocumentSessionError::RevisionExhausted);
         }
         inner.disk_baseline_hash = written.hash;
-        inner.disk_baseline_len = Some(written.text.len());
+        inner.baseline = Baseline::unrelated(DocumentText::from(written.text.as_str()));
         inner.conflict = None;
         inner.revision += 1;
         Ok(self.make_snapshot(&mut inner))
@@ -406,16 +457,22 @@ impl DocumentSession {
         );
         match mutation {
             DocumentMutation::ReplaceText(replacement) => {
-                inner.text = replacement;
+                let len = inner.text.len();
+                inner.baseline.note_edit(0, len, len);
+                inner.text = DocumentText::new(replacement);
                 inner.content_hash = None;
             }
             DocumentMutation::ReplaceRange { utf16_offset, utf16_length, text } => {
-                let start = utf16_to_byte(&inner.text, utf16_offset)
+                let start = inner.text.utf16_to_char(utf16_offset)
                     .ok_or(DocumentSessionError::InvalidRange)?;
-                let end = utf16_to_byte(&inner.text[start..], utf16_length)
-                    .ok_or(DocumentSessionError::InvalidRange)?
-                    + start;
-                inner.text.replace_range(start..end, &text);
+                let end = utf16_offset
+                    .checked_add(utf16_length)
+                    .and_then(|end| inner.text.utf16_to_char(end))
+                    .ok_or(DocumentSessionError::InvalidRange)?;
+                let len = inner.text.len();
+                let (start_byte, end_byte) = (inner.text.char_to_byte(start), inner.text.char_to_byte(end));
+                inner.baseline.note_edit(start_byte, end_byte, len);
+                inner.text = inner.text.replacing_chars(start, end, &text);
                 inner.content_hash = None;
             }
             DocumentMutation::RecordExternalChange { observed_disk_hash } => {
@@ -443,7 +500,7 @@ impl DocumentSession {
                     });
                 }
                 inner.disk_baseline_hash = written_disk_hash;
-                inner.disk_baseline_len = Some(inner.text.len());
+                inner.baseline = Baseline::saved(&inner.text);
                 inner.conflict = None;
             }
             DocumentMutation::ResolveConflict {
@@ -451,8 +508,19 @@ impl DocumentSession {
                 disk_baseline_hash,
             } => {
                 let content_hash = DiskContentHash::hashing(&text);
-                inner.disk_baseline_len =
-                    (content_hash == disk_baseline_hash).then_some(text.len());
+                let text = DocumentText::new(text);
+                inner.baseline = if content_hash == disk_baseline_hash {
+                    Baseline::saved(&text)
+                } else if disk_baseline_hash == inner.disk_baseline_hash {
+                    // The disk still holds the saved text we know (a
+                    // restored recovery copy, Keep Mine).
+                    match std::mem::replace(&mut inner.baseline, Baseline::Unknown) {
+                        Baseline::Text { text, .. } => Baseline::unrelated(text),
+                        Baseline::Unknown => Baseline::Unknown,
+                    }
+                } else {
+                    Baseline::Unknown
+                };
                 inner.content_hash = Some(content_hash);
                 inner.text = text;
                 inner.disk_baseline_hash = disk_baseline_hash;

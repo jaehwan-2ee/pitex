@@ -2891,12 +2891,12 @@ impl WorkspaceModel {
         if let Some(root) = &self.project_url {
             for snapshot in self.registered_sessions.iter().map(|s| s.snapshot()) {
                 if snapshot.save_state != DocumentSaveState::Clean {
-                    open_texts.insert(standardize(root.join(snapshot.path.raw_value())), snapshot.text);
+                    open_texts.insert(standardize(root.join(snapshot.path.raw_value())), snapshot.text.into());
                 }
             }
         }
         if let (Some(url), Some(snapshot)) = (&self.active_document_url, &self.document_snapshot) {
-            open_texts.insert(standardize(url.clone()), snapshot.text.clone());
+            open_texts.insert(standardize(url.clone()), snapshot.text.to_string());
         }
         self.project_resolver.reuse_unchanged(open_texts);
         // One dependency walk feeds both the index and the bibliography.
@@ -3157,7 +3157,7 @@ impl WorkspaceModel {
                     active_key,
                     self.document_snapshot
                         .as_ref()
-                        .map(|s| s.text.clone())
+                        .map(|s| s.text.to_string())
                         .unwrap_or_else(|| read_text_capped(url).unwrap_or_default()),
                 )
             } else {
@@ -3360,8 +3360,8 @@ impl WorkspaceModel {
         let active = self.is_active_document(url);
         self.open_session_snapshot(url)
             .filter(|s| active || s.save_state != DocumentSaveState::Clean)
-            .map(|s| s.text)
-            .or_else(|| active.then(|| self.document_snapshot.as_ref().map(|s| s.text.clone())).flatten())
+            .map(|s| s.text.into())
+            .or_else(|| active.then(|| self.document_snapshot.as_ref().map(|s| s.text.to_string())).flatten())
     }
 
     /// What a project search reads, gathered on the main thread: every
@@ -4399,7 +4399,7 @@ impl WorkspaceModel {
     pub fn refresh_build_target(&mut self) {
         let resolution = Self::resolve_build_target(
             self.active_document_url.as_deref(),
-            self.document_snapshot.as_ref().map(|s| s.text.clone()),
+            self.document_snapshot.as_ref().map(|s| s.text.to_string()),
             &self.project_files,
             self.automatic_build_target.as_deref(),
             self.project_url.as_deref(),
@@ -4774,7 +4774,7 @@ impl WorkspaceModel {
                 (
                     root.join(snap.path.raw_value()),
                     snap.content_hash().raw_value,
-                    snap.text,
+                    snap.text.into(),
                     snap.save_state != DocumentSaveState::Clean,
                 )
             })
@@ -5591,7 +5591,7 @@ impl WorkspaceModel {
             .document_snapshot
             .as_ref()
             .map(|s| s.path.raw_value().to_string());
-        context.active_text = self.document_snapshot.as_ref().map(|s| s.text.clone());
+        context.active_text = self.document_snapshot.as_ref().map(|s| s.text.to_string());
         if let Some(text) = self.document_snapshot.as_ref().map(|s| &s.text) {
             let (loc, len) = self.editor_selection;
             if len > 0 && loc + len <= utf16_len(&text) {

@@ -39,7 +39,7 @@ fn native_edits_highlighting_and_pdf_worker() {
             let mut units: Vec<_> = state.text.encode_utf16().collect();
             let range = mutation.range.location..mutation.range.location + mutation.range.length;
             units.splice(range, mutation.replacement.encode_utf16());
-            state.text = String::from_utf16(&units).unwrap();
+            state.text = String::from_utf16(&units).unwrap().into();
             state.revision += 1;
             recorded.borrow_mut().push(mutation.clone());
             DocumentMutationResult::Applied(state.clone())
@@ -100,7 +100,7 @@ fn native_edits_highlighting_and_pdf_worker() {
     buffer.place_cursor(&buffer.end_iter());
     assert_eq!(adapter.selected_range().location as usize, snapshot.borrow().text.encode_utf16().count());
     let mut external = snapshot.borrow().clone();
-    external.text.push_str(" more");
+    external.text = format!("{} more", external.text).into();
     external.revision += 1;
     adapter.apply(external.clone());
     assert_eq!(adapter.text(), external.text, "apply() diffed against the visible text only");

@@ -27,7 +27,7 @@ fn keys(arguments: &[&str]) {
 #[ignore = "requires a real ibus-hangul session and GTK display"]
 fn caps_switch_preserves_native_input_and_document_sync() {
     gtk4::init().unwrap();
-    let state = Rc::new(RefCell::new(DocumentSnapshot { revision: 0, text: String::new() }));
+    let state = Rc::new(RefCell::new(DocumentSnapshot { revision: 0, text: String::new().into() }));
     let (read, write) = (state.clone(), state.clone());
     let adapter = Rc::new(GtkEditorAdapter::make(Rc::new(FnSessionClient::new(
         move || read.borrow().clone(),
@@ -37,7 +37,7 @@ fn caps_switch_preserves_native_input_and_document_sync() {
             let mut units: Vec<_> = snapshot.text.encode_utf16().collect();
             units.splice(mutation.range.location..mutation.range.location + mutation.range.length,
                 mutation.replacement.encode_utf16());
-            snapshot.text = String::from_utf16(&units).unwrap();
+            snapshot.text = String::from_utf16(&units).unwrap().into();
             snapshot.revision += 1;
             DocumentMutationResult::Applied(snapshot.clone())
         },

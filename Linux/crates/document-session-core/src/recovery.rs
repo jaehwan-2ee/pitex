@@ -36,7 +36,7 @@ impl RecoveredBuffer {
             root: root.to_path_buf(),
             path: snapshot.path.raw_value().to_string(),
             disk_baseline_hash: snapshot.disk_baseline_hash,
-            text: snapshot.text.clone(),
+            text: snapshot.text.to_string(),
             file: PathBuf::new(),
             modified: None,
         })

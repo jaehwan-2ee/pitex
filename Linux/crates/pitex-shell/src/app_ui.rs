@@ -1089,7 +1089,7 @@ impl AppState {
             .registered_sessions
             .iter()
             .find(|session| session.path() == &relative)
-            .map(|session| session.snapshot().text)
+            .map(|session| session.snapshot().text.into())
     }
 
     /// Push settings, theme, font, build command and main file to the
@@ -1905,6 +1905,7 @@ impl AppState {
             self.begin_remote_save(self.remote_save_action());
             return;
         }
+        self.publish_session_snapshot();
         self.model.save();
         self.refresh_after_document_change();
     }
@@ -1919,6 +1920,15 @@ impl AppState {
         }
         self.refresh_after_document_change();
         self.refresh_git();
+    }
+
+    /// Adapter mutations commit into the session synchronously, but the idle
+    /// that publishes its snapshot can wait behind GTK's layout of a large
+    /// file: a save takes the session's newest snapshot itself.
+    fn publish_session_snapshot(&mut self) {
+        if let Some(session) = &self.active_session {
+            self.model.document_snapshot = Some(session.snapshot());
+        }
     }
 
     /// Save, Save All and Save As build only after committing a TeX input.
@@ -1936,6 +1946,7 @@ impl AppState {
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
         compat::save_file(Some(window.upcast_ref()), "Save As", name.as_deref(), |path| {
             with_app_state_mut(move |st| {
+                st.publish_session_snapshot();
                 let save_remote = st.model.remote.is_some()
                     && st.model.project_url.as_ref().is_some_and(|root| path.starts_with(root));
                 if let Some(tx) = st.tx.clone() {
@@ -3964,11 +3975,7 @@ impl AppState {
         if already_saving {
             return;
         }
-        // Adapter mutations commit into the session synchronously; copy its
-        // newest snapshot without re-arming background work during close.
-        if let Some(session) = &self.active_session {
-            self.model.document_snapshot = Some(session.snapshot());
-        }
+        self.publish_session_snapshot();
         let requests = self.model.note_source_edit(&self.store);
         self.model.dispatch_live_requests(requests, &self.store, self.language);
         if let Err(error) = self.model.save_remote_sources() {
@@ -10199,6 +10206,10 @@ mod ubuntu_preview_tests;
 mod parity_shots;
 
 #[cfg(test)]
+#[path = "../tests/support/typing_cost.rs"]
+mod typing_cost_tests;
+
+#[cfg(test)]
 mod image_picture_tests {
     use super::*;
 
@@ -10627,7 +10638,7 @@ mod symbol_insert_tests {
     }
 
     fn snapshot_text(state: &Rc<RefCell<AppState>>) -> String {
-        state.borrow().model.document_snapshot.as_ref().unwrap().text.clone()
+        state.borrow().model.document_snapshot.as_ref().unwrap().text.to_string()
     }
 
     /// GTK binds to the first thread that initialises it, so the cases run
@@ -11448,7 +11459,7 @@ mod recovery_tests {
     fn session_text(state: &Rc<RefCell<AppState>>, name: &str) -> Option<(String, DocumentSaveState)> {
         state.borrow().model.registered_sessions.iter()
             .find(|session| session.path().raw_value() == name)
-            .map(|session| { let s = session.snapshot(); (s.text, s.save_state) })
+            .map(|session| { let s = session.snapshot(); (s.text.into(), s.save_state) })
     }
 
     /// A window killed with unsaved edits in two files; the next launch
