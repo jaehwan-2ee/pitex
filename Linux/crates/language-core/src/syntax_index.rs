@@ -14,7 +14,8 @@
 //! offsets relative to their start, so an edit rewrites a few chunks and
 //! moves the starts of the rest.
 //! shortcut: text without line breaks is one chunk, so every update
-//! re-lexes all of it; split long lines if such files matter.
+//! re-lexes all of it; split long lines if such files matter. Likewise an
+//! edit that could close an unmatched opener re-lexes from that opener.
 
 use crate::{DeterministicTeXLexer, LanguageToken, LanguageTokenKind, ProseEvent, ProseScanner, ProseState, SourceRange, TeXDialect};
 use std::ops::Range;
@@ -268,10 +269,18 @@ impl SyntaxIndex {
         // The token holding the byte before the edit is lexed again.
         let mut limit = edit_start.saturating_sub(1);
         if edit_start > 0 {
-            // A pure insertion leaves the old search standing where the new
-            // one leaves the edit, so the byte after it needs no check.
-            let checked = if old_len - unchanged_tail == edit_start { edit_end } else { (edit_end + 1).min(new_len) };
-            let may_close = text.as_bytes()[edit_start - 1..checked].iter().any(|b| *b == b'\\' || *b == b'$');
+            // The old searches found no closer after the first unmatched
+            // opener. A new one can find a closer only in the edit, or where
+            // it shifts which backslashes pair up: the byte before it and the
+            // backslashes right after it, plus the byte they escape.
+            let bytes = text.as_bytes();
+            let mut checked = edit_end;
+            while checked < new_len && bytes[checked] == b'\\' {
+                checked += 1;
+            }
+            let reach = &bytes[edit_start - 1..(checked + 1).min(new_len)];
+            let has = |byte: u8| reach.contains(&byte);
+            let may_close = has(b'$') || has(b'\\') && (has(b')') || has(b']'));
             if let Some(first) = self.first(|chunk| &chunk.openers) {
                 if first < limit && may_close {
                     limit = first;

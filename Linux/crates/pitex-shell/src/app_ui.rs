@@ -1141,8 +1141,11 @@ impl AppState {
         let newest = self.active_session.as_ref().map(|session| session.snapshot());
         let Some(snapshot) = newest.as_ref().or(self.model.document_snapshot.as_ref()) else { return };
         // The editor paints only the revision it holds; the index must not
-        // move past it while its painter is in use.
-        if editor.committed_revision() != snapshot.revision {
+        // move past it while its painter is in use. A save moves the
+        // session's revision ahead of the editor's with the same text.
+        let revision = editor.committed_revision();
+        if revision != snapshot.revision && editor.committed_text() != snapshot.text {
+            self.apply_tag_colors();
             return;
         }
         let dialect = dialect_for(self.model.active_document_url.as_deref());
@@ -1152,7 +1155,7 @@ impl AppState {
             self.highlight.replace(None);
             if let Some(fold) = &self.fold { fold.recompute_with_tokens(&snapshot.text, &[]); }
             let painter = Rc::new(crate::highlight::Highlighter { index: None, spell: None });
-            editor.apply_highlight(snapshot.revision, painter, None);
+            editor.apply_highlight(revision, painter, None);
             self.apply_tag_colors();
             return;
         }
@@ -1167,7 +1170,7 @@ impl AppState {
                 _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
             }
         }
-        editor.apply_highlight(snapshot.revision, current.painter(), update.map(|update| update.changed));
+        editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
         drop(highlight);
         self.apply_tag_colors();
     }
@@ -11705,7 +11708,3 @@ mod project_search_tests {
         assert!(status.contains("3000") && status.contains("2000"), "{status}");
     }
 }
-
-#[cfg(test)]
-#[path = "/home/comet/.cache/orca-host/tmp/claude-1000/-home-comet-orca-workspaces-pitex-p122-gtk/f6afea20-1683-43a7-95aa-0b84fe4cfd65/scratchpad/hl_bench.rs"]
-mod hl_bench;

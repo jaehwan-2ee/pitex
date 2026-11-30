@@ -678,6 +678,11 @@ impl GtkEditorAdapter {
         self.shared.committed.borrow().revision
     }
 
+    /// The text of that revision.
+    pub fn committed_text(&self) -> DocumentText {
+        self.shared.committed.borrow().text.clone()
+    }
+
     /// Applies syntax decorations as buffer `TextTag`s keyed by token kind
     /// to the lines the views show (see `apply_highlight`).
     pub fn apply_decorations(&self, snapshot: EditorDecorationSnapshot) {

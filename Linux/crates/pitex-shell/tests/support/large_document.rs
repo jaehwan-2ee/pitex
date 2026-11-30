@@ -39,7 +39,6 @@ fn visible_tokens_tagged(view: &impl IsA<gtk4::TextView>, text: &str, tokens: &[
     let first = top.offset() as usize;
     let byte = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b);
     let (first_byte, last_byte) = (byte(first), byte(bottom.offset() as usize));
-    let table = buffer.tag_table();
     let mut checked = 0;
     for token in tokens.iter().filter(|t| (first_byte..last_byte).contains(&(t.range.utf8_offset as usize))) {
         let offset = (first + text[first_byte..token.range.utf8_offset as usize].chars().count()) as i32;

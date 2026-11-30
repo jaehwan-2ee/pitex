@@ -131,7 +131,7 @@ fn incremental_highlight_matches_a_full_one_under_random_edits() {
         let (first, last) = shown(&view);
         // Mostly where the user looks, sometimes anywhere.
         let at = if rng.next(3) > 0 { first + rng.next((last - first).max(1) as usize) as i32 } else { rng.next(chars as usize) as i32 };
-        let what = match rng.next(10) {
+        let what = match rng.next(11) {
             0..=4 => {
                 let piece = pieces[rng.next(pieces.len())];
                 buffer.begin_user_action();
@@ -160,6 +160,26 @@ fn incremental_highlight_matches_a_full_one_under_random_edits() {
                 editor.undo();
                 "undo".to_string()
             }
+            9 if rng.next(2) == 0 => {
+                // A save lands before the pause: the session's revision moves
+                // ahead of the editor's with the same text.
+                buffer.insert(&mut buffer.iter_at_offset(at), "wrold ");
+                let session = state.borrow().active_session.clone().unwrap();
+                let saved = session.snapshot();
+                session.apply(DocumentMutation::CommitSave { written_disk_hash: saved.content_hash() }, saved.revision).unwrap();
+                format!("insert then save at {at}")
+            }
+            9 => {
+                let fold = state.borrow().fold.clone().unwrap();
+                let regions = fold.regions();
+                if regions.is_empty() {
+                    "no fold".to_string()
+                } else {
+                    let line = regions[rng.next(regions.len())].header_line;
+                    fold.toggle(line);
+                    format!("toggle fold at line {line}")
+                }
+            }
             _ => {
                 let line = rng.next(buffer.line_count() as usize) as i32;
                 crate::app_ui::large_document_tests::scroll_to_line(&view, line);
@@ -183,9 +203,51 @@ fn incremental_highlight_matches_a_full_one_under_random_edits() {
         check(&view, &text, &tokens, misspelled.as_deref(), &label);
         check(&minimap, &text, &tokens, misspelled.as_deref(), &format!("{label}, minimap"));
         let regions = state.borrow().fold.as_ref().unwrap().regions();
-        let expected = find_regions_with_tokens(&text, &compute_line_starts(&text), &tokens);
+        let mut expected = find_regions_with_tokens(&text, &compute_line_starts(&text), &tokens);
+        // Folded state is the user's; it carries over by signature.
+        let folded: Vec<String> = regions.iter().filter(|r| r.folded).map(|r| r.signature.clone()).collect();
+        for region in expected.iter_mut() {
+            region.folded = folded.contains(&region.signature);
+        }
         assert_eq!(regions, expected, "{label}: folds");
+        let hidden = buffer.tag_table().lookup("pitex.fold.hidden").unwrap();
+        for region in regions.iter().filter(|r| r.folded) {
+            for line in region.hidden_line_range.0..=region.hidden_line_range.1.min(buffer.line_count() as usize - 1) {
+                let start = buffer.iter_at_line(line as i32).unwrap();
+                if !start.ends_line() {
+                    assert!(start.has_tag(&hidden), "{label}: folded line {line} is shown");
+                }
+            }
+        }
     }
+
+    // Text that arrives inside a folded region stays hidden: GTK extends
+    // the collapse tag to text inserted inside it, and an insertion at its
+    // start touches the header line, which rebuilds the folds.
+    let fold = state.borrow().fold.clone().unwrap();
+    // At the start of a region's first hidden line, where GTK does not
+    // extend the collapse tag to inserted text; plain text, so the folds
+    // stay as they are.
+    let plain = |line: usize| {
+        let start = buffer.iter_at_line(line as i32).unwrap();
+        let mut end = start;
+        end.forward_to_line_end();
+        let text = buffer.text(&start, &end, true);
+        !text.is_empty() && !text.contains('\\') && !text.contains('%')
+    };
+    let (region, line) = fold.regions().into_iter()
+        .find_map(|r| plain(r.hidden_line_range.0).then_some((r.hidden_line_range.0, r)).map(|(l, r)| (r, l)))
+        .unwrap();
+    if !region.folded {
+        fold.toggle(region.header_line);
+    }
+    let at = buffer.iter_at_line(line as i32).unwrap().offset();
+    buffer.insert(&mut buffer.iter_at_offset(at), "hidden words ");
+    pump(Duration::from_millis(50));
+    state.borrow().rehighlight();
+    pump(Duration::from_millis(300));
+    let hidden = buffer.tag_table().lookup("pitex.fold.hidden").unwrap();
+    assert!(buffer.iter_at_offset(at + 3).has_tag(&hidden), "text typed into a folded region shows");
     window.close();
     STATE.with(|s| s.borrow_mut().take());
 }

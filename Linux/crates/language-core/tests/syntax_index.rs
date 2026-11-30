@@ -124,3 +124,20 @@ fn random_edits_match_a_fresh_lex_on_a_real_document() {
     }
     edit_randomly(99, large[..cut].to_string(), 120, 40);
 }
+
+#[test]
+fn an_unmatched_opener_far_before_is_relexed_only_when_the_edit_could_close_it() {
+    let body = "Text with \\emph{words} and $x$.\n".repeat(6_000);
+    let mut text = format!("\\verb|\\(| shows an opener.\n{body}");
+    let mut index = SyntaxIndex::new(&text, TeXDialect::Latex);
+    let mut rng = Rng(7);
+    for (k, (inserted, relexes_from_the_opener)) in [("\\emph", false), ("(a)", false), ("\\)", true), ("$", true)].into_iter().enumerate() {
+        let before = text.clone();
+        // At a line start, away from the `$` and braces around it.
+        let at = text[..text.len() - 300 * (k + 1)].rfind('\n').unwrap() + 1;
+        text.insert_str(at, inserted);
+        let update = index.update(&before, &text, at, text.len() - at - inserted.len());
+        assert_eq!(update.range.start < 1_000, relexes_from_the_opener, "{inserted:?}: rebuilt {:?}", update.range);
+        check(&index, &text, &mut rng, inserted);
+    }
+}
