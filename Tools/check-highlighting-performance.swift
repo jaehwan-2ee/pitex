@@ -241,8 +241,11 @@ let host = #"""
 import AppKit
 @MainActor final class EditorMacAdapter {
     let textView = NSTextView()
-    var onTextDidChange: (() -> Void)?
+    var onTextDidChange: (() -> Void)? // set by the v1.4.2 baseline only
     var spellingAllowed: (@MainActor (NSRange) -> Bool)?
+    static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
+        EditorText.clampedCharacterRange(start: start, end: end, limit: limit)
+    }
 }
 enum AppearanceColorRole { case bodyText, commands, comments, braces, environments, math, lineNumbers }
 @MainActor final class AppearanceSettings {
@@ -262,6 +265,7 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
 @main struct HighlightCheck {
     @MainActor static func main() throws {
         _ = NSApplication.shared
+        setvbuf(stdout, nil, _IOLBF, 0) // keep the timings when a check traps
         let source = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
         let before = EditorMacAdapter(), after = EditorMacAdapter()
         before.textView.string = source
@@ -270,14 +274,26 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
             editor.textView.textStorage!.addAttribute(.backgroundColor, value: NSColor.yellow, range: NSRange(location: 0, length: 10))
         }
         let old = BaselineSyntaxHighlighter(), new = SyntaxHighlighter()
+        // What the debounced typing-pause task runs.
+        func settle(_ highlighter: SyntaxHighlighter) { highlighter.highlightChanges() }
         old.attach(to: before, fileExtension: "tex")
         new.attach(to: after, fileExtension: "tex")
-        func checkColors() {
-            precondition(before.textView.string == after.textView.string)
-            let a = before.textView.textStorage!, b = after.textView.textStorage!
+        settle(new)
+        func checkColors() { checkColors(before.textView, after.textView) }
+        func checkColors(_ first: NSTextView, _ second: NSTextView) {
+            precondition(first.string == second.string)
+            let a = first.textStorage!, b = second.textStorage!
+            // Only colors: font fallback attributes depend on which ranges
+            // TextKit happened to fix together, and the highlighter never
+            // writes fonts. The background color stands for attributes the
+            // highlighter must preserve.
+            let keys: [NSAttributedString.Key] = [.foregroundColor, .backgroundColor]
             a.enumerateAttributes(in: NSRange(location: 0, length: a.length)) { attrs, range, _ in
                 b.enumerateAttributes(in: range) { other, _, _ in
-                    precondition(NSDictionary(dictionary: attrs).isEqual(to: other), "Changed attributes at \(range)")
+                    for key in keys where !((attrs[key] as? NSColor) == (other[key] as? NSColor)) {
+                        print("FAIL \(key.rawValue) differs at \(range): \(attrs[key] ?? "none") vs \(other[key] ?? "none")")
+                        exit(1)
+                    }
                 }
             }
         }
@@ -297,7 +313,7 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         }
         let optimized = median {
             after.textView.textStorage!.replaceCharacters(in: NSRange(location: 0, length: 0), with: "x")
-            new.highlightNow()
+            new.highlightChanges()
         }
         checkColors()
         print("{\"operation\":\"macOS highlighting after one-character edits\",\"before_ms\":\(baseline),\"after_ms\":\(optimized),\"speedup\":\(baseline / optimized)}")
@@ -306,14 +322,14 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         // hosted macOS runner, so no ratio gate separates the two everywhere.
         before.textView.textStorage!.replaceCharacters(in: NSRange(location: 5, length: 0), with: "한글 👩🏽‍💻 ")
         after.textView.textStorage!.replaceCharacters(in: NSRange(location: 5, length: 0), with: "한글 👩🏽‍💻 ")
-        old.highlightNow(); new.highlightNow(); checkColors()
+        old.highlightNow(); settle(new); checkColors()
         // Old colors must disappear when a command becomes plain text; new
         // math/comment/BibTeX colors and Unicode offsets must still match.
         for (text, ext) in [("한글 e\u{301} 👩🏽‍💻 \\section{Title} $x$ % note\n", "tex"),
                             ("plain words after deleting the commands\n", "tex"),
                             ("@article{한글, title={👩🏽‍💻 e\u{301}}, year={2026}}", "bib")] {
             before.textView.string = text; after.textView.string = text
-            old.attach(to: before, fileExtension: ext); new.attach(to: after, fileExtension: ext)
+            old.attach(to: before, fileExtension: ext); new.attach(to: after, fileExtension: ext); settle(new)
             checkColors()
         }
         // Markdown is not tokenized, but text loaded with another color must
@@ -323,6 +339,7 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         after.textView.textStorage!.addAttribute(.foregroundColor, value: NSColor.white,
             range: NSRange(location: 0, length: after.textView.textStorage!.length))
         new.attach(to: after, fileExtension: "md")
+        settle(new)
         func requireBodyColor(_ label: String) {
             let storage = after.textView.textStorage!
             let body = AppearanceSettings.shared.color(for: .bodyText)
@@ -332,7 +349,7 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         }
         requireBodyColor("loaded")
         after.textView.textStorage!.replaceCharacters(in: NSRange(location: 2, length: 0), with: "\\cmd ")
-        new.highlightNow()
+        settle(new)
         requireBodyColor("edited")
         // Seeded random edits: identical inserts/deletes/replaces on both
         // views, rehighlighting after each batch, attribute state compared
@@ -358,7 +375,7 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
                     before.textView.textStorage!.replaceCharacters(in: NSRange(location: location, length: removed), with: insert)
                     after.textView.textStorage!.replaceCharacters(in: NSRange(location: location, length: removed), with: insert)
                 }
-                old.highlightNow(); new.highlightNow()
+                old.highlightNow(); settle(new)
                 checkColors()
             }
         }
@@ -369,15 +386,60 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         // the 2 MB fixture already covers timing and whole-document colors.
         let excerpt = String(source.prefix(60_000))
         before.textView.string = excerpt; after.textView.string = excerpt
-        old.attach(to: before, fileExtension: "tex"); new.attach(to: after, fileExtension: "tex")
+        old.attach(to: before, fileExtension: "tex"); new.attach(to: after, fileExtension: "tex"); settle(new)
         checkColors()
-        randomEdits(220, ["x", "한", "👩🏽‍💻", "e\u{301}", "\\cmd", "{", "}", "$", "% note\n", "\n", "\\section{T}\n"])
+        randomEdits(220, ["x", "한", "👩🏽‍💻", "e\u{301}", "\\cmd", "{", "}", "$", "% note\n", "\n", "\\section{T}\n",
+                          "\\(", "\\)", "\r", "\\begin{x}"])
         // Shorter run in the BibTeX dialect on a BibTeX-ish document.
         let bib = String(repeating: "@article{한글, title={👩🏽‍💻 e\u{301}}, year={2026}}\n", count: 300)
         before.textView.string = bib; after.textView.string = bib
-        old.attach(to: before, fileExtension: "bib"); new.attach(to: after, fileExtension: "bib")
+        old.attach(to: before, fileExtension: "bib"); new.attach(to: after, fileExtension: "bib"); settle(new)
         checkColors()
         randomEdits(60, ["@book{k,", "title={", "}", ",\n", "x", "한", "👩🏽‍💻", "\n"])
+        // A typing pause in an 8 MB document (highlighting, the fold pass
+        // and the spell checker's prose test) touches only what the edit
+        // changed. Before, it took about 130 + 250 + 200 ms on an M4.
+        let bytes = Array(String(repeating: source, count: 8 * 1_048_576 / source.utf8.count + 1).utf8.prefix(8 * 1_048_576))
+        // A stray $ up front stays unmatched: edits that cannot close it
+        // must still re-lex only near themselves.
+        let large = "$ stray\n" + String(decoding: bytes[...bytes.lastIndex(of: 10)!], as: UTF8.self)
+        let big = EditorMacAdapter()
+        // Laid out like the app's editor: TextKit 1, in a scroll view.
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        big.textView.frame = scroll.bounds
+        big.textView.isVerticallyResizable = true
+        big.textView.textContainer!.widthTracksTextView = true
+        big.textView.layoutManager!.allowsNonContiguousLayout = false
+        scroll.documentView = big.textView
+        big.textView.string = large
+        var start = DispatchTime.now().uptimeNanoseconds
+        new.attach(to: big, fileExtension: "tex")
+        let fold = FoldEngine()
+        fold.attach(to: big.textView)
+        _ = EditorAnalysis.shared(for: big.textView.textStorage!).isProse(NSRange(location: 0, length: 1))
+        let attachMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        var pauses: [Double] = [], parts: [[Double]] = []
+        var location = (large as NSString).length / 2
+        for edit in ["x", "$", "\\(", "%", "\n", "}", "y"] {
+            big.textView.textStorage!.replaceCharacters(in: NSRange(location: location, length: 0), with: edit)
+            var part: [Double] = []
+            func lap() { let now = DispatchTime.now().uptimeNanoseconds; part.append(Double(now - start) / 1_000_000); start = now }
+            start = DispatchTime.now().uptimeNanoseconds
+            new.highlightChanges(); lap()
+            fold.recompute(); lap()
+            _ = EditorAnalysis.shared(for: big.textView.textStorage!).isProse(NSRange(location: location, length: 1)); lap()
+            parts.append(part)
+            pauses.append(part.reduce(0, +))
+            location += (edit as NSString).length + 997
+        }
+        let pause = pauses.sorted()[pauses.count / 2]
+        // Same colors as a fresh full highlight of the edited text.
+        let fresh = EditorMacAdapter(), full = SyntaxHighlighter()
+        fresh.textView.string = big.textView.string
+        full.attach(to: fresh, fileExtension: "tex")
+        checkColors(fresh.textView, big.textView)
+        print("{\"operation\":\"macOS highlighting at 8 MB\",\"bytes\":\(large.utf8.count),\"attach_ms\":\(attachMs),\"pause_ms\":\(pause),\"pauses_ms\":\(pauses),\"highlight_fold_prose_ms\":\(parts)}")
+        precondition(pause < 16, "a typing pause at 8 MB took \(pause) ms; the budget is 16 ms")
         print("PASS native TextKit: identical colors, Unicode offsets, preserved attributes and edit/rebind behavior")
     }
 }
@@ -388,19 +450,21 @@ do {
     let corePath = "Packages/TexCore/Sources/LanguageCore/LanguageCore.swift"
     // SyntaxHighlighting limits spelling to ProseText ranges.
     let core = try read(corePath) + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/ProseText.swift")) + "\n"
+        + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSyntaxIndex.swift")) + "\n"
     let oldCore = try read("Fixtures/baselines/v1.4.2/\(corePath).txt")
     let oldLexer = try slice(oldCore, from: "public enum DeterministicTeXLexer", to: "public enum OutlineKind")
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     let path = "Mac/Sources/Features/SyntaxHighlighting.swift"
     let current = try read(path)
     let editorText = stripImports(try read("Packages/TexApp/Sources/EditorMacAdapter/EditorText.swift"))
+    let folding = try slice(read("Mac/Sources/Features/EditorFolding.swift"), from: "struct FoldRegion", to: "/// Paints the reference editor")
     let prior = try read("Fixtures/baselines/v1.4.2/\(path).txt")
         .replacingOccurrences(of: "SyntaxHighlighter", with: "BaselineSyntaxHighlighter")
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     try temporary("pitex-highlighting-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")
-        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + host, to: source)
+        try write(core + oldLexer + stripImports(current) + stripImports(prior) + editorText + "\n" + folding + host, to: source)
         try run(["swiftc", "-swift-version", "6", "-O", "-parse-as-library", source.path, "-o", executable.path])
         try run([executable.path, repoPath + "/Fixtures/projects/large/main.tex"], timeout: 120)
     }

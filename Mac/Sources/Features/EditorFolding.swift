@@ -9,10 +9,12 @@ import LanguageCore
 struct FoldRegion {
     let headerLine: Int
     let hiddenLineRange: ClosedRange<Int>
-    /// Stable-ish identity carried across edits: env/section name + the
-    /// header line's trimmed content, so reopening the same header restores
-    /// the fold even when offsets shift.
-    let signature: String
+    /// `begin:<environment>` or `section:<command>`.
+    let command: String
+    /// Stable-ish identity carried across edits: `command|` + the header
+    /// line's trimmed content, so reopening the same header restores the
+    /// fold even when offsets shift. Filled in only for folded regions.
+    var signature = ""
     var folded = false
 }
 
@@ -95,22 +97,35 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
 
     // MARK: - Region discovery
 
-    /// Re-scans the document for foldable regions. Folded state is carried
-    /// over by signature so unrelated edits do not reopen folded regions.
+    /// Re-reads the foldable regions from the shared lex. Folded state is
+    /// carried over by signature so unrelated edits do not reopen folded
+    /// regions.
     func recompute() {
-        guard isEnabled, let textView else { return }
-        let text = textView.string as NSString
-        let analysis = textView.textStorage.map { EditorAnalysis.shared(for: $0) }
-        lineStarts = analysis?.lineStarts ?? Self.computeLineStarts(text)
+        guard isEnabled, let textView, let storage = textView.textStorage else { return }
+        let analysis = EditorAnalysis.shared(for: storage)
+        lineStarts = analysis.lineStarts
         let previous = Set(regions.filter(\.folded).map(\.signature))
-        regions = Self.findRegions(text: text, lineStarts: lineStarts, tokens: analysis?.tokens(for: .latex))
-        for index in regions.indices {
-            if previous.contains(regions[index].signature) {
-                regions[index].folded = true
+        regions = Self.findRegions(lineStarts: lineStarts, outline: analysis.syntax(.latex).outline)
+        if !previous.isEmpty {
+            // Header lines are read only for regions that could match.
+            for index in regions.indices
+            where previous.contains(where: { $0.hasPrefix(regions[index].command + "|") }) {
+                let signature = signature(of: regions[index])
+                if previous.contains(signature) {
+                    regions[index].signature = signature
+                    regions[index].folded = true
+                }
             }
         }
         applyFolds()
         onChange?()
+    }
+
+    private func signature(of region: FoldRegion) -> String {
+        guard let text = textView?.string as NSString?, region.headerLine < lineStarts.count,
+              lineStarts[region.headerLine] <= text.length else { return region.command + "|" }
+        let range = text.lineRange(for: NSRange(location: lineStarts[region.headerLine], length: 0))
+        return region.command + "|" + text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func computeLineStarts(_ text: NSString) -> [Int] {
@@ -121,123 +136,41 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         return starts
     }
 
-    /// Token-level scan: pairs \begin{X}/\end{X} by name and folds section
-    /// commands through the line before the next same-level-or-higher one.
-    static func findRegions(text: NSString, lineStarts: [Int], tokens suppliedTokens: [LanguageToken]? = nil) -> [FoldRegion] {
-        func lineIndex(forChar location: Int) -> Int {
-            var lo = 0, hi = lineStarts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if lineStarts[mid] <= location { lo = mid } else { hi = mid - 1 }
-            }
-            return lo
-        }
-
-        var source = text as String
-        source.makeContiguousUTF8()
-        let tokens = suppliedTokens ?? DeterministicTeXLexer.tokenize(source, dialect: .latex)
-
-        let sectionLevels: [String: Int] = [
-            "part": 0, "chapter": 1, "section": 2,
-            "subsection": 3, "subsubsection": 4, "paragraph": 5,
-        ]
-
-        // Map only the UTF-8 offsets we actually need (begin/end/section
-        // tokens) in a single scalar walk — the old per-token
-        // samePosition(in:) conversion was O(offset) each, quadratic overall.
-        var wanted = Set<Int>()
-        for token in tokens {
-            guard case let .controlSequence(name) = token.kind,
-                  name == "begin" || name == "end" || sectionLevels[name] != nil
-            else { continue }
-            wanted.insert(token.range.utf8Offset)
-        }
-        var utf16ByUTF8: [Int: Int] = [:]
-        utf16ByUTF8.reserveCapacity(wanted.count)
-        let wantedSorted = wanted.sorted()
-        var next = 0
-        var utf8Offset = 0
-        var utf16Offset = 0
-        for scalar in source.unicodeScalars {
-            while next < wantedSorted.count && wantedSorted[next] <= utf8Offset {
-                if wantedSorted[next] == utf8Offset { utf16ByUTF8[utf8Offset] = utf16Offset }
-                next += 1
-            }
-            utf8Offset += scalar.utf8.count
-            utf16Offset += scalar.utf16.count
-        }
-        while next < wantedSorted.count && wantedSorted[next] <= utf8Offset {
-            if wantedSorted[next] == utf8Offset { utf16ByUTF8[utf8Offset] = utf16Offset }
-            next += 1
-        }
-        func utf16Index(_ utf8Offset: Int) -> Int {
-            utf16ByUTF8[utf8Offset] ?? -1
-        }
-
+    /// Pairs \begin{X}/\end{X} by name and folds section commands through
+    /// the line before the next same-level-or-higher one.
+    static func findRegions(lineStarts: [Int], outline: [TeXSyntaxIndex.OutlineMark]) -> [FoldRegion] {
+        let sectionNames = ["part", "chapter", "section", "subsection", "subsubsection", "paragraph"]
         var regions: [FoldRegion] = []
-        // Environment matching: stack of (name, headerLine, signature).
-        var envStack: [(name: String, headerLine: Int, signature: String)] = []
-        var i = 0
-        var openSections: [(level: Int, headerLine: Int, signature: String)] = []
+        var environments: [(name: String, headerLine: Int)] = []
+        var openSections: [(level: Int, headerLine: Int)] = []
 
         func closeSections(atOrAbove level: Int, endLine: Int) {
             while let last = openSections.last, last.level >= level {
                 if last.headerLine < endLine - 1 {
-                    regions.append(FoldRegion(
-                        headerLine: last.headerLine,
-                        hiddenLineRange: (last.headerLine + 1)...(endLine - 1),
-                        signature: last.signature
-                    ))
+                    regions.append(FoldRegion(headerLine: last.headerLine,
+                                              hiddenLineRange: (last.headerLine + 1)...(endLine - 1),
+                                              command: "section:" + sectionNames[last.level]))
                 }
                 openSections.removeLast()
             }
         }
 
-        func signature(command: String, headerLine: Int) -> String {
-            let range = text.lineRange(for: NSRange(location: lineStarts[headerLine], length: 0))
-            let content = text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            return "\(command)|\(content)"
-        }
-
-        while i < tokens.count {
-            let token = tokens[i]
-            guard case let .controlSequence(name) = token.kind else { i += 1; continue }
-            if name == "begin" || name == "end" {
-                // The environment name follows as the next environmentName token.
-                var nameValue: String?
-                var j = i + 1
-                lookahead: while j < tokens.count, j < i + 4 {
-                    switch tokens[j].kind {
-                    case let .environmentName(env): nameValue = env; break lookahead
-                    case .whitespace, .leftBrace: j += 1
-                    default: break lookahead
-                    }
+        for mark in outline {
+            let line = lineStarts.partitioningIndex { $0 > mark.start } - 1
+            switch mark.kind {
+            case .begin(let name):
+                environments.append((name, line))
+            case .end(let name):
+                guard let match = environments.lastIndex(where: { $0.name == name }) else { continue }
+                let entry = environments.remove(at: match)
+                if entry.headerLine < line - 1 {
+                    regions.append(FoldRegion(headerLine: entry.headerLine, hiddenLineRange: (entry.headerLine + 1)...line,
+                                              command: "begin:" + name))
                 }
-                let start16 = utf16Index(token.range.utf8Offset)
-                guard start16 >= 0 else { i += 1; continue }
-                let line = lineIndex(forChar: start16)
-                if name == "begin", let envName = nameValue {
-                    envStack.append((envName, line, signature(command: "begin:\(envName)", headerLine: line)))
-                } else if name == "end", let envName = nameValue,
-                          let matchIndex = envStack.lastIndex(where: { $0.name == envName }) {
-                    let entry = envStack.remove(at: matchIndex)
-                    if entry.headerLine < line - 1 {
-                        regions.append(FoldRegion(
-                            headerLine: entry.headerLine,
-                            hiddenLineRange: (entry.headerLine + 1)...line,
-                            signature: entry.signature
-                        ))
-                    }
-                }
-            } else if let level = sectionLevels[name] {
-                let start16 = utf16Index(token.range.utf8Offset)
-                if start16 >= 0 {
-                    let line = lineIndex(forChar: start16)
-                    closeSections(atOrAbove: level, endLine: line)
-                    openSections.append((level, line, signature(command: "section:\(name)", headerLine: line)))
-                }
+            case .section(let level):
+                closeSections(atOrAbove: level, endLine: line)
+                openSections.append((level, line))
             }
-            i += 1
         }
         closeSections(atOrAbove: -1, endLine: lineStarts.count)
         return regions.sorted { $0.headerLine < $1.headerLine }
@@ -260,8 +193,14 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     }
 
     func toggle(atLine line: Int) {
+        // A click inside the recompute debounce: the signature read below
+        // needs regions and line starts that match the current text.
+        if let storage = textView?.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
+            recompute()
+        }
         guard let index = regions.firstIndex(where: { $0.headerLine == line }) else { return }
         regions[index].folded.toggle()
+        if regions[index].folded { regions[index].signature = signature(of: regions[index]) }
         applyFolds()
         onChange?()
     }

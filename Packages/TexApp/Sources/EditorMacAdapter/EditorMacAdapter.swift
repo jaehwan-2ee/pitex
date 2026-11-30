@@ -68,6 +68,11 @@ private final class SessionTextView: NSTextView {
     private(set) var isCompleting = false
     var completionWillStart: (() -> Void)?
     private var completionHandledInput = false
+    /// AppKit ended its popup loop on an event it does not handle, without
+    /// an acceptance.
+    private var completionEndedBySystemEvent = false
+    /// Popups reopened in a row after a system event ended them.
+    private var systemEndedReopens = 0
 
     override func complete(_ sender: Any?) {
         guard !isCompleting, !hasMarkedText() else { return }
@@ -84,8 +89,32 @@ private final class SessionTextView: NSTextView {
         defer {
             isCompleting = false
             completionHandledInput = false
+            completionEndedBySystemEvent = false
         }
         super.complete(sender)
+        // The popup window's own move notice can reach AppKit's loop after
+        // it starts (a slow machine), ending it with nothing chosen. Show
+        // the popup again once that event is handled; reopening here would
+        // see it again and end at once.
+        // AppKit may also end the loop on such an event without any callback.
+        let endingEvent = ownerWindow?.currentEvent?.type
+        let endedBySystem = completionEndedBySystemEvent
+            || (!completionHandledInput && (endingEvent == .appKitDefined || endingEvent == .systemDefined))
+        if endedBySystem, string == originalText, selectedRange() == originalSelection,
+           ownerWindow?.isKeyWindow == true, systemEndedReopens < 3 {
+            systemEndedReopens += 1
+            // A run-loop callback, like the typing trigger: a tracking loop
+            // inside a MainActor job would starve fresh tasks.
+            RunLoop.main.add(Timer(timeInterval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.string == originalText, self.selectedRange() == originalSelection,
+                          self.window?.firstResponder === self else { return }
+                    self.complete(nil)
+                }
+            }, forMode: .common)
+        } else {
+            systemEndedReopens = 0
+        }
 
         // With no selected row AppKit consumes Return to close its popup,
         // without calling insertCompletion or doCommand. Give only that
@@ -119,8 +148,16 @@ private final class SessionTextView: NSTextView {
         // leave the prefix as typed; `\in` must not turn into `\include`.
         guard flag else { return }
         if isCompleting { completionHandledInput = true }
-        let typedPast = movement == NSTextMovement.other.rawValue && window?.currentEvent?.type == .keyDown
-        guard movement != NSTextMovement.cancel.rawValue, !typedPast else { return }
+        // A final `.other` is a click on a row, typing past the popup, or
+        // AppKit ending its loop on some other event; only the click accepts.
+        if movement == NSTextMovement.other.rawValue {
+            let event = window?.currentEvent?.type
+            guard event == .leftMouseUp || event == .leftMouseDown else {
+                if isCompleting, event == .appKitDefined || event == .systemDefined { completionEndedBySystemEvent = true }
+                return
+            }
+        }
+        guard movement != NSTextMovement.cancel.rawValue else { return }
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
         guard !hasMarkedText(),
               let followUp = completionFollowUp?(string, selectedRange().location),
@@ -286,10 +323,6 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     public var selectedRange: NSRange { textView.selectedRange() }
     public var hasMarkedText: Bool { textView.hasMarkedText() }
     public var markedRange: NSRange { textView.markedRange() }
-
-    /// Called on the main actor after user-driven text changes. Used to drive
-    /// syntax highlighting and change monitors without taking ownership of text.
-    public var onTextDidChange: (@MainActor () -> Void)?
 
     /// Called after the selection changes (cursor moves, clicks, typing).
     /// Used for caret-driven chrome such as bracket matching.
@@ -525,7 +558,6 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         inputVersion += 1
         scrollLineStarts = nil
         sessionTextView.findController?.contentDidChange()
-        onTextDidChange?()
         scheduleCompletionTrigger()
         submitPendingChangeIfNeeded()
     }

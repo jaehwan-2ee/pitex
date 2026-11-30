@@ -57,84 +57,129 @@ public enum DeterministicTeXLexer {
         // Syntax delimiters are ASCII. Scan UTF-8 directly instead of
         // allocating a scalar array and a byte-offset array for every edit.
         let bytes = Array(source.utf8)
-        func token(_ kind: LanguageTokenKind, _ start: Int, _ end: Int) -> LanguageToken {
-            LanguageToken(kind: kind, range: .lexerRange(offset: start, length: end - start))
+        var result: [LanguageToken] = []
+        bytes.withUnsafeBufferPointer { units in
+            func string(_ start: Int, _ end: Int) -> String {
+                String(decoding: UnsafeBufferPointer(rebasing: units[start..<end]), as: UTF8.self)
+            }
+            scan(units, dialect: dialect, step: { _ in true }) { lexeme, start, end in
+                let kind: LanguageTokenKind = switch lexeme {
+                case .controlSequence: .controlSequence(string(start + 1, end))
+                case .comment: .comment(string(start, end))
+                case .leftBrace: .leftBrace
+                case .rightBrace: .rightBrace
+                case .whitespace: .whitespace(string(start, end))
+                case .text: .text(string(start, end))
+                case .bibEntryMarker: .bibEntryMarker
+                case .punctuation: .punctuation(string(start, end))
+                case .environmentName: .environmentName(string(start, end))
+                case .math: .math(string(start, end))
+                }
+                result.append(LanguageToken(kind: kind, range: .lexerRange(offset: start, length: end - start)))
+            }
         }
-        func string(_ start: Int, _ end: Int) -> String {
-            String(decoding: bytes[start..<end], as: UTF8.self)
+        return result
+    }
+
+    /// A token kind without its text, which `scan` does not build.
+    enum Lexeme {
+        case controlSequence, comment, leftBrace, rightBrace, whitespace, text, bibEntryMarker, punctuation, environmentName, math
+    }
+
+    /// The lexer over UTF-8 bytes or UTF-16 units: `emit` gets each token as
+    /// unit offsets into `units`; a control sequence's name follows its `\`. `step` runs before every lexing step (a
+    /// position no token straddles) and stops the scan by returning false.
+    static func scan<Unit: FixedWidthInteger & UnsignedInteger>(
+        _ units: UnsafeBufferPointer<Unit>, dialect: TeXDialect,
+        step: (Int) -> Bool, emit: (Lexeme, Int, Int) -> Void
+    ) {
+        let count = units.count
+        /// Whether the control sequence in `start..<end` is `\` + ASCII `name`.
+        func isName(_ start: Int, _ end: Int, _ name: StaticString) -> Bool {
+            guard end - start == name.utf8CodeUnitCount + 1 else { return false }
+            return (0..<name.utf8CodeUnitCount).allSatisfy { units[start + 1 + $0] == name.utf8Start[$0] }
         }
-        func isLetter(_ byte: UInt8) -> Bool {
+        /// The offset just past the scalar starting at `index`.
+        func afterScalar(_ index: Int) -> Int {
+            var next = index + 1
+            if Unit.bitWidth == 8 {
+                while next < count, units[next] & 0xC0 == 0x80 { next += 1 }
+            } else if units[index] & 0xFC00 == 0xD800, next < count, units[next] & 0xFC00 == 0xDC00 {
+                next += 1
+            }
+            return next
+        }
+        func isLetter(_ byte: Unit) -> Bool {
             (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
         }
-        func isWhitespace(_ byte: UInt8) -> Bool {
+        func isWhitespace(_ byte: Unit) -> Bool {
             byte == 32 || byte == 9 || byte == 13 || byte == 10
+        }
+        func isBibPunctuation(_ byte: Unit) -> Bool {
+            byte == 44 || byte == 61 || byte == 40 || byte == 41 || byte == 35 || byte == 34
         }
         // A failed search proves this closer is absent from the remainder.
         // Repeated unfinished \( / \[ must not rescan the suffix quadratically.
-        var missingMathClosers = Set<UInt8>()
+        var missingMathClosers = Set<Unit>()
 
-        var result: [LanguageToken] = []
         var index = 0
-        while index < bytes.count {
+        while index < count, step(index) {
             let start = index
-            let byte = bytes[index]
+            let byte = units[index]
             if byte == 37 {
                 index += 1
-                while index < bytes.count, bytes[index] != 10, bytes[index] != 13 { index += 1 }
-                result.append(token(.comment(string(start, index)), start, index))
+                while index < count, units[index] != 10, units[index] != 13 { index += 1 }
+                emit(.comment, start, index)
             } else if byte == 92 {
                 index += 1
-                if index < bytes.count {
-                    if isLetter(bytes[index]) {
-                        while index < bytes.count, isLetter(bytes[index]) { index += 1 }
+                if index < count {
+                    if isLetter(units[index]) {
+                        while index < count, isLetter(units[index]) { index += 1 }
                     } else {
-                        index += 1
-                        while index < bytes.count, bytes[index] & 0xC0 == 0x80 { index += 1 }
+                        index = afterScalar(index)
                     }
                 }
-                let name = string(start + 1, index)
-                if name == "(" || name == "[" {
+                if isName(start, index, "(") || isName(start, index, "[") {
                     // Display math \( … \) / \[ … \]: scan for the matching
                     // closer, skipping escaped characters.
-                    let closer: UInt8 = name == "(" ? 41 : 93
-                    var scan = missingMathClosers.contains(closer) ? bytes.count : index
+                    let closer: Unit = units[start + 1] == 40 ? 41 : 93
+                    var scan = missingMathClosers.contains(closer) ? count : index
                     var closed = false
-                    while scan < bytes.count {
-                        if bytes[scan] == 92, scan + 1 < bytes.count {
-                            if bytes[scan + 1] == closer { closed = true; scan += 2; break }
-                            scan += 2
-                            while scan < bytes.count, bytes[scan] & 0xC0 == 0x80 { scan += 1 }
+                    while scan < count {
+                        if units[scan] == 92, scan + 1 < count {
+                            if units[scan + 1] == closer { closed = true; scan += 2; break }
+                            scan = afterScalar(scan + 1)
                             continue
                         }
                         scan += 1
                     }
                     if closed {
-                        result.append(token(.math(string(start, scan)), start, scan))
+                        emit(.math, start, scan)
                         index = scan
                     } else {
                         missingMathClosers.insert(closer)
-                        result.append(token(.controlSequence(name), start, index))
+                        emit(.controlSequence, start, index)
                     }
                 } else {
-                    result.append(token(.controlSequence(name), start, index))
-                    if dialect == .latex, name == "begin" || name == "end" {
+                    emit(.controlSequence, start, index)
+                    if dialect == .latex, isName(start, index, "begin") || isName(start, index, "end") {
                         // \begin{env} / \end{env}: the name inside the braces
                         // gets its own token so the highlighter can paint it
                         // with the environment color like the reference editor.
                         var probe = index
-                        while probe < bytes.count, bytes[probe] == 32 || bytes[probe] == 9 { probe += 1 }
-                        if probe < bytes.count, bytes[probe] == 123 {
+                        while probe < count, units[probe] == 32 || units[probe] == 9 { probe += 1 }
+                        if probe < count, units[probe] == 123 {
                             if probe > index {
-                                result.append(token(.whitespace(string(index, probe)), index, probe))
+                                emit(.whitespace, index, probe)
                             }
-                            result.append(token(.leftBrace, probe, probe + 1))
+                            emit(.leftBrace, probe, probe + 1)
                             var cursor = probe + 1
-                            while cursor < bytes.count,
-                                  bytes[cursor] != 125,
-                                  bytes[cursor] != 10,
-                                  bytes[cursor] != 13 { cursor += 1 }
+                            while cursor < count,
+                                  units[cursor] != 125,
+                                  units[cursor] != 10,
+                                  units[cursor] != 13 { cursor += 1 }
                             if cursor > probe + 1 {
-                                result.append(token(.environmentName(string(probe + 1, cursor)), probe + 1, cursor))
+                                emit(.environmentName, probe + 1, cursor)
                             }
                             // The closing brace is emitted by the main loop.
                             index = cursor
@@ -145,19 +190,18 @@ public enum DeterministicTeXLexer {
                 // Inline/display math $…$ / $$…$$. An unmatched opening
                 // delimiter emits only the delimiter itself as math so the
                 // rest of the file keeps its normal coloring.
-                let isDouble = index + 1 < bytes.count && bytes[index + 1] == 36
+                let isDouble = index + 1 < count && units[index + 1] == 36
                 index += isDouble ? 2 : 1
                 var scan = index
                 var end = -1
-                while scan < bytes.count {
-                    if bytes[scan] == 92 {
-                        scan += 2
-                        while scan < bytes.count, bytes[scan] & 0xC0 == 0x80 { scan += 1 }
+                while scan < count {
+                    if units[scan] == 92 {
+                        scan = scan + 1 < count ? afterScalar(scan + 1) : count
                         continue
                     }
-                    if bytes[scan] == 36 {
+                    if units[scan] == 36 {
                         if isDouble {
-                            if scan + 1 < bytes.count, bytes[scan + 1] == 36 { end = scan + 2; break }
+                            if scan + 1 < count, units[scan + 1] == 36 { end = scan + 2; break }
                             scan += 1; continue
                         }
                         end = scan + 1; break
@@ -165,36 +209,35 @@ public enum DeterministicTeXLexer {
                     scan += 1
                 }
                 if end > 0 {
-                    result.append(token(.math(string(start, end)), start, end))
+                    emit(.math, start, end)
                     index = end
                 } else {
-                    result.append(token(.math(string(start, index)), start, index))
+                    emit(.math, start, index)
                 }
             } else if byte == 123 || byte == 91 || (dialect == .latex && byte == 40) {
-                index += 1; result.append(token(.leftBrace, start, index))
+                index += 1; emit(.leftBrace, start, index)
             } else if byte == 125 || byte == 93 || (dialect == .latex && byte == 41) {
-                index += 1; result.append(token(.rightBrace, start, index))
+                index += 1; emit(.rightBrace, start, index)
             } else if isWhitespace(byte) {
                 index += 1
-                while index < bytes.count, isWhitespace(bytes[index]) { index += 1 }
-                result.append(token(.whitespace(string(start, index)), start, index))
+                while index < count, isWhitespace(units[index]) { index += 1 }
+                emit(.whitespace, start, index)
             } else if dialect == .bibtex, byte == 64 {
-                index += 1; result.append(token(.bibEntryMarker, start, index))
-            } else if dialect == .bibtex, [44, 61, 40, 41, 35, 34].contains(byte) {
-                index += 1; result.append(token(.punctuation(string(start, index)), start, index))
+                index += 1; emit(.bibEntryMarker, start, index)
+            } else if dialect == .bibtex, isBibPunctuation(byte) {
+                index += 1; emit(.punctuation, start, index)
             } else {
                 index += 1
-                while index < bytes.count {
-                    let next = bytes[index]
+                while index < count {
+                    let next = units[index]
                     if next == 37 || next == 92 || next == 123 || next == 125 || next == 91 || next == 93 || next == 36 || isWhitespace(next) { break }
-                    if dialect == .bibtex, next == 64 || [44, 61, 40, 41, 35, 34].contains(next) { break }
+                    if dialect == .bibtex, next == 64 || isBibPunctuation(next) { break }
                     if dialect == .latex, next == 40 || next == 41 { break }
                     index += 1
                 }
-                result.append(token(.text(string(start, index)), start, index))
+                emit(.text, start, index)
             }
         }
-        return result
     }
 }
 
