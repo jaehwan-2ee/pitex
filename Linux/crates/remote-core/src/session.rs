@@ -1,19 +1,23 @@
 //! Persistent SSH sessions for an ssh without ControlMaster (Win32-OpenSSH):
 //! one login per project runs every command instead of one login each.
 //!
-//! A command session is `ssh -T` running a small /bin/sh server. Each
-//! request is `<command bytes> <input bytes>\n`, the same remote command
-//! string a one-shot ssh would get, then its stdin. The reply is
-//! `status out-bytes err-bytes\n`, stdout, stderr.
+//! A command session is `ssh -T` running a small /bin/sh server. A request
+//! is `<command bytes> <input bytes>\n`, then the same remote command string
+//! a one-shot ssh would get, then its stdin. The server pipes exactly that
+//! many bytes into the command, in chunks, and drains what it leaves unread.
+//! It streams stdout back as `o <bytes>\n<bytes>` chunks, then
+//! `e <status> <stderr bytes>\n<stderr>`. Nothing large touches the device's
+//! temporary directory.
 //!
 //! A build terminal is `ssh -tt` with stdin null, exactly like a one-shot
-//! build, waiting on a private FIFO. A command session writes the job and
-//! `go <marker>` into it. The terminal prints `<marker>`, the job's
-//! terminal output, then `<marker> <status>`. Cancelling kills that ssh, so
-//! the pty hangup still sends SIGHUP to the remote job as before. The job
-//! runs asynchronously so the hangup's trap ends the server (the session
-//! leader) at once, and the kernel then hangs up the job too; a foreground
-//! job would make sh hold the trap until the job finished.
+//! build, waiting on a private FIFO. A command session hands it the job and
+//! `go <marker>`. The terminal prints `<marker>`, the job's terminal output,
+//! then `<marker> <status>`. The job runs in the foreground with default
+//! signals, and the server traps no hangup. Cancelling kills that ssh: the
+//! hangup ends the server (the session leader) and the kernel hangs up the
+//! job, as with a one-shot build. A finished job's background leftovers are
+//! hung up the same way. A killed server's directory is swept by the next
+//! terminal.
 //!
 //! Sessions are spawned with the client's usual argv (same host-key and
 //! auth options). One idle longer than `IDLE_CHECK` must answer a no-op
@@ -24,22 +28,22 @@ use super::{lock, CancelScope, SshClient, SshCommandResult, SshError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// ssh's own keepalive interval: a session used more recently than this
-/// is trusted without a check.
-const IDLE_CHECK: Duration = Duration::from_secs(15);
+/// ssh takes about 45 s (ServerAliveInterval 15 × 3) to notice a dead link,
+/// so anything idle past a moment is checked before reuse.
+const IDLE_CHECK: Duration = Duration::from_secs(2);
 const PING_LIMIT: Duration = Duration::from_secs(5);
 /// Idle sessions kept per kind; more only while commands overlap.
 const KEEP_IDLE: usize = 2;
 const STDERR_LIMIT: usize = 64 * 1024;
 
-const COMMAND_SERVER: &str = r#"d=$(mktemp -d) || exit 1; trap 'rm -rf -- "$d"' 0; trap 'exit 1' 1 2 15; g() { : >"$2" || return 1; while :; do m=$(($(wc -c <"$2"))); [ "$m" -lt "$1" ] || return 0; n=$(($1 - m)); [ "$n" -gt 1048576 ] && n=1048576; dd bs="$n" count=1 2>/dev/null >>"$2"; [ $(($(wc -c <"$2"))) -gt "$m" ] || return 1; done; }; printf '%s\n' "$1"; while read -r c i; do g "$c" "$d/c" && g "$i" "$d/i" || exit 1; (. "$d/c") <"$d/i" >"$d/o" 2>"$d/e"; s=$?; printf '%s %s %s\n' "$s" $(($(wc -c <"$d/o"))) $(($(wc -c <"$d/e"))); cat -- "$d/o" "$d/e" || exit 1; done"#;
+const COMMAND_SERVER: &str = r#"d=$(mktemp -d) || exit 1; trap 'rm -rf -- "$d"' 0; trap 'exit 1' 1 2 15; r() { n=$1; while [ "$n" -gt 0 ]; do b=$n; [ "$b" -gt 65536 ] && b=65536; dd bs="$b" count=1 2>/dev/null >"$d/r"; k=$(($(wc -c <"$d/r"))); [ "$k" -gt 0 ] || { : >"$d/x"; return 1; }; cat -- "$d/r" 2>/dev/null; n=$((n - k)); done; }; f() { while dd bs=65536 count=1 2>/dev/null >"$d/p"; k=$(($(wc -c <"$d/p"))); [ "$k" -gt 0 ]; do printf 'o %s\n' "$k"; cat -- "$d/p"; done; }; printf '%s\n' "$1"; while read -r c i; do r "$c" >"$d/c" || exit 1; { r "$i" | { (. "$d/c") 2>"$d/e"; echo "$?" >"$d/s"; }; } | f; [ -e "$d/x" ] && exit 1; printf 'e %s %s\n' "$(cat -- "$d/s")" $(($(wc -c <"$d/e"))); cat -- "$d/e"; done"#;
 
-const TERMINAL_SERVER: &str = r#"d=$(mktemp -d) || exit 1; trap 'rm -rf -- "$d"' 0; trap 'exit 1' 1 2 15; mkfifo "$d/f" || exit 1; exec 3<>"$d/f" 4<&0; printf '%s %s\n' "$1" "$d"; while read -r x m <&3; do [ "$x" = go ] || exit 1; printf '%s\n' "$m"; (. "$d/c") <&4 3<&- 4<&- 2>&1 & wait "$!"; printf '%s %s\n' "$m" "$?"; done"#;
+const TERMINAL_SERVER: &str = r#"for x in "${TMPDIR:-/tmp}"/pitex-term.*; do [ -f "$x/pid" ] && ! kill -0 "$(cat "$x/pid")" 2>/dev/null && rm -rf -- "$x" 2>/dev/null; done; d=$(mktemp -d "${TMPDIR:-/tmp}/pitex-term.XXXXXX") || exit 1; trap 'rm -rf -- "$d"' 0; echo "$$" >"$d/pid"; mkfifo "$d/f" || exit 1; exec 3<>"$d/f"; printf '%s %s\n' "$1" "$d"; while read -r x m <&3; do [ "$x" = go ] && mv -f -- "$d/c" "$d/j" || exit 1; printf '%s\n' "$m"; (. "$d/j") 3<&- 2>&1; s=$?; if [ "$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')" = "$$" ]; then trap '' 1; kill -HUP 0 2>/dev/null; trap - 1; fi; printf '%s %s\n' "$m" "$s"; done"#;
 
 /// `$1` terminal directory, `$2` remote command, `$3` marker. `1<>` never
 /// blocks, even on a FIFO whose terminal is gone.
@@ -56,8 +60,10 @@ enum Kind {
 pub(crate) struct Sessions {
     commands: Mutex<Vec<Session>>,
     terminals: Mutex<Vec<Session>>,
-    /// Bumped by `close`: sessions spawned before it are retired.
-    generation: AtomicU64,
+    /// Open workspaces using the project (`hold`/`release`).
+    holders: AtomicUsize,
+    /// The last holder released: sessions retire instead of idling.
+    closed: AtomicBool,
     /// The device cannot run the session servers: one-shot ssh it is.
     unsupported: AtomicBool,
     /// The ssh executable and argv of the first client to use the pool. A
@@ -81,7 +87,6 @@ struct Session {
     stderr_reader: Option<JoinHandle<()>>,
     /// Terminal: the remote directory holding its FIFO.
     directory: String,
-    generation: u64,
     last_used: Instant,
     #[cfg(windows)]
     _job: Arc<build_core::WindowsJob>,
@@ -94,29 +99,78 @@ enum Failure {
     Lost,
 }
 
+/// A command's reply; `local_error` when its stdout could not be written
+/// to the output file (the reply was still read whole).
+struct Reply {
+    result: SshCommandResult,
+    local_error: bool,
+}
+
 fn token() -> String {
     format!("pitex-{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Puts `child` where `cancel` kills it for as long as this lives. None:
+/// already cancelled.
+struct Watch<'a>(Option<&'a CancelScope>);
+
+impl<'a> Watch<'a> {
+    fn new(cancel: Option<&'a CancelScope>, child: &Arc<Mutex<Child>>) -> Option<Self> {
+        if let Some(scope) = cancel {
+            let mut slot = lock(&scope.child);
+            if scope.is_cancelled() {
+                return None;
+            }
+            *slot = Some(child.clone());
+        }
+        Some(Watch(cancel))
+    }
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.0 {
+            *lock(&scope.child) = None;
+        }
+    }
+}
+
+fn cancelled(cancel: Option<&CancelScope>) -> bool {
+    cancel.is_some_and(CancelScope::is_cancelled)
+}
+
 impl Sessions {
     /// `SshClient::run` over a command session; None means use one-shot ssh.
+    /// A `cancel` kills the session it is using (or logging in).
     pub(crate) fn run(
         &self,
         client: &SshClient,
         command: &str,
         input: Option<&[u8]>,
         output_file: Option<&Path>,
+        cancel: Option<&CancelScope>,
     ) -> Option<Result<SshCommandResult, SshError>> {
         for attempt in 0..2 {
-            let mut session = match self.checkout(client, Kind::Commands)? {
+            let mut session = match self.checkout(client, Kind::Commands, cancel)? {
                 Ok(session) => session,
                 Err(error) => return Some(Err(error)),
             };
-            match session.call(command, input.unwrap_or_default(), output_file) {
-                Ok(result) => {
+            let Some(watch) = Watch::new(cancel, &session.child) else {
+                self.checkin(session);
+                return Some(Err(SshError::Cancelled));
+            };
+            let reply = session.call(command, input.unwrap_or_default(), output_file);
+            drop(watch);
+            match reply {
+                Ok(reply) => {
                     self.checkin(session);
-                    return Some(Ok(result));
+                    if reply.local_error {
+                        let path = output_file.map(|path| path.display().to_string()).unwrap_or_default();
+                        return Some(Err(SshError::Remote { status: -1, message: format!("Cannot write {path}.") }));
+                    }
+                    return Some(Ok(reply.result));
                 }
+                Err(_) if cancelled(cancel) => return Some(Err(SshError::Cancelled)),
                 Err(Failure::NotSent) if attempt == 0 => continue,
                 Err(_) => return Some(Err(SshError::Connection(session.lost()))),
             }
@@ -132,61 +186,67 @@ impl Sessions {
         cancel: &CancelScope,
         output: &mut dyn FnMut(&[u8], bool),
     ) -> Option<Result<i32, SshError>> {
-        for attempt in 0..2 {
-            let mut terminal = match self.checkout(client, Kind::Terminal)? {
-                Ok(terminal) => terminal,
-                Err(error) => return Some(Err(error)),
-            };
-            {
-                let mut slot = lock(&cancel.child);
-                if cancel.is_cancelled() {
-                    drop(slot);
-                    self.checkin(terminal);
-                    return Some(Err(SshError::Cancelled));
-                }
-                *slot = Some(terminal.child.clone());
-            }
-            let marker = token();
-            let (status, gone) = match terminal.dispatch(client, command, &marker) {
-                Ok(true) => (terminal.relay(&marker, output), false),
-                Ok(false) => (None, true),
-                Err(error) => {
-                    *lock(&cancel.child) = None;
-                    if cancel.is_cancelled() {
-                        return Some(Err(SshError::Cancelled));
-                    }
-                    self.checkin(terminal);
-                    // A one-shot ssh that cannot connect prints why and exits 255.
-                    output(format!("{error}\n").as_bytes(), true);
-                    return Some(Ok(255));
-                }
-            };
-            *lock(&cancel.child) = None;
+        // A one-shot ssh that cannot connect prints why and exits 255.
+        let failed = |output: &mut dyn FnMut(&[u8], bool), message: &str| {
             if cancel.is_cancelled() {
                 return Some(Err(SshError::Cancelled));
             }
-            match status {
+            output(format!("{message}\n").as_bytes(), true);
+            Some(Ok(255))
+        };
+        for attempt in 0..2 {
+            let mut terminal = match self.checkout(client, Kind::Terminal, Some(cancel))? {
+                Ok(terminal) => terminal,
+                Err(error) => return failed(output, &error.to_string()),
+            };
+            let Some(watch) = Watch::new(Some(cancel), &terminal.child) else {
+                self.checkin(terminal);
+                return Some(Err(SshError::Cancelled));
+            };
+            let marker = token();
+            let status = match terminal.dispatch(client, command, &marker) {
+                Ok(true) => terminal.relay(&marker, output),
+                // The terminal was gone before the job reached it.
+                Ok(false) if attempt == 0 && !cancel.is_cancelled() => continue,
+                Ok(false) => None,
+                // The job may be running there: never reuse that terminal.
+                Err(error) => {
+                    drop(watch);
+                    drop(terminal);
+                    return failed(output, &error.to_string());
+                }
+            };
+            drop(watch);
+            if cancel.is_cancelled() {
+                return Some(Err(SshError::Cancelled));
+            }
+            return match status {
                 Some(status) => {
                     self.checkin(terminal);
-                    return Some(Ok(status));
+                    Some(Ok(status))
                 }
-                // The terminal was gone before the job reached it.
-                None if gone && attempt == 0 => continue,
-                None => {
-                    output(format!("{}\n", terminal.lost()).as_bytes(), true);
-                    return Some(Ok(255));
-                }
-            }
+                None => failed(output, &terminal.lost()),
+            };
         }
         unreachable!("the second attempt returns")
     }
 
-    /// Retires every idle session; ones in use retire when they come back.
-    pub(crate) fn close(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        let mut idle = std::mem::take(&mut *lock(&self.commands));
-        idle.append(&mut lock(&self.terminals));
-        retire(idle);
+    /// A workspace opened the project: keep sessions between commands.
+    pub(crate) fn hold(&self) {
+        self.holders.fetch_add(1, Ordering::SeqCst);
+        self.closed.store(false, Ordering::SeqCst);
+    }
+
+    /// A workspace closed the project. After the last one, idle sessions
+    /// close and ones still in use close when they come back.
+    pub(crate) fn release(&self) {
+        let last = self.holders.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1);
+        if last {
+            self.closed.store(true, Ordering::SeqCst);
+            let mut idle = std::mem::take(&mut *lock(&self.commands));
+            idle.append(&mut lock(&self.terminals));
+            retire(idle);
+        }
     }
 
     fn pool(&self, kind: Kind) -> &Mutex<Vec<Session>> {
@@ -196,23 +256,33 @@ impl Sessions {
         }
     }
 
-    fn checkout(&self, client: &SshClient, kind: Kind) -> Option<Result<Session, SshError>> {
+    fn checkout(&self, client: &SshClient, kind: Kind, cancel: Option<&CancelScope>) -> Option<Result<Session, SshError>> {
         let settings = format!("{:?} {:?}", client.ssh_executable, client.arguments("", &[], false).ok()?);
         if self.unsupported.load(Ordering::SeqCst) || *self.settings.get_or_init(|| settings.clone()) != settings {
             return None;
         }
-        let generation = self.generation.load(Ordering::SeqCst);
         loop {
             let Some(mut session) = lock(self.pool(kind)).pop() else { break };
-            if session.generation != generation || session.exited() {
+            if session.exited() {
                 continue;
             }
-            if session.last_used.elapsed() > IDLE_CHECK && !session.answers(client) {
-                continue;
+            if session.last_used.elapsed() > IDLE_CHECK {
+                let Some(watch) = Watch::new(cancel, &session.child) else {
+                    self.checkin(session);
+                    return Some(Err(SshError::Cancelled));
+                };
+                let answered = session.answers(client);
+                drop(watch);
+                if cancelled(cancel) {
+                    return Some(Err(SshError::Cancelled));
+                }
+                if !answered {
+                    continue;
+                }
             }
             return Some(Ok(session));
         }
-        match Session::spawn(client, kind, generation) {
+        match Session::spawn(client, kind, cancel) {
             Ok(Some(session)) => Some(Ok(session)),
             Ok(None) => {
                 self.unsupported.store(true, Ordering::SeqCst);
@@ -225,7 +295,7 @@ impl Sessions {
     fn checkin(&self, mut session: Session) {
         session.last_used = Instant::now();
         let mut pool = lock(self.pool(session.kind));
-        if session.generation == self.generation.load(Ordering::SeqCst) && pool.len() < KEEP_IDLE {
+        if !self.closed.load(Ordering::SeqCst) && pool.len() < KEEP_IDLE {
             pool.push(session);
         } else {
             drop(pool);
@@ -258,10 +328,25 @@ fn within<T>(child: &Arc<Mutex<Child>>, limit: Duration, work: impl FnOnce() -> 
     result
 }
 
+/// Passes the next `count` bytes of `reader` to `sink`.
+fn pump(reader: &mut impl Read, mut count: u64, sink: &mut dyn FnMut(&[u8])) -> Result<(), Failure> {
+    let mut buffer = [0u8; 64 * 1024];
+    while count > 0 {
+        let want = buffer.len().min(count as usize);
+        let read = reader.read(&mut buffer[..want]).map_err(|_| Failure::Lost)?;
+        if read == 0 {
+            return Err(Failure::Lost);
+        }
+        sink(&buffer[..read]);
+        count -= read as u64;
+    }
+    Ok(())
+}
+
 impl Session {
     /// Ok(None): ssh logged in but the server did not start, so this device
-    /// keeps one-shot ssh.
-    fn spawn(client: &SshClient, kind: Kind, generation: u64) -> Result<Option<Session>, SshError> {
+    /// keeps one-shot ssh. A `cancel` during the login kills it.
+    fn spawn(client: &SshClient, kind: Kind, cancel: Option<&CancelScope>) -> Result<Option<Session>, SshError> {
         let (script, tty) = match kind {
             Kind::Commands => (COMMAND_SERVER, false),
             Kind::Terminal => (TERMINAL_SERVER, true),
@@ -307,10 +392,12 @@ impl Session {
             stderr,
             stderr_reader: Some(stderr_reader),
             directory: String::new(),
-            generation,
             last_used: Instant::now(),
             #[cfg(windows)]
             _job: job,
+        };
+        let Some(watch) = Watch::new(cancel, &session.child) else {
+            return Err(SshError::Cancelled);
         };
         // Login-shell noise may precede the ready line.
         loop {
@@ -324,6 +411,10 @@ impl Session {
                 session.directory = line[at + ready.len()..].trim_start().to_string();
                 return Ok(Some(session));
             }
+        }
+        drop(watch);
+        if cancelled(cancel) {
+            return Err(SshError::Cancelled);
         }
         let status = lock(&session.child).wait().map(super::exit_code).unwrap_or(1);
         let message = session.stderr_text();
@@ -374,45 +465,57 @@ impl Session {
         }
     }
 
-    fn call(&mut self, command: &str, input: &[u8], output_file: Option<&Path>) -> Result<SshCommandResult, Failure> {
-        let stdin = self.stdin.as_mut().ok_or(Failure::NotSent)?;
-        let header = format!("{} {}\n", command.len(), input.len());
-        stdin
-            .write_all(header.as_bytes())
-            .and_then(|_| stdin.write_all(command.as_bytes()))
-            .and_then(|_| stdin.write_all(input))
-            .and_then(|_| stdin.flush())
-            .map_err(|_| Failure::NotSent)?;
-        let mut line = Vec::new();
-        self.stdout.read_until(b'\n', &mut line).map_err(|_| Failure::Lost)?;
-        let header = std::str::from_utf8(&line).map_err(|_| Failure::Lost)?;
-        let [status, out, err] = header.split_whitespace().collect::<Vec<_>>()[..] else {
-            return Err(Failure::Lost);
-        };
-        let parse = |text: &str| text.parse::<u64>().map_err(|_| Failure::Lost);
-        let (status, out, err) = (parse(status)? as i32, parse(out)?, parse(err)?);
+    /// One request. The input is written on its own thread while the reply
+    /// streams back, so neither side can fill a pipe and wait on the other.
+    fn call(&mut self, command: &str, input: &[u8], output_file: Option<&Path>) -> Result<Reply, Failure> {
+        let mut stdin = self.stdin.take().ok_or(Failure::NotSent)?;
+        let request = format!("{} {}\n{command}", command.len(), input.len());
+        let (sent, reply) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                let sent = stdin.write_all(request.as_bytes()).is_ok();
+                let _ = sent && stdin.write_all(input).and_then(|_| stdin.flush()).is_ok();
+                (stdin, sent)
+            });
+            let reply = self.reply(output_file);
+            if reply.is_err() {
+                // The writer may be blocked on a server that stopped reading.
+                let _ = lock(&self.child).kill();
+            }
+            let (stdin, sent) = writer.join().expect("the request writer never panics");
+            self.stdin = Some(stdin);
+            (sent, reply)
+        });
+        match reply {
+            Err(Failure::Lost) if !sent => Err(Failure::NotSent),
+            other => other,
+        }
+    }
+
+    fn reply(&mut self, output_file: Option<&Path>) -> Result<Reply, Failure> {
+        let mut file = output_file.map(std::fs::File::create);
+        let mut local_error = matches!(file, Some(Err(_)));
         let mut standard_output = Vec::new();
-        match output_file {
-            Some(path) => {
-                let mut file = std::fs::File::create(path).map_err(|_| Failure::Lost)?;
-                let copied = std::io::copy(&mut (&mut self.stdout).take(out), &mut file).map_err(|_| Failure::Lost)?;
-                if copied != out {
-                    return Err(Failure::Lost);
+        loop {
+            let mut line = Vec::new();
+            self.stdout.read_until(b'\n', &mut line).map_err(|_| Failure::Lost)?;
+            let line = std::str::from_utf8(&line).map_err(|_| Failure::Lost)?;
+            let parse = |text: &str| text.parse::<u64>().map_err(|_| Failure::Lost);
+            match line.split_whitespace().collect::<Vec<_>>()[..] {
+                ["o", count] => pump(&mut self.stdout, parse(count)?, &mut |bytes| match &mut file {
+                    Some(Ok(handle)) => local_error |= handle.write_all(bytes).is_err(),
+                    Some(Err(_)) => {}
+                    None => standard_output.extend_from_slice(bytes),
+                })?,
+                ["e", status, count] => {
+                    let status = parse(status)? as i32;
+                    let mut standard_error = Vec::new();
+                    pump(&mut self.stdout, parse(count)?, &mut |bytes| standard_error.extend_from_slice(bytes))?;
+                    let result = SshCommandResult { status, standard_output, standard_error };
+                    return Ok(Reply { result, local_error });
                 }
-            }
-            None => {
-                (&mut self.stdout).take(out).read_to_end(&mut standard_output).map_err(|_| Failure::Lost)?;
-                if standard_output.len() as u64 != out {
-                    return Err(Failure::Lost);
-                }
+                _ => return Err(Failure::Lost),
             }
         }
-        let mut standard_error = Vec::new();
-        (&mut self.stdout).take(err).read_to_end(&mut standard_error).map_err(|_| Failure::Lost)?;
-        if standard_error.len() as u64 != err {
-            return Err(Failure::Lost);
-        }
-        Ok(SshCommandResult { status, standard_output, standard_error })
     }
 
     /// Hands `command` to this terminal. Ok(false): its FIFO is gone, so
@@ -426,6 +529,8 @@ impl Session {
     /// returns its status, or None when the session ended first.
     fn relay(&mut self, marker: &str, output: &mut dyn FnMut(&[u8], bool)) -> Option<i32> {
         let marker = marker.as_bytes();
+        let mut end = marker.to_vec();
+        end.push(b' ');
         let find = |haystack: &[u8], needle: &[u8]| haystack.windows(needle.len()).position(|w| w == needle);
         let mut pending: Vec<u8> = Vec::new();
         let mut started = false;
@@ -439,27 +544,23 @@ impl Session {
                         continue;
                     }
                 }
+            } else if let Some(at) = find(&pending, &end) {
+                if at > 0 {
+                    output(&pending[..at], false);
+                    pending.drain(..at);
+                }
+                if let Some(newline) = pending.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&pending[end.len()..newline]).into_owned();
+                    return line.trim().parse().ok();
+                }
             } else {
-                let mut end = marker.to_vec();
-                end.push(b' ');
-                if let Some(at) = find(&pending, &end) {
-                    if at > 0 {
-                        output(&pending[..at], false);
-                        pending.drain(..at);
-                    }
-                    if let Some(newline) = pending.iter().position(|&b| b == b'\n') {
-                        let line = String::from_utf8_lossy(&pending[end.len()..newline]).into_owned();
-                        return line.trim().parse().ok();
-                    }
-                } else {
-                    // Hold back only a tail that starts the marker, so output
-                    // reaches the log as soon as it arrives.
-                    let keep = (1..end.len()).rev().find(|&k| pending.ends_with(&end[..k])).unwrap_or(0);
-                    let ready = pending.len() - keep;
-                    if ready > 0 {
-                        output(&pending[..ready], false);
-                        pending.drain(..ready);
-                    }
+                // Hold back only a tail that starts the marker, so output
+                // reaches the log as soon as it arrives.
+                let keep = (1..end.len()).rev().find(|&k| pending.ends_with(&end[..k])).unwrap_or(0);
+                let ready = pending.len() - keep;
+                if ready > 0 {
+                    output(&pending[..ready], false);
+                    pending.drain(..ready);
                 }
             }
             let count = self.stdout.read(&mut buffer).unwrap_or(0);

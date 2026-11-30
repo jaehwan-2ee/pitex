@@ -113,6 +113,7 @@ fn live_handshakes_and_latency_per_save_and_build() {
     let client = engine_client(&base);
     let mirror = RemoteMirror::prepare(RemoteProject::new(client.connection.clone(), root.clone()), &store.0).unwrap();
     let sync = Arc::new(RemoteSync::new(mirror.clone(), client.clone(), None));
+    sync.client.hold_sessions();
     sync.pull().unwrap();
     let executor = RemoteBuildExecutor::new(sync.clone());
     let pdf = ".pitex-live/main/main.pdf";
@@ -229,9 +230,21 @@ fn lifecycle(
     save("after drop\n");
     assert_eq!(new_logins(since), 1, "one new login replaces the dropped session");
 
-    // Closing the project ends every session on the device.
+    // A build job keeps default signals, and what it leaves running in the
+    // background is hung up when it ends, as with a one-shot terminal.
+    let (status, text) = build(executor, &build_request(mirror, "signals", r#"grep SigIgn /proc/self/status; (sleep 30; echo leftover) & printf '%%PDF-sig' > .pitex-live/main/main.pdf"#));
+    assert_eq!(status, 0, "{text}");
+    let ignored = text.lines().find_map(|line| line.trim().strip_prefix("SigIgn:")).map(|mask| u64::from_str_radix(mask.trim(), 16).unwrap());
+    assert_eq!(ignored.map(|mask| mask & 0b110), Some(0), "SIGINT and SIGQUIT are not ignored: {text}");
+    std::thread::sleep(Duration::from_millis(500));
+    let leftover = probe.run(r#"pgrep -f 'sleep 3[0]'"#, &[], None, None).unwrap();
+    assert_ne!(leftover.status, 0, "the job's background leftover was hung up");
+
+    // Closing the project ends every session on the device, also one a
+    // late command (a Git refresh still running) logs in afterwards.
     assert!(servers(probe) > baseline);
-    sync.client.close_sessions();
+    sync.client.release_sessions();
+    sync.client.run("true", &[], None, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while servers(probe) > baseline && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));

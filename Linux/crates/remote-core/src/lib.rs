@@ -739,10 +739,19 @@ impl SshClient {
         self
     }
 
-    /// Closes the idle persistent sessions; the next command logs in again.
-    pub fn close_sessions(&self) {
+    /// A workspace opened this client's project: its sessions stay logged
+    /// in between commands until every holder has released them.
+    pub fn hold_sessions(&self) {
         if let Some(sessions) = &self.sessions {
-            sessions.close();
+            sessions.hold();
+        }
+    }
+
+    /// A workspace closed the project. After the last holder, idle sessions
+    /// log out and ones still running a command log out when it ends.
+    pub fn release_sessions(&self) {
+        if let Some(sessions) = &self.sessions {
+            sessions.release();
         }
     }
 
@@ -871,7 +880,7 @@ impl SshClient {
         output_file: Option<&Path>,
     ) -> Result<SshCommandResult, SshError> {
         let session = self.sessions.as_ref().and_then(|sessions| {
-            sessions.run(self, &Self::remote_command(script, arguments), input, output_file)
+            sessions.run(self, &Self::remote_command(script, arguments), input, output_file, None)
         });
         let result = match session {
             Some(result) => result?,
@@ -960,15 +969,13 @@ impl SshClient {
                 }
             } else {
                 // Short setup scripts: their output arrives whole.
-                if cancel.is_cancelled() {
-                    return Err(SshError::Cancelled);
-                }
-                match sessions.run(self, &command, None, None) {
+                match sessions.run(self, &command, None, None, Some(cancel)) {
                     Some(Ok(result)) => {
                         output(&result.standard_output, false);
                         output(&result.standard_error, true);
                         return if cancel.is_cancelled() { Err(SshError::Cancelled) } else { Ok(result.status) };
                     }
+                    Some(Err(SshError::Cancelled)) => return Err(SshError::Cancelled),
                     // A one-shot ssh that cannot connect prints why and exits 255.
                     Some(Err(error)) => {
                         output(format!("{error}\n").as_bytes(), true);

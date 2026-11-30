@@ -40,7 +40,7 @@ until ssh-keyscan -p "$port" -t ed25519 127.0.0.1 > "$dir/known_hosts" 2>/dev/nu
 	if [ "$attempt" -ge 20 ]; then cat "$dir/sshd.log" >&2; exit 1; fi
 	sleep 0.5
 done
-echo "PITEX_TEST_SSH_DESTINATION=127.0.0.1"
+echo "PITEX_TEST_SSH_DESTINATION=$(id -un)@127.0.0.1"
 echo "PITEX_TEST_SSH_PORT=$port"
 echo "PITEX_TEST_SSHD_LOG=$dir/sshd.log"
 if [ -f "$dir/identity" ]; then

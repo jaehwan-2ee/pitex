@@ -831,6 +831,32 @@ fn sessions_carry_saves_and_builds_over_one_connection_each() {
     assert_eq!(other.run("true", &[], None, None).unwrap().status, 1, "it ran its own ssh");
 }
 
+/// A command session moves stdin and stdout byte for byte in both
+/// directions at once, and a command that stops reading early leaves the
+/// session in step for the next one.
+#[cfg(unix)]
+#[test]
+fn session_commands_stream_large_input_and_output_exactly() {
+    let directory = TempDir::new("session-stream");
+    std::fs::create_dir_all(directory.path()).unwrap();
+    let client = hash_logging_client(&directory).with_sessions();
+    let input: Vec<u8> = (0..5_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let echoed = client.run("cat; echo done >&2; exit 4", &[], Some(&input), None).unwrap();
+    assert_eq!(echoed.status, 4);
+    assert!(echoed.standard_output == input, "stdout came back byte for byte");
+    assert_eq!(echoed.stderr_text(), "done\n");
+    let early = client.run("head -c 10 >/dev/null; echo early", &[], Some(&input), None).unwrap();
+    assert_eq!(early.stdout_text(), "early\n");
+    let file = directory.join("out.bin");
+    client.run(r#"cat"#, &[], Some(&input), Some(&file)).unwrap();
+    assert!(std::fs::read(&file).unwrap() == input, "an output file gets the same bytes");
+    let unwritable = directory.join("missing/out.bin");
+    assert!(client.run("cat", &[], Some(&input), Some(&unwritable)).is_err());
+    assert_eq!(client.run(r#"printf '%s' "$1""#, &["after".to_string()], None, None).unwrap().stdout_text(), "after");
+    let spawned = read(&directory.join("spawned")).unwrap_or_default().lines().count();
+    assert_eq!(spawned, 1, "one session carried all of it");
+}
+
 /// A build's terminal output reaches the log as it is written, not when
 /// more follows: the first line arrives while the job still sleeps. (The
 /// fake ssh's job outlives the kill and holds the pipe; a real ssh's does
