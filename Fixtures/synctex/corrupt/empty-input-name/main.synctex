@@ -1,0 +1,23 @@
+SyncTeX Version:1
+Input:1:./main.tex
+Input:2:
+Output:pdf
+Magnification:1000
+Unit:1
+X Offset:0
+Y Offset:0
+Content:
+<1
+[1,1:0,0:100,100,0
+h1,1:0,0:10,0,0
+]
+>
+{1
+
+[1,2:0,0:100,100,0
+h1,2:10,10:10,0,0
+]
+}1
+Postamble:
+Count:5
+Post scriptum:

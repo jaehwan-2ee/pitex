@@ -543,6 +543,11 @@ jobs:
       - name: Unit tests (22.04 feature set)
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test --workspace --exclude pitex --no-default-features --features markdown-preview,equation-preview,embedded-preview
         working-directory: Linux
+      - name: In-process SyncTeX matches the CLI and meets the click budget
+        run: |
+          cargo test -p pitex-shell --no-default-features --features markdown-preview,equation-preview,embedded-preview --test synctex_cli_parity -- --ignored --nocapture
+          cargo test -p pitex-shell --no-default-features --features markdown-preview,equation-preview,embedded-preview --test synctex_click_latency -- --ignored --nocapture
+        working-directory: Linux
       - name: Rust IBus compatibility adapter
         run: cargo test -p pitex --no-default-features --features embedded-preview ibus_compat
         working-directory: Linux
@@ -639,6 +644,10 @@ jobs:
       - name: SyncTeX path mapping
         run: "cargo test -p pitex-shell --lib synctex::"
         working-directory: Windows
+      # In-process queries replay the CLI's recorded output byte for byte.
+      - name: In-process SyncTeX golden corpus
+        run: cargo test --manifest-path ../Linux/Cargo.toml -p synctex-core --test native
+        working-directory: Windows
       - name: Assistant model catalog
         run: "cargo test -p pitex-shell --lib catalog"
         working-directory: Windows
@@ -680,7 +689,7 @@ jobs:
         shell: pwsh
         run: |
           tlmgr update --self
-          tlmgr install xetex latex-bin cm amsfonts synctex bibtex
+          tlmgr install xetex latex-bin cm amsfonts synctex bibtex tools graphics mwe
       - name: Equation context, profile, and preview contracts
         id: windows_exact
         continue-on-error: true
@@ -689,6 +698,13 @@ jobs:
           cargo test --manifest-path ../Linux/Cargo.toml -p language-core --test equation_preview_syntax
           cargo test --manifest-path ../Linux/Cargo.toml -p build-core --test equation_exact
           cargo test -p pitex-shell --lib equation_preview::
+        working-directory: Windows
+      - name: In-process SyncTeX matches the native CLI and meets the click budget
+        id: windows_synctex
+        continue-on-error: true
+        run: |
+          cargo test -p pitex-shell --test synctex_cli_parity -- --ignored --nocapture
+          cargo test -p pitex-shell --test synctex_click_latency -- --ignored --nocapture
         working-directory: Windows
       - name: Real XeLaTeX unsaved editing preview and SyncTeX
         id: windows_preview
@@ -723,6 +739,7 @@ jobs:
         run: |
           test '${{ steps.windows_exact.outcome }}' = success
           test '${{ steps.windows_preview.outcome }}' = success
+          test '${{ steps.windows_synctex.outcome }}' = success
 
   preview-engine:
     name: Rust embedded preview helpers

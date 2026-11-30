@@ -1,0 +1,9458 @@
+pitex-synctex-golden 1
+output main.pdf
+@view 1 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 2 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 3 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 4 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:134.764618
+h:133.768356
+v:137.554138
+W:343.711060
+H:12.752151
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 5 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:159.975662
+y:156.585541
+h:133.768356
+v:158.522720
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 6 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:147.605377
+y:168.540710
+h:133.768356
+v:170.477890
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:458.107574
+y:156.585541
+h:133.768356
+v:158.522720
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 7 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:162.604721
+y:180.495880
+h:133.768356
+v:182.433060
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:449.648590
+y:168.540710
+h:133.768356
+v:170.477890
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 7 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:162.604721
+y:180.495880
+h:133.768356
+v:182.433060
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:449.648590
+y:168.540710
+h:133.768356
+v:170.477890
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 8 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:153.140182
+y:192.451050
+h:133.768356
+v:192.451050
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:410.203949
+y:180.495880
+h:133.768356
+v:182.433060
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 9 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:346.227997
+y:192.451050
+h:133.768356
+v:192.451050
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 10 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:204.406219
+h:133.768356
+v:204.406219
+W:343.711060
+H:4.289456
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 11 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:268.527740
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:304.658112
+y:228.688583
+h:303.462616
+v:228.688599
+W:39.257431
+H:21.045666
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:304.658112
+y:215.114914
+h:303.462616
+v:228.688599
+W:39.257431
+H:21.045666
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:303.462616
+y:221.854721
+h:303.462616
+v:228.688599
+W:39.257431
+H:21.045666
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:233.837601
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:221.854721
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:209.401367
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.577911
+y:212.390152
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:303.462616
+y:221.854721
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 12 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:268.527740
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:304.658112
+y:228.688583
+h:303.462616
+v:228.688599
+W:39.257431
+H:21.045666
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:304.658112
+y:215.114914
+h:303.462616
+v:228.688599
+W:39.257431
+H:21.045666
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:303.462616
+y:221.854721
+h:303.462616
+v:228.688599
+W:39.257431
+H:21.045666
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:233.837601
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:221.854721
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.527740
+y:209.401367
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:268.577911
+y:212.390152
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:221.854721
+h:268.527740
+v:234.833862
+W:208.951706
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:303.462616
+y:221.854721
+h:268.527740
+v:234.833862
+W:74.192329
+H:29.431379
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 13 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:150.566498
+y:248.253616
+h:133.768356
+v:250.190796
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 14 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:165.178375
+y:260.208771
+h:133.768356
+v:262.145935
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:408.649506
+y:248.253616
+h:133.768356
+v:250.190796
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 14 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:165.178375
+y:260.208771
+h:133.768356
+v:262.145935
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:408.649506
+y:248.253616
+h:133.768356
+v:250.190796
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 15 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:165.178375
+y:272.163940
+h:133.768356
+v:274.101105
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:382.964813
+y:260.208771
+h:133.768356
+v:262.145935
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 16 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:162.577042
+y:284.119110
+h:133.768356
+v:286.056274
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:358.742828
+y:272.163940
+h:133.768356
+v:274.101105
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 17 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:172.816437
+y:296.074280
+h:133.768356
+v:296.074280
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:331.337616
+y:284.119110
+h:133.768356
+v:286.056274
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 18 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:308.474548
+y:296.074280
+h:133.768356
+v:296.074280
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 19 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:308.474548
+y:296.074280
+h:133.768356
+v:296.074280
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 20 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:318.034637
+W:34.046898
+H:7.748713
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.987762
+W:52.822514
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:320.043823
+W:52.822514
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:328.533020
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 21 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:318.034637
+W:34.046898
+H:7.748713
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.987762
+W:52.822514
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:320.043823
+W:52.822514
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:328.533020
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 21 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:318.034637
+W:34.046898
+H:7.748713
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.987762
+W:52.822514
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:320.043823
+W:52.822514
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:328.533020
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 22 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:318.034637
+W:34.046898
+H:7.748713
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:332.148376
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:281.845734
+v:334.987762
+W:52.822514
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:281.845734
+v:320.043823
+W:52.822514
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:330.198853
+y:328.533020
+h:281.845734
+v:334.085541
+W:52.822514
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:133.768356
+v:334.987762
+W:343.711060
+H:10.948992
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:281.845734
+y:317.204437
+h:133.768356
+v:320.043823
+W:343.711060
+H:10.311354
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 23 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:287.991547
+y:353.527679
+h:287.991547
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:353.527679
+h:255.751251
+v:369.069550
+W:49.536572
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:287.991547
+y:365.482849
+h:287.991547
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:273.047577
+y:365.482849
+h:273.047577
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:365.482849
+h:255.751251
+v:369.069550
+W:49.536572
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:263.084900
+y:365.482849
+h:258.103577
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:273.047577
+y:353.527679
+h:273.047577
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:263.084900
+y:353.527679
+h:258.103577
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 24 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:287.991547
+y:353.527679
+h:287.991547
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:353.527679
+h:255.751251
+v:369.069550
+W:49.536572
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:287.991547
+y:365.482849
+h:287.991547
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:273.047577
+y:365.482849
+h:273.047577
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:365.482849
+h:255.751251
+v:369.069550
+W:49.536572
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:263.084900
+y:365.482849
+h:258.103577
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:273.047577
+y:353.527679
+h:273.047577
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:263.084900
+y:353.527679
+h:258.103577
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 25 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:319.678314
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 26 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:358.612030
+y:353.527679
+h:358.612030
+v:357.114258
+W:17.363140
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:347.936798
+y:353.527679
+h:342.955475
+v:357.114258
+W:15.656558
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:358.612030
+y:365.482849
+h:358.612030
+v:369.069427
+W:17.363140
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:347.936798
+y:365.482849
+h:342.955475
+v:369.069427
+W:15.656558
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.955475
+y:353.527679
+h:342.955475
+v:357.114258
+W:33.019699
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.955475
+y:365.482849
+h:342.955475
+v:369.069427
+W:33.019699
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.955475
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 27 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:234.995865
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:255.751251
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.678680
+y:359.604919
+h:234.995865
+v:369.069550
+W:141.256073
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:255.751251
+y:345.557495
+h:255.751251
+v:369.069580
+W:7.333643
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:370.993835
+y:345.557495
+h:342.678680
+v:369.069550
+W:33.573227
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.678680
+y:345.557495
+h:342.678680
+v:369.069550
+W:33.573227
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:297.954193
+y:345.557495
+h:297.954193
+v:369.069580
+W:7.333643
+H:23.910564
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 28 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:394.905914
+h:133.768356
+v:394.905914
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:394.905914
+h:133.768356
+v:394.905914
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 28 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:394.905914
+h:133.768356
+v:394.905914
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:394.905914
+h:133.768356
+v:394.905914
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 29 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:167.530716
+y:416.726807
+h:133.768356
+v:418.663971
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:243.792847
+y:413.111450
+h:133.768356
+v:418.663971
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 30 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:167.530716
+y:416.726807
+h:133.768356
+v:418.663971
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:243.792847
+y:413.111450
+h:133.768356
+v:418.663971
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 31 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:156.461075
+y:428.681976
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:438.963257
+y:416.726807
+h:133.768356
+v:418.663971
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:158.453598
+y:428.681976
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:282.503235
+y:425.066620
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:159.649109
+y:432.117523
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:159.649109
+y:424.759369
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:158.453598
+y:428.681976
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 32 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:359.249786
+y:428.681976
+h:133.768356
+v:432.117493
+W:343.711060
+H:11.852388
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 33 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:165.870209
+y:440.637146
+h:133.768356
+v:442.574310
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 34 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:163.379623
+y:452.592316
+h:133.768356
+v:454.529480
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 35 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:162.604721
+y:464.547485
+h:133.768356
+v:466.484650
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:453.070892
+y:452.592316
+h:133.768356
+v:454.529480
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 35 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:162.604721
+y:464.547485
+h:133.768356
+v:466.484650
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:453.070892
+y:452.592316
+h:133.768356
+v:454.529480
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 36 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:157.844818
+y:476.502655
+h:133.768356
+v:478.439819
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:445.850189
+y:464.547485
+h:133.768356
+v:466.484650
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 37 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:159.864960
+y:488.457825
+h:133.768356
+v:488.457825
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:392.561401
+y:476.502655
+h:133.768356
+v:478.439819
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 38 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:174.200089
+y:500.412994
+h:133.768356
+v:502.350159
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 39 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:174.200089
+y:500.412994
+h:133.768356
+v:502.350159
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 40 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:141.517090
+y:512.368164
+h:133.768356
+v:512.368164
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:477.479431
+y:500.412994
+h:133.768356
+v:502.350159
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 41 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:157.069885
+y:524.323303
+h:133.768356
+v:526.260498
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:432.988831
+y:512.368164
+h:133.768356
+v:512.368164
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 42 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:149.819321
+y:536.278503
+h:133.768356
+v:538.215698
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:387.356232
+y:524.323303
+h:133.768356
+v:526.260498
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 42 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:149.819321
+y:536.278503
+h:133.768356
+v:538.215698
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:387.356232
+y:524.323303
+h:133.768356
+v:526.260498
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 43 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:329.307007
+y:536.278503
+h:133.768356
+v:538.215698
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:159.228470
+y:548.233643
+h:133.768356
+v:550.170837
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 44 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:329.307007
+y:536.278503
+h:133.768356
+v:538.215698
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:159.228470
+y:548.233643
+h:133.768356
+v:550.170837
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 45 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:581.043823
+h:133.768356
+v:581.043823
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:581.043823
+h:133.768356
+v:581.043823
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 46 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:581.043823
+h:133.768356
+v:581.043823
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:581.043823
+h:133.768356
+v:581.043823
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 47 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:581.043823
+h:133.768356
+v:581.043823
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:581.043823
+h:133.768356
+v:581.043823
+W:343.711060
+H:9.962625
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 48 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.569107
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 49 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.569107
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 49 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.569107
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 50 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:231.430008
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 51 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:159.837311
+y:613.026611
+h:133.569107
+v:616.613220
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.569107
+y:613.026611
+h:133.569107
+v:616.613220
+W:26.268208
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:613.026611
+h:133.768356
+v:628.966919
+W:97.661659
+H:37.061001
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:204.088074
+y:613.026611
+h:133.569107
+v:616.613220
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 52 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.569107
+y:624.981812
+h:133.569107
+v:628.568420
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:231.430008
+y:613.026611
+h:133.569107
+v:616.613220
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:204.088074
+y:624.981812
+h:133.569107
+v:628.568420
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:231.430008
+y:613.026611
+h:133.768356
+v:628.966919
+W:97.661659
+H:37.061001
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:624.981812
+h:133.768356
+v:628.966919
+W:97.661659
+H:37.061001
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 53 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:231.430008
+y:624.981812
+h:133.569107
+v:628.568420
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:231.430008
+y:624.981812
+h:133.768356
+v:628.966919
+W:97.661659
+H:37.061001
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 54 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768356
+y:612.927063
+h:133.768356
+v:628.966919
+W:343.711060
+H:37.061001
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:159.837311
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:159.837311
+y:624.981812
+h:133.768356
+v:628.966919
+W:97.661659
+H:37.061001
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 55 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:161.165649
+y:636.881714
+h:133.768356
+v:638.818909
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 56 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:161.165649
+y:636.881714
+h:133.768356
+v:638.818909
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 56 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:161.165649
+y:636.881714
+h:133.768356
+v:638.818909
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 57 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:154.302505
+y:648.836853
+h:133.768356
+v:650.774048
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 58 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:169.772308
+y:660.792053
+h:133.768356
+v:662.729248
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:469.179352
+y:648.836853
+h:133.768356
+v:650.774048
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 59 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:153.140182
+y:672.747192
+h:133.768356
+v:674.684387
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:443.324829
+y:660.792053
+h:133.768356
+v:662.729248
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 60 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:477.479431
+y:672.747192
+h:133.768356
+v:674.684387
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:142.679398
+y:134.764618
+h:133.768356
+v:136.701797
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 61 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768356
+y:672.733521
+h:133.768356
+v:675.572876
+W:343.711060
+H:9.504367
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:308.564240
+y:134.764618
+h:133.768356
+v:136.701797
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:348.226074
+y:134.764618
+h:133.768356
+v:136.701797
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:144.860382
+y:672.733521
+h:133.768356
+v:672.733521
+W:15.243070
+H:6.664993
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:348.226074
+y:131.149261
+h:133.768356
+v:136.701797
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:144.860382
+y:669.920776
+h:133.768356
+v:672.733521
+W:15.243070
+H:6.664993
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:672.733521
+h:133.768356
+v:672.733521
+W:15.243070
+H:6.664993
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 62 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:153.140198
+y:146.719788
+h:133.768356
+v:148.656967
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:424.667542
+y:134.764618
+h:133.768356
+v:136.701797
+W:343.711060
+H:10.046797
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 63 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:152.033249
+y:158.674957
+h:133.768356
+v:158.674957
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:389.102570
+y:146.719788
+h:133.768356
+v:148.656967
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 63 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:152.033249
+y:158.674957
+h:133.768356
+v:158.674957
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:389.102570
+y:146.719788
+h:133.768356
+v:148.656967
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 64 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:148.324905
+y:170.630127
+h:133.768356
+v:172.567307
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:365.031433
+y:158.674957
+h:133.768356
+v:158.674957
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 65 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:324.774323
+y:170.630127
+h:133.768356
+v:172.567307
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:167.613739
+y:182.585281
+h:133.768356
+v:184.522461
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 66 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:261.773254
+y:182.585281
+h:133.768356
+v:184.522461
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:163.102875
+y:194.540451
+h:133.768356
+v:196.477631
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 67 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:256.662994
+y:194.540451
+h:133.768356
+v:196.477631
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 68 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:308.114594
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:99.895378
+h:133.768356
+v:99.895378
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:624.981812
+h:133.569107
+v:628.568420
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:613.026611
+h:133.569107
+v:616.613220
+W:26.268208
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768356
+y:600.672974
+h:133.569107
+v:604.259583
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:332.148376
+h:464.749359
+v:334.987762
+W:0.000000
+H:9.464493
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.660278
+y:332.148376
+h:276.660278
+v:334.987762
+W:0.000000
+H:9.464493
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:464.749359
+y:317.204437
+h:464.749359
+v:320.043823
+W:0.000000
+H:9.464493
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:276.579590
+y:317.204437
+h:276.579590
+v:320.043823
+W:0.000000
+H:9.464493
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:353.527679
+h:258.103577
+v:357.114258
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.955475
+y:365.482849
+h:342.955475
+v:369.069427
+W:15.656558
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:342.955475
+y:353.527679
+h:342.955475
+v:357.114258
+W:15.656558
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:258.103577
+y:365.482849
+h:258.103577
+v:369.069427
+W:14.943974
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:198.309738
+y:613.026611
+h:133.569107
+v:616.613220
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:231.629257
+y:624.981812
+h:133.569107
+v:628.568420
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:231.629257
+y:613.026611
+h:133.569107
+v:616.613220
+W:97.860909
+H:11.955168
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:206.495621
+h:133.768356
+v:206.495621
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 69 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:165.510468
+y:218.450790
+h:133.768356
+v:220.387970
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 70 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:161.608475
+y:230.405960
+h:133.768356
+v:232.343140
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:218.450790
+h:133.768356
+v:220.387970
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 70 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:161.608475
+y:230.405960
+h:133.768356
+v:232.343140
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:218.450790
+h:133.768356
+v:220.387970
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 71 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:163.711670
+y:242.361130
+h:133.768356
+v:244.298309
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:430.740173
+y:230.405960
+h:133.768356
+v:232.343140
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 72 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:156.461075
+y:254.316299
+h:133.768356
+v:256.253479
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:383.088379
+y:242.361130
+h:133.768356
+v:244.298309
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 73 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:319.002716
+y:254.316299
+h:133.768356
+v:256.253479
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:143.786346
+y:266.271454
+h:133.768356
+v:268.208618
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 74 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:284.038391
+y:266.271454
+h:133.768356
+v:268.208618
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 75 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:165.870209
+y:278.226624
+h:133.768356
+v:280.163788
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 76 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:165.870209
+y:278.226624
+h:133.768356
+v:280.163788
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 77 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:167.530716
+y:290.181793
+h:133.768356
+v:290.181793
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:455.230927
+y:278.226624
+h:133.768356
+v:280.163788
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 77 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:167.530716
+y:290.181793
+h:133.768356
+v:290.181793
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:455.230927
+y:278.226624
+h:133.768356
+v:280.163788
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 78 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:155.907608
+y:302.136963
+h:133.768356
+v:302.136963
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:418.809753
+y:290.181793
+h:133.768356
+v:290.181793
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 79 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:157.069885
+y:314.092133
+h:133.768356
+v:316.029297
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:390.505157
+y:302.136963
+h:133.768356
+v:302.136963
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 80 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:159.256165
+y:326.047302
+h:133.768356
+v:327.984467
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:379.552216
+y:314.092133
+h:133.768356
+v:316.029297
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 81 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:325.424683
+y:326.047302
+h:133.768356
+v:327.984467
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 82 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:477.479431
+y:326.047302
+h:133.768356
+v:327.984467
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 83 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:159.228470
+y:338.002472
+h:133.768356
+v:339.939636
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 84 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:164.541901
+y:349.957642
+h:133.768356
+v:351.894806
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 84 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:164.541901
+y:349.957642
+h:133.768356
+v:351.894806
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 85 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:153.140198
+y:361.912811
+h:133.768356
+v:363.849976
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:349.957642
+h:133.768356
+v:351.894806
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 86 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:156.765488
+y:373.867981
+h:133.768356
+v:375.805145
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:440.711700
+y:361.912811
+h:133.768356
+v:363.849976
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 87 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:155.215744
+y:385.823151
+h:133.768356
+v:387.760315
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:371.367218
+y:373.867981
+h:133.768356
+v:375.805145
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 88 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:355.981323
+y:385.823151
+h:133.768356
+v:387.760315
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:159.560547
+y:397.778320
+h:133.768356
+v:397.778320
+W:343.711060
+H:6.918498
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 89 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:161.165649
+y:409.733490
+h:133.768356
+v:411.670654
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 90 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:161.165649
+y:409.733490
+h:133.768356
+v:411.670654
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 91 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:157.900131
+y:421.688629
+h:133.768356
+v:423.625793
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 91 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:157.900131
+y:421.688629
+h:133.768356
+v:423.625793
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 92 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:168.942093
+y:433.643799
+h:133.768356
+v:435.580963
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:427.701416
+y:421.688629
+h:133.768356
+v:423.625793
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 93 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:157.844818
+y:445.598969
+h:133.768356
+v:447.536133
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:415.286469
+y:433.643799
+h:133.768356
+v:435.580963
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 94 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:157.069885
+y:457.554138
+h:133.768356
+v:459.491302
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:383.443176
+y:445.598969
+h:133.768356
+v:447.536133
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 95 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:332.492584
+y:457.554138
+h:133.768356
+v:459.491302
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:172.262970
+y:469.509308
+h:133.768356
+v:471.446472
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 96 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:177.520996
+y:481.464478
+h:133.768356
+v:483.401642
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 97 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:177.520996
+y:481.464478
+h:133.768356
+v:483.401642
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 98 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:158.702667
+y:493.419647
+h:133.768356
+v:495.356812
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 98 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:158.702667
+y:493.419647
+h:133.768356
+v:495.356812
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 99 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:167.613739
+y:505.374817
+h:133.768356
+v:507.311981
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:493.419647
+h:133.768356
+v:495.356812
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 100 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:155.907608
+y:517.330017
+h:133.768356
+v:519.267212
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:439.495148
+y:505.374817
+h:133.768356
+v:507.311981
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 101 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:168.942093
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:428.828522
+y:517.330017
+h:133.768356
+v:519.267212
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 102 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:352.835663
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 103 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:99.895378
+h:133.768356
+v:99.895378
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:212.280640
+y:672.733521
+h:133.768356
+v:675.572876
+W:343.711060
+H:9.504367
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:149.011429
+y:672.733521
+h:149.011429
+v:672.733521
+W:0.000000
+H:6.625149
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 104 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:99.895378
+h:133.768356
+v:99.895378
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:212.280640
+y:672.733521
+h:133.768356
+v:675.572876
+W:343.711060
+H:9.504367
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:149.011429
+y:672.733521
+h:149.011429
+v:672.733521
+W:0.000000
+H:6.625149
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 105 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:99.895378
+h:133.768356
+v:99.895378
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:212.280640
+y:672.733521
+h:133.768356
+v:675.572876
+W:343.711060
+H:9.504367
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:149.011429
+y:672.733521
+h:149.011429
+v:672.733521
+W:0.000000
+H:6.625149
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 105 5 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:99.895378
+h:133.768356
+v:99.895378
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:212.280640
+y:672.733521
+h:133.768356
+v:675.572876
+W:343.711060
+H:9.504367
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:149.011429
+y:672.733521
+h:149.011429
+v:672.733521
+W:0.000000
+H:6.625149
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 106 0 /tmp/pitex-synctex-corpus/math-tables/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:99.895378
+h:133.768356
+v:99.895378
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479431
+y:529.285156
+h:133.768356
+v:531.222351
+W:343.711060
+H:8.855677
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768356
+y:702.635132
+h:133.768356
+v:702.635132
+W:343.711060
+H:6.420366
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:212.280640
+y:672.733521
+h:133.768356
+v:675.572876
+W:343.711060
+H:9.504367
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:149.011429
+y:672.733521
+h:149.011429
+v:672.733521
+W:0.000000
+H:6.625149
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 1 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 2 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 3 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 4 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 5 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 6 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 7 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 7 5 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@view 8 0 /tmp/pitex-synctex-corpus/math-tables/./main.aux
+@edit 1 0 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:8
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:27
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:8
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:27
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:30
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:50
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:54
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:12
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:27
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:30
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:50
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:54
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:26
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:50
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:54
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:59
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:27
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:30
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:50
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:54
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:34
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:43
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:50
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:54
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:57
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:55
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:58
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:55
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:58
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:28
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:55
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:58
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 123.25 456.5
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 301.75 77.125
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 72.5 700.375
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:88
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:88
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:88
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:88
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:87
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:62
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:90
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:62
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:72
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:90
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:73
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:78
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:90
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:95
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:101
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:73
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:79
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:90
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:95
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:99
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:102
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:102
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:62
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:62
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:62
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:63
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:73
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:79
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:84
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:90
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:95
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:100
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:102
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:102
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:64
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:73
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:79
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:85
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:89
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:95
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:100
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:64
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:73
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:79
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:85
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:89
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:95
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:100
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:64
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:68
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:73
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:79
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:85
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:89
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:95
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:100
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:61
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 123.25 456.5
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:94
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 301.75 77.125
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:60
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 72.5 700.375
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/math-tables/./main.tex
+Line:103
+Column:-1
+Offset:0
+Context:
+SyncTeX result end

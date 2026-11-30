@@ -108,6 +108,8 @@ jobs:
           # pe-payload/ artifact carries Contents/Helpers + Contents/Resources.
           cp -R pe-payload/Contents/Helpers/.   "$APP/Contents/Helpers/"
           cp -R pe-payload/Contents/Resources/. "$APP/Contents/Resources/"
+          # The app links the vendored SyncTeX parser (MIT) for in-process lookups.
+          cp Packages/TexCore/Sources/CSyncTeX/upstream/LICENSE "$APP/Contents/Resources/SyncTeX-LICENSE.txt"
       - name: Audit bundled preview engine
         timeout-minutes: 10
         run: |

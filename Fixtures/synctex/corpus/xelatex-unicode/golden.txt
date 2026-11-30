@@ -1,0 +1,6739 @@
+pitex-synctex-golden 1
+output main.pdf
+@view 1 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 2 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 3 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 4 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 5 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:136.276154
+h:133.768372
+v:139.260269
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 6 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:146.280045
+y:160.124710
+h:133.768372
+v:162.338074
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 7 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:146.182755
+y:172.079880
+h:133.768372
+v:174.176498
+W:343.711060
+H:10.064780
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 7 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:146.182755
+y:172.079880
+h:133.768372
+v:174.176498
+W:343.711060
+H:10.064780
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 8 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:158.859818
+y:184.035049
+h:133.768372
+v:186.107346
+W:343.711060
+H:11.237142
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:432.210846
+y:172.079880
+h:133.768372
+v:174.176498
+W:343.711060
+H:10.064780
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 9 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:403.914520
+y:184.035049
+h:133.768372
+v:186.107346
+W:343.711060
+H:11.237142
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:143.731003
+y:195.990219
+h:133.768372
+v:198.203583
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 10 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:278.391937
+y:195.990219
+h:133.768372
+v:198.203583
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:158.358765
+y:207.945389
+h:133.768372
+v:210.158752
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 11 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:273.186981
+y:207.945389
+h:133.768372
+v:210.158752
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:150.084137
+y:219.900558
+h:133.768372
+v:221.972855
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 12 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:283.545105
+y:219.900558
+h:133.768372
+v:221.972855
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:152.501831
+y:231.855728
+h:133.768372
+v:234.069092
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 13 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:284.989868
+y:231.855728
+h:133.768372
+v:234.069092
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:150.084137
+y:243.810898
+h:133.768372
+v:245.883194
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 14 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:263.299835
+y:243.810898
+h:133.768372
+v:245.883194
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:146.620560
+y:255.766052
+h:133.768372
+v:257.979431
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 14 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:263.299835
+y:243.810898
+h:133.768372
+v:245.883194
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:146.620560
+y:255.766052
+h:133.768372
+v:257.979431
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 15 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:252.527115
+y:255.766052
+h:133.768372
+v:257.979431
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 16 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:185.653870
+y:267.721222
+h:133.768372
+v:269.934601
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:142.067322
+y:279.676392
+h:133.768372
+v:281.889771
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 17 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:185.653870
+y:267.721222
+h:133.768372
+v:269.934601
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:142.067322
+y:279.676392
+h:133.768372
+v:281.889771
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 18 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:168.985001
+y:279.676392
+h:133.768372
+v:281.889771
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:139.708008
+y:291.631561
+h:133.768372
+v:293.844940
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 19 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:205.171234
+y:291.631561
+h:133.768372
+v:293.844940
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:172.607101
+y:303.586731
+h:133.768372
+v:305.800110
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 20 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:225.228470
+y:303.586731
+h:133.768372
+v:305.800110
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:170.559113
+y:315.541901
+h:133.768372
+v:317.755280
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 21 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:250.031601
+y:315.541901
+h:133.768372
+v:317.755280
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 21 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:250.031601
+y:315.541901
+h:133.768372
+v:317.755280
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 22 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:180.312576
+y:327.497070
+h:133.768372
+v:329.710449
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:142.067322
+y:339.452240
+h:133.768372
+v:341.665619
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 23 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:180.312576
+y:327.497070
+h:133.768372
+v:329.710449
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:142.067322
+y:339.452240
+h:133.768372
+v:341.665619
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 24 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:178.392487
+y:339.452240
+h:133.768372
+v:341.665619
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 25 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:171.118546
+y:351.407410
+h:133.768372
+v:353.620789
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:139.708008
+y:363.362579
+h:133.768372
+v:365.575958
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 26 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:181.478577
+y:363.362579
+h:133.768372
+v:365.575958
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:139.708008
+y:375.317749
+h:133.768372
+v:377.531128
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 27 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:190.830688
+y:375.317749
+h:133.768372
+v:377.531128
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 28 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:477.479462
+y:375.317749
+h:133.768372
+v:377.531128
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 28 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:477.479462
+y:375.317749
+h:133.768372
+v:377.531128
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 29 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:162.693100
+y:182.585297
+h:133.768372
+v:184.798660
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:155.624878
+y:194.540466
+h:133.768372
+v:196.753830
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 30 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:162.693100
+y:182.585297
+h:133.768372
+v:184.798660
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:155.624878
+y:194.540466
+h:133.768372
+v:196.753830
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 31 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:199.772079
+y:194.540466
+h:133.768372
+v:196.753830
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:164.561096
+y:206.495636
+h:133.768372
+v:208.709000
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 32 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:240.349472
+y:206.495636
+h:133.768372
+v:208.709000
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:152.501831
+y:218.450806
+h:133.768372
+v:220.664169
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 33 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:247.573868
+y:218.450806
+h:133.768372
+v:220.664169
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:163.991943
+y:230.405975
+h:133.768372
+v:232.619339
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 34 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:264.204041
+y:230.405975
+h:133.768372
+v:232.619339
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:162.693100
+y:242.361145
+h:133.768372
+v:244.574509
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 35 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:283.625885
+y:242.361145
+h:133.768372
+v:244.574509
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:151.640793
+y:254.316315
+h:133.768372
+v:254.457367
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 35 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:283.625885
+y:242.361145
+h:133.768372
+v:244.574509
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:151.640793
+y:254.316315
+h:133.768372
+v:254.457367
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 36 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:308.793182
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:99.895393
+h:133.768372
+v:99.895393
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479462
+y:146.719803
+h:133.768372
+v:148.933167
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479462
+y:158.674973
+h:133.768372
+v:160.888336
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479462
+y:242.361145
+h:133.768372
+v:244.574509
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479462
+y:194.540466
+h:133.768372
+v:196.753830
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:477.479462
+y:182.585297
+h:133.768372
+v:184.798660
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 37 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:180.813629
+y:266.271484
+h:133.768372
+v:268.484863
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:142.067322
+y:278.226654
+h:133.768372
+v:280.440033
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 38 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:160.773697
+y:278.226654
+h:133.768372
+v:280.440033
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:150.084137
+y:290.181824
+h:133.768372
+v:292.395203
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 39 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:165.902832
+y:290.181824
+h:133.768372
+v:292.395203
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:172.607101
+y:302.136993
+h:133.768372
+v:304.350372
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 40 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:190.551178
+y:302.136993
+h:133.768372
+v:304.350372
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:139.708008
+y:314.092163
+h:133.768372
+v:316.305542
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 41 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:192.152283
+y:314.092163
+h:133.768372
+v:316.305542
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:164.921082
+y:326.047333
+h:133.768372
+v:328.260712
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 42 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:211.139359
+y:326.047333
+h:133.768372
+v:328.260712
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 42 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:211.139359
+y:326.047333
+h:133.768372
+v:328.260712
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 43 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:161.535339
+y:338.002502
+h:133.768372
+v:340.074799
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:155.902161
+y:349.957672
+h:133.768372
+v:352.029968
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 44 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:161.535339
+y:338.002502
+h:133.768372
+v:340.074799
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:155.902161
+y:349.957672
+h:133.768372
+v:352.029968
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 45 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:206.016968
+y:349.957672
+h:133.768372
+v:352.029968
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:170.700180
+y:361.912842
+h:133.768372
+v:364.126221
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 46 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:246.277771
+y:361.912842
+h:133.768372
+v:364.126221
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:168.438156
+y:373.868011
+h:133.768372
+v:375.940308
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 47 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:247.138397
+y:373.868011
+h:133.768372
+v:375.940308
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:144.120178
+y:385.823181
+h:133.768372
+v:388.036560
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 48 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:241.667633
+y:385.823181
+h:133.768372
+v:388.036560
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 49 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768372
+y:397.778351
+h:133.768372
+v:397.919403
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:99.895393
+h:133.768372
+v:99.895393
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 49 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768372
+y:397.778351
+h:133.768372
+v:397.919403
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:99.895393
+h:133.768372
+v:99.895393
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 50 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768372
+y:397.778351
+h:133.768372
+v:397.919403
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:99.895393
+h:133.768372
+v:99.895393
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 51 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768372
+y:397.778351
+h:133.768372
+v:397.919403
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:99.895393
+h:133.768372
+v:99.895393
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 52 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:133.768372
+y:397.778351
+h:133.768372
+v:397.919403
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:99.895393
+h:133.768372
+v:99.895393
+W:343.711060
+H:0.000000
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:133.768372
+y:702.635132
+h:133.768372
+v:702.635132
+W:343.711060
+H:7.394147
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 1 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 2 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 3 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 4 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 5 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 6 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 7 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 7 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./main.aux
+@view 1 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:133.768372
+y:411.349121
+h:133.768372
+v:414.333221
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:133.768372
+y:411.349121
+h:133.768372
+v:414.333221
+W:343.711060
+H:14.458262
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 2 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:156.052963
+y:435.197693
+h:133.768372
+v:437.411072
+W:343.711060
+H:10.473405
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 3 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:160.538101
+y:447.152863
+h:133.768372
+v:449.225159
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:477.479462
+y:435.197693
+h:133.768372
+v:437.411072
+W:343.711060
+H:10.473405
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 4 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:146.070862
+y:459.108032
+h:133.768372
+v:461.180328
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:477.479462
+y:447.152863
+h:133.768372
+v:449.225159
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 5 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:167.144180
+y:471.063202
+h:133.768372
+v:473.276581
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:477.479462
+y:459.108032
+h:133.768372
+v:461.180328
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 6 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:146.070862
+y:483.018372
+h:133.768372
+v:485.231750
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:477.479462
+y:471.063202
+h:133.768372
+v:473.276581
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 7 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:163.914108
+y:494.973541
+h:133.768372
+v:497.045837
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 7 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:163.914108
+y:494.973541
+h:133.768372
+v:497.045837
+W:343.711060
+H:9.641562
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 8 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:185.653870
+y:506.928711
+h:133.768372
+v:509.142090
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:157.337219
+y:518.883911
+h:133.768372
+v:521.097290
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 9 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:185.653870
+y:506.928711
+h:133.768372
+v:509.142090
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:157.337219
+y:518.883911
+h:133.768372
+v:521.097290
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 10 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:190.039124
+y:518.883911
+h:133.768372
+v:521.097290
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:173.570282
+y:530.839050
+h:133.768372
+v:533.052429
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 11 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:213.238708
+y:530.839050
+h:133.768372
+v:533.052429
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:144.879044
+y:542.794189
+h:133.768372
+v:545.007568
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 12 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:216.878418
+y:542.794189
+h:133.768372
+v:545.007568
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:166.969055
+y:554.749390
+h:133.768372
+v:556.962769
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 13 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:235.957275
+y:554.749390
+h:133.768372
+v:556.962769
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:178.113785
+y:566.704529
+h:133.768372
+v:568.917908
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 14 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:159.064133
+y:578.659729
+h:133.768372
+v:580.873108
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:169.561874
+y:590.614868
+h:133.768372
+v:592.828247
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 14 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:159.064133
+y:578.659729
+h:133.768372
+v:580.873108
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:169.561874
+y:590.614868
+h:133.768372
+v:592.828247
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 15 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:159.064133
+y:578.659729
+h:133.768372
+v:580.873108
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:169.561874
+y:590.614868
+h:133.768372
+v:592.828247
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 16 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:197.084290
+y:590.614868
+h:133.768372
+v:592.828247
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:164.561096
+y:602.570068
+h:133.768372
+v:604.783447
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 17 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:219.598785
+y:602.570068
+h:133.768372
+v:604.783447
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:152.458054
+y:614.525208
+h:133.768372
+v:616.738586
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 18 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:242.400574
+y:614.525208
+h:133.768372
+v:616.738586
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:172.607101
+y:626.480408
+h:133.768372
+v:628.693787
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 19 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:272.981689
+y:626.480408
+h:133.768372
+v:628.693787
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:171.604996
+y:638.435547
+h:133.768372
+v:638.576599
+W:343.711060
+H:7.710329
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 20 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:477.479462
+y:590.614868
+h:133.768372
+v:592.828247
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:477.479462
+y:602.570068
+h:133.768372
+v:604.783447
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 21 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:176.017166
+y:650.390747
+h:133.768372
+v:652.604126
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:171.176910
+y:662.345886
+h:133.768372
+v:664.559265
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 21 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:176.017166
+y:650.390747
+h:133.768372
+v:652.604126
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:1
+x:171.176910
+y:662.345886
+h:133.768372
+v:664.559265
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 22 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:1
+x:477.479462
+y:662.345886
+h:133.768372
+v:664.559265
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:170.311020
+y:134.764633
+h:133.768372
+v:136.977997
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 23 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:215.699890
+y:134.764633
+h:133.768372
+v:136.977997
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:170.311020
+y:146.719803
+h:133.768372
+v:148.933167
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 24 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:254.603592
+y:146.719803
+h:133.768372
+v:148.933167
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:150.186295
+y:158.674973
+h:133.768372
+v:160.888336
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 25 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:261.087006
+y:158.674973
+h:133.768372
+v:160.888336
+W:343.711060
+H:9.782636
+before:
+offset:-1
+middle:
+after:
+Output:main.pdf
+Page:2
+x:149.748489
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 26 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:259.268036
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 27 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:322.749298
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 28 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:322.749298
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 28 5 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:322.749298
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 29 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:322.749298
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@view 30 0 /tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+SyncTeX result begin
+Output:main.pdf
+Page:2
+x:322.749298
+y:170.630142
+h:133.768372
+v:172.843506
+W:343.711060
+H:10.181530
+before:
+offset:-1
+middle:
+after:
+SyncTeX result end
+@edit 1 0 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:12
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 0 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:12
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 50 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:12
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 100 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:12
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 150 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:19
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:3
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:12
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 200 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:14
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:15
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:3
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 250 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:11
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:15
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:3
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 300 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:10
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:15
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 350 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:22
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:11
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:15
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 400 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:11
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:15
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:17
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 450 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:11
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 500 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:11
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 550 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:11
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:16
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:1
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:5
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:9
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:13
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:20
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:21
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 600 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 123.25 456.5
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:4
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 301.75 77.125
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:6
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 1 72.5 700.375
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:44
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 0 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:44
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 50 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:44
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 100 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:39
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:44
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 150 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:31
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:44
+Column:-1
+Offset:0
+Context:
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:47
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 200 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 250 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 300 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 350 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:24
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 400 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:25
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:35
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:48
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 450 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 500 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 550 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 0
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 50
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 100
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 150
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 200
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:32
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 250
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:36
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 300
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:40
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 350
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:45
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 400
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 450
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 500
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 550
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 600
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 650
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 700
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 750
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 800
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 600 850
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 123.25 456.5
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 301.75 77.125
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./chapître.tex
+Line:23
+Column:-1
+Offset:0
+Context:
+SyncTeX result end
+@edit 2 72.5 700.375
+SyncTeX result begin
+Output:main.pdf
+Input:/tmp/pitex-synctex-corpus/xelatex-unicode/./main.tex
+Line:49
+Column:-1
+Offset:0
+Context:
+SyncTeX result end

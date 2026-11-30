@@ -51,11 +51,16 @@
     "ProjectCore"
    ]
   },
+  "CSyncTeX": {
+   "package": "Packages/TexCore",
+   "dependencies": []
+  },
   "SyncTeXCore": {
    "package": "Packages/TexCore",
    "dependencies": [
     "TexDomain",
-    "ProjectCore"
+    "ProjectCore",
+    "CSyncTeX"
    ]
   },
   "GitCore": {
