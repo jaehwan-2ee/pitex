@@ -407,6 +407,15 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
             sameRegions("random round \(round)")
         }
         compare("after random edits")
+        // A gutter click inside the recompute debounce: the regions and line
+        // starts are stale; the fold must still land and survive.
+        let stale = makeView("\\section{A}\n" + String(repeating: "w", count: 10_000) + "\nx\n\\section{B}\ny\nz\n")
+        let staleEngine = FoldEngine()
+        staleEngine.attach(to: stale)
+        stale.textStorage!.replaceCharacters(in: NSRange(location: 12, length: 10_000), with: "")
+        staleEngine.toggle(atLine: 3)
+        staleEngine.recompute()
+        check(staleEngine.regions.first { $0.headerLine == 3 }?.folded == true, "a fold made inside the debounce was lost")
         func median(_ action: () -> Void) -> Double {
             var times: [Double] = []
             for _ in 0..<5 {

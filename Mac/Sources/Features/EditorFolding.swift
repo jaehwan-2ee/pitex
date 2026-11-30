@@ -122,7 +122,8 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     }
 
     private func signature(of region: FoldRegion) -> String {
-        guard let text = textView?.string as NSString?, region.headerLine < lineStarts.count else { return region.command + "|" }
+        guard let text = textView?.string as NSString?, region.headerLine < lineStarts.count,
+              lineStarts[region.headerLine] <= text.length else { return region.command + "|" }
         let range = text.lineRange(for: NSRange(location: lineStarts[region.headerLine], length: 0))
         return region.command + "|" + text.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -192,6 +193,11 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     }
 
     func toggle(atLine line: Int) {
+        // A click inside the recompute debounce: the signature read below
+        // needs regions and line starts that match the current text.
+        if let storage = textView?.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
+            recompute()
+        }
         guard let index = regions.firstIndex(where: { $0.headerLine == line }) else { return }
         regions[index].folded.toggle()
         if regions[index].folded { regions[index].signature = signature(of: regions[index]) }
