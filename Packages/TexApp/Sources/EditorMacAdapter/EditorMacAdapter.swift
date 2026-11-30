@@ -324,10 +324,6 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     public var hasMarkedText: Bool { textView.hasMarkedText() }
     public var markedRange: NSRange { textView.markedRange() }
 
-    /// Called on the main actor after user-driven text changes. Used to drive
-    /// syntax highlighting and change monitors without taking ownership of text.
-    public var onTextDidChange: (@MainActor () -> Void)?
-
     /// Called after the selection changes (cursor moves, clicks, typing).
     /// Used for caret-driven chrome such as bracket matching.
     public var onSelectionDidChange: (@MainActor () -> Void)?
@@ -562,7 +558,6 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         inputVersion += 1
         scrollLineStarts = nil
         sessionTextView.findController?.contentDidChange()
-        onTextDidChange?()
         scheduleCompletionTrigger()
         submitPendingChangeIfNeeded()
     }
