@@ -438,6 +438,16 @@ enum AppearanceColorRole { case bodyText, commands, comments, braces, environmen
         fresh.textView.string = big.textView.string
         full.attach(to: fresh, fileExtension: "tex")
         checkColors(fresh.textView, big.textView)
+        // Releasing a text storage must release its EditorAnalysis immediately,
+        // without waiting for a weak-to-strong table to rehash.
+        weak var releasedAnalysis: EditorAnalysis?
+        autoreleasepool {
+            let ephemeral = NSTextStorage(string: "\\section{Temp}\nBody $x$.\n")
+            let analysis = EditorAnalysis.shared(for: ephemeral)
+            _ = analysis.syntax(.latex)
+            releasedAnalysis = analysis
+        }
+        precondition(releasedAnalysis == nil, "EditorAnalysis outlived its NSTextStorage")
         print("{\"operation\":\"macOS highlighting at 8 MB\",\"bytes\":\(large.utf8.count),\"attach_ms\":\(attachMs),\"pause_ms\":\(pause),\"pauses_ms\":\(pauses),\"highlight_fold_prose_ms\":\(parts)}")
         precondition(pause < 16, "a typing pause at 8 MB took \(pause) ms; the budget is 16 ms")
         print("PASS native TextKit: identical colors, Unicode offsets, preserved attributes and edit/rebind behavior")

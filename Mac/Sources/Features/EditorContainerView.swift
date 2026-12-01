@@ -61,7 +61,6 @@ struct EditorContainerView: NSViewRepresentable {
         textView.isContinuousSpellCheckingEnabled = spellCheckEnabled
         textView.isGrammarCheckingEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.font = AppearanceSettings.shared.editorFont
         // Room for the gutter overlay (fold triangles + numbers) on the left.
         textView.textContainerInset = NSSize(width: LineNumberGutterView.width + 10, height: 12)
         textView.minSize = NSSize(width: 0, height: 0)
@@ -355,11 +354,12 @@ struct EditorContainerView: NSViewRepresentable {
             guard let textView, let scrollSync,
                   let layoutManager = textView.layoutManager,
                   let textContainer = textView.textContainer else { return }
-            layoutManager.ensureLayout(for: textContainer)
-            let origin = NSPoint(
-                x: 0,
-                y: textView.visibleRect.minY - textView.textContainerOrigin.y
+            let visible = textView.visibleRect.offsetBy(
+                dx: -textView.textContainerOrigin.x,
+                dy: -textView.textContainerOrigin.y
             )
+            layoutManager.ensureLayout(forBoundingRect: visible, in: textContainer)
+            let origin = NSPoint(x: 0, y: visible.minY)
             guard layoutManager.numberOfGlyphs > 0 else { return }
             let glyph = layoutManager.glyphIndex(for: origin, in: textContainer)
             guard glyph < layoutManager.numberOfGlyphs else { return }
@@ -390,7 +390,10 @@ struct EditorContainerView: NSViewRepresentable {
                 x: point.x - textView.textContainerOrigin.x,
                 y: point.y - textView.textContainerOrigin.y
             )
-            layoutManager.ensureLayout(for: textContainer)
+            layoutManager.ensureLayout(
+                forBoundingRect: NSRect(origin: containerPoint, size: NSSize(width: 1, height: 1)),
+                in: textContainer
+            )
             guard layoutManager.numberOfGlyphs > 0 else { return false }
             let glyph = layoutManager.glyphIndex(for: containerPoint, in: textContainer)
             guard glyph < layoutManager.numberOfGlyphs else { return false }
@@ -421,7 +424,9 @@ struct EditorContainerView: NSViewRepresentable {
     private func applyAppearance(to scrollView: NSScrollView) {
         let appearance = AppearanceSettings.shared
         let textView = adapter.textView
-        textView.font = appearance.editorFont
+        if textView.font != appearance.editorFont {
+            textView.font = appearance.editorFont
+        }
         textView.backgroundColor = appearance.color(for: .editorBackground)
         textView.insertionPointColor = appearance.color(for: .bodyText)
         // Do NOT set textView.textColor: the setter repaints the entire
@@ -682,7 +687,6 @@ final class MinimapOverlayView: NSView {
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private let padding: CGFloat = 4
     private var cachedImage: NSImage?
-    private var cachedScale: CGFloat = 0
     private var refreshTask: Task<Void, Never>?
 
     func invalidateContent() {
@@ -759,17 +763,28 @@ final class MinimapOverlayView: NSView {
         invalidateContent()
     }
 
+    // Large non-contiguous documents avoid synchronous full layout in the minimap.
+    private func usesLaidOutFragments(_ layout: NSLayoutManager, _ storage: NSTextStorage) -> Bool {
+        storage.length <= 262_144 || layout.firstUnlaidCharacterIndex() >= storage.length
+    }
+
+    private func liveVerticalScale(for textView: NSTextView) -> CGFloat {
+        min(max(bounds.height - 2 * padding, 0) / max(textView.bounds.height, 1), 0.28)
+    }
+
     private func verticalScale() -> CGFloat {
         guard let textView, let layout = textView.layoutManager,
-              let container = textView.textContainer else { return 0 }
-        layout.ensureLayout(for: container)
-        return min(max(bounds.height - 2 * padding, 0) / max(textView.bounds.height, 1), 0.28)
+              let container = textView.textContainer,
+              let storage = textView.textStorage else { return 0 }
+        if usesLaidOutFragments(layout, storage) {
+            layout.ensureLayout(for: container)
+        }
+        return liveVerticalScale(for: textView)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard !isHidden, let textView, bounds.width > 0, bounds.height > 0 else { return }
         if cachedImage == nil {
-            cachedScale = verticalScale()
             let image = NSImage(size: bounds.size)
             image.lockFocusFlipped(true)
             drawDocument()
@@ -780,7 +795,7 @@ final class MinimapOverlayView: NSView {
         }
         cachedImage?.draw(in: bounds, from: .zero, operation: .sourceOver,
                           fraction: 1, respectFlipped: true, hints: nil)
-        let scale = cachedScale
+        let scale = liveVerticalScale(for: textView)
         let visible = textView.visibleRect
         let viewport = NSRect(x: 1, y: padding + visible.minY * scale,
                               width: max(bounds.width - 2, 0), height: visible.height * scale)
@@ -793,8 +808,12 @@ final class MinimapOverlayView: NSView {
               let container = textView.textContainer, let storage = textView.textStorage else { return }
         NSColor(white: 0.5, alpha: 0.16).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
-        let scale = cachedScale
+        let scale = verticalScale()
         guard scale > 0 else { return }
+        guard usesLaidOutFragments(layout, storage) else {
+            drawSampledDocument(storage: storage)
+            return
+        }
         // Unwrapped, the container is unbounded; scale to the laid-out document width instead.
         let horizontalScale = max(bounds.width - 10, 0) / max(min(container.size.width, textView.bounds.width), 1)
         let text = storage.string as NSString
@@ -831,6 +850,43 @@ final class MinimapOverlayView: NSView {
                    height: max(rect.height * scale * 0.62, 0.5)).fill()
         }
 
+    }
+
+    private func drawSampledDocument(storage: NSTextStorage) {
+        let text = storage.string as NSString
+        let length = text.length
+        guard length > 0 else { return }
+        let usableHeight = max(bounds.height - 2 * padding, 1)
+        let usableWidth = max(bounds.width - 10, 1)
+        let pixelsPerPoint = window?.backingScaleFactor ?? 2
+        let samples = max(1, Int((usableHeight * pixelsPerPoint).rounded()))
+        let bodyColor = AppearanceSettings.shared.color(for: .bodyText)
+        let maxColumns: CGFloat = 100
+        let barHeight = max(1 / pixelsPerPoint, 0.5)
+        var cachedLine = NSRange(location: NSNotFound, length: 0)
+        var cachedBar: (x: CGFloat, width: CGFloat, color: NSColor)?
+        for step in 0..<samples {
+            let offset = min(Int(Double(step) / Double(samples) * Double(length)), length - 1)
+            if cachedLine.location == NSNotFound || offset < cachedLine.location || offset >= NSMaxRange(cachedLine) {
+                cachedLine = text.lineRange(for: NSRange(location: offset, length: 0))
+                let first = text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, range: cachedLine)
+                if first.location == NSNotFound {
+                    cachedBar = nil
+                } else {
+                    let last = text.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, options: .backwards, range: cachedLine)
+                    let indent = CGFloat(min(first.location - cachedLine.location, Int(maxColumns)))
+                    let span = CGFloat(min(NSMaxRange(last) - first.location, Int(maxColumns)))
+                    let x = 5 + (indent / maxColumns) * usableWidth
+                    let remaining = max(usableWidth - (x - 5), 1)
+                    let w = max(min((span / maxColumns) * usableWidth, remaining), 1)
+                    let color = storage.attribute(.foregroundColor, at: first.location, effectiveRange: nil) as? NSColor ?? bodyColor
+                    cachedBar = (x, w, color.withAlphaComponent(0.85))
+                }
+            }
+            guard let bar = cachedBar else { continue }
+            bar.color.setFill()
+            NSRect(x: bar.x, y: padding + CGFloat(step) / pixelsPerPoint, width: bar.width, height: barHeight).fill()
+        }
     }
 
     override func mouseDown(with event: NSEvent) { scroll(to: event) }
@@ -945,9 +1001,11 @@ final class GhostCompletionOverlayView: NSView {
               let layout = textView.layoutManager,
               let container = textView.textContainer
         else { return }
-        layout.ensureLayout(for: container)
         let text = textView.string as NSString
         let charIndex = min(max(anchor, 0), text.length)
+        if text.length > 0 {
+            layout.ensureLayout(forCharacterRange: NSRange(location: min(charIndex, text.length - 1), length: 1))
+        }
         let glyph = layout.glyphIndexForCharacter(at: charIndex)
 
         // The caret line's glyph rect — at EOF there is no glyph, so fall

@@ -8,12 +8,12 @@ import LanguageCore
 /// only there when it is next read.
 @MainActor
 final class EditorAnalysis {
-    private static let entries = NSMapTable<NSTextStorage, EditorAnalysis>(keyOptions: [.weakMemory, .objectPointerPersonality],
-                                                                          valueOptions: .strongMemory)
+    // Associated directly with NSTextStorage so analysis releases immediately on storage dealloc.
+    private static var associationKey: UInt8 = 0
     static func shared(for storage: NSTextStorage) -> EditorAnalysis {
-        if let value = entries.object(forKey: storage) { return value }
+        if let value = objc_getAssociatedObject(storage, &associationKey) as? EditorAnalysis { return value }
         let value = EditorAnalysis(storage)
-        entries.setObject(value, forKey: storage)
+        objc_setAssociatedObject(storage, &associationKey, value, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         return value
     }
 
