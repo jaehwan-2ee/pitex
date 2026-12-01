@@ -43,6 +43,7 @@ pub mod turn_state;
 pub mod turn_view;
 pub mod update;
 mod window_ipc;
+pub mod workspace_ops;
 
 // Unit tests that mutate/read the process PATH must not overlap.
 #[cfg(test)]
