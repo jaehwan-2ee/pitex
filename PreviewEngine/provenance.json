@@ -428,7 +428,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "src/lib.rs",
-   "sha256": "48d8a175a1000018b8fa29ae750bdc0934eb2ef95038a2138fc264378bda8390"
+   "sha256": "8957ea3c11f85e709f50414b83a2066e08e63bef58932cc5700e51d43ba357d6"
   },
   {
    "license_in_file": "MIT",
@@ -660,7 +660,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/xetex/common/texlive_provider.rs",
-   "sha256": "4e2959c7a2af6468d6fcfdd0cff5376b6e51c1f617a0a441df99a52a4b75c7b0",
+   "sha256": "d6ad6cbb77ace6006a4bf5923e9338a00ef5934d22343d381529313bb10d08ef",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/common/texlive_provider.c",
@@ -1269,7 +1269,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/xetex/common/texlive_provider.rs",
-   "sha256": "b3b2520222b03423c0b2a4763a7dffb490869c83b036d3a2232812680955158b",
+   "sha256": "226cb9ac7a67cf1add8f9776802473634a510e96c5f4174b6b14a1ca289e6d84",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/common/texlive_provider.c",
@@ -1818,6 +1818,18 @@
    "upstream_license": "MIT/X11 (SIL International)",
    "upstream_path": "src/engine/layout/xetex-XeTeXFontMgr_FC.cpp",
    "upstream_sha256": "bffffa93891c0f81fe5760de09e4a8fb224dddba42bf84137ef276108bc94cd9"
+  },
+  {
+   "license_in_file": "AGPL-3.0-or-later (Pitex)",
+   "origin": "pitex",
+   "path": "src/shared/lsr_cache.rs",
+   "sha256": "d6cf57f50c671bd4dce2da8aa5e45e0e4ec5a5f0bc3075182f67f92f0f59bfbf"
+  },
+  {
+   "license_in_file": "AGPL-3.0-or-later (Pitex)",
+   "origin": "pitex",
+   "path": "src/shared/lsr_cache_tests.rs",
+   "sha256": "9c4d4758590d4901a1e02c48cc820c467ca62ae4f8f2f32fac576368d5088d3b"
   },
   {
    "license_in_file": "MIT/X11 (SIL International)",

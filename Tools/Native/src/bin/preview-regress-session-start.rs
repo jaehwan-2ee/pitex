@@ -1,8 +1,8 @@
 //! Session start cost through the long-lived preview protocol. A cold build
 //! whose AUX and TOC files appear in the first pass must still rerun to resolve
 //! references, but the rerun resumes the running engine at `\begin{document}`
-//! instead of launching a new one (Linux), and the TeX Live file list is asked of
-//! kpsewhich once per session rather than once per process.
+//! instead of launching a new one (Linux), and the parsed TeX Live `ls-R` index
+//! is cached in `--cache` so subsequent sessions make zero `kpsewhich` calls.
 use pitex_native_tools::{
     preview_regression::{self, Session},
     TempDir,
@@ -97,8 +97,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     fs::create_dir(&root)?;
     fs::write(root.join("main.tex"), SOURCE)?;
     let cache = work.join("cache");
-    // The first session may build the format; measure the next one.
-    cold_session(&bin, &root, &cache, &path, &counter)?;
+    // The first session populates the format and ls-R index cache with one kpsewhich call;
+    // a second cold session sharing that cache must hit the cached ls-R index with zero calls.
+    let (_, _, first_calls) = cold_session(&bin, &root, &cache, &path, &counter)?;
+    if first_calls != 1 {
+        return Err(format!(
+            "first session listed ls-R {first_calls} times, expected 1"
+        )
+        .into());
+    }
     let (text, log, calls) = cold_session(&bin, &root, &cache, &path, &counter)?;
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     for expected in ["Contents", "1 First", "2 Second", "See Section 2 on page 1"] {
@@ -115,9 +122,26 @@ fn run() -> Result<(), Box<dyn Error>> {
     if launches != if cfg!(target_os = "macos") { 2 } else { 1 } {
         return Err(format!("the AUX rerun launched {launches} engine processes").into());
     }
-    // Each launch would list ls-R again without the driver's exported list.
-    if calls != 1 {
-        return Err(format!("kpsewhich listed ls-R {calls} times in one session, expected 1").into());
+    if calls != 0 {
+        return Err(format!("warm-cache session listed ls-R {calls} times, expected 0").into());
+    }
+    // Changing the TeX search environment must invalidate the cached ls-R index.
+    let shims2 = work.join("shims2");
+    fs::create_dir(&shims2)?;
+    let shim2 = shims2.join("kpsewhich");
+    fs::copy(&shim, &shim2)?;
+    fs::set_permissions(&shim2, fs::Permissions::from_mode(0o755))?;
+    let path2 = format!(
+        "{}:{}",
+        shims2.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (_, _, invalidated_calls) = cold_session(&bin, &root, &cache, &path2, &counter)?;
+    if invalidated_calls != 1 {
+        return Err(format!(
+            "session after PATH change listed ls-R {invalidated_calls} times, expected 1"
+        )
+        .into());
     }
     if fs::read_to_string(root.join("main.tex"))? != SOURCE
         || root.join("main.aux").exists()
@@ -125,7 +149,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     {
         return Err("preview wrote into the project".into());
     }
-    println!("PASS: session-start: cold AUX/TOC rerun resolved in one engine process, one ls-R listing");
+    println!("PASS: session-start: cold AUX/TOC rerun resolved in one engine process, cached ls-R index reused with 0 kpsewhich calls");
     Ok(())
 }
 
