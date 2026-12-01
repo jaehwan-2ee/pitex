@@ -612,14 +612,50 @@ impl BibTeXEntry {
     /// Every whitespace-separated query word occurs, ignoring case, in the
     /// key, title, author or year.
     pub fn matches(&self, query: &str) -> bool {
-        let haystack = [Some(&self.key), self.title.as_ref(), self.author.as_ref(), self.year.as_ref()]
+        if query.chars().all(char::is_whitespace) {
+            return true;
+        }
+        let fields = [
+            Some(self.key.as_str()),
+            self.title.as_deref(),
+            self.author.as_deref(),
+            self.year.as_deref(),
+        ];
+        // `split_ascii_whitespace` excludes vertical tab (0x0b), unlike `split_whitespace`.
+        if query.is_ascii() && !query.as_bytes().contains(&0x0b) {
+            return query.split_ascii_whitespace().all(|word| {
+                let needle = word.as_bytes();
+                fields.into_iter().flatten().any(|field| {
+                    if field.is_ascii() {
+                        contains_ignore_ascii_case(field.as_bytes(), needle)
+                    } else {
+                        field.to_lowercase().contains(&word.to_ascii_lowercase())
+                    }
+                })
+            });
+        }
+        let lower_query = query.to_lowercase();
+        let lower_fields: Vec<String> = fields
             .into_iter()
             .flatten()
-            .map(|field| field.to_lowercase())
-            .collect::<Vec<_>>()
-            .join("\n");
-        query.to_lowercase().split_whitespace().all(|word| haystack.contains(word))
+            .map(str::to_lowercase)
+            .collect();
+        lower_query
+            .split_whitespace()
+            .all(|word| lower_fields.iter().any(|field| field.contains(word)))
     }
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

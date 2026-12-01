@@ -124,13 +124,13 @@ pub struct UiHandles {
     pub sidebar_section_dropdown: RefCell<Option<gtk4::DropDown>>,
     pub outline_list: RefCell<Option<gio::ListStore>>,
     pub labels_list: RefCell<Option<gio::ListStore>>,
-    pub bib_list: RefCell<Option<gtk4::ListBox>>,
+    pub bib_list: RefCell<Option<gio::ListStore>>,
     pub bib_filter: RefCell<Option<gtk4::SearchEntry>>,
     pub todo_list: RefCell<Option<gtk4::ListBox>>,
     pub todo_add_button: RefCell<Option<gtk4::Button>>,
     pub workspace_list: RefCell<Option<gtk4::ListBox>>,
     pub workspace_popover: RefCell<Option<gtk4::Popover>>,
-    pub project_list: RefCell<Option<gtk4::ListBox>>,
+    pub project_list: RefCell<Option<gio::ListStore>>,
     pub project_output_sep: RefCell<Option<gtk4::Widget>>,
     pub project_output_list: RefCell<Option<gtk4::ListBox>>,
     pub pin_button: RefCell<Option<gtk4::Button>>,
@@ -487,6 +487,7 @@ pub struct AppState {
     pub workspace_selection: crate::workspace_ops::WorkspaceSelection,
     pub workspace_visible_order: Vec<String>,
     pub workspace_dir_set: std::collections::HashSet<String>,
+    pub(crate) workspace_tree_cache: RefCell<crate::workspace_tree::WorkspaceTreeCache>,
 }
 
 fn pdf_render_key(hash: u64, page: usize, scale: f64) -> u64 {
@@ -639,6 +640,7 @@ impl AppState {
             workspace_selection: crate::workspace_ops::WorkspaceSelection::default(),
             workspace_visible_order: Vec::new(),
             workspace_dir_set: std::collections::HashSet::new(),
+            workspace_tree_cache: RefCell::new(crate::workspace_tree::WorkspaceTreeCache::default()),
         };
         state.wire_model_callbacks();
         // `completion.contextProvider` — reads live workspace state
@@ -1821,6 +1823,7 @@ impl AppState {
         self.workspace_selection.clear();
         self.workspace_visible_order.clear();
         self.workspace_dir_set.clear();
+        self.workspace_tree_cache.borrow_mut().clear();
         self.shutdown_agent();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
@@ -2493,6 +2496,7 @@ impl AppState {
         self.workspace_visible_order.clear();
         self.workspace_dir_set.clear();
         self.recovery_signature = None;
+        self.workspace_tree_cache.borrow_mut().clear();
         self.model.close();
         self.refresh_phase();
     }
@@ -3838,58 +3842,29 @@ impl AppState {
             }
             if changed[2] {
             if let Some(list) = ui.bib_list.borrow().as_ref() {
-                clear_list(list);
-                let mut shown = 0;
+                let mut rows = Vec::new();
                 for (i, item) in self.model.bibliography_items.iter().enumerate() {
                     let entry = &item.entry;
                     if !entry.matches(&self.bibliography_filter) {
                         continue;
                     }
-                    shown += 1;
-                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-                    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
-                    body.set_hexpand(true);
                     let meta = [entry.author.as_deref(), entry.year.as_deref(), Some(item.file.as_str())]
                         .into_iter()
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    for (text, dim) in [(Some(entry.key.as_str()), false), (entry.title.as_deref(), false), (Some(meta.as_str()), true)] {
-                        let Some(text) = text else { continue };
-                        let label = gtk4::Label::new(Some(text));
-                        label.set_xalign(0.0);
-                        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                        if dim {
-                            label.add_css_class("dim-label");
-                            label.add_css_class("caption");
-                        }
-                        body.append(&label);
-                    }
-                    row.append(&body);
-                    // Activating the row cites the key in a .tex; this button
-                    // opens the entry and is the keyboard path to it.
-                    let open = gtk4::Button::from_icon_name("go-jump-symbolic");
-                    open.add_css_class("flat");
-                    open.set_valign(gtk4::Align::Center);
-                    let open_label = tr(lang, "sidebar.bib_open_entry");
-                    compat::initial_tooltip(&open, &open_label);
-                    open.update_property(&[gtk4::accessible::Property::Label(&open_label)]);
-                    open.connect_clicked(move |_| with_app_state_mut(move |s| s.bibliography_action(i, true)));
-                    row.append(&open);
-                    row.set_margin_start(8);
-                    row.set_margin_end(8);
-                    row.set_margin_top(3);
-                    row.set_margin_bottom(3);
-                    row.set_widget_name(&format!("bib-{i}"));
-                    list.append(&row);
+                    rows.push(BibRow::Entry {
+                        index: i,
+                        key: entry.key.clone(),
+                        title: entry.title.clone(),
+                        meta,
+                    });
                 }
-                if shown == 0 {
+                if rows.is_empty() {
                     let key = if self.model.bibliography_items.is_empty() { "sidebar.no_bib" } else { "sidebar.bib_no_match" };
-                    let row = gtk4::Label::new(Some(&tr(lang, key)));
-                    row.add_css_class("dim-label");
-                    row.set_margin_top(20);
-                    list.append(&row);
+                    rows.push(BibRow::Empty(tr(lang, key)));
                 }
+                sync_store_rows(list, rows);
             }
             }
             if changed[3] {
@@ -3918,10 +3893,11 @@ impl AppState {
                 crate::workspace_tree::render_workspace_tree(list, self, lang);
             }
             if let Some(list) = ui.project_list.borrow().as_ref() {
-                clear_list(list);
+                let mut rows = Vec::new();
                 for node in &self.model.document_project.tree {
-                    append_project_node(list, node, 0, &self.model.project_url, &self.model);
+                    collect_project_rows(&mut rows, node, 0, &self.model.project_url, &self.model);
                 }
+                sync_store_rows(list, rows);
             }
             if let (Some(sep), Some(list)) = (ui.project_output_sep.borrow().as_ref(), ui.project_output_list.borrow().as_ref()) {
                 clear_list(list);
@@ -6193,6 +6169,379 @@ pub(crate) fn row_list(store: &gio::ListStore, activate: impl Fn(u32) + 'static)
 pub(crate) fn set_rows(store: &gio::ListStore, rows: Vec<ListRow>) {
     let rows: Vec<glib::BoxedAnyObject> = rows.into_iter().map(glib::BoxedAnyObject::new).collect();
     store.splice(0, store.n_items(), &rows);
+}
+
+/// Update a `gio::ListStore` of `BoxedAnyObject<T>` with minimal splices so
+/// `gtk4::ListView` keeps its pooled row widgets and scroll position across
+/// small updates (such as moving the active-file highlight or toggling one folder).
+fn sync_store_rows<T: PartialEq + 'static>(store: &gio::ListStore, rows: Vec<T>) {
+    let old_len = store.n_items() as usize;
+    let new_len = rows.len();
+    let matches_at = |old_idx: usize, new_item: &T| -> bool {
+        store
+            .item(old_idx as u32)
+            .and_downcast::<glib::BoxedAnyObject>()
+            .is_some_and(|obj| *obj.borrow::<T>() == *new_item)
+    };
+    let mut prefix = 0usize;
+    if old_len == new_len {
+        let mut changed = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            if !matches_at(i, row) {
+                changed.push(i);
+                if changed.len() > 8 {
+                    break;
+                }
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        if changed.len() <= 8 {
+            let mut cursor = 0usize;
+            for (i, row) in rows.into_iter().enumerate() {
+                if i == changed[cursor] {
+                    store.splice(i as u32, 1, &[glib::BoxedAnyObject::new(row)]);
+                    cursor += 1;
+                    if cursor == changed.len() {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        prefix = changed[0];
+    }
+    let min_len = old_len.min(new_len);
+    while prefix < min_len && matches_at(prefix, &rows[prefix]) {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < min_len - prefix
+        && matches_at(old_len - 1 - suffix, &rows[new_len - 1 - suffix])
+    {
+        suffix += 1;
+    }
+    let remove = old_len - prefix - suffix;
+    let insert_end = new_len - suffix;
+    if remove == 0 && prefix == insert_end {
+        return;
+    }
+    let middle: Vec<glib::BoxedAnyObject> = rows
+        .into_iter()
+        .skip(prefix)
+        .take(insert_end - prefix)
+        .map(glib::BoxedAnyObject::new)
+        .collect();
+    store.splice(prefix as u32, remove as u32, &middle);
+}
+
+#[derive(PartialEq, Eq)]
+enum BibRow {
+    Entry {
+        index: usize,
+        key: String,
+        title: Option<String>,
+        meta: String,
+    },
+    Empty(String),
+}
+
+fn bib_row_list(
+    store: &gio::ListStore,
+    state: &Rc<RefCell<AppState>>,
+    lang: &'static str,
+) -> gtk4::ListView {
+    let factory = gtk4::SignalListItemFactory::new();
+    let state_for_setup = state.clone();
+    factory.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
+        body.set_hexpand(true);
+        let key_label = gtk4::Label::new(None);
+        key_label.set_xalign(0.0);
+        key_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let title_label = gtk4::Label::new(None);
+        title_label.set_xalign(0.0);
+        title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let meta_label = gtk4::Label::new(None);
+        meta_label.set_xalign(0.0);
+        meta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        meta_label.add_css_class("dim-label");
+        meta_label.add_css_class("caption");
+        body.append(&key_label);
+        body.append(&title_label);
+        body.append(&meta_label);
+        row.append(&body);
+
+        let open = gtk4::Button::from_icon_name("go-jump-symbolic");
+        open.add_css_class("flat");
+        open.set_valign(gtk4::Align::Center);
+        let open_label = tr(
+            state_for_setup.try_borrow().map(|s| s.language).unwrap_or(lang),
+            "sidebar.bib_open_entry",
+        );
+        open.update_property(&[gtk4::accessible::Property::Label(&open_label)]);
+        compat::dynamic_tooltip(&open, {
+            let state = state_for_setup.clone();
+            move || state.try_borrow().ok().map(|s| tr(s.language, "sidebar.bib_open_entry"))
+        });
+        let weak_item = item.downgrade();
+        let state = state_for_setup.clone();
+        open.connect_clicked(move |_| {
+            let index = weak_item
+                .upgrade()
+                .and_then(|i| i.item())
+                .and_downcast::<glib::BoxedAnyObject>()
+                .and_then(|obj| match &*obj.borrow::<BibRow>() {
+                    BibRow::Entry { index, .. } => Some(*index),
+                    BibRow::Empty(_) => None,
+                });
+            if let Some(index) = index {
+                with_state_mut(&state, move |s| s.bibliography_action(index, true));
+            }
+        });
+        row.append(&open);
+        row.set_margin_start(8);
+        row.set_margin_end(8);
+        item.set_child(Some(&row));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let (Some(row), Some(data)) = (item.child(), item.item().and_downcast::<glib::BoxedAnyObject>()) else { return };
+        let body = row.first_child().and_downcast::<gtk4::Box>().unwrap();
+        let open = body.next_sibling().and_downcast::<gtk4::Button>().unwrap();
+        let key_label = body.first_child().and_downcast::<gtk4::Label>().unwrap();
+        let title_label = key_label.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        let meta_label = title_label.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        match &*data.borrow::<BibRow>() {
+            BibRow::Entry { key, title, meta, .. } => {
+                key_label.set_text(key);
+                key_label.set_xalign(0.0);
+                key_label.remove_css_class("dim-label");
+                if let Some(title) = title {
+                    title_label.set_text(title);
+                    title_label.set_visible(true);
+                } else {
+                    title_label.set_visible(false);
+                }
+                meta_label.set_text(meta);
+                meta_label.set_visible(true);
+                open.set_visible(true);
+                row.set_margin_top(3);
+                row.set_margin_bottom(3);
+                item.set_activatable(true);
+            }
+            BibRow::Empty(msg) => {
+                key_label.set_text(msg);
+                key_label.set_xalign(0.5);
+                key_label.add_css_class("dim-label");
+                title_label.set_visible(false);
+                meta_label.set_visible(false);
+                open.set_visible(false);
+                row.set_margin_top(20);
+                row.set_margin_bottom(3);
+                item.set_activatable(false);
+            }
+        };
+    });
+    let view = gtk4::ListView::new(Some(gtk4::NoSelection::new(Some(store.clone()))), Some(factory));
+    view.set_single_click_activate(true);
+    let store_for_act = store.clone();
+    let state = state.clone();
+    view.connect_activate(move |_, position| {
+        let index = store_for_act
+            .item(position)
+            .and_downcast::<glib::BoxedAnyObject>()
+            .and_then(|obj| match &*obj.borrow::<BibRow>() {
+                BibRow::Entry { index, .. } => Some(*index),
+                BibRow::Empty(_) => None,
+            });
+        if let Some(index) = index {
+            with_state_mut(&state, move |s| s.bibliography_action(index, false));
+        }
+    });
+    view
+}
+
+#[derive(PartialEq, Eq)]
+enum ProjectRow {
+    Dir {
+        path: String,
+        name: String,
+        depth: u32,
+        collapsed: bool,
+    },
+    File {
+        url: PathBuf,
+        name: String,
+        depth: u32,
+        icon: &'static str,
+        badge: Option<&'static str>,
+        active: bool,
+    },
+}
+
+fn collect_project_rows(
+    out: &mut Vec<ProjectRow>,
+    node: &project_feature::ProjectFileNode,
+    depth: u32,
+    root: &Option<PathBuf>,
+    model: &crate::model::WorkspaceModel,
+) {
+    if node.is_directory {
+        let collapsed = model.collapsed_project_dirs.contains(&node.path);
+        out.push(ProjectRow::Dir {
+            path: node.path.clone(),
+            name: node.name.clone(),
+            depth,
+            collapsed,
+        });
+        if !collapsed {
+            for child in node.children.as_deref().unwrap_or(&[]) {
+                collect_project_rows(out, child, depth + 1, root, model);
+            }
+        }
+        return;
+    }
+    let url = root
+        .as_ref()
+        .map(|r| r.join(&node.path))
+        .unwrap_or_else(|| PathBuf::from(&node.path));
+    let is_source = WorkspaceModel::is_source_file(&url);
+    let icon = if !is_source {
+        "image-x-generic-symbolic"
+    } else if url.extension().map(|e| e == "bib").unwrap_or(false) {
+        "accessories-dictionary-symbolic"
+    } else {
+        "x-office-document-symbolic"
+    };
+    let badge = if is_source && model.pinned_build_target.as_ref() == Some(&url) {
+        Some("emblem-important-symbolic")
+    } else if is_source && model.automatic_build_target.as_ref() == Some(&url) {
+        Some("applications-engineering-symbolic")
+    } else {
+        None
+    };
+    let active = model.active_document_url.as_ref() == Some(&url);
+    out.push(ProjectRow::File {
+        url,
+        name: node.name.clone(),
+        depth,
+        icon,
+        badge,
+        active,
+    });
+    for child in node.children.as_deref().unwrap_or(&[]) {
+        collect_project_rows(out, child, depth + 1, root, model);
+    }
+}
+
+fn project_row_list(store: &gio::ListStore, state: &Rc<RefCell<AppState>>) -> gtk4::ListView {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
+        row.set_margin_end(8);
+        let disclosure = gtk4::Image::new();
+        let spacer = gtk4::Label::new(None);
+        spacer.set_width_chars(1);
+        let icon = gtk4::Image::new();
+        let name = gtk4::Label::new(None);
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        let badge = gtk4::Image::new();
+        row.append(&disclosure);
+        row.append(&spacer);
+        row.append(&icon);
+        row.append(&name);
+        row.append(&badge);
+        item.downcast_ref::<gtk4::ListItem>().unwrap().set_child(Some(&row));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let (Some(row), Some(data)) = (item.child(), item.item().and_downcast::<glib::BoxedAnyObject>()) else { return };
+        let disclosure = row.first_child().and_downcast::<gtk4::Image>().unwrap();
+        let spacer = disclosure.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        let icon = spacer.next_sibling().and_downcast::<gtk4::Image>().unwrap();
+        let name = icon.next_sibling().and_downcast::<gtk4::Label>().unwrap();
+        let badge = name.next_sibling().and_downcast::<gtk4::Image>().unwrap();
+        match &*data.borrow::<ProjectRow>() {
+            ProjectRow::Dir { name: label, depth, collapsed, .. } => {
+                disclosure.set_icon_name(Some(if *collapsed {
+                    "pan-end-symbolic"
+                } else {
+                    "pan-down-symbolic"
+                }));
+                disclosure.set_visible(true);
+                spacer.set_visible(false);
+                icon.set_icon_name(Some("folder-symbolic"));
+                icon.set_visible(true);
+                name.set_text(label);
+                name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                badge.set_visible(false);
+                row.remove_css_class("pitex-tab-active");
+                row.set_margin_start(8 + (*depth as i32) * 24);
+                row.set_margin_top(3);
+                row.set_margin_bottom(3);
+                item.set_activatable(true);
+            }
+            ProjectRow::File { name: label, depth, icon: icon_name, badge: badge_icon, active, .. } => {
+                disclosure.set_visible(false);
+                spacer.set_visible(true);
+                icon.set_icon_name(Some(icon_name));
+                icon.set_visible(true);
+                name.set_text(label);
+                name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                badge.set_icon_name(*badge_icon);
+                badge.set_visible(badge_icon.is_some());
+                if *active {
+                    row.add_css_class("pitex-tab-active");
+                } else {
+                    row.remove_css_class("pitex-tab-active");
+                }
+                row.set_margin_start(8 + (*depth as i32) * 24);
+                row.set_margin_top(3);
+                row.set_margin_bottom(3);
+                item.set_activatable(true);
+            }
+        };
+    });
+    let view = gtk4::ListView::new(Some(gtk4::NoSelection::new(Some(store.clone()))), Some(factory));
+    view.set_single_click_activate(true);
+    let store_for_act = store.clone();
+    let state = state.clone();
+    view.connect_activate(move |_, position| {
+        let action = store_for_act
+            .item(position)
+            .and_downcast::<glib::BoxedAnyObject>()
+            .map(|obj| match &*obj.borrow::<ProjectRow>() {
+                ProjectRow::Dir { path, .. } => Ok(path.clone()),
+                ProjectRow::File { url, .. } => Err(url.clone()),
+            });
+        match action {
+            Some(Ok(dir_path)) => {
+                let state = state.clone();
+                glib::idle_add_local_once(move || {
+                    with_state_mut(&state, move |s| {
+                        s.model.toggle_project_dir(&dir_path);
+                        s.refresh_sidebar();
+                    });
+                });
+            }
+            Some(Err(url)) => {
+                with_state_mut(&state, move |s| {
+                    if WorkspaceModel::is_source_file(&url) {
+                        s.activate_document(url);
+                    } else {
+                        s.open_external(&url);
+                    }
+                });
+            }
+            None => {}
+        }
+    });
+    view
 }
 
 fn clear_list(list: &gtk4::ListBox) {
@@ -8822,20 +9171,12 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     {
         let scroll = gtk4::ScrolledWindow::new();
         scroll.set_vexpand(true);
-        let list = gtk4::ListBox::new();
-        list.set_selection_mode(gtk4::SelectionMode::None);
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let list = bib_row_list(&store, state, lang);
         list.add_css_class("navigation-sidebar");
         a11y(&list, "pitex.sidebar.bibtex", "sidebar.outline");
-        {
-            let state = state.clone();
-            list.connect_row_activated(move |_, row| {
-                let name = row.child().map(|c| c.widget_name().to_string()).unwrap_or_default();
-                let Some(index) = name.strip_prefix("bib-").and_then(|n| n.parse::<usize>().ok()) else { return };
-                with_state_mut(&state, move |s| s.bibliography_action(index, false));
-            });
-        }
         scroll.set_child(Some(&list));
-        ui.bib_list.replace(Some(list));
+        ui.bib_list.replace(Some(store));
         let page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         let filter = gtk4::SearchEntry::new();
         filter.set_placeholder_text(Some(&tr(lang, "sidebar.bib_filter")));
@@ -8983,11 +9324,11 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     let dependency_scroll = gtk4::ScrolledWindow::new();
     dependency_scroll.set_vexpand(true);
     dependency_scroll.set_min_content_height(140);
-    let dependency_list = gtk4::ListBox::new();
-    dependency_list.set_selection_mode(gtk4::SelectionMode::None);
+    let dependency_store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let dependency_list = project_row_list(&dependency_store, state);
     dependency_list.add_css_class("navigation-sidebar");
     dependency_scroll.set_child(Some(&dependency_list));
-    ui.project_list.replace(Some(dependency_list));
+    ui.project_list.replace(Some(dependency_store));
     project_page.append(&dependency_scroll);
     let output_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
     output_sep.set_margin_start(10);
@@ -10345,6 +10686,10 @@ mod pdf_perf_tests;
 #[cfg(test)]
 #[path = "../tests/support/typing_pause_perf.rs"]
 mod typing_pause_perf_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/project_perf.rs"]
+mod project_perf_tests;
 
 #[cfg(test)]
 mod image_picture_tests {

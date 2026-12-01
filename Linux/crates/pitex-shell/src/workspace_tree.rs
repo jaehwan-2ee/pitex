@@ -4,7 +4,7 @@
 //! local/remote file actions.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -65,98 +65,171 @@ fn collect_subdirectories_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
 
 // ─── Tree rendering ─────────────────────────────────────────────────────────
 
-pub(crate) fn render_workspace_tree(
-    list: &gtk4::ListBox,
-    state: &mut AppState,
-    lang: &str,
-) {
-    dismiss_workspace_popover();
-    while let Some(row) = list.row_at_index(0) {
-        list.remove(&row);
-    }
-    state.workspace_visible_order.clear();
-    state.workspace_dir_set.clear();
-
-    let root = state.model.project_url.clone();
-    let rel_files: Vec<String> = state
-        .model
-        .project_files
-        .iter()
-        .filter_map(|url| {
-            root.as_ref()
-                .and_then(|r| workspace_ops::relative_posix_path(url, r))
-        })
-        .collect();
-    let rel_dirs: Vec<String> = state
-        .model
-        .project_dirs
-        .iter()
-        .filter_map(|url| {
-            root.as_ref()
-                .and_then(|r| workspace_ops::relative_posix_path(url, r))
-        })
-        .collect();
-
-    if state.model.project_scan_limited {
-        let note = gtk4::Label::new(Some(&crate::l10n::tr(lang, "sidebar.scan_limited")));
-        note.add_css_class("dim-label");
-        note.set_wrap(true);
-        note.set_xalign(0.0);
-        note.set_margin_start(8);
-        note.set_margin_end(8);
-        note.set_margin_top(6);
-        note.set_margin_bottom(6);
-        list.append(&note);
-    }
-
-    let tree = project_feature::build_project_file_tree_with_dirs(&rel_files, &rel_dirs);
-    let mut existing = HashSet::new();
-    collect_all_paths(&tree, &mut existing);
-    state.workspace_selection.prune(&existing);
-
-    let mut visible_order = Vec::new();
-    let mut dir_set = HashSet::new();
-    for node in &tree {
-        append_workspace_node(
-            list,
-            node,
-            0,
-            &root,
-            &state.model,
-            &state.workspace_selection,
-            &mut visible_order,
-            &mut dir_set,
-        );
-    }
-    state.workspace_visible_order = visible_order;
-    state.workspace_dir_set = dir_set;
+#[derive(Default)]
+pub(crate) struct WorkspaceTreeCache {
+    list: glib::WeakRef<gtk4::ListBox>,
+    tree_key: Option<(
+        Option<PathBuf>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+        bool,
+        Option<String>,
+        Option<String>,
+        String,
+    )>,
+    tree: Vec<project_feature::ProjectFileNode>,
+    all_paths: HashSet<String>,
+    collapsed: HashSet<String>,
+    rows: HashMap<String, (gtk4::ListBoxRow, gtk4::Box)>,
+    active_path: Option<String>,
+    selected_paths: HashSet<String>,
+    focused_path: Option<String>,
 }
 
-fn collect_all_paths(nodes: &[project_feature::ProjectFileNode], out: &mut HashSet<String>) {
+impl WorkspaceTreeCache {
+    pub(crate) fn clear(&mut self) {
+        self.list.set(None);
+        self.tree_key = None;
+        self.tree.clear();
+        self.all_paths.clear();
+        self.collapsed.clear();
+        self.rows.clear();
+        self.active_path = None;
+        self.selected_paths.clear();
+        self.focused_path = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches_key(
+        &self,
+        root: &Option<PathBuf>,
+        files: &[PathBuf],
+        dirs: &[PathBuf],
+        scan_limited: bool,
+        pinned_rel: &Option<String>,
+        auto_rel: &Option<String>,
+        lang: &str,
+    ) -> bool {
+        let Some((k_root, k_files, k_dirs, k_limited, k_pinned, k_auto, k_lang)) =
+            self.tree_key.as_ref()
+        else {
+            return false;
+        };
+        k_root == root
+            && k_limited == &scan_limited
+            && k_pinned == pinned_rel
+            && k_auto == auto_rel
+            && k_lang == lang
+            && k_files.as_slice() == files
+            && k_dirs.as_slice() == dirs
+    }
+}
+
+fn rel_for_target(target: Option<&Path>, root: Option<&Path>) -> Option<String> {
+    workspace_ops::relative_posix_path(target?, root?)
+}
+
+fn fast_relative_posix(url: &Path, root: &Path) -> Option<String> {
+    if let Ok(rel) = url.strip_prefix(root) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    workspace_ops::relative_posix_path(url, root)
+}
+
+fn sync_selection_and_focus_classes(
+    cache: &mut WorkspaceTreeCache,
+    selection: &workspace_ops::WorkspaceSelection,
+) -> Option<gtk4::ListBoxRow> {
+    let next_selected: HashSet<String> = selection.selected_paths().into_iter().collect();
+    if cache.selected_paths != next_selected {
+        for old in cache.selected_paths.difference(&next_selected) {
+            if let Some((_, row)) = cache.rows.get(old) {
+                row.remove_css_class("pitex-ws-selected");
+            }
+        }
+        for new in next_selected.difference(&cache.selected_paths) {
+            if let Some((_, row)) = cache.rows.get(new) {
+                row.add_css_class("pitex-ws-selected");
+            }
+        }
+        cache.selected_paths = next_selected;
+    }
+
+    let next_focused = selection.focus().map(str::to_string);
+    if cache.focused_path != next_focused {
+        if let Some(old) = &cache.focused_path {
+            if let Some((_, row)) = cache.rows.get(old) {
+                row.remove_css_class("pitex-ws-focused");
+            }
+        }
+        if let Some(new) = &next_focused {
+            if let Some((_, row)) = cache.rows.get(new) {
+                row.add_css_class("pitex-ws-focused");
+            }
+        }
+        cache.focused_path = next_focused;
+    }
+    cache
+        .focused_path
+        .as_deref()
+        .and_then(|p| cache.rows.get(p).map(|(lbr, _)| lbr.clone()))
+}
+
+fn sync_workspace_row_classes(
+    cache: &mut WorkspaceTreeCache,
+    active_rel: Option<String>,
+    selection: &workspace_ops::WorkspaceSelection,
+) {
+    if cache.active_path != active_rel {
+        if let Some(old) = &cache.active_path {
+            if let Some((_, row)) = cache.rows.get(old) {
+                row.remove_css_class("pitex-tab-active");
+            }
+        }
+        if let Some(new) = &active_rel {
+            if let Some((_, row)) = cache.rows.get(new) {
+                row.add_css_class("pitex-tab-active");
+            }
+        }
+        cache.active_path = active_rel;
+    }
+    let _ = sync_selection_and_focus_classes(cache, selection);
+}
+
+fn flatten_visible_nodes<'a>(
+    nodes: &'a [project_feature::ProjectFileNode],
+    depth: u32,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<(&'a project_feature::ProjectFileNode, u32)>,
+) {
     for node in nodes {
-        out.insert(node.path.clone());
-        if let Some(children) = &node.children {
-            collect_all_paths(children, out);
+        out.push((node, depth));
+        if node.is_directory {
+            if !collapsed.contains(&node.path) {
+                if let Some(children) = node.children.as_deref() {
+                    flatten_visible_nodes(children, depth + 1, collapsed, out);
+                }
+            }
+        } else if let Some(children) = node.children.as_deref() {
+            flatten_visible_nodes(children, depth + 1, collapsed, out);
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_workspace_node(
-    list: &gtk4::ListBox,
+fn build_workspace_row(
     node: &project_feature::ProjectFileNode,
     depth: u32,
     root: &Option<PathBuf>,
-    model: &WorkspaceModel,
+    collapsed: bool,
+    pinned_rel: Option<&str>,
+    auto_rel: Option<&str>,
+    active_rel: Option<&str>,
     selection: &workspace_ops::WorkspaceSelection,
-    visible_order: &mut Vec<String>,
-    dir_set: &mut HashSet<String>,
-) {
-    visible_order.push(node.path.clone());
-    if node.is_directory {
-        dir_set.insert(node.path.clone());
-    }
-
+) -> (gtk4::ListBoxRow, gtk4::Box) {
     let indent = 8 + (depth as i32) * 20;
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
     row.set_widget_name(&format!("ws-row:{}", node.path));
@@ -179,7 +252,6 @@ fn append_workspace_node(
         .unwrap_or_else(|| PathBuf::from(&node.path));
 
     if node.is_directory {
-        let collapsed = model.collapsed_project_dirs.contains(&node.path);
         let disclosure = gtk4::Image::from_icon_name(if collapsed {
             "pan-end-symbolic"
         } else {
@@ -197,23 +269,7 @@ fn append_workspace_node(
         let lbr = gtk4::ListBoxRow::new();
         lbr.set_child(Some(&row));
         attach_row_interactions(&lbr, &node.path, true, &url);
-        list.append(&lbr);
-
-        if !collapsed {
-            for child in node.children.as_deref().unwrap_or(&[]) {
-                append_workspace_node(
-                    list,
-                    child,
-                    depth + 1,
-                    root,
-                    model,
-                    selection,
-                    visible_order,
-                    dir_set,
-                );
-            }
-        }
-        return;
+        return (lbr, row);
     }
 
     let is_source = WorkspaceModel::is_source_file(&url);
@@ -234,34 +290,211 @@ fn append_workspace_node(
     row.append(&icon);
     row.append(&name);
 
-    let std_url = standardize(url.clone());
-    if is_source && model.pinned_build_target.as_ref() == Some(&std_url) {
+    if is_source && pinned_rel == Some(node.path.as_str()) {
         row.append(&gtk4::Image::from_icon_name("emblem-important-symbolic"));
-    } else if is_source && model.automatic_build_target.as_ref() == Some(&std_url) {
+    } else if is_source && auto_rel == Some(node.path.as_str()) {
         row.append(&gtk4::Image::from_icon_name(
             "applications-engineering-symbolic",
         ));
     }
-    if model.active_document_url.as_ref() == Some(&std_url) {
+    if active_rel == Some(node.path.as_str()) {
         row.add_css_class("pitex-tab-active");
     }
 
     let lbr = gtk4::ListBoxRow::new();
     lbr.set_child(Some(&row));
     attach_row_interactions(&lbr, &node.path, false, &url);
-    list.append(&lbr);
+    (lbr, row)
+}
 
-    for child in node.children.as_deref().unwrap_or(&[]) {
-        append_workspace_node(
-            list,
-            child,
-            depth + 1,
-            root,
-            model,
-            selection,
-            visible_order,
-            dir_set,
+pub(crate) fn render_workspace_tree(
+    list: &gtk4::ListBox,
+    state: &mut AppState,
+    lang: &str,
+) {
+    dismiss_workspace_popover();
+
+    let root = state.model.project_url.clone();
+    let active_rel = rel_for_target(state.model.active_document_url.as_deref(), root.as_deref());
+    let pinned_rel = rel_for_target(state.model.pinned_build_target.as_deref(), root.as_deref());
+    let auto_rel = rel_for_target(state.model.automatic_build_target.as_deref(), root.as_deref());
+
+    let mut cache_ref = state.workspace_tree_cache.borrow_mut();
+    let cache = &mut *cache_ref;
+    let same_list = cache.list.upgrade().as_ref() == Some(list);
+    if same_list
+        && cache.matches_key(
+            &root,
+            &state.model.project_files,
+            &state.model.project_dirs,
+            state.model.project_scan_limited,
+            &pinned_rel,
+            &auto_rel,
+            lang,
+        )
+    {
+        state.workspace_selection.prune(&cache.all_paths);
+        if cache.collapsed == state.model.collapsed_project_dirs {
+            // Fast path: file switch, selection, or focus move — update CSS
+            // classes on the changed rows in place without rebuilding the tree.
+            sync_workspace_row_classes(cache, active_rel, &state.workspace_selection);
+            return;
+        }
+        // Only folder collapse state changed: remove hidden descendants,
+        // flip disclosure arrows, and insert newly expanded descendants in place.
+        let mut flat = Vec::new();
+        flatten_visible_nodes(&cache.tree, 0, &state.model.collapsed_project_dirs, &mut flat);
+        let new_visible_set: HashSet<&str> = flat.iter().map(|(n, _)| n.path.as_str()).collect();
+        let removed: Vec<String> = cache
+            .rows
+            .keys()
+            .filter(|p| !new_visible_set.contains(p.as_str()))
+            .cloned()
+            .collect();
+        for path in removed {
+            if let Some((lbr, _)) = cache.rows.remove(&path) {
+                list.remove(&lbr);
+            }
+        }
+        let mut visible_order = Vec::with_capacity(flat.len());
+        let mut dir_set = HashSet::new();
+        let offset = i32::from(state.model.project_scan_limited);
+        for (idx, (node, depth)) in flat.iter().enumerate() {
+            visible_order.push(node.path.clone());
+            if node.is_directory {
+                dir_set.insert(node.path.clone());
+            }
+            if let Some((_, row)) = cache.rows.get(&node.path) {
+                if node.is_directory {
+                    let is_collapsed = state.model.collapsed_project_dirs.contains(&node.path);
+                    let was_collapsed = cache.collapsed.contains(&node.path);
+                    if is_collapsed != was_collapsed {
+                        if let Some(disclosure) = row.first_child().and_downcast::<gtk4::Image>() {
+                            disclosure.set_icon_name(Some(if is_collapsed {
+                                "pan-end-symbolic"
+                            } else {
+                                "pan-down-symbolic"
+                            }));
+                        }
+                    }
+                }
+            } else {
+                let is_collapsed =
+                    node.is_directory && state.model.collapsed_project_dirs.contains(&node.path);
+                let (lbr, row) = build_workspace_row(
+                    node,
+                    *depth,
+                    &root,
+                    is_collapsed,
+                    pinned_rel.as_deref(),
+                    auto_rel.as_deref(),
+                    active_rel.as_deref(),
+                    &state.workspace_selection,
+                );
+                list.insert(&lbr, offset + idx as i32);
+                cache.rows.insert(node.path.clone(), (lbr, row));
+            }
+        }
+        cache.collapsed = state.model.collapsed_project_dirs.clone();
+        sync_workspace_row_classes(cache, active_rel, &state.workspace_selection);
+        state.workspace_visible_order = visible_order;
+        state.workspace_dir_set = dir_set;
+        return;
+    }
+
+    let tree_key = (
+        root.clone(),
+        state.model.project_files.clone(),
+        state.model.project_dirs.clone(),
+        state.model.project_scan_limited,
+        pinned_rel.clone(),
+        auto_rel.clone(),
+        lang.to_string(),
+    );
+
+    while let Some(row) = list.row_at_index(0) {
+        list.remove(&row);
+    }
+    cache.rows.clear();
+    state.workspace_visible_order.clear();
+    state.workspace_dir_set.clear();
+
+    let mut seen_files = HashSet::new();
+    let rel_files: Vec<String> = state
+        .model
+        .project_files
+        .iter()
+        .filter_map(|url| root.as_deref().and_then(|r| fast_relative_posix(url, r)))
+        .filter(|rel| seen_files.insert(rel.clone()))
+        .collect();
+    let mut seen_dirs = HashSet::new();
+    let rel_dirs: Vec<String> = state
+        .model
+        .project_dirs
+        .iter()
+        .filter_map(|url| root.as_deref().and_then(|r| fast_relative_posix(url, r)))
+        .filter(|rel| seen_dirs.insert(rel.clone()))
+        .collect();
+
+    if state.model.project_scan_limited {
+        let note = gtk4::Label::new(Some(&crate::l10n::tr(lang, "sidebar.scan_limited")));
+        note.add_css_class("dim-label");
+        note.set_wrap(true);
+        note.set_xalign(0.0);
+        note.set_margin_start(8);
+        note.set_margin_end(8);
+        note.set_margin_top(6);
+        note.set_margin_bottom(6);
+        list.append(&note);
+    }
+
+    let tree = project_feature::build_project_file_tree_with_dirs(&rel_files, &rel_dirs);
+    let mut existing = HashSet::new();
+    collect_all_paths(&tree, &mut existing);
+    state.workspace_selection.prune(&existing);
+
+    let mut flat = Vec::new();
+    flatten_visible_nodes(&tree, 0, &state.model.collapsed_project_dirs, &mut flat);
+    let mut visible_order = Vec::with_capacity(flat.len());
+    let mut dir_set = HashSet::new();
+    for (node, depth) in flat {
+        visible_order.push(node.path.clone());
+        if node.is_directory {
+            dir_set.insert(node.path.clone());
+        }
+        let is_collapsed =
+            node.is_directory && state.model.collapsed_project_dirs.contains(&node.path);
+        let (lbr, row) = build_workspace_row(
+            node,
+            depth,
+            &root,
+            is_collapsed,
+            pinned_rel.as_deref(),
+            auto_rel.as_deref(),
+            active_rel.as_deref(),
+            &state.workspace_selection,
         );
+        list.append(&lbr);
+        cache.rows.insert(node.path.clone(), (lbr, row));
+    }
+    state.workspace_visible_order = visible_order;
+    state.workspace_dir_set = dir_set;
+    cache.list.set(Some(list));
+    cache.tree_key = Some(tree_key);
+    cache.tree = tree;
+    cache.all_paths = existing;
+    cache.collapsed = state.model.collapsed_project_dirs.clone();
+    cache.active_path = active_rel;
+    cache.selected_paths = state.workspace_selection.selected_paths().into_iter().collect();
+    cache.focused_path = state.workspace_selection.focus().map(str::to_string);
+}
+
+fn collect_all_paths(nodes: &[project_feature::ProjectFileNode], out: &mut HashSet<String>) {
+    for node in nodes {
+        out.insert(node.path.clone());
+        if let Some(children) = &node.children {
+            collect_all_paths(children, out);
+        }
     }
 }
 
@@ -567,29 +800,38 @@ impl AppState {
             let Some(list) = ui.workspace_list.borrow().clone() else {
                 return;
             };
-            let mut focused_row: Option<gtk4::ListBoxRow> = None;
-            let mut child = list.first_child();
-            while let Some(row_widget) = child {
-                if let Some(lbr) = row_widget.downcast_ref::<gtk4::ListBoxRow>() {
-                    if let Some(box_child) = lbr.child() {
-                        let name = box_child.widget_name();
-                        if let Some(rel) = name.strip_prefix("ws-row:") {
-                            if self.workspace_selection.is_selected(rel) {
-                                box_child.add_css_class("pitex-ws-selected");
-                            } else {
-                                box_child.remove_css_class("pitex-ws-selected");
-                            }
-                            if self.workspace_selection.is_focused(rel) {
-                                box_child.add_css_class("pitex-ws-focused");
-                                focused_row = Some(lbr.clone());
-                            } else {
-                                box_child.remove_css_class("pitex-ws-focused");
+            let focused_row = {
+                let mut cache = self.workspace_tree_cache.borrow_mut();
+                if cache.list.upgrade().as_ref() == Some(&list) {
+                    sync_selection_and_focus_classes(&mut cache, &self.workspace_selection)
+                } else {
+                    drop(cache);
+                    let mut found: Option<gtk4::ListBoxRow> = None;
+                    let mut child = list.first_child();
+                    while let Some(row_widget) = child {
+                        if let Some(lbr) = row_widget.downcast_ref::<gtk4::ListBoxRow>() {
+                            if let Some(box_child) = lbr.child() {
+                                let name = box_child.widget_name();
+                                if let Some(rel) = name.strip_prefix("ws-row:") {
+                                    if self.workspace_selection.is_selected(rel) {
+                                        box_child.add_css_class("pitex-ws-selected");
+                                    } else {
+                                        box_child.remove_css_class("pitex-ws-selected");
+                                    }
+                                    if self.workspace_selection.is_focused(rel) {
+                                        box_child.add_css_class("pitex-ws-focused");
+                                        found = Some(lbr.clone());
+                                    } else {
+                                        box_child.remove_css_class("pitex-ws-focused");
+                                    }
+                                }
                             }
                         }
+                        child = row_widget.next_sibling();
                     }
+                    found
                 }
-                child = row_widget.next_sibling();
-            }
+            };
             if let Some(row) = focused_row {
                 if let Some(vadj) = list.adjustment() {
                     let (_, y) = row.translate_coordinates(&list, 0.0, 0.0).unwrap_or((0.0, 0.0));
