@@ -49,7 +49,7 @@ impl CompiledSearch {
         let Some(re) = &self.re else { return Vec::new() };
         let (mut line, mut line_start, mut line_utf16, mut scanned, mut utf16) =
             (1usize, 0usize, 0usize, 0usize, 0usize);
-        let mut cached_preview: Option<(usize, String)> = None;
+        let mut cached_preview: Option<(usize, &str)> = None;
         let mut found = Vec::new();
         for m in reportable_matches(re, text, self.whole_word) {
             advance_pos(
@@ -62,13 +62,13 @@ impl CompiledSearch {
                 &mut utf16,
             );
             scanned = m.start();
-            let preview = match &cached_preview {
-                Some((start, preview)) if *start == line_start => preview.clone(),
+            let preview = match cached_preview {
+                Some((start, preview)) if start == line_start => preview,
                 _ => {
                     let rest = &text[line_start..];
                     let end = rest.as_bytes().iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-                    let s = rest[..end].trim_end_matches('\r').to_string();
-                    cached_preview = Some((line_start, s.clone()));
+                    let s = rest[..end].trim_end_matches('\r');
+                    cached_preview = Some((line_start, s));
                     s
                 }
             };
@@ -77,7 +77,7 @@ impl CompiledSearch {
                 line,
                 column: utf16 - line_utf16,
                 range: utf16..utf16 + match_utf16,
-                preview,
+                preview: preview.to_string(),
             });
         }
         found

@@ -17,7 +17,14 @@ fn floor_char_boundary(s: &str, index: usize) -> usize {
 }
 
 fn corpus() -> Vec<String> {
-    let fixture_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../Fixtures/projects/large/main.tex");
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("Fixtures")
+        .join("projects")
+        .join("large")
+        .join("main.tex");
     let base = std::fs::read_to_string(fixture_path).unwrap();
     let chunk = &base[..floor_char_boundary(&base, 20_000)];
     (0..300)
@@ -66,6 +73,7 @@ fn ref_match(text: &str, start: usize, end: usize) -> SearchMatch {
 fn compiled_search_and_changed_span_match_reference_implementation() {
     let texts = [
         "foo bar foo\nbaz FOO\r\nqux foo\rfoo\n",
+        "foo\nfoo bar foo\nfoo\nfoo\n",
         "é😀 foo foo\n😀foo\r\nÄRGER ärger 𐍈foo\n\\section \\sections a\\section",
         "\\emph{a} \\emph{😀}\r\n\\emph{e\u{301}} and \\emph{\u{e9}}\n",
         "line1\n\nline3\r\n",
@@ -120,9 +128,13 @@ fn compiled_search_and_changed_span_match_reference_implementation() {
     let repeated_prefix = "prefix_".repeat(40);
     let repeated_emoji = "😀".repeat(100);
     let repeated_emoji_mid = format!("{}x{}", "😀".repeat(50), "😀".repeat(50));
+    let chunk64_a = format!("{}😀{}", "a".repeat(62), "z".repeat(66));
+    let chunk64_b = format!("{}😁{}", "a".repeat(62), "z".repeat(66));
     let pairs = [
         ("😀a😀", "😀b😀"),
-        ("😀😁", "😀😂"), // share first 3 UTF-8 bytes of the 2nd emoji!
+        ("😀😁", "😀😂"), // share first 3 UTF-8 bytes of the 2nd emoji
+        ("\u{00E1}", "\u{00A1}"), // share trailing UTF-8 continuation byte 0xA1
+        ("\u{0800}", "\u{10800}"), // share trailing UTF-8 continuation bytes 0xA0 0x80
         ("aa", "aaa"),
         ("aaa", "aa"),
         ("e\u{301}", "\u{e9}"),
@@ -130,6 +142,7 @@ fn compiled_search_and_changed_span_match_reference_implementation() {
         ("", "abc"),
         ("abc", ""),
         (repeated_emoji.as_str(), repeated_emoji_mid.as_str()),
+        (chunk64_a.as_str(), chunk64_b.as_str()),
     ];
     for (old, new) in pairs {
         assert_eq!(changed_span(old, new), ref_changed_span(old, new), "changed_span mismatch on {old:?} -> {new:?}");
@@ -195,22 +208,27 @@ fn project_search_and_replace_stay_in_budget() {
     for _ in 0..7 {
         let t0 = Instant::now();
         let compiled = CompiledSearch::compile(&regex_opt).unwrap();
+        let mut replaced_count = 0usize;
         for line in &preview_lines {
-            let _ = compiled.replace_all(line, r"\$1{$2}");
+            let (out, n) = compiled.replace_all(line, r"\$1{$2}");
+            std::hint::black_box(&out);
+            replaced_count += n;
         }
+        assert!(replaced_count >= 500);
         prev_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
     let prev_med = median(prev_ms.clone());
 
     let big = files[0].repeat(400); // ~8 MB
     let mut big_after = big.clone();
-    big_after.replace_range(big.len() - 100..big.len() - 95, "CHANGED");
+    let pos = big.rfind("Section 0").expect("trailing section sentinel");
+    big_after.replace_range(pos..pos + 7, "CHANGED");
     let mut span_ms = Vec::new();
     for _ in 0..7 {
         let t0 = Instant::now();
         let (r, rep) = changed_span(&big, &big_after);
         assert_eq!(rep, "CHANGED");
-        assert_eq!(r.end - r.start, 5);
+        assert_eq!(r.end - r.start, 7);
         span_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
     let span_med = median(span_ms.clone());
