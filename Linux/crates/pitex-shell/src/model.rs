@@ -4346,6 +4346,181 @@ impl WorkspaceModel {
         self.refresh_structure();
     }
 
+    /// Open documents under `targets` (matching a file or inside a folder) that
+    /// have unsaved changes.
+    pub fn dirty_open_documents_under(&self, targets: &[PathBuf]) -> Vec<PathBuf> {
+        let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        self.open_documents
+            .iter()
+            .filter(|url| {
+                let norm = standardize((*url).clone());
+                std_targets
+                    .iter()
+                    .any(|t| norm == *t || norm.starts_with(t))
+                    && self
+                        .open_session_snapshot(url)
+                        .is_some_and(|s| s.save_state != DocumentSaveState::Clean)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Closes open documents matching or inside `targets` and unpins a trashed
+    /// main file.
+    pub fn close_documents_under(&mut self, targets: &[PathBuf]) {
+        let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        let to_close: Vec<PathBuf> = self
+            .open_documents
+            .iter()
+            .filter(|url| {
+                let norm = standardize((*url).clone());
+                std_targets.iter().any(|t| norm == *t || norm.starts_with(t))
+            })
+            .cloned()
+            .collect();
+        for url in to_close {
+            self.close_document(&url);
+        }
+        if let Some(pinned) = &self.pinned_build_target {
+            let norm = standardize(pinned.clone());
+            if std_targets.iter().any(|t| norm == *t || norm.starts_with(t)) {
+                self.set_pinned_build_target(None);
+            }
+        }
+    }
+
+    /// Rebinds open sessions, tabs, active document, pinned build target, and
+    /// collapsed folder state after one or more files or folders moved/renamed.
+    /// Returns true if the active document's path changed.
+    pub fn adopt_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let Some(root) = self.project_url.clone() else { return false };
+        let norm_moves: Vec<(PathBuf, PathBuf)> = moves
+            .iter()
+            .map(|(old, new)| (standardize(old.clone()), standardize(new.clone())))
+            .collect();
+        let remap_path = |url: &Path| -> Option<PathBuf> {
+            let norm = standardize(url.to_path_buf());
+            for (old, new) in &norm_moves {
+                if norm == *old {
+                    return Some(new.clone());
+                }
+                if let Ok(tail) = norm.strip_prefix(old) {
+                    return Some(new.join(tail));
+                }
+            }
+            None
+        };
+
+        let mut active_moved = false;
+        let old_open = self.open_documents.clone();
+        for (idx, url) in old_open.iter().enumerate() {
+            let Some(new_url) = remap_path(url) else { continue };
+            let snapshot = self.open_session_snapshot(url);
+            if let Some(pos) = self.registered_sessions.iter().position(|s| {
+                Self::relative_path(url, &root)
+                    .map(|p| s.path() == &p)
+                    .unwrap_or(false)
+            }) {
+                let old_session = self.registered_sessions.remove(pos);
+                let _ = self.registry.close(&root, &old_session);
+            }
+            if let Ok(new_file) = Self::project_file(&new_url, &root) {
+                let disk_text = Self::read_exact_utf8(&new_url).ok();
+                let (text, baseline_hash) = match &snapshot {
+                    Some(snap) => (snap.text.to_string(), Some(snap.disk_baseline_hash)),
+                    None => {
+                        let t = disk_text.clone().unwrap_or_default();
+                        let h = DiskContentHash::hashing(&t);
+                        (t, Some(h))
+                    }
+                };
+                if let Ok(session) = self.registry.open(&root, &new_file, text, baseline_hash) {
+                    self.registered_sessions.push(session.clone());
+                    if self.active_document_url.as_deref() == Some(url.as_path()) {
+                        self.active_document_url = Some(new_url.clone());
+                        self.document_snapshot = Some(session.snapshot());
+                        active_moved = true;
+                    }
+                }
+            }
+            self.open_documents[idx] = new_url;
+        }
+
+        if let Some(pinned) = self.pinned_build_target.clone() {
+            if let Some(new_pinned) = remap_path(&pinned) {
+                self.pinned_build_target = Some(new_pinned);
+            }
+        }
+
+        let rel_moves: Vec<(String, String)> = norm_moves
+            .iter()
+            .filter_map(|(old, new)| {
+                Some((
+                    Self::relative_path(old, &root).ok()?.raw_value().to_string(),
+                    Self::relative_path(new, &root).ok()?.raw_value().to_string(),
+                ))
+            })
+            .collect();
+        if !rel_moves.is_empty() {
+            let mut next_collapsed = std::collections::HashSet::new();
+            for dir in &self.collapsed_project_dirs {
+                let mut mapped = dir.clone();
+                for (old, new) in &rel_moves {
+                    if mapped == *old {
+                        mapped = new.clone();
+                    } else if let Some(rest) =
+                        mapped.strip_prefix(old).and_then(|r| r.strip_prefix('/'))
+                    {
+                        mapped = format!("{new}/{rest}");
+                    }
+                }
+                next_collapsed.insert(mapped);
+            }
+            self.collapsed_project_dirs = next_collapsed;
+        }
+        self.files_revision += 1;
+        active_moved
+    }
+
+    /// Reads every `.tex` file in the project, using open buffer text when open.
+    pub fn project_tex_texts(&self) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for url in &self.project_files {
+            if !Self::is_tex(url) {
+                continue;
+            }
+            let text = self
+                .open_session_snapshot(url)
+                .map(|s| s.text.to_string())
+                .or_else(|| read_text_capped(url));
+            if let Some(text) = text {
+                out.push((url.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// Applies an automated reference-update text replacement to a non-active
+    /// project file (updating a dirty open session in-memory or saving clean /
+    /// closed files atomically on disk).
+    pub fn apply_file_text_update(&mut self, url: &Path, new_text: String) -> bool {
+        if let Some(session) = self.session_for_url(url) {
+            let snap = session.snapshot();
+            if snap.save_state != DocumentSaveState::Clean {
+                return session
+                    .apply(
+                        document_session_core::DocumentMutation::ReplaceText(new_text),
+                        snap.revision,
+                    )
+                    .is_ok();
+            }
+        }
+        matches!(
+            self.transform_file_on_disk(url, |_| Some(new_text)),
+            DiskTransform::Saved
+        )
+    }
+
     /// The expensive half of `refresh_build_target`: lexes every project
     /// file to find the main document. Pure
     /// with respect to `self` so workers can run it off the main thread.
