@@ -33,7 +33,7 @@ use language_core::{
     BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
     ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
 };
-use project_core::search::{InvalidPattern, SearchMatch, SearchOptions};
+use project_core::search::{CompiledSearch, InvalidPattern, SearchMatch, SearchOptions};
 use project_core::ProjectFile;
 use tex_domain::NormalizedRelativePath;
 use settings_feature::TeXEnginePreference;
@@ -3588,11 +3588,11 @@ impl WorkspaceModel {
         inputs: Vec<(PathBuf, Option<String>)>,
         options: &SearchOptions,
     ) -> Result<Vec<(PathBuf, Vec<SearchMatch>)>, InvalidPattern> {
-        project_core::search::search("", options)?;
+        let compiled = CompiledSearch::compile(options)?;
         let mut results = Vec::new();
         for (url, text) in inputs {
             let Some(text) = text.or_else(|| read_text_capped(&url)) else { continue };
-            let matches = project_core::search::search(&text, options)?;
+            let matches = compiled.search(&text);
             if !matches.is_empty() {
                 results.push((url, matches));
             }
@@ -3614,12 +3614,12 @@ impl WorkspaceModel {
         replacement: &str,
         editor_text: Option<String>,
     ) -> Result<ProjectReplace, InvalidPattern> {
-        project_core::search::search("", options)?;
+        let compiled = CompiledSearch::compile(options)?;
         let mut done = ProjectReplace::default();
         for url in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
-                let (new_text, count) = project_core::search::replace_all(&text, options, replacement)?;
+                let (new_text, count) = compiled.replace_all(&text, replacement);
                 if count > 0 {
                     done.active_edit = Some(project_core::search::changed_span(&text, &new_text));
                     done.files += 1;
@@ -3629,7 +3629,7 @@ impl WorkspaceModel {
             }
             let mut count = 0;
             match self.transform_file_on_disk(url, |disk| {
-                let (new_text, n) = project_core::search::replace_all(disk, options, replacement).ok()?;
+                let (new_text, n) = compiled.replace_all(disk, replacement);
                 count = n;
                 (n > 0).then_some(new_text)
             }) {
