@@ -2,19 +2,6 @@
  * Pitex-authored (AGPL-3.0-or-later). */
 // Translated from driver/tbuf.c with C2Rust 0.22.1.
 extern "C" {
-    pub type __sFILEX;
-    fn fclose(_: *mut FILE) -> ::core::ffi::c_int;
-    fn ferror(_: *mut FILE) -> ::core::ffi::c_int;
-    fn fopen(
-        __filename: *const ::core::ffi::c_char,
-        __mode: *const ::core::ffi::c_char,
-    ) -> *mut FILE;
-    fn fread(
-        __ptr: *mut ::core::ffi::c_void,
-        __size: size_t,
-        __nitems: size_t,
-        __stream: *mut FILE,
-    ) -> ::core::ffi::c_ulong;
     fn malloc(__size: size_t) -> *mut ::core::ffi::c_void;
     fn calloc(__count: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
     fn free(_: *mut ::core::ffi::c_void);
@@ -26,9 +13,7 @@ extern "C" {
         __n: size_t,
     ) -> *mut ::core::ffi::c_void;
 }
-pub type __int64_t = i64;
 pub type __darwin_size_t = usize;
-pub type __darwin_off_t = __int64_t;
 pub type size_t = __darwin_size_t;
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -37,52 +22,6 @@ pub struct tbuf {
     pub len: size_t,
     pub cap: size_t,
     pub refs: ::core::ffi::c_int,
-}
-pub type FILE = __sFILE;
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct __sFILE {
-    pub _p: *mut ::core::ffi::c_uchar,
-    pub _r: ::core::ffi::c_int,
-    pub _w: ::core::ffi::c_int,
-    pub _flags: ::core::ffi::c_short,
-    pub _file: ::core::ffi::c_short,
-    pub _bf: __sbuf,
-    pub _lbfsize: ::core::ffi::c_int,
-    pub _cookie: *mut ::core::ffi::c_void,
-    pub _close: Option<unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ::core::ffi::c_int>,
-    pub _read: Option<
-        unsafe extern "C" fn(
-            *mut ::core::ffi::c_void,
-            *mut ::core::ffi::c_char,
-            ::core::ffi::c_int,
-        ) -> ::core::ffi::c_int,
-    >,
-    pub _seek: Option<
-        unsafe extern "C" fn(*mut ::core::ffi::c_void, fpos_t, ::core::ffi::c_int) -> fpos_t,
-    >,
-    pub _write: Option<
-        unsafe extern "C" fn(
-            *mut ::core::ffi::c_void,
-            *const ::core::ffi::c_char,
-            ::core::ffi::c_int,
-        ) -> ::core::ffi::c_int,
-    >,
-    pub _ub: __sbuf,
-    pub _extra: *mut __sFILEX,
-    pub _ur: ::core::ffi::c_int,
-    pub _ubuf: [::core::ffi::c_uchar; 3],
-    pub _nbuf: [::core::ffi::c_uchar; 1],
-    pub _lb: __sbuf,
-    pub _blksize: ::core::ffi::c_int,
-    pub _offset: fpos_t,
-}
-pub type fpos_t = __darwin_off_t;
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct __sbuf {
-    pub _base: *mut ::core::ffi::c_uchar,
-    pub _size: ::core::ffi::c_int,
 }
 pub const __DARWIN_NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
 pub const NULL: *mut ::core::ffi::c_void = __DARWIN_NULL;
@@ -115,37 +54,69 @@ pub unsafe extern "C" fn tbuf_from_copy(
 }
 #[no_mangle]
 pub unsafe extern "C" fn tbuf_read_file(mut path: *const ::core::ffi::c_char) -> *mut tbuf {
-    let mut f: *mut FILE =
-        fopen(path, b"rb\0" as *const u8 as *const ::core::ffi::c_char) as *mut FILE;
-    if f.is_null() {
+    if path.is_null() {
         return ::core::ptr::null_mut::<tbuf>();
     }
-    let mut b: *mut tbuf = tbuf_new(4096 as size_t);
+    use std::ffi::OsStr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(file) = std::fs::File::open(OsStr::from_bytes(
+        std::ffi::CStr::from_ptr(path).to_bytes(),
+    )) else {
+        return ::core::ptr::null_mut::<tbuf>();
+    };
+    let mut initial_cap: size_t = 4096;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() {
+            let sz = meta.len();
+            if sz > 0 && sz <= (512 * 1024 * 1024) as u64 {
+                initial_cap = sz as size_t;
+            }
+        }
+    }
+    let fd = file.as_raw_fd();
+    let mut b: *mut tbuf = tbuf_new(initial_cap);
     loop {
         if (*b).len == (*b).cap {
-            (*b).cap = (*b).cap.wrapping_mul(2 as size_t);
+            let mut probe: u8 = 0;
+            let r = libc::read(fd, (&raw mut probe).cast(), 1);
+            if r == 0 {
+                break;
+            }
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                tbuf_drop(b);
+                return ::core::ptr::null_mut::<tbuf>();
+            }
+            let Some(new_cap) = (*b).cap.checked_mul(2).filter(|&c| c <= isize::MAX as usize) else {
+                tbuf_drop(b);
+                return ::core::ptr::null_mut::<tbuf>();
+            };
+            (*b).cap = new_cap.max(16);
             (*b).data = realloc((*b).data as *mut ::core::ffi::c_void, (*b).cap)
                 as *mut ::core::ffi::c_uchar;
             if (*b).data.is_null() {
                 abort();
             }
+            *(*b).data.add((*b).len) = probe;
+            (*b).len = (*b).len.wrapping_add(1);
+            continue;
         }
-        let mut n: size_t = fread(
-            (*b).data.offset((*b).len as isize) as *mut ::core::ffi::c_void,
-            1 as size_t,
-            (*b).cap.wrapping_sub((*b).len),
-            f,
-        ) as size_t;
-        if n == 0 as size_t {
+        let avail = (*b).cap.wrapping_sub((*b).len);
+        let r = libc::read(fd, (*b).data.add((*b).len).cast(), avail);
+        if r == 0 {
             break;
         }
-        (*b).len = (*b).len.wrapping_add(n);
-    }
-    let mut err: ::core::ffi::c_int = ferror(f);
-    fclose(f);
-    if err != 0 {
-        tbuf_drop(b);
-        return ::core::ptr::null_mut::<tbuf>();
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            tbuf_drop(b);
+            return ::core::ptr::null_mut::<tbuf>();
+        }
+        (*b).len = (*b).len.wrapping_add(r as size_t);
     }
     return b;
 }

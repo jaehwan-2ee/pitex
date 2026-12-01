@@ -1203,7 +1203,14 @@ pub unsafe extern "C" fn font_native(
         .res
         .load
         .expect("non-null function pointer")((*fc).res.env, name, RES_NATIVE_FONT);
-    insert(fc, K_NATIVE, name, index, file, f as *mut ::core::ffi::c_void);
+    insert(
+        fc,
+        K_NATIVE,
+        name,
+        index,
+        ::core::ptr::null_mut::<tbuf>(),
+        f as *mut ::core::ffi::c_void,
+    );
     if file.is_null() {
         pbuf_printf(
             warnings,
@@ -1238,6 +1245,7 @@ pub unsafe extern "C" fn font_native(
                 index,
                 name,
             );
+            tbuf_drop(file);
             return f;
         }
         face_off = rd32(
@@ -1247,6 +1255,7 @@ pub unsafe extern "C" fn font_native(
         ) as size_t;
     }
     if face_off.wrapping_add(4 as size_t) > n {
+        tbuf_drop(file);
         return f;
     }
     let mut ver: uint32_t = rd32(d.offset(face_off as isize));
@@ -1259,9 +1268,11 @@ pub unsafe extern "C" fn font_native(
                 as *const u8 as *const ::core::ffi::c_char,
             name,
         );
+        tbuf_drop(file);
         return f;
     }
     (*f).sfnt = extract_face(d, n, face_off, &raw mut (*f).sfnt_len);
+    tbuf_drop(file);
     if (*f).sfnt.is_null() {
         pbuf_printf(
             warnings,
@@ -1908,7 +1919,14 @@ pub unsafe extern "C" fn font_type1(
         .res
         .load
         .expect("non-null function pointer")((*fc).res.env, file, RES_TYPE1);
-    insert(fc, K_TYPE1, file, 0 as ::core::ffi::c_int, b, t as *mut ::core::ffi::c_void);
+    insert(
+        fc,
+        K_TYPE1,
+        file,
+        0 as ::core::ffi::c_int,
+        ::core::ptr::null_mut::<tbuf>(),
+        t as *mut ::core::ffi::c_void,
+    );
     if b.is_null() {
         pbuf_printf(
             warnings,
@@ -2062,6 +2080,7 @@ pub unsafe extern "C" fn font_type1(
             }
         }
     }
+    tbuf_drop(b);
     if clear.len == 0 || bin.len == 0 {
         pbuf_printf(
             warnings,

@@ -1149,6 +1149,32 @@ unsafe fn begin_document_line(
     }
     -1
 }
+unsafe fn is_external_font_path(
+    path: *const ::core::ffi::c_char,
+    kind: txp_file_kind,
+) -> bool {
+    if !matches!(
+        kind,
+        TXP_KIND_OPEN_TYPE | TXP_KIND_TRUE_TYPE | TXP_KIND_TYPE1
+    ) || path.is_null()
+        || *path != b'/' as ::core::ffi::c_char
+    {
+        return false;
+    }
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+    let p = Path::new(OsStr::from_bytes(
+        std::ffi::CStr::from_ptr(path).to_bytes(),
+    ));
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    !p.starts_with(&cwd) && !std::fs::canonicalize(p).is_ok_and(|c| c.starts_with(&cwd))
+}
 unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query_t) {
     let mut p: *mut process_t = get_process(self_0);
     let mut a: answer_t = answer_t {
@@ -1183,12 +1209,19 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             {
                 e = filesystem_lookup((*self_0).fs, (*q).c2rust_unnamed.open.path);
                 if e.is_null() || entry_data(e).is_null() {
-                    fs_path = lookup_path(
-                        self_0,
+                    fs_path = if is_external_font_path(
                         (*q).c2rust_unnamed.open.path,
-                        &raw mut fs_path_buffer as *mut ::core::ffi::c_char,
-                        ::core::ptr::null_mut::<stat>(),
-                    );
+                        (*q).c2rust_unnamed.open.kind,
+                    ) {
+                        ::core::ptr::null::<::core::ffi::c_char>()
+                    } else {
+                        lookup_path(
+                            self_0,
+                            (*q).c2rust_unnamed.open.path,
+                            &raw mut fs_path_buffer as *mut ::core::ffi::c_char,
+                            ::core::ptr::null_mut::<stat>(),
+                        )
+                    };
                     if fs_path.is_null() && !(!e.is_null() && !(*e).edit_data.is_null())
                     {
                         e = filesystem_lookup_or_create(
@@ -2680,6 +2713,33 @@ mod checkpoint_tests {
                 begin_document_line(&raw mut eng, &raw mut entry, &raw mut buf, pos, avail_n),
                 pos as ssize_t
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod external_font_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn external_font_path_filters_only_non_project_absolute_fonts() {
+        unsafe {
+            let sys_otf = CString::new("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").unwrap();
+            assert!(is_external_font_path(sys_otf.as_ptr(), TXP_KIND_OPEN_TYPE));
+            assert!(is_external_font_path(sys_otf.as_ptr(), TXP_KIND_TRUE_TYPE));
+            assert!(is_external_font_path(sys_otf.as_ptr(), TXP_KIND_TYPE1));
+            assert!(!is_external_font_path(sys_otf.as_ptr(), TXP_KIND_TEX));
+
+            let rel = CString::new("fonts/custom.otf").unwrap();
+            assert!(!is_external_font_path(rel.as_ptr(), TXP_KIND_OPEN_TYPE));
+
+            let traversal = CString::new("/usr/share/fonts/../etc/foo.otf").unwrap();
+            assert!(!is_external_font_path(traversal.as_ptr(), TXP_KIND_OPEN_TYPE));
+
+            let cwd = std::env::current_dir().unwrap();
+            let local = CString::new(cwd.join("fonts/local.otf").to_str().unwrap()).unwrap();
+            assert!(!is_external_font_path(local.as_ptr(), TXP_KIND_OPEN_TYPE));
         }
     }
 }
