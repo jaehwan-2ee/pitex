@@ -576,9 +576,12 @@ pub struct process_t {
     pub pid: ::core::ffi::c_int,
     pub fd: ::core::ffi::c_int,
     pub trace_len: ::core::ffi::c_int,
+    pub fork_time: ::core::ffi::c_int,
     pub snap: mark_t,
     pub forked: bool,
+    pub pinned: bool,
 }
+const SNAPSHOT_TOKEN_INTERVAL: ::core::ffi::c_int = 100_000;
 pub const MAX_PROCESS: C2RustUnnamed_22 = 32;
 pub type C2RustUnnamed_22 = ::core::ffi::c_uint;
 pub const NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<
@@ -762,7 +765,9 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
         (*p).pid = exec_xelatex((*self_0).engine_path, (*self_0).name, &raw mut (*p).fd)
             as ::core::ffi::c_int;
         (*p).trace_len = 0 as ::core::ffi::c_int;
+        (*p).fork_time = 0 as ::core::ffi::c_int;
         (*p).forked = false_0 != 0;
+        (*p).pinned = false_0 != 0;
         (*self_0).root_pid = (*p).pid;
         touch_query_clock(self_0);
         if !channel_handshake((*self_0).c, (*p).fd) {
@@ -834,70 +839,49 @@ unsafe extern "C" fn read_query(
     }
     return result;
 }
+fn select_decimation_keeps(processes: &[process_t]) -> [bool; 32] {
+    let mut keep: [bool; 32] = [false; 32];
+    let count = processes.len().min(MAX_PROCESS as usize);
+    if count == 0 {
+        return keep;
+    }
+    keep[0] = true;
+    let mut target: ::core::ffi::c_int = 32;
+    for (i, p) in processes[..count].iter().enumerate() {
+        if p.pinned {
+            keep[i] = true;
+        }
+        if p.trace_len >= target {
+            keep[i] = true;
+            target = target.saturating_mul(2);
+        }
+    }
+    target = processes[count - 1].trace_len;
+    let mut delta: ::core::ffi::c_int = 32;
+    for i in (0..count).rev() {
+        let trace_len = processes[i].trace_len;
+        if trace_len <= target {
+            keep[i] = true;
+            delta = delta.saturating_mul(2);
+            target = target.saturating_sub(delta);
+        } else if keep[i] {
+            delta = delta.saturating_mul(2);
+            target = trace_len.saturating_sub(delta);
+        }
+    }
+    let kept_count = keep[..count].iter().filter(|&&k| k).count();
+    if kept_count >= MAX_PROCESS as usize {
+        if let Some(drop_idx) = (1..count - 1).rev().find(|&idx| keep[idx] && !processes[idx].pinned) {
+            keep[drop_idx] = false;
+        } else if count >= 2 {
+            keep[count - 2] = false;
+        }
+    }
+    keep
+}
 unsafe extern "C" fn decimate_processes(mut self_0: *mut tex_engine) {
-    let mut keep: [bool; 32] = [
-        0 as ::core::ffi::c_int != 0,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-    ];
-    let mut target: ::core::ffi::c_int = 32 as ::core::ffi::c_int;
-    let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    while i < (*self_0).process_count {
-        let mut p: *mut process_t = (&raw mut (*self_0).processes as *mut process_t)
-            .offset(i as isize) as *mut process_t;
-        if (*p).trace_len >= target {
-            keep[i as usize] = true_0 != 0;
-            target *= 2 as ::core::ffi::c_int;
-        }
-        i += 1;
-    }
-    target = (*self_0)
-        .processes[((*self_0).process_count - 1 as ::core::ffi::c_int) as usize]
-        .trace_len;
-    let mut delta: ::core::ffi::c_int = 32 as ::core::ffi::c_int;
-    let mut i_0: ::core::ffi::c_int = (*self_0).process_count - 1 as ::core::ffi::c_int;
-    while i_0 >= 0 as ::core::ffi::c_int {
-        let mut p_0: *mut process_t = (&raw mut (*self_0).processes as *mut process_t)
-            .offset(i_0 as isize) as *mut process_t;
-        if (*p_0).trace_len <= target {
-            keep[i_0 as usize] = true_0 != 0;
-            delta *= 2 as ::core::ffi::c_int;
-            target -= delta;
-        } else if keep[i_0 as usize] {
-            delta *= 2 as ::core::ffi::c_int;
-            target = (*p_0).trace_len - delta;
-        }
-        i_0 -= 1;
-    }
+    let count = ((*self_0).process_count.max(0) as usize).min(MAX_PROCESS as usize);
+    let keep = select_decimation_keeps(&(*self_0).processes[..count]);
     let mut i_1: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     let mut j: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while j < (*self_0).process_count {
@@ -1111,7 +1095,7 @@ unsafe extern "C" fn need_snapshot(
     mut time: ::core::ffi::c_int,
     mut eager: bool,
 ) -> bool {
-    if (*self_0).fence_pos != -(1 as ::core::ffi::c_int) {
+    if !eager && (*self_0).fence_pos != -(1 as ::core::ffi::c_int) {
         return 0 as ::core::ffi::c_int != 0;
     }
     let mut process: ::core::ffi::c_int = (*self_0).process_count
@@ -1128,18 +1112,13 @@ unsafe extern "C" fn need_snapshot(
         {
             return 0 as ::core::ffi::c_int != 0;
         }
-        last_time = (*(*self_0)
-            .trace
-            .offset(
-                ((*self_0)
-                    .processes[(process - 1 as ::core::ffi::c_int) as usize]
-                    .trace_len - 1 as ::core::ffi::c_int) as isize,
-            ))
-            .time;
+        last_time = (*self_0)
+            .processes[(process - 1 as ::core::ffi::c_int) as usize]
+            .fork_time;
     } else {
         last_time = 0 as ::core::ffi::c_int;
     }
-    return eager || time > 500 as ::core::ffi::c_int + last_time;
+    return eager || time.saturating_sub(last_time) > SNAPSHOT_TOKEN_INTERVAL;
 }
 // Offset of the main file's first line-initial \begin{document} within [pos, pos+n), or -1.
 // The AUX file is first read there, so a checkpoint at that line lets an
@@ -1469,6 +1448,7 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                 n_0 = (*data_0).len.wrapping_sub((*q).c2rust_unnamed.read.pos as size_t)
                     as ssize_t;
             }
+            let avail_n: ssize_t = n_0;
             let mut fork_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
             if (*self_0).fence_pos >= 0 as ::core::ffi::c_int
                 && (*self_0).fences[(*self_0).fence_pos as usize].entry == e_0
@@ -1505,22 +1485,28 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
                 e_0,
                 data_0,
                 (*q).c2rust_unnamed.read.pos,
-                n_0,
+                if fork_0 != 0 { avail_n } else { n_0 },
             );
             if fork_0 == 0 && begin_document > (*q).c2rust_unnamed.read.pos as ssize_t {
                 // End this chunk at that line so the next read can fork there.
                 n_0 = begin_document - (*q).c2rust_unnamed.read.pos as ssize_t;
             }
+            let is_begin_document = begin_document == (*q).c2rust_unnamed.read.pos as ssize_t;
             if fork_0 != 0 {
+                (*p).pinned = is_begin_document;
+                (*p).fork_time = (*q).time;
                 a.tag = A_FORK;
                 (*self_0).fence_pos -= 1 as ::core::ffi::c_int;
             } else if need_snapshot(
                 self_0,
                 (*q).time,
-                begin_document == (*q).c2rust_unnamed.read.pos as ssize_t,
+                is_begin_document,
             ) {
+                (*p).pinned = is_begin_document;
+                (*p).fork_time = (*q).time;
                 a.tag = A_FORK;
             } else {
+                (*p).pinned = false;
                 memmove(
                     channel_get_buffer((*self_0).c, n_0 as size_t),
                     (*data_0).data.offset((*q).c2rust_unnamed.read.pos as isize)
@@ -1766,7 +1752,9 @@ unsafe extern "C" fn answer_query(mut self_0: *mut tex_engine, mut q: *mut query
             (*p2).fd = (*q).c2rust_unnamed.chld.fd;
             (*p2).pid = (*q).c2rust_unnamed.chld.pid;
             (*p2).trace_len = (*p).trace_len;
+            (*p2).fork_time = (*p).fork_time;
             (*p2).forked = true_0 != 0;
+            (*p2).pinned = false_0 != 0;
             fcntl((*p2).fd, F_SETFD, FD_CLOEXEC);
             a.tag = A_DONE;
             channel_write_answer((*self_0).c, (*p).fd, &raw mut a);
@@ -2580,3 +2568,118 @@ pub unsafe extern "C" fn txp_engine_take_barrier(mut self_0: *mut tex_engine) ->
 }
 pub const __INT_MAX__: ::core::ffi::c_int = 2147483647 as ::core::ffi::c_int;
 pub const WNOHANG: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    fn proc_entry(trace_len: i32, pinned: bool, fork_time: i32) -> process_t {
+        process_t {
+            pid: 0,
+            fd: -1,
+            trace_len,
+            fork_time,
+            snap: 0,
+            forked: true,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn decimation_preserves_root_and_pinned_begin_document() {
+        let mut procs = [proc_entry(0, false, 0); 32];
+        for (i, p) in procs.iter_mut().enumerate() {
+            p.trace_len = 14 + i as i32;
+        }
+        procs[3].pinned = true;
+        let keep = select_decimation_keeps(&procs);
+        assert!(keep[0], "root checkpoint must survive decimation");
+        assert!(keep[3], "pinned begin-document checkpoint must survive decimation");
+        assert!(keep[31], "active process must survive decimation");
+        let kept = keep.iter().filter(|&&k| k).count();
+        assert!(kept < MAX_PROCESS as usize, "decimation must free at least one slot");
+    }
+
+    #[test]
+    fn decimation_always_frees_a_slot_even_on_exponential_traces() {
+        let mut procs = [proc_entry(0, false, 0); 32];
+        for (i, p) in procs.iter_mut().enumerate() {
+            p.trace_len = if i < 20 { 1 << i.min(28) } else { (1 << 20) + (i as i32) * 32 };
+            p.pinned = i == 1;
+        }
+        let keep = select_decimation_keeps(&procs);
+        assert!(keep[0]);
+        assert!(keep[1]);
+        assert!(keep[31]);
+        assert!(keep.iter().filter(|&&k| k).count() < MAX_PROCESS as usize);
+    }
+
+    #[test]
+    fn need_snapshot_skips_fence_replay_and_throttles_by_fork_time() {
+        unsafe {
+            let mut eng: tex_engine = std::mem::zeroed();
+            eng.snapshot_barrier = -1;
+            eng.process_count = 2;
+            eng.processes[0] = proc_entry(14, true, 2_000_000);
+            eng.processes[1] = proc_entry(15, false, 2_000_000);
+
+            // Fence replay suppresses speculative snapshots, but keeps eager begin-document.
+            eng.fence_pos = 0;
+            assert!(!need_snapshot(&raw mut eng, 9_000_000, false));
+            assert!(need_snapshot(&raw mut eng, 2_000_000, true));
+
+            // Outside fence replay, snapshots require more than SNAPSHOT_TOKEN_INTERVAL tokens
+            // since the previous checkpoint's fork_time (preventing 0-token back-to-back forks).
+            eng.fence_pos = -1;
+            assert!(!need_snapshot(&raw mut eng, 2_000_000, false));
+            assert!(!need_snapshot(&raw mut eng, 2_000_000 + SNAPSHOT_TOKEN_INTERVAL, false));
+            assert!(need_snapshot(&raw mut eng, 2_000_000 + SNAPSHOT_TOKEN_INTERVAL + 1, false));
+        }
+    }
+
+    #[test]
+    fn decimation_handles_small_and_all_pinned_slices() {
+        assert_eq!(select_decimation_keeps(&[]), [false; 32]);
+        let one = [proc_entry(5, false, 0)];
+        let k1 = select_decimation_keeps(&one);
+        assert!(k1[0]);
+        let two = [proc_entry(5, false, 0), proc_entry(10, false, 0)];
+        let k2 = select_decimation_keeps(&two);
+        assert!(k2[0] && k2[1]);
+
+        let mut all_pinned = [proc_entry(0, true, 0); 32];
+        for (i, p) in all_pinned.iter_mut().enumerate() {
+            p.trace_len = i as i32;
+        }
+        let kp = select_decimation_keeps(&all_pinned);
+        assert!(kp[0] && kp[31]);
+        assert!(!kp[30], "all-pinned fallback must drop index count-2");
+        assert!(kp.iter().filter(|&&k| k).count() < MAX_PROCESS as usize);
+    }
+
+    #[test]
+    fn begin_document_detected_with_unclamped_len_on_fence_fork() {
+        unsafe {
+            let mut eng: tex_engine = std::mem::zeroed();
+            let main_name = b"main.tex\0";
+            eng.name = main_name.as_ptr() as *mut ::core::ffi::c_char;
+            let mut entry: fileentry_t = std::mem::zeroed();
+            entry.path = main_name.as_ptr() as *mut ::core::ffi::c_char;
+            let mut src = b"\\documentclass{article}\n\\begin{document}\nHi\n".to_vec();
+            let mut buf = tbuf {
+                refs: 1,
+                cap: src.len(),
+                len: src.len(),
+                data: src.as_mut_ptr(),
+            };
+            let pos = b"\\documentclass{article}\n".len() as ::core::ffi::c_int;
+            let avail_n = (src.len() as ::core::ffi::c_int - pos) as ssize_t;
+            // Clamped n=0 (fence at pos) returns -1; passing avail_n detects \begin{document}.
+            assert_eq!(begin_document_line(&raw mut eng, &raw mut entry, &raw mut buf, pos, 0), -1);
+            assert_eq!(
+                begin_document_line(&raw mut eng, &raw mut entry, &raw mut buf, pos, avail_n),
+                pos as ssize_t
+            );
+        }
+    }
+}
