@@ -1135,26 +1135,35 @@ extension WorkspaceModel {
 
     // MARK: - Synchronous Undo/Redo registration (local projects)
 
+    private func registerWorkspaceUndoStep(
+        actionName: String,
+        _ handler: @escaping @MainActor (WorkspaceModel) -> Void
+    ) {
+        let ownGroup = !workspaceUndoManager.isUndoing && !workspaceUndoManager.isRedoing
+        if ownGroup { workspaceUndoManager.beginUndoGrouping() }
+        workspaceUndoManager.registerUndo(withTarget: self, handler: handler)
+        workspaceUndoManager.setActionName(actionName)
+        if ownGroup { workspaceUndoManager.endUndoGrouping() }
+    }
+
     private func registerUndoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) {
-        workspaceUndoManager.registerUndo(withTarget: self) { target in
+        registerWorkspaceUndoStep(actionName: actionName) { target in
             // Register Redo synchronously while UndoManager.isUndoing is true.
             target.registerRedoForCreatedItems(box, actionName: actionName)
             target.enqueueWorkspaceUndo {
                 await target.performUndoCreatedItems(box)
             }
         }
-        workspaceUndoManager.setActionName(actionName)
     }
 
     private func registerRedoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) {
-        workspaceUndoManager.registerUndo(withTarget: self) { target in
+        registerWorkspaceUndoStep(actionName: actionName) { target in
             // Register Undo synchronously while UndoManager.isRedoing is true.
             target.registerUndoForCreatedItems(box, actionName: actionName)
             target.enqueueWorkspaceUndo {
                 await target.performRedoCreatedItems(box)
             }
         }
-        workspaceUndoManager.setActionName(actionName)
     }
 
     private func performUndoCreatedItems(_ box: UndoCreatedItemsBox) async {
@@ -1205,23 +1214,21 @@ extension WorkspaceModel {
     }
 
     private func registerUndoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) {
-        workspaceUndoManager.registerUndo(withTarget: self) { target in
+        registerWorkspaceUndoStep(actionName: actionName) { target in
             target.registerRedoForTrashedItems(box, actionName: actionName)
             target.enqueueWorkspaceUndo {
                 await target.performRestoreFromTrash(box)
             }
         }
-        workspaceUndoManager.setActionName(actionName)
     }
 
     private func registerRedoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) {
-        workspaceUndoManager.registerUndo(withTarget: self) { target in
+        registerWorkspaceUndoStep(actionName: actionName) { target in
             target.registerUndoForTrashedItems(box, actionName: actionName)
             target.enqueueWorkspaceUndo {
                 await target.performReTrash(box)
             }
         }
-        workspaceUndoManager.setActionName(actionName)
     }
 
     private func performRestoreFromTrash(_ box: UndoTrashedItemsBox) async {
@@ -1272,23 +1279,21 @@ extension WorkspaceModel {
     }
 
     private func registerUndoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) {
-        workspaceUndoManager.registerUndo(withTarget: self) { target in
+        registerWorkspaceUndoStep(actionName: actionName) { target in
             target.registerRedoForMovedItems(box, actionName: actionName)
             target.enqueueWorkspaceUndo {
                 await target.performReverseMove(box, forward: false)
             }
         }
-        workspaceUndoManager.setActionName(actionName)
     }
 
     private func registerRedoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) {
-        workspaceUndoManager.registerUndo(withTarget: self) { target in
+        registerWorkspaceUndoStep(actionName: actionName) { target in
             target.registerUndoForMovedItems(box, actionName: actionName)
             target.enqueueWorkspaceUndo {
                 await target.performReverseMove(box, forward: true)
             }
         }
-        workspaceUndoManager.setActionName(actionName)
     }
 
     private func performReverseMove(_ box: UndoMovedItemsBox, forward: Bool) async {

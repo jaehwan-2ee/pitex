@@ -127,10 +127,11 @@ import SwiftUI
         let updatedMain = try String(contentsOf: projectDir.appendingPathComponent("main.tex"), encoding: .utf8)
         require(updatedMain.contains("\\input{chapters/overview}"), "main.tex must update \\input reference: \(updatedMain)")
 
-        // Undo rename restores filename and original \input reference.
+        // Undo rename restores filename and original \input reference without coalescing prior New File.
         workspace.workspaceUndoManager.undo()
         await workspace.waitForWorkspaceUndo()
         require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo rename must restore intro.tex")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("empty_notes/draft.tex").path), "Undo rename must not coalesce and undo prior New File")
         let revertedMain = try String(contentsOf: projectDir.appendingPathComponent("main.tex"), encoding: .utf8)
         require(revertedMain.contains("\\input{chapters/intro}"), "Undo rename must restore \\input reference: \(revertedMain)")
 
@@ -216,7 +217,7 @@ import SwiftUI
         // 8. Right-click menu, Copy Path / Relative Path, Set as Main File, Open in Terminal.
         try await settle(host)
         let mainRow = (0..<outline.numberOfRows).first { row in
-            (outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSView)?
+            outline.view(atColumn: 0, row: row, makeIfNecessary: false)?
                 .accessibilityIdentifier() == "pitex.project.file.main.tex"
         } ?? 0
         guard let menu = coordinator.buildContextMenu(forClickedRow: mainRow) else {

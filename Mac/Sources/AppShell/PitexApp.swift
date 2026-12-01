@@ -277,7 +277,12 @@ final class WorkspaceModel: ObservableObject {
     /// Relative paths the Workspace outline should reveal and select after a file op.
     @Published var workspaceSelectRequest: [String]?
     /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
-    let workspaceUndoManager = UndoManager()
+    /// Explicit per-operation grouping prevents async file operations from coalescing into one undo step.
+    let workspaceUndoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        return manager
+    }()
     /// Serializes async Workspace undo/redo steps so rapid Cmd+Z/Shift+Cmd+Z never race.
     var workspaceUndoQueue: Task<Void, Never>?
     /// The folder walk stopped early. The sidebar says the listing is incomplete.
