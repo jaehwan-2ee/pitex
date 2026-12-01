@@ -44,7 +44,7 @@ private final class SessionTextView: NSTextView {
     /// A scroll offset staged by tab-switch restoration. Deferred until the
     /// view is mounted in a window with a sized clip view — before that,
     /// clamping would collapse any offset back to the top.
-    private var pendingViewport: NSPoint?
+    private(set) var pendingViewport: (origin: NSPoint, topCharacterIndex: Int?, topLineOffset: CGFloat)?
 
     /// The UTF-16 range an in-flight completion replaces. Supplied by the
     /// adapter from the shared context detector so `\cite{a,k` completes
@@ -221,7 +221,7 @@ private final class SessionTextView: NSTextView {
         let location = min(max(state.selection.location, 0), count)
         setSelectedRange(NSRange(location: location,
                                  length: min(max(state.selection.length, 0), count - location)))
-        pendingViewport = state.scrollOrigin
+        pendingViewport = (state.scrollOrigin, state.topCharacterIndex, state.topLineOffset)
         restoreViewportIfReady()
     }
 
@@ -230,8 +230,35 @@ private final class SessionTextView: NSTextView {
         needsLayout = true
     }
 
+    func normalizeFrameOrigin() {
+        if superview is NSClipView, frame.origin != .zero {
+            setFrameOrigin(.zero)
+        }
+    }
+
+    func syncFrameHeightToUsedRect() {
+        guard let layoutManager, let textContainer else { return }
+        let neededHeight = ceil(layoutManager.usedRect(for: textContainer).maxY + 2 * textContainerInset.height)
+        if neededHeight > frame.height {
+            setFrameSize(NSSize(width: frame.width, height: neededHeight))
+        }
+    }
+
+    func seedTopViewportIfNeeded(in scrollView: NSScrollView, textContainer: NSTextContainer) {
+        guard let layoutManager, layoutManager.usedRect(for: textContainer).height <= 0 else { return }
+        let containerWidth = textContainer.containerSize.width
+        let targetWidth = containerWidth > 0 && containerWidth < CGFloat.greatestFiniteMagnitude
+            ? containerWidth : max(scrollView.contentSize.width, 1)
+        layoutManager.ensureLayout(
+            forBoundingRect: NSRect(x: 0, y: 0, width: targetWidth, height: scrollView.contentSize.height),
+            in: textContainer
+        )
+        normalizeFrameOrigin()
+    }
+
     override func layout() {
         super.layout()
+        normalizeFrameOrigin()
         revealIfReady()
         restoreViewportIfReady()
     }
@@ -241,16 +268,67 @@ private final class SessionTextView: NSTextView {
     /// document bounds: the file may have shrunk or the window grown since
     /// the offset was captured.
     private func restoreViewportIfReady() {
-        guard let origin = pendingViewport, window != nil,
+        guard let target = pendingViewport, window != nil,
               let scrollView = enclosingScrollView,
               scrollView.contentSize.width > 0, scrollView.contentSize.height > 0,
               let textContainer else { return }
         pendingViewport = nil
-        layoutManager?.ensureLayout(for: textContainer)
+        normalizeFrameOrigin()
+        let containerWidth = textContainer.containerSize.width
+        let targetWidth = containerWidth > 0 && containerWidth < CGFloat.greatestFiniteMagnitude
+            ? containerWidth
+            : max(scrollView.contentSize.width, 1)
+        let viewportHeight = scrollView.contentSize.height
+        let length = (string as NSString).length
+        let clampedChar: Int? = if let charIndex = target.topCharacterIndex,
+                                   target.origin.y >= textContainerOrigin.y,
+                                   length > 0 {
+            min(max(charIndex, 0), length - 1)
+        } else {
+            nil
+        }
+
+        func resolvedTargetY() -> CGFloat {
+            guard let clampedChar, let layoutManager else { return max(target.origin.y, 0) }
+            let glyph = layoutManager.glyphIndexForCharacter(at: clampedChar)
+            guard glyph < layoutManager.numberOfGlyphs else { return max(target.origin.y, 0) }
+            let lineY = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+            return max(lineY + textContainerOrigin.y + target.topLineOffset, 0)
+        }
+
+        if let layoutManager {
+            // Seed non-contiguous layout from the top viewport once so AppKit computes an estimated document height.
+            seedTopViewportIfNeeded(in: scrollView, textContainer: textContainer)
+            if let clampedChar {
+                layoutManager.ensureLayout(forCharacterRange: NSRange(location: clampedChar, length: 1))
+                normalizeFrameOrigin()
+            }
+            let containerY = max(resolvedTargetY() - textContainerOrigin.y, 0)
+            layoutManager.ensureLayout(
+                forBoundingRect: NSRect(x: 0, y: containerY, width: targetWidth, height: viewportHeight),
+                in: textContainer
+            )
+            normalizeFrameOrigin()
+            syncFrameHeightToUsedRect()
+        }
+        let targetY = resolvedTargetY()
+        let maxX = max(bounds.width - scrollView.contentView.bounds.width, 0)
+        let targetX = min(max(target.origin.x, 0), maxX)
         let maxY = max(bounds.height - scrollView.contentView.bounds.height, 0)
-        let point = NSPoint(x: 0, y: min(max(origin.y, 0), maxY))
-        scrollView.contentView.scroll(to: point)
+        scrollView.contentView.scroll(to: NSPoint(x: targetX, y: min(targetY, maxY)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
+        // Non-contiguous layout can refine estimated height during scroll(to:); re-resolve once if it shifted.
+        normalizeFrameOrigin()
+        syncFrameHeightToUsedRect()
+        let refinedMaxX = max(bounds.width - scrollView.contentView.bounds.width, 0)
+        let refinedX = min(max(target.origin.x, 0), refinedMaxX)
+        let refinedMaxY = max(bounds.height - scrollView.contentView.bounds.height, 0)
+        let refinedY = min(resolvedTargetY(), refinedMaxY)
+        if abs(scrollView.contentView.bounds.origin.y - refinedY) > 1
+            || abs(scrollView.contentView.bounds.origin.x - refinedX) > 1 {
+            scrollView.contentView.scroll(to: NSPoint(x: refinedX, y: refinedY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 
     private func revealIfReady() {
@@ -259,8 +337,18 @@ private final class SessionTextView: NSTextView {
               scrollView.contentSize.width > 0, scrollView.contentSize.height > 0,
               let textContainer else { return }
         pendingReveal = nil
-        layoutManager?.ensureLayout(for: textContainer)
+        normalizeFrameOrigin()
+        let length = (string as NSString).length
+        if length > 0, let layoutManager {
+            seedTopViewportIfNeeded(in: scrollView, textContainer: textContainer)
+            let location = min(max(request.range.location, 0), length - 1)
+            let rangeLength = min(max(request.range.length, 1), length - location)
+            layoutManager.ensureLayout(forCharacterRange: NSRange(location: location, length: rangeLength))
+            normalizeFrameOrigin()
+            syncFrameHeightToUsedRect()
+        }
         scrollRangeToVisible(request.range)
+        normalizeFrameOrigin()
         window.makeFirstResponder(self)
         // The native find indicator must be shown after mounting and scrolling.
         // A zero-length range clears an earlier indicator when highlighting is off.
@@ -311,7 +399,44 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         textView.isHorizontallyResizable = !wrapsLines
         container.widthTracksTextView = wrapsLines
         if !wrapsLines {
+            let length = (textView.string as NSString).length
+            let anchorChar: Int? = if length > 0, let layoutManager = textView.layoutManager,
+                                      layoutManager.numberOfGlyphs > 0 {
+                {
+                    let containerY = max(textView.visibleRect.minY - textView.textContainerOrigin.y, 0)
+                    let glyph = layoutManager.glyphIndex(
+                        for: NSPoint(x: 0, y: containerY),
+                        in: container,
+                        fractionOfDistanceThroughGlyph: nil
+                    )
+                    guard glyph < layoutManager.numberOfGlyphs else { return nil }
+                    return min(layoutManager.characterIndexForGlyph(at: glyph), length - 1)
+                }()
+            } else {
+                nil
+            }
             container.containerSize = NSSize(width: unbounded, height: unbounded)
+            let visibleHeight = max(textView.enclosingScrollView?.contentSize.height ?? textView.visibleRect.height, 1)
+            if let layoutManager = textView.layoutManager {
+                if let scrollView = textView.enclosingScrollView {
+                    sessionTextView.seedTopViewportIfNeeded(in: scrollView, textContainer: container)
+                }
+                var targetY: CGFloat = 0
+                if let anchorChar {
+                    layoutManager.ensureLayout(forCharacterRange: NSRange(location: anchorChar, length: 1))
+                    sessionTextView.normalizeFrameOrigin()
+                    let glyph = layoutManager.glyphIndexForCharacter(at: anchorChar)
+                    if glyph < layoutManager.numberOfGlyphs {
+                        targetY = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+                    }
+                }
+                layoutManager.ensureLayout(
+                    forBoundingRect: NSRect(x: 0, y: max(targetY, 0), width: unbounded, height: visibleHeight),
+                    in: container
+                )
+                sessionTextView.normalizeFrameOrigin()
+                sessionTextView.syncFrameHeightToUsedRect()
+            }
         } else if let width = textView.enclosingScrollView?.contentSize.width, width > 0 {
             // A view widened while unwrapped keeps its width unless shrunk back explicitly.
             textView.setFrameSize(NSSize(width: width, height: textView.frame.height))
@@ -371,6 +496,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         nativeView.isRichText = false
         nativeView.importsGraphics = false
         nativeView.allowsUndo = true
+        nativeView.layoutManager?.allowsNonContiguousLayout = true
         sessionTextView.sessionUndoManager.disableUndoRegistration()
         nativeView.string = snapshot.text
         sessionTextView.sessionUndoManager.enableUndoRegistration()
@@ -445,17 +571,44 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         let text = textView.string as NSString
         if scrollLineStarts == nil { scrollLineStarts = Self.computeScrollLineStarts(text) }
         let index = Self.scrollTargetIndex(forLine: line, starts: scrollLineStarts ?? [0])
-        layoutManager.ensureLayout(for: textContainer)
-        let point: NSPoint
+        let viewportHeight = max(scrollView.contentSize.height, 1)
+        let containerWidth = textContainer.containerSize.width
+        let targetWidth = containerWidth > 0 && containerWidth < CGFloat.greatestFiniteMagnitude
+            ? containerWidth
+            : max(scrollView.contentSize.width, 1)
+        let targetY: CGFloat
         if index < text.length {
-            let glyph = layoutManager.glyphIndexForCharacter(at: index)
-            let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1),
-                                                  in: textContainer)
-            point = NSPoint(x: 0, y: rect.minY + textView.textContainerOrigin.y)
+            sessionTextView.seedTopViewportIfNeeded(in: scrollView, textContainer: textContainer)
+            layoutManager.ensureLayout(forCharacterRange: NSRange(location: index, length: 1))
+            sessionTextView.normalizeFrameOrigin()
+            func lineY() -> CGFloat? {
+                let glyph = layoutManager.glyphIndexForCharacter(at: index)
+                guard glyph < layoutManager.numberOfGlyphs else { return nil }
+                return layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY
+            }
+            if let initialY = lineY() {
+                layoutManager.ensureLayout(
+                    forBoundingRect: NSRect(x: 0, y: max(initialY, 0), width: targetWidth, height: viewportHeight),
+                    in: textContainer
+                )
+                sessionTextView.normalizeFrameOrigin()
+                sessionTextView.syncFrameHeightToUsedRect()
+                targetY = max((lineY() ?? initialY) + textView.textContainerOrigin.y, 0)
+            } else {
+                sessionTextView.syncFrameHeightToUsedRect()
+                targetY = 0
+            }
         } else {
-            point = NSPoint(x: 0, y: scrollView.documentView?.frame.maxY ?? 0)
+            sessionTextView.seedTopViewportIfNeeded(in: scrollView, textContainer: textContainer)
+            if text.length > 0 {
+                layoutManager.ensureLayout(forCharacterRange: NSRange(location: text.length - 1, length: 1))
+                sessionTextView.normalizeFrameOrigin()
+                sessionTextView.syncFrameHeightToUsedRect()
+            }
+            targetY = max(textView.bounds.height - scrollView.contentView.bounds.height, 0)
         }
-        scrollView.contentView.scroll(to: point)
+        let maxY = max(textView.bounds.height - scrollView.contentView.bounds.height, 0)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: min(targetY, maxY)))
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
@@ -486,18 +639,60 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     public struct ViewState {
         public var selection: NSRange
         public var scrollOrigin: NSPoint
-        public init(selection: NSRange, scrollOrigin: NSPoint) {
+        public var topCharacterIndex: Int?
+        public var topLineOffset: CGFloat
+        public init(
+            selection: NSRange,
+            scrollOrigin: NSPoint,
+            topCharacterIndex: Int? = nil,
+            topLineOffset: CGFloat = 0
+        ) {
             self.selection = selection
             self.scrollOrigin = scrollOrigin
+            self.topCharacterIndex = topCharacterIndex
+            self.topLineOffset = topLineOffset
         }
     }
 
     /// The live editor position, for per-document retention across tab
     /// switches. `.zero` origin when the view was never mounted.
     public var viewState: ViewState {
-        ViewState(
+        if let pending = sessionTextView.pendingViewport {
+            return ViewState(
+                selection: textView.selectedRange(),
+                scrollOrigin: pending.origin,
+                topCharacterIndex: pending.topCharacterIndex,
+                topLineOffset: pending.topLineOffset
+            )
+        }
+        let origin = textView.enclosingScrollView?.contentView.bounds.origin ?? .zero
+        var topCharacterIndex: Int?
+        var topLineOffset: CGFloat = 0
+        if origin.y >= textView.textContainerOrigin.y,
+           origin.y > 0,
+           let layoutManager = textView.layoutManager,
+           let textContainer = textView.textContainer,
+           let storage = textView.textStorage, storage.length > 0 {
+            let containerY = max(origin.y - textView.textContainerOrigin.y, 0)
+            let glyphIndex = layoutManager.glyphIndex(
+                for: NSPoint(x: 0, y: containerY),
+                in: textContainer,
+                fractionOfDistanceThroughGlyph: nil
+            )
+            if glyphIndex < layoutManager.numberOfGlyphs {
+                let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+                if charIndex < storage.length {
+                    let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: nil)
+                    topCharacterIndex = charIndex
+                    topLineOffset = max(containerY - lineRect.minY, 0)
+                }
+            }
+        }
+        return ViewState(
             selection: textView.selectedRange(),
-            scrollOrigin: textView.enclosingScrollView?.contentView.bounds.origin ?? .zero
+            scrollOrigin: origin,
+            topCharacterIndex: topCharacterIndex,
+            topLineOffset: topLineOffset
         )
     }
 

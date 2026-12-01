@@ -1048,7 +1048,7 @@ final class WorkspaceModel: ObservableObject {
                 "SyncTeX is unavailable until a successful build produces matching metadata."
             )
 
-            let coordinator = AgentCoordinator(environment: appEnvironment)
+            let coordinator = AgentCoordinator()
             coordinator.contextProvider = { [weak self] in self?.agentContext() ?? AgentContextSnapshot() }
             coordinator.projectRoot = { [weak self] in self?.projectURL }
             // Only a file of this project activates; opening anything else

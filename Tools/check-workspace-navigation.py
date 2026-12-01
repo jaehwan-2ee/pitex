@@ -204,6 +204,8 @@ import SyncTeXCore
         defer { observation.cancel() }
 
         // Visit new tabs, already-open tabs and the same source twice.
+        weak var initialAdapter = workspace.environment?.editor
+        weak var initialStorage = workspace.environment?.editor.textView.textStorage
         let targets = Array(launchArgs.dropFirst())
         for (index, target) in (targets + targets.reversed()).enumerated() {
             workspace.settings.inverseSyncHighlight = index % 2 == 1
@@ -284,6 +286,10 @@ import SyncTeXCore
             print("PASS independent inverse/forward highlights and temporary marker cleanup")
             fflush(nil)
         }
+        // Switching away from the initial tab must release its editor and text storage.
+        require(initialAdapter == nil && initialStorage == nil,
+                "Switching away from the initial tab leaked its EditorMacAdapter or NSTextStorage")
+        print("PASS tab switch releases outgoing editor adapter and text storage")
         // Ordinary sidebar/tab activation uses the same navigation path.
         let frames = split.arrangedSubviews.map(\.frame)
         await workspace.activateDocument(main)

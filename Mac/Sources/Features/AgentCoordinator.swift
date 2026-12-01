@@ -259,7 +259,6 @@ final class AgentCoordinator: ObservableObject {
     var persistDirtySessions: () async -> String? = { nil }
     var agentActivityDidFinish: () async -> Void = {}
 
-    private let environment: AppEnvironment
     private var process: (any AgentSession)?
     private var eventTask: Task<Void, Never>?
     private var intentionalStop = false
@@ -324,8 +323,7 @@ final class AgentCoordinator: ObservableObject {
     private var configSnapshot: [String: ConfigFileState] = [:]
     private var pendingConfigRestart: DispatchWorkItem?
 
-    init(environment: AppEnvironment) {
-        self.environment = environment
+    init() {
         if UserDefaults.standard.object(forKey: Self.attachDocumentKey) == nil {
             attachActiveDocument = true
         } else {

@@ -238,22 +238,12 @@ private let settings = #####"""
 private let check = #####"""
 
 import AppKit
-import AppPorts
-import AppShell
 import Foundation
-
-private actor TestDocument: DocumentSessionPort {
-    func snapshot() async -> DocumentSnapshot { .init(revision: 0, text: "") }
-    func submit(_ mutation: DocumentMutation) async throws -> DocumentMutationResult {
-        .rejected(current: await snapshot())
-    }
-}
 
 @main struct Check {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
-        let environment = try await AppShell.make(documentSession: TestDocument())
-        let coordinator = AgentCoordinator(environment: environment)
+        let coordinator = AgentCoordinator()
         coordinator.contextProvider = {
             AgentContextSnapshot(projectRoot: URL(fileURLWithPath: CommandLine.arguments[1]))
         }
