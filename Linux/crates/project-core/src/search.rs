@@ -1,7 +1,7 @@
 //! Project-wide find/replace engine — port of
 //! `Packages/TexCore/Sources/ProjectCore/ProjectSearch.swift`.
 
-use regex::{Captures, Regex, RegexBuilder};
+use regex::{Captures, Match, Regex, RegexBuilder};
 use std::ops::Range;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,6 +27,87 @@ pub struct SearchMatch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidPattern(pub String);
 
+/// Pre-compiled project search/replace pattern. Compile once per search,
+/// replace, or preview pass and reuse across every file or preview line.
+#[derive(Debug, Clone)]
+pub struct CompiledSearch {
+    re: Option<Regex>,
+    whole_word: bool,
+    regex: bool,
+}
+
+impl CompiledSearch {
+    pub fn compile(options: &SearchOptions) -> Result<Self, InvalidPattern> {
+        Ok(Self {
+            re: compile(options)?,
+            whole_word: options.whole_word,
+            regex: options.regex,
+        })
+    }
+
+    pub fn search(&self, text: &str) -> Vec<SearchMatch> {
+        let Some(re) = &self.re else { return Vec::new() };
+        let (mut line, mut line_start, mut line_utf16, mut scanned, mut utf16) =
+            (1usize, 0usize, 0usize, 0usize, 0usize);
+        let mut cached_preview: Option<(usize, &str)> = None;
+        let mut found = Vec::new();
+        for m in reportable_matches(re, text, self.whole_word) {
+            advance_pos(
+                text,
+                scanned,
+                m.start(),
+                &mut line,
+                &mut line_start,
+                &mut line_utf16,
+                &mut utf16,
+            );
+            scanned = m.start();
+            let preview = match cached_preview {
+                Some((start, preview)) if start == line_start => preview,
+                _ => {
+                    let rest = &text[line_start..];
+                    let end = rest.as_bytes().iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                    let s = rest[..end].trim_end_matches('\r');
+                    cached_preview = Some((line_start, s));
+                    s
+                }
+            };
+            let match_utf16 = utf16_len_fast(m.as_str());
+            found.push(SearchMatch {
+                line,
+                column: utf16 - line_utf16,
+                range: utf16..utf16 + match_utf16,
+                preview: preview.to_string(),
+            });
+        }
+        found
+    }
+
+    /// Regex mode expands `$N`/`${N}`/`$$` templates; literal mode inserts `replacement` verbatim.
+    pub fn replace_all(&self, text: &str, replacement: &str) -> (String, usize) {
+        let Some(re) = &self.re else { return (text.to_string(), 0) };
+        let (mut out, mut last, mut count) = (String::with_capacity(text.len()), 0usize, 0usize);
+        if self.regex && replacement.contains('$') {
+            for caps in reportable_captures(re, text, self.whole_word) {
+                let m = caps.get(0).expect("group 0");
+                out.push_str(&text[last..m.start()]);
+                expand(replacement, &caps, &mut out);
+                last = m.end();
+                count += 1;
+            }
+        } else {
+            for m in reportable_matches(re, text, self.whole_word) {
+                out.push_str(&text[last..m.start()]);
+                out.push_str(replacement);
+                last = m.end();
+                count += 1;
+            }
+        }
+        out.push_str(&text[last..]);
+        (out, count)
+    }
+}
+
 /// `None` for an empty query, which finds nothing.
 fn compile(options: &SearchOptions) -> Result<Option<Regex>, InvalidPattern> {
     if options.query.is_empty() {
@@ -46,45 +127,72 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+fn is_reportable_match(m: Match<'_>, text: &str, whole_word: bool) -> bool {
+    let matched = m.as_str();
+    let (Some(first), Some(last)) = (matched.chars().next(), matched.chars().next_back()) else {
+        return false;
+    };
+    !whole_word
+        || !((is_word(first) && text[..m.start()].chars().next_back().is_some_and(is_word))
+            || (is_word(last) && text[m.end()..].chars().next().is_some_and(is_word)))
+}
+
 /// Zero-length matches are dropped: they have nothing to show or replace.
 /// Whole word only checks an edge whose own character is a word character,
 /// so `\section` still matches after a space.
-fn reportable<'t>(re: &'t Regex, text: &'t str, whole_word: bool) -> impl Iterator<Item = Captures<'t>> {
+fn reportable_matches<'t>(re: &'t Regex, text: &'t str, whole_word: bool) -> impl Iterator<Item = Match<'t>> {
+    re.find_iter(text).filter(move |&m| is_reportable_match(m, text, whole_word))
+}
+
+fn reportable_captures<'t>(re: &'t Regex, text: &'t str, whole_word: bool) -> impl Iterator<Item = Captures<'t>> {
     re.captures_iter(text).filter(move |caps| {
-        let m = caps.get(0).expect("group 0");
-        let (Some(first), Some(last)) = (m.as_str().chars().next(), m.as_str().chars().next_back()) else {
-            return false;
-        };
-        !whole_word
-            || !((is_word(first) && text[..m.start()].chars().next_back().is_some_and(is_word))
-                || (is_word(last) && text[m.end()..].chars().next().is_some_and(is_word)))
+        is_reportable_match(caps.get(0).expect("group 0"), text, whole_word)
     })
 }
 
-pub fn search(text: &str, options: &SearchOptions) -> Result<Vec<SearchMatch>, InvalidPattern> {
-    let Some(re) = compile(options)? else { return Ok(Vec::new()) };
-    let (mut line, mut line_start, mut scanned, mut utf16) = (1usize, 0usize, 0usize, 0usize);
-    let mut found = Vec::new();
-    for caps in reportable(&re, text, options.whole_word) {
-        let m = caps.get(0).expect("group 0");
-        for (offset, c) in text[scanned..m.start()].char_indices() {
-            utf16 += c.len_utf16();
+fn utf16_len_fast(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+fn advance_pos(
+    text: &str,
+    from: usize,
+    to: usize,
+    line: &mut usize,
+    line_start: &mut usize,
+    line_utf16: &mut usize,
+    utf16: &mut usize,
+) {
+    let slice = &text[from..to];
+    if slice.is_ascii() {
+        let bytes = slice.as_bytes();
+        let base_utf16 = *utf16;
+        let mut rel = 0usize;
+        while let Some(pos) = bytes[rel..].iter().position(|&b| b == b'\n') {
+            rel += pos + 1;
+            *line += 1;
+            *line_start = from + rel;
+            *line_utf16 = base_utf16 + rel;
+        }
+        *utf16 = base_utf16 + bytes.len();
+    } else {
+        for (offset, c) in slice.char_indices() {
+            *utf16 += c.len_utf16();
             if c == '\n' {
-                line += 1;
-                line_start = scanned + offset + 1;
+                *line += 1;
+                *line_start = from + offset + 1;
+                *line_utf16 = *utf16;
             }
         }
-        scanned = m.start();
-        let rest = &text[line_start..];
-        let preview = rest[..rest.find('\n').unwrap_or(rest.len())].trim_end_matches('\r');
-        found.push(SearchMatch {
-            line,
-            column: text[line_start..m.start()].encode_utf16().count(),
-            range: utf16..utf16 + m.as_str().encode_utf16().count(),
-            preview: preview.to_string(),
-        });
     }
-    Ok(found)
+}
+
+pub fn search(text: &str, options: &SearchOptions) -> Result<Vec<SearchMatch>, InvalidPattern> {
+    Ok(CompiledSearch::compile(options)?.search(text))
 }
 
 /// Regex mode expands the template with [`expand`]; literal mode inserts `replacement` verbatim.
@@ -93,21 +201,7 @@ pub fn replace_all(
     options: &SearchOptions,
     replacement: &str,
 ) -> Result<(String, usize), InvalidPattern> {
-    let Some(re) = compile(options)? else { return Ok((text.to_string(), 0)) };
-    let (mut out, mut last, mut count) = (String::with_capacity(text.len()), 0usize, 0usize);
-    for caps in reportable(&re, text, options.whole_word) {
-        let m = caps.get(0).expect("group 0");
-        out.push_str(&text[last..m.start()]);
-        if options.regex {
-            expand(replacement, &caps, &mut out);
-        } else {
-            out.push_str(replacement);
-        }
-        last = m.end();
-        count += 1;
-    }
-    out.push_str(&text[last..]);
-    Ok((out, count))
+    Ok(CompiledSearch::compile(options)?.replace_all(text, replacement))
 }
 
 /// `$N`/`${N}` insert group N and `$$` a `$`; everything else, `\` included,
@@ -159,22 +253,44 @@ fn expand(template: &str, caps: &Captures, out: &mut String) {
 /// The smallest UTF-16 range of `old` (and its replacement) that turns it
 /// into `new`, so an editor edit leaves the caret and folds outside it alone.
 pub fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
-    let prefix = old
-        .char_indices()
-        .zip(new.chars())
-        .find(|((_, a), b)| a != b)
-        .map(|((i, _), _)| i)
-        .unwrap_or(old.len().min(new.len()));
-    let suffix: usize = old[prefix..]
-        .chars()
-        .rev()
-        .zip(new[prefix..].chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    let start = old[..prefix].encode_utf16().count();
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let min_len = ob.len().min(nb.len());
+    let mut prefix = 0usize;
+    while prefix + 64 <= min_len && ob[prefix..prefix + 64] == nb[prefix..prefix + 64] {
+        prefix += 64;
+    }
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let rem_old = &ob[prefix..];
+    let rem_new = &nb[prefix..];
+    let max_suffix = rem_old.len().min(rem_new.len());
+    let mut suffix = 0usize;
+    while suffix + 64 <= max_suffix
+        && rem_old[rem_old.len() - suffix - 64..rem_old.len() - suffix]
+            == rem_new[rem_new.len() - suffix - 64..rem_new.len() - suffix]
+    {
+        suffix += 64;
+    }
+    while suffix < max_suffix
+        && rem_old[rem_old.len() - 1 - suffix] == rem_new[rem_new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let start = utf16_len_fast(&old[..prefix]);
     (
-        start..start + old[prefix..old.len() - suffix].encode_utf16().count(),
+        start..start + utf16_len_fast(&old[prefix..old.len() - suffix]),
         new[prefix..new.len() - suffix].to_string(),
     )
 }

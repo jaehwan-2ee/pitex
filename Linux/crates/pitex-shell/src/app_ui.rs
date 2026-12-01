@@ -10088,6 +10088,16 @@ impl AppState {
         let search = &self.project_search;
         clear_list(&widgets.results);
         let root = self.model.project_url.clone();
+        let compiled_preview = search
+            .preview
+            .as_ref()
+            .zip(search.options.as_ref())
+            .map(|(replacement, options)| {
+                (
+                    project_core::search::CompiledSearch::compile(options).ok(),
+                    replacement.as_str(),
+                )
+            });
         let (mut matches, mut skipped, mut skipped_matches, mut shown) = (0usize, 0usize, 0usize, 0usize);
         for (file, (url, hits)) in search.results.iter().enumerate() {
             matches += hits.len();
@@ -10127,14 +10137,15 @@ impl AppState {
                 line.set_xalign(0.0);
                 line.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 body.append(&line);
-                if let (Some(replacement), Some(options), false) = (&search.preview, &search.options, unsaved) {
+                if let (Some((compiled, replacement)), false) = (&compiled_preview, unsaved) {
                     let attrs = gtk4::pango::AttrList::new();
                     attrs.insert(gtk4::pango::AttrInt::new_strikethrough(true));
                     line.set_attributes(Some(&attrs));
                     line.add_css_class("dim-label");
-                    let replaced = project_core::search::replace_all(&hit.preview, options, replacement)
-                        .map(|(text, _)| text)
-                        .unwrap_or_else(|_| hit.preview.clone());
+                    let replaced = compiled
+                        .as_ref()
+                        .map(|c| c.replace_all(&hit.preview, replacement).0)
+                        .unwrap_or_else(|| hit.preview.clone());
                     let after = gtk4::Label::new(Some(&format!("{}: {}", hit.line, replaced.trim())));
                     after.set_xalign(0.0);
                     after.set_ellipsize(gtk4::pango::EllipsizeMode::End);
