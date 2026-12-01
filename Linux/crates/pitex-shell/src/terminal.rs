@@ -133,8 +133,9 @@ struct Inner {
     /// when false.
     alive: Cell<bool>,
     preedit: RefCell<String>,
-    /// Cursor blink phase.
+    /// Cursor blink phase and active timer (armed only while focused).
     cursor_on: Cell<bool>,
+    blink_source: RefCell<Option<glib::SourceId>>,
     /// Anchor of the in-progress drag selection (grid point).
     sel_anchor: Cell<Point>,
     /// Widget-relative pointer position for scroll reports, and the last
@@ -188,6 +189,7 @@ impl EmbeddedTerminal {
             alive: Cell::new(false),
             preedit: RefCell::new(String::new()),
             cursor_on: Cell::new(true),
+            blink_source: RefCell::new(None),
             sel_anchor: Cell::new(Point::new(Line(0), Column(0))),
             pointer: Cell::new((0.0, 0.0)),
             last_mouse_cell: Cell::new(None),
@@ -199,7 +201,6 @@ impl EmbeddedTerminal {
 
         Self::wire_input(&inner);
         Self::wire_redraw(&inner);
-        Self::wire_blink(&inner);
         Self::wire_draw(&inner);
 
         Self { inner }
@@ -367,6 +368,7 @@ impl EmbeddedTerminal {
                 inner.im.focus_in();
                 inner.report_focus(true);
                 inner.cursor_on.set(true);
+                inner.start_blink();
                 inner.area.queue_draw();
             }
         });
@@ -376,6 +378,7 @@ impl EmbeddedTerminal {
                 let Some(inner) = weak.upgrade() else { return };
                 inner.im.focus_out();
                 inner.report_focus(false);
+                inner.stop_blink();
                 inner.area.queue_draw();
             }
         });
@@ -510,28 +513,6 @@ impl EmbeddedTerminal {
         });
     }
 
-    /// Cursor blink (~530ms half-period, like VTE). Skips repaints when the
-    /// cursor doesn't blink.
-    fn wire_blink(inner: &Rc<Inner>) {
-        let weak = Rc::downgrade(inner);
-        glib::timeout_add_local(std::time::Duration::from_millis(BLINK_MS), move || {
-            let Some(inner) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let blinking = inner.area.has_focus()
-                && inner.session.borrow().term.lock().cursor_style().blinking;
-            if blinking {
-                inner.cursor_on.set(!inner.cursor_on.get());
-            } else if !inner.cursor_on.get() {
-                inner.cursor_on.set(true);
-            } else {
-                return glib::ControlFlow::Continue;
-            }
-            inner.area.queue_draw();
-            glib::ControlFlow::Continue
-        });
-    }
-
     /// The draw callback: drain session events first (exit notices,
     /// clipboard requests), then paint the grid.
     fn wire_draw(inner: &Rc<Inner>) {
@@ -546,11 +527,55 @@ impl EmbeddedTerminal {
     }
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(id) = self.blink_source.borrow_mut().take() {
+            id.remove();
+        }
+    }
+}
+
 impl Inner {
     fn upgrade(&self) -> EmbeddedTerminal {
         EmbeddedTerminal {
             inner: self.me.borrow().upgrade().expect("Inner outlives its cells"),
         }
+    }
+
+    fn start_blink(&self) {
+        if self.blink_source.borrow().is_some() {
+            return;
+        }
+        let weak = self.me.borrow().clone();
+        let id = glib::timeout_add_local(std::time::Duration::from_millis(BLINK_MS), move || {
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !inner.area.has_focus() {
+                inner.blink_source.borrow_mut().take();
+                if !inner.cursor_on.replace(true) {
+                    inner.area.queue_draw();
+                }
+                return glib::ControlFlow::Break;
+            }
+            if inner.session.borrow().term.lock().cursor_style().blinking {
+                inner.cursor_on.set(!inner.cursor_on.get());
+            } else if !inner.cursor_on.get() {
+                inner.cursor_on.set(true);
+            } else {
+                return glib::ControlFlow::Continue;
+            }
+            inner.area.queue_draw();
+            glib::ControlFlow::Continue
+        });
+        *self.blink_source.borrow_mut() = Some(id);
+    }
+
+    fn stop_blink(&self) {
+        if let Some(id) = self.blink_source.borrow_mut().take() {
+            id.remove();
+        }
+        self.cursor_on.set(true);
     }
 
     // ── events from the emulator ───────────────────────────────────────
@@ -1341,6 +1366,12 @@ mod application_input_tests {
         let _cleanup = Cleanup(root.clone());
         let capture = root.join("input");
         let terminal = EmbeddedTerminal::new();
+        assert!(terminal.inner.blink_source.borrow().is_none(), "unfocused terminal must not arm a blink timer");
+        terminal.inner.start_blink();
+        assert!(terminal.inner.blink_source.borrow().is_some());
+        terminal.inner.stop_blink();
+        assert!(terminal.inner.blink_source.borrow().is_none());
+        assert!(terminal.inner.cursor_on.get());
         terminal.inner.session.borrow_mut().spawn(terminal_core::SpawnOptions {
             shell: Some(terminal_core::Shell::new("/bin/bash".into(), vec!["-c".into(),
                 format!("stty raw -echo; printf '\\033[?1000h\\033[?1006h\\033[?1004h'; cat > '{}'", capture.display())])),
