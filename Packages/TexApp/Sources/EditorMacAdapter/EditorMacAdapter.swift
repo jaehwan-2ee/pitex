@@ -71,7 +71,9 @@ private final class SessionTextView: NSTextView {
     /// AppKit ended its popup loop on an event it does not handle, without
     /// an acceptance.
     private var completionEndedBySystemEvent = false
-    /// Paste or drop edited the buffer while the completion loop was active.
+    /// AppKit already delivered a final completion callback for this tracking loop.
+    private var completionDidFinalize = false
+    /// Paste or drop dismissed the active completion loop before editing.
     private var completionDismissedByEdit = false
     /// Popups reopened in a row after a system event ended them.
     private var systemEndedReopens = 0
@@ -88,11 +90,13 @@ private final class SessionTextView: NSTextView {
         // schedule another popup after the tracking loop returns.
         isCompleting = true
         completionHandledInput = false
+        completionDidFinalize = false
         completionDismissedByEdit = false
         defer {
             isCompleting = false
             completionHandledInput = false
             completionEndedBySystemEvent = false
+            completionDidFinalize = false
             completionDismissedByEdit = false
         }
         super.complete(sender)
@@ -145,7 +149,7 @@ private final class SessionTextView: NSTextView {
     var completionFollowUp: (@MainActor (String, Int) -> (range: NSRange, text: String, caretUTF16Offset: Int)?)?
 
     private func dismissActiveCompletion() {
-        guard isCompleting, !completionDismissedByEdit else { return }
+        guard isCompleting, !completionDidFinalize, !completionDismissedByEdit else { return }
         completionDismissedByEdit = true
         guard let window,
               let cancel = NSEvent.keyEvent(
@@ -176,7 +180,10 @@ private final class SessionTextView: NSTextView {
         // notices), `.right`/`.left` (delimiters like `}` or space and arrow
         // keys on an empty prefix), and `.cancel` (Escape) — dismisses.
         guard flag else { return }
-        if isCompleting { completionHandledInput = true }
+        if isCompleting {
+            completionHandledInput = true
+            completionDidFinalize = true
+        }
         let acceptedMovement = movement == NSTextMovement.return.rawValue
             || movement == NSTextMovement.tab.rawValue
         guard !completionDismissedByEdit, acceptedMovement else {
@@ -272,7 +279,6 @@ private final class SessionTextView: NSTextView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        dismissActiveCompletion()
         if let accepted = acceptedFileDrop(from: sender) {
             let point = convert(sender.draggingLocation, from: nil)
             let index = min(max(characterIndexForInsertion(at: point), 0), (string as NSString).length)
@@ -281,17 +287,18 @@ private final class SessionTextView: NSTextView {
         if !droppedFileURLs(from: sender).isEmpty {
             return false
         }
+        dismissActiveCompletion()
         return super.performDragOperation(sender)
     }
 
     @discardableResult
     func insertFileDrop(_ urls: [URL], at utf16Offset: Int, optionPressed: Bool) -> Bool {
-        dismissActiveCompletion()
         guard isEditable, !hasMarkedText(),
               let snippet = fileDropHandler?(urls, optionPressed), !snippet.isEmpty else { return false }
         let bounded = min(max(utf16Offset, 0), (string as NSString).length)
         let range = NSRange(location: bounded, length: 0)
         guard shouldChangeText(in: range, replacementString: snippet) else { return false }
+        dismissActiveCompletion()
         replaceCharacters(in: range, with: snippet)
         didChangeText()
         setSelectedRange(NSRange(location: bounded + (snippet as NSString).length, length: 0))

@@ -8,7 +8,8 @@ the user accepts one with Return/Tab. Covers the reported bug (\in
 auto-becoming \include with the suffix selected) plus backspace/retype,
 unknown prefixes, Down+Escape restore, Return acceptance of the first row,
 ref/cite keys, a Unicode prefix, comma-separated cite tokens, IME marked text,
-and typing past the popup.
+typing past the popup, paste (Cmd+V, Edit -> Paste, Undo), outside clicks,
+closing brace on empty-prefix popups, and double-clicking a popup row.
 
 Input goes through real queued keyDown events (NSApp.postEvent) and the
 stage sequence is a chain of one-shot Timers registered in .common AND
@@ -472,6 +473,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
         var callsBeforeIME = 0
         var callsAfterDismiss = 0
         var callsAfterAccept = 0
+        var previousPasteboard: String? = nil
         var heartbeat = 0
         var exactMatchText = ""
         var exactMatchSelection = NSRange(location: 0, length: 0)
@@ -765,6 +767,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
             // Paste (Cmd+V and Edit -> Paste), outside click, and closing brace on
             // empty-prefix \ref{, \eqref{, \cite{ popups never insert the preselected row.
             (0.05, {
+                previousPasteboard = NSPasteboard.general.string(forType: .string)
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString("eq:foo", forType: .string)
                 type("\n\\ref{")
@@ -811,14 +814,17 @@ struct StepDelay: ExpressibleByFloatLiteral {
             (0.2, {
                 literal("\\ref{eq:foo", "\\ref{ Edit -> Paste")
                 requireClosed("\\ref{ Edit -> Paste")
+                NSPasteboard.general.clearContents()
+                if let previousPasteboard { NSPasteboard.general.setString(previousPasteboard, forType: .string) }
                 type("}\n\\ref{")
             }),
             gated(0.4, "\\ref{", visible: true) {
                 requirePopup("before click outside popup")
-                let downEv = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 20, y: 20), modifierFlags: [],
+                let editorPt = textView.convert(NSPoint(x: 10, y: 10), to: nil)
+                let downEv = NSEvent.mouseEvent(with: .leftMouseDown, location: editorPt, modifierFlags: [],
                                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-                let upEv = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 20, y: 20), modifierFlags: [],
+                let upEv = NSEvent.mouseEvent(with: .leftMouseUp, location: editorPt, modifierFlags: [],
                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                                               context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
                 NSApp.postEvent(downEv, atStart: false)
@@ -827,6 +833,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
             (0.2, {
                 literal("\\ref{", "click outside popup must keep prefix")
                 requireClosed("click outside popup")
+                _ = window.makeFirstResponder(textView)
                 textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
                 type("}\n\\ref{")
             }),
@@ -840,6 +847,29 @@ struct StepDelay: ExpressibleByFloatLiteral {
                 type("\n\\ref{")
             }),
             gated(0.4, "\\ref{", visible: true) {
+                requirePopup("before double-click on popup row")
+                guard let popup = NSApp.windows.first(where: { $0 !== window && $0.isVisible && $0.frame.width > 10 }) else {
+                    require(false, "popup window must exist for double-click check")
+                    return
+                }
+                let rowPt = NSPoint(x: popup.frame.width / 2, y: popup.frame.height - 12)
+                for cc in [1, 2] {
+                    let downEv = NSEvent.mouseEvent(with: .leftMouseDown, location: rowPt, modifierFlags: [],
+                                                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: popup.windowNumber,
+                                                    context: nil, eventNumber: cc + 10, clickCount: cc, pressure: 1)!
+                    let upEv = NSEvent.mouseEvent(with: .leftMouseUp, location: rowPt, modifierFlags: [],
+                                                  timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: popup.windowNumber,
+                                                  context: nil, eventNumber: cc + 10, clickCount: cc, pressure: 0)!
+                    NSApp.postEvent(downEv, atStart: false)
+                    NSApp.postEvent(upEv, atStart: false)
+                }
+            },
+            (0.2, {
+                literal("\\ref{sec:end", "double-click on popup row accepts first candidate")
+                requireClosed("double-click on popup row")
+                type("}\n\\ref{")
+            }),
+            gated(0.4, "\\ref{", visible: true) {
                 requirePopup("before Return on \\ref{")
                 key(ret.code, chars: ret.chars)
             },
@@ -847,7 +877,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
                 literal("\\ref{sec:end", "Return on \\ref{ accepts first candidate")
                 requireClosed("Return on \\ref{")
                 type("}")
-                stage("paste (Cmd+V, Edit->Paste, Undo), outside click, closing brace, and Return on \\ref/\\eqref/\\cite")
+                stage("paste (Cmd+V, Edit->Paste, Undo), outside click, closing brace, double-click, and Return on \\ref/\\eqref/\\cite")
             }),
             // The session submit is async — poll until it lands or the
             // bound is hit.

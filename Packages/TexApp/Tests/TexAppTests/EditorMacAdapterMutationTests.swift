@@ -124,9 +124,12 @@ final class EditorMacAdapterMutationTests: XCTestCase {
 
         try dispatch(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-                                        clickCount: 2, pressure: 0))
-        // AppKit delivers a double-click on a popup row as `.return`; `.other`
-        // mouse events come from clicking outside the popup and must dismiss.
+                                        clickCount: 1, pressure: 0))
+        // `.other` mouse events come from clicking outside the popup and must dismiss;
+        // AppKit delivers a double-click on a popup row as `.return`.
+        view.insertCompletion("\\Alph", forPartialWordRange: prefix, movement: NSTextMovement.other.rawValue, isFinal: true)
+        assertNative(view, "\\", caret: 1)
+
         view.insertCompletion("\\Alph", forPartialWordRange: prefix, movement: NSTextMovement.return.rawValue, isFinal: true)
         XCTAssertEqual(view.string, "\\Alph")
     }
@@ -229,24 +232,26 @@ final class EditorMacAdapterMutationTests: XCTestCase {
                               movement: NSTextMovement.other.rawValue, isFinal: true)
         assertNative(view, opener, caret: caret)
 
-        // 4. Pasting inserts only the pasted label, and native Undo restores the opener cleanly.
+        // 4. Both paste: and pasteAsPlainText: insert only the pasted label, and native Undo restores the opener.
         let undo = adapter.nativeUndoManager
         undo.groupsByEvent = false
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(pasted, forType: .string)
-        undo.beginUndoGrouping()
-        view.paste(nil)
-        undo.endUndoGrouping()
-        assertNative(view, opener + pasted, caret: (opener + pasted).utf16.count)
-
-        undo.undo()
+        for applyPaste in [{ view.paste(nil) }, { view.pasteAsPlainText(nil) }] {
+            undo.beginUndoGrouping()
+            applyPaste()
+            undo.endUndoGrouping()
+            assertNative(view, opener + pasted, caret: (opener + pasted).utf16.count)
+            undo.undo()
+            assertNative(view, opener, caret: caret)
+        }
         undo.groupsByEvent = true
-        assertNative(view, opener, caret: caret)
 
-        // 5. Return still accepts the preselected first candidate when the user chooses it.
+        // 5. Return and Tab still accept the preselected first candidate when chosen.
+        let acceptMovement = opener == "\\eqref{" ? NSTextMovement.tab : .return
         view.insertCompletion(candidate, forPartialWordRange: emptyPrefix,
-                              movement: NSTextMovement.return.rawValue, isFinal: true)
+                              movement: acceptMovement.rawValue, isFinal: true)
         assertNative(view, opener + candidate, caret: (opener + candidate).utf16.count)
     }
 
