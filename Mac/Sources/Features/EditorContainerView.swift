@@ -189,6 +189,7 @@ struct EditorContainerView: NSViewRepresentable {
             }
         }
         context.coordinator.textView = textView
+        context.coordinator.adapter = adapter
         context.coordinator.equationPreview = equationPreview
         equationPreview?.attach(textView: textView, scrollView: scrollView)
         adapter.onFileDrop = onFileDrop
@@ -217,6 +218,7 @@ struct EditorContainerView: NSViewRepresentable {
         }
         coordinator.foldEngine?.detach()
         coordinator.bracketMatcher?.detach()
+        coordinator.adapter?.onFileDrop = nil
         if let textView = coordinator.textView {
             coordinator.equationPreview?.detach(from: textView)
         }
@@ -293,6 +295,7 @@ struct EditorContainerView: NSViewRepresentable {
         weak var chips: FoldChipOverlayView?
         weak var ghost: GhostCompletionOverlayView?
         weak var textView: NSTextView?
+        weak var adapter: EditorMacAdapter?
         var foldEngine: FoldEngine?
         var bracketMatcher: BracketMatcher?
         var syncMonitor: Any?

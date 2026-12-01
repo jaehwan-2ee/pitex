@@ -456,8 +456,8 @@ struct WorkspaceView: View {
                 scrollSync: workspace.activeDocumentIsMarkdown ? workspace.markdownScrollSync : nil,
                 equationPreview: workspace.equationPreview,
                 issueLines: workspace.activeIssueLines,
-                onFileDrop: { urls, option in
-                    workspace.dropSnippetForEditor(urls: urls, optionPressed: option)
+                onFileDrop: { [weak workspace] urls, option in
+                    workspace?.dropSnippetForEditor(urls: urls, optionPressed: option)
                 }
             )
                 .id(ObjectIdentifier(environment.editor))
