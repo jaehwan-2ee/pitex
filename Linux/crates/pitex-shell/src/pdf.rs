@@ -58,6 +58,16 @@ extern "C" {
 }
 #[link(name = "cairo")]
 extern "C" {
+    fn cairo_format_stride_for_width(format: c_int, width: c_int) -> c_int;
+    fn cairo_image_surface_create_for_data(
+        data: *mut u8,
+        format: c_int,
+        width: c_int,
+        height: c_int,
+        stride: c_int,
+    ) -> *mut CairoSurface;
+    fn cairo_surface_status(surface: *mut CairoSurface) -> c_int;
+    #[cfg(test)]
     fn cairo_image_surface_create(format: c_int, width: c_int, height: c_int) -> *mut CairoSurface;
     fn cairo_create(surface: *mut CairoSurface) -> *mut Cairo;
     fn cairo_destroy(cr: *mut Cairo);
@@ -65,7 +75,9 @@ extern "C" {
     fn cairo_scale(cr: *mut Cairo, sx: c_double, sy: c_double);
     fn cairo_set_source_rgb(cr: *mut Cairo, r: c_double, g: c_double, b: c_double);
     fn cairo_paint(cr: *mut Cairo);
+    #[cfg(test)]
     fn cairo_image_surface_get_data(surface: *mut CairoSurface) -> *mut u8;
+    #[cfg(test)]
     fn cairo_image_surface_get_stride(surface: *mut CairoSurface) -> c_int;
     fn cairo_surface_flush(surface: *mut CairoSurface);
     fn cairo_region_num_rectangles(region: *mut c_void) -> c_int;
@@ -150,17 +162,44 @@ impl PdfDocument {
     /// the caller wraps them in a `gdk::MemoryTexture`.
     /// Returns (pixels, width, height, stride).
     pub fn render_page(&self, index: usize, scale: f64) -> Option<(Vec<u8>, i32, i32, i32)> {
-        let (w_pt, h_pt) = self.page_size(index)?;
-        let width = (w_pt * scale).ceil().max(1.0) as i32;
-        let height = (h_pt * scale).ceil().max(1.0) as i32;
-        if width > 8192 || height > 8192 {
+        if index >= self.page_count {
             return None;
         }
         let page = unsafe { poppler_document_get_page(self.raw, index as c_int) };
         if page.is_null() {
             return None;
         }
-        let surface = unsafe { cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height) };
+        let (mut w_pt, mut h_pt) = (0.0, 0.0);
+        unsafe { poppler_page_get_size(page, &mut w_pt, &mut h_pt) };
+        let width = (w_pt * scale).ceil().max(1.0) as i32;
+        let height = (h_pt * scale).ceil().max(1.0) as i32;
+        if width > 8192 || height > 8192 {
+            unsafe { g_object_unref(page as *mut c_void) };
+            return None;
+        }
+        let stride = unsafe { cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, width) };
+        let total = stride.checked_mul(height).and_then(|n| usize::try_from(n).ok());
+        let Some(total) = total.filter(|&n| stride > 0 && n > 0) else {
+            unsafe { g_object_unref(page as *mut c_void) };
+            return None;
+        };
+        let mut pixels = vec![0u8; total];
+        let surface = unsafe {
+            cairo_image_surface_create_for_data(
+                pixels.as_mut_ptr(),
+                CAIRO_FORMAT_ARGB32,
+                width,
+                height,
+                stride,
+            )
+        };
+        if surface.is_null() || unsafe { cairo_surface_status(surface) } != 0 {
+            if !surface.is_null() {
+                unsafe { cairo_surface_destroy(surface) };
+            }
+            unsafe { g_object_unref(page as *mut c_void) };
+            return None;
+        }
         let cr = unsafe { cairo_create(surface) };
         unsafe {
             cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
@@ -169,16 +208,9 @@ impl PdfDocument {
             poppler_page_render(page, cr);
             cairo_destroy(cr);
             cairo_surface_flush(surface);
+            cairo_surface_destroy(surface);
             g_object_unref(page as *mut c_void);
         }
-        let stride = unsafe { cairo_image_surface_get_stride(surface) };
-        let data = unsafe { cairo_image_surface_get_data(surface) };
-        let pixels = if data.is_null() {
-            Vec::new()
-        } else {
-            unsafe { std::slice::from_raw_parts(data, (stride * height) as usize).to_vec() }
-        };
-        unsafe { cairo_surface_destroy(surface) };
         Some((pixels, width, height, stride))
     }
 
@@ -281,15 +313,22 @@ pub fn cropped_first_page(pdf: &[u8], scale: f64, pad_points: f64) -> Option<(Ve
     Some((cropped, w, h, w * 4))
 }
 
+struct SharedBytes(Arc<Vec<u8>>);
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Wrap rendered pixels in a `gdk::Texture` (CAIRO_FORMAT_ARGB32 on
 /// little-endian = B8g8r8a8 premultiplied).
 pub fn texture_from_pixels(
-    pixels: Arc<[u8]>,
+    pixels: Arc<Vec<u8>>,
     width: i32,
     height: i32,
     stride: i32,
 ) -> gtk4::gdk::Texture {
-    let bytes = gtk4::glib::Bytes::from_owned(pixels);
+    let bytes = gtk4::glib::Bytes::from_owned(SharedBytes(pixels));
     gtk4::gdk::MemoryTexture::new(
         width,
         height,
@@ -401,7 +440,7 @@ impl PdfInfo {
 }
 #[derive(Clone)]
 pub struct RenderedPage {
-    pub pixels: Arc<[u8]>, pub width: i32, pub height: i32, pub stride: i32,
+    pub pixels: Arc<Vec<u8>>, pub width: i32, pub height: i32, pub stride: i32,
 }
 enum RenderRequest {
     Load(u64, Arc<[u8]>),
@@ -554,5 +593,56 @@ mod tests {
         assert_eq!(pdf_drag_is_page_pan(2.0, 40.0, false), Some(false));
         assert_eq!(pdf_drag_is_page_pan(30.0, 80.0, true), Some(false));
         assert_eq!(pdf_drag_is_page_pan(9.0, 4.0, true), Some(false));
+    }
+
+    #[test]
+    fn render_page_matches_reference_cairo_surface() {
+        let mut pdf = Vec::new();
+        let mut offsets = vec![0usize; 6];
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let stream = b"0 0 1 rg 10 10 40 30 re f";
+        let objs: [&[u8]; 5] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 80] /Contents 4 0 R >>",
+            &format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), std::str::from_utf8(stream).unwrap()).into_bytes(),
+            b"<< >>",
+        ];
+        for (i, body) in objs.iter().enumerate() {
+            let id = i + 1;
+            offsets[id] = pdf.len();
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+
+        let doc = PdfDocument::from_data(&pdf).expect("synthetic pdf");
+        let (pixels, width, height, stride) = doc.render_page(0, 1.7).expect("render");
+        // Reference path: cairo-owned image surface copied out.
+        let page = unsafe { poppler_document_get_page(doc.raw, 0) };
+        let surface = unsafe { cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height) };
+        let cr = unsafe { cairo_create(surface) };
+        let expected = unsafe {
+            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+            cairo_paint(cr);
+            cairo_scale(cr, 1.7, 1.7);
+            poppler_page_render(page, cr);
+            cairo_destroy(cr);
+            cairo_surface_flush(surface);
+            g_object_unref(page as *mut c_void);
+            let ref_stride = cairo_image_surface_get_stride(surface);
+            assert_eq!(stride, ref_stride);
+            let data = cairo_image_surface_get_data(surface);
+            let copy = std::slice::from_raw_parts(data, (ref_stride * height) as usize).to_vec();
+            cairo_surface_destroy(surface);
+            copy
+        };
+        assert_eq!(pixels, expected);
     }
 }

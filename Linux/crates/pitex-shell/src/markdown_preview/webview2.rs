@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gtk4::glib::translate::ToGlibPtr;
-use gtk4::glib::{gobject_ffi, ControlFlow};
+use gtk4::glib::gobject_ffi;
 use gtk4::prelude::*;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -119,6 +119,10 @@ struct EngineInner {
     creating: Cell<bool>,
     /// An in-surface overlay (toast) is open — hide the HWND.
     covered: Cell<bool>,
+    /// Last `(visible, bounds)` sent to WebView2, avoiding redundant COM IPC.
+    last_sync: Cell<Option<(bool, Option<(i32, i32, i32, i32)>)>>,
+    /// Active frame-clock `after-paint` handler while mapped.
+    clock_handler: RefCell<Option<(gtk4::gdk::FrameClock, gtk4::glib::SignalHandlerId)>>,
     hooks: EngineHooks,
     policy: RefCell<NavigationPolicy>,
 }
@@ -130,6 +134,9 @@ struct Live {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
+        if let Some((clock, id)) = self.clock_handler.borrow_mut().take() {
+            clock.disconnect(id);
+        }
         if let Some(live) = self.live.borrow_mut().take() {
             let _ = unsafe { live.controller.Close() };
         }
@@ -152,6 +159,8 @@ impl Engine {
             live: RefCell::new(None),
             creating: Cell::new(false),
             covered: Cell::new(false),
+            last_sync: Cell::new(None),
+            clock_handler: RefCell::new(None),
             hooks,
             policy: RefCell::new(NavigationPolicy::new()),
         });
@@ -159,8 +168,20 @@ impl Engine {
         // tree maps the widget synchronously.
         {
             let weak = Rc::downgrade(&inner);
-            placeholder.connect_map(move |_| {
+            placeholder.connect_map(move |widget| {
                 if let Some(inner) = weak.upgrade() {
+                    if let Some((old_clock, old_id)) = inner.clock_handler.borrow_mut().take() {
+                        old_clock.disconnect(old_id);
+                    }
+                    if let Some(clock) = widget.frame_clock() {
+                        let weak_paint = weak.clone();
+                        let id = clock.connect_after_paint(move |_| {
+                            if let Some(inner) = weak_paint.upgrade() {
+                                inner.sync();
+                            }
+                        });
+                        *inner.clock_handler.borrow_mut() = Some((clock, id));
+                    }
                     inner.ensure_controller();
                     inner.sync();
                 }
@@ -170,6 +191,9 @@ impl Engine {
             let weak = Rc::downgrade(&inner);
             placeholder.connect_unmap(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    if let Some((clock, id)) = inner.clock_handler.borrow_mut().take() {
+                        clock.disconnect(id);
+                    }
                     inner.hide();
                 }
             });
@@ -182,16 +206,6 @@ impl Engine {
                 if let Some(inner) = weak.upgrade() {
                     inner.sync();
                 }
-            });
-        }
-        {
-            let weak = Rc::downgrade(&inner);
-            let _ = placeholder.add_tick_callback(move |_, _| match weak.upgrade() {
-                Some(inner) => {
-                    inner.sync();
-                    ControlFlow::Continue
-                }
-                None => ControlFlow::Break,
             });
         }
         host.append(&placeholder);
@@ -514,19 +528,25 @@ impl EngineInner {
             return;
         };
         let visible = self.placeholder.is_mapped() && !self.covered.get();
-        unsafe {
-            let _ = live.controller.SetIsVisible(visible);
-            let _ = live.controller.NotifyParentWindowPositionChanged();
-        }
-        if !visible {
+        let bounds = if visible { self.client_bounds() } else { None };
+        let state = (visible, bounds.map(|r| (r.left, r.top, r.right, r.bottom)));
+        if self.last_sync.get() == Some(state) {
             return;
         }
-        if let Some(bounds) = self.client_bounds() {
-            let _ = unsafe { live.controller.SetBounds(bounds) };
+        self.last_sync.set(Some(state));
+        unsafe {
+            let _ = live.controller.SetIsVisible(visible);
+            if visible {
+                let _ = live.controller.NotifyParentWindowPositionChanged();
+                if let Some(bounds) = bounds {
+                    let _ = live.controller.SetBounds(bounds);
+                }
+            }
         }
     }
 
     fn hide(&self) {
+        self.last_sync.set(Some((false, None)));
         if let Some(live) = self.live.borrow().as_ref() {
             let _ = unsafe { live.controller.SetIsVisible(false) };
         }

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use gtk4::glib::translate::ToGlibPtr;
-use gtk4::glib::{self, gobject_ffi, ControlFlow};
+use gtk4::glib::{self, gobject_ffi};
 use gtk4::prelude::*;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -113,6 +113,9 @@ struct Inner {
     failure: Cell<Option<&'static str>>,
     next_call: Cell<u64>,
     pending: RefCell<HashMap<u64, Completion>>,
+    /// Last applied `(parent, bounds)` while visible; `None` when parked.
+    last_sync: Cell<Option<(HWND, i32, i32, i32, i32)>>,
+    clock_handler: RefCell<Option<(gtk4::gdk::FrameClock, glib::SignalHandlerId)>>,
     loaded: Box<dyn Fn()>,
     failed: Box<dyn Fn()>,
     hovered: Box<dyn Fn(bool)>,
@@ -126,6 +129,9 @@ struct Live {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if let Some((clock, id)) = self.clock_handler.borrow_mut().take() {
+            clock.disconnect(id);
+        }
         if let Some(live) = self.live.get_mut().take() {
             let _ = unsafe { live.controller.Close() };
         }
@@ -154,29 +160,37 @@ impl Engine {
             failure: Cell::new(None),
             next_call: Cell::new(0),
             pending: RefCell::new(HashMap::new()),
+            last_sync: Cell::new(None),
+            clock_handler: RefCell::new(None),
             loaded: Box::new(loaded),
             failed: Box::new(failed),
             hovered: Box::new(hovered),
         });
         let weak = Rc::downgrade(&inner);
-        placeholder.connect_map(move |_| {
+        placeholder.connect_map(move |widget| {
             if let Some(inner) = weak.upgrade() {
+                if let Some((old_clock, old_id)) = inner.clock_handler.borrow_mut().take() {
+                    old_clock.disconnect(old_id);
+                }
+                if let Some(clock) = widget.frame_clock() {
+                    let weak_paint = weak.clone();
+                    let id = clock.connect_after_paint(move |_| {
+                        if let Some(inner) = weak_paint.upgrade() {
+                            inner.sync();
+                        }
+                    });
+                    *inner.clock_handler.borrow_mut() = Some((clock, id));
+                }
                 inner.sync();
             }
         });
         let weak = Rc::downgrade(&inner);
         placeholder.connect_unmap(move |_| {
             if let Some(inner) = weak.upgrade() {
+                if let Some((clock, id)) = inner.clock_handler.borrow_mut().take() {
+                    clock.disconnect(id);
+                }
                 inner.park();
-            }
-        });
-        let weak = Rc::downgrade(&inner);
-        placeholder.add_tick_callback(move |_, _| {
-            if let Some(inner) = weak.upgrade() {
-                inner.sync();
-                ControlFlow::Continue
-            } else {
-                ControlFlow::Break
             }
         });
         Self { inner }
@@ -618,6 +632,7 @@ impl Inner {
     }
 
     fn park(&self) {
+        self.last_sync.set(None);
         let live = self.live.borrow();
         let Some(live) = live.as_ref() else { return };
         unsafe {
@@ -658,6 +673,10 @@ impl Inner {
             right: ((bounds.x() + bounds.width()) * scale) as i32,
             bottom: ((bounds.y() + bounds.height()) * scale) as i32,
         };
+        let state = (parent, rect.left, rect.top, rect.right, rect.bottom);
+        if self.last_sync.get() == Some(state) {
+            return;
+        }
         unsafe {
             if live.parent.get() != parent {
                 if live.controller.SetParentWindow(parent).is_err() {
@@ -669,6 +688,7 @@ impl Inner {
             let _ = live.controller.NotifyParentWindowPositionChanged();
             let _ = live.controller.SetIsVisible(true);
         }
+        self.last_sync.set(Some(state));
     }
 }
 

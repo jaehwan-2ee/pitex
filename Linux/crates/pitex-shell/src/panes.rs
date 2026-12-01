@@ -1789,17 +1789,43 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     scroll.set_child(Some(&pages));
     ui.pdf_pages.replace(Some(pages));
     {
+        // Observe the frame clock's `after-paint` instead of `add_tick_callback`:
+        // `add_tick_callback` keeps the frame clock ticking at 60 Hz forever while
+        // idle, whereas `after-paint` fires only on frames GTK actually runs
+        // (map, resize, paned drag, scroll anchor settling).
         let state = state.clone();
-        let last_w = std::cell::Cell::new(0);
-        scroll.add_tick_callback(move |widget, _| {
-            let w = widget.width();
-            if let Ok(mut s) = state.try_borrow_mut() {
-                if w != last_w.replace(w) && w > 0 {
-                    s.pdf_viewport_resized();
+        let last_w = Rc::new(std::cell::Cell::new(0));
+        let clock_handler: Rc<RefCell<Option<(gtk4::gdk::FrameClock, gtk4::glib::SignalHandlerId)>>> =
+            Rc::new(RefCell::new(None));
+        scroll.connect_map({
+            let state = state.clone();
+            let last_w = last_w.clone();
+            let clock_handler = clock_handler.clone();
+            move |widget| {
+                if let Some((old_clock, old_id)) = clock_handler.borrow_mut().take() {
+                    old_clock.disconnect(old_id);
                 }
-                s.apply_pdf_scroll_anchor();
+                let Some(clock) = widget.frame_clock() else { return };
+                let weak = widget.downgrade();
+                let state = state.clone();
+                let last_w = last_w.clone();
+                let id = clock.connect_after_paint(move |_| {
+                    let Some(widget) = weak.upgrade() else { return };
+                    let w = widget.width();
+                    if let Ok(mut s) = state.try_borrow_mut() {
+                        if w != last_w.replace(w) && w > 0 {
+                            s.pdf_viewport_resized();
+                        }
+                        s.apply_pdf_scroll_anchor();
+                    }
+                });
+                *clock_handler.borrow_mut() = Some((clock, id));
             }
-            gtk4::glib::ControlFlow::Continue
+        });
+        scroll.connect_unmap(move |_| {
+            if let Some((clock, id)) = clock_handler.borrow_mut().take() {
+                clock.disconnect(id);
+            }
         });
     }
     {
