@@ -113,7 +113,7 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         view.setSelectedRange(NSRange(location: 1, length: 0))
         func dispatch(_ event: NSEvent?) throws {
             NSApp.postEvent(try XCTUnwrap(event), atStart: true)
-            _ = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true)
+            _ = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .eventTracking, dequeue: true)
         }
 
         try dispatch(NSEvent.otherEvent(with: .appKitDefined, location: .zero, modifierFlags: [], timestamp: 0,
@@ -124,9 +124,130 @@ final class EditorMacAdapterMutationTests: XCTestCase {
 
         try dispatch(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
                                         windowNumber: window.windowNumber, context: nil, eventNumber: 0,
-                                        clickCount: 1, pressure: 0))
-        view.insertCompletion("\\Alph", forPartialWordRange: prefix, movement: NSTextMovement.other.rawValue, isFinal: true)
-        XCTAssertEqual(view.string, "\\Alph") // AppKit places the caret for a click
+                                        clickCount: 2, pressure: 0))
+        // AppKit delivers a double-click on a popup row as `.return`; `.other`
+        // mouse events come from clicking outside the popup and must dismiss.
+        view.insertCompletion("\\Alph", forPartialWordRange: prefix, movement: NSTextMovement.return.rawValue, isFinal: true)
+        XCTAssertEqual(view.string, "\\Alph")
+    }
+
+    /// With the first row preselected on `\ref{`, `\eqref{` or `\cite{`, only
+    /// Return, Tab, or a double-click on a popup row (which AppKit delivers as
+    /// `.return`) may accept a candidate. Pasting (`Cmd+V`, `Edit -> Paste`),
+    /// clicking outside the popup (`.other` + mouse event), or typing delimiters
+    /// / arrows past the popup (`.right` / `.left`) must never insert a candidate.
+    @MainActor
+    func testCompletionNeverStealsPasteClickOutsideOrDelimiters() async throws {
+        let cases: [(opener: String, candidate: String, pasted: String)] = [
+            ("\\ref{", "eq:alpha", "eq:foo"),
+            ("\\eqref{", "eq:alpha", "eq:foo"),
+            ("\\cite{", "knuth84", "newkey99"),
+        ]
+        // Mount every adapter before calling NSApp.nextEvent: awaiting after
+        // pumping AppKit's event queue confuses XCTest's async error observer
+        // on macOS 27.
+        var mounted: [(EditorMacAdapter, NSWindow, String, String, String)] = []
+        for entry in cases {
+            let session = GatedEditorSession(text: entry.opener)
+            addTeardownBlock { await session.releaseAll() }
+            let (adapter, window) = try await mount(session)
+            mounted.append((adapter, window, entry.opener, entry.candidate, entry.pasted))
+        }
+        defer { for (_, window, _, _, _) in mounted { window.orderOut(nil) } }
+
+        let pasteboard = NSPasteboard.general
+        let previousPasteboard = pasteboard.string(forType: .string)
+        defer {
+            pasteboard.clearContents()
+            if let previousPasteboard { pasteboard.setString(previousPasteboard, forType: .string) }
+        }
+
+        for (adapter, window, opener, candidate, pasted) in mounted {
+            try exerciseCompletionPasteContract(
+                adapter: adapter,
+                window: window,
+                opener: opener,
+                candidate: candidate,
+                pasted: pasted
+            )
+        }
+    }
+
+    @MainActor
+    private func exerciseCompletionPasteContract(
+        adapter: EditorMacAdapter,
+        window: NSWindow,
+        opener: String,
+        candidate: String,
+        pasted: String
+    ) throws {
+        func dispatch(_ event: NSEvent?) throws {
+            NSApp.postEvent(try XCTUnwrap(event), atStart: true)
+            _ = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .eventTracking, dequeue: true)
+        }
+        let view = adapter.textView
+        let caret = opener.utf16.count
+        let emptyPrefix = NSRange(location: caret, length: 0)
+        adapter.completionSource = { _, _ in (emptyPrefix, [candidate]) }
+        view.setSelectedRange(emptyPrefix)
+
+        // 1. Clicking outside the popup (e.g. selecting a label to copy or opening Edit -> Paste)
+        //    delivers a final `.other` with `.leftMouseDown`/`.leftMouseUp` on the editor window.
+        for mouseType in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            try dispatch(NSEvent.mouseEvent(with: mouseType, location: NSPoint(x: 20, y: 20), modifierFlags: [],
+                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            eventNumber: 1, clickCount: 1, pressure: mouseType == .leftMouseDown ? 1 : 0))
+            view.insertCompletion(candidate, forPartialWordRange: emptyPrefix,
+                                  movement: NSTextMovement.other.rawValue, isFinal: true)
+            assertNative(view, opener, caret: caret)
+        }
+
+        // 2. Typing delimiters (`}`, ` `, `,`, `\`) or Left/Right arrows past an empty-prefix popup
+        //    delivers a final `.right` or `.left` movement — must not accept.
+        for (movement, keyCode, chars) in [
+            (NSTextMovement.right, UInt16(30), "}"),
+            (NSTextMovement.right, UInt16(49), " "),
+            (NSTextMovement.right, UInt16(124), "\u{F703}"),
+            (NSTextMovement.left, UInt16(123), "\u{F702}"),
+            (NSTextMovement.backtab, UInt16(48), "\u{19}"),
+        ] {
+            try dispatch(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                          windowNumber: window.windowNumber, context: nil,
+                                          characters: chars, charactersIgnoringModifiers: chars,
+                                          isARepeat: false, keyCode: keyCode))
+            view.insertCompletion(candidate, forPartialWordRange: emptyPrefix,
+                                  movement: movement.rawValue, isFinal: true)
+            assertNative(view, opener, caret: caret)
+        }
+
+        // 3. Cmd+V delivers a final `.other` before paste: — must not insert candidate.
+        try dispatch(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+                                      windowNumber: window.windowNumber, context: nil,
+                                      characters: "v", charactersIgnoringModifiers: "v",
+                                      isARepeat: false, keyCode: 9))
+        view.insertCompletion(candidate, forPartialWordRange: emptyPrefix,
+                              movement: NSTextMovement.other.rawValue, isFinal: true)
+        assertNative(view, opener, caret: caret)
+
+        // 4. Pasting inserts only the pasted label, and native Undo restores the opener cleanly.
+        let undo = adapter.nativeUndoManager
+        undo.groupsByEvent = false
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(pasted, forType: .string)
+        undo.beginUndoGrouping()
+        view.paste(nil)
+        undo.endUndoGrouping()
+        assertNative(view, opener + pasted, caret: (opener + pasted).utf16.count)
+
+        undo.undo()
+        undo.groupsByEvent = true
+        assertNative(view, opener, caret: caret)
+
+        // 5. Return still accepts the preselected first candidate when the user chooses it.
+        view.insertCompletion(candidate, forPartialWordRange: emptyPrefix,
+                              movement: NSTextMovement.return.rawValue, isFinal: true)
+        assertNative(view, opener + candidate, caret: (opener + candidate).utf16.count)
     }
 
     @MainActor
