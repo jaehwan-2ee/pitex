@@ -34,7 +34,7 @@ struct WorkspaceOutlineView: NSViewRepresentable {
         outline.headerView = nil
         outline.style = .plain
         outline.rowSizeStyle = .custom
-        outline.rowHeight = 20
+        outline.rowHeight = 21
         outline.intercellSpacing = NSSize(width: 0, height: 1)
         outline.indentationPerLevel = 14
         outline.allowsMultipleSelection = true
@@ -42,7 +42,8 @@ struct WorkspaceOutlineView: NSViewRepresentable {
         outline.allowsColumnResizing = false
         outline.floatsGroupRows = false
         outline.usesAutomaticRowHeights = false
-        outline.backgroundColor = .clear
+        let bg = context.coordinator.resolvedBackgroundColor()
+        outline.backgroundColor = bg
         outline.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
         outline.setDraggingSourceOperationMask(.copy, forLocal: false)
         outline.registerForDraggedTypes([.pitexWorkspacePath, .fileURL])
@@ -66,7 +67,9 @@ struct WorkspaceOutlineView: NSViewRepresentable {
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
-        scroll.drawsBackground = false
+        scroll.drawsBackground = true
+        scroll.backgroundColor = bg
+        context.coordinator.scrollView = scroll
 
         context.coordinator.syncTree(workspace.projectTree)
         return scroll
@@ -97,6 +100,7 @@ struct WorkspaceOutlineView: NSViewRepresentable {
     final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate, NSTextFieldDelegate {
         var workspace: WorkspaceModel
         weak var outlineView: WorkspaceNativeOutlineView?
+        weak var scrollView: NSScrollView?
 
         private var roots: [OutlineNodeBox] = []
         private var boxesByPath: [String: OutlineNodeBox] = [:]
@@ -122,6 +126,9 @@ struct WorkspaceOutlineView: NSViewRepresentable {
         func syncAppearance(colorRevision: Int) {
             guard lastColorRevision != colorRevision else { return }
             lastColorRevision = colorRevision
+            let bg = resolvedBackgroundColor()
+            outlineView?.backgroundColor = bg
+            scrollView?.backgroundColor = bg
             guard renamingPath == nil else { deferredBadgeSync = true; return }
             outlineView?.reloadData()
         }
@@ -247,6 +254,18 @@ struct WorkspaceOutlineView: NSViewRepresentable {
             outlineView.selectRowIndexes(indexes, byExtendingSelection: false)
         }
 
+        /// Dynamic `.windowBackgroundColor` when the default system palette is active so
+        /// `NSOutlineView` and its text fields render over an opaque backing store in both
+        /// `.aqua` and `.darkAqua` instead of transparent-layer font thickening.
+        func resolvedBackgroundColor() -> NSColor {
+            let appearance = AppearanceSettings.shared
+            let hasCustomGutter = UserDefaults.standard.string(forKey: "appearance.color.gutterBackground") != nil
+            if appearance.theme == .system && !hasCustomGutter {
+                return .windowBackgroundColor
+            }
+            return appearance.color(for: .gutterBackground)
+        }
+
         /// Dynamic `.labelColor` when the default system palette is active so per-window
         /// `.aqua`/`.darkAqua` overrides (including rendered sidebar checks) keep full contrast.
         private func resolvedTextColor() -> NSColor {
@@ -310,6 +329,7 @@ struct WorkspaceOutlineView: NSViewRepresentable {
                 isPinned: isPinned,
                 isAutoTarget: isAutoTarget,
                 baseTextColor: resolvedTextColor(),
+                rowBackgroundColor: resolvedBackgroundColor(),
                 delegate: self
             )
             return cell
@@ -368,6 +388,8 @@ struct WorkspaceOutlineView: NSViewRepresentable {
             renameCancelled = false
             field.isEditable = true
             field.isSelectable = true
+            field.drawsBackground = true
+            field.backgroundColor = .textBackgroundColor
             field.focusRingType = .default
             outlineView.window?.makeFirstResponder(field)
             let (stem, _) = WorkspacePathRules.splitName(box.node.name, isDirectory: box.node.isDirectory)
@@ -390,6 +412,7 @@ struct WorkspaceOutlineView: NSViewRepresentable {
             guard let field = obj.object as? NSTextField else { return }
             field.isEditable = false
             field.isSelectable = false
+            field.backgroundColor = resolvedBackgroundColor()
             guard let path = renamingPath, let box = boxesByPath[path] else {
                 renamingPath = nil
                 flushDeferredReloads()
@@ -776,36 +799,34 @@ private final class WorkspaceRowCellView: NSTableCellView {
     private let iconView = NSImageView()
     private let nameField = NSTextField(labelWithString: "")
     private let badgeView = NSImageView()
-    private let activeBackground = NSView()
     private var baseTextColor: NSColor = .labelColor
+    private var rowBackgroundColor: NSColor = .windowBackgroundColor
     private var isActiveRow = false
     private var isPinnedRow = false
     private var isAutoTargetRow = false
 
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { applyColors() }
+        didSet {
+            applyColors()
+            needsDisplay = true
+        }
     }
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
 
-        activeBackground.wantsLayer = true
-        activeBackground.layer?.cornerRadius = 4
-        activeBackground.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(activeBackground)
-
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.imageScaling = .scaleProportionallyDown
         addSubview(iconView)
 
         nameField.translatesAutoresizingMaskIntoConstraints = false
-        nameField.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        nameField.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         nameField.lineBreakMode = .byTruncatingMiddle
         nameField.isEditable = false
         nameField.isSelectable = false
         nameField.isBordered = false
-        nameField.drawsBackground = false
+        nameField.drawsBackground = true
         addSubview(nameField)
         self.textField = nameField
 
@@ -815,11 +836,6 @@ private final class WorkspaceRowCellView: NSTableCellView {
         addSubview(badgeView)
 
         NSLayoutConstraint.activate([
-            activeBackground.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
-            activeBackground.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            activeBackground.topAnchor.constraint(equalTo: topAnchor, constant: 1),
-            activeBackground.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
-
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconView.widthAnchor.constraint(equalToConstant: 15),
@@ -838,6 +854,14 @@ private final class WorkspaceRowCellView: NSTableCellView {
 
     required init?(coder: NSCoder) { nil }
 
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        if isActiveRow && backgroundStyle != .emphasized {
+            baseTextColor.withAlphaComponent(0.10).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()
+        }
+    }
+
     func configure(
         name: String,
         path: String,
@@ -847,12 +871,14 @@ private final class WorkspaceRowCellView: NSTableCellView {
         isPinned: Bool,
         isAutoTarget: Bool,
         baseTextColor: NSColor,
+        rowBackgroundColor: NSColor,
         delegate: NSTextFieldDelegate
     ) {
         if !nameField.isEditable {
             nameField.stringValue = name
         }
         self.baseTextColor = baseTextColor
+        self.rowBackgroundColor = rowBackgroundColor
         self.isActiveRow = isActive
         self.isPinnedRow = isPinned
         self.isAutoTargetRow = isAutoTarget
@@ -878,16 +904,20 @@ private final class WorkspaceRowCellView: NSTableCellView {
         }
 
         applyColors()
+        needsDisplay = true
     }
 
     private func applyColors() {
         let emphasized = backgroundStyle == .emphasized
         let fg: NSColor = emphasized ? .alternateSelectedControlTextColor : baseTextColor
         nameField.textColor = fg
+        if !emphasized && !isActiveRow && !nameField.isEditable {
+            nameField.drawsBackground = true
+            nameField.backgroundColor = rowBackgroundColor
+        } else {
+            nameField.drawsBackground = false
+        }
         iconView.contentTintColor = emphasized ? .alternateSelectedControlTextColor : baseTextColor.withAlphaComponent(0.78)
-        activeBackground.layer?.backgroundColor = (isActiveRow && !emphasized)
-            ? baseTextColor.withAlphaComponent(0.10).cgColor
-            : NSColor.clear.cgColor
         if isPinnedRow {
             badgeView.contentTintColor = emphasized ? .alternateSelectedControlTextColor : .systemOrange
         } else if isAutoTargetRow {
