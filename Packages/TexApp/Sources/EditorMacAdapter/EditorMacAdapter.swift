@@ -71,6 +71,8 @@ private final class SessionTextView: NSTextView {
     /// AppKit ended its popup loop on an event it does not handle, without
     /// an acceptance.
     private var completionEndedBySystemEvent = false
+    /// Paste or drop edited the buffer while the completion loop was active.
+    private var completionDismissedByEdit = false
     /// Popups reopened in a row after a system event ended them.
     private var systemEndedReopens = 0
 
@@ -86,10 +88,12 @@ private final class SessionTextView: NSTextView {
         // schedule another popup after the tracking loop returns.
         isCompleting = true
         completionHandledInput = false
+        completionDismissedByEdit = false
         defer {
             isCompleting = false
             completionHandledInput = false
             completionEndedBySystemEvent = false
+            completionDismissedByEdit = false
         }
         super.complete(sender)
         // The popup window's own move notice can reach AppKit's loop after
@@ -100,7 +104,7 @@ private final class SessionTextView: NSTextView {
         let endingEvent = ownerWindow?.currentEvent?.type
         let endedBySystem = completionEndedBySystemEvent
             || (!completionHandledInput && (endingEvent == .appKitDefined || endingEvent == .systemDefined))
-        if endedBySystem, string == originalText, selectedRange() == originalSelection,
+        if !completionDismissedByEdit, endedBySystem, string == originalText, selectedRange() == originalSelection,
            ownerWindow?.isKeyWindow == true, systemEndedReopens < 3 {
             systemEndedReopens += 1
             // A run-loop callback, like the typing trigger: a tracking loop
@@ -140,24 +144,49 @@ private final class SessionTextView: NSTextView {
     /// the caret's final offset. Nil leaves the completion as inserted.
     var completionFollowUp: (@MainActor (String, Int) -> (range: NSRange, text: String, caretUTF16Offset: Int)?)?
 
+    private func dismissActiveCompletion() {
+        guard isCompleting, !completionDismissedByEdit else { return }
+        completionDismissedByEdit = true
+        guard let window,
+              let cancel = NSEvent.keyEvent(
+                  with: .keyDown, location: .zero, modifierFlags: [],
+                  timestamp: ProcessInfo.processInfo.systemUptime,
+                  windowNumber: window.windowNumber, context: nil,
+                  characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+                  isARepeat: false, keyCode: 53
+              ) else { return }
+        NSApp.postEvent(cancel, atStart: true)
+    }
+
+    override func paste(_ sender: Any?) {
+        dismissActiveCompletion()
+        super.paste(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        dismissActiveCompletion()
+        super.pasteAsPlainText(sender)
+    }
+
     override func insertCompletion(_ word: String, forPartialWordRange charRange: NSRange,
                                    movement: Int, isFinal flag: Bool) {
-        // The first candidate is preselected for Return/Tab, but no candidate
-        // is typed until one is accepted: arrowing through the list (not
-        // final) and typing past the popup (a final `.other` from a key)
-        // leave the prefix as typed; `\in` must not turn into `\include`.
+        // Only Return, Tab, and double-clicking a popup row (which AppKit
+        // delivers as `.return`) accept a candidate. Every other final
+        // movement — `.other` (Cmd+V, outside clicks, focus loss, system
+        // notices), `.right`/`.left` (delimiters like `}` or space and arrow
+        // keys on an empty prefix), and `.cancel` (Escape) — dismisses.
         guard flag else { return }
         if isCompleting { completionHandledInput = true }
-        // A final `.other` is a click on a row, typing past the popup, or
-        // AppKit ending its loop on some other event; only the click accepts.
-        if movement == NSTextMovement.other.rawValue {
+        let acceptedMovement = movement == NSTextMovement.return.rawValue
+            || movement == NSTextMovement.tab.rawValue
+        guard !completionDismissedByEdit, acceptedMovement else {
             let event = window?.currentEvent?.type
-            guard event == .leftMouseUp || event == .leftMouseDown else {
-                if isCompleting, event == .appKitDefined || event == .systemDefined { completionEndedBySystemEvent = true }
-                return
+            if isCompleting, movement == NSTextMovement.other.rawValue,
+               event == .appKitDefined || event == .systemDefined {
+                completionEndedBySystemEvent = true
             }
+            return
         }
-        guard movement != NSTextMovement.cancel.rawValue else { return }
         super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
         guard !hasMarkedText(),
               let followUp = completionFollowUp?(string, selectedRange().location),
@@ -243,6 +272,7 @@ private final class SessionTextView: NSTextView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        dismissActiveCompletion()
         if let accepted = acceptedFileDrop(from: sender) {
             let point = convert(sender.draggingLocation, from: nil)
             let index = min(max(characterIndexForInsertion(at: point), 0), (string as NSString).length)
@@ -256,6 +286,7 @@ private final class SessionTextView: NSTextView {
 
     @discardableResult
     func insertFileDrop(_ urls: [URL], at utf16Offset: Int, optionPressed: Bool) -> Bool {
+        dismissActiveCompletion()
         guard isEditable, !hasMarkedText(),
               let snippet = fileDropHandler?(urls, optionPressed), !snippet.isEmpty else { return false }
         let bounded = min(max(utf16Offset, 0), (string as NSString).length)
