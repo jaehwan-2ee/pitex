@@ -143,20 +143,57 @@ enum WorkspaceBuildError: LocalizedError {
 /// Resolves ordinary TeX inclusion trees without executing TeX or guessing by
 /// basename. The existing language parser excludes comments/verbatim examples.
 struct TeXProjectResolver {
-    private var snapshots: [URL: LanguageFileSnapshot] = [:]
-    var activeText: (url: URL, text: String)?
+    struct RawLink: Sendable {
+        let name: String
+        let ext: String
+    }
+
+    struct FileInfo: Sendable {
+        let snapshot: LanguageFileSnapshot
+        let isMain: Bool
+        let rootHint: String?
+        let rawLinks: [RawLink]
+        let graphicsNames: [String]
+        let graphicsPaths: [String]
+    }
+
+    struct DiskEntry: Sendable {
+        let mtime: Double
+        let size: Int
+        let info: FileInfo
+    }
+
+    private var infos: [URL: FileInfo] = [:]
+    private var canonicalCache: [URL: URL] = [:]
+    var activeText: (url: URL, text: String)? {
+        didSet {
+            if let old = oldValue { infos.removeValue(forKey: canonical(old.url)) }
+            if let current = activeText { infos.removeValue(forKey: canonical(current.url)) }
+        }
+    }
     /// Unsaved text of other open tabs, by canonical URL — read like
     /// `activeText` instead of the file on disk.
-    var bufferTexts: [URL: String] = [:]
+    var bufferTexts: [URL: String] = [:] {
+        didSet {
+            if !oldValue.isEmpty || !bufferTexts.isEmpty {
+                for key in oldValue.keys { infos.removeValue(forKey: key) }
+                for key in bufferTexts.keys { infos.removeValue(forKey: key) }
+            }
+        }
+    }
 
     /// Caller-owned cache of disk-parsed files that survives a single
     /// resolution: refreshBuildTarget hands it in and takes it back, so
-    /// unchanged project files skip the read + LanguageFileSnapshot tokenize.
+    /// unchanged project files skip disk reads, parsing, and link scans.
     /// The activeText override is consulted first and never enters it.
-    var diskCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
+    var diskCache: [URL: DiskEntry] = [:]
 
-    private func canonical(_ url: URL) -> URL {
-        url.resolvingSymlinksInPath().standardizedFileURL
+    mutating func canonical(_ url: URL) -> URL {
+        if let cached = canonicalCache[url] { return cached }
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        canonicalCache[url] = resolved
+        canonicalCache[resolved] = resolved
+        return resolved
     }
 
     private static func diskKey(_ file: URL) -> (mtime: Double, size: Int)? {
@@ -166,27 +203,62 @@ struct TeXProjectResolver {
         return (mtime, size)
     }
 
-    private mutating func snapshot(_ url: URL) -> LanguageFileSnapshot? {
+    private static func parseFileInfo(file: URL, text: String) -> FileInfo? {
+        guard let parsed = try? LanguageFileSnapshot(sourceID: file.path, revision: 0, source: text, includeTokens: false)
+        else { return nil }
+        let (commentFree, hasDocumentClass) = DeterministicTeXLexer.stripCommentsAndDetectDocumentClass(text)
+        let rootHint = (captures(rootHintRegex, in: text) + captures(subfilesClassRegex, in: text)).first
+        var rawLinks = parsed.includes.map { RawLink(name: $0.target, ext: "tex") }
+        rawLinks += captures(subfileRegex, in: commentFree).map { RawLink(name: $0, ext: "tex") }
+        for group in captures(bibliographyRegex, in: commentFree) {
+            rawLinks += group.split(separator: ",").map {
+                RawLink(name: String($0).trimmingCharacters(in: .whitespaces), ext: "bib")
+            }
+        }
+        rawLinks += captures(addbibresourceRegex, in: commentFree).map { RawLink(name: $0, ext: "bib") }
+        let graphicsNames = captures(includegraphicsRegex, in: commentFree)
+        let graphicsPaths = captures(graphicspathRegex, in: commentFree).flatMap {
+            captures(bracedPathRegex, in: $0)
+        }
+        return FileInfo(
+            snapshot: parsed,
+            isMain: hasDocumentClass,
+            rootHint: rootHint,
+            rawLinks: rawLinks,
+            graphicsNames: graphicsNames,
+            graphicsPaths: graphicsPaths
+        )
+    }
+
+    private mutating func fileInfo(_ url: URL) -> FileInfo? {
         let file = canonical(url)
-        if let cached = snapshots[file] { return cached }
-        if let text = activeText.flatMap({ canonical($0.url) == file ? $0.text : nil }) ?? bufferTexts[file] {
-            guard let parsed = try? LanguageFileSnapshot(sourceID: file.path, revision: 0, source: text)
-            else { return nil }
-            snapshots[file] = parsed
-            return parsed
+        if let cached = infos[file] { return cached }
+        if let active = activeText, canonical(active.url) == file {
+            guard let info = Self.parseFileInfo(file: file, text: active.text) else { return nil }
+            infos[file] = info
+            return info
+        }
+        if let text = bufferTexts[file] {
+            guard let info = Self.parseFileInfo(file: file, text: text) else { return nil }
+            infos[file] = info
+            return info
         }
         let key = Self.diskKey(file)
         if let key, key.size > WorkspaceModel.maxTextBytes { return nil }
         if let key, let entry = diskCache[file], entry.mtime == key.mtime, entry.size == key.size {
-            snapshots[file] = entry.snapshot
-            return entry.snapshot
+            infos[file] = entry.info
+            return entry.info
         }
         guard let text = try? String(contentsOf: file, encoding: .utf8),
-              let parsed = try? LanguageFileSnapshot(sourceID: file.path, revision: 0, source: text)
+              let info = Self.parseFileInfo(file: file, text: text)
         else { return nil }
-        snapshots[file] = parsed
-        if let key { diskCache[file] = (key.mtime, key.size, parsed) }
-        return parsed
+        infos[file] = info
+        if let key { diskCache[file] = DiskEntry(mtime: key.mtime, size: key.size, info: info) }
+        return info
+    }
+
+    private mutating func snapshot(_ url: URL) -> LanguageFileSnapshot? {
+        fileInfo(url)?.snapshot
     }
 
     private static let rootHintRegex = try? NSRegularExpression(
@@ -205,7 +277,7 @@ struct TeXProjectResolver {
         pattern: #"\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#
     )
 
-    private func captures(_ regex: NSRegularExpression?, in text: String) -> [String] {
+    private static func captures(_ regex: NSRegularExpression?, in text: String) -> [String] {
         guard let regex else { return [] }
         return regex.matches(in: text, range: NSRange(location: 0, length: text.utf16.count)).map {
             (text as NSString).substring(with: $0.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -213,10 +285,7 @@ struct TeXProjectResolver {
     }
 
     private mutating func rootHint(_ url: URL) -> URL? {
-        guard let source = snapshot(url)?.source else { return nil }
-        let hints = captures(Self.rootHintRegex, in: source)
-            + captures(Self.subfilesClassRegex, in: source)
-        guard var hint = hints.first else { return nil }
+        guard var hint = fileInfo(url)?.rootHint else { return nil }
         if hint.hasPrefix("\""), hint.hasSuffix("\"") { hint = String(hint.dropFirst().dropLast()) }
         if (hint as NSString).pathExtension.isEmpty { hint += ".tex" }
         return canonical(url.deletingLastPathComponent().appendingPathComponent(hint))
@@ -237,56 +306,39 @@ struct TeXProjectResolver {
     }
 
     private mutating func isMain(_ url: URL) -> Bool {
-        guard url.pathExtension.lowercased() == "tex", let snapshot = snapshot(url) else { return false }
-        return snapshot.tokens.contains { $0.kind == .controlSequence("documentclass") }
+        guard url.pathExtension.lowercased() == "tex", let info = fileInfo(url) else { return false }
+        return info.isMain
     }
 
     /// `direct_links` — include/bibliography targets of one file, resolved
     /// against the main document's directory first, then the including
     /// file's. Only existing files are returned, canonicalized.
     private mutating func directLinks(of file: URL, base: URL, graphicsPaths: [String]? = nil) -> [URL] {
-        guard let parsed = snapshot(file) else { return [] }
-        var links = parsed.includes.map { ($0.target, "tex") }
-        // Remove lexer-recognized comments before scanning the resource
-        // commands not yet represented by LanguageFileSnapshot.includes.
-        var source = parsed.source
-        for token in parsed.tokens.reversed() {
-            guard case .comment = token.kind else { continue }
-            let bytes = source.utf8
-            let lower = bytes.index(bytes.startIndex, offsetBy: token.range.utf8Offset)
-            let upper = bytes.index(lower, offsetBy: token.range.utf8Length)
-            source.removeSubrange(lower..<upper)
-        }
-        links += captures(Self.subfileRegex, in: source).map { ($0, "tex") }
-        for group in captures(Self.bibliographyRegex, in: source) {
-            links += group.split(separator: ",").map { (String($0).trimmingCharacters(in: .whitespaces), "bib") }
-        }
-        links += captures(Self.addbibresourceRegex, in: source).map { ($0, "bib") }
+        guard let info = fileInfo(file) else { return [] }
         var targets: [URL] = []
-        for (name, ext) in links {
-            let path = (name as NSString).pathExtension.isEmpty ? name + "." + ext : name
+        var seenTargets = Set<URL>()
+        let fileDirectory = file.deletingLastPathComponent()
+        for link in info.rawLinks {
+            let path = (link.name as NSString).pathExtension.isEmpty ? link.name + "." + link.ext : link.name
             // TeX resolves nested \input paths from the main document's
             // working directory. subfiles can additionally use local paths.
-            let candidates = [base.appendingPathComponent(path), file.deletingLastPathComponent().appendingPathComponent(path)]
+            let candidates = [base.appendingPathComponent(path), fileDirectory.appendingPathComponent(path)]
             if let target = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) {
                 let target = canonical(target)
-                if !targets.contains(target) { targets.append(target) }
+                if seenTargets.insert(target).inserted { targets.append(target) }
             }
         }
-        if let graphicsPaths {
-            let graphicNames = captures(Self.includegraphicsRegex, in: source)
-            let searchDirectories = [base, file.deletingLastPathComponent()]
+        if let graphicsPaths, !info.graphicsNames.isEmpty {
+            let searchDirectories = [base, fileDirectory]
                 + graphicsPaths.map { base.appendingPathComponent($0) }
-                + captures(Self.graphicspathRegex, in: source).flatMap {
-                    captures(Self.bracedPathRegex, in: $0).map { base.appendingPathComponent($0) }
-                }
-            for name in graphicNames {
+                + info.graphicsPaths.map { base.appendingPathComponent($0) }
+            for name in info.graphicsNames {
                 let names = (name as NSString).pathExtension.isEmpty
                     ? ["pdf", "png", "jpg", "jpeg", "eps", "svg"].map { name + "." + $0 } : [name]
                 let candidates = searchDirectories.flatMap { directory in names.map { directory.appendingPathComponent($0) } }
                 if let target = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) {
                     let target = canonical(target)
-                    if !targets.contains(target) { targets.append(target) }
+                    if seenTargets.insert(target).inserted { targets.append(target) }
                 }
             }
         }
@@ -302,19 +354,20 @@ struct TeXProjectResolver {
         let markdown = ["md", "markdown"].contains(active.pathExtension.lowercased())
         let main = canonical(markdown ? active : (main ?? active))
         let base = main.deletingLastPathComponent()
-        func relative(_ url: URL) -> String? {
-            let prefix = root.standardizedFileURL.path == "/" ? "/" : root.standardizedFileURL.path + "/"
-            let path = url.standardizedFileURL.path
+        let rootPath = canonical(root).path
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        func relative(_ canonicalURL: URL) -> String? {
+            let path = canonicalURL.path
             return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : nil
         }
         guard let mainPath = relative(main) else { return DocumentProject() }
-        let paths = files.compactMap(relative)
-        let available = Set(files.map(canonical))
+        let canonicalFiles = files.map { canonical($0) }
+        let paths = canonicalFiles.compactMap(relative)
+        let available = Set(canonicalFiles)
         var links: [String: [String]] = [:]
         var seen = Set<URL>()
         var pending = [main]
-        let source = snapshot(main)?.source ?? ""
-        let graphicsPaths = captures(Self.graphicspathRegex, in: source).flatMap { captures(Self.bracedPathRegex, in: $0) }
+        let graphicsPaths = fileInfo(main)?.graphicsPaths ?? []
         while let file = pending.popLast() {
             guard seen.insert(file).inserted, file.pathExtension.lowercased() == "tex",
                   let path = relative(file) else { continue }
@@ -356,8 +409,8 @@ struct TeXProjectResolver {
         bibliographies: [URL],
         bibtexCache: inout [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
     ) -> (index: ProjectLanguageIndex, root: String, isProject: Bool)? {
-        let activeFile = active.map(canonical).flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
-        var root = main.map(canonical)
+        let activeFile = active.map { canonical($0) }.flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
+        var root = main.map { canonical($0) }
         var files = root.map { dependencies(of: $0).filter { $0.pathExtension.lowercased() == "tex" } } ?? []
         var isProject = true
         if let activeFile, !files.contains(activeFile) {
@@ -367,9 +420,9 @@ struct TeXProjectResolver {
         }
         guard let root else { return nil }
         var snapshots = files.sorted { $0.path < $1.path }.compactMap { snapshot($0) }
-        for bib in Set(bibliographies.map(canonical)).sorted(by: { $0.path < $1.path }) {
+        for bib in Set(bibliographies.map { canonical($0) }).sorted(by: { $0.path < $1.path }) {
             if let text = activeText.flatMap({ canonical($0.url) == bib ? $0.text : nil }) ?? bufferTexts[bib] {
-                if let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex) {
+                if let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex, includeTokens: false) {
                     snapshots.append(parsed)
                 }
                 continue
@@ -380,7 +433,7 @@ struct TeXProjectResolver {
                 continue
             }
             guard let text = try? String(contentsOf: bib, encoding: .utf8),
-                  let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex)
+                  let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex, includeTokens: false)
             else { continue }
             bibtexCache[bib] = (key.mtime, key.size, parsed)
             snapshots.append(parsed)
@@ -403,11 +456,15 @@ struct TeXProjectResolver {
     mutating func resolve(active: URL?, files: [URL], preferred: URL? = nil) throws -> URL? {
         if let active, let declared = try declaredRoot(active) { return declared }
         if let active, isMain(active) { return canonical(active) }
-        let mains = files.filter { isMain($0) }.map(canonical)
-        if let active, active.pathExtension.lowercased() == "bbl",
-           let main = mains.first(where: { $0.deletingPathExtension() == canonical(active).deletingPathExtension() }) { return main }
-        let owners = active.map { file in mains.filter { dependencies(of: $0).contains(canonical(file)) } } ?? []
-        if let preferred, owners.contains(canonical(preferred)) { return canonical(preferred) }
+        let mains = files.filter { isMain($0) }.map { canonical($0) }
+        let activeCanonical = active.map { canonical($0) }
+        if let active, let activeCanonical, active.pathExtension.lowercased() == "bbl",
+           let main = mains.first(where: { $0.deletingPathExtension() == activeCanonical.deletingPathExtension() }) { return main }
+        let owners = activeCanonical.map { file in mains.filter { dependencies(of: $0).contains(file) } } ?? []
+        if let preferred {
+            let preferredCanonical = canonical(preferred)
+            if owners.contains(preferredCanonical) { return preferredCanonical }
+        }
         if owners.count == 1 { return owners[0] }
         if owners.isEmpty, mains.count == 1 { return mains[0] }
         if mains.count > 1 { throw ResolutionError.ambiguous }

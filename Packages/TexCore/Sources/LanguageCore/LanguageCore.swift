@@ -81,6 +81,53 @@ public enum DeterministicTeXLexer {
         return result
     }
 
+    /// Single-pass comment removal and `\documentclass` detection using the
+    /// lexer's exact tokenization rules, without allocating `[LanguageToken]`.
+    public static func stripCommentsAndDetectDocumentClass(_ source: String) -> (commentFree: String, hasDocumentClass: Bool) {
+        let docClass: StaticString = "documentclass"
+        func run(_ buffer: UnsafeBufferPointer<UInt8>) -> (String, Bool) {
+            var hasDocumentClass = false
+            var output: [UInt8] = []
+            var copied = 0
+            var sawComment = false
+            scan(buffer, dialect: .latex, step: { _ in true }) { lexeme, start, end in
+                switch lexeme {
+                case .comment:
+                    if !sawComment {
+                        output.reserveCapacity(buffer.count)
+                        sawComment = true
+                    }
+                    if start > copied {
+                        output.append(contentsOf: buffer[copied..<start])
+                    }
+                    copied = end
+                case .controlSequence where !hasDocumentClass:
+                    if end - start == docClass.utf8CodeUnitCount + 1 {
+                        var matches = true
+                        for i in 0..<docClass.utf8CodeUnitCount {
+                            if buffer[start + 1 + i] != docClass.utf8Start[i] {
+                                matches = false
+                                break
+                            }
+                        }
+                        if matches { hasDocumentClass = true }
+                    }
+                default:
+                    break
+                }
+            }
+            guard sawComment else { return (source, hasDocumentClass) }
+            if copied < buffer.count {
+                output.append(contentsOf: buffer[copied..<buffer.count])
+            }
+            return (String(decoding: output, as: UTF8.self), hasDocumentClass)
+        }
+        if let result = source.utf8.withContiguousStorageIfAvailable(run) {
+            return result
+        }
+        return Array(source.utf8).withUnsafeBufferPointer(run)
+    }
+
     /// A token kind without its text, which `scan` does not build.
     enum Lexeme {
         case controlSequence, comment, leftBrace, rightBrace, whitespace, text, bibEntryMarker, punctuation, environmentName, math

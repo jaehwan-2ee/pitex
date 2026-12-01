@@ -215,11 +215,17 @@ public struct LanguageFileSnapshot: Hashable, Codable, Sendable {
     public var sourceID: String { revision.sourceID }
     public var coordinates: UnicodeCoordinateMap { UnicodeCoordinateMap(source) }
 
-    public init(sourceID: String, revision: UInt64, source: String, dialect: TeXDialect = .latex) throws {
+    public init(
+        sourceID: String,
+        revision: UInt64,
+        source: String,
+        dialect: TeXDialect = .latex,
+        includeTokens: Bool = true
+    ) throws {
         self.revision = try SnapshotRevision(sourceID: sourceID, revision: revision, source: source)
         self.source = source
         self.dialect = dialect
-        self.tokens = DeterministicTeXLexer.tokenize(source, dialect: dialect)
+        self.tokens = includeTokens ? DeterministicTeXLexer.tokenize(source, dialect: dialect) : []
         let parsed = try LanguageParser.parse(sourceID: sourceID, source: source, dialect: dialect)
         self.outline = parsed.outline
         self.includes = parsed.includes

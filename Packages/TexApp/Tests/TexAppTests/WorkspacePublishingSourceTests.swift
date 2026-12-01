@@ -23,18 +23,23 @@ final class WorkspacePublishingSourceTests: XCTestCase {
     /// on main for a 2,000-file project, so they run in the detached task.
     func testStructureRefreshReadsDiskOffTheMainActor() throws {
         let model = try source("Mac/Sources/AppShell/PitexApp.swift")
-        for main in ["private func cachedProjectLabels(", "private func refreshTodos(", "private func refreshBibliography("] {
+        for main in ["private func cachedProjectLabels(", "private func refreshTodos(", "private func refreshBibliography(", "private func applyLanguageIndex("] {
             let mainBody = try body(of: main, in: model)
             XCTAssertFalse(mainBody.contains("resourceValues("), main)
             XCTAssertFalse(mainBody.contains("TeXProjectResolver()"), main)
             XCTAssertFalse(mainBody.contains("parseBibliography("), main)
+            XCTAssertFalse(mainBody.contains("readExactUTF8("), main)
+            XCTAssertFalse(mainBody.contains("LanguageFileSnapshot("), main)
+            XCTAssertFalse(mainBody.contains("lineStarts"), main)
         }
+        let openBody = try body(of: "func open(_ selectedURL: URL) async", in: model)
+        XCTAssertTrue(openBody.contains("resolverDiskCache ="), "open must preserve resolver.diskCache from the detached scan")
         let refresh = try body(of: "private func refreshStructure()", in: model)
         let detached = try XCTUnwrap(refresh.components(separatedBy: "Task.detached").last?
             .components(separatedBy: "}.value").first)
         XCTAssertTrue(detached.contains("readProjectDisk("), "disk work must run inside Task.detached")
         let disk = try body(of: "static func readProjectDisk(", in: model)
-        for call in ["TeXProjectResolver()", "parseBibliography(", "modificationTime("] {
+        for call in ["TeXProjectResolver()", "parseBibliography(", "modificationTime(", "scanTodos(", "scanProjectLabels(", "buildIndexedStructure("] {
             XCTAssertTrue(disk.contains(call), call)
         }
     }
