@@ -27,7 +27,7 @@ enum GitRunner {
         guard !Task.isCancelled else { return Result(code: -1, stdout: "", stderr: "Git request cancelled") }
         if let remote {
             do {
-                let deviceDir = await remote.remotePath(for: directory) ?? directory.path
+                let deviceDir = remote.remotePath(for: directory) ?? directory.path
                 let result = try await remote.runGit(arguments, in: deviceDir)
                 return Result(code: result.status, stdout: result.stdoutText, stderr: result.stderrText)
             } catch {
@@ -67,7 +67,7 @@ extension GitRunner {
 
     private static func readRepository(in directory: URL, remote: RemoteSync) async -> [Result] {
         do {
-            let deviceDir = await remote.remotePath(for: directory) ?? directory.path
+            let deviceDir = remote.remotePath(for: directory) ?? directory.path
             return try await remote.readGitState(in: deviceDir).map {
                 Result(code: $0.status, stdout: $0.stdoutText, stderr: $0.stderrText)
             }

@@ -524,6 +524,38 @@ final class EditorMacAdapterMutationTests: XCTestCase {
     }
 
     @MainActor
+    func testFileDropInsertsSnippetAtDropOffsetIsUndoableAndSyncsToSession() async throws {
+        let original = "\\begin{document}\n\n\\end{document}"
+        let session = GatedEditorSession(text: original)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+
+        adapter.onFileDrop = { urls, option in
+            urls.map { url in
+                let stem = url.deletingPathExtension().lastPathComponent
+                return option ? "\\include{\(stem)}" : "\\input{\(stem)}"
+            }.joined(separator: "\n")
+        }
+
+        let offset = "\\begin{document}\n".utf16.count
+        let dropped = adapter.performFileDrop([URL(fileURLWithPath: "/tmp/intro.tex")], at: offset, optionPressed: false)
+        XCTAssertTrue(dropped)
+        let expected = "\\begin{document}\n\\input{intro}\n\\end{document}"
+        assertNative(adapter.textView, expected, caret: offset + "\\input{intro}".utf16.count)
+        try await waitForSubmission(1, session)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: expected)
+
+        // Native Undo reverts the dropped snippet cleanly.
+        adapter.nativeUndoManager.undo()
+        assertNative(adapter.textView, original, caret: offset)
+        try await waitForSubmission(2, session)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: original)
+    }
+
+    @MainActor
     private func assertSession(_ session: GatedEditorSession, equals text: String,
                                file: StaticString = #filePath, line: UInt = #line) async {
         let actual = await session.currentText

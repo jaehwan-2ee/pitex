@@ -266,6 +266,25 @@ public struct SSHClient: Sendable {
         return result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Shell-escaped `ssh -t` command for opening an interactive login shell in
+    /// `remoteDirectory` inside the embedded Terminal tab. Wrapped in `/bin/sh -c`
+    /// so csh/tcsh/fish remote login shells parse it safely.
+    public func interactiveShellCommand(in remoteDirectory: String) throws -> String {
+        if let problem = connection.validationError { throw SSHError.invalidConnection(problem) }
+        var argv = ["ssh", "-t"]
+        if let user = connection.user, !user.isEmpty { argv += ["-l", Self.quote(user)] }
+        if let port = connection.port { argv += ["-p", String(port)] }
+        if let identityFile = connection.identityFile, !identityFile.isEmpty {
+            argv += ["-i", Self.quote((identityFile as NSString).expandingTildeInPath), "-o", "IdentitiesOnly=yes"]
+        }
+        let shScript = #"cd -- "$1" && exec "${SHELL:-/bin/sh}" -l"#
+        let remoteInvocation = ["/bin/sh", "-c", shScript, "pitex", remoteDirectory]
+            .map(Self.quote)
+            .joined(separator: " ")
+        argv += ["--", Self.quote(connection.destination), Self.quote(remoteInvocation)]
+        return argv.joined(separator: " ")
+    }
+
     static func firstLine(_ text: String) -> String? {
         text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }

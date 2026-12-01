@@ -56,6 +56,8 @@
 		100000000000000000000042 /* markdown-preview.html in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000042 /* markdown-preview.html */; };
 		100000000000000000000046 /* EquationPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000045 /* EquationPreview.swift */; };
 		100000000000000000000047 /* equation-preview in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000046 /* equation-preview */; };
+		100000000000000000000051 /* WorkspaceFileActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000051 /* WorkspaceFileActions.swift */; };
+		100000000000000000000052 /* WorkspaceOutlineView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000052 /* WorkspaceOutlineView.swift */; };
 
 /* End PBXBuildFile section */
 
@@ -102,6 +104,8 @@
 		200000000000000000000042 /* markdown-preview.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = "markdown-preview.html"; sourceTree = "<group>"; };
 		200000000000000000000045 /* EquationPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EquationPreview.swift; sourceTree = "<group>"; };
 		200000000000000000000046 /* equation-preview */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "equation-preview"; path = "../Assets/equation-preview"; sourceTree = SOURCE_ROOT; };
+		200000000000000000000051 /* WorkspaceFileActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceFileActions.swift; sourceTree = "<group>"; };
+		200000000000000000000052 /* WorkspaceOutlineView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceOutlineView.swift; sourceTree = "<group>"; };
 
 /* End PBXFileReference section */
 
@@ -194,6 +198,8 @@
 				200000000000000000000017 /* BottomConsoleView.swift */,
 				200000000000000000000034 /* GitIntegrationView.swift */,
 				200000000000000000000018 /* ProjectSidebarView.swift */,
+				200000000000000000000051 /* WorkspaceFileActions.swift */,
+				200000000000000000000052 /* WorkspaceOutlineView.swift */,
 				200000000000000000000019 /* AppearanceTheme.swift */,
 				20000000000000000000001A /* EditorFolding.swift */,
 				20000000000000000000000D /* SyncTeXSupport.swift */,
@@ -357,6 +363,8 @@
 				100000000000000000000045 /* SSHViews.swift in Sources */,
 				100000000000000000000046 /* EquationPreview.swift in Sources */,
 				1000000000000000000000E1 /* EmbeddedPreview.swift in Sources */,
+				100000000000000000000051 /* WorkspaceFileActions.swift in Sources */,
+				100000000000000000000052 /* WorkspaceOutlineView.swift in Sources */,
 
 			);
 			runOnlyForDeploymentPostprocessing = 0;

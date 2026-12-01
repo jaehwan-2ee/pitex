@@ -1,0 +1,1544 @@
+import AppKit
+import Darwin
+import DocumentSessionCore
+import Foundation
+import ProjectFeature
+import RemoteCore
+import TexDomain
+
+enum WorkspaceReferenceUpdateDecision: Equatable {
+    case update
+    case skip
+    case cancel
+}
+
+@MainActor
+private final class UndoCreatedItemsBox {
+    var createdURLs: [URL]
+    var replacedPairs: [(original: URL, trashed: URL)]
+    var trashedCreatedPairs: [(original: URL, trashed: URL)] = []
+
+    init(createdURLs: [URL], replacedPairs: [(original: URL, trashed: URL)]) {
+        self.createdURLs = createdURLs
+        self.replacedPairs = replacedPairs
+    }
+}
+
+@MainActor
+private final class UndoTrashedItemsBox {
+    var pairs: [(original: URL, trashed: URL)]
+
+    init(pairs: [(original: URL, trashed: URL)]) {
+        self.pairs = pairs
+    }
+}
+
+@MainActor
+private final class UndoMovedItemsBox {
+    var moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+    var replacedPairs: [(original: URL, trashed: URL)]
+    let updateReferences: Bool
+
+    init(
+        moves: [(oldPath: String, newPath: String, isDirectory: Bool)],
+        replacedPairs: [(original: URL, trashed: URL)],
+        updateReferences: Bool
+    ) {
+        self.moves = moves
+        self.replacedPairs = replacedPairs
+        self.updateReferences = updateReferences
+    }
+}
+
+extension WorkspaceModel {
+    // MARK: - Serialization & writability guard
+
+    func enqueueWorkspaceUndo(_ work: @escaping @MainActor () async -> Void) {
+        let previous = workspaceUndoQueue
+        workspaceUndoQueue = Task { @MainActor in
+            _ = await previous?.value
+            await work()
+        }
+    }
+
+    func waitForWorkspaceUndo() async {
+        while let pending = workspaceUndoQueue {
+            await pending.value
+            if workspaceUndoQueue == pending { break }
+        }
+    }
+
+    private func ensureWritableProject() -> Bool {
+        guard capabilityLease?.access == .readWrite else {
+            workspaceOperationNotice = "This project was opened read-only."
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Editor file drop
+
+    /// Builds a LaTeX or Markdown snippet for files dragged into the active editor.
+    func dropSnippetForEditor(urls: [URL], optionPressed: Bool) -> String? {
+        guard let root = projectURL, let activeURL = activeDocumentURL else { return nil }
+        let fileManager = FileManager.default
+        let projectRelativePaths: [String] = urls.compactMap { rawURL in
+            let url = rawURL.standardizedFileURL
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                return nil
+            }
+            return try? Self.relativePath(for: url, root: root).rawValue
+        }
+        guard !projectRelativePaths.isEmpty else { return nil }
+        let activeRel = try? Self.relativePath(for: activeURL, root: root).rawValue
+        let baseURL = activeDocumentIsMarkdown ? activeURL : (buildSourceURL() ?? activeURL)
+        let baseRel = (try? Self.relativePath(for: baseURL, root: root).rawValue) ?? ""
+        let baseDir = WorkspacePathRules.parentDirectory(of: baseRel)
+        let activeText = environment?.editor.text ?? documentSnapshot?.text ?? ""
+        return WorkspaceDropSnippet.snippet(
+            for: projectRelativePaths,
+            baseDirectory: baseDir,
+            activeDocumentRelativePath: activeRel,
+            activeDocumentText: activeText,
+            activeDocumentIsMarkdown: activeDocumentIsMarkdown,
+            preferInclude: optionPressed
+        )
+    }
+
+    // MARK: - Context / system actions
+
+    func copyPaths(for relativePaths: [String], relative: Bool) {
+        guard let root = projectURL else { return }
+        let lines: [String]
+        if relativePaths.isEmpty {
+            if relative {
+                lines = ["."]
+            } else if let remote {
+                lines = [remote.project.remoteRoot]
+            } else {
+                lines = [root.path]
+            }
+        } else if relative {
+            lines = relativePaths
+        } else {
+            lines = relativePaths.map { rel in
+                let url = root.appendingPathComponent(rel)
+                if let remote {
+                    return remote.sync.remotePath(for: url) ?? url.path
+                }
+                return url.path
+            }
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(lines.joined(separator: "\n"), forType: .string)
+    }
+
+    func revealInFinder(relativePaths: [String]) {
+        guard let root = projectURL else { return }
+        if remote != nil {
+            workspaceOperationNotice = String(localized: "workspace.ssh_finder_unavailable")
+            return
+        }
+        let urls = relativePaths.isEmpty
+            ? [root]
+            : relativePaths.map { root.appendingPathComponent($0) }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    func openWithDefaultApp(relativePaths: [String]) {
+        guard let root = projectURL else { return }
+        if remote != nil {
+            workspaceOperationNotice = String(localized: "workspace.ssh_default_app_unavailable")
+            return
+        }
+        let urls = relativePaths.map { root.appendingPathComponent($0) }
+        for url in urls {
+            _ = NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openInTerminal(relativePath: String?) {
+        guard let root = projectURL else { return }
+        let targetDirURL: URL
+        if let relativePath, !relativePath.isEmpty {
+            let candidate = root.appendingPathComponent(relativePath)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                targetDirURL = candidate
+            } else {
+                targetDirURL = candidate.deletingLastPathComponent()
+            }
+        } else {
+            targetDirURL = root
+        }
+        if let remote {
+            let remoteDir = remote.sync.remotePath(for: targetDirURL) ?? remote.project.remoteRoot
+            do {
+                let command = try remote.sync.client.interactiveShellCommand(in: remoteDir)
+                consoleSection = .terminal
+                bottomPanelVisible = true
+                terminalSession.send(command)
+            } catch {
+                workspaceOperationNotice = error.localizedDescription
+            }
+        } else {
+            consoleSection = .terminal
+            bottomPanelVisible = true
+            terminalSession.openDirectory(targetDirURL)
+        }
+    }
+
+    func setMainFile(relativePath: String) {
+        guard let root = projectURL else { return }
+        let url = root.appendingPathComponent(relativePath).standardizedFileURL
+        guard url.pathExtension.lowercased() == "tex" else { return }
+        setPinnedBuildTarget(pinnedBuildTarget?.standardizedFileURL == url ? nil : url)
+    }
+
+    // MARK: - Interactive prompts
+
+    func promptAndCreateWorkspaceFile(inDirectory directory: String) {
+        guard let name = promptForName(
+            title: String(localized: "workspace.prompt_new_file_title"),
+            message: String(localized: "workspace.prompt_new_file_message"),
+            defaultValue: "untitled.tex",
+            selectStem: true
+        ) else { return }
+        Task { await createWorkspaceFile(named: name, inDirectory: directory) }
+    }
+
+    func promptAndCreateWorkspaceFolder(inDirectory directory: String) {
+        guard let name = promptForName(
+            title: String(localized: "workspace.prompt_new_folder_title"),
+            message: String(localized: "workspace.prompt_new_folder_message"),
+            defaultValue: "chapters",
+            selectStem: false
+        ) else { return }
+        Task { await createWorkspaceFolder(named: name, inDirectory: directory) }
+    }
+
+    // MARK: - Create file / folder
+
+    @discardableResult
+    func createWorkspaceFile(named name: String, inDirectory directory: String, registerUndo: Bool = true) async -> Bool {
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
+        workspaceOperationNotice = nil
+        if let problem = WorkspacePathRules.validateItemName(name) {
+            workspaceOperationNotice = problem
+            return false
+        }
+        let relativePath = WorkspacePathRules.join(directory: directory, name: name)
+        let targetURL = root.appendingPathComponent(relativePath).standardizedFileURL
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            workspaceOperationNotice = String(format: String(localized: "workspace.conflict_title"), name)
+            return false
+        }
+        let initialText = targetURL.pathExtension.lowercased() == "tex"
+            ? NewDocumentFormat.latex.initialText
+            : ""
+        let data = Data(initialText.utf8)
+
+        if let remote {
+            do {
+                try await remote.sync.createRemoteFile(relativePath, content: data)
+            } catch {
+                workspaceOperationNotice = error.localizedDescription
+                return false
+            }
+        } else {
+            await MirrorWrites.shared.enter()
+            let written = Result {
+                try FileManager.default.createDirectory(
+                    at: targetURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try data.write(to: targetURL, options: .withoutOverwriting)
+            }
+            MirrorWrites.shared.leave()
+            if case let .failure(error) = written {
+                workspaceOperationNotice = error.localizedDescription
+                return false
+            }
+            if registerUndo {
+                let box = UndoCreatedItemsBox(createdURLs: [targetURL], replacedPairs: [])
+                registerUndoForCreatedItems(box, actionName: String(localized: "workspace.undo_new_file"))
+            }
+        }
+        await rescanProjectNow()
+        workspaceSelectRequest = [relativePath]
+        if Self.isSourceFile(targetURL) {
+            await activateDocument(targetURL)
+        }
+        refreshGit()
+        return true
+    }
+
+    @discardableResult
+    func createWorkspaceFolder(named name: String, inDirectory directory: String, registerUndo: Bool = true) async -> Bool {
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
+        workspaceOperationNotice = nil
+        if let problem = WorkspacePathRules.validateItemName(name) {
+            workspaceOperationNotice = problem
+            return false
+        }
+        let relativePath = WorkspacePathRules.join(directory: directory, name: name)
+        let targetURL = root.appendingPathComponent(relativePath).standardizedFileURL
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            workspaceOperationNotice = String(format: String(localized: "workspace.conflict_title"), name)
+            return false
+        }
+
+        if let remote {
+            do {
+                try await remote.sync.createRemoteDirectory(relativePath)
+            } catch {
+                workspaceOperationNotice = error.localizedDescription
+                return false
+            }
+        } else {
+            await MirrorWrites.shared.enter()
+            let created = Result {
+                try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+            }
+            MirrorWrites.shared.leave()
+            if case let .failure(error) = created {
+                workspaceOperationNotice = error.localizedDescription
+                return false
+            }
+            if registerUndo {
+                let box = UndoCreatedItemsBox(createdURLs: [targetURL], replacedPairs: [])
+                registerUndoForCreatedItems(box, actionName: String(localized: "workspace.undo_new_folder"))
+            }
+        }
+        await rescanProjectNow()
+        workspaceSelectRequest = [relativePath]
+        refreshGit()
+        return true
+    }
+
+    // MARK: - Rename (with TeX reference update offer)
+
+    @discardableResult
+    func renameWorkspaceItem(
+        at relativePath: String,
+        to newName: String,
+        isDirectory: Bool,
+        confirmReferenceUpdates: (([TeXReferenceFileUpdate]) -> WorkspaceReferenceUpdateDecision)? = nil,
+        registerUndo: Bool = true
+    ) async -> Bool {
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
+        workspaceOperationNotice = nil
+        if let problem = WorkspacePathRules.validateItemName(newName) {
+            workspaceOperationNotice = problem
+            return false
+        }
+        let parent = WorkspacePathRules.parentDirectory(of: relativePath)
+        let newRelativePath = WorkspacePathRules.join(directory: parent, name: newName)
+        guard newRelativePath != relativePath else { return false }
+
+        let oldURL = root.appendingPathComponent(relativePath).standardizedFileURL
+        let newURL = root.appendingPathComponent(newRelativePath).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: oldURL.path) else {
+            workspaceOperationNotice = "“\(relativePath)” no longer exists."
+            return false
+        }
+        let caseOnly = Self.isSameFileInode(oldURL, newURL)
+        if !caseOnly {
+            if FileManager.default.fileExists(atPath: newURL.path) {
+                workspaceOperationNotice = String(format: String(localized: "workspace.conflict_title"), newName)
+                return false
+            }
+            if let remote {
+                let existingRemote = (try? await remote.sync.remoteEntriesExist([newRelativePath])) ?? []
+                if existingRemote.contains(newRelativePath) {
+                    workspaceOperationNotice = String(format: String(localized: "workspace.conflict_title"), newName)
+                    return false
+                }
+            }
+        }
+
+        // Scan project TeX references before touching disk so Cancel leaves everything untouched.
+        let plannedUpdates = await planSequentialTeXReferenceUpdates(
+            moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)]
+        )
+        var shouldUpdateReferences = false
+        if !plannedUpdates.isEmpty {
+            let decision = confirmReferenceUpdates?(plannedUpdates)
+                ?? promptForReferenceUpdates(newName: newName, updates: plannedUpdates)
+            switch decision {
+            case .cancel: return false
+            case .update: shouldUpdateReferences = true
+            case .skip: shouldUpdateReferences = false
+            }
+        }
+
+        guard let migration = await prepareOpenDocumentsForMove(from: relativePath, to: newRelativePath, isDirectory: isDirectory) else {
+            return false
+        }
+
+        if let remote {
+            do {
+                try await remote.sync.moveRemoteItem(from: relativePath, to: newRelativePath, overwrite: false)
+            } catch {
+                await restorePreparedOpenDocuments(migration, moved: false)
+                workspaceOperationNotice = error.localizedDescription
+                return false
+            }
+        } else {
+            await MirrorWrites.shared.enter()
+            let moved = Result {
+                if caseOnly {
+                    guard Darwin.rename(oldURL.path, newURL.path) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                } else {
+                    try FileManager.default.moveItem(at: oldURL, to: newURL)
+                }
+            }
+            MirrorWrites.shared.leave()
+            if case let .failure(error) = moved {
+                await restorePreparedOpenDocuments(migration, moved: false)
+                workspaceOperationNotice = error.localizedDescription
+                return false
+            }
+        }
+
+        await restorePreparedOpenDocuments(migration, moved: true)
+        await rescanProjectNow()
+
+        if shouldUpdateReferences {
+            await applyTeXReferenceUpdates(
+                plannedUpdates,
+                moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)]
+            )
+        }
+
+        if remote == nil && registerUndo {
+            let box = UndoMovedItemsBox(
+                moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)],
+                replacedPairs: [],
+                updateReferences: shouldUpdateReferences
+            )
+            registerUndoForMovedItems(box, actionName: String(localized: "workspace.undo_rename"))
+        }
+        workspaceSelectRequest = [newRelativePath]
+        refreshGit()
+        return true
+    }
+
+    // MARK: - Duplicate
+
+    @discardableResult
+    func duplicateWorkspaceItems(_ relativePaths: [String], registerUndo: Bool = true) async -> [String] {
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return [] }
+        workspaceOperationNotice = nil
+        let targets = WorkspacePathRules.topLevelPaths(relativePaths)
+        guard !targets.isEmpty else { return [] }
+
+        var createdPaths: [String] = []
+        var createdURLs: [URL] = []
+
+        for sourceRel in targets {
+            let sourceURL = root.appendingPathComponent(sourceRel).standardizedFileURL
+            var isDirObj: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: sourceURL.path, isDirectory: &isDirObj) else { continue }
+            let isDir = isDirObj.boolValue
+            let parentRel = WorkspacePathRules.parentDirectory(of: sourceRel)
+            let parentURL = parentRel.isEmpty ? root : root.appendingPathComponent(parentRel)
+            var siblings = Set((try? FileManager.default.contentsOfDirectory(atPath: parentURL.path)) ?? [])
+            var destName = WorkspacePathRules.duplicateName(
+                for: sourceURL.lastPathComponent,
+                isDirectory: isDir,
+                existingNames: siblings
+            )
+            var destRel = WorkspacePathRules.join(directory: parentRel, name: destName)
+
+            if let remote {
+                while ((try? await remote.sync.remoteEntriesExist([destRel])) ?? []).contains(destRel) {
+                    siblings.insert(destName)
+                    destName = WorkspacePathRules.duplicateName(
+                        for: sourceURL.lastPathComponent,
+                        isDirectory: isDir,
+                        existingNames: siblings
+                    )
+                    destRel = WorkspacePathRules.join(directory: parentRel, name: destName)
+                }
+                do {
+                    try await remote.sync.duplicateRemoteItem(from: sourceRel, to: destRel)
+                    createdPaths.append(destRel)
+                } catch {
+                    workspaceOperationNotice = error.localizedDescription
+                }
+            } else {
+                let destURL = root.appendingPathComponent(destRel).standardizedFileURL
+                await MirrorWrites.shared.enter()
+                let copied = Result { try FileManager.default.copyItem(at: sourceURL, to: destURL) }
+                MirrorWrites.shared.leave()
+                switch copied {
+                case .success:
+                    createdPaths.append(destRel)
+                    createdURLs.append(destURL)
+                case let .failure(error):
+                    workspaceOperationNotice = error.localizedDescription
+                }
+            }
+        }
+
+        if remote == nil && registerUndo && !createdURLs.isEmpty {
+            let box = UndoCreatedItemsBox(createdURLs: createdURLs, replacedPairs: [])
+            registerUndoForCreatedItems(box, actionName: String(localized: "workspace.undo_duplicate"))
+        }
+        await rescanProjectNow()
+        if !createdPaths.isEmpty { workspaceSelectRequest = createdPaths }
+        refreshGit()
+        return createdPaths
+    }
+
+    // MARK: - Move to Trash (never permanent delete)
+
+    @discardableResult
+    func trashWorkspaceItems(_ relativePaths: [String], registerUndo: Bool = true) async -> Bool {
+        guard !isClosing, let root = projectURL else { return false }
+        workspaceOperationNotice = nil
+        if remote != nil {
+            workspaceOperationNotice = String(localized: "workspace.ssh_trash_unavailable")
+            return false
+        }
+        guard ensureWritableProject() else { return false }
+        let targets = WorkspacePathRules.topLevelPaths(relativePaths)
+        guard !targets.isEmpty else { return false }
+
+        guard await confirmAndCloseAffectedOpenDocuments(for: targets, root: root) else { return false }
+        if let pinned = pinnedBuildTarget?.standardizedFileURL,
+           Self.isURL(pinned, coveredBy: targets, root: root) {
+            setPinnedBuildTarget(nil)
+        }
+
+        var trashedPairs: [(original: URL, trashed: URL)] = []
+        await MirrorWrites.shared.enter()
+        for rel in targets {
+            let url = root.appendingPathComponent(rel).standardizedFileURL
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            var resulting: NSURL?
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+                if let trashedURL = resulting as URL? {
+                    trashedPairs.append((url, trashedURL))
+                }
+            } catch {
+                workspaceOperationNotice = error.localizedDescription
+            }
+        }
+        MirrorWrites.shared.leave()
+
+        if registerUndo && !trashedPairs.isEmpty {
+            let box = UndoTrashedItemsBox(pairs: trashedPairs)
+            registerUndoForTrashedItems(box, actionName: String(localized: "workspace.undo_trash"))
+        }
+        await rescanProjectNow()
+        refreshGit()
+        return !trashedPairs.isEmpty
+    }
+
+    // MARK: - Move within tree (drag and drop)
+
+    @discardableResult
+    func moveWorkspaceItems(
+        _ sourceRelativePaths: [String],
+        intoDirectory targetDirectory: String,
+        resolveConflict: ((String, Bool) -> (choice: WorkspaceConflictChoice, applyToAll: Bool))? = nil,
+        confirmReferenceUpdates: (([TeXReferenceFileUpdate]) -> WorkspaceReferenceUpdateDecision)? = nil,
+        registerUndo: Bool = true
+    ) async -> Bool {
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
+        workspaceOperationNotice = nil
+        let topLevel = WorkspacePathRules.topLevelPaths(sourceRelativePaths)
+        var sources: [WorkspaceTransferSource] = []
+        for rel in topLevel {
+            let url = root.appendingPathComponent(rel).standardizedFileURL
+            var isDirObj: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirObj) else { continue }
+            guard WorkspacePathRules.canMove(sourcePath: rel, intoDirectory: targetDirectory, isDirectory: isDirObj.boolValue) else {
+                continue
+            }
+            sources.append(WorkspaceTransferSource(
+                sourcePath: rel,
+                name: url.lastPathComponent,
+                isDirectory: isDirObj.boolValue
+            ))
+        }
+        guard !sources.isEmpty else { return false }
+
+        let destDirURL = targetDirectory.isEmpty ? root : root.appendingPathComponent(targetDirectory)
+        var existingNames = Set((try? FileManager.default.contentsOfDirectory(atPath: destDirURL.path)) ?? [])
+        if let remote {
+            let candidatePaths = sources.map { WorkspacePathRules.join(directory: targetDirectory, name: $0.name) }
+            let remoteExisting = (try? await remote.sync.remoteEntriesExist(candidatePaths)) ?? []
+            for path in remoteExisting {
+                existingNames.insert(WorkspacePathRules.lastPathComponent(of: path))
+            }
+        }
+
+        let sourceByName = Dictionary(uniqueKeysWithValues: sources.map { ($0.name.lowercased(), $0) })
+        var rememberedChoice: WorkspaceConflictChoice?
+        let hasMultiple = sources.count > 1
+        let plan = WorkspaceTransferPlanner.plan(
+            sources: sources,
+            destinationDirectory: targetDirectory,
+            existingDestinationNames: existingNames
+        ) { name in
+            let allowReplace = self.allowsReplaceForConflict(
+                name: name,
+                destDirURL: destDirURL,
+                sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
+            )
+            if let rememberedChoice, (rememberedChoice != .replace || allowReplace) {
+                return rememberedChoice
+            }
+            let resolved = resolveConflict?(name, hasMultiple)
+                ?? promptForConflict(name: name, allowApplyToAll: hasMultiple, allowReplace: allowReplace)
+            if resolved.applyToAll { rememberedChoice = resolved.choice }
+            if resolved.choice == .replace && !allowReplace { return .skip }
+            return resolved.choice
+        }
+        guard !plan.cancelled, !plan.items.isEmpty else { return false }
+
+        // Fold reference updates sequentially across all moves so multi-file moves never clobber one another.
+        let plannedMoves = plan.items.map { (oldPath: $0.sourcePath, newPath: $0.destinationPath, isDirectory: $0.isDirectory) }
+        let mergedRefUpdates = await planSequentialTeXReferenceUpdates(moves: plannedMoves)
+        var shouldUpdateReferences = false
+        if !mergedRefUpdates.isEmpty {
+            let label = plan.items.count == 1
+                ? WorkspacePathRules.lastPathComponent(of: plan.items[0].destinationPath)
+                : "\(plan.items.count) items"
+            let decision = confirmReferenceUpdates?(mergedRefUpdates)
+                ?? promptForReferenceUpdates(newName: label, updates: mergedRefUpdates)
+            switch decision {
+            case .cancel: return false
+            case .update: shouldUpdateReferences = true
+            case .skip: shouldUpdateReferences = false
+            }
+        }
+
+        var completedMoves: [(oldPath: String, newPath: String, isDirectory: Bool)] = []
+        var replacedTrashPairs: [(original: URL, trashed: URL)] = []
+
+        for item in plan.items {
+            if item.replacesExisting {
+                // Close/confirm any open documents at the destination before replacing them.
+                guard await confirmAndCloseAffectedOpenDocuments(for: [item.destinationPath], root: root) else {
+                    continue
+                }
+            }
+            guard let migration = await prepareOpenDocumentsForMove(
+                from: item.sourcePath,
+                to: item.destinationPath,
+                isDirectory: item.isDirectory
+            ) else { continue }
+
+            let srcURL = root.appendingPathComponent(item.sourcePath).standardizedFileURL
+            let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
+            if let remote {
+                do {
+                    try await remote.sync.moveRemoteItem(
+                        from: item.sourcePath,
+                        to: item.destinationPath,
+                        overwrite: item.replacesExisting
+                    )
+                    await restorePreparedOpenDocuments(migration, moved: true)
+                    completedMoves.append((item.sourcePath, item.destinationPath, item.isDirectory))
+                } catch {
+                    await restorePreparedOpenDocuments(migration, moved: false)
+                    workspaceOperationNotice = error.localizedDescription
+                }
+            } else {
+                await MirrorWrites.shared.enter()
+                let result = Result {
+                    try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path) {
+                        var trashed: NSURL?
+                        try FileManager.default.trashItem(at: dstURL, resultingItemURL: &trashed)
+                        if let trashedURL = trashed as URL? {
+                            replacedTrashPairs.append((dstURL, trashedURL))
+                        }
+                    }
+                    try FileManager.default.moveItem(at: srcURL, to: dstURL)
+                }
+                MirrorWrites.shared.leave()
+                switch result {
+                case .success:
+                    await restorePreparedOpenDocuments(migration, moved: true)
+                    completedMoves.append((item.sourcePath, item.destinationPath, item.isDirectory))
+                case let .failure(error):
+                    await restorePreparedOpenDocuments(migration, moved: false)
+                    workspaceOperationNotice = error.localizedDescription
+                }
+            }
+        }
+
+        await rescanProjectNow()
+
+        if shouldUpdateReferences && !completedMoves.isEmpty {
+            let updatesToApply = completedMoves.count == plannedMoves.count
+                ? mergedRefUpdates
+                : await planSequentialTeXReferenceUpdates(moves: completedMoves)
+            await applyTeXReferenceUpdates(updatesToApply, moves: completedMoves)
+        }
+
+        if remote == nil && registerUndo && !completedMoves.isEmpty {
+            let box = UndoMovedItemsBox(
+                moves: completedMoves,
+                replacedPairs: replacedTrashPairs,
+                updateReferences: shouldUpdateReferences
+            )
+            registerUndoForMovedItems(box, actionName: String(localized: "workspace.undo_move"))
+        }
+        if !completedMoves.isEmpty {
+            workspaceSelectRequest = completedMoves.map(\.newPath)
+        }
+        refreshGit()
+        return !completedMoves.isEmpty
+    }
+
+    // MARK: - Copy from Finder (drag and drop)
+
+    @discardableResult
+    func copyExternalItems(
+        _ externalURLs: [URL],
+        intoDirectory targetDirectory: String,
+        resolveConflict: ((String, Bool) -> (choice: WorkspaceConflictChoice, applyToAll: Bool))? = nil,
+        registerUndo: Bool = true
+    ) async -> Bool {
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
+        workspaceOperationNotice = nil
+        let rootPath = root.standardizedFileURL.path
+        let destDirURL = (targetDirectory.isEmpty ? root : root.appendingPathComponent(targetDirectory)).standardizedFileURL
+
+        var sources: [WorkspaceTransferSource] = []
+        for rawURL in externalURLs {
+            let url = rawURL.standardizedFileURL
+            var isDirObj: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirObj) else { continue }
+            // Dropping a file/folder from Finder onto its own folder is a no-op (must never trash itself on Replace).
+            let candidateDest = destDirURL.appendingPathComponent(url.lastPathComponent).standardizedFileURL
+            if Self.isSameFileInode(url, candidateDest) { continue }
+            if isDirObj.boolValue {
+                let srcPrefix = url.path.hasSuffix("/") ? url.path : url.path + "/"
+                if destDirURL.path == url.path || destDirURL.path.hasPrefix(srcPrefix) || rootPath == url.path || rootPath.hasPrefix(srcPrefix) {
+                    continue
+                }
+            }
+            sources.append(WorkspaceTransferSource(
+                sourcePath: url.path,
+                name: url.lastPathComponent,
+                isDirectory: isDirObj.boolValue
+            ))
+        }
+        guard !sources.isEmpty else { return false }
+
+        var existingNames = Set((try? FileManager.default.contentsOfDirectory(atPath: destDirURL.path)) ?? [])
+        if let remote {
+            let candidatePaths = sources.map { WorkspacePathRules.join(directory: targetDirectory, name: $0.name) }
+            let remoteExisting = (try? await remote.sync.remoteEntriesExist(candidatePaths)) ?? []
+            for path in remoteExisting {
+                existingNames.insert(WorkspacePathRules.lastPathComponent(of: path))
+            }
+        }
+
+        let sourceByName = Dictionary(uniqueKeysWithValues: sources.map { ($0.name.lowercased(), $0) })
+        var rememberedChoice: WorkspaceConflictChoice?
+        let hasMultiple = sources.count > 1
+        let plan = WorkspaceTransferPlanner.plan(
+            sources: sources,
+            destinationDirectory: targetDirectory,
+            existingDestinationNames: existingNames
+        ) { name in
+            let allowReplace = self.allowsReplaceForConflict(
+                name: name,
+                destDirURL: destDirURL,
+                sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
+            )
+            if let rememberedChoice, (rememberedChoice != .replace || allowReplace) {
+                return rememberedChoice
+            }
+            let resolved = resolveConflict?(name, hasMultiple)
+                ?? promptForConflict(name: name, allowApplyToAll: hasMultiple, allowReplace: allowReplace)
+            if resolved.applyToAll { rememberedChoice = resolved.choice }
+            if resolved.choice == .replace && !allowReplace { return .skip }
+            return resolved.choice
+        }
+        guard !plan.cancelled, !plan.items.isEmpty else { return false }
+
+        var copiedPaths: [String] = []
+        var copiedURLs: [URL] = []
+        var replacedTrashPairs: [(original: URL, trashed: URL)] = []
+        var remoteUploadFiles: [String] = []
+        var remoteOverwriteFiles: Set<String> = []
+        var remoteEmptyDirs: [String] = []
+
+        for item in plan.items {
+            if item.replacesExisting {
+                guard await confirmAndCloseAffectedOpenDocuments(for: [item.destinationPath], root: root) else {
+                    continue
+                }
+            }
+            let srcURL = URL(fileURLWithPath: item.sourcePath)
+            let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
+            await MirrorWrites.shared.enter()
+            let result = Result {
+                try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path) {
+                    var trashed: NSURL?
+                    try FileManager.default.trashItem(at: dstURL, resultingItemURL: &trashed)
+                    if let trashedURL = trashed as URL? {
+                        replacedTrashPairs.append((dstURL, trashedURL))
+                    }
+                }
+                try FileManager.default.copyItem(at: srcURL, to: dstURL)
+            }
+            MirrorWrites.shared.leave()
+            switch result {
+            case .success:
+                copiedPaths.append(item.destinationPath)
+                copiedURLs.append(dstURL)
+                if remote != nil {
+                    let collected = Self.collectRelativeEntries(under: dstURL, root: root)
+                    remoteUploadFiles.append(contentsOf: collected.files)
+                    if item.replacesExisting {
+                        remoteOverwriteFiles.formUnion(collected.files)
+                    }
+                    remoteEmptyDirs.append(contentsOf: collected.emptyDirectories)
+                }
+            case let .failure(error):
+                workspaceOperationNotice = error.localizedDescription
+            }
+        }
+
+        if let remote, !copiedPaths.isEmpty {
+            do {
+                for dir in remoteEmptyDirs {
+                    try await remote.sync.createRemoteDirectory(dir)
+                }
+                if !remoteUploadFiles.isEmpty {
+                    try await remote.sync.uploadAddedFiles(remoteUploadFiles, overwritePaths: remoteOverwriteFiles)
+                }
+            } catch {
+                // Roll back the local mirror if the remote upload failed so mirror and device stay consistent.
+                await MirrorWrites.shared.enter()
+                for url in copiedURLs where FileManager.default.fileExists(atPath: url.path) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                for pair in replacedTrashPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
+                    && !FileManager.default.fileExists(atPath: pair.original.path) {
+                    try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+                }
+                MirrorWrites.shared.leave()
+                workspaceOperationNotice = error.localizedDescription
+                await rescanProjectNow()
+                return false
+            }
+        }
+
+        if remote == nil && registerUndo && !copiedURLs.isEmpty {
+            let box = UndoCreatedItemsBox(createdURLs: copiedURLs, replacedPairs: replacedTrashPairs)
+            registerUndoForCreatedItems(box, actionName: String(localized: "workspace.undo_copy"))
+        }
+        await rescanProjectNow()
+        if !copiedPaths.isEmpty { workspaceSelectRequest = copiedPaths }
+        refreshGit()
+        return !copiedPaths.isEmpty
+    }
+
+    // MARK: - Open document migration & TeX reference update helpers
+
+    private func allowsReplaceForConflict(name: String, destDirURL: URL, sourceIsDirectory: Bool) -> Bool {
+        guard remote != nil else { return true }
+        if sourceIsDirectory { return false }
+        var isDirObj: ObjCBool = false
+        let existingURL = destDirURL.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: existingURL.path, isDirectory: &isDirObj), isDirObj.boolValue {
+            return false
+        }
+        return true
+    }
+
+    private func confirmAndCloseAffectedOpenDocuments(for relativePaths: [String], root: URL) async -> Bool {
+        let affected = affectedOpenDocuments(for: relativePaths, root: root)
+        for url in affected {
+            guard await resolveConflictsBeforeClose(matching: url) else { return false }
+            guard await confirmLocalClose(matching: url) else { return false }
+        }
+        guard projectURL == root, !isClosing else { return false }
+        for url in affected {
+            await closeDocumentSilently(url, root: root)
+        }
+        return true
+    }
+
+    private struct OpenDocumentMigration {
+        let root: URL
+        let oldPrefix: String
+        let newPrefix: String
+        let isDirectory: Bool
+        let wasActiveOldURL: URL?
+        let affectedOldURLs: [URL]
+        let savedPinnedOldURL: URL?
+    }
+
+    private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String, isDirectory: Bool) async -> OpenDocumentMigration? {
+        guard let root = projectURL else { return nil }
+        await environment?.editor.flushPendingChanges()
+        await waitForPendingWrites()
+        let affected = affectedOpenDocuments(for: [oldPath], root: root)
+        let affectedRelPaths = Set(affected.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
+        if !affectedRelPaths.isEmpty {
+            if let problem = await persistDirtySessions(onlyPaths: affectedRelPaths) {
+                workspaceOperationNotice = problem
+                return nil
+            }
+            await waitForPendingWrites()
+        }
+        let wasActive = activeDocumentURL.flatMap { active in
+            affected.contains(where: { $0.standardizedFileURL == active.standardizedFileURL }) ? active : nil
+        }
+        if let active = wasActive, let editor = environment?.editor {
+            editorViewStates[active.standardizedFileURL] = editor.viewState
+        }
+        for url in affected {
+            stopWatcher(for: url)
+            lastOwnWrite[url.standardizedFileURL] = nil
+            if let index = registeredSessions.firstIndex(where: { session in
+                guard let path = try? Self.relativePath(for: url, root: root) else { return false }
+                return session.path == path
+            }) {
+                let session = registeredSessions.remove(at: index)
+                _ = try? await registry.close(projectRoot: root, session: session)
+            }
+        }
+        let savedPinned: URL?
+        if let pinned = pinnedBuildTarget?.standardizedFileURL,
+           Self.isURL(pinned, coveredBy: [oldPath], root: root) {
+            savedPinned = pinned
+        } else {
+            savedPinned = nil
+        }
+        return OpenDocumentMigration(
+            root: root,
+            oldPrefix: oldPath,
+            newPrefix: newPath,
+            isDirectory: isDirectory,
+            wasActiveOldURL: wasActive,
+            affectedOldURLs: affected,
+            savedPinnedOldURL: savedPinned
+        )
+    }
+
+    private func restorePreparedOpenDocuments(_ migration: OpenDocumentMigration, moved: Bool) async {
+        func mapURL(_ url: URL) -> URL {
+            guard moved, let rel = try? Self.relativePath(for: url, root: migration.root).rawValue else { return url }
+            let mappedRel: String
+            if rel == migration.oldPrefix {
+                mappedRel = migration.newPrefix
+            } else if migration.isDirectory && rel.hasPrefix(migration.oldPrefix + "/") {
+                mappedRel = migration.newPrefix + "/" + String(rel.dropFirst(migration.oldPrefix.count + 1))
+            } else {
+                return url
+            }
+            return migration.root.appendingPathComponent(mappedRel).standardizedFileURL
+        }
+
+        if moved {
+            var seen: Set<URL> = []
+            openDocuments = openDocuments.map(mapURL).filter { seen.insert($0.standardizedFileURL).inserted }
+            for oldURL in migration.affectedOldURLs {
+                let newURL = mapURL(oldURL)
+                if let state = editorViewStates.removeValue(forKey: oldURL.standardizedFileURL) {
+                    editorViewStates[newURL.standardizedFileURL] = state
+                }
+                paneLayout.remove(oldURL)
+            }
+            if let pinnedOld = migration.savedPinnedOldURL {
+                let mappedPin = mapURL(pinnedOld)
+                pinnedBuildTarget = mappedPin.pathExtension.lowercased() == "tex" ? mappedPin : nil
+            }
+        }
+        await rescanProjectNow()
+        if let oldActive = migration.wasActiveOldURL {
+            let target = mapURL(oldActive)
+            activeDocumentURL = nil
+            if projectFiles.contains(target) && Self.isSourceFile(target) {
+                await activateDocument(target)
+            } else {
+                openDocuments.removeAll { $0.standardizedFileURL == target.standardizedFileURL }
+                if let next = openDocuments.first(where: { projectFiles.contains($0) && Self.isSourceFile($0) }) {
+                    await activateDocument(next)
+                } else {
+                    environment = nil
+                    documentSnapshot = nil
+                    documentProject = DocumentProject()
+                }
+            }
+        }
+    }
+
+    private func closeDocumentSilently(_ url: URL, root: URL) async {
+        stopWatcher(for: url)
+        await waitForPendingWrite(for: url)
+        lastOwnWrite[url.standardizedFileURL] = nil
+        if let index = registeredSessions.firstIndex(where: { session in
+            guard let path = try? Self.relativePath(for: url, root: root) else { return false }
+            return session.path == path
+        }) {
+            let session = registeredSessions.remove(at: index)
+            _ = try? await registry.close(projectRoot: root, session: session)
+            BufferRecovery.record()
+        }
+        openDocuments.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
+        requestEmbeddedPreviewFlush()
+        editorViewStates.removeValue(forKey: url.standardizedFileURL)
+        paneLayout.remove(url)
+        if activeDocumentURL?.standardizedFileURL == url.standardizedFileURL {
+            if let next = openDocuments.first {
+                activeDocumentURL = nil
+                await activateDocument(next)
+            } else {
+                environment = nil
+                activeDocumentURL = nil
+                documentSnapshot = nil
+                documentProject = DocumentProject()
+            }
+        }
+    }
+
+    private func planSequentialTeXReferenceUpdates(
+        moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+    ) async -> [TeXReferenceFileUpdate] {
+        guard let root = projectURL, !moves.isEmpty else { return [] }
+        let texURLs = projectFiles.filter { $0.pathExtension.lowercased() == "tex" }
+        var workingTexts: [String: String] = [:]
+        var originalTexts: [String: String] = [:]
+        for url in texURLs {
+            guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
+            let text: String?
+            if url.standardizedFileURL == activeDocumentURL?.standardizedFileURL,
+               let live = environment?.editor.text {
+                text = live
+            } else if let openText = await openDocumentText(url) {
+                text = openText
+            } else {
+                text = try? Self.readExactUTF8(url)
+            }
+            if let text {
+                workingTexts[rel] = text
+                originalTexts[rel] = text
+            }
+        }
+        let buildRootRel = buildSourceRelativePath() ?? ""
+        let buildRootDir = WorkspacePathRules.parentDirectory(of: buildRootRel)
+        var accumulatedEdits: [String: [TeXReferenceEdit]] = [:]
+
+        for move in moves {
+            let step = TeXReferenceUpdater.planUpdates(
+                files: workingTexts,
+                oldPath: move.oldPath,
+                newPath: move.newPath,
+                isDirectory: move.isDirectory,
+                buildRootDirectory: buildRootDir
+            )
+            for update in step {
+                workingTexts[update.fileRelativePath] = update.updatedText
+                accumulatedEdits[update.fileRelativePath, default: []].append(contentsOf: update.edits)
+            }
+        }
+
+        return accumulatedEdits.keys.sorted().compactMap { filePath in
+            guard let finalText = workingTexts[filePath],
+                  let original = originalTexts[filePath],
+                  finalText != original,
+                  let edits = accumulatedEdits[filePath], !edits.isEmpty else { return nil }
+            return TeXReferenceFileUpdate(fileRelativePath: filePath, edits: edits, updatedText: finalText)
+        }
+    }
+
+    private func applyTeXReferenceUpdates(
+        _ updates: [TeXReferenceFileUpdate],
+        moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+    ) async {
+        guard let root = projectURL, !updates.isEmpty else { return }
+        var modifiedPaths: Set<String> = []
+        var skippedConflicted: [String] = []
+
+        func currentPath(for originalRel: String) -> String {
+            var rel = originalRel
+            for move in moves {
+                if rel == move.oldPath {
+                    rel = move.newPath
+                } else if move.isDirectory && rel.hasPrefix(move.oldPath + "/") {
+                    rel = move.newPath + "/" + String(rel.dropFirst(move.oldPath.count + 1))
+                }
+            }
+            return rel
+        }
+
+        for update in updates {
+            let currentRel = currentPath(for: update.fileRelativePath)
+            let url = root.appendingPathComponent(currentRel).standardizedFileURL
+            if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
+                let original = textView.string
+                let fullRange = NSRange(location: 0, length: (original as NSString).length)
+                if textView.shouldChangeText(in: fullRange, replacementString: update.updatedText) {
+                    textView.replaceCharacters(in: fullRange, with: update.updatedText)
+                    textView.didChangeText()
+                    modifiedPaths.insert(currentRel)
+                }
+            } else if let session = registeredSessions.first(where: { $0.path.rawValue == currentRel }) {
+                let snap = await session.snapshot()
+                guard snap.saveState != .conflicted else {
+                    skippedConflicted.append(currentRel)
+                    continue
+                }
+                if (try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision)) != nil {
+                    modifiedPaths.insert(currentRel)
+                }
+            } else {
+                await MirrorWrites.shared.enter()
+                let written = Result { try update.updatedText.write(to: url, atomically: true, encoding: .utf8) }
+                MirrorWrites.shared.leave()
+                if case .success = written {
+                    modifiedPaths.insert(currentRel)
+                }
+            }
+        }
+
+        if !modifiedPaths.isEmpty {
+            await environment?.editor.flushPendingChanges()
+            if let problem = await persistDirtySessions(onlyPaths: modifiedPaths) {
+                workspaceOperationNotice = problem
+            }
+            await waitForPendingWrites()
+            if let remote {
+                do {
+                    try await remote.sync.uploadAddedFiles(Array(modifiedPaths).sorted(), overwritePaths: modifiedPaths)
+                } catch {
+                    workspaceOperationNotice = error.localizedDescription
+                }
+            }
+            scheduleStructureRefresh()
+            requestEmbeddedPreviewFlush(force: true)
+        }
+        if !skippedConflicted.isEmpty {
+            workspaceOperationNotice = "Skipped reference updates in conflicted file(s): \(skippedConflicted.joined(separator: ", "))."
+        }
+    }
+
+    // MARK: - Synchronous Undo/Redo registration (local projects)
+
+    private func registerWorkspaceUndoStep(
+        actionName: String,
+        _ handler: @escaping @MainActor (WorkspaceModel) -> Void
+    ) {
+        let ownGroup = !workspaceUndoManager.isUndoing && !workspaceUndoManager.isRedoing
+        if ownGroup { workspaceUndoManager.beginUndoGrouping() }
+        workspaceUndoManager.registerUndo(withTarget: self, handler: handler)
+        workspaceUndoManager.setActionName(actionName)
+        if ownGroup { workspaceUndoManager.endUndoGrouping() }
+    }
+
+    private func registerUndoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) {
+        registerWorkspaceUndoStep(actionName: actionName) { target in
+            // Register Redo synchronously while UndoManager.isUndoing is true.
+            target.registerRedoForCreatedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo {
+                await target.performUndoCreatedItems(box)
+            }
+        }
+    }
+
+    private func registerRedoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) {
+        registerWorkspaceUndoStep(actionName: actionName) { target in
+            // Register Undo synchronously while UndoManager.isRedoing is true.
+            target.registerUndoForCreatedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo {
+                await target.performRedoCreatedItems(box)
+            }
+        }
+    }
+
+    private func performUndoCreatedItems(_ box: UndoCreatedItemsBox) async {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+        let rels = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
+        // Never discard unsaved typing in a newly created/copied file on Undo.
+        guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return }
+        box.trashedCreatedPairs = []
+        await MirrorWrites.shared.enter()
+        for url in box.createdURLs where FileManager.default.fileExists(atPath: url.path) {
+            var res: NSURL?
+            if (try? FileManager.default.trashItem(at: url, resultingItemURL: &res)) != nil,
+               let trashedURL = res as URL? {
+                box.trashedCreatedPairs.append((url, trashedURL))
+            }
+        }
+        for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
+            && !FileManager.default.fileExists(atPath: pair.original.path) {
+            try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+        }
+        MirrorWrites.shared.leave()
+        await rescanProjectNow()
+        refreshGit()
+    }
+
+    private func performRedoCreatedItems(_ box: UndoCreatedItemsBox) async {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+        var restoredReplaced: [(original: URL, trashed: URL)] = []
+        await MirrorWrites.shared.enter()
+        for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
+            var res: NSURL?
+            if (try? FileManager.default.trashItem(at: pair.original, resultingItemURL: &res)) != nil,
+               let trashedURL = res as URL? {
+                restoredReplaced.append((pair.original, trashedURL))
+            }
+        }
+        if !restoredReplaced.isEmpty { box.replacedPairs = restoredReplaced }
+        for pair in box.trashedCreatedPairs {
+            guard FileManager.default.fileExists(atPath: pair.trashed.path),
+                  !FileManager.default.fileExists(atPath: pair.original.path) else { continue }
+            try? FileManager.default.createDirectory(at: pair.original.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+        }
+        MirrorWrites.shared.leave()
+        await rescanProjectNow()
+        workspaceSelectRequest = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
+        refreshGit()
+    }
+
+    private func registerUndoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) {
+        registerWorkspaceUndoStep(actionName: actionName) { target in
+            target.registerRedoForTrashedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo {
+                await target.performRestoreFromTrash(box)
+            }
+        }
+    }
+
+    private func registerRedoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) {
+        registerWorkspaceUndoStep(actionName: actionName) { target in
+            target.registerUndoForTrashedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo {
+                await target.performReTrash(box)
+            }
+        }
+    }
+
+    private func performRestoreFromTrash(_ box: UndoTrashedItemsBox) async {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+        var restored: [String] = []
+        await MirrorWrites.shared.enter()
+        for pair in box.pairs {
+            guard FileManager.default.fileExists(atPath: pair.trashed.path) else { continue }
+            guard !FileManager.default.fileExists(atPath: pair.original.path) else {
+                workspaceOperationNotice = String(
+                    format: String(localized: "workspace.conflict_title"),
+                    pair.original.lastPathComponent
+                )
+                continue
+            }
+            try? FileManager.default.createDirectory(
+                at: pair.original.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if (try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)) != nil,
+               let rel = try? Self.relativePath(for: pair.original, root: root).rawValue {
+                restored.append(rel)
+            }
+        }
+        MirrorWrites.shared.leave()
+        await rescanProjectNow()
+        if !restored.isEmpty { workspaceSelectRequest = restored }
+        refreshGit()
+    }
+
+    private func performReTrash(_ box: UndoTrashedItemsBox) async {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+        let rels = box.pairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
+        guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return }
+        var updatedPairs: [(original: URL, trashed: URL)] = []
+        await MirrorWrites.shared.enter()
+        for pair in box.pairs where FileManager.default.fileExists(atPath: pair.original.path) {
+            var res: NSURL?
+            if (try? FileManager.default.trashItem(at: pair.original, resultingItemURL: &res)) != nil,
+               let trashedURL = res as URL? {
+                updatedPairs.append((pair.original, trashedURL))
+            }
+        }
+        MirrorWrites.shared.leave()
+        if !updatedPairs.isEmpty { box.pairs = updatedPairs }
+        await rescanProjectNow()
+        refreshGit()
+    }
+
+    private func registerUndoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) {
+        registerWorkspaceUndoStep(actionName: actionName) { target in
+            target.registerRedoForMovedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo {
+                await target.performReverseMove(box, forward: false)
+            }
+        }
+    }
+
+    private func registerRedoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) {
+        registerWorkspaceUndoStep(actionName: actionName) { target in
+            target.registerUndoForMovedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo {
+                await target.performReverseMove(box, forward: true)
+            }
+        }
+    }
+
+    private func performReverseMove(_ box: UndoMovedItemsBox, forward: Bool) async {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+        let steps: [(from: String, to: String, isDirectory: Bool)] = forward
+            ? box.moves.map { ($0.oldPath, $0.newPath, $0.isDirectory) }
+            : box.moves.reversed().map { ($0.newPath, $0.oldPath, $0.isDirectory) }
+
+        var executed: [(oldPath: String, newPath: String, isDirectory: Bool)] = []
+        var newlyTrashedReplaced: [(original: URL, trashed: URL)] = []
+
+        if forward {
+            for pair in box.replacedPairs {
+                if let rel = try? Self.relativePath(for: pair.original, root: root).rawValue {
+                    _ = await confirmAndCloseAffectedOpenDocuments(for: [rel], root: root)
+                }
+            }
+            await MirrorWrites.shared.enter()
+            for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
+                var res: NSURL?
+                if (try? FileManager.default.trashItem(at: pair.original, resultingItemURL: &res)) != nil,
+                   let trashedURL = res as URL? {
+                    newlyTrashedReplaced.append((pair.original, trashedURL))
+                }
+            }
+            MirrorWrites.shared.leave()
+            if !newlyTrashedReplaced.isEmpty { box.replacedPairs = newlyTrashedReplaced }
+        }
+
+        // Plan reverse TeX reference updates against current live buffers before moving so later edits survive.
+        let plannedRefUpdates: [TeXReferenceFileUpdate]
+        if box.updateReferences {
+            plannedRefUpdates = await planSequentialTeXReferenceUpdates(
+                moves: steps.map { (oldPath: $0.from, newPath: $0.to, isDirectory: $0.isDirectory) }
+            )
+        } else {
+            plannedRefUpdates = []
+        }
+
+        for step in steps {
+            guard let migration = await prepareOpenDocumentsForMove(
+                from: step.from,
+                to: step.to,
+                isDirectory: step.isDirectory
+            ) else { continue }
+            let srcURL = root.appendingPathComponent(step.from).standardizedFileURL
+            let dstURL = root.appendingPathComponent(step.to).standardizedFileURL
+            let caseOnly = Self.isSameFileInode(srcURL, dstURL)
+            guard caseOnly || !FileManager.default.fileExists(atPath: dstURL.path) else {
+                await restorePreparedOpenDocuments(migration, moved: false)
+                workspaceOperationNotice = String(
+                    format: String(localized: "workspace.conflict_title"),
+                    dstURL.lastPathComponent
+                )
+                continue
+            }
+            await MirrorWrites.shared.enter()
+            let moved = Result {
+                try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if caseOnly {
+                    guard Darwin.rename(srcURL.path, dstURL.path) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                } else {
+                    try FileManager.default.moveItem(at: srcURL, to: dstURL)
+                }
+            }
+            MirrorWrites.shared.leave()
+            if case .success = moved {
+                await restorePreparedOpenDocuments(migration, moved: true)
+                executed.append((step.from, step.to, step.isDirectory))
+            } else {
+                await restorePreparedOpenDocuments(migration, moved: false)
+            }
+        }
+
+        if !forward {
+            await MirrorWrites.shared.enter()
+            for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
+                && !FileManager.default.fileExists(atPath: pair.original.path) {
+                try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+            }
+            MirrorWrites.shared.leave()
+        }
+
+        await rescanProjectNow()
+
+        if box.updateReferences && !executed.isEmpty && !plannedRefUpdates.isEmpty {
+            await applyTeXReferenceUpdates(plannedRefUpdates, moves: executed)
+        }
+        if !executed.isEmpty {
+            workspaceSelectRequest = executed.map(\.newPath)
+        }
+        refreshGit()
+    }
+
+    // MARK: - Native modal prompts
+
+    private func promptForName(title: String, message: String, defaultValue: String, selectStem: Bool) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: String(localized: "workspace.prompt_create"))
+        alert.addButton(withTitle: String(localized: "workspace.prompt_cancel"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = defaultValue
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        if selectStem {
+            let (stem, _) = WorkspacePathRules.splitName(defaultValue, isDirectory: false)
+            DispatchQueue.main.async {
+                field.currentEditor()?.selectedRange = NSRange(location: 0, length: (stem as NSString).length)
+            }
+        }
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
+    }
+
+    private func promptForConflict(
+        name: String,
+        allowApplyToAll: Bool,
+        allowReplace: Bool = true
+    ) -> (choice: WorkspaceConflictChoice, applyToAll: Bool) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(format: String(localized: "workspace.conflict_title"), name)
+        alert.informativeText = String(format: String(localized: "workspace.conflict_message"), name)
+        alert.addButton(withTitle: String(localized: "workspace.conflict_keep_both"))
+        if allowReplace {
+            alert.addButton(withTitle: String(localized: "workspace.conflict_replace"))
+        }
+        alert.addButton(withTitle: String(localized: "workspace.conflict_skip"))
+        alert.addButton(withTitle: String(localized: "workspace.prompt_cancel"))
+        if allowApplyToAll {
+            alert.showsSuppressionButton = true
+            alert.suppressionButton?.title = String(localized: "workspace.conflict_apply_all")
+        }
+        let response = alert.runModal()
+        let applyAll = allowApplyToAll && (alert.suppressionButton?.state == .on)
+        if allowReplace {
+            switch response {
+            case .alertFirstButtonReturn: return (.keepBoth, applyAll)
+            case .alertSecondButtonReturn: return (.replace, applyAll)
+            case .alertThirdButtonReturn: return (.skip, applyAll)
+            default: return (.cancel, false)
+            }
+        } else {
+            switch response {
+            case .alertFirstButtonReturn: return (.keepBoth, applyAll)
+            case .alertSecondButtonReturn: return (.skip, applyAll)
+            default: return (.cancel, false)
+            }
+        }
+    }
+
+    private func promptForReferenceUpdates(
+        newName: String,
+        updates: [TeXReferenceFileUpdate]
+    ) -> WorkspaceReferenceUpdateDecision {
+        let totalCount = updates.reduce(0) { $0 + $1.replacementCount }
+        let fileList = updates.prefix(8).map { "• \($0.fileRelativePath) (\($0.replacementCount))" }.joined(separator: "\n")
+            + (updates.count > 8 ? "\n• … (+\(updates.count - 8))" : "")
+        let alert = NSAlert()
+        alert.messageText = String(format: String(localized: "workspace.refs_update_title"), newName)
+        alert.informativeText = String(
+            format: String(localized: "workspace.refs_update_message"),
+            totalCount, updates.count, fileList
+        )
+        alert.addButton(withTitle: String(localized: "workspace.refs_update_apply"))
+        alert.addButton(withTitle: String(localized: "workspace.refs_update_skip"))
+        alert.addButton(withTitle: String(localized: "workspace.prompt_cancel"))
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return .update
+        case .alertSecondButtonReturn: return .skip
+        default: return .cancel
+        }
+    }
+
+    // MARK: - Utilities
+
+    private func affectedOpenDocuments(for relativePaths: [String], root: URL) -> [URL] {
+        openDocuments.filter { Self.isURL($0, coveredBy: relativePaths, root: root) }
+    }
+
+    private static func isURL(_ url: URL, coveredBy relativePaths: [String], root: URL) -> Bool {
+        guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { return false }
+        return relativePaths.contains { rel == $0 || rel.hasPrefix($0 + "/") }
+    }
+
+    private static func isSameFileInode(_ a: URL, _ b: URL) -> Bool {
+        var stA = stat(), stB = stat()
+        return lstat(a.path, &stA) == 0 && lstat(b.path, &stB) == 0
+            && stA.st_dev == stB.st_dev && stA.st_ino == stB.st_ino
+    }
+
+    private static func collectRelativeEntries(under url: URL, root: URL) -> (files: [String], emptyDirectories: [String]) {
+        let topValues = try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
+        guard topValues?.isSymbolicLink != true else { return ([], []) }
+        if topValues?.isDirectory != true {
+            if topValues?.isRegularFile == true,
+               let rel = try? Self.relativePath(for: url, root: root).rawValue,
+               !RemoteSyncRules.isExcludedPath(rel) {
+                return ([rel], [])
+            }
+            return ([], [])
+        }
+        var files: [String] = []
+        var dirs: [String] = []
+        if let rel = try? Self.relativePath(for: url, root: root).rawValue, !RemoteSyncRules.isExcludedPath(rel) {
+            dirs.append(rel)
+        }
+        if let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey],
+            options: []
+        ) {
+            while let child = enumerator.nextObject() as? URL {
+                if RemoteSyncRules.isExcluded(name: child.lastPathComponent) {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let vals = try? child.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
+                if vals?.isSymbolicLink == true {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                guard let rel = try? Self.relativePath(for: child, root: root).rawValue,
+                      !RemoteSyncRules.isExcludedPath(rel) else { continue }
+                if vals?.isDirectory == true {
+                    dirs.append(rel)
+                } else if vals?.isRegularFile == true {
+                    files.append(rel)
+                }
+            }
+        }
+        let nonEmpty = Set(files.flatMap { path -> [String] in
+            var parents: [String] = []
+            var cur = WorkspacePathRules.parentDirectory(of: path)
+            while !cur.isEmpty {
+                parents.append(cur)
+                cur = WorkspacePathRules.parentDirectory(of: cur)
+            }
+            return parents
+        })
+        let emptyDirs = dirs.filter { !nonEmpty.contains($0) }
+        return (files, emptyDirs)
+    }
+}

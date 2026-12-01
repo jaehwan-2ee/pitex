@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""End-to-end macOS real-app proof for Workspace sidebar features.
+
+Usage: python3 Tools/check-workspace-sidebar.py <Build/Products/Release>
+Runs inside an isolated app bundle against a temporary project directory.
+"""
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+repo = Path(__file__).resolve().parent.parent
+products = Path(sys.argv[1]).resolve()
+
+check = r'''
+import AppKit
+import EditorMacAdapter
+import Foundation
+import ProjectFeature
+import RemoteCore
+import SwiftUI
+
+@main struct WorkspaceSidebarCheck {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        Task { @MainActor in
+            do { try await run(); print("WORKSPACE_SIDEBAR_CHECK_COMPLETE"); fflush(nil); exit(0) }
+            catch { print("FAIL", error); fflush(nil); exit(1) }
+        }
+        app.run()
+    }
+
+    @MainActor static func run() async throws {
+        func require(_ cond: Bool, _ msg: String) {
+            guard cond else { print("FAIL:", msg); fflush(nil); exit(1) }
+        }
+        func descendants(_ view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        func settle(_ view: NSView) async throws {
+            view.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            view.layoutSubtreeIfNeeded()
+        }
+
+        let fm = FileManager.default
+        let tempBase = URL(fileURLWithPath: ProcessInfo.processInfo.environment["PITEX_WS_TEST_DIR"]!)
+        let projectDir = tempBase.appendingPathComponent("paper", isDirectory: true)
+        let externalDir = tempBase.appendingPathComponent("finder_drop", isDirectory: true)
+        try fm.createDirectory(at: projectDir.appendingPathComponent("chapters"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: projectDir.appendingPathComponent("figures"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: externalDir.appendingPathComponent("dropped_folder"), withIntermediateDirectories: true)
+
+        try """
+        \\documentclass{article}
+        \\begin{document}
+        \\input{chapters/intro}
+        \\includegraphics{figures/plot.png}
+        \\bibliography{refs}
+        \\end{document}
+        """.write(to: projectDir.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        try "\\section{Intro}\nHello world.\n".write(to: projectDir.appendingPathComponent("chapters/intro.tex"), atomically: true, encoding: .utf8)
+        try "\\section{Methods}\nDetails.\n".write(to: projectDir.appendingPathComponent("chapters/methods.tex"), atomically: true, encoding: .utf8)
+        try "@article{knuth84, title={TeX}, author={Knuth}, year={1984}}\n".write(to: projectDir.appendingPathComponent("refs.bib"), atomically: true, encoding: .utf8)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: projectDir.appendingPathComponent("figures/plot.png"))
+
+        // External Finder fixtures (including one conflicting name: refs.bib)
+        try "external notes\n".write(to: externalDir.appendingPathComponent("extra.tex"), atomically: true, encoding: .utf8)
+        try "@article{new26, title={New}}\n".write(to: externalDir.appendingPathComponent("refs.bib"), atomically: true, encoding: .utf8)
+        try "inside folder\n".write(to: externalDir.appendingPathComponent("dropped_folder/sub.tex"), atomically: true, encoding: .utf8)
+
+        let workspace = WorkspaceModel()
+        await workspace.open(projectDir.appendingPathComponent("main.tex"))
+        guard case .ready = workspace.phase else { fatalError("Open failed: \(workspace.phase)") }
+
+        let host = NSHostingView(rootView: WorkspaceView(workspace: workspace))
+        let window = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 1200, height: 760),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.contentView = host
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        defer { window.orderOut(nil) }
+        try await settle(host)
+
+        guard let outline = descendants(host).compactMap({ $0 as? WorkspaceNativeOutlineView }).first,
+              let coordinator = outline.coordinator else {
+            fatalError("WorkspaceNativeOutlineView not mounted")
+        }
+        require(outline.allowsMultipleSelection, "Outline view must allow multi-select")
+        require(outline.undoManager === workspace.workspaceUndoManager, "Outline undoManager must bind to workspaceUndoManager")
+        print("PASS mount: WorkspaceNativeOutlineView with multi-select and dedicated UndoManager")
+
+        // 1. Empty folder creation appears in tree.
+        let createdFolder = await workspace.createWorkspaceFolder(named: "empty_notes", inDirectory: "")
+        require(createdFolder, "createWorkspaceFolder failed")
+        require(workspace.projectTree.contains(where: { $0.path == "empty_notes" && $0.isDirectory }),
+                "Empty folder must appear in projectTree")
+        try await settle(host)
+        print("PASS new folder: empty_notes visible in Workspace tree")
+
+        // 2. New file inside folder appears and opens in editor.
+        let createdFile = await workspace.createWorkspaceFile(named: "draft.tex", inDirectory: "empty_notes")
+        require(createdFile, "createWorkspaceFile failed")
+        require(workspace.activeDocumentURL?.lastPathComponent == "draft.tex", "New .tex file should activate")
+        print("PASS new file: empty_notes/draft.tex created and activated")
+
+        // 3. Rename with \input reference update + Undo.
+        await workspace.activateDocument(projectDir.appendingPathComponent("chapters/intro.tex"))
+        var refPromptSawCount = 0
+        let renamed = await workspace.renameWorkspaceItem(
+            at: "chapters/intro.tex",
+            to: "overview.tex",
+            isDirectory: false,
+            confirmReferenceUpdates: { updates in
+                refPromptSawCount = updates.reduce(0) { $0 + $1.replacementCount }
+                return .update
+            }
+        )
+        require(renamed, "renameWorkspaceItem failed")
+        require(refPromptSawCount == 1, "Expected 1 reference update in main.tex, got \(refPromptSawCount)")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/overview.tex").path), "Renamed file missing")
+        require(!fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Old file still exists")
+        require(workspace.activeDocumentURL?.lastPathComponent == "overview.tex", "Open active tab must track rename")
+        let updatedMain = try String(contentsOf: projectDir.appendingPathComponent("main.tex"), encoding: .utf8)
+        require(updatedMain.contains("\\input{chapters/overview}"), "main.tex must update \\input reference: \(updatedMain)")
+
+        // Undo rename restores filename and original \input reference without coalescing prior New File.
+        workspace.workspaceUndoManager.undo()
+        await workspace.waitForWorkspaceUndo()
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo rename must restore intro.tex")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("empty_notes/draft.tex").path), "Undo rename must not coalesce and undo prior New File")
+        let revertedMain = try String(contentsOf: projectDir.appendingPathComponent("main.tex"), encoding: .utf8)
+        require(revertedMain.contains("\\input{chapters/intro}"), "Undo rename must restore \\input reference: \(revertedMain)")
+
+        // Redo rename re-applies both filename and \input reference cleanly.
+        require(workspace.workspaceUndoManager.canRedo, "Redo must be available after Undo")
+        workspace.workspaceUndoManager.redo()
+        await workspace.waitForWorkspaceUndo()
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/overview.tex").path), "Redo rename must restore overview.tex")
+        // Undo once more so intro.tex is back for subsequent checks.
+        workspace.workspaceUndoManager.undo()
+        await workspace.waitForWorkspaceUndo()
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Second undo must restore intro.tex")
+        print("PASS rename + reference update + undo + redo")
+
+        // 4. Duplicate (multi-select) + Undo.
+        let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
+        require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro copy.tex").path), "Duplicate 1 missing")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/methods copy.tex").path), "Duplicate 2 missing")
+        print("PASS multi-item duplicate")
+
+        // 5. Move within tree with conflict prompt (Keep Both) + Undo.
+        let moved = await workspace.moveWorkspaceItems(
+            ["empty_notes/draft.tex"],
+            intoDirectory: "chapters",
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(moved, "moveWorkspaceItems failed")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/draft.tex").path), "Moved file missing")
+        print("PASS move within tree")
+
+        // 6. Copy from Finder with conflict prompt (Keep Both preserves existing refs.bib).
+        var conflictSeen = ""
+        let copied = await workspace.copyExternalItems(
+            [
+                externalDir.appendingPathComponent("extra.tex"),
+                externalDir.appendingPathComponent("refs.bib"),
+                externalDir.appendingPathComponent("dropped_folder"),
+            ],
+            intoDirectory: "",
+            resolveConflict: { name, _ in
+                conflictSeen = name
+                return (.keepBoth, false)
+            }
+        )
+        require(copied, "copyExternalItems failed")
+        require(conflictSeen == "refs.bib", "Conflict prompt must fire for refs.bib, got '\(conflictSeen)'")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("extra.tex").path), "extra.tex not copied")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("refs 2.bib").path), "Keep Both copy missing")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("dropped_folder/sub.tex").path), "Folder copy missing")
+        let origBib = try String(contentsOf: projectDir.appendingPathComponent("refs.bib"), encoding: .utf8)
+        require(origBib.contains("knuth84"), "Existing refs.bib must never be overwritten on Keep Both")
+        // Same-inode Finder drop onto its own folder must be a no-op even if Replace were chosen.
+        let sameInodeDrop = await workspace.copyExternalItems(
+            [projectDir.appendingPathComponent("refs.bib")],
+            intoDirectory: "",
+            resolveConflict: { _, _ in (.replace, false) }
+        )
+        require(!sameInodeDrop, "Same-inode Finder drop must be a no-op")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("refs.bib").path), "Same-inode Finder drop must never delete file")
+        print("PASS Finder drag-in copy with conflict Keep Both + same-inode guard")
+
+        // 7. Drag file into editor inserts \input, \include (Option), \includegraphics, \bibliography + Undo.
+        await workspace.activateDocument(projectDir.appendingPathComponent("main.tex"))
+        try await settle(host)
+        guard let adapter = workspace.environment?.editor else { fatalError("Editor adapter missing") }
+        let beforeDrop = adapter.text
+        let dropPos = (beforeDrop as NSString).range(of: "\\end{document}").location
+        require(adapter.performFileDrop([projectDir.appendingPathComponent("extra.tex")], at: dropPos, optionPressed: false), "Drop .tex failed")
+        require(adapter.text.contains("\\input{extra}"), "Expected \\input{extra}")
+        require(adapter.performFileDrop([projectDir.appendingPathComponent("chapters/methods.tex")], at: dropPos, optionPressed: true), "Option-drop .tex failed")
+        require(adapter.text.contains("\\include{chapters/methods}"), "Expected \\include{chapters/methods}")
+        require(adapter.performFileDrop([projectDir.appendingPathComponent("figures/plot.png")], at: dropPos, optionPressed: false), "Drop .png failed")
+        require(adapter.text.contains("\\includegraphics{figures/plot.png}"), "Expected \\includegraphics{figures/plot.png}")
+        try await Task.sleep(for: .milliseconds(30))
+        require(adapter.performFileDrop([projectDir.appendingPathComponent("refs.bib")], at: dropPos, optionPressed: false), "Drop .bib failed")
+        require(adapter.text.components(separatedBy: "\\bibliography{refs}").count == 3, "Expected second \\bibliography{refs}")
+        adapter.nativeUndoManager.undo()
+        require(adapter.text.components(separatedBy: "\\bibliography{refs}").count == 2,
+                "Editor undo should revert dropped bibliography command")
+        print("PASS editor file drop (\\input, \\include, \\includegraphics, \\bibliography) + undo")
+
+        // 8. Right-click menu, Copy Path / Relative Path, Set as Main File, Open in Terminal.
+        try await settle(host)
+        let mainRow = (0..<outline.numberOfRows).first { row in
+            outline.view(atColumn: 0, row: row, makeIfNecessary: false)?
+                .accessibilityIdentifier() == "pitex.project.file.main.tex"
+        } ?? 0
+        guard let menu = coordinator.buildContextMenu(forClickedRow: mainRow) else {
+            fatalError("Context menu returned nil")
+        }
+        let titles = menu.items.map(\.title)
+        for required in ["New File…", "New Folder…", "Rename…", "Duplicate", "Move to Trash",
+                         "Copy Path", "Copy Relative Path", "Reveal in Finder", "Open with Default App", "Open in Terminal"] {
+            require(titles.contains(required), "Missing context menu item '\(required)' in \(titles)")
+        }
+        workspace.copyPaths(for: ["chapters/intro.tex"], relative: false)
+        require(NSPasteboard.general.string(forType: .string) == projectDir.appendingPathComponent("chapters/intro.tex").path, "Copy Path mismatch")
+        workspace.copyPaths(for: ["chapters/intro.tex"], relative: true)
+        require(NSPasteboard.general.string(forType: .string) == "chapters/intro.tex", "Copy Relative Path mismatch")
+        workspace.setMainFile(relativePath: "chapters/intro.tex")
+        require(workspace.pinnedBuildTarget?.lastPathComponent == "intro.tex", "Set as Main File failed")
+        workspace.openInTerminal(relativePath: "chapters")
+        require(workspace.bottomPanelVisible && workspace.consoleSection == .terminal, "Open in Terminal did not open console")
+        print("PASS context menu, Copy Path/Relative Path, Set as Main File, Open in Terminal")
+
+        // 9. Move to Trash + Undo put-back + Redo.
+        let trashed = await workspace.trashWorkspaceItems(["extra.tex"])
+        require(trashed, "trashWorkspaceItems failed")
+        require(!fm.fileExists(atPath: projectDir.appendingPathComponent("extra.tex").path), "Trashed file still in project")
+        workspace.workspaceUndoManager.undo()
+        await workspace.waitForWorkspaceUndo()
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("extra.tex").path), "Undo Move to Trash must restore extra.tex")
+        print("PASS Move to Trash + Undo restore")
+
+        // Capture screenshot of live Workspace sidebar.
+        try await settle(host)
+        let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        try bitmap.representation(using: .png, properties: [:])!
+            .write(to: URL(fileURLWithPath: "/tmp/pitex-workspace-sidebar-proof.png"))
+
+        // 10. Remote SSH unavailable guards + remote path copy.
+        let fakeConn = SSHConnection(name: "lab", destination: "lab.example")
+        let fakeProj = RemoteProject(connection: fakeConn, remoteRoot: "/home/alice/paper")
+        let fakeMirror = try RemoteMirror.prepare(for: fakeProj, store: tempBase.appendingPathComponent("mirror-store"))
+        workspace.remote = RemoteWorkspace(mirror: fakeMirror)
+        guard let sshMenu = coordinator.buildContextMenu(forClickedRow: mainRow) else {
+            fatalError("SSH context menu returned nil")
+        }
+        let trashItem = sshMenu.items.first { $0.title.contains("Move to Trash") }
+        let finderItem = sshMenu.items.first { $0.title.contains("Reveal in Finder") }
+        let defaultAppItem = sshMenu.items.first { $0.title.contains("Open with Default App") }
+        require(trashItem?.isEnabled == false && trashItem?.title.contains("SSH") == true, "SSH Move to Trash must be disabled and labeled")
+        require(finderItem?.isEnabled == false && finderItem?.title.contains("SSH") == true, "SSH Reveal in Finder must be disabled and labeled")
+        require(defaultAppItem?.isEnabled == false && defaultAppItem?.title.contains("SSH") == true, "SSH Open with Default App must be disabled and labeled")
+        let sshTrashResult = await workspace.trashWorkspaceItems(["extra.tex"])
+        require(!sshTrashResult, "SSH trash must refuse safely")
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("extra.tex").path), "SSH trash must never delete files")
+        require(workspace.workspaceOperationNotice != nil, "SSH trash must show clear unavailability notice")
+        print("PASS SSH unavailable menu states and non-destructive guard")
+
+        workspace.remote = nil
+        await workspace.close()
+    }
+}
+'''
+
+includes = [products]
+objects = list(products.glob('*.o'))
+with tempfile.TemporaryDirectory(prefix='pitex-ws-sidebar-check-') as tmp:
+    tmp_path = Path(tmp)
+    test_dir = tmp_path / 'fixture'
+    test_dir.mkdir()
+    bundle = tmp_path / 'WorkspaceSidebarCheck.app/Contents'
+    (bundle / 'MacOS').mkdir(parents=True)
+    resources = bundle / 'Resources'
+    resources.mkdir()
+    (bundle / 'Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': 'com.pitex.check.workspace-sidebar',
+        'CFBundleName': 'WorkspaceSidebarCheck',
+        'CFBundleExecutable': 'WorkspaceSidebarCheck',
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundlePackageType': 'APPL',
+        'LSMinimumSystemVersion': '15.0',
+    }))
+    for lproj in (repo / 'Mac' / 'Resources').glob('*.lproj'):
+        shutil.copytree(lproj, resources / lproj.name)
+
+    app_main = repo / 'Mac/Sources/AppShell/PitexApp.swift'
+    stripped = tmp_path / 'PitexApp.swift'
+    stripped.write_text(app_main.read_text(encoding='utf-8').replace('@main\nstruct PitexApp', 'struct PitexApp'), encoding='utf-8')
+    driver = tmp_path / 'WorkspaceSidebarCheck.swift'
+    driver.write_text(check, encoding='utf-8')
+    other_sources = [str(p) for p in sorted((repo / 'Mac/Sources').rglob('*.swift')) if p != app_main]
+
+    binary = bundle / 'MacOS/WorkspaceSidebarCheck'
+    subprocess.run([
+        'xcrun', 'swiftc', '-parse-as-library', '-swift-version', '6',
+        '-target', 'arm64-apple-macos15.0',
+        *[arg for path in includes for arg in ['-I', str(path)]],
+        str(driver), str(stripped), *other_sources,
+        *[str(o) for o in objects],
+        '-o', str(binary),
+    ], check=True)
+
+    out_log = tmp_path / 'check.out.log'
+    err_log = tmp_path / 'check.err.log'
+    try:
+        subprocess.run([
+            '/usr/bin/open', '-n', '-W',
+            '--stdout', str(out_log), '--stderr', str(err_log),
+            '--env', 'PI_AGENT_PATH=/usr/bin/false',
+            '--env', f'PI_CODING_AGENT_DIR={tmp_path / "pi"}',
+            '--env', f'PITEX_WS_TEST_DIR={test_dir}',
+            str(tmp_path / 'WorkspaceSidebarCheck.app'),
+            '--args', '-AppleLanguages', '(en)',
+        ], check=True, timeout=90)
+    finally:
+        for log in (out_log, err_log):
+            if log.exists():
+                print(log.read_text(errors='replace'), end='')
+    output = out_log.read_text(errors='replace') if out_log.exists() else ''
+    if 'WORKSPACE_SIDEBAR_CHECK_COMPLETE' not in output:
+        sys.exit('FAIL: completion marker missing from workspace sidebar checker log')

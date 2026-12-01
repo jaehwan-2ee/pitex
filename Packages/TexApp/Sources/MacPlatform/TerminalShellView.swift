@@ -13,6 +13,8 @@ import SwiftUI
 @MainActor
 public final class TerminalSession: ObservableObject {
     weak var view: LocalProcessTerminalView?
+    fileprivate var pendingCommands: [String] = []
+    fileprivate var pendingDirectory: URL?
 
     public init() {}
 
@@ -26,9 +28,31 @@ public final class TerminalSession: ObservableObject {
     }
 
     /// Sends a command line to the shell exactly as if the user typed it
-    /// and pressed Return.
+    /// and pressed Return. Queues until the shell attaches when hidden.
     public func send(_ command: String) {
-        view?.send(txt: command + "\r")
+        if let view, isRunning {
+            view.send(txt: command + "\r")
+        } else {
+            pendingCommands.append(command)
+        }
+    }
+
+    /// Moves the shell to `directory` (or starts it there once attached).
+    public func openDirectory(_ directory: URL) {
+        if let view, isRunning {
+            let escaped = directory.path.replacingOccurrences(of: "'", with: "'\\''")
+            view.send(txt: "cd -- '\(escaped)'\r")
+        } else {
+            pendingDirectory = directory
+        }
+    }
+
+    fileprivate func drainPending(into view: LocalProcessTerminalView) {
+        let queued = pendingCommands
+        pendingCommands.removeAll()
+        for command in queued {
+            view.send(txt: command + "\r")
+        }
     }
 }
 
@@ -96,6 +120,7 @@ public struct TerminalShellView: NSViewRepresentable {
         var session: TerminalSession?
         private weak var view: LocalProcessTerminalView?
         private var currentDirectory: String?
+        private var lastSyncedProjectDirectory: String?
         /// Guards the auto-respawn so a missing/broken shell binary does not
         /// loop forever; resets after a user-visible clean run.
         private var attemptedRespawn = false
@@ -106,7 +131,10 @@ public struct TerminalShellView: NSViewRepresentable {
         func attach(view: LocalProcessTerminalView, directory: URL?) {
             self.view = view
             session?.view = view
-            currentDirectory = directory?.path
+            lastSyncedProjectDirectory = directory?.path
+            let initialDirectory = session?.pendingDirectory ?? directory
+            session?.pendingDirectory = nil
+            currentDirectory = initialDirectory?.path
             var environment = ProcessInfo.processInfo.environment
             environment["TERM"] = "xterm-256color"
             environment["COLORTERM"] = "truecolor"
@@ -118,6 +146,7 @@ public struct TerminalShellView: NSViewRepresentable {
                 currentDirectory: currentDirectory
             )
             session?.isRunning = true
+            session?.drainPending(into: view)
         }
 
         func detach(from view: LocalProcessTerminalView) {
@@ -127,10 +156,13 @@ public struct TerminalShellView: NSViewRepresentable {
 
         /// When the project directory changes, move the running shell rather
         /// than respawning it (keeps scrollback, matches user expectation).
+        /// Compare against `lastSyncedProjectDirectory` so manual subfolder `cd`
+        /// from Open in Terminal is not yanked back to project root on SwiftUI updates.
         func syncDirectory(_ directory: URL?, in view: LocalProcessTerminalView) {
             guard session?.view === view else { attach(view: view, directory: directory); return }
             let path = directory?.path
-            guard path != currentDirectory else { return }
+            guard path != lastSyncedProjectDirectory else { return }
+            lastSyncedProjectDirectory = path
             currentDirectory = path
             guard let path else { return }
             let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
