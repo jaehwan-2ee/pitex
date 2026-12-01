@@ -387,6 +387,7 @@ impl EngineInner {
             controller,
             webview: webview.clone(),
         });
+        self.last_sync.set(None);
         self.sync();
         Self::navigate(&webview);
     }
@@ -531,6 +532,9 @@ impl EngineInner {
         let bounds = if visible { self.client_bounds() } else { None };
         let state = (visible, bounds.map(|r| (r.left, r.top, r.right, r.bottom)));
         if self.last_sync.get() == Some(state) {
+            if visible {
+                let _ = unsafe { live.controller.NotifyParentWindowPositionChanged() };
+            }
             return;
         }
         self.last_sync.set(Some(state));
@@ -546,9 +550,11 @@ impl EngineInner {
     }
 
     fn hide(&self) {
-        self.last_sync.set(Some((false, None)));
         if let Some(live) = self.live.borrow().as_ref() {
+            self.last_sync.set(Some((false, None)));
             let _ = unsafe { live.controller.SetIsVisible(false) };
+        } else {
+            self.last_sync.set(None);
         }
     }
 

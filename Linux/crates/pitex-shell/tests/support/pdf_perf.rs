@@ -3,6 +3,7 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 fn rss_kb() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
@@ -162,6 +163,7 @@ fn pdf_preview_idle_stops_frame_clock_and_scrolling_bounds_memory() {
     }
     drain();
     let spans = state.borrow().pdf_spans().unwrap();
+    #[cfg(target_os = "linux")]
     let rss_before = rss_kb();
     for p in (0..40).step_by(2) {
         UI.with(|ui| {
@@ -171,8 +173,6 @@ fn pdf_preview_idle_stops_frame_clock_and_scrolling_bounds_memory() {
         });
         wait_for_page(&state, &rx, p);
     }
-    let rss_after = rss_kb();
-    let delta_mb = (rss_after.saturating_sub(rss_before)) as f64 / 1024.0;
     let pinned = UI.with(|ui| {
         ui.pdf_page_pictures
             .borrow()
@@ -180,9 +180,39 @@ fn pdf_preview_idle_stops_frame_clock_and_scrolling_bounds_memory() {
             .filter(|p| p.paintable().is_some())
             .count()
     });
-    println!("pdf scroll 40 pages @ 2.5x: rss_delta={delta_mb:.1} MB pinned_paintables={pinned}/120");
+    #[cfg(target_os = "linux")]
+    {
+        let rss_after = rss_kb();
+        let delta_mb = (rss_after.saturating_sub(rss_before)) as f64 / 1024.0;
+        println!("pdf scroll 40 pages @ 2.5x: rss_delta={delta_mb:.1} MB pinned_paintables={pinned}/120");
+        assert!(delta_mb < 160.0, "PDF RSS grew {delta_mb:.1} MB while scrolling 40 pages");
+    }
     assert!(pinned <= 12, "too many PDF page textures kept pinned off-screen: {pinned}/120");
-    assert!(delta_mb < 160.0, "PDF RSS grew {delta_mb:.1} MB while scrolling 40 pages");
+
+    // 4b. Burst scroll: rapid scroll without waiting must drop stale in-flight
+    // renders rather than pinning off-screen pages when they finish.
+    for p in (40..80).step_by(2) {
+        UI.with(|ui| {
+            if let Some(scroll) = ui.pdf_scroll.borrow().as_ref() {
+                scroll.vadjustment().set_value(spans[p].y);
+            }
+        });
+    }
+    wait_for_page(&state, &rx, 78);
+    pump(Duration::from_millis(250));
+    while let Ok(msg) = rx.try_recv() {
+        state.borrow_mut().dispatch(msg);
+    }
+    drain();
+    let burst_pinned = UI.with(|ui| {
+        ui.pdf_page_pictures
+            .borrow()
+            .iter()
+            .filter(|p| p.paintable().is_some())
+            .count()
+    });
+    println!("pdf burst scroll 40..80 @ 2.5x: pinned_paintables={burst_pinned}/120");
+    assert!(burst_pinned <= 12, "rapid burst scroll pinned stale off-screen textures: {burst_pinned}/120");
 
     // 5. Scroll-back parity: jumping back to an evicted page re-renders it.
     state.borrow_mut().scroll_pdf_to_page(0);

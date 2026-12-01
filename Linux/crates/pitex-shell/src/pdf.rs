@@ -184,6 +184,7 @@ impl PdfDocument {
             return None;
         };
         let mut pixels = vec![0u8; total];
+        assert_eq!(pixels.as_ptr() as usize % 4, 0, "cairo ARGB32 requires 4-byte alignment");
         let surface = unsafe {
             cairo_image_surface_create_for_data(
                 pixels.as_mut_ptr(),

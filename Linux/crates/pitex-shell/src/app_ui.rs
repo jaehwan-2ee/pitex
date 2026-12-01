@@ -421,6 +421,7 @@ pub struct AppState {
     pdf_layout_hash: Cell<u64>,
     /// Scroll offset applied once the column's adjustment knows its new upper.
     pdf_scroll_anchor: Cell<Option<f64>>,
+    pdf_scroll_anchor_retries: Cell<u8>,
     pub pdf_page: usize,
     pub pdf_scale: f64,
     /// `pi` config dir monitor — restarts the agent when auth/models/
@@ -594,6 +595,7 @@ impl AppState {
             pdf_layout_pages: Cell::new(0),
             pdf_layout_hash: Cell::new(0),
             pdf_scroll_anchor: Cell::new(None),
+            pdf_scroll_anchor_retries: Cell::new(0),
             pdf_page: 0,
             pdf_scale: 1.5,
             agent_config_monitor: None,
@@ -2694,6 +2696,11 @@ impl AppState {
         self.set_pdf_drag_cursor(false);
     }
 
+    fn set_pdf_scroll_anchor(&self, y: Option<f64>) {
+        self.pdf_scroll_anchor.set(y);
+        self.pdf_scroll_anchor_retries.set(0);
+    }
+
     /// Scroll offset the column should adopt once its allocation matches the
     /// page size requests. Until then the adjustment upper is still the viewport.
     pub fn apply_pdf_scroll_anchor(&mut self) {
@@ -2707,8 +2714,12 @@ impl AppState {
                 pictures.iter().map(|p| p.size_request().1.max(0)).sum::<i32>() + gaps
             };
             if requested > 0 && pages.height() + 4 < requested {
-                scroll.queue_draw();
-                return false;
+                let retries = self.pdf_scroll_anchor_retries.get();
+                if retries < 16 {
+                    self.pdf_scroll_anchor_retries.set(retries + 1);
+                    scroll.queue_draw();
+                    return false;
+                }
             }
             let adj = scroll.vadjustment();
             let max = (adj.upper() - adj.page_size()).max(adj.lower());
@@ -2717,6 +2728,7 @@ impl AppState {
         });
         if applied {
             self.pdf_scroll_anchor.set(None);
+            self.pdf_scroll_anchor_retries.set(0);
             self.on_pdf_scrolled();
         }
     }
@@ -2761,7 +2773,7 @@ impl AppState {
                     self.retarget_pdf_scroll(&old, &spans);
                 }
             } else if count_changed && self.pdf_layout_pages.get() != 0 {
-                self.pdf_scroll_anchor.set(Some(spans[self.pdf_page].y));
+                self.set_pdf_scroll_anchor(Some(spans[self.pdf_page].y));
             }
             self.invalidate_pdf_page_rasters();
             if scale_changed {
@@ -2783,7 +2795,7 @@ impl AppState {
         self.render_pdf_page();
         if let Some(spans) = self.pdf_spans() {
             if let Some(span) = spans.get(page) {
-                self.pdf_scroll_anchor.set(Some(span.y));
+                self.set_pdf_scroll_anchor(Some(span.y));
             }
         }
         self.apply_pdf_scroll_anchor();
@@ -2866,7 +2878,7 @@ impl AppState {
         } else {
             0.0
         };
-        self.pdf_scroll_anchor.set(Some(new[page].y + rel * new[page].height));
+        self.set_pdf_scroll_anchor(Some(new[page].y + rel * new[page].height));
     }
 
     fn ensure_pdf_page_widgets(&mut self, count: usize) -> bool {
@@ -2993,22 +3005,26 @@ impl AppState {
                 false
             }
         });
+        let mut keys = self.pdf_page_keys.borrow_mut();
+        let mut shown = self.pdf_page_shown.borrow_mut();
+        // Also cancel in-flight render keys outside the keep window so late
+        // `PdfRendered` messages from a rapid scroll burst are dropped.
+        for (page, key) in keys.iter_mut().enumerate() {
+            if *key != 0 && !keep(page) {
+                *key = 0;
+                if page < shown.len() {
+                    shown[page] = 0;
+                }
+            }
+        }
         if evicted.is_empty() {
             return;
         }
-        let mut keys = self.pdf_page_keys.borrow_mut();
-        let mut shown = self.pdf_page_shown.borrow_mut();
         UI.with(|ui| {
             let pictures = ui.pdf_page_pictures.borrow();
             for page in evicted {
                 if let Some(picture) = pictures.get(page) {
                     picture.set_paintable(None::<&gdk::Paintable>);
-                }
-                if page < keys.len() {
-                    keys[page] = 0;
-                }
-                if page < shown.len() {
-                    shown[page] = 0;
                 }
             }
         });
@@ -3057,7 +3073,7 @@ impl AppState {
         self.pdf_layout_scale_bits.set(0);
         self.pdf_layout_pages.set(0);
         self.pdf_layout_hash.set(0);
-        self.pdf_scroll_anchor.set(None);
+        self.set_pdf_scroll_anchor(None);
         self.invalidate_pdf_page_rasters();
     }
 
@@ -3089,7 +3105,7 @@ impl AppState {
         if viewport > 16.0 && top >= view + 8.0 && bottom <= view + viewport - 8.0 {
             return;
         }
-        self.pdf_scroll_anchor.set(Some((top - 32.0).max(span.y)));
+        self.set_pdf_scroll_anchor(Some((top - 32.0).max(span.y)));
         self.apply_pdf_scroll_anchor();
     }
 

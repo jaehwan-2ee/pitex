@@ -675,6 +675,7 @@ impl Inner {
         };
         let state = (parent, rect.left, rect.top, rect.right, rect.bottom);
         if self.last_sync.get() == Some(state) {
+            let _ = unsafe { live.controller.NotifyParentWindowPositionChanged() };
             return;
         }
         unsafe {
