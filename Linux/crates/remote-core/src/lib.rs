@@ -1712,6 +1712,8 @@ pub mod remote_scripts {
     /// is absent); 1 = a symlink, non-directory or unsearchable directory
     /// is in the way — nothing about PATH can be concluded or written.
     const ANCESTRY: &str = r#"a() { q=.; z=$1; while :; do case $z in */*) q=$q/${z%%/*}; z=${z#*/} ;; *) return 0 ;; esac; if [ -L "$q" ]; then return 1; elif [ -d "$q" ]; then [ -x "$q" ] || return 1; elif [ -e "$q" ]; then return 1; else return 2; fi; done; }"#;
+    pub(super) const ANCESTRY_FN: &str = ANCESTRY;
+    pub(super) const TRASH_TARGET_FN: &str = r#"trash_one() { if command -v gio >/dev/null 2>&1; then gio trash -- "$1"; elif command -v trash-put >/dev/null 2>&1; then trash-put -- "$1"; elif [ "$(uname -s 2>/dev/null)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then osascript -e 'on run argv' -e 'tell application "Finder" to delete POSIX file (item 1 of argv)' -e 'end run' -- "$(pwd)/$1" >/dev/null; else return 127; fi; }"#;
 
     /// Creates build output directories (the live `.pitex-live` tree) on
     /// the device: `$1` is the remote root, the rest are relative
@@ -2645,6 +2647,352 @@ impl RemoteSync {
             self.remote_root().trim_end_matches('/'),
             relative
         ))
+    }
+
+    /// Creates an empty file on the device (refusing to overwrite an existing
+    /// entry) and mirrors it locally with an updated manifest entry.
+    pub fn create_file(&self, path: &str) -> Result<(), SshError> {
+        self.validate_workspace_path(path)?;
+        let mut inner = lock(&self.inner);
+        let script = format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
+             a \"$p\" || [ $? = 2 ] || exit 11; \
+             [ -e \"$p\" ] || [ -L \"$p\" ] && exit 17; \
+             case $p in */*) mkdir -p -- \"${{p%/*}}\" || exit 12 ;; esac; \
+             (set -C; : > \"$p\") 2>/dev/null || exit 17",
+            ancestry = remote_scripts::ANCESTRY_FN
+        );
+        let result = self.client.run(
+            &script,
+            &[self.remote_root().to_string(), path.to_string()],
+            None,
+            None,
+        )?;
+        self.check_workspace_status(&result, path, "create")?;
+        let hash = sha256_hex(b"");
+        self.commit_locally(&mut inner, |sync, inner| {
+            let local = sync.contained_url(path, true).ok_or_else(|| SshError::Remote {
+                status: -1,
+                message: format!("{path} is not a valid mirror path."),
+            })?;
+            if let Some(parent) = local.parent() {
+                std::fs::create_dir_all(parent).map_err(remote_io)?;
+            }
+            std::fs::write(&local, b"").map_err(remote_io)?;
+            sync.drop_local_cache(path);
+            inner.manifest.insert(path.to_string(), hash.clone());
+            inner.conflicts.remove(path);
+            sync.save_manifest(inner)
+        })
+    }
+
+    /// Creates a directory on the device (refusing to overwrite an existing
+    /// entry) and mirrors it locally.
+    pub fn create_directory(&self, path: &str) -> Result<(), SshError> {
+        self.validate_workspace_path(path)?;
+        let mut inner = lock(&self.inner);
+        let script = format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; p=$2; \
+             a \"$p\" || [ $? = 2 ] || exit 11; \
+             [ -e \"$p\" ] || [ -L \"$p\" ] && exit 17; \
+             mkdir -p -- \"$p\" || exit 12",
+            ancestry = remote_scripts::ANCESTRY_FN
+        );
+        let result = self.client.run(
+            &script,
+            &[self.remote_root().to_string(), path.to_string()],
+            None,
+            None,
+        )?;
+        self.check_workspace_status(&result, path, "create folder")?;
+        self.commit_locally(&mut inner, |sync, _inner| {
+            let local = sync.contained_url(path, true).ok_or_else(|| SshError::Remote {
+                status: -1,
+                message: format!("{path} is not a valid mirror path."),
+            })?;
+            std::fs::create_dir_all(&local).map_err(remote_io)
+        })
+    }
+
+    /// Moves or renames a file or directory on the device and updates the local
+    /// mirror and manifest keys. When `replace` is true and the destination
+    /// exists, the existing remote entry is moved to remote Trash first (never
+    /// permanently deleted).
+    pub fn move_entry(&self, from: &str, to: &str, replace: bool) -> Result<(), SshError> {
+        self.validate_workspace_path(from)?;
+        self.validate_workspace_path(to)?;
+        if from == to || is_descendant_rel(to, from) {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!("Cannot move {from} into {to}."),
+            });
+        }
+        let mut inner = lock(&self.inner);
+        let trash_cmd = remote_scripts::TRASH_TARGET_FN;
+        let script = if replace {
+            format!(
+                "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; f=$2; t=$3; \
+                 a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
+                 a \"$t\" || [ $? = 2 ] || exit 11; \
+                 if [ -e \"$t\" ] || [ -L \"$t\" ]; then trash_one \"$t\" || exit $?; fi; \
+                 case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
+                 mv -- \"$f\" \"$t\" || exit 13",
+                ancestry = remote_scripts::ANCESTRY_FN
+            )
+        } else {
+            format!(
+                "cd -- \"$1\" || exit 3; {ancestry}; f=$2; t=$3; \
+                 a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
+                 a \"$t\" || [ $? = 2 ] || exit 11; \
+                 [ -e \"$t\" ] || [ -L \"$t\" ] && exit 17; \
+                 case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
+                 mv -- \"$f\" \"$t\" || exit 13",
+                ancestry = remote_scripts::ANCESTRY_FN
+            )
+        };
+        let result = self.client.run(
+            &script,
+            &[self.remote_root().to_string(), from.to_string(), to.to_string()],
+            None,
+            None,
+        )?;
+        self.check_workspace_status(&result, to, "move")?;
+        self.commit_locally(&mut inner, |sync, inner| {
+            let local_from = sync.contained_url(from, false);
+            let local_to = sync.contained_url(to, true).ok_or_else(|| SshError::Remote {
+                status: -1,
+                message: format!("{to} is not a valid mirror path."),
+            })?;
+            if let Some(parent) = local_to.parent() {
+                std::fs::create_dir_all(parent).map_err(remote_io)?;
+            }
+            if replace && item_exists(&local_to) {
+                #[cfg(windows)]
+                let case_only = from.eq_ignore_ascii_case(to);
+                #[cfg(not(windows))]
+                let case_only = false;
+                if !case_only {
+                    remove_mirror_entry(&local_to)?;
+                }
+            }
+            if let Some(local_from) = local_from {
+                if item_exists(&local_from) {
+                    std::fs::rename(&local_from, &local_to).map_err(remote_io)?;
+                }
+            }
+            if replace {
+                remove_prefix_from_map(&mut inner.manifest, to);
+                remove_prefix_from_set(&mut inner.conflicts, to);
+                remove_prefix_from_map(&mut inner.remote_stats, to);
+                remove_prefix_from_map(&mut lock(&sync.local_cache), to);
+            }
+            remap_manifest_prefix(&mut inner.manifest, from, to);
+            remap_set_prefix(&mut inner.conflicts, from, to);
+            remap_map_prefix(&mut inner.remote_stats, from, to);
+            remap_map_prefix(&mut lock(&sync.local_cache), from, to);
+            sync.save_manifest(inner)
+        })
+    }
+
+    /// Duplicates a file or directory on the device (never overwriting an
+    /// existing destination) and mirrors the copy locally.
+    pub fn duplicate_entry(&self, from: &str, to: &str) -> Result<(), SshError> {
+        self.validate_workspace_path(from)?;
+        self.validate_workspace_path(to)?;
+        if from == to || is_descendant_rel(to, from) {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!("Cannot duplicate {from} into {to}."),
+            });
+        }
+        let mut inner = lock(&self.inner);
+        let script = format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; f=$2; t=$3; \
+             a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
+             a \"$t\" || [ $? = 2 ] || exit 11; \
+             [ -e \"$t\" ] || [ -L \"$t\" ] && exit 17; \
+             case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
+             cp -Rp -- \"$f\" \"$t\" || exit 13",
+            ancestry = remote_scripts::ANCESTRY_FN
+        );
+        let result = self.client.run(
+            &script,
+            &[self.remote_root().to_string(), from.to_string(), to.to_string()],
+            None,
+            None,
+        )?;
+        self.check_workspace_status(&result, to, "duplicate")?;
+        self.commit_locally(&mut inner, |sync, inner| {
+            let local_from = sync.contained_url(from, false);
+            let local_to = sync.contained_url(to, true).ok_or_else(|| SshError::Remote {
+                status: -1,
+                message: format!("{to} is not a valid mirror path."),
+            })?;
+            if let Some(parent) = local_to.parent() {
+                std::fs::create_dir_all(parent).map_err(remote_io)?;
+            }
+            if let Some(local_from) = local_from {
+                if item_exists(&local_from) {
+                    copy_mirror_recursive(&local_from, &local_to)?;
+                }
+            }
+            copy_manifest_prefix(&mut inner.manifest, from, to);
+            sync.save_manifest(inner)
+        })
+    }
+
+    /// Moves a file or directory on the device to the device's Trash (via
+    /// `gio trash`, `trash-put`, or macOS Finder). Never permanently deletes:
+    /// if the remote host has no Trash tool, returns an explicit error and
+    /// leaves both remote and local copies intact.
+    pub fn trash_entry(&self, path: &str) -> Result<(), SshError> {
+        self.validate_workspace_path(path)?;
+        let mut inner = lock(&self.inner);
+        let script = format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; p=$2; \
+             a \"$p\" || exit 11; [ -e \"$p\" ] || [ -L \"$p\" ] || exit 14; \
+             trash_one \"$p\"",
+            ancestry = remote_scripts::ANCESTRY_FN,
+            trash_cmd = remote_scripts::TRASH_TARGET_FN,
+        );
+        let result = self.client.run(
+            &script,
+            &[self.remote_root().to_string(), path.to_string()],
+            None,
+            None,
+        )?;
+        self.check_workspace_status(&result, path, "move to Trash")?;
+        self.commit_locally(&mut inner, |sync, inner| {
+            if let Some(local) = sync.contained_url(path, false) {
+                if item_exists(&local) {
+                    remove_mirror_entry(&local)?;
+                }
+            }
+            remove_prefix_from_map(&mut inner.manifest, path);
+            remove_prefix_from_set(&mut inner.conflicts, path);
+            remove_prefix_from_map(&mut inner.remote_stats, path);
+            remove_prefix_from_map(&mut lock(&sync.local_cache), path);
+            sync.save_manifest(inner)
+        })
+    }
+
+    /// Interactive `ssh` command line opening a login shell in `relative_dir`
+    /// under `remote_root` (or `remote_root` itself when `None`), quoted for
+    /// the local terminal shell dialect.
+    pub fn interactive_shell_command(
+        &self,
+        relative_dir: Option<&str>,
+        shell: LocalShell,
+    ) -> Result<String, SshError> {
+        let target = match relative_dir.filter(|d| !d.is_empty()) {
+            Some(rel) => {
+                self.validate_workspace_path(rel)?;
+                format!("{}/{}", self.remote_root().trim_end_matches('/'), rel)
+            }
+            None => self.remote_root().to_string(),
+        };
+        if target.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(SshError::Remote {
+                status: -1,
+                message: "Remote directory contains control characters.".into(),
+            });
+        }
+        let conn = &self.mirror.project.connection;
+        let mut argv: Vec<String> = vec!["ssh".into(), "-t".into()];
+        if let Some(port) = conn.port {
+            argv.push("-p".into());
+            argv.push(port.to_string());
+        }
+        if let Some(key) = &conn.identity_file {
+            if !key.is_empty() {
+                let expanded = expand_tilde(key);
+                if expanded.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+                    return Err(SshError::Remote {
+                        status: -1,
+                        message: "SSH identity file path contains control characters.".into(),
+                    });
+                }
+                argv.push("-i".into());
+                argv.push(expanded);
+                argv.push("-o".into());
+                argv.push("IdentitiesOnly=yes".into());
+            }
+        }
+        let target_host = match &conn.user {
+            Some(u) if !u.is_empty() => format!("{u}@{}", conn.destination),
+            _ => conn.destination.clone(),
+        };
+        if target_host.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(SshError::Remote {
+                status: -1,
+                message: "SSH destination contains control characters.".into(),
+            });
+        }
+        argv.push("--".into());
+        argv.push(target_host);
+        let remote_cmd = format!(
+            "/bin/sh -c 'cd -- \"$1\" && exec \"${{SHELL:-/bin/sh}}\" -l' sh {}",
+            SshClient::quote(&target)
+        );
+        argv.push(remote_cmd);
+        format_local_shell_command(&argv, shell)
+    }
+
+    fn validate_workspace_path(&self, path: &str) -> Result<(), SshError> {
+        if !RemoteSyncRules::is_safe_relative_path(path)
+            || RemoteSyncRules::is_excluded_path(path)
+        {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!("{path} is not a valid project path."),
+            });
+        }
+        #[cfg(windows)]
+        if !RemoteSyncRules::is_supported_local_path(path) {
+            return Err(SshError::Remote {
+                status: -1,
+                message: format!("{path} is not a valid filename on Windows."),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_workspace_status(
+        &self,
+        result: &SshCommandResult,
+        path: &str,
+        action: &str,
+    ) -> Result<(), SshError> {
+        match result.status {
+            0 => Ok(()),
+            14 => Err(SshError::Remote {
+                status: 14,
+                message: format!("{path} was not found on {}.", self.device_name()),
+            }),
+            17 => Err(SshError::Remote {
+                status: 17,
+                message: format!("{path} already exists on {}.", self.device_name()),
+            }),
+            127 => Err(SshError::Remote {
+                status: 127,
+                message: format!(
+                    "Move to Trash is unavailable on {} (install gio or trash-cli on the remote host).",
+                    self.device_name()
+                ),
+            }),
+            status => {
+                let stderr = result.stderr_text();
+                let detail = stderr.trim();
+                Err(SshError::Remote {
+                    status,
+                    message: if detail.is_empty() {
+                        format!("Could not {action} {path} on {}.", self.device_name())
+                    } else {
+                        detail.to_string()
+                    },
+                })
+            }
+        }
     }
 
     // ── Transfers ──
@@ -3792,6 +4140,149 @@ mod windows_tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalShell {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<String, SshError> {
+    match shell {
+        LocalShell::Posix => Ok(argv
+            .iter()
+            .enumerate()
+            .map(|(i, a)| if i == 0 { a.clone() } else { SshClient::quote(a) })
+            .collect::<Vec<_>>()
+            .join(" ")),
+        LocalShell::PowerShell => {
+            let mut parts = Vec::with_capacity(argv.len());
+            for (i, a) in argv.iter().enumerate() {
+                if i == 0 {
+                    parts.push(a.clone());
+                } else {
+                    parts.push(format!("'{}'", a.replace('\'', "''")));
+                }
+            }
+            Ok(parts.join(" "))
+        }
+        LocalShell::Cmd => {
+            let mut parts = Vec::with_capacity(argv.len());
+            for (i, a) in argv.iter().enumerate() {
+                if i == 0 {
+                    parts.push(a.clone());
+                } else {
+                    if a.contains('%') {
+                        return Err(SshError::Remote {
+                            status: -1,
+                            message: "cmd.exe cannot safely quote '%' in SSH terminal commands; switch the terminal shell to PowerShell.".into(),
+                        });
+                    }
+                    let escaped = a.replace('"', "\\\"");
+                    parts.push(format!("\"{escaped}\""));
+                }
+            }
+            Ok(parts.join(" "))
+        }
+    }
+}
+
+fn is_descendant_rel(candidate: &str, ancestor: &str) -> bool {
+    candidate
+        .strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn remap_path_prefix(key: &str, from: &str, to: &str) -> Option<String> {
+    if key == from {
+        Some(to.to_string())
+    } else {
+        key.strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| format!("{to}/{rest}"))
+    }
+}
+
+fn remap_manifest_prefix(map: &mut HashMap<String, String>, from: &str, to: &str) {
+    remap_map_prefix(map, from, to);
+}
+
+fn remap_map_prefix<V>(map: &mut HashMap<String, V>, from: &str, to: &str) {
+    let keys: Vec<String> = map
+        .keys()
+        .filter(|k| *k == from || is_descendant_rel(k, from))
+        .cloned()
+        .collect();
+    for key in keys {
+        if let Some(value) = map.remove(&key) {
+            if let Some(next) = remap_path_prefix(&key, from, to) {
+                map.insert(next, value);
+            }
+        }
+    }
+}
+
+fn copy_manifest_prefix(map: &mut HashMap<String, String>, from: &str, to: &str) {
+    let entries: Vec<(String, String)> = map
+        .iter()
+        .filter_map(|(k, v)| remap_path_prefix(k, from, to).map(|next| (next, v.clone())))
+        .collect();
+    for (k, v) in entries {
+        map.insert(k, v);
+    }
+}
+
+fn remap_set_prefix(set: &mut BTreeSet<String>, from: &str, to: &str) {
+    let keys: Vec<String> = set
+        .iter()
+        .filter(|k| *k == from || is_descendant_rel(k, from))
+        .cloned()
+        .collect();
+    for key in keys {
+        set.remove(&key);
+        if let Some(next) = remap_path_prefix(&key, from, to) {
+            set.insert(next);
+        }
+    }
+}
+
+fn remove_prefix_from_map<V>(map: &mut HashMap<String, V>, prefix: &str) {
+    map.retain(|k, _| k != prefix && !is_descendant_rel(k, prefix));
+}
+
+fn remove_prefix_from_set(set: &mut BTreeSet<String>, prefix: &str) {
+    set.retain(|k| k != prefix && !is_descendant_rel(k, prefix));
+}
+
+fn remove_mirror_entry(path: &Path) -> Result<(), SshError> {
+    let meta = std::fs::symlink_metadata(path).map_err(remote_io)?;
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(path).map_err(remote_io)
+    } else {
+        std::fs::remove_file(path).map_err(remote_io)
+    }
+}
+
+fn copy_mirror_recursive(from: &Path, to: &Path) -> Result<(), SshError> {
+    let meta = std::fs::symlink_metadata(from).map_err(remote_io)?;
+    if meta.file_type().is_dir() {
+        std::fs::create_dir_all(to).map_err(remote_io)?;
+        for entry in std::fs::read_dir(from).map_err(remote_io)? {
+            let entry = entry.map_err(remote_io)?;
+            copy_mirror_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.file_type().is_file() {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(remote_io)?;
+        }
+        std::fs::copy(from, to).map_err(remote_io)?;
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
 // ─── Remote git helpers ──────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -3871,5 +4362,140 @@ mod git_tests {
         assert_eq!(normalize_git_device_path("/a/.."), "/");
         assert_eq!(normalize_git_device_path("/"), "/");
         assert_eq!(normalize_git_device_path("/srv/repo/"), "/srv/repo");
+    }
+
+    #[test]
+    fn interactive_shell_command_quotes_per_local_shell_and_rejects_control_chars() {
+        let conn = SshConnection::new(
+            "lab",
+            "gpu.example.edu",
+            Some("alice".into()),
+            Some(2222),
+            Some("~/.ssh/id_ed25519".into()),
+        );
+        let mirror = RemoteMirror {
+            project: RemoteProject::new(conn, "/srv/my paper"),
+            directory: PathBuf::from("/tmp/m"),
+        };
+        let client = SshClient::new(mirror.project.connection.clone());
+        let sync = RemoteSync::new(mirror, client, None);
+
+        let posix = sync
+            .interactive_shell_command(Some("chapters/sec 1"), LocalShell::Posix)
+            .unwrap();
+        assert!(posix.contains("'-p' '2222'"));
+        assert!(posix.contains("'IdentitiesOnly=yes'"));
+        assert!(posix.contains("'--' 'alice@gpu.example.edu'"));
+        assert!(posix.contains("/bin/sh -c"));
+        assert!(posix.contains("/srv/my paper/chapters/sec 1"));
+
+        let cmd = sync
+            .interactive_shell_command(Some("chapters/sec 1"), LocalShell::Cmd)
+            .unwrap();
+        assert!(cmd.contains("\"--\" \"alice@gpu.example.edu\""));
+        assert!(cmd.contains("/bin/sh -c"));
+
+        let pwsh = sync
+            .interactive_shell_command(Some("chapters/sec 1"), LocalShell::PowerShell)
+            .unwrap();
+        assert!(pwsh.contains("'--' 'alice@gpu.example.edu'"));
+        assert!(pwsh.contains("''"));
+
+        assert!(sync
+            .interactive_shell_command(Some("bad\ninject"), LocalShell::Posix)
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_workspace_ops_create_move_duplicate_and_trash_without_permanent_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "pitex-remote-ws-ops-{}-{nonce}",
+            std::process::id()
+        ));
+        let remote_root = base.join("remote");
+        let store = base.join("store");
+        let trash_dir = base.join("xdg-data");
+        std::fs::create_dir_all(&remote_root).unwrap();
+        std::fs::create_dir_all(&trash_dir).unwrap();
+
+        let fake_ssh = base.join("fake-ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                SshClient::quote(base.to_str().unwrap()),
+                SshClient::quote(trash_dir.to_str().unwrap())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let conn = SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(conn.clone(), remote_root.to_str().unwrap()),
+            &store,
+        )
+        .unwrap();
+        let mut client = SshClient::new(conn);
+        client.ssh_executable = fake_ssh.clone();
+        client.control_directory = None;
+        let sync = RemoteSync::new(mirror.clone(), client, None);
+
+        sync.create_directory("chapters").unwrap();
+        assert!(remote_root.join("chapters").is_dir());
+        assert!(mirror.root().join("chapters").is_dir());
+        assert!(sync.create_directory("chapters").is_err(), "must not overwrite existing dir");
+
+        sync.create_file("chapters/intro.tex").unwrap();
+        assert!(remote_root.join("chapters/intro.tex").is_file());
+        assert!(mirror.root().join("chapters/intro.tex").is_file());
+        assert!(sync.create_file("chapters/intro.tex").is_err(), "must not overwrite existing file");
+
+        std::fs::write(remote_root.join("chapters/intro.tex"), "hello").unwrap();
+        std::fs::write(mirror.root().join("chapters/intro.tex"), "hello").unwrap();
+
+        sync.duplicate_entry("chapters/intro.tex", "chapters/intro copy.tex").unwrap();
+        assert_eq!(std::fs::read_to_string(remote_root.join("chapters/intro copy.tex")).unwrap(), "hello");
+        assert_eq!(std::fs::read_to_string(mirror.root().join("chapters/intro copy.tex")).unwrap(), "hello");
+
+        sync.move_entry("chapters/intro copy.tex", "chapters/background.tex", false).unwrap();
+        assert!(!remote_root.join("chapters/intro copy.tex").exists());
+        assert!(remote_root.join("chapters/background.tex").is_file());
+        assert!(!mirror.root().join("chapters/intro copy.tex").exists());
+        assert!(mirror.root().join("chapters/background.tex").is_file());
+
+        // Refuses moving into an existing file unless replace is explicitly requested.
+        assert!(sync.move_entry("chapters/background.tex", "chapters/intro.tex", false).is_err());
+        assert!(remote_root.join("chapters/background.tex").is_file());
+
+        // Trash moves to XDG Trash, never rm.
+        sync.trash_entry("chapters/background.tex").unwrap();
+        assert!(!remote_root.join("chapters/background.tex").exists());
+        assert!(!mirror.root().join("chapters/background.tex").exists());
+        assert!(trash_dir.join("Trash/files").is_dir());
+
+        // Without gio/trash-put on PATH, trash_entry fails clearly and leaves the file intact.
+        let fake_ssh_no_trash = base.join("fake-ssh-notrash");
+        std::fs::write(
+            &fake_ssh_no_trash,
+            "#!/bin/sh\nexport PATH=/nonexistent\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ssh_no_trash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut client2 = SshClient::new(SshConnection::new("lab", "unused.test", None, None, None));
+        client2.ssh_executable = fake_ssh_no_trash;
+        client2.control_directory = None;
+        let sync2 = RemoteSync::new(mirror, client2, None);
+        let err = sync2.trash_entry("chapters/intro.tex").unwrap_err();
+        assert!(err.to_string().contains("Move to Trash is unavailable"), "{err}");
+        assert!(remote_root.join("chapters/intro.tex").is_file(), "file must never be permanently deleted");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -343,6 +343,42 @@ impl app_ports::WorkspaceOpening for LinuxWorkspaceOpener {
             }
         }
     }
+    fn trash_items(&self, urls: &[PathBuf]) -> Result<(), PlatformPortError> {
+        if urls.is_empty() {
+            return Err(PlatformPortError::InvalidCapability);
+        }
+        for url in urls {
+            if std::fs::symlink_metadata(url).is_err() {
+                return Err(PlatformPortError::AccessDenied(url.clone()));
+            }
+        }
+        let mut command = std::process::Command::new("gio");
+        command
+            .arg("trash")
+            .arg("--")
+            .args(urls)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        let output = command.output().map_err(|error| {
+            PlatformPortError::ProcessLaunchFailed {
+                executable: PathBuf::from("gio"),
+                reason: error.to_string(),
+            }
+        })?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let reason = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(PlatformPortError::ProcessLaunchFailed {
+                executable: PathBuf::from("gio"),
+                reason: if reason.is_empty() {
+                    "gio trash could not move the selected items to Trash.".to_string()
+                } else {
+                    reason
+                },
+            })
+        }
+    }
 }
 
 // ─── Default-editor registration ───────────────────────────────────────────
@@ -580,5 +616,66 @@ impl LinuxEnvironment {
                 category: "application".to_string(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use app_ports::WorkspaceOpening;
+
+    #[test]
+    fn trash_items_rejects_empty_and_missing_paths() {
+        let opener = LinuxWorkspaceOpener;
+        assert_eq!(opener.trash_items(&[]), Err(PlatformPortError::InvalidCapability));
+        let missing = std::env::temp_dir().join(format!("pitex-missing-trash-{}", Uuid::new_v4()));
+        assert_eq!(
+            opener.trash_items(std::slice::from_ref(&missing)),
+            Err(PlatformPortError::AccessDenied(missing))
+        );
+    }
+
+    #[test]
+    fn trash_items_moves_file_and_folder_to_xdg_trash_not_permanent_delete() {
+        let base = std::env::temp_dir().join(format!("pitex-trash-test-{}", Uuid::new_v4()));
+        let data_home = base.join("data");
+        let work = base.join("work");
+        std::fs::create_dir_all(&data_home).unwrap();
+        std::fs::create_dir_all(work.join("folder")).unwrap();
+        let file = work.join("note.tex");
+        let folder = work.join("folder");
+        std::fs::write(&file, "hello").unwrap();
+        std::fs::write(folder.join("sub.tex"), "world").unwrap();
+
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        let prev_home = std::env::var_os("HOME");
+        // GLib only routes files to $XDG_DATA_HOME/Trash when they share a
+        // mount with $HOME; set both under `base` for container CI mounts.
+        std::env::set_var("HOME", &base);
+        std::env::set_var("XDG_DATA_HOME", &data_home);
+        let result = LinuxWorkspaceOpener.trash_items(&[file.clone(), folder.clone()]);
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_data {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+
+        result.expect("gio trash should move local items to XDG Trash");
+        assert!(!file.exists());
+        assert!(!folder.exists());
+        let trashed_files = data_home.join("Trash/files");
+        let trashed_info = data_home.join("Trash/info");
+        let entries: Vec<String> = std::fs::read_dir(&trashed_files)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(entries.iter().any(|n| n.starts_with("note.tex")), "missing trashed file: {entries:?}");
+        assert!(entries.iter().any(|n| n.starts_with("folder")), "missing trashed folder: {entries:?}");
+        assert!(std::fs::read_dir(&trashed_info).unwrap().count() >= 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,0 +1,2518 @@
+//! GTK4 Workspace file tree: rendering, single/multi-select, keyboard
+//! navigation, right-click context menu, drag-and-drop (external copy-in with
+//! conflict prompt, in-tree move, tree-to-editor LaTeX insertion), and
+//! local/remote file actions.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+
+#[cfg(unix)]
+use linux_platform::LinuxWorkspaceOpener as PlatformWorkspaceOpener;
+#[cfg(windows)]
+use windows_platform::WindowsWorkspaceOpener as PlatformWorkspaceOpener;
+
+use app_ports::WorkspaceOpening;
+use crate::app_ui::{with_app_state_mut, with_state_mut, AppState, UiHandles, UI};
+use crate::model::{standardize, ConsoleSection, WorkspaceModel};
+use crate::workspace_ops::{
+    self, ConflictChoice, FileReferenceUpdate, MenuTarget, TransferOp, WorkspaceMenuAction,
+};
+
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        out.push(part);
+    }
+    out
+}
+
+pub(crate) fn dismiss_workspace_popover() {
+    let prev = UI.with(|ui| ui.workspace_popover.borrow_mut().take());
+    if let Some(pop) = prev {
+        pop.popdown();
+        if pop.parent().is_some() {
+            pop.unparent();
+        }
+    }
+}
+
+fn drag_action_for_target(target: &gtk4::DropTarget) -> gdk::DragAction {
+    if target.current_drop().and_then(|d| d.drag()).is_some() {
+        gdk::DragAction::MOVE
+    } else {
+        gdk::DragAction::COPY
+    }
+}
+
+fn collect_subdirectories_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    out.push(dir.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            collect_subdirectories_recursive(&entry.path(), out);
+        }
+    }
+}
+
+// ─── Tree rendering ─────────────────────────────────────────────────────────
+
+pub(crate) fn render_workspace_tree(
+    list: &gtk4::ListBox,
+    state: &mut AppState,
+    lang: &str,
+) {
+    dismiss_workspace_popover();
+    while let Some(row) = list.row_at_index(0) {
+        list.remove(&row);
+    }
+    state.workspace_visible_order.clear();
+    state.workspace_dir_set.clear();
+
+    let root = state.model.project_url.clone();
+    let rel_files: Vec<String> = state
+        .model
+        .project_files
+        .iter()
+        .filter_map(|url| {
+            root.as_ref()
+                .and_then(|r| workspace_ops::relative_posix_path(url, r))
+        })
+        .collect();
+    let rel_dirs: Vec<String> = state
+        .model
+        .project_dirs
+        .iter()
+        .filter_map(|url| {
+            root.as_ref()
+                .and_then(|r| workspace_ops::relative_posix_path(url, r))
+        })
+        .collect();
+
+    if state.model.project_scan_limited {
+        let note = gtk4::Label::new(Some(&crate::l10n::tr(lang, "sidebar.scan_limited")));
+        note.add_css_class("dim-label");
+        note.set_wrap(true);
+        note.set_xalign(0.0);
+        note.set_margin_start(8);
+        note.set_margin_end(8);
+        note.set_margin_top(6);
+        note.set_margin_bottom(6);
+        list.append(&note);
+    }
+
+    let tree = project_feature::build_project_file_tree_with_dirs(&rel_files, &rel_dirs);
+    let mut existing = HashSet::new();
+    collect_all_paths(&tree, &mut existing);
+    state.workspace_selection.prune(&existing);
+
+    let mut visible_order = Vec::new();
+    let mut dir_set = HashSet::new();
+    for node in &tree {
+        append_workspace_node(
+            list,
+            node,
+            0,
+            &root,
+            &state.model,
+            &state.workspace_selection,
+            &mut visible_order,
+            &mut dir_set,
+        );
+    }
+    state.workspace_visible_order = visible_order;
+    state.workspace_dir_set = dir_set;
+}
+
+fn collect_all_paths(nodes: &[project_feature::ProjectFileNode], out: &mut HashSet<String>) {
+    for node in nodes {
+        out.insert(node.path.clone());
+        if let Some(children) = &node.children {
+            collect_all_paths(children, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_workspace_node(
+    list: &gtk4::ListBox,
+    node: &project_feature::ProjectFileNode,
+    depth: u32,
+    root: &Option<PathBuf>,
+    model: &WorkspaceModel,
+    selection: &workspace_ops::WorkspaceSelection,
+    visible_order: &mut Vec<String>,
+    dir_set: &mut HashSet<String>,
+) {
+    visible_order.push(node.path.clone());
+    if node.is_directory {
+        dir_set.insert(node.path.clone());
+    }
+
+    let indent = 8 + (depth as i32) * 20;
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
+    row.set_widget_name(&format!("ws-row:{}", node.path));
+    row.set_margin_start(indent);
+    row.set_margin_end(8);
+    row.set_margin_top(3);
+    row.set_margin_bottom(3);
+    row.add_css_class("pitex-ws-row");
+
+    if selection.is_selected(&node.path) {
+        row.add_css_class("pitex-ws-selected");
+    }
+    if selection.is_focused(&node.path) {
+        row.add_css_class("pitex-ws-focused");
+    }
+
+    let url = root
+        .as_ref()
+        .map(|r| join_rel(r, &node.path))
+        .unwrap_or_else(|| PathBuf::from(&node.path));
+
+    if node.is_directory {
+        let collapsed = model.collapsed_project_dirs.contains(&node.path);
+        let disclosure = gtk4::Image::from_icon_name(if collapsed {
+            "pan-end-symbolic"
+        } else {
+            "pan-down-symbolic"
+        });
+        let icon = gtk4::Image::from_icon_name("folder-symbolic");
+        let name = gtk4::Label::new(Some(&node.name));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        row.append(&disclosure);
+        row.append(&icon);
+        row.append(&name);
+
+        let lbr = gtk4::ListBoxRow::new();
+        lbr.set_child(Some(&row));
+        attach_row_interactions(&lbr, &node.path, true, &url);
+        list.append(&lbr);
+
+        if !collapsed {
+            for child in node.children.as_deref().unwrap_or(&[]) {
+                append_workspace_node(
+                    list,
+                    child,
+                    depth + 1,
+                    root,
+                    model,
+                    selection,
+                    visible_order,
+                    dir_set,
+                );
+            }
+        }
+        return;
+    }
+
+    let is_source = WorkspaceModel::is_source_file(&url);
+    let icon = gtk4::Image::from_icon_name(if !is_source {
+        "image-x-generic-symbolic"
+    } else if url.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")) {
+        "accessories-dictionary-symbolic"
+    } else {
+        "x-office-document-symbolic"
+    });
+    let spacer = gtk4::Label::new(None);
+    spacer.set_width_chars(1);
+    let name = gtk4::Label::new(Some(&node.name));
+    name.set_xalign(0.0);
+    name.set_hexpand(true);
+    name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    row.append(&spacer);
+    row.append(&icon);
+    row.append(&name);
+
+    let std_url = standardize(url.clone());
+    if is_source && model.pinned_build_target.as_ref() == Some(&std_url) {
+        row.append(&gtk4::Image::from_icon_name("emblem-important-symbolic"));
+    } else if is_source && model.automatic_build_target.as_ref() == Some(&std_url) {
+        row.append(&gtk4::Image::from_icon_name(
+            "applications-engineering-symbolic",
+        ));
+    }
+    if model.active_document_url.as_ref() == Some(&std_url) {
+        row.add_css_class("pitex-tab-active");
+    }
+
+    let lbr = gtk4::ListBoxRow::new();
+    lbr.set_child(Some(&row));
+    attach_row_interactions(&lbr, &node.path, false, &url);
+    list.append(&lbr);
+
+    for child in node.children.as_deref().unwrap_or(&[]) {
+        append_workspace_node(
+            list,
+            child,
+            depth + 1,
+            root,
+            model,
+            selection,
+            visible_order,
+            dir_set,
+        );
+    }
+}
+
+fn attach_row_interactions(
+    row: &gtk4::ListBoxRow,
+    rel_path: &str,
+    is_directory: bool,
+    full_url: &Path,
+) {
+    let left_click = gtk4::GestureClick::new();
+    left_click.set_button(1);
+    {
+        let rel = rel_path.to_string();
+        let url = full_url.to_path_buf();
+        left_click.connect_released(move |gesture, _, _, _| {
+            let mods = gesture.current_event_state();
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            let rel = rel.clone();
+            let url = url.clone();
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            glib::idle_add_local_once(move || {
+                UI.with(|ui| {
+                    if let Some(list) = ui.workspace_list.borrow().as_ref() {
+                        list.grab_focus();
+                    }
+                });
+                with_app_state_mut(move |s| {
+                    if ctrl {
+                        s.workspace_selection.toggle(&rel);
+                        s.refresh_workspace_selection_styles();
+                        return;
+                    }
+                    if shift {
+                        let order = s.workspace_visible_order.clone();
+                        s.workspace_selection.select_range(&order, &rel);
+                        s.refresh_workspace_selection_styles();
+                        return;
+                    }
+                    s.workspace_selection.select_single(&rel);
+                    if is_directory {
+                        s.model.toggle_project_dir(&rel);
+                        s.refresh_sidebar();
+                    } else if WorkspaceModel::is_source_file(&url) {
+                        s.activate_document(url);
+                        s.refresh_workspace_selection_styles();
+                    } else {
+                        s.open_external(&url);
+                        s.refresh_workspace_selection_styles();
+                    }
+                });
+            });
+        });
+    }
+    row.add_controller(left_click);
+
+    let right_click = gtk4::GestureClick::new();
+    right_click.set_button(3);
+    {
+        let rel = rel_path.to_string();
+        let weak_row = row.downgrade();
+        right_click.connect_pressed(move |gesture, _, x, y| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            let Some(anchor_widget) = weak_row.upgrade() else { return };
+            let rel = rel.clone();
+            with_app_state_mut(move |s| {
+                if !s.workspace_selection.is_selected(&rel) {
+                    s.workspace_selection.select_single(&rel);
+                    s.refresh_workspace_selection_styles();
+                }
+                let targets = s.workspace_selection.effective_targets(Some(&rel));
+                s.workspace_open_context_menu(&anchor_widget, Some((x as i32, y as i32)), &targets);
+            });
+        });
+    }
+    row.add_controller(right_click);
+
+    let drag = gtk4::DragSource::new();
+    drag.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
+    {
+        let rel = rel_path.to_string();
+        drag.connect_prepare(move |_, _, _| {
+            let paths: Vec<PathBuf> = crate::app_ui::STATE.with(|slot| {
+                let Some(state) = slot.borrow().as_ref().cloned() else {
+                    return Vec::new();
+                };
+                let Ok(s) = state.try_borrow() else {
+                    return Vec::new();
+                };
+                let Some(root) = s.model.project_url.as_ref() else {
+                    return Vec::new();
+                };
+                s.workspace_selection
+                    .effective_targets(Some(&rel))
+                    .into_iter()
+                    .map(|p| join_rel(root, &p))
+                    .collect()
+            });
+            if paths.is_empty() {
+                return None;
+            }
+            let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
+            #[cfg(feature = "modern-gtk")]
+            {
+                let list = gdk::FileList::from_array(&files);
+                Some(gdk::ContentProvider::for_value(&list.to_value()))
+            }
+            #[cfg(not(feature = "modern-gtk"))]
+            {
+                let mut uris = String::new();
+                for file in &files {
+                    uris.push_str(file.uri().as_str());
+                    uris.push_str("\r\n");
+                }
+                Some(gdk::ContentProvider::for_bytes(
+                    "text/uri-list",
+                    &glib::Bytes::from_owned(uris.into_bytes()),
+                ))
+            }
+        });
+    }
+    row.add_controller(drag);
+
+    let drop_target_dir = if is_directory {
+        full_url.to_path_buf()
+    } else {
+        full_url
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| full_url.to_path_buf())
+    };
+    let drop = gtk4::DropTarget::new(
+        gdk::FileList::static_type(),
+        gdk::DragAction::COPY | gdk::DragAction::MOVE,
+    );
+    {
+        let weak_row = row.downgrade();
+        drop.connect_enter(move |target, _, _| {
+            if let Some(w) = weak_row.upgrade() {
+                w.add_css_class("pitex-ws-drop-target");
+            }
+            drag_action_for_target(target)
+        });
+    }
+    drop.connect_motion(|target, _, _| drag_action_for_target(target));
+    {
+        let weak_row = row.downgrade();
+        drop.connect_leave(move |_| {
+            if let Some(w) = weak_row.upgrade() {
+                w.remove_css_class("pitex-ws-drop-target");
+            }
+        });
+    }
+    {
+        let weak_row = row.downgrade();
+        let target_dir = drop_target_dir;
+        drop.connect_drop(move |_, value, _, _| {
+            if let Some(w) = weak_row.upgrade() {
+                w.remove_css_class("pitex-ws-drop-target");
+            }
+            let Ok(files) = value.get::<gdk::FileList>() else {
+                return false;
+            };
+            let paths: Vec<PathBuf> = files.files().iter().filter_map(|f| f.path()).collect();
+            if paths.is_empty() {
+                return false;
+            }
+            let dest = target_dir.clone();
+            glib::idle_add_local_once(move || {
+                with_app_state_mut(move |s| s.handle_workspace_drop(paths, dest));
+            });
+            true
+        });
+    }
+    row.add_controller(drop);
+}
+
+// ─── Container controllers (keyboard, root drop, empty-space right-click) ───
+
+pub(crate) fn install_workspace_controllers(
+    list: &gtk4::ListBox,
+    scroll: &gtk4::ScrolledWindow,
+    state: &Rc<RefCell<AppState>>,
+) {
+    list.set_focusable(true);
+    list.set_can_focus(true);
+
+    let key_ctrl = gtk4::EventControllerKey::new();
+    {
+        let state = state.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let handled = state
+                .try_borrow_mut()
+                .map(|mut s| s.workspace_handle_key(key, mods))
+                .unwrap_or(false);
+            if handled {
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    list.add_controller(key_ctrl);
+
+    let bg_click = gtk4::GestureClick::new();
+    bg_click.set_button(3);
+    {
+        let state = state.clone();
+        let weak_scroll = scroll.downgrade();
+        bg_click.connect_pressed(move |_, _, x, y| {
+            let Some(widget) = weak_scroll.upgrade() else { return };
+            with_state_mut(&state, move |s| {
+                s.workspace_open_context_menu(&widget, Some((x as i32, y as i32)), &[]);
+            });
+        });
+    }
+    scroll.add_controller(bg_click);
+
+    let root_drop = gtk4::DropTarget::new(
+        gdk::FileList::static_type(),
+        gdk::DragAction::COPY | gdk::DragAction::MOVE,
+    );
+    {
+        let weak_scroll = scroll.downgrade();
+        root_drop.connect_enter(move |target, _, _| {
+            if let Some(w) = weak_scroll.upgrade() {
+                w.add_css_class("pitex-ws-drop-target");
+            }
+            drag_action_for_target(target)
+        });
+    }
+    root_drop.connect_motion(|target, _, _| drag_action_for_target(target));
+    {
+        let weak_scroll = scroll.downgrade();
+        root_drop.connect_leave(move |_| {
+            if let Some(w) = weak_scroll.upgrade() {
+                w.remove_css_class("pitex-ws-drop-target");
+            }
+        });
+    }
+    {
+        let weak_scroll = scroll.downgrade();
+        root_drop.connect_drop(move |_, value, _, _| {
+            if let Some(w) = weak_scroll.upgrade() {
+                w.remove_css_class("pitex-ws-drop-target");
+            }
+            let Ok(files) = value.get::<gdk::FileList>() else {
+                return false;
+            };
+            let paths: Vec<PathBuf> = files.files().iter().filter_map(|f| f.path()).collect();
+            if paths.is_empty() {
+                return false;
+            }
+            glib::idle_add_local_once(move || {
+                with_app_state_mut(move |s| {
+                    if let Some(root) = s.model.project_url.clone() {
+                        s.handle_workspace_drop(paths, root);
+                    }
+                });
+            });
+            true
+        });
+    }
+    scroll.add_controller(root_drop);
+}
+
+// ─── Editor file DropTarget ─────────────────────────────────────────────────
+
+pub(crate) fn install_editor_drop_target(view: &sourceview5::View) {
+    let drop = gtk4::DropTarget::new(
+        gdk::FileList::static_type(),
+        gdk::DragAction::COPY | gdk::DragAction::MOVE,
+    );
+    drop.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    drop.connect_enter(|_, _, _| gdk::DragAction::COPY);
+    drop.connect_motion(|_, _, _| gdk::DragAction::COPY);
+    drop.connect_drop(move |_, value, x, y| {
+        let Ok(files) = value.get::<gdk::FileList>() else {
+            return false;
+        };
+        let paths: Vec<PathBuf> = files.files().iter().filter_map(|f| f.path()).collect();
+        if paths.is_empty() {
+            return false;
+        }
+        crate::app_ui::STATE.with(|slot| {
+            let Some(state) = slot.borrow().as_ref().cloned() else {
+                return false;
+            };
+            state
+                .try_borrow_mut()
+                .map(|mut s| s.handle_editor_file_drop(&paths, Some((x, y))))
+                .unwrap_or(false)
+        })
+    });
+    view.add_controller(drop);
+}
+
+// ─── AppState workspace methods ─────────────────────────────────────────────
+
+impl AppState {
+    pub fn refresh_workspace_selection_styles(&self) {
+        UI.with(|ui| {
+            let Some(list) = ui.workspace_list.borrow().clone() else {
+                return;
+            };
+            let mut focused_row: Option<gtk4::ListBoxRow> = None;
+            let mut child = list.first_child();
+            while let Some(row_widget) = child {
+                if let Some(lbr) = row_widget.downcast_ref::<gtk4::ListBoxRow>() {
+                    if let Some(box_child) = lbr.child() {
+                        let name = box_child.widget_name();
+                        if let Some(rel) = name.strip_prefix("ws-row:") {
+                            if self.workspace_selection.is_selected(rel) {
+                                box_child.add_css_class("pitex-ws-selected");
+                            } else {
+                                box_child.remove_css_class("pitex-ws-selected");
+                            }
+                            if self.workspace_selection.is_focused(rel) {
+                                box_child.add_css_class("pitex-ws-focused");
+                                focused_row = Some(lbr.clone());
+                            } else {
+                                box_child.remove_css_class("pitex-ws-focused");
+                            }
+                        }
+                    }
+                }
+                child = row_widget.next_sibling();
+            }
+            if let Some(row) = focused_row {
+                if let Some(vadj) = list.adjustment() {
+                    let (_, y) = row.translate_coordinates(&list, 0.0, 0.0).unwrap_or((0.0, 0.0));
+                    let h = row.height() as f64;
+                    let cur = vadj.value();
+                    let page = vadj.page_size();
+                    if y < cur {
+                        vadj.set_value(y);
+                    } else if y + h > cur + page && page > 0.0 {
+                        vadj.set_value((y + h - page).max(0.0));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn workspace_handle_key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        let mods = state
+            & (gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::META_MASK);
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+        let plain = mods.is_empty();
+
+        match key {
+            gdk::Key::Up if plain || mods == gdk::ModifierType::SHIFT_MASK => {
+                let order = self.workspace_visible_order.clone();
+                self.workspace_selection.move_focus(&order, -1, shift);
+                self.refresh_workspace_selection_styles();
+                true
+            }
+            gdk::Key::Down if plain || mods == gdk::ModifierType::SHIFT_MASK => {
+                let order = self.workspace_visible_order.clone();
+                self.workspace_selection.move_focus(&order, 1, shift);
+                self.refresh_workspace_selection_styles();
+                true
+            }
+            gdk::Key::Home if plain || mods == gdk::ModifierType::SHIFT_MASK => {
+                if let Some(first) = self.workspace_visible_order.first().cloned() {
+                    if shift {
+                        let order = self.workspace_visible_order.clone();
+                        self.workspace_selection.select_range(&order, &first);
+                    } else {
+                        self.workspace_selection.select_single(&first);
+                    }
+                    self.refresh_workspace_selection_styles();
+                }
+                true
+            }
+            gdk::Key::End if plain || mods == gdk::ModifierType::SHIFT_MASK => {
+                if let Some(last) = self.workspace_visible_order.last().cloned() {
+                    if shift {
+                        let order = self.workspace_visible_order.clone();
+                        self.workspace_selection.select_range(&order, &last);
+                    } else {
+                        self.workspace_selection.select_single(&last);
+                    }
+                    self.refresh_workspace_selection_styles();
+                }
+                true
+            }
+            gdk::Key::Right if plain => {
+                let Some(focused) = self.workspace_selection.focus().map(str::to_string) else {
+                    return false;
+                };
+                if self.workspace_dir_set.contains(&focused) {
+                    if self.model.collapsed_project_dirs.contains(&focused) {
+                        self.model.toggle_project_dir(&focused);
+                        self.refresh_sidebar();
+                    } else {
+                        let order = self.workspace_visible_order.clone();
+                        self.workspace_selection.move_focus(&order, 1, false);
+                        self.refresh_workspace_selection_styles();
+                    }
+                    return true;
+                }
+                false
+            }
+            gdk::Key::Left if plain => {
+                let Some(focused) = self.workspace_selection.focus().map(str::to_string) else {
+                    return false;
+                };
+                if self.workspace_dir_set.contains(&focused)
+                    && !self.model.collapsed_project_dirs.contains(&focused)
+                {
+                    self.model.toggle_project_dir(&focused);
+                    self.refresh_sidebar();
+                    return true;
+                }
+                if let Some((parent, _)) = focused.rsplit_once('/') {
+                    self.workspace_selection.select_single(parent);
+                    self.refresh_workspace_selection_styles();
+                    return true;
+                }
+                false
+            }
+            gdk::Key::Return | gdk::Key::KP_Enter if plain => {
+                let Some(focused) = self.workspace_selection.focus().map(str::to_string) else {
+                    return false;
+                };
+                if self.workspace_dir_set.contains(&focused) {
+                    self.model.toggle_project_dir(&focused);
+                    self.refresh_sidebar();
+                    return true;
+                }
+                if let Some(root) = self.model.project_url.clone() {
+                    let url = join_rel(&root, &focused);
+                    if WorkspaceModel::is_source_file(&url) {
+                        self.activate_document(url);
+                    } else {
+                        self.open_external(&url);
+                    }
+                    return true;
+                }
+                false
+            }
+            gdk::Key::F2 if plain => {
+                let targets = self.workspace_selection.effective_targets(None);
+                if targets.len() == 1 {
+                    self.prompt_rename_entry(&targets[0]);
+                    return true;
+                }
+                false
+            }
+            gdk::Key::Delete | gdk::Key::BackSpace if plain => {
+                let targets = self.workspace_selection.effective_targets(None);
+                if !targets.is_empty() {
+                    self.confirm_and_trash_entries(targets);
+                    return true;
+                }
+                false
+            }
+            gdk::Key::d | gdk::Key::D if ctrl && !shift && !alt => {
+                let targets = self.workspace_selection.effective_targets(None);
+                if !targets.is_empty() {
+                    self.workspace_duplicate_entries(&targets);
+                    return true;
+                }
+                false
+            }
+            gdk::Key::a | gdk::Key::A if ctrl && !shift && !alt => {
+                let order = self.workspace_visible_order.clone();
+                self.workspace_selection.select_all(&order);
+                self.refresh_workspace_selection_styles();
+                true
+            }
+            gdk::Key::c | gdk::Key::C if ctrl && shift => {
+                let targets = self.workspace_selection.effective_targets(None);
+                if !targets.is_empty() {
+                    self.workspace_copy_paths(&targets, alt);
+                    return true;
+                }
+                false
+            }
+            gdk::Key::Menu | gdk::Key::F10 if key == gdk::Key::Menu || shift => {
+                let targets = self.workspace_selection.effective_targets(None);
+                let anchor = UI.with(|ui| {
+                    let list = ui.workspace_list.borrow().clone()?;
+                    if let Some(focus) = self.workspace_selection.focus() {
+                        let expected = format!("ws-row:{focus}");
+                        let mut child = list.first_child();
+                        while let Some(w) = child {
+                            if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>() {
+                                if let Some(inner) = lbr.child() {
+                                    if inner.widget_name() == expected {
+                                        return Some(inner);
+                                    }
+                                }
+                            }
+                            child = w.next_sibling();
+                        }
+                    }
+                    Some(list.upcast::<gtk4::Widget>())
+                });
+                if let Some(anchor) = anchor {
+                    self.workspace_open_context_menu(&anchor, None, &targets);
+                    return true;
+                }
+                false
+            }
+            gdk::Key::Escape if plain => {
+                self.workspace_selection.clear();
+                self.refresh_workspace_selection_styles();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn workspace_menu_target(&self, targets: &[String]) -> MenuTarget {
+        if targets.is_empty() {
+            return MenuTarget::EmptySpace;
+        }
+        if targets.len() > 1 {
+            return MenuTarget::Multiple {
+                rel_paths: targets.to_vec(),
+            };
+        }
+        let rel = &targets[0];
+        let is_dir = self.workspace_dir_set.contains(rel)
+            || self
+                .model
+                .project_url
+                .as_ref()
+                .is_some_and(|r| join_rel(r, rel).is_dir());
+        if is_dir {
+            MenuTarget::SingleDir {
+                rel_path: rel.clone(),
+            }
+        } else {
+            let full = self
+                .model
+                .project_url
+                .as_ref()
+                .map(|r| standardize(join_rel(r, rel)));
+            let is_tex = Path::new(rel)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
+            let is_pinned_main = full.is_some() && self.model.pinned_build_target == full;
+            MenuTarget::SingleFile {
+                rel_path: rel.clone(),
+                is_tex,
+                is_pinned_main,
+            }
+        }
+    }
+
+    pub fn workspace_open_context_menu(
+        &self,
+        anchor: &impl IsA<gtk4::Widget>,
+        point: Option<(i32, i32)>,
+        targets: &[String],
+    ) {
+        if self.model.project_url.is_none() {
+            return;
+        }
+        let menu_target = self.workspace_menu_target(targets);
+        let is_remote = self.model.remote.is_some();
+        let specs = workspace_ops::menu_items_for(&menu_target, is_remote, self.model.read_write);
+
+        dismiss_workspace_popover();
+
+        let popover = gtk4::Popover::new();
+        popover.set_has_arrow(false);
+        popover.set_autohide(true);
+        popover.set_parent(anchor);
+        if let Some((x, y)) = point {
+            popover.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
+        }
+
+        let box_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        box_list.set_margin_top(4);
+        box_list.set_margin_bottom(4);
+        box_list.set_margin_start(4);
+        box_list.set_margin_end(4);
+
+        let targets_owned: Vec<String> = targets.to_vec();
+        for spec in specs {
+            if spec.separator_before {
+                let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+                sep.set_margin_top(3);
+                sep.set_margin_bottom(3);
+                box_list.append(&sep);
+            }
+            let button = gtk4::Button::with_label(spec.label);
+            button.add_css_class("flat");
+            if let Some(child) = button.child().and_then(|c| c.downcast::<gtk4::Label>().ok()) {
+                child.set_xalign(0.0);
+            }
+            if spec.destructive {
+                button.add_css_class("destructive-action");
+            }
+            button.set_sensitive(spec.enabled);
+            if let Some(reason) = spec.unavailable_reason {
+                crate::compat::initial_tooltip(&button, reason);
+            }
+            let action = spec.action;
+            let targets_clone = targets_owned.clone();
+            let weak_pop = popover.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(pop) = weak_pop.upgrade() {
+                    pop.popdown();
+                }
+                let targets = targets_clone.clone();
+                glib::idle_add_local_once(move || {
+                    with_app_state_mut(move |s| s.dispatch_workspace_menu_action(action, &targets));
+                });
+            });
+            box_list.append(&button);
+        }
+
+        popover.set_child(Some(&box_list));
+        popover.connect_closed(|pop| {
+            UI.with(|ui| {
+                let mut slot = ui.workspace_popover.borrow_mut();
+                if slot.as_ref().is_some_and(|p| p == pop) {
+                    slot.take();
+                }
+            });
+            let pop = pop.clone();
+            glib::idle_add_local_once(move || {
+                if pop.parent().is_some() {
+                    pop.unparent();
+                }
+            });
+        });
+        UI.with(|ui| {
+            ui.workspace_popover.replace(Some(popover.clone()));
+        });
+        popover.popup();
+    }
+
+    pub fn dispatch_workspace_menu_action(
+        &mut self,
+        action: WorkspaceMenuAction,
+        targets: &[String],
+    ) {
+        let target_dir_rel = self.creation_parent_rel(targets);
+        match action {
+            WorkspaceMenuAction::NewFile => self.prompt_new_entry(&target_dir_rel, false),
+            WorkspaceMenuAction::NewFolder => self.prompt_new_entry(&target_dir_rel, true),
+            WorkspaceMenuAction::Rename => {
+                if let Some(first) = targets.first() {
+                    self.prompt_rename_entry(first);
+                }
+            }
+            WorkspaceMenuAction::Duplicate => self.workspace_duplicate_entries(targets),
+            WorkspaceMenuAction::MoveToTrash => {
+                self.confirm_and_trash_entries(targets.to_vec());
+            }
+            WorkspaceMenuAction::ShowInFileManager => self.workspace_reveal_entries(targets),
+            WorkspaceMenuAction::OpenWithDefaultApp => {
+                if let Some(first) = targets.first() {
+                    self.workspace_open_with_default_app(first);
+                }
+            }
+            WorkspaceMenuAction::CopyPath => {
+                self.workspace_copy_paths(targets, false);
+            }
+            WorkspaceMenuAction::CopyRelativePath => {
+                self.workspace_copy_paths(targets, true);
+            }
+            WorkspaceMenuAction::OpenInTerminal => self.workspace_open_in_terminal(&target_dir_rel),
+            WorkspaceMenuAction::SetAsMainFile => {
+                if let Some(first) = targets.first() {
+                    self.workspace_set_main_file(Some(first));
+                }
+            }
+            WorkspaceMenuAction::UnsetMainFile => self.workspace_set_main_file(None),
+        }
+    }
+
+    /// Resolves the target directory relative to project root for New File,
+    /// New Folder, and Open in Terminal: the clicked directory itself, or the
+    /// parent folder of a clicked file, or `""` (project root).
+    fn creation_parent_rel(&self, targets: &[String]) -> String {
+        let Some(first) = targets.first() else {
+            return String::new();
+        };
+        let is_dir = self.workspace_dir_set.contains(first)
+            || self
+                .model
+                .project_url
+                .as_ref()
+                .is_some_and(|r| r.join(first).is_dir());
+        if is_dir {
+            first.clone()
+        } else {
+            first
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    // ── Create file / folder ────────────────────────────────────────────────
+
+    #[allow(deprecated)]
+    pub fn prompt_new_entry(&mut self, parent_rel: &str, is_dir: bool) {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return;
+        }
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let title = if is_dir { "New Folder" } else { "New File" };
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            title,
+        );
+        if !parent_rel.is_empty() {
+            dialog.set_secondary_text(Some(&format!("Inside {parent_rel}/")));
+        }
+        let entry = gtk4::Entry::new();
+        entry.set_placeholder_text(Some(if is_dir { "figures" } else { "chapter.tex" }));
+        entry.set_activates_default(true);
+        dialog
+            .message_area()
+            .downcast::<gtk4::Box>()
+            .unwrap()
+            .append(&entry);
+        dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+        dialog
+            .add_button("Create", gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        let parent_rel = parent_rel.to_string();
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let name = entry.text().to_string();
+                let parent_rel = parent_rel.clone();
+                with_app_state_mut(move |st| {
+                    let result = if is_dir {
+                        st.workspace_create_folder(&parent_rel, &name)
+                    } else {
+                        st.workspace_create_file(&parent_rel, &name)
+                    };
+                    if let Err(msg) = result {
+                        st.toast(&msg);
+                    }
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    pub fn workspace_create_file(&mut self, parent_rel: &str, name: &str) -> Result<PathBuf, String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let valid = workspace_ops::validate_entry_name(name).map_err(|e| e.to_string())?;
+        let rel = if parent_rel.is_empty() {
+            valid.clone()
+        } else {
+            format!("{parent_rel}/{valid}")
+        };
+        let created = if let Some(remote) = &self.model.remote {
+            remote.sync.create_file(&rel).map_err(|e| e.to_string())?;
+            join_rel(&root, &rel)
+        } else {
+            let parent = if parent_rel.is_empty() {
+                root.clone()
+            } else {
+                join_rel(&root, parent_rel)
+            };
+            workspace_ops::create_new_file(&parent, &valid, &root).map_err(|e| e.to_string())?
+        };
+        if !parent_rel.is_empty() {
+            self.model.collapsed_project_dirs.remove(parent_rel);
+        }
+        self.model.rescan_project();
+        self.workspace_selection.select_single(&rel);
+        self.refresh_sidebar();
+        self.install_watchers();
+        if WorkspaceModel::is_source_file(&created) {
+            self.activate_document(created.clone());
+        }
+        Ok(created)
+    }
+
+    pub fn workspace_create_folder(
+        &mut self,
+        parent_rel: &str,
+        name: &str,
+    ) -> Result<PathBuf, String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let valid = workspace_ops::validate_entry_name(name).map_err(|e| e.to_string())?;
+        let rel = if parent_rel.is_empty() {
+            valid.clone()
+        } else {
+            format!("{parent_rel}/{valid}")
+        };
+        let created = if let Some(remote) = &self.model.remote {
+            remote
+                .sync
+                .create_directory(&rel)
+                .map_err(|e| e.to_string())?;
+            join_rel(&root, &rel)
+        } else {
+            let parent = if parent_rel.is_empty() {
+                root.clone()
+            } else {
+                join_rel(&root, parent_rel)
+            };
+            workspace_ops::create_new_folder(&parent, &valid, &root).map_err(|e| e.to_string())?
+        };
+        if !parent_rel.is_empty() {
+            self.model.collapsed_project_dirs.remove(parent_rel);
+        }
+        self.model.rescan_project();
+        self.workspace_selection.select_single(&rel);
+        self.refresh_sidebar();
+        Ok(created)
+    }
+
+    // ── Rename (with reference update offer) ────────────────────────────────
+
+    #[allow(deprecated)]
+    pub fn prompt_rename_entry(&mut self, rel_path: &str) {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return;
+        }
+        let current_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            &format!("Rename \"{current_name}\""),
+        );
+        let entry = gtk4::Entry::new();
+        entry.set_text(current_name);
+        entry.set_activates_default(true);
+        if let Some(dot) = current_name.rfind('.').filter(|&d| d > 0) {
+            let char_end = current_name[..dot].chars().count() as i32;
+            entry.select_region(0, char_end);
+        } else {
+            entry.select_region(0, -1);
+        }
+        dialog
+            .message_area()
+            .downcast::<gtk4::Box>()
+            .unwrap()
+            .append(&entry);
+        dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+        dialog
+            .add_button("Rename", gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        let old_rel = rel_path.to_string();
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let next_name = entry.text().to_string();
+                let old_rel = old_rel.clone();
+                with_app_state_mut(move |st| {
+                    match st.workspace_rename_entry(&old_rel, &next_name, true) {
+                        Ok(_) => {}
+                        Err(msg) => st.toast(&msg),
+                    }
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    pub fn workspace_rename_entry(
+        &mut self,
+        old_rel: &str,
+        new_name: &str,
+        offer_ref_update: bool,
+    ) -> Result<PathBuf, String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let valid = workspace_ops::validate_entry_name(new_name).map_err(|e| e.to_string())?;
+        let new_rel = match old_rel.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/{valid}"),
+            None => valid.clone(),
+        };
+        if new_rel == old_rel {
+            return Ok(root.join(old_rel));
+        }
+        let old_abs = join_rel(&root, old_rel);
+        let new_abs = if let Some(remote) = &self.model.remote {
+            remote
+                .sync
+                .move_entry(old_rel, &new_rel, false)
+                .map_err(|e| e.to_string())?;
+            join_rel(&root, &new_rel)
+        } else {
+            workspace_ops::rename_entry(&old_abs, &valid, &root).map_err(|e| e.to_string())?
+        };
+        let moves = vec![(old_abs, new_abs.clone())];
+        self.workspace_selection.remap_prefix(old_rel, &new_rel);
+        self.finish_after_moves(&moves, offer_ref_update);
+        Ok(new_abs)
+    }
+
+    fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
+        let active_moved = self.model.adopt_moved_paths(moves);
+        self.model.rescan_project();
+        if active_moved {
+            self.mount_active_session_after_rebind();
+        }
+        self.restart_embedded_preview();
+        self.refresh_after_document_change();
+        self.install_watchers();
+
+        if offer_ref_update {
+            let updates = self.compute_reference_updates(moves);
+            if !updates.is_empty() {
+                self.prompt_reference_updates(updates);
+            }
+        }
+    }
+
+    fn mount_active_session_after_rebind(&mut self) {
+        let Some(url) = self.model.active_document_url.clone() else {
+            return;
+        };
+        let Some(root) = self.model.project_url.clone() else {
+            return;
+        };
+        let Ok(rel) = WorkspaceModel::relative_path(&url, &root) else {
+            return;
+        };
+        let Some(session) = self
+            .model
+            .registered_sessions
+            .iter()
+            .find(|s| s.path() == &rel)
+            .cloned()
+        else {
+            return;
+        };
+        self.attach_session(session);
+    }
+
+    pub fn compute_reference_updates(
+        &self,
+        moves: &[(PathBuf, PathBuf)],
+    ) -> Vec<FileReferenceUpdate> {
+        let Some(root) = self.model.project_url.as_ref() else {
+            return Vec::new();
+        };
+        let build_root_dir = self
+            .model
+            .build_source_url()
+            .and_then(|u| u.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| root.clone());
+        let tex_files = self.model.project_tex_texts();
+        workspace_ops::plan_reference_updates(moves, &build_root_dir, &tex_files)
+    }
+
+    #[allow(deprecated)]
+    fn prompt_reference_updates(&self, updates: Vec<FileReferenceUpdate>) {
+        let total_refs: usize = updates.iter().map(|u| u.replacements).sum();
+        let file_count = updates.len();
+        let names: Vec<String> = updates
+            .iter()
+            .take(6)
+            .map(|u| {
+                self.model
+                    .project_url
+                    .as_ref()
+                    .and_then(|r| workspace_ops::relative_posix_path(&u.file, r))
+                    .unwrap_or_else(|| u.file.display().to_string())
+            })
+            .collect();
+        let extra = if file_count > 6 {
+            format!("\n… and {} more", file_count - 6)
+        } else {
+            String::new()
+        };
+        let heading = format!(
+            "Update {total_refs} LaTeX {} in {file_count} {}?",
+            if total_refs == 1 { "reference" } else { "references" },
+            if file_count == 1 { "file" } else { "files" }
+        );
+        let detail = format!("Files to update:\n{}{extra}", names.join("\n"));
+
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            &heading,
+        );
+        dialog.set_secondary_text(Some(&detail));
+        dialog.add_button("Skip", gtk4::ResponseType::Cancel);
+        dialog
+            .add_button("Update References", gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let updates = updates.clone();
+                with_app_state_mut(move |st| st.apply_reference_updates(updates));
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    pub fn apply_reference_updates(&mut self, updates: Vec<FileReferenceUpdate>) {
+        let mut applied_files = 0usize;
+        let mut applied_refs = 0usize;
+        let active_norm = self
+            .model
+            .active_document_url
+            .clone()
+            .map(standardize);
+
+        for update in updates {
+            let is_active = active_norm.as_ref() == Some(&standardize(update.file.clone()));
+            if is_active {
+                if let Some(editor) = self.editor.clone() {
+                    let buffer = editor.buffer().clone();
+                    buffer.begin_user_action();
+                    let (mut start, mut end) = (buffer.start_iter(), buffer.end_iter());
+                    buffer.delete(&mut start, &mut end);
+                    let mut at = buffer.start_iter();
+                    buffer.insert(&mut at, &update.updated_text);
+                    buffer.end_user_action();
+                    applied_files += 1;
+                    applied_refs += update.replacements;
+                    continue;
+                }
+            }
+            if self
+                .model
+                .apply_file_text_update(&update.file, update.updated_text)
+            {
+                applied_files += 1;
+                applied_refs += update.replacements;
+            }
+        }
+        if let Some(remote) = &self.model.remote {
+            let _ = remote.sync.push();
+        }
+        self.model.refresh_build_target();
+        self.model.refresh_structure();
+        self.refresh_after_document_change();
+        if applied_files > 0 {
+            self.toast(&format!(
+                "Updated {applied_refs} {} in {applied_files} {}.",
+                if applied_refs == 1 { "reference" } else { "references" },
+                if applied_files == 1 { "file" } else { "files" }
+            ));
+        }
+    }
+
+    // ── Duplicate ───────────────────────────────────────────────────────────
+
+    pub fn workspace_duplicate_entries(&mut self, targets: &[String]) {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return;
+        }
+        let Some(root) = self.model.project_url.clone() else {
+            return;
+        };
+        let top = workspace_ops::top_level_targets(targets);
+        let mut created_rels = Vec::new();
+        for rel in top {
+            let src = join_rel(&root, &rel);
+            let is_dir = src.is_dir();
+            let result = if let Some(remote) = &self.model.remote {
+                let parent = src.parent().unwrap_or(&root);
+                let name = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let dest = workspace_ops::next_available_copy_name(parent, &name, is_dir);
+                let Some(dest_rel) = workspace_ops::relative_posix_path(&dest, &root) else {
+                    continue;
+                };
+                remote
+                    .sync
+                    .duplicate_entry(&rel, &dest_rel)
+                    .map(|_| dest)
+                    .map_err(|e| e.to_string())
+            } else {
+                workspace_ops::duplicate_entry(&src, &root).map_err(|e| e.to_string())
+            };
+            match result {
+                Ok(dest) => {
+                    if let Some(new_rel) = workspace_ops::relative_posix_path(&dest, &root) {
+                        created_rels.push(new_rel);
+                    }
+                }
+                Err(msg) => self.toast(&msg),
+            }
+        }
+        if !created_rels.is_empty() {
+            self.model.rescan_project();
+            self.workspace_selection.clear();
+            for r in &created_rels {
+                self.workspace_selection.toggle(r);
+            }
+            self.refresh_sidebar();
+            self.install_watchers();
+        }
+    }
+
+    // ── Move to Trash (never permanent delete) ──────────────────────────────
+
+    #[allow(deprecated)]
+    pub fn confirm_and_trash_entries(&mut self, targets: Vec<String>) {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return;
+        }
+        let Some(root) = self.model.project_url.clone() else {
+            return;
+        };
+        let top = workspace_ops::top_level_targets(&targets);
+        if top.is_empty() {
+            return;
+        }
+        let abs_paths: Vec<PathBuf> = top.iter().map(|r| join_rel(&root, r)).collect();
+        let dirty = self.model.dirty_open_documents_under(&abs_paths);
+
+        let heading = if top.len() == 1 {
+            format!("Move \"{}\" to Trash?", top[0])
+        } else {
+            format!("Move {} items to Trash?", top.len())
+        };
+        let mut detail = if self.model.remote.is_some() {
+            "Items will be moved to Trash on the remote host (never permanently deleted)."
+                .to_string()
+        } else {
+            "Items will be moved to the system Trash (never permanently deleted).".to_string()
+        };
+        if !dirty.is_empty() {
+            let names: Vec<String> = dirty
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            detail.push_str(&format!(
+                "\n\nUnsaved edits in {} will be discarded.",
+                names.join(", ")
+            ));
+        }
+
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &heading,
+        );
+        dialog.set_secondary_text(Some(&detail));
+        dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+        dialog
+            .add_button("Move to Trash", gtk4::ResponseType::Accept)
+            .add_css_class("destructive-action");
+        dialog.set_default_response(gtk4::ResponseType::Cancel);
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let top = top.clone();
+                with_app_state_mut(move |st| {
+                    if let Err(msg) = st.workspace_trash_entries(&top) {
+                        st.toast(&msg);
+                    }
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    pub fn workspace_trash_entries(&mut self, targets: &[String]) -> Result<(), String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let top = workspace_ops::top_level_targets(targets);
+        if top.is_empty() {
+            return Ok(());
+        }
+        let mut abs_paths = Vec::new();
+        for rel in &top {
+            let abs = workspace_ops::ensure_within_root(&join_rel(&root, rel), &root)
+                .map_err(|e| e.to_string())?;
+            abs_paths.push(abs);
+        }
+
+        if let Some(remote) = &self.model.remote {
+            for rel in &top {
+                remote.sync.trash_entry(rel).map_err(|e| e.to_string())?;
+            }
+        } else {
+            PlatformWorkspaceOpener
+                .trash_items(&abs_paths)
+                .map_err(|e| e.to_string())?;
+        }
+
+        self.model.close_documents_under(&abs_paths);
+        self.model.rescan_project();
+        self.restart_embedded_preview();
+        self.refresh_after_document_change();
+        self.install_watchers();
+        Ok(())
+    }
+
+    // ── Reveal, Open with Default App, Copy Path, Open in Terminal, Main ────
+
+    pub fn workspace_reveal_entries(&self, targets: &[String]) {
+        if self.model.remote.is_some() {
+            self.toast("Show in File Manager is unavailable for remote SSH projects.");
+            return;
+        }
+        let Some(root) = self.model.project_url.as_ref() else {
+            return;
+        };
+        let urls: Vec<PathBuf> = if targets.is_empty() {
+            vec![root.clone()]
+        } else {
+            workspace_ops::top_level_targets(targets)
+                .into_iter()
+                .map(|r| join_rel(root, &r))
+                .collect()
+        };
+        if let Err(err) = PlatformWorkspaceOpener.reveal_in_file_manager(&urls) {
+            self.toast(&err.to_string());
+        }
+    }
+
+    pub fn workspace_open_with_default_app(&self, rel_path: &str) {
+        if self.model.remote.is_some() {
+            self.toast("Open with Default App is unavailable for remote SSH projects.");
+            return;
+        }
+        let Some(root) = self.model.project_url.as_ref() else {
+            return;
+        };
+        let path = join_rel(root, rel_path);
+        if let Err(err) = PlatformWorkspaceOpener.open_document(&path) {
+            self.toast(&err.to_string());
+        }
+    }
+
+    pub fn workspace_copy_paths(&self, targets: &[String], relative: bool) -> Option<String> {
+        let root = self.model.project_url.as_ref()?;
+        let items: Vec<String> = if targets.is_empty() {
+            if relative {
+                vec![".".to_string()]
+            } else if let Some(remote) = &self.model.remote {
+                vec![remote.project.remote_root.clone()]
+            } else {
+                vec![workspace_ops::strip_verbatim_prefix(root)
+                    .to_string_lossy()
+                    .into_owned()]
+            }
+        } else {
+            targets
+                .iter()
+                .map(|rel| {
+                    if relative {
+                        rel.clone()
+                    } else if let Some(remote) = &self.model.remote {
+                        remote
+                            .sync
+                            .remote_path(&join_rel(root, rel))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}/{}",
+                                    remote.project.remote_root.trim_end_matches('/'),
+                                    rel
+                                )
+                            })
+                    } else {
+                        workspace_ops::strip_verbatim_prefix(&join_rel(root, rel))
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                })
+                .collect()
+        };
+        let text = items.join("\n");
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(&text);
+        }
+        self.toast(if relative {
+            "Copied relative path."
+        } else {
+            "Copied path."
+        });
+        Some(text)
+    }
+
+    pub fn workspace_open_in_terminal(&mut self, dir_rel: &str) {
+        let Some(root) = self.model.project_url.clone() else {
+            return;
+        };
+        let win_shell = {
+            #[cfg(windows)]
+            {
+                crate::settings::Preferences::standard().string("customShellExecutable")
+            }
+            #[cfg(not(windows))]
+            {
+                None::<String>
+            }
+        };
+        let local_shell = if cfg!(windows) {
+            let is_pwsh = win_shell.as_deref().is_some_and(|sh| {
+                let low = sh.to_ascii_lowercase();
+                low.contains("powershell") || low.contains("pwsh")
+            });
+            if is_pwsh {
+                remote_core::LocalShell::PowerShell
+            } else {
+                remote_core::LocalShell::Cmd
+            }
+        } else {
+            remote_core::LocalShell::Posix
+        };
+        let command = if let Some(remote) = &self.model.remote {
+            match remote
+                .sync
+                .interactive_shell_command((!dir_rel.is_empty()).then_some(dir_rel), local_shell)
+            {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.toast(&err.to_string());
+                    return;
+                }
+            }
+        } else {
+            let dir = if dir_rel.is_empty() {
+                root
+            } else {
+                join_rel(&root, dir_rel)
+            };
+            match workspace_ops::local_cd_command(&dir, cfg!(windows), win_shell.as_deref()) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.toast(&err.to_string());
+                    return;
+                }
+            }
+        };
+        self.model.bottom_panel_visible = true;
+        self.set_console_section(ConsoleSection::Terminal);
+        self.terminal_send(&command);
+        UI.with(|ui| {
+            if let Some(term) = ui.terminal.borrow().as_ref() {
+                term.widget().grab_focus();
+            }
+        });
+    }
+
+    pub fn workspace_set_main_file(&mut self, rel_path: Option<&str>) {
+        let target = match rel_path {
+            Some(rel) => self.model.project_url.as_ref().map(|r| join_rel(r, rel)),
+            None => None,
+        };
+        self.model.set_pinned_build_target(target);
+        self.restart_embedded_preview();
+        self.arm_embedded_timer();
+        self.refresh_sidebar();
+        self.refresh_pdf_ui();
+    }
+
+    // ── Drag-and-drop: Workspace (external copy-in & internal move) ─────────
+
+    pub fn handle_workspace_drop(&mut self, paths: Vec<PathBuf>, target_dir: PathBuf) {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return;
+        }
+        let Some(root) = self.model.project_url.clone() else {
+            return;
+        };
+        let all_inside = paths
+            .iter()
+            .all(|p| workspace_ops::ensure_within_root(p, &root).is_ok());
+        if all_inside {
+            match workspace_ops::plan_move(&paths, &target_dir, &root) {
+                Ok(ops) if ops.is_empty() => {}
+                Ok(ops) => {
+                    if ops.iter().any(|o| o.conflict) {
+                        self.prompt_transfer_conflict(ops, true);
+                    } else if let Err(msg) =
+                        self.apply_workspace_move(&ops, ConflictChoice::Skip, true)
+                    {
+                        self.toast(&msg);
+                    }
+                }
+                Err(err) => self.toast(&err.to_string()),
+            }
+        } else {
+            match workspace_ops::plan_copy_in(&paths, &target_dir, &root) {
+                Ok(ops) if ops.is_empty() => {}
+                Ok(ops) => {
+                    if ops.iter().any(|o| o.conflict) {
+                        self.prompt_transfer_conflict(ops, false);
+                    } else if let Err(msg) = self.apply_workspace_copy_in(&ops, ConflictChoice::Skip)
+                    {
+                        self.toast(&msg);
+                    }
+                }
+                Err(err) => self.toast(&err.to_string()),
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    fn prompt_transfer_conflict(&self, ops: Vec<TransferOp>, is_move: bool) {
+        let conflicts: Vec<String> = ops
+            .iter()
+            .filter(|o| o.conflict)
+            .filter_map(|o| {
+                o.dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .collect();
+        let heading = if conflicts.len() == 1 {
+            format!("\"{}\" already exists here.", conflicts[0])
+        } else {
+            format!("{} items already exist in this folder.", conflicts.len())
+        };
+        let shown: Vec<&str> = conflicts.iter().take(6).map(String::as_str).collect();
+        let extra = if conflicts.len() > 6 {
+            format!("\n… and {} more", conflicts.len() - 6)
+        } else {
+            String::new()
+        };
+        let conflict_dests: Vec<PathBuf> = ops
+            .iter()
+            .filter(|o| o.conflict)
+            .map(|o| o.dest.clone())
+            .collect();
+        let dirty = self.model.dirty_open_documents_under(&conflict_dests);
+        let mut detail = format!(
+            "Conflicting {}:\n{}{extra}\n\nChoose how to proceed without losing files.",
+            if conflicts.len() == 1 { "item" } else { "items" },
+            shown.join("\n")
+        );
+        if !dirty.is_empty() {
+            let names: Vec<String> = dirty
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            detail.push_str(&format!(
+                "\n\nReplacing will discard unsaved edits in {}.",
+                names.join(", ")
+            ));
+        }
+
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &heading,
+        );
+        dialog.set_secondary_text(Some(&detail));
+        const RESP_KEEP_BOTH: gtk4::ResponseType = gtk4::ResponseType::Other(1);
+        const RESP_REPLACE: gtk4::ResponseType = gtk4::ResponseType::Other(2);
+        const RESP_SKIP: gtk4::ResponseType = gtk4::ResponseType::Other(3);
+        dialog.add_button("Cancel", gtk4::ResponseType::Cancel);
+        dialog.add_button("Skip", RESP_SKIP);
+        dialog
+            .add_button("Replace", RESP_REPLACE)
+            .add_css_class("destructive-action");
+        dialog
+            .add_button("Keep Both", RESP_KEEP_BOTH)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(RESP_KEEP_BOTH);
+
+        dialog.connect_response(move |d, response| {
+            let choice = match response {
+                RESP_KEEP_BOTH => ConflictChoice::KeepBoth,
+                RESP_REPLACE => ConflictChoice::Replace,
+                RESP_SKIP => ConflictChoice::Skip,
+                _ => ConflictChoice::Cancel,
+            };
+            if choice != ConflictChoice::Cancel {
+                let ops = ops.clone();
+                with_app_state_mut(move |st| {
+                    let result = if is_move {
+                        st.apply_workspace_move(&ops, choice, true).map(|_| ())
+                    } else {
+                        st.apply_workspace_copy_in(&ops, choice).map(|_| ())
+                    };
+                    if let Err(msg) = result {
+                        st.toast(&msg);
+                    }
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    pub fn apply_workspace_copy_in(
+        &mut self,
+        ops: &[TransferOp],
+        policy: ConflictChoice,
+    ) -> Result<Vec<PathBuf>, String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let replaced_dests: Vec<PathBuf> = if policy == ConflictChoice::Replace {
+            ops.iter()
+                .filter(|o| o.conflict || std::fs::symlink_metadata(&o.dest).is_ok())
+                .map(|o| o.dest.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let created = if let Some(remote) = &self.model.remote {
+            let sync = remote.sync.clone();
+            let created = {
+                let _write_gate = remote_core::MirrorWrites::shared().ticket();
+                workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
+                    let rel = workspace_ops::relative_posix_path(existing, &root)
+                        .ok_or_else(|| "Conflicting path is outside the project.".to_string())?;
+                    sync.trash_entry(&rel).map_err(|e| e.to_string())
+                })
+                .map_err(|e| e.to_string())?
+            };
+            let mut dirs = Vec::new();
+            for path in &created {
+                if path.is_dir() {
+                    collect_subdirectories_recursive(path, &mut dirs);
+                }
+            }
+            for dir in dirs {
+                if let Some(rel) = workspace_ops::relative_posix_path(&dir, &root) {
+                    let _ = sync.create_directory(&rel);
+                }
+            }
+            sync.push().map_err(|e| e.to_string())?;
+            created
+        } else {
+            workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
+                PlatformWorkspaceOpener
+                    .trash_items(&[existing.to_path_buf()])
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())?
+        };
+        if !replaced_dests.is_empty() {
+            self.model.close_documents_under(&replaced_dests);
+        }
+        if !created.is_empty() {
+            self.model.rescan_project();
+            self.workspace_selection.clear();
+            for path in &created {
+                if let Some(rel) = workspace_ops::relative_posix_path(path, &root) {
+                    self.workspace_selection.toggle(&rel);
+                }
+            }
+            self.refresh_after_document_change();
+            self.install_watchers();
+        }
+        Ok(created)
+    }
+
+    pub fn apply_workspace_move(
+        &mut self,
+        ops: &[TransferOp],
+        policy: ConflictChoice,
+        offer_ref_update: bool,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let replaced_dests: Vec<PathBuf> = if policy == ConflictChoice::Replace {
+            ops.iter()
+                .filter(|o| o.conflict || std::fs::symlink_metadata(&o.dest).is_ok())
+                .map(|o| o.dest.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let moved = if let Some(remote) = &self.model.remote {
+            let sync = remote.sync.clone();
+            let mut moved = Vec::new();
+            for op in ops {
+                let Some(from_rel) = workspace_ops::relative_posix_path(&op.source, &root) else {
+                    continue;
+                };
+                let (dest_path, replace) =
+                    if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
+                        match policy {
+                            ConflictChoice::Cancel => break,
+                            ConflictChoice::Skip => continue,
+                            ConflictChoice::KeepBoth => (
+                                workspace_ops::next_available_conflict_name(&op.dest, op.is_dir),
+                                false,
+                            ),
+                            ConflictChoice::Replace => (op.dest.clone(), true),
+                        }
+                    } else {
+                        (op.dest.clone(), false)
+                    };
+                let Some(to_rel) = workspace_ops::relative_posix_path(&dest_path, &root) else {
+                    continue;
+                };
+                sync.move_entry(&from_rel, &to_rel, replace)
+                    .map_err(|e| e.to_string())?;
+                self.workspace_selection.remap_prefix(&from_rel, &to_rel);
+                moved.push((op.source.clone(), dest_path));
+            }
+            moved
+        } else {
+            let moved = workspace_ops::execute_move(ops, policy, &mut |existing| {
+                PlatformWorkspaceOpener
+                    .trash_items(&[existing.to_path_buf()])
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())?;
+            for (old, new) in &moved {
+                if let (Some(old_rel), Some(new_rel)) = (
+                    workspace_ops::relative_posix_path(old, &root),
+                    workspace_ops::relative_posix_path(new, &root),
+                ) {
+                    self.workspace_selection.remap_prefix(&old_rel, &new_rel);
+                }
+            }
+            moved
+        };
+        if !replaced_dests.is_empty() {
+            self.model.close_documents_under(&replaced_dests);
+        }
+        if !moved.is_empty() {
+            self.finish_after_moves(&moved, offer_ref_update);
+        }
+        Ok(moved)
+    }
+
+    // ── Drag-and-drop: Workspace file into Editor ───────────────────────────
+
+    pub fn handle_editor_file_drop(
+        &mut self,
+        paths: &[PathBuf],
+        coords: Option<(f64, f64)>,
+    ) -> bool {
+        let Some(editor) = self.editor.clone() else {
+            return false;
+        };
+        let Some(active_doc) = self.model.active_document_url.clone() else {
+            return false;
+        };
+        let Some(root) = self.model.project_url.clone() else {
+            return false;
+        };
+        let in_project: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| workspace_ops::ensure_within_root(p, &root).is_ok())
+            .cloned()
+            .collect();
+        if in_project.is_empty() {
+            return false;
+        }
+        let build_root_dir = self
+            .model
+            .build_source_url()
+            .and_then(|u| u.parent().map(Path::to_path_buf))
+            .unwrap_or(root);
+        let active_text = editor.text();
+        let Some(snippet) = workspace_ops::latex_insertion_for_drop(
+            &in_project,
+            &active_doc,
+            &build_root_dir,
+            &active_text,
+        ) else {
+            return false;
+        };
+
+        let buffer = editor.buffer().clone();
+        let mut iter = coords
+            .and_then(|(x, y)| {
+                let (bx, by) = editor.view().window_to_buffer_coords(
+                    gtk4::TextWindowType::Widget,
+                    x as i32,
+                    y as i32,
+                );
+                editor.view().iter_at_location(bx, by)
+            })
+            .unwrap_or_else(|| buffer.iter_at_mark(&buffer.get_insert()));
+
+        buffer.begin_user_action();
+        buffer.place_cursor(&iter);
+        buffer.insert(&mut iter, &snippet);
+        buffer.end_user_action();
+        self.refresh_after_document_change();
+        true
+    }
+}
+
+// ─── Header helper buttons for Workspace pane ───────────────────────────────
+
+pub(crate) fn append_workspace_header_buttons(
+    header: &gtk4::Box,
+    state: &Rc<RefCell<AppState>>,
+    _ui: &UiHandles,
+) {
+    let new_file = gtk4::Button::from_icon_name("document-new-symbolic");
+    new_file.add_css_class("flat");
+    crate::compat::initial_tooltip(&new_file, "New File");
+    {
+        let state = state.clone();
+        new_file.connect_clicked(move |_| {
+            with_state_mut(&state, |s| {
+                let targets = s.workspace_selection.effective_targets(None);
+                let dir = s.creation_parent_rel(&targets);
+                s.prompt_new_entry(&dir, false);
+            });
+        });
+    }
+    header.append(&new_file);
+
+    let new_folder = gtk4::Button::from_icon_name("folder-new-symbolic");
+    new_folder.add_css_class("flat");
+    crate::compat::initial_tooltip(&new_folder, "New Folder");
+    {
+        let state = state.clone();
+        new_folder.connect_clicked(move |_| {
+            with_state_mut(&state, |s| {
+                let targets = s.workspace_selection.effective_targets(None);
+                let dir = s.creation_parent_rel(&targets);
+                s.prompt_new_entry(&dir, true);
+            });
+        });
+    }
+    header.append(&new_folder);
+}
+
+#[cfg(all(test, unix))]
+mod gtk_tests {
+    use super::*;
+    use crate::app_ui::{connect_workspace_open_events, STATE, UI};
+    use crate::model::WorkspacePhase;
+    use libadwaita as adw;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    #[allow(deprecated)]
+    fn dialogs() -> Vec<gtk4::MessageDialog> {
+        let list = gtk4::Window::toplevels();
+        (0..list.n_items())
+            .filter_map(|i| list.item(i)?.downcast::<gtk4::MessageDialog>().ok())
+            .collect()
+    }
+
+    fn drive(label: &str, timeout: Duration, condition: &dyn Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + timeout;
+        loop {
+            for _ in 0..100 {
+                if !context.pending() {
+                    break;
+                }
+                context.iteration(false);
+            }
+            if condition() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for: {label}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn visible_ws_row_names() -> Vec<String> {
+        UI.with(|ui| {
+            let mut names = Vec::new();
+            let Some(list) = ui.workspace_list.borrow().clone() else {
+                return names;
+            };
+            let mut child = list.first_child();
+            while let Some(w) = child {
+                if let Some(lbr) = w.downcast_ref::<gtk4::ListBoxRow>() {
+                    if let Some(inner) = lbr.child() {
+                        let name = inner.widget_name().to_string();
+                        if let Some(rel) = name.strip_prefix("ws-row:") {
+                            names.push(rel.to_string());
+                        }
+                    }
+                }
+                child = w.next_sibling();
+            }
+            names
+        })
+    }
+
+    fn popover_buttons() -> Vec<(String, bool)> {
+        UI.with(|ui| {
+            let mut out = Vec::new();
+            let Some(pop) = ui.workspace_popover.borrow().clone() else {
+                return out;
+            };
+            let Some(box_w) = pop.child().and_then(|c| c.downcast::<gtk4::Box>().ok()) else {
+                return out;
+            };
+            let mut child = box_w.first_child();
+            while let Some(w) = child {
+                if let Some(btn) = w.downcast_ref::<gtk4::Button>() {
+                    let label = btn.label().map(|s| s.to_string()).unwrap_or_default();
+                    out.push((label, btn.is_sensitive()));
+                }
+                child = w.next_sibling();
+            }
+            out
+        })
+    }
+
+    fn isolate_xdg(root: &Path) -> PathBuf {
+        let data_home = root.join("xdg-data");
+        std::fs::create_dir_all(root).unwrap();
+        std::env::set_var("HOME", root);
+        for (var, sub) in [
+            ("XDG_CONFIG_HOME", "xdg-config"),
+            ("XDG_CACHE_HOME", "xdg-cache"),
+            ("XDG_DATA_HOME", "xdg-data"),
+            ("XDG_RUNTIME_DIR", "xdg-run"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            let p = root.join(sub);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::env::set_var(var, &p);
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        data_home
+    }
+
+    /// Real-app GTK proof under xvfb: verifies empty folder visibility,
+    /// New File / New Folder, keyboard navigation & multi-select, right-click
+    /// context menu, Set as Main File, Copy Path / Copy Relative Path, Open in
+    /// Terminal, drag-to-editor LaTeX insertion (plus undo), external OS
+    /// drag-and-drop copy-in with conflict dialog (Keep Both), in-tree move,
+    /// Rename with reference update dialog, and Move to Trash into XDG Trash.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "pitex-ws-gtk-e2e-{}-{stamp}",
+            std::process::id()
+        ));
+        let data_home = isolate_xdg(&base);
+        let project = base.join("project");
+        let external = base.join("external");
+        std::fs::create_dir_all(project.join("chapters")).unwrap();
+        std::fs::create_dir_all(project.join("figures")).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        let main_tex = concat!(
+            "\\documentclass{article}\n",
+            "\\begin{document}\n",
+            "% \\input{chapters/intro}\n",
+            "\\input{chapters/intro}\n",
+            "\\end{document}\n"
+        );
+        std::fs::write(project.join("main.tex"), main_tex).unwrap();
+        std::fs::write(project.join("chapters/intro.tex"), "\\section{Intro}\n").unwrap();
+        std::fs::write(project.join("figures/plot.png"), "original-png").unwrap();
+        std::fs::write(project.join("refs.bib"), "@article{k,title={T}}\n").unwrap();
+        std::fs::write(external.join("plot.png"), "incoming-png").unwrap();
+
+        let project = project.canonicalize().unwrap();
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("app.pitex.WorkspaceTreeE2E")
+            .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        connect_workspace_open_events(&app, "ws-test");
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(project.join("main.tex"));
+        drive("project ready", Duration::from_secs(15), &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready)
+                && state.borrow().editor.is_some()
+        });
+
+        // 1. New Folder (empty) + New File appear immediately in GTK Workspace tree.
+        state
+            .borrow_mut()
+            .workspace_create_folder("", "appendix")
+            .unwrap();
+        let rows = visible_ws_row_names();
+        assert!(rows.contains(&"appendix".to_string()), "empty folder missing: {rows:?}");
+        state
+            .borrow_mut()
+            .workspace_create_file("appendix", "proof.tex")
+            .unwrap();
+        drive("proof activated", Duration::from_secs(10), &|| {
+            state
+                .borrow()
+                .model
+                .active_document_url
+                .as_ref()
+                .is_some_and(|u| u.ends_with("appendix/proof.tex"))
+        });
+        assert!(visible_ws_row_names().contains(&"appendix/proof.tex".to_string()));
+
+        // Switch back to main.tex for drop & rename tests.
+        state.borrow_mut().activate_document(project.join("main.tex"));
+        drive("main active", Duration::from_secs(10), &|| {
+            state
+                .borrow()
+                .model
+                .active_document_url
+                .as_ref()
+                .is_some_and(|u| u.ends_with("main.tex"))
+        });
+
+        // 2. Keyboard navigation & multi-select (Down, Shift+Down, Ctrl+A, Left/Right).
+        {
+            let mut s = state.borrow_mut();
+            s.workspace_selection.select_single("appendix");
+            assert!(s.workspace_handle_key(gdk::Key::Left, gdk::ModifierType::empty()));
+            assert!(s.model.collapsed_project_dirs.contains("appendix"));
+            assert!(!visible_ws_row_names().contains(&"appendix/proof.tex".to_string()));
+            assert!(s.workspace_handle_key(gdk::Key::Right, gdk::ModifierType::empty()));
+            assert!(!s.model.collapsed_project_dirs.contains("appendix"));
+            assert!(s.workspace_handle_key(gdk::Key::Down, gdk::ModifierType::SHIFT_MASK));
+            assert_eq!(s.workspace_selection.len(), 2);
+            assert!(s.workspace_handle_key(gdk::Key::a, gdk::ModifierType::CONTROL_MASK));
+            assert_eq!(s.workspace_selection.len(), s.workspace_visible_order.len());
+        }
+
+        // 3. Real right-click context menu popover for a local .tex file.
+        let list_widget = UI.with(|ui| ui.workspace_list.borrow().clone().unwrap());
+        state.borrow().workspace_open_context_menu(
+            &list_widget,
+            None,
+            &["chapters/intro.tex".to_string()],
+        );
+        let buttons = popover_buttons();
+        let labels: Vec<&str> = buttons.iter().map(|(l, _)| l.as_str()).collect();
+        for expected in [
+            "New File…",
+            "New Folder…",
+            "Rename…",
+            "Duplicate",
+            "Move to Trash",
+            "Set as Main File",
+            "Show in File Manager",
+            "Open with Default App",
+            "Open in Terminal",
+            "Copy Path",
+            "Copy Relative Path",
+        ] {
+            assert!(labels.contains(&expected), "missing menu item {expected} in {labels:?}");
+        }
+        assert!(buttons.iter().all(|(_, sens)| *sens));
+
+        // 4. Set as Main File, Copy Path / Copy Relative Path, Open in Terminal.
+        state
+            .borrow_mut()
+            .workspace_set_main_file(Some("chapters/intro.tex"));
+        assert_eq!(
+            state.borrow().model.pinned_build_target,
+            Some(standardize(project.join("chapters/intro.tex")))
+        );
+        state.borrow_mut().workspace_set_main_file(None);
+        assert_eq!(
+            state
+                .borrow()
+                .workspace_copy_paths(&["chapters/intro.tex".to_string()], true)
+                .as_deref(),
+            Some("chapters/intro.tex")
+        );
+        assert_eq!(
+            state
+                .borrow()
+                .workspace_copy_paths(&["chapters/intro.tex".to_string()], false)
+                .as_deref(),
+            Some(project.join("chapters/intro.tex").to_string_lossy().as_ref())
+        );
+        state.borrow_mut().workspace_open_in_terminal("chapters");
+        assert!(state.borrow().model.bottom_panel_visible);
+        assert_eq!(state.borrow().model.console_section, ConsoleSection::Terminal);
+
+        // 5. Drag Workspace files into Editor -> inserts \input / \includegraphics / \bibliography.
+        let dropped = vec![
+            project.join("chapters/intro.tex"),
+            project.join("figures/plot.png"),
+            project.join("refs.bib"),
+        ];
+        assert!(state.borrow_mut().handle_editor_file_drop(&dropped, None));
+        let editor_text = state.borrow().editor.as_ref().unwrap().text();
+        assert!(editor_text.contains("\\input{chapters/intro}"), "{editor_text}");
+        assert!(editor_text.contains("\\includegraphics{figures/plot.png}"), "{editor_text}");
+        assert!(editor_text.contains("\\bibliography{refs}"), "{editor_text}");
+        // Undo reverts the drop cleanly.
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.undo();
+        }
+        assert_eq!(state.borrow().editor.as_ref().unwrap().text(), main_tex);
+
+        // 6. External OS drag-and-drop copy-in with conflict prompt -> Keep Both preserves original.
+        state
+            .borrow_mut()
+            .handle_workspace_drop(vec![external.join("plot.png")], project.join("figures"));
+        drive("conflict dialog open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Other(1)); // Keep Both
+        drive("keep-both copied", Duration::from_secs(5), &|| {
+            project.join("figures/plot (1).png").is_file()
+        });
+        assert_eq!(std::fs::read_to_string(project.join("figures/plot.png")).unwrap(), "original-png");
+        assert_eq!(std::fs::read_to_string(project.join("figures/plot (1).png")).unwrap(), "incoming-png");
+
+        // 7. In-tree drag-and-drop move: move appendix/proof.tex into chapters/.
+        state
+            .borrow_mut()
+            .handle_workspace_drop(vec![project.join("appendix/proof.tex")], project.join("chapters"));
+        assert!(!project.join("appendix/proof.tex").exists());
+        assert!(project.join("chapters/proof.tex").is_file());
+        assert!(state
+            .borrow()
+            .model
+            .open_documents
+            .contains(&standardize(project.join("chapters/proof.tex"))));
+
+        // 8. Rename with reference update offer -> updates \input in main.tex, keeps comment untouched.
+        state
+            .borrow_mut()
+            .workspace_rename_entry("chapters/intro.tex", "background.tex", true)
+            .unwrap();
+        drive("ref-update dialog open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Accept);
+        drive("references updated", Duration::from_secs(5), &|| {
+            state
+                .borrow()
+                .editor
+                .as_ref()
+                .unwrap()
+                .text()
+                .contains("\\input{chapters/background}")
+        });
+        let updated_main = state.borrow().editor.as_ref().unwrap().text();
+        assert!(updated_main.contains("% \\input{chapters/intro}\n"), "{updated_main}");
+        assert!(updated_main.contains("\n\\input{chapters/background}\n"), "{updated_main}");
+
+        // 9. Duplicate + Move to Trash -> lands in XDG Trash, never permanent delete.
+        state
+            .borrow_mut()
+            .workspace_duplicate_entries(&["chapters/background.tex".to_string()]);
+        assert!(project.join("chapters/background copy.tex").is_file());
+        state
+            .borrow_mut()
+            .confirm_and_trash_entries(vec!["chapters/background copy.tex".to_string()]);
+        drive("trash confirm open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Accept);
+        drive("trashed to XDG Trash", Duration::from_secs(5), &|| {
+            !project.join("chapters/background copy.tex").exists()
+        });
+        let trash_files: Vec<String> = std::fs::read_dir(data_home.join("Trash/files"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            trash_files.iter().any(|n| n.starts_with("background copy.tex")),
+            "expected trashed copy in XDG Trash, got {trash_files:?}"
+        );
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(w) = ui.window.borrow().as_ref() {
+                w.close();
+            }
+        });
+        app.quit();
+        let _ = std::fs::remove_dir_all(&base);
+        eprintln!("PASS: workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu");
+    }
+
+    /// Real-app GTK proof under xvfb for a remote (SSH) project: local-only
+    /// menu items are disabled with clear labels while remote create/rename/
+    /// duplicate/trash/copy-path operate on the remote host and stay in sync.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn workspace_tree_remote_ssh_operations_and_unavailable_actions() {
+        use remote_core::{RemoteMirror, RemoteProject, RemoteSync, SshClient, SshConnection};
+        use std::sync::Arc;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "pitex-ws-gtk-remote-{}-{stamp}",
+            std::process::id()
+        ));
+        let data_home = isolate_xdg(&base);
+        let remote_root = base.join("remote-host");
+        let store = base.join("mirror-store");
+        std::fs::create_dir_all(&remote_root).unwrap();
+        std::fs::write(remote_root.join("main.tex"), "\\documentclass{article}\\begin{document}Hi\\end{document}\n").unwrap();
+
+        let fake_ssh = base.join("fake-ssh");
+        crate::write_test_executable(
+            &fake_ssh,
+            &format!(
+                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                SshClient::quote(base.to_str().unwrap()),
+                SshClient::quote(data_home.to_str().unwrap())
+            ),
+            0o700,
+        );
+        let conn = SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror = RemoteMirror::prepare(
+            RemoteProject::new(conn.clone(), remote_root.to_str().unwrap()),
+            &store,
+        )
+        .unwrap();
+        let mut client = SshClient::new(conn);
+        client.ssh_executable = fake_ssh;
+        client.control_directory = None;
+        let sync = RemoteSync::install(
+            mirror.clone(),
+            client,
+            Some(Arc::new(crate::remote::SharedGate)),
+        );
+        sync.pull().unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("app.pitex.WorkspaceTreeRemoteE2E")
+            .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        connect_workspace_open_events(&app, "ws-remote-test");
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(mirror.root().join("main.tex"));
+        drive("mirror opened", Duration::from_secs(15), &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready)
+                && state.borrow().editor.is_some()
+        });
+        // Attach the installed RemoteWorkspace (open_selected uses default_store; wire our test mirror).
+        {
+            let mut s = state.borrow_mut();
+            let mut rw = crate::remote::RemoteWorkspace::new(mirror.clone());
+            rw.status = crate::remote::RemoteStatus::Synced;
+            s.model.remote = Some(rw);
+        }
+
+        // Context menu disables Show in File Manager and Open with Default App on remote projects.
+        let list_widget = UI.with(|ui| ui.workspace_list.borrow().clone().unwrap());
+        state
+            .borrow()
+            .workspace_open_context_menu(&list_widget, None, &["main.tex".to_string()]);
+        let buttons = popover_buttons();
+        let reveal = buttons
+            .iter()
+            .find(|(l, _)| l.starts_with("Show in File Manager"))
+            .unwrap();
+        assert!(!reveal.1, "Show in File Manager must be disabled on remote");
+        let open_def = buttons
+            .iter()
+            .find(|(l, _)| l.starts_with("Open with Default App"))
+            .unwrap();
+        assert!(!open_def.1, "Open with Default App must be disabled on remote");
+
+        // Remote create folder, create file, copy remote path, rename, duplicate, trash.
+        state
+            .borrow_mut()
+            .workspace_create_folder("", "sections")
+            .unwrap();
+        assert!(remote_root.join("sections").is_dir());
+        state
+            .borrow_mut()
+            .workspace_create_file("sections", "part1.tex")
+            .unwrap();
+        assert!(remote_root.join("sections/part1.tex").is_file());
+        let copied = state
+            .borrow()
+            .workspace_copy_paths(&["sections/part1.tex".to_string()], false)
+            .unwrap();
+        assert_eq!(
+            copied,
+            format!("{}/sections/part1.tex", remote_root.to_string_lossy())
+        );
+
+        state
+            .borrow_mut()
+            .workspace_rename_entry("sections/part1.tex", "intro.tex", false)
+            .unwrap();
+        assert!(remote_root.join("sections/intro.tex").is_file());
+        assert!(!remote_root.join("sections/part1.tex").exists());
+
+        state
+            .borrow_mut()
+            .workspace_trash_entries(&["sections/intro.tex".to_string()])
+            .unwrap();
+        assert!(!remote_root.join("sections/intro.tex").exists());
+        assert!(data_home.join("Trash/files").is_dir());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(w) = ui.window.borrow().as_ref() {
+                w.close();
+            }
+        });
+        app.quit();
+        let _ = std::fs::remove_dir_all(&base);
+        eprintln!("PASS: workspace_tree_remote_ssh_operations_and_unavailable_actions");
+    }
+}

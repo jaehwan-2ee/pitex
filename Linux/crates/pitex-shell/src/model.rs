@@ -715,6 +715,7 @@ impl From<WorkspaceOpenError> for OpenFailure {
 /// or the sidebar list, so the UI can say the listing is incomplete.
 pub struct ProjectFileScan {
     pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
     pub limited: bool,
 }
 
@@ -802,6 +803,7 @@ pub struct OpenedProject {
     pub root: PathBuf,
     pub selected: PathBuf,
     pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
     /// The walk hit a bound. The sidebar says the listing is incomplete.
     pub scan_limited: bool,
     pub initial_url: PathBuf,
@@ -1347,6 +1349,7 @@ pub struct WorkspaceModel {
     pub phase: WorkspacePhase,
     pub project_url: Option<PathBuf>,
     pub project_files: Vec<PathBuf>,
+    pub project_dirs: Vec<PathBuf>,
     /// `discover_tex_files` stopped early. The project list is incomplete.
     pub project_scan_limited: bool,
     pub document_project: project_feature::DocumentProject,
@@ -1566,6 +1569,7 @@ impl WorkspaceModel {
             phase: WorkspacePhase::NoProject,
             project_url: None,
             project_files: Vec::new(),
+            project_dirs: Vec::new(),
             project_scan_limited: false,
             document_project: Default::default(),
             collapsed_project_dirs: std::collections::HashSet::new(),
@@ -1809,6 +1813,7 @@ impl WorkspaceModel {
         let initial_url =
             Self::initial_opened_document(is_directory, &scan, selected, &mut resolver)?;
         let files = scan.files;
+        let directories = scan.directories;
         let initial_text = Self::read_exact_utf8(&initial_url)?;
         let file = Self::project_file(&initial_url, &root)?;
         let session = registry
@@ -1845,6 +1850,7 @@ impl WorkspaceModel {
             root,
             selected: selected.to_path_buf(),
             files,
+            directories,
             scan_limited: scan.limited,
             initial_url,
             session,
@@ -1861,6 +1867,7 @@ impl WorkspaceModel {
         }
         self.project_url = Some(opened.root.clone());
         self.project_files = opened.files;
+        self.project_dirs = opened.directories;
         self.project_scan_limited = opened.scan_limited;
         self.files_revision += 1;
         self.registered_sessions = vec![opened.session.clone()];
@@ -2547,6 +2554,7 @@ impl WorkspaceModel {
             }
         }
         self.project_files.clear();
+        self.project_dirs.clear();
         self.project_scan_limited = false;
         self.document_project = Default::default();
         self.files_revision += 1;
@@ -3693,6 +3701,7 @@ impl WorkspaceModel {
         let Some(root) = self.project_url.clone() else { return };
         if let Ok(discovered) = Self::discover_tex_files(&root, &root, true) {
             self.project_files = discovered.files;
+            self.project_dirs = discovered.directories;
             self.project_scan_limited = discovered.limited;
             self.files_revision += 1;
             self.refresh_build_target();
@@ -4304,18 +4313,27 @@ impl WorkspaceModel {
 
     pub fn toggle_pinned_build_target(&mut self) {
         let Some(url) = self.active_document_url.clone() else { return };
-        if url
-            .extension()
-            .map(|e| !e.eq_ignore_ascii_case("tex"))
-            .unwrap_or(true)
-        {
+        if !Self::is_tex(&url) {
             return;
         }
-        self.pinned_build_target = if self.pinned_build_target.as_ref() == Some(&url) {
+        let next = if self.pinned_build_target.as_ref() == Some(&url) {
             None
         } else {
             Some(url)
         };
+        self.set_pinned_build_target(next);
+    }
+
+    pub fn set_pinned_build_target(&mut self, target: Option<PathBuf>) {
+        let next = match target {
+            Some(url) if Self::is_tex(&url) => Some(standardize(url)),
+            Some(_) => return,
+            None => None,
+        };
+        if self.pinned_build_target == next {
+            return;
+        }
+        self.pinned_build_target = next;
         // A different build target retires pending/live work.
         self.invalidate_live();
         // The helper session is bound to one main document.
@@ -4326,6 +4344,181 @@ impl WorkspaceModel {
         self.restore_built_preview();
         // The outline and static issues follow the build target.
         self.refresh_structure();
+    }
+
+    /// Open documents under `targets` (matching a file or inside a folder) that
+    /// have unsaved changes.
+    pub fn dirty_open_documents_under(&self, targets: &[PathBuf]) -> Vec<PathBuf> {
+        let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        self.open_documents
+            .iter()
+            .filter(|url| {
+                let norm = standardize((*url).clone());
+                std_targets
+                    .iter()
+                    .any(|t| norm == *t || norm.starts_with(t))
+                    && self
+                        .open_session_snapshot(url)
+                        .is_some_and(|s| s.save_state != DocumentSaveState::Clean)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Closes open documents matching or inside `targets` and unpins a trashed
+    /// main file.
+    pub fn close_documents_under(&mut self, targets: &[PathBuf]) {
+        let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        let to_close: Vec<PathBuf> = self
+            .open_documents
+            .iter()
+            .filter(|url| {
+                let norm = standardize((*url).clone());
+                std_targets.iter().any(|t| norm == *t || norm.starts_with(t))
+            })
+            .cloned()
+            .collect();
+        for url in to_close {
+            self.close_document(&url);
+        }
+        if let Some(pinned) = &self.pinned_build_target {
+            let norm = standardize(pinned.clone());
+            if std_targets.iter().any(|t| norm == *t || norm.starts_with(t)) {
+                self.set_pinned_build_target(None);
+            }
+        }
+    }
+
+    /// Rebinds open sessions, tabs, active document, pinned build target, and
+    /// collapsed folder state after one or more files or folders moved/renamed.
+    /// Returns true if the active document's path changed.
+    pub fn adopt_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let Some(root) = self.project_url.clone() else { return false };
+        let norm_moves: Vec<(PathBuf, PathBuf)> = moves
+            .iter()
+            .map(|(old, new)| (standardize(old.clone()), standardize(new.clone())))
+            .collect();
+        let remap_path = |url: &Path| -> Option<PathBuf> {
+            let norm = standardize(url.to_path_buf());
+            for (old, new) in &norm_moves {
+                if norm == *old {
+                    return Some(new.clone());
+                }
+                if let Ok(tail) = norm.strip_prefix(old) {
+                    return Some(new.join(tail));
+                }
+            }
+            None
+        };
+
+        let mut active_moved = false;
+        let old_open = self.open_documents.clone();
+        for (idx, url) in old_open.iter().enumerate() {
+            let Some(new_url) = remap_path(url) else { continue };
+            let snapshot = self.open_session_snapshot(url);
+            if let Some(pos) = self.registered_sessions.iter().position(|s| {
+                Self::relative_path(url, &root)
+                    .map(|p| s.path() == &p)
+                    .unwrap_or(false)
+            }) {
+                let old_session = self.registered_sessions.remove(pos);
+                let _ = self.registry.close(&root, &old_session);
+            }
+            if let Ok(new_file) = Self::project_file(&new_url, &root) {
+                let disk_text = Self::read_exact_utf8(&new_url).ok();
+                let (text, baseline_hash) = match &snapshot {
+                    Some(snap) => (snap.text.to_string(), Some(snap.disk_baseline_hash)),
+                    None => {
+                        let t = disk_text.clone().unwrap_or_default();
+                        let h = DiskContentHash::hashing(&t);
+                        (t, Some(h))
+                    }
+                };
+                if let Ok(session) = self.registry.open(&root, &new_file, text, baseline_hash) {
+                    self.registered_sessions.push(session.clone());
+                    if self.active_document_url.as_deref() == Some(url.as_path()) {
+                        self.active_document_url = Some(new_url.clone());
+                        self.document_snapshot = Some(session.snapshot());
+                        active_moved = true;
+                    }
+                }
+            }
+            self.open_documents[idx] = new_url;
+        }
+
+        if let Some(pinned) = self.pinned_build_target.clone() {
+            if let Some(new_pinned) = remap_path(&pinned) {
+                self.pinned_build_target = Some(new_pinned);
+            }
+        }
+
+        let rel_moves: Vec<(String, String)> = norm_moves
+            .iter()
+            .filter_map(|(old, new)| {
+                Some((
+                    Self::relative_path(old, &root).ok()?.raw_value().to_string(),
+                    Self::relative_path(new, &root).ok()?.raw_value().to_string(),
+                ))
+            })
+            .collect();
+        if !rel_moves.is_empty() {
+            let mut next_collapsed = std::collections::HashSet::new();
+            for dir in &self.collapsed_project_dirs {
+                let mut mapped = dir.clone();
+                for (old, new) in &rel_moves {
+                    if mapped == *old {
+                        mapped = new.clone();
+                    } else if let Some(rest) =
+                        mapped.strip_prefix(old).and_then(|r| r.strip_prefix('/'))
+                    {
+                        mapped = format!("{new}/{rest}");
+                    }
+                }
+                next_collapsed.insert(mapped);
+            }
+            self.collapsed_project_dirs = next_collapsed;
+        }
+        self.files_revision += 1;
+        active_moved
+    }
+
+    /// Reads every `.tex` file in the project, using open buffer text when open.
+    pub fn project_tex_texts(&self) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        for url in &self.project_files {
+            if !Self::is_tex(url) {
+                continue;
+            }
+            let text = self
+                .open_session_snapshot(url)
+                .map(|s| s.text.to_string())
+                .or_else(|| read_text_capped(url));
+            if let Some(text) = text {
+                out.push((url.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// Applies an automated reference-update text replacement to a non-active
+    /// project file (updating a dirty open session in-memory or saving clean /
+    /// closed files atomically on disk).
+    pub fn apply_file_text_update(&mut self, url: &Path, new_text: String) -> bool {
+        if let Some(session) = self.session_for_url(url) {
+            let snap = session.snapshot();
+            if snap.save_state != DocumentSaveState::Clean {
+                return session
+                    .apply(
+                        document_session_core::DocumentMutation::ReplaceText(new_text),
+                        snap.revision,
+                    )
+                    .is_ok();
+            }
+        }
+        matches!(
+            self.transform_file_on_disk(url, |_| Some(new_text)),
+            DiskTransform::Saved
+        )
     }
 
     /// The expensive half of `refresh_build_target`: lexes every project
@@ -5709,6 +5902,7 @@ impl WorkspaceModel {
         let root_id = directory_identity(&root, &root_meta)
             .ok_or(WorkspaceOpenError::UnreadableProject)?;
         let mut files = Vec::new();
+        let mut discovered_dirs = Vec::new();
         let mut seen_files = HashSet::new();
         let mut seen_dirs = HashSet::new();
         seen_dirs.insert(root_id);
@@ -5787,6 +5981,10 @@ impl WorkspaceModel {
                     if !seen_dirs.insert(id) {
                         continue;
                     }
+                    let std_dir = standardize(path.clone());
+                    if Self::relative_path(&std_dir, &root).is_ok() {
+                        discovered_dirs.push(std_dir);
+                    }
                     queue.push_back(path);
                     continue;
                 }
@@ -5813,7 +6011,12 @@ impl WorkspaceModel {
             }
         }
         sort_files(&mut files);
-        Ok(ProjectFileScan { files, limited })
+        sort_files(&mut discovered_dirs);
+        Ok(ProjectFileScan {
+            files,
+            directories: discovered_dirs,
+            limited,
+        })
     }
 
     pub fn relative_path(
@@ -6330,11 +6533,11 @@ mod open_bounds {
     #[test]
     fn a_truncated_folder_with_no_source_is_too_large_to_open() {
         let mut resolver = TeXProjectResolver::new();
-        let empty = ProjectFileScan { files: Vec::new(), limited: false };
+        let empty = ProjectFileScan { files: Vec::new(), directories: Vec::new(), limited: false };
         let err = WorkspaceModel::initial_opened_document(true, &empty, Path::new("."), &mut resolver)
             .unwrap_err();
         assert!(matches!(err, WorkspaceOpenError::NoTexSources));
-        let limited = ProjectFileScan { files: Vec::new(), limited: true };
+        let limited = ProjectFileScan { files: Vec::new(), directories: Vec::new(), limited: true };
         let err = WorkspaceModel::initial_opened_document(true, &limited, Path::new("."), &mut resolver)
             .unwrap_err();
         assert!(matches!(err, WorkspaceOpenError::FolderTooLarge));

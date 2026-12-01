@@ -411,3 +411,19 @@ fn standardize_keeps_unresolvable_dotdot_on_relative_paths() {
         PathBuf::from("/tmp").canonicalize().unwrap()
     );
 }
+
+#[test]
+fn discovery_records_empty_subdirectories_without_hidden_or_pruned_dirs() {
+    let root = temp_dir("empty-dirs");
+    std::fs::write(root.join("main.tex"), "\\documentclass{article}").unwrap();
+    std::fs::create_dir_all(root.join("chapters/drafts")).unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+
+    let scan = WorkspaceModel::discover_tex_files(&root, &root, true).unwrap();
+    assert!(!scan.limited);
+    assert!(scan.directories.contains(&standardize(root.join("chapters"))));
+    assert!(scan.directories.contains(&standardize(root.join("chapters/drafts"))));
+    assert!(!scan.directories.iter().any(|d| d.ends_with(".git") || d.ends_with("node_modules")));
+    let _ = std::fs::remove_dir_all(&root);
+}

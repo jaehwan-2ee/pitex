@@ -235,8 +235,22 @@ pub struct ProjectFileNode {
 /// project-relative paths. Directories sort before files; siblings order
 /// lexicographically by name so both platforms render identically.
 pub fn build_project_file_tree(relative_paths: &[String]) -> Vec<ProjectFileNode> {
+    build_project_file_tree_with_dirs(relative_paths, &[])
+}
+
+/// Builds the project sidebar tree including empty directories.
+pub fn build_project_file_tree_with_dirs(
+    relative_files: &[String],
+    relative_dirs: &[String],
+) -> Vec<ProjectFileNode> {
     let mut roots: Vec<ProjectFileNode> = Vec::new();
-    for path in relative_paths {
+    for dir in relative_dirs {
+        let components: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+        if !components.is_empty() {
+            insert_dir(&components, "", &mut roots);
+        }
+    }
+    for path in relative_files {
         let components: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
         if components.is_empty() {
             continue;
@@ -245,6 +259,29 @@ pub fn build_project_file_tree(relative_paths: &[String]) -> Vec<ProjectFileNode
     }
     sort_nodes(&mut roots);
     roots
+}
+
+fn insert_dir(components: &[&str], prefix: &str, nodes: &mut Vec<ProjectFileNode>) {
+    let Some((&head, rest)) = components.split_first() else { return };
+    let node_path = if prefix.is_empty() {
+        head.to_string()
+    } else {
+        format!("{prefix}/{head}")
+    };
+    let children = if let Some(node) = nodes.iter_mut().find(|n| n.is_directory && n.name == head) {
+        node.children.get_or_insert_with(Vec::new)
+    } else {
+        nodes.push(ProjectFileNode {
+            path: node_path.clone(),
+            name: head.to_string(),
+            is_directory: true,
+            children: Some(Vec::new()),
+        });
+        nodes.last_mut().unwrap().children.as_mut().unwrap()
+    };
+    if !rest.is_empty() {
+        insert_dir(rest, &node_path, children);
+    }
 }
 
 fn insert(components: &[&str], prefix: &str, nodes: &mut Vec<ProjectFileNode>) {
@@ -391,4 +428,33 @@ mod tests {
         assert!(markdown.outputs.is_empty());
     }
 
+    #[test]
+    fn project_tree_with_dirs_shows_empty_folders_without_duplicating_populated_ones() {
+        let files = vec!["chapters/intro.tex".to_string(), "main.tex".to_string()];
+        let dirs = vec![
+            "chapters".to_string(),
+            "figures/empty_sub".to_string(),
+            "appendix".to_string(),
+        ];
+        let tree = build_project_file_tree_with_dirs(&files, &dirs);
+        assert_eq!(
+            tree.iter().map(|n| (n.path.as_str(), n.is_directory)).collect::<Vec<_>>(),
+            vec![
+                ("appendix", true),
+                ("chapters", true),
+                ("figures", true),
+                ("main.tex", false),
+            ]
+        );
+        assert_eq!(tree[0].children.as_deref(), Some(&[][..]));
+        assert_eq!(
+            tree[1].children.as_ref().unwrap().iter().map(|n| n.path.as_str()).collect::<Vec<_>>(),
+            vec!["chapters/intro.tex"]
+        );
+        let figures_children = tree[2].children.as_ref().unwrap();
+        assert_eq!(figures_children.len(), 1);
+        assert_eq!(figures_children[0].path, "figures/empty_sub");
+        assert!(figures_children[0].is_directory);
+        assert_eq!(figures_children[0].children.as_deref(), Some(&[][..]));
+    }
 }

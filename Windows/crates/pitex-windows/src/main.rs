@@ -169,4 +169,43 @@ mod runtime_tests {
             ]
         );
     }
+
+    #[test]
+    fn workspace_ops_round_trip_on_windows_paths() {
+        use pitex_shell::workspace_ops::*;
+        let runtime = RuntimeDirectory::new();
+        let project = runtime.0.join("project");
+        let external = runtime.0.join("external");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        let chapters = create_new_folder(&project, "chapters", &project).unwrap();
+        let intro = create_new_file(&chapters, "intro.tex", &project).unwrap();
+        let main = create_new_file(&project, "main.tex", &project).unwrap();
+        std::fs::write(&main, "\\input{chapters/intro}\n").unwrap();
+        std::fs::write(&intro, "Hello").unwrap();
+
+        // External copy-in with conflict handling.
+        let ext_file = external.join("intro.tex");
+        std::fs::write(&ext_file, "External").unwrap();
+        let copy_plan = plan_copy_in(&[ext_file], &chapters, &project).unwrap();
+        assert!(copy_plan[0].conflict);
+        let created = execute_copy_in(&copy_plan, ConflictChoice::KeepBoth, &mut |_| Ok(())).unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(created[0].ends_with("intro (1).tex"));
+
+        // Drag-to-editor produces POSIX `/` relative paths even on Windows.
+        let snippet = latex_insertion_for_drop(&[intro.clone()], &main, &project, "").unwrap();
+        assert_eq!(snippet, "\\input{chapters/intro}");
+
+        // Rename + reference update produces POSIX `/` relative paths.
+        let renamed = rename_entry(&intro, "overview.tex", &project).unwrap();
+        let updates = plan_reference_updates(
+            &[(intro, renamed)],
+            &project,
+            &[(main.clone(), "\\input{chapters/intro}\n".to_string())],
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].updated_text, "\\input{chapters/overview}\n");
+    }
 }

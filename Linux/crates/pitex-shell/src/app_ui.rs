@@ -129,6 +129,7 @@ pub struct UiHandles {
     pub todo_list: RefCell<Option<gtk4::ListBox>>,
     pub todo_add_button: RefCell<Option<gtk4::Button>>,
     pub workspace_list: RefCell<Option<gtk4::ListBox>>,
+    pub workspace_popover: RefCell<Option<gtk4::Popover>>,
     pub project_list: RefCell<Option<gtk4::ListBox>>,
     pub project_output_sep: RefCell<Option<gtk4::Widget>>,
     pub project_output_list: RefCell<Option<gtk4::ListBox>>,
@@ -476,6 +477,9 @@ pub struct AppState {
     pub(crate) restoring: Vec<document_session_core::RecoveredBuffer>,
     /// The file activated for the first of `restoring`.
     pub(crate) restore_requested: Option<String>,
+    pub workspace_selection: crate::workspace_ops::WorkspaceSelection,
+    pub workspace_visible_order: Vec<String>,
+    pub workspace_dir_set: std::collections::HashSet<String>,
 }
 
 fn pdf_render_key(hash: u64, page: usize, scale: f64) -> u64 {
@@ -622,6 +626,9 @@ impl AppState {
             recovered: None,
             restoring: Vec::new(),
             restore_requested: None,
+            workspace_selection: crate::workspace_ops::WorkspaceSelection::default(),
+            workspace_visible_order: Vec::new(),
+            workspace_dir_set: std::collections::HashSet::new(),
         };
         state.wire_model_callbacks();
         // `completion.contextProvider` — reads live workspace state
@@ -990,7 +997,11 @@ impl AppState {
                  .pitex-md-code {{ background-color: alpha(currentColor, 0.06); border-radius: 6px; padding: 2px 8px 6px 8px; }}
                  .pitex-md-quote {{ border-left: 3px solid alpha(currentColor, 0.25); padding-left: 8px; }}
                  .pitex-md-cell {{ padding: 2px 0; border-bottom: 1px solid alpha(currentColor, 0.10); }}
-                 textview.pitex-md-text, textview.pitex-md-text text {{ background-color: transparent; }}"
+                 textview.pitex-md-text, textview.pitex-md-text text {{ background-color: transparent; }}
+                 .pitex-ws-row {{ border-radius: 5px; padding: 1px 4px; }}
+                 .pitex-ws-selected {{ background-color: alpha(@accent_color, 0.20); }}
+                 .pitex-ws-focused {{ outline: 1px solid alpha(@accent_color, 0.65); }}
+                 .pitex-ws-drop-target {{ background-color: alpha(@accent_color, 0.25); outline: 1px dashed @accent_color; border-radius: 5px; }}"
             ));
             if fresh {
                 gtk4::style_context_add_provider_for_display(
@@ -1511,6 +1522,7 @@ impl AppState {
             }
         });
         editor.view().add_controller(click);
+        crate::workspace_tree::install_editor_drop_target(editor.view());
 
         // Track selection → editor_selection + agent attachment chip.
         let buffer = editor.buffer().clone();
@@ -1764,7 +1776,7 @@ impl AppState {
 
     /// `close()`'s agent half — terminate the coordinator and its subprocess
     /// with the project; a fresh one is built on the next open.
-    fn shutdown_agent(&mut self) {
+    pub(crate) fn shutdown_agent(&mut self) {
         // `completion?.shutdown()` — the dedicated subprocess dies with the
         // workspace and `attach` respawns it on the next document.
         self.completion.shutdown();
@@ -1786,6 +1798,10 @@ impl AppState {
     }
 
     fn open_selected_after_save(&mut self, path: PathBuf) {
+        crate::workspace_tree::dismiss_workspace_popover();
+        self.workspace_selection.clear();
+        self.workspace_visible_order.clear();
+        self.workspace_dir_set.clear();
         self.shutdown_agent();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
@@ -2453,6 +2469,10 @@ impl AppState {
         // the project; a reopen builds a fresh coordinator and subprocess.
         self.shutdown_agent();
         self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        crate::workspace_tree::dismiss_workspace_popover();
+        self.workspace_selection.clear();
+        self.workspace_visible_order.clear();
+        self.workspace_dir_set.clear();
         self.model.close();
         self.refresh_phase();
     }
@@ -3811,39 +3831,12 @@ impl AppState {
                 add.set_sensitive(self.model.can_add_todo());
             }
             if files_dirty {
-            // Project file tree — always visible at the bottom. Built from
-            // relative paths through the shared `project-feature` builder
-            // so directories nest like the macOS project tree.
-            if let Some(list) = ui.workspace_list.borrow().as_ref() {
-                clear_list(list);
-                let root = self.model.project_url.clone();
-                let rel_paths: Vec<String> = self
-                    .model
-                    .project_files
-                    .iter()
-                    .map(|url| {
-                        root.as_ref()
-                            .and_then(|r| url.strip_prefix(r).ok().map(|p| p.to_path_buf()))
-                            .unwrap_or_else(|| url.clone())
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                    })
-                    .collect();
-                if self.model.project_scan_limited {
-                    let note = gtk4::Label::new(Some(&tr(lang, "sidebar.scan_limited")));
-                    note.add_css_class("dim-label");
-                    note.set_wrap(true);
-                    note.set_xalign(0.0);
-                    note.set_margin_start(8);
-                    note.set_margin_end(8);
-                    note.set_margin_top(6);
-                    note.set_margin_bottom(6);
-                    list.append(&note);
-                }
-                let tree = project_feature::build_project_file_tree(&rel_paths);
-                for node in &tree {
-                    append_project_node(list, node, 0, &root, &self.model);
-                }
+            // Project file tree — rendered through `workspace_tree` with
+            // empty folders, multi-select, keyboard shortcuts, context menu,
+            // and drag-and-drop.
+            let ws_list = ui.workspace_list.borrow().clone();
+            if let Some(list) = ws_list.as_ref() {
+                crate::workspace_tree::render_workspace_tree(list, self, lang);
             }
             if let Some(list) = ui.project_list.borrow().as_ref() {
                 clear_list(list);
@@ -5155,7 +5148,7 @@ impl AppState {
     // ── watchers ───────────────────────────────────────────────────────────
 
     /// `FileSystemWatcher` — monitor every project file, coalesced 0.35s.
-    fn install_watchers(&mut self) {
+    pub(crate) fn install_watchers(&mut self) {
         self.watchers.clear();
         for url in &self.model.project_files {
             let file = gio::File::for_path(url);
@@ -5816,14 +5809,14 @@ fn embedded_timer_fire() {
 
 impl AppState {
     /// A build-target change (pin, rescan, build start/finish) may have retired the editing preview: restart it once a target exists.
-    fn restart_embedded_preview(&mut self) {
+    pub(crate) fn restart_embedded_preview(&mut self) {
         self.model.request_embedded_restart(&self.store);
         self.arm_embedded_timer();
     }
 
     /// (Re)arm the embedded-preview coalescing timer while an update is
     /// pending; an IME composition retries instead of sending partial text.
-    fn arm_embedded_timer(&mut self) {
+    pub(crate) fn arm_embedded_timer(&mut self) {
         EMBEDDED_SOURCE.with(|s| {
             if let Some(id) = s.borrow_mut().take() {
                 id.remove();
@@ -7858,7 +7851,7 @@ pub fn run(app_version: &str) -> i32 {
 }
 
 /// Plain launches show Open; OS file requests explicitly select a project.
-fn connect_workspace_open_events(app: &adw::Application, app_version: &str) {
+pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version: &str) {
     let version = app_version.to_string();
     {
         let version = version.clone();
@@ -8849,6 +8842,7 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     title.add_css_class("caption");
     title.add_css_class("dim-label");
     header.append(&title);
+    crate::workspace_tree::append_workspace_header_buttons(&header, state, ui);
     let rescan = gtk4::Button::from_icon_name("view-refresh-symbolic");
     rescan.add_css_class("flat");
     compat::initial_tooltip(&rescan, &tr(lang, "sidebar.rescan_help"));
@@ -8891,6 +8885,7 @@ fn build_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget 
     project_list.set_selection_mode(gtk4::SelectionMode::None);
     project_list.add_css_class("navigation-sidebar");
     project_scroll.set_child(Some(&project_list));
+    crate::workspace_tree::install_workspace_controllers(&project_list, &project_scroll, state);
     ui.workspace_list.replace(Some(project_list));
     workspace_page.append(&project_scroll);
 
