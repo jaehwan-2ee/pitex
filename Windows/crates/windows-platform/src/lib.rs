@@ -360,16 +360,17 @@ fn clean_filesystem_path(path: &Path) -> Option<String> {
 }
 
 fn explorer_reveal_arg(urls: &[PathBuf]) -> ExplorerRevealArg {
+    let clean_first = clean_filesystem_path(&urls[0])
+        .unwrap_or_else(|| urls[0].to_string_lossy().replace('/', "\\"));
     if urls.len() == 1 {
-        let clean = clean_filesystem_path(&urls[0])
-            .unwrap_or_else(|| urls[0].to_string_lossy().replace('/', "\\"))
-            .replace('"', "");
-        ExplorerRevealArg::SelectRaw(format!("/select,\"{clean}\""))
+        let escaped = clean_first.replace('"', "");
+        ExplorerRevealArg::SelectRaw(format!("/select,\"{escaped}\""))
     } else {
-        let parent = urls[0].parent().unwrap_or(&urls[0]);
-        let clean = clean_filesystem_path(parent)
-            .unwrap_or_else(|| parent.to_string_lossy().replace('/', "\\"));
-        ExplorerRevealArg::Folder(clean)
+        let parent = Path::new(&clean_first)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(clean_first);
+        ExplorerRevealArg::Folder(parent)
     }
 }
 
