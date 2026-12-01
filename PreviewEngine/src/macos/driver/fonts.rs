@@ -111,6 +111,8 @@ pub struct font_cache {
     pub anon_counter: ::core::ffi::c_int,
     /// The pdftex.map buffer the map was parsed from; null once a document changed the map.
     pub default_map: *mut tbuf,
+    /// Owned `Box<LazyFontMap>` while lookups are served lazily from `default_map`.
+    pub lazy_map: *mut ::core::ffi::c_void,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -411,6 +413,7 @@ pub unsafe extern "C" fn font_cache_free(mut fc: *mut font_cache) {
     if fc.is_null() {
         return;
     }
+    pitex_lazy_map_drop(fc);
     tbuf_drop((*fc).default_map);
     let mut e: *mut fc_entry = (*fc).entries;
     while !e.is_null() {
@@ -1567,6 +1570,161 @@ unsafe extern "C" fn ends_with(
         && strcasecmp(s.offset(a as isize).offset(-(b as isize)), suffix)
             == 0 as ::core::ffi::c_int;
 }
+unsafe fn pitex_tbuf_bytes<'a>(b: *const tbuf) -> &'a [u8] {
+    if b.is_null() || (*b).data.is_null() || (*b).len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts((*b).data, (*b).len)
+    }
+}
+unsafe fn pitex_lazy_map_drop(fc: *mut font_cache) {
+    if !(*fc).lazy_map.is_null() {
+        let ptr = (*fc).lazy_map as *mut pitex_preview_engine::lazy_font_map::LazyFontMap;
+        (*fc).lazy_map = ::core::ptr::null_mut();
+        drop(Box::from_raw(ptr));
+    }
+}
+unsafe fn pitex_parse_map_line(mut p: *mut ::core::ffi::c_char) -> map_entry {
+    let mut m: map_entry = map_entry {
+        tfm: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        psname: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        fontfile: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        encfile: ::core::ptr::null_mut::<::core::ffi::c_char>(),
+        slant: 0.,
+        extend: 1.0,
+    };
+    let mut q: bool = false;
+    let mut tok: *mut ::core::ffi::c_char = next_token(&raw mut p, &raw mut q);
+    if tok.is_null() {
+        return m;
+    }
+    m.tfm = strdup(tok);
+    loop {
+        tok = next_token(&raw mut p, &raw mut q);
+        if tok.is_null() {
+            break;
+        }
+        if q {
+            let mut s: *mut ::core::ffi::c_char = strstr(
+                tok,
+                b"SlantFont\0" as *const u8 as *const ::core::ffi::c_char,
+            );
+            if !s.is_null() {
+                *s = 0 as ::core::ffi::c_char;
+                m.slant = std::ffi::CStr::from_ptr(tok)
+                    .to_string_lossy()
+                    .split_whitespace()
+                    .last()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                *s = 'S' as i32 as ::core::ffi::c_char;
+            }
+            s = strstr(
+                tok,
+                b"ExtendFont\0" as *const u8 as *const ::core::ffi::c_char,
+            );
+            if !s.is_null() {
+                *s = 0 as ::core::ffi::c_char;
+                m.extend = std::ffi::CStr::from_ptr(tok)
+                    .to_string_lossy()
+                    .split_whitespace()
+                    .last()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(1.0);
+            }
+        } else if *tok.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int == '<' as i32
+        {
+            let mut f: *mut ::core::ffi::c_char = tok.offset(1 as ::core::ffi::c_int as isize);
+            if *f as ::core::ffi::c_int == '<' as i32 || *f as ::core::ffi::c_int == '[' as i32 {
+                f = f.offset(1);
+            }
+            if *f == 0 {
+                f = next_token(&raw mut p, &raw mut q);
+                if f.is_null() {
+                    break;
+                }
+            }
+            if ends_with(f, b".enc\0" as *const u8 as *const ::core::ffi::c_char) {
+                free(m.encfile as *mut ::core::ffi::c_void);
+                m.encfile = strdup(f);
+            } else {
+                free(m.fontfile as *mut ::core::ffi::c_void);
+                m.fontfile = strdup(f);
+            }
+        } else if m.psname.is_null()
+            && isdigit(
+                *tok.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_uchar
+                    as ::core::ffi::c_int,
+            ) == 0
+        {
+            m.psname = strdup(tok);
+        }
+    }
+    m
+}
+unsafe fn pitex_parse_single_map_line(slice: &[u8], scratch: &mut Vec<u8>) -> map_entry {
+    scratch.clear();
+    scratch.extend_from_slice(slice);
+    scratch.push(0);
+    pitex_parse_map_line(scratch.as_mut_ptr().cast())
+}
+unsafe fn pitex_materialize_lazy_entry(
+    fc: *mut font_cache,
+    line_idx: usize,
+) -> *const map_entry {
+    let lazy = &mut *((*fc).lazy_map as *mut pitex_preview_engine::lazy_font_map::LazyFontMap);
+    let existing_slot = lazy.lines[line_idx].slot;
+    if existing_slot >= 0 {
+        return (*fc).map.offset(existing_slot as isize);
+    }
+    let data = pitex_tbuf_bytes((*fc).default_map);
+    let line = lazy.lines[line_idx];
+    let s = line.line_start as usize;
+    let e = s + line.line_len as usize;
+    let Some(slice) = data.get(s..e) else {
+        return ::core::ptr::null::<map_entry>();
+    };
+    let slot = (*fc).nmap;
+    if slot >= (*fc).capmap {
+        abort();
+    }
+    let mut scratch = Vec::with_capacity(slice.len() + 1);
+    let m = pitex_parse_single_map_line(slice, &mut scratch);
+    (*fc).nmap = slot + 1;
+    *(*fc).map.offset(slot as isize) = m;
+    lazy.lines[line_idx].slot = slot;
+    (*fc).map.offset(slot as isize)
+}
+unsafe fn pitex_materialize_all_lazy(fc: *mut font_cache) {
+    if (*fc).lazy_map.is_null() {
+        return;
+    }
+    let lazy = Box::from_raw(
+        (*fc).lazy_map as *mut pitex_preview_engine::lazy_font_map::LazyFontMap,
+    );
+    (*fc).lazy_map = ::core::ptr::null_mut();
+    for i in 0..(*fc).nmap {
+        pitex_map_entry_free(*(*fc).map.offset(i as isize));
+    }
+    (*fc).nmap = 0;
+    if !(*fc).default_map.is_null() {
+        let data = pitex_tbuf_bytes((*fc).default_map);
+        let mut scratch = Vec::with_capacity(256);
+        for line in &lazy.lines {
+            let s = line.line_start as usize;
+            let e = s + line.line_len as usize;
+            if let Some(slice) = data.get(s..e) {
+                let idx = (*fc).nmap;
+                if idx >= (*fc).capmap {
+                    abort();
+                }
+                let m = pitex_parse_single_map_line(slice, &mut scratch);
+                (*fc).nmap = idx + 1;
+                *(*fc).map.offset(idx as isize) = m;
+            }
+        }
+    }
+}
 unsafe extern "C" fn load_map(mut fc: *mut font_cache) {
     (*fc).map_loaded = true_0 != 0;
     let mut file: *mut tbuf = (*fc).res.load.expect("non-null function pointer")(
@@ -1576,6 +1734,29 @@ unsafe extern "C" fn load_map(mut fc: *mut font_cache) {
     );
     if file.is_null() {
         return;
+    }
+    if (*fc).nmap == 0 && (*fc).lazy_map.is_null() && (*fc).default_map.is_null() {
+        let data = pitex_tbuf_bytes(file);
+        if let Some(lazy) = pitex_preview_engine::lazy_font_map::LazyFontMap::build(data) {
+            if lazy.lines.len() <= ::core::ffi::c_int::MAX as usize {
+                let needed = lazy.lines.len().max(1);
+                if ((*fc).capmap as usize) < needed {
+                    free((*fc).map as *mut ::core::ffi::c_void);
+                    (*fc).map = calloc(
+                        needed as size_t,
+                        ::core::mem::size_of::<map_entry>() as size_t,
+                    ) as *mut map_entry;
+                    if (*fc).map.is_null() {
+                        abort();
+                    }
+                    (*fc).capmap = needed as ::core::ffi::c_int;
+                }
+                (*fc).duplicate_maps = lazy.duplicate_maps;
+                (*fc).default_map = file;
+                (*fc).lazy_map = Box::into_raw(Box::new(lazy)).cast();
+                return;
+            }
+        }
     }
     let mut text: *mut ::core::ffi::c_char =
         malloc((*file).len.wrapping_add(1 as size_t)) as *mut ::core::ffi::c_char;
@@ -1615,77 +1796,7 @@ unsafe fn pitex_parse_map_text(fc:*mut font_cache,text:*mut ::core::ffi::c_char,
             )
             .is_null()
         {
-            let mut m: map_entry = map_entry {
-                tfm: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-                psname: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-                fontfile: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-                encfile: ::core::ptr::null_mut::<::core::ffi::c_char>(),
-                slant: 0.,
-                extend: 0.,
-            };
-            m.extend = 1 as ::core::ffi::c_int as ::core::ffi::c_double;
-            let mut q: bool = false;
-            let mut tok: *mut ::core::ffi::c_char = next_token(&raw mut p, &raw mut q);
-            m.tfm = strdup(tok);
-            loop {
-                tok = next_token(&raw mut p, &raw mut q);
-                if tok.is_null() {
-                    break;
-                }
-                if q {
-                    let mut s: *mut ::core::ffi::c_char =
-                        ::core::ptr::null_mut::<::core::ffi::c_char>();
-                    s = strstr(
-                        tok,
-                        b"SlantFont\0" as *const u8 as *const ::core::ffi::c_char,
-                    );
-                    if !s.is_null() {
-                        *s = 0 as ::core::ffi::c_char;
-                        let mut num: *mut ::core::ffi::c_char = strrchr(tok, ' ' as i32);
-                        m.slant = std::ffi::CStr::from_ptr(tok).to_string_lossy().split_whitespace().last().and_then(|value| value.parse::<f64>().ok()).unwrap_or(0.0);
-                        *s = 'S' as i32 as ::core::ffi::c_char;
-                    }
-                    s = strstr(
-                        tok,
-                        b"ExtendFont\0" as *const u8 as *const ::core::ffi::c_char,
-                    );
-                    if !s.is_null() {
-                        *s = 0 as ::core::ffi::c_char;
-                        let mut num_0: *mut ::core::ffi::c_char = strrchr(tok, ' ' as i32);
-                        m.extend = std::ffi::CStr::from_ptr(tok).to_string_lossy().split_whitespace().last().and_then(|value| value.parse::<f64>().ok()).unwrap_or(1.0);
-                    }
-                } else if *tok.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_int
-                    == '<' as i32
-                {
-                    let mut f: *mut ::core::ffi::c_char =
-                        tok.offset(1 as ::core::ffi::c_int as isize);
-                    if *f as ::core::ffi::c_int == '<' as i32
-                        || *f as ::core::ffi::c_int == '[' as i32
-                    {
-                        f = f.offset(1);
-                    }
-                    if *f == 0 {
-                        f = next_token(&raw mut p, &raw mut q);
-                        if f.is_null() {
-                            break;
-                        }
-                    }
-                    if ends_with(f, b".enc\0" as *const u8 as *const ::core::ffi::c_char) {
-                        free(m.encfile as *mut ::core::ffi::c_void);
-                        m.encfile = strdup(f);
-                    } else {
-                        free(m.fontfile as *mut ::core::ffi::c_void);
-                        m.fontfile = strdup(f);
-                    }
-                } else if m.psname.is_null()
-                    && isdigit(
-                        *tok.offset(0 as ::core::ffi::c_int as isize) as ::core::ffi::c_uchar
-                            as ::core::ffi::c_int,
-                    ) == 0
-                {
-                    m.psname = strdup(tok);
-                }
-            }
+            let m: map_entry = pitex_parse_map_line(p);
             let existing=indices.get(std::ffi::CStr::from_ptr(m.tfm).to_bytes()).copied();
             if let Some(index)=existing {
                 if mode!=b'=' && mode!=b'-' {(*fc).duplicate_maps=(*fc).duplicate_maps.saturating_add(1);}
@@ -1744,6 +1855,7 @@ pub unsafe extern "C" fn font_map_reset(fc:*mut font_cache) {
         tbuf_drop(current);
         if unchanged {return;}
     }
+    pitex_lazy_map_drop(fc);
     pitex_map_release_default(fc);
     for i in 0..(*fc).nmap {pitex_map_entry_free(*(*fc).map.offset(i as isize));}
     (*fc).nmap=0;(*fc).map_loaded=false;(*fc).duplicate_maps=0;
@@ -1757,6 +1869,8 @@ unsafe fn pitex_map_spec(fc:*mut font_cache,spec:*const ::core::ffi::c_char)->(u
         // A modifier requests the default font map before applying the update.
         if !(*fc).map_loaded {load_map(fc);}
     } else if !(*fc).map_loaded {(*fc).map_loaded=true;}
+    // Materialize any lazy default entries before releasing default_map.
+    pitex_materialize_all_lazy(fc);
     // Every \pdfmapfile/\pdfmapline changes the map, so the next conversion starts from a fresh one.
     pitex_map_release_default(fc);
     (mode,text.to_owned())
@@ -1784,6 +1898,15 @@ pub unsafe extern "C" fn font_map_lookup(
 ) -> *const map_entry {
     if !(*fc).map_loaded {
         load_map(fc);
+    }
+    if !(*fc).lazy_map.is_null() && !(*fc).default_map.is_null() {
+        let lazy = &*((*fc).lazy_map as *mut pitex_preview_engine::lazy_font_map::LazyFontMap);
+        let data = pitex_tbuf_bytes((*fc).default_map);
+        let key = std::ffi::CStr::from_ptr(tfm).to_bytes();
+        return match lazy.find_tfm(data, key) {
+            Some(idx) => pitex_materialize_lazy_entry(fc, idx),
+            None => ::core::ptr::null::<map_entry>(),
+        };
     }
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while i < (*fc).nmap {
@@ -2360,6 +2483,15 @@ pub unsafe extern "C" fn font_map_duplicate_count(fc:*mut font_cache)->i32 {(*fc
 #[no_mangle]
 pub unsafe extern "C" fn font_map_ps_lookup(fc:*mut font_cache,psname:*const ::core::ffi::c_char)->*const map_entry {
     if !(*fc).map_loaded {load_map(fc);}
+    if !(*fc).lazy_map.is_null() && !(*fc).default_map.is_null() {
+        let lazy = &*((*fc).lazy_map as *mut pitex_preview_engine::lazy_font_map::LazyFontMap);
+        let data = pitex_tbuf_bytes((*fc).default_map);
+        let key = std::ffi::CStr::from_ptr(psname).to_bytes();
+        return match lazy.find_psname(data, key) {
+            Some(idx) => pitex_materialize_lazy_entry(fc, idx),
+            None => std::ptr::null(),
+        };
+    }
     for index in 0..(*fc).nmap {let entry=(*fc).map.add(index as usize);if !(*entry).psname.is_null()&&strcmp((*entry).psname,psname)==0{return entry;}}
     std::ptr::null()
 }
