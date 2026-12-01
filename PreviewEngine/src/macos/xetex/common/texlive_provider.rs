@@ -273,13 +273,14 @@ unsafe extern "C" fn find(
     mut key: *const ::core::ffi::c_char,
 ) -> *const ::core::ffi::c_char {
     let mut hash: ::core::ffi::c_ulong = sdbm_hash(key as *const ::core::ffi::c_void);
-    let mut mask: ::core::ffi::c_ulong = (((1 as ::core::ffi::c_int) << (*table_0).hash.pow)
-        - 1 as ::core::ffi::c_int) as ::core::ffi::c_ulong;
+    let mut slots: usize = 1usize << (*table_0).hash.pow;
+    let mut mask: ::core::ffi::c_ulong = (slots - 1) as ::core::ffi::c_ulong;
     let mut index: ::core::ffi::c_uint = (hash & mask) as ::core::ffi::c_uint;
     let mut cells: *const cell = (*table_0).hash.cells;
     let mut buffer: *const ::core::ffi::c_char = (*table_0).entries.buffer;
     let mut limit: ::core::ffi::c_ulong = (*table_0).entries.len as ::core::ffi::c_ulong;
-    while (*cells.offset(index as isize)).offset != 0 as ::core::ffi::c_ulong {
+    let mut probes: usize = 0;
+    while probes < slots && (*cells.offset(index as isize)).offset != 0 as ::core::ffi::c_ulong {
         let mut off: ::core::ffi::c_ulong = (*cells.offset(index as isize)).offset;
         if off < limit
             && (*cells.offset(index as isize)).hash == hash
@@ -295,6 +296,7 @@ unsafe extern "C" fn find(
         }
         index = (index.wrapping_add(1 as ::core::ffi::c_uint) as ::core::ffi::c_ulong & mask)
             as ::core::ffi::c_uint;
+        probes += 1;
     }
     return ::core::ptr::null::<::core::ffi::c_char>();
 }
@@ -637,7 +639,8 @@ unsafe extern "C" fn list_texlive_files() -> bool {
     let mut cap: size_t = 0 as size_t;
     let mut len: ssize_t = 0;
     let mut ret: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    let mut lsr_paths: Vec<Vec<u8>> = Vec::new();
+    let mut lsr_inputs: Vec<(Vec<u8>, pitex_preview_engine::lsr_cache::FileStamp)> = Vec::new();
+    let mut can_cache: bool = true;
     // The driver exports the ls-R list it found, so the engine it starts skips
     // a second kpsewhich run (about 0.1 s) per process launch.
     if let Some(list) = env_list {
@@ -675,7 +678,13 @@ unsafe extern "C" fn list_texlive_files() -> bool {
         }
         let path_bytes = std::ffi::CStr::from_ptr(line).to_bytes();
         if !path_bytes.is_empty() {
-            lsr_paths.push(path_bytes.to_vec());
+            if can_cache {
+                if let Some(stamp) = pitex_preview_engine::lsr_cache::stamp_path(path_bytes) {
+                    lsr_inputs.push((path_bytes.to_vec(), stamp));
+                } else {
+                    can_cache = false;
+                }
+            }
             found.extend_from_slice(path_bytes);
             found.push(b'\n');
             process_line(&raw mut table, line);
@@ -694,31 +703,38 @@ unsafe extern "C" fn list_texlive_files() -> bool {
     } else {
         loaded = 1 as ::core::ffi::c_int;
         std::env::set_var(LS_R_ENV, <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&found));
-        if let Some(ref dir) = cache_dir {
-            let cells = std::slice::from_raw_parts(
-                table.hash.cells as *const u8,
-                (1usize << table.hash.pow) * ::core::mem::size_of::<cell>(),
-            );
-            let entries =
-                std::slice::from_raw_parts(table.entries.buffer as *const u8, table.entries.len as usize);
-            if pitex_preview_engine::lsr_cache::save(
-                dir,
-                &lsr_paths,
-                table.hash.pow,
-                table.hash.count,
-                cells,
-                entries,
-            ) {
-                if let Some(mapped) = pitex_preview_engine::lsr_cache::try_load(dir, Some(&found)) {
-                    free(table.hash.cells as *mut ::core::ffi::c_void);
-                    free(table.entries.buffer as *mut ::core::ffi::c_void);
-                    install_mapped(mapped);
+        if can_cache {
+            if let Some(ref dir) = cache_dir {
+                let cells = std::slice::from_raw_parts(
+                    table.hash.cells as *const u8,
+                    (1usize << table.hash.pow) * ::core::mem::size_of::<cell>(),
+                );
+                let entries = std::slice::from_raw_parts(
+                    table.entries.buffer as *const u8,
+                    table.entries.len as usize,
+                );
+                if pitex_preview_engine::lsr_cache::save(
+                    dir,
+                    &lsr_inputs,
+                    table.hash.pow,
+                    table.hash.count,
+                    cells,
+                    entries,
+                ) {
+                    if let Some(mapped) = pitex_preview_engine::lsr_cache::try_load(dir, Some(&found)) {
+                        free(table.hash.cells as *mut ::core::ffi::c_void);
+                        free(table.entries.buffer as *mut ::core::ffi::c_void);
+                        install_mapped(mapped);
+                    }
                 }
             }
         }
     }
     return loaded == 1 as ::core::ffi::c_int;
 }
+#[cfg(test)]
+#[path = "../../../shared/lsr_cache_tests.rs"]
+mod lsr_cache_tests;
 unsafe extern "C" fn stat_path(
     mut path: *const ::core::ffi::c_char,
     mut size: *mut ::core::ffi::c_int,

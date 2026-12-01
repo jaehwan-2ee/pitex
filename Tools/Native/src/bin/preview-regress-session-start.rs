@@ -1,8 +1,8 @@
 //! Session start cost through the long-lived preview protocol. A cold build
 //! whose AUX and TOC files appear in the first pass must still rerun to resolve
 //! references, but the rerun resumes the running engine at `\begin{document}`
-//! instead of launching a new one (Linux), and the TeX Live file list is asked of
-//! kpsewhich once per session rather than once per process.
+//! instead of launching a new one (Linux), and the parsed TeX Live `ls-R` index
+//! is cached in `--cache` so subsequent sessions make zero `kpsewhich` calls.
 use pitex_native_tools::{
     preview_regression::{self, Session},
     TempDir,

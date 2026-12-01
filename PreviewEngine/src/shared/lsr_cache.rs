@@ -5,7 +5,7 @@
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::OsStr;
+    use std::ffi::{CString, OsStr};
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -23,6 +23,15 @@ mod unix {
     const HEADER_BYTES: usize = 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + (8 * 5 + 4 + 4);
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FileStamp {
+        pub dev: u64,
+        pub ino: u64,
+        pub size: u64,
+        pub mtime_sec: i64,
+        pub mtime_nsec: i64,
+    }
 
     pub struct MappedLsrCache {
         base: *mut libc::c_void,
@@ -92,22 +101,20 @@ mod unix {
         let path_var = std::env::var_os("PATH")?;
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("kpsewhich");
-            if let Ok(meta) = fs::metadata(&candidate) {
-                if meta.is_file() && (meta.mode() & 0o111 != 0) {
-                    return Some(candidate);
-                }
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(c_path) = CString::new(candidate.as_os_str().as_bytes()) else {
+                continue;
+            };
+            if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 } {
+                return Some(candidate);
             }
         }
         None
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct FileStamp {
-        dev: u64,
-        ino: u64,
-        size: u64,
-        mtime_sec: i64,
-        mtime_nsec: i64,
     }
 
     fn stamp_of(path: &Path) -> Option<FileStamp> {
@@ -122,6 +129,10 @@ mod unix {
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
         })
+    }
+
+    pub fn stamp_path(path: &[u8]) -> Option<FileStamp> {
+        stamp_of(Path::new(OsStr::from_bytes(path)))
     }
 
     fn read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
@@ -219,7 +230,12 @@ mod unix {
         let kpse_path_len = read_u32(bytes, &mut off)? as usize;
         let lsr_count = read_u32(bytes, &mut off)? as usize;
 
-        if pow < 1 || pow > MAX_POW || entries_len == 0 || entries_len > i32::MAX as usize {
+        if pow < 1
+            || pow > MAX_POW
+            || count >= (1u32 << pow)
+            || entries_len == 0
+            || entries_len > i32::MAX as usize
+        {
             return None;
         }
         if lsr_count == 0 || lsr_count > 1024 {
@@ -291,15 +307,17 @@ mod unix {
     }
 
     /// Atomically writes the parsed `ls-R` hash table to `<cache_dir>/lsr-index-v1.bin`.
+    /// Each entry in `lsr_inputs` carries the file stamp observed *before* parsing;
+    /// if any file changed during parsing, the write is skipped to avoid caching stale data.
     pub fn save(
         cache_dir: &Path,
-        lsr_paths: &[Vec<u8>],
+        lsr_inputs: &[(Vec<u8>, FileStamp)],
         pow: i32,
         count: i32,
         cells: &[u8],
         entries: &[u8],
     ) -> bool {
-        if lsr_paths.is_empty() || lsr_paths.len() > 1024 {
+        if lsr_inputs.is_empty() || lsr_inputs.len() > 1024 {
             return false;
         }
         let Ok(pow_u32) = u32::try_from(pow) else {
@@ -308,13 +326,17 @@ mod unix {
         let Ok(count_u32) = u32::try_from(count) else {
             return false;
         };
-        if pow_u32 < 1 || pow_u32 > MAX_POW {
+        if pow_u32 < 1 || pow_u32 > MAX_POW || count_u32 >= (1u32 << pow_u32) {
             return false;
         }
         if cells.len() != (1usize << pow_u32) * CELL_BYTES {
             return false;
         }
-        if entries.is_empty() || entries[0] != 0 || entries[entries.len() - 1] != 0 {
+        if entries.is_empty()
+            || entries.len() > i32::MAX as usize
+            || entries[0] != 0
+            || entries[entries.len() - 1] != 0
+        {
             return false;
         }
         let Some(kpse) = resolve_kpsewhich() else {
@@ -328,27 +350,38 @@ mod unix {
             return false;
         };
 
-        let mut stamped: Vec<(FileStamp, &[u8])> = Vec::with_capacity(lsr_paths.len());
-        for pbytes in lsr_paths {
-            let Some(stamp) = stamp_of(Path::new(OsStr::from_bytes(pbytes))) else {
-                return false;
-            };
-            if u32::try_from(pbytes.len()).is_err() {
-                return false;
-            }
-            stamped.push((stamp, pbytes.as_slice()));
-        }
-
         let mut meta_buf = Vec::new();
         meta_buf.extend_from_slice(kpse_bytes);
-        for &(stamp, pbytes) in &stamped {
-            write_stamp(&mut meta_buf, stamp);
-            meta_buf.extend_from_slice(&(pbytes.len() as u32).to_le_bytes());
+        for (pbytes, pre_stamp) in lsr_inputs {
+            let Some(post_stamp) = stamp_of(Path::new(OsStr::from_bytes(pbytes))) else {
+                return false;
+            };
+            if post_stamp != *pre_stamp {
+                return false;
+            }
+            let Ok(plen) = u32::try_from(pbytes.len()) else {
+                return false;
+            };
+            write_stamp(&mut meta_buf, *pre_stamp);
+            meta_buf.extend_from_slice(&plen.to_le_bytes());
             meta_buf.extend_from_slice(pbytes);
         }
 
-        let cells_offset = align16(HEADER_BYTES + meta_buf.len());
-        let entries_offset = align16(cells_offset + cells.len());
+        let Some(cells_offset) = HEADER_BYTES
+            .checked_add(meta_buf.len())
+            .map(align16)
+        else {
+            return false;
+        };
+        let Some(entries_offset) = cells_offset.checked_add(cells.len()).map(align16) else {
+            return false;
+        };
+        let Some(total_bytes) = entries_offset.checked_add(entries.len()) else {
+            return false;
+        };
+        if total_bytes > MAX_CACHE_BYTES {
+            return false;
+        }
         let pad1 = cells_offset - (HEADER_BYTES + meta_buf.len());
         let pad2 = entries_offset - (cells_offset + cells.len());
 
@@ -363,7 +396,7 @@ mod unix {
         header.extend_from_slice(&current_env_hash().to_le_bytes());
         write_stamp(&mut header, kpse_stamp);
         header.extend_from_slice(&kpse_path_len.to_le_bytes());
-        header.extend_from_slice(&(stamped.len() as u32).to_le_bytes());
+        header.extend_from_slice(&(lsr_inputs.len() as u32).to_le_bytes());
         debug_assert_eq!(header.len(), HEADER_BYTES);
 
         if fs::create_dir_all(cache_dir).is_err() {
@@ -425,12 +458,16 @@ mod unix {
             let cache = root.join("cache");
             let lsr = root.join("ls-R");
             fs::write(&lsr, b"./tex/latex/base:\narticle.cls\n").unwrap();
+            let lsr_bytes = lsr.as_os_str().as_bytes().to_vec();
+            let pre_stamp = stamp_path(&lsr_bytes).unwrap();
 
             let pow = 4i32;
-            let cells = vec![0xABu8; (1usize << pow) * CELL_BYTES];
+            let mut cells = vec![0u8; (1usize << pow) * CELL_BYTES];
+            cells[0..8].copy_from_slice(&42u64.to_le_bytes());
+            cells[8..16].copy_from_slice(&32u64.to_le_bytes());
             let entries = b"\0/usr/share/texmf/tex/latex/base/article.cls\0".to_vec();
-            let paths = vec![lsr.as_os_str().as_bytes().to_vec()];
-            assert!(save(&cache, &paths, pow, 1, &cells, &entries));
+            let inputs = vec![(lsr_bytes.clone(), pre_stamp)];
+            assert!(save(&cache, &inputs, pow, 1, &cells, &entries));
 
             let mapped = try_load(&cache, None).expect("warm cache hit");
             assert_eq!(mapped.pow, pow);
@@ -442,22 +479,32 @@ mod unix {
                 unsafe { std::slice::from_raw_parts(mapped.entries_ptr, entries.len()) };
             assert_eq!(mapped_cells, cells.as_slice());
             assert_eq!(mapped_entries, entries.as_slice());
-            let mut expected_env = lsr.as_os_str().as_bytes().to_vec();
+            let mut expected_env = lsr_bytes.clone();
             expected_env.push(b'\n');
             assert_eq!(mapped.lsr_env, expected_env);
             assert!(try_load(&cache, Some(&expected_env)).is_some());
             assert!(try_load(&cache, Some(b"/other/ls-R\n")).is_none());
             drop(mapped);
 
-            // Modifying ls-R invalidates the cache.
+            // Modifying ls-R invalidates the cache and also makes save() refuse a stale pre-stamp.
             fs::write(&lsr, b"./tex/latex/base:\narticle.cls\nbook.cls\n").unwrap();
             assert!(try_load(&cache, None).is_none());
             assert!(try_load(&cache, Some(&expected_env)).is_none());
+            assert!(!save(&cache, &inputs, pow, 1, &cells, &entries));
 
-            // Rebuild, then verify truncation and bad magic are rejected cleanly.
-            assert!(save(&cache, &paths, pow, 1, &cells, &entries));
+            // Full hash table (count == 1 << pow) is refused by both save and try_load.
+            let fresh_stamp = stamp_path(&lsr_bytes).unwrap();
+            let fresh_inputs = vec![(lsr_bytes, fresh_stamp)];
+            assert!(!save(&cache, &fresh_inputs, pow, 1 << pow, &cells, &entries));
+            assert!(save(&cache, &fresh_inputs, pow, 1, &cells, &entries));
             let bin_path = cache.join(CACHE_FILENAME);
             let good = fs::read(&bin_path).unwrap();
+
+            let mut full_count = good.clone();
+            full_count[20..24].copy_from_slice(&(1u32 << pow).to_le_bytes());
+            fs::write(&bin_path, &full_count).unwrap();
+            assert!(try_load(&cache, None).is_none());
+
             let mut bad_magic = good.clone();
             bad_magic[0] = b'X';
             fs::write(&bin_path, &bad_magic).unwrap();
@@ -477,4 +524,4 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{save, try_load, MappedLsrCache};
+pub use unix::{save, stamp_path, try_load, FileStamp, MappedLsrCache};
