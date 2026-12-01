@@ -2350,6 +2350,12 @@ unsafe extern "C" fn apply_update() {
     }
     txp_engine_begin_changes(engine);
     txp_engine_detect_changes(engine);
+    let mut pending_files: Vec<(
+        std::ffi::CString,
+        String,
+        bool,
+        Option<(*const ::core::ffi::c_void, size_t)>,
+    )> = Vec::new();
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while i < upd.n {
         let mut key: [::core::ffi::c_char; 1024] = [0; 1024];
@@ -2366,23 +2372,50 @@ unsafe extern "C" fn apply_update() {
                 &raw mut canon as *mut ::core::ffi::c_char,
                 &raw mut key as *mut ::core::ffi::c_char,
             ) {
+                let key_cstr = std::ffi::CStr::from_ptr(key.as_ptr());
+                let key_str = key_cstr.to_string_lossy().into_owned();
                 if *upd.lens.offset(i as isize) == SIZE_MAX as size_t {
-                    AUX_ORIGINAL_BUFFERS.remove(std::ffi::CStr::from_ptr(key.as_ptr()).to_string_lossy().as_ref());
-                    interpret_close(&raw mut key as *mut ::core::ffi::c_char);
+                    AUX_ORIGINAL_BUFFERS.remove(&key_str);
+                    pending_files.push((key_cstr.to_owned(), key_str, true, None));
                 } else {
-                    let original = std::slice::from_raw_parts(*upd.texts.offset(i as isize) as *const u8, *upd.lens.offset(i as isize));
-                    if let Ok(text) = std::str::from_utf8(original) { AUX_ORIGINAL_BUFFERS.insert(std::ffi::CStr::from_ptr(key.as_ptr()).to_string_lossy().into_owned(), text.to_string()); }
-                    interpret_open(
-                        &raw mut key as *mut ::core::ffi::c_char,
-                        *upd.texts.offset(i as isize) as *const ::core::ffi::c_void,
+                    let original = std::slice::from_raw_parts(
+                        *upd.texts.offset(i as isize) as *const u8,
                         *upd.lens.offset(i as isize),
                     );
+                    let is_utf8 = match std::str::from_utf8(original) {
+                        Ok(text) => {
+                            AUX_ORIGINAL_BUFFERS.insert(key_str.clone(), text.to_string());
+                            true
+                        }
+                        Err(_) => {
+                            AUX_ORIGINAL_BUFFERS.remove(&key_str);
+                            false
+                        }
+                    };
+                    pending_files.push((
+                        key_cstr.to_owned(),
+                        key_str,
+                        is_utf8,
+                        Some((
+                            *upd.texts.offset(i as isize) as *const ::core::ffi::c_void,
+                            *upd.lens.offset(i as isize),
+                        )),
+                    ));
                 }
             }
         }
         i += 1;
     }
     prepare_embedded_auxiliary_files();
+    for (key_cstr, key_str, is_utf8, payload) in pending_files {
+        if is_utf8 && AUX_GENERATED_FILES.contains(&key_str) {
+            continue;
+        }
+        match payload {
+            None => interpret_close(key_cstr.as_ptr()),
+            Some((ptr, len)) => interpret_open(key_cstr.as_ptr(), ptr, len),
+        }
+    }
     let mut changed: bool = txp_engine_end_changes(engine);
     generation = upd.generation;
     upd_clear();
