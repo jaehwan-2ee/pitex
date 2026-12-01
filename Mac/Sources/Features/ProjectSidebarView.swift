@@ -545,6 +545,26 @@ struct ProjectSidebarView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
+                if isWorkspace {
+                    Button {
+                        workspace.promptAndCreateWorkspaceFile(inDirectory: "")
+                    } label: {
+                        Image(systemName: "doc.badge.plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!workspace.hasProject)
+                    .help(String(localized: "workspace.new_file"))
+                    .accessibilityIdentifier("pitex.sidebar.workspace.newFile")
+                    Button {
+                        workspace.promptAndCreateWorkspaceFolder(inDirectory: "")
+                    } label: {
+                        Image(systemName: "folder.badge.plus")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!workspace.hasProject)
+                    .help(String(localized: "workspace.new_folder"))
+                    .accessibilityIdentifier("pitex.sidebar.workspace.newFolder")
+                }
                 Button {
                     workspace.togglePinnedBuildTarget()
                 } label: {
@@ -567,17 +587,45 @@ struct ProjectSidebarView: View {
                     .padding(.bottom, 4)
             }
 
-            // ScrollView+VStack instead of List: NSTableView marks clicked
-            // rows selected (accent wash) even without a selection binding —
-            // we want only our own active-file highlight. Workspace follows
-            // directories; Project follows the active document's dependencies.
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ProjectTreeRows(nodes: isWorkspace ? workspace.projectTree : workspace.documentProject.tree) { fileRow($0) }
+            if isWorkspace, let notice = workspace.workspaceOperationNotice {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .imageScale(.small)
+                    Text(verbatim: notice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button {
+                        workspace.workspaceOperationNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .imageScale(.small)
+                    }
+                    .buttonStyle(.borderless)
                 }
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.orange.opacity(0.10))
+                .accessibilityIdentifier("pitex.sidebar.workspace.notice")
             }
-            .frame(minHeight: 60, maxHeight: .infinity)
+
+            if isWorkspace {
+                WorkspaceOutlineView(workspace: workspace)
+                    .frame(minHeight: 60, maxHeight: .infinity)
+            } else {
+                // ScrollView+VStack instead of List: NSTableView marks clicked
+                // rows selected (accent wash) even without a selection binding —
+                // Project follows the active document's dependencies.
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ProjectTreeRows(nodes: workspace.documentProject.tree) { fileRow($0) }
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .frame(minHeight: 60, maxHeight: .infinity)
+            }
 
             if !isWorkspace, !workspace.documentProject.outputs.isEmpty {
                 Rectangle()

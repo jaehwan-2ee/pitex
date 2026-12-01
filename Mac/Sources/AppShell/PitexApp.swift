@@ -245,6 +245,7 @@ actor NativeDocumentSessionPort: AppPorts.DocumentSessionPort {
 /// Listing of one opened folder. `limited` means a bound stopped the walk.
 struct ProjectFileScan: Sendable {
     var files: [URL]
+    var directories: [URL] = []
     var limited: Bool
 }
 
@@ -265,30 +266,41 @@ final class WorkspaceModel: ObservableObject {
             syncWindowCloseDelegate()
         }
     }
-    @Published private(set) var projectFiles: [URL] = [] {
+    @Published internal(set) var projectFiles: [URL] = [] {
         didSet { rebuildProjectTree() }
     }
+    @Published internal(set) var projectDirectories: [URL] = [] {
+        didSet { rebuildProjectTree() }
+    }
+    /// Non-fatal status or unavailability notice from Workspace file actions.
+    @Published var workspaceOperationNotice: String?
+    /// Relative paths the Workspace outline should reveal and select after a file op.
+    @Published var workspaceSelectRequest: [String]?
+    /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
+    let workspaceUndoManager = UndoManager()
+    /// Serializes async Workspace undo/redo steps so rapid Cmd+Z/Shift+Cmd+Z never race.
+    var workspaceUndoQueue: Task<Void, Never>?
     /// The folder walk stopped early. The sidebar says the listing is incomplete.
-    @Published private(set) var projectScanLimited = false
-    @Published private(set) var openDocuments: [URL] = []
+    @Published internal(set) var projectScanLimited = false
+    @Published internal(set) var openDocuments: [URL] = []
     /// Per-document caret + scroll position restored on re-activation —
     /// each activation rebuilds the editor adapter, so positions are
     /// snapshotted here. Keyed by the standardized URL like pendingWrites.
-    private var editorViewStates: [URL: EditorMacAdapter.ViewState] = [:]
+    var editorViewStates: [URL: EditorMacAdapter.ViewState] = [:]
     /// In-memory pane preferences follow document lifetime, not SwiftUI mounts.
     let paneLayout = WorkspacePaneLayoutState()
-    @Published private(set) var activeDocumentURL: URL? {
+    @Published internal(set) var activeDocumentURL: URL? {
         willSet { paneLayout.activate(newValue) }
     }
     /// Editor↔preview scroll channel for the Markdown web view — created
     /// once per workspace so the editor and inspector sides meet.
     let markdownScrollSync = MarkdownScrollSync()
-    @Published private(set) var environment: AppEnvironment? {
+    @Published internal(set) var environment: AppEnvironment? {
         didSet { observeEditorSelection() }
     }
     /// Replaced on every acknowledged keystroke, so not @Published: views
     /// observe `documentSaveState`, and the Markdown preview `liveText`.
-    private(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
+    internal(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
             liveText.text = documentSnapshot?.text ?? ""
@@ -433,8 +445,8 @@ final class WorkspaceModel: ObservableObject {
     @Published internal(set) var automaticBuildTarget: URL?
     /// Sidebar file tree, rebuilt only when its inputs change — computing it
     /// in the view body re-sorted the whole tree on every keystroke.
-    @Published private(set) var projectTree: [ProjectFileNode] = []
-    @Published private(set) var documentProject = DocumentProject()
+    @Published internal(set) var projectTree: [ProjectFileNode] = []
+    @Published internal(set) var documentProject = DocumentProject()
     private(set) var projectFileNames: [String: String] = [:]
     @Published internal(set) var buildTargetMessage: String?
 
@@ -539,10 +551,14 @@ final class WorkspaceModel: ObservableObject {
     private var pendingWrites: [URL: Task<SessionWriteResult, Never>] = [:]
     /// Writes queued or in flight — quit and teardown drain them first.
     private var pendingWriteCount = 0
+
+    func waitForPendingWrite(for url: URL) async {
+        _ = await pendingWrites[url.standardizedFileURL]?.value
+    }
     /// Hash of the text the newest write puts on disk, recorded before the
     /// write starts so `processDiskChange` can tell our own rename from an
     /// external edit. Cleared when the document closes.
-    private var lastOwnWrite: [URL: DiskContentHash] = [:]
+    var lastOwnWrite: [URL: DiskContentHash] = [:]
     private var selectionObserver: NSObjectProtocol?
 
     init() {
@@ -941,7 +957,7 @@ final class WorkspaceModel: ObservableObject {
         // file is read; an unreachable device with nothing cached fails here.
         guard await beginRemoteSession(for: selectedURL), documentLoadGeneration == generation else { return }
         do {
-            let (root, files, scanLimited, initialURL, initialText) = try await Task.detached(priority: .userInitiated) {
+            let (root, files, directories, scanLimited, initialURL, initialText) = try await Task.detached(priority: .userInitiated) {
                 let values = try selectedURL.resourceValues(forKeys: [.isDirectoryKey])
                 let isDirectory = values.isDirectory == true
                 // Standardize so symlinked roots (/tmp → /private/tmp) canonicalize
@@ -962,7 +978,7 @@ final class WorkspaceModel: ObservableObject {
 
                 // NSOpenPanel grants immediate access. AppShell's broker then owns the durable lease.
                 let initialText = try Self.readExactUTF8(initialURL)
-                return (root, files, scan.limited, initialURL, initialText)
+                return (root, files, scan.directories, scan.limited, initialURL, initialText)
             }.value
             guard documentLoadGeneration == generation else { return }
             let relativePath = try Self.relativePath(for: initialURL, root: root)
@@ -979,6 +995,7 @@ final class WorkspaceModel: ObservableObject {
             guard documentLoadGeneration == generation else { return }
             projectURL = root
             projectScanLimited = scanLimited
+            projectDirectories = directories
             projectFiles = files
             registeredSessions = [session]
             loadProjectCommands(root: root)
@@ -1449,7 +1466,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Every save refuses a conflicted file, so close and quit ask which version wins first.
     /// Returns true when no conflict remains and the close may continue.
-    private func resolveConflictsBeforeClose(matching url: URL?) async -> Bool {
+    func resolveConflictsBeforeClose(matching url: URL?) async -> Bool {
         guard let root = projectURL else { return true }
         let generation = documentLoadGeneration
         await environment?.editor.flushPendingChanges()
@@ -1504,7 +1521,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Save, Don't Save, or Cancel for unsaved local text.
     /// Remote projects keep their own forced save. Returns true when the close may continue.
-    private func confirmLocalClose(matching url: URL?) async -> Bool {
+    func confirmLocalClose(matching url: URL?) async -> Bool {
         guard remote == nil, let root = projectURL else { return true }
         let generation = documentLoadGeneration
         await environment?.editor.flushPendingChanges()
@@ -1724,7 +1741,11 @@ final class WorkspaceModel: ObservableObject {
         registeredSessions.removeAll()
         projectURL = nil
         projectScanLimited = false
+        projectDirectories = []
         projectFiles = []
+        workspaceOperationNotice = nil
+        workspaceSelectRequest = nil
+        workspaceUndoManager.removeAllActions()
         openDocuments = []
         editorViewStates.removeAll()
         activeDocumentURL = nil
@@ -2199,7 +2220,7 @@ final class WorkspaceModel: ObservableObject {
 
     // MARK: - External change monitoring
 
-    private func startWatcher(for url: URL) {
+    func startWatcher(for url: URL) {
         stopWatcher(for: url)
         let descriptor = Darwin.open(url.path, O_EVTONLY)
         guard descriptor >= 0 else { return }
@@ -2218,7 +2239,7 @@ final class WorkspaceModel: ObservableObject {
         watchedFileStates[url] = WatchedFileState(path: url.path)
     }
 
-    private func stopWatcher(for url: URL) {
+    func stopWatcher(for url: URL) {
         fileWatchers.removeValue(forKey: url)?.cancel()
         watchedFileStates[url] = nil
     }
@@ -2392,7 +2413,7 @@ final class WorkspaceModel: ObservableObject {
     /// the per-keystroke path.
     private var structureTask: Task<Void, Never>?
 
-    private func scheduleStructureRefresh() {
+    func scheduleStructureRefresh() {
         structureTask?.cancel()
         structureTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: EditorTiming.analysisDebounce)
@@ -3201,25 +3222,31 @@ final class WorkspaceModel: ObservableObject {
             return String(path.dropFirst(prefix.count))
         }
         let paths = projectFiles.map(relative)
+        let directories = projectDirectories.map(relative)
         projectFileNames = projectFileLabels(paths)
-        projectTree = buildProjectFileTree(relativePaths: paths)
+        projectTree = buildProjectFileTree(relativePaths: paths, relativeDirectories: directories)
     }
 
     /// Re-enumerates the project tree (sidebar rescan button).
     func rescanProject() {
-        guard let root = projectURL else { return }
         Task { @MainActor [weak self] in
-            let discovered = try? await Task.detached(priority: .utility) {
-                try Self.discoverTexFiles(root: root, selected: root, isDirectory: true)
-            }.value
-            guard let self, projectURL == root, let discovered else { return }
-            projectScanLimited = discovered.limited
-            projectFiles = discovered.files
-            refreshBuildTarget()
-            refreshStructure()
-            // Explicit rescan: re-stat unopened inputs too.
-            requestEmbeddedPreviewFlush(force: true)
+            await self?.rescanProjectNow()
         }
+    }
+
+    func rescanProjectNow() async {
+        guard let root = projectURL else { return }
+        let discovered = try? await Task.detached(priority: .utility) {
+            try Self.discoverTexFiles(root: root, selected: root, isDirectory: true)
+        }.value
+        guard projectURL == root, let discovered else { return }
+        projectScanLimited = discovered.limited
+        projectDirectories = discovered.directories
+        projectFiles = discovered.files
+        refreshBuildTarget()
+        refreshStructure()
+        // Explicit rescan: re-stat unopened inputs too.
+        requestEmbeddedPreviewFlush(force: true)
     }
 
 
@@ -3271,9 +3298,17 @@ final class WorkspaceModel: ObservableObject {
     /// Toggles the build-target pin on the active document (File → Pin/Unpin).
     func togglePinnedBuildTarget() {
         guard let url = activeDocumentURL, url.pathExtension.lowercased() == "tex" else { return }
+        setPinnedBuildTarget(pinnedBuildTarget == url ? nil : url)
+    }
+
+    /// Pins `url` as the project's main build target (or clears the pin when nil).
+    func setPinnedBuildTarget(_ url: URL?) {
+        if let url, url.pathExtension.lowercased() != "tex" { return }
+        let normalized = url?.standardizedFileURL
+        guard pinnedBuildTarget != normalized else { return }
         // An editing preview on screen comes back after the stop below; read before the refresh can clear the retained PDF.
         let restartPreview = embeddedPreviewComesBack
-        pinnedBuildTarget = pinnedBuildTarget == url ? nil : url
+        pinnedBuildTarget = normalized
         refreshBuildTarget()
         // The outline and static issues follow the build root.
         scheduleStructureRefresh()
@@ -3438,13 +3473,13 @@ final class WorkspaceModel: ObservableObject {
     /// project tree lists. Build artifacts (aux/log/out/…/synctex.gz) stay
     /// hidden by omission; .pdf stays in because papers use PDF figures.
     nonisolated static let projectFileExtensions: Set<String> = [
-        "tex", "bib", "md", "markdown",
+        "tex", "bib", "md", "markdown", "sty", "cls", "bst", "tikz", "txt", "csv",
         "png", "jpg", "jpeg", "pdf", "eps", "svg", "gif", "tif", "tiff", "bmp", "webp",
     ]
 
     /// Text files the editor can activate — figure rows open externally.
     nonisolated static func isSourceFile(_ url: URL) -> Bool {
-        ["tex", "bib", "md", "markdown"].contains(url.pathExtension.lowercased())
+        ["tex", "bib", "md", "markdown", "sty", "cls", "bst", "tikz", "txt"].contains(url.pathExtension.lowercased())
     }
 
     /// `.md` / `.markdown` get the live preview instead of the PDF column.
@@ -3494,6 +3529,7 @@ final class WorkspaceModel: ObservableObject {
             throw PlatformPortError.accessDenied(scanRoot)
         }
         var files: [URL] = []
+        var discoveredDirectories: [URL] = []
         var seenFiles = Set<URL>()
         var entries = 0
         var directories = 1
@@ -3542,6 +3578,7 @@ final class WorkspaceModel: ObservableObject {
                     enumerator.skipDescendants()
                     break
                 }
+                discoveredDirectories.append(url.standardizedFileURL)
                 continue
             }
             guard values?.isRegularFile == true else { continue }
@@ -3558,7 +3595,8 @@ final class WorkspaceModel: ObservableObject {
             if !files.contains(sel) { files.append(sel) }
         }
         files.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
-        return ProjectFileScan(files: files, limited: limited)
+        discoveredDirectories.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        return ProjectFileScan(files: files, directories: discoveredDirectories, limited: limited)
     }
 
     nonisolated private static func recordDiscovered(

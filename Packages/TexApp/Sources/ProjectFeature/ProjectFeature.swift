@@ -186,10 +186,19 @@ public struct ProjectFileNode: Equatable, Identifiable, Sendable {
 }
 
 /// Builds the directory tree shown in the project sidebar from flat
-/// project-relative paths. Directories sort before files; siblings order
-/// lexicographically by name so both platforms render identically.
-public func buildProjectFileTree(relativePaths: [String]) -> [ProjectFileNode] {
+/// project-relative paths and optional explicit directories (including empty
+/// folders). Directories sort before files; siblings order lexicographically
+/// by name so both platforms render identically.
+public func buildProjectFileTree(
+    relativePaths: [String],
+    relativeDirectories: [String] = []
+) -> [ProjectFileNode] {
     var roots: [ProjectFileNode] = []
+    for directory in relativeDirectories {
+        let components = directory.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { continue }
+        insertDirectory(components: components[...], prefix: "", into: &roots)
+    }
     for path in relativePaths {
         let components = path.split(separator: "/").map(String.init)
         guard !components.isEmpty else { continue }
@@ -198,11 +207,30 @@ public func buildProjectFileTree(relativePaths: [String]) -> [ProjectFileNode] {
     return sorted(roots)
 }
 
+private func insertDirectory(components: ArraySlice<String>, prefix: String, into nodes: inout [ProjectFileNode]) {
+    guard let head = components.first else { return }
+    let nodePath = prefix.isEmpty ? head : "\(prefix)/\(head)"
+    if let index = nodes.firstIndex(where: { $0.isDirectory && $0.name == head }) {
+        guard components.count > 1 else { return }
+        var children = nodes[index].children ?? []
+        insertDirectory(components: components.dropFirst(), prefix: nodePath, into: &children)
+        nodes[index] = ProjectFileNode(path: nodePath, name: head, isDirectory: true, children: children)
+    } else {
+        var children: [ProjectFileNode] = []
+        if components.count > 1 {
+            insertDirectory(components: components.dropFirst(), prefix: nodePath, into: &children)
+        }
+        nodes.append(ProjectFileNode(path: nodePath, name: head, isDirectory: true, children: children))
+    }
+}
+
 private func insert(components: ArraySlice<String>, prefix: String, into nodes: inout [ProjectFileNode]) {
     guard let head = components.first else { return }
     let nodePath = prefix.isEmpty ? head : "\(prefix)/\(head)"
     if components.count == 1 {
-        nodes.append(ProjectFileNode(path: nodePath, name: head, isDirectory: false, children: nil))
+        if !nodes.contains(where: { !$0.isDirectory && $0.name == head }) {
+            nodes.append(ProjectFileNode(path: nodePath, name: head, isDirectory: false, children: nil))
+        }
         return
     }
     if let index = nodes.firstIndex(where: { $0.isDirectory && $0.name == head }) {

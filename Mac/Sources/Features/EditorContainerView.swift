@@ -45,6 +45,8 @@ struct EditorContainerView: NSViewRepresentable {
     /// Build and static issues of this document by 0-based line, marked in
     /// the gutter.
     var issueLines: [Int: BuildIssueSeverity] = [:]
+    /// Formats files dragged into the editor into a LaTeX/Markdown include snippet.
+    var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = adapter.textView
@@ -189,6 +191,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.textView = textView
         context.coordinator.equationPreview = equationPreview
         equationPreview?.attach(textView: textView, scrollView: scrollView)
+        adapter.onFileDrop = onFileDrop
 
         context.coordinator.lastAppearanceKey = appearanceKey
         applyAppearance(to: scrollView)
@@ -225,6 +228,7 @@ struct EditorContainerView: NSViewRepresentable {
         // document, overlays and their notification observers together.
         context.coordinator.onSyncRequest = onSyncRequest
         context.coordinator.onBuildRequest = onBuildRequest
+        adapter.onFileDrop = onFileDrop
         context.coordinator.scrollSync = scrollSync
         scrollSync?.scrollEditorToLine = { [weak adapter] line in
             adapter?.scrollToLine(line)

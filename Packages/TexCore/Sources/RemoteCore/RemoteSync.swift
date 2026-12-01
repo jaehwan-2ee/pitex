@@ -463,6 +463,34 @@ enum RemoteScripts {
         }
         return states
     }
+
+    static var createDirectory: String {
+        #"cd -- "$1" || exit 3; "# + ancestry
+            + #"; p=$2; a "$p" || [ $? = 2 ] || { printf 'BAD\n'; exit 1; }; [ -e "$p" ] || [ -L "$p" ] && { printf 'EXISTS\n'; exit 2; }; mkdir -p -- "$p" || exit 1; printf 'OK\n'"#
+    }
+
+    static var moveItem: String {
+        #"cd -- "$1" || exit 3; "# + ancestry
+            + #"; s=$2; d=$3; o=$4; a "$s" || { printf 'BAD\n'; exit 1; }; [ -e "$s" ] && [ ! -L "$s" ] || { printf 'MISSING\n'; exit 4; }; a "$d" || [ $? = 2 ] || { printf 'BAD\n'; exit 1; }; case $d in */*) mkdir -p -- "${d%/*}" || exit 1 ;; esac; if [ -e "$d" ] || [ -L "$d" ]; then if [ "$s" -ef "$d" ]; then :; elif [ "$o" = 1 ] && [ ! -d "$d" ] && [ ! -L "$d" ] && [ ! -d "$s" ]; then :; else printf 'EXISTS\n'; exit 2; fi; fi; mv -- "$s" "$d" || exit 1; printf 'OK\n'"#
+    }
+
+    static var copyItem: String {
+        #"cd -- "$1" || exit 3; "# + ancestry
+            + #"; s=$2; d=$3; a "$s" || { printf 'BAD\n'; exit 1; }; [ -e "$s" ] && [ ! -L "$s" ] || { printf 'MISSING\n'; exit 4; }; a "$d" || [ $? = 2 ] || { printf 'BAD\n'; exit 1; }; [ -e "$d" ] || [ -L "$d" ] && { printf 'EXISTS\n'; exit 2; }; case $d in */*) mkdir -p -- "${d%/*}" || exit 1 ;; esac; cp -Rp -- "$s" "$d" || exit 1; printf 'OK\n'"#
+    }
+
+    static var entriesExist: String {
+        #"cd -- "$1" || exit 3; while IFS= read -r p; do if [ -e "$p" ] || [ -L "$p" ]; then printf 'E/%s\n' "$p"; fi; done"#
+    }
+
+    static func parseEntriesExist(_ output: String) -> Set<String> {
+        var found: Set<String> = []
+        for line in output.split(separator: "\n") where line.hasPrefix("E/") {
+            let path = String(line.dropFirst(2))
+            if RemoteSyncRules.isSafeRelativePath(path) { found.insert(path) }
+        }
+        return found
+    }
 }
 
 /// One remote directory listing for the folder browser.
@@ -862,12 +890,251 @@ public actor RemoteSync {
     }
 
     /// The remote counterpart of a local path inside the mirror.
-    public func remotePath(for url: URL) -> String? {
-        let root = mirror.root.standardizedFileURL.path
-        let path = url.standardizedFileURL.path
-        if path == root { return remoteRoot }
+    public nonisolated func remotePath(for url: URL) -> String? {
+        let root = mirror.root.standardizedFileURL.resolvingSymlinksInPath().path
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        if path == root { return mirror.project.remoteRoot }
         guard path.hasPrefix(root + "/") else { return nil }
-        return (remoteRoot as NSString).appendingPathComponent(String(path.dropFirst(root.count + 1)))
+        return (mirror.project.remoteRoot as NSString).appendingPathComponent(String(path.dropFirst(root.count + 1)))
+    }
+
+    // MARK: - Remote workspace file operations
+
+    /// Checks which relative paths already exist (file, directory or symlink) on the device.
+    public func remoteEntriesExist(_ paths: [String]) async throws -> Set<String> {
+        let safe = paths.filter { RemoteSyncRules.isSafeRelativePath($0) && !RemoteSyncRules.isExcludedPath($0) }
+        guard !safe.isEmpty else { return [] }
+        await acquire()
+        defer { release() }
+        let input = Data(safe.map { $0 + "\n" }.joined().utf8)
+        let result = try await client.runChecked(RemoteScripts.entriesExist, arguments: [remoteRoot], input: input)
+        return RemoteScripts.parseEntriesExist(result.stdoutText)
+    }
+
+    /// Creates a directory on the device and in the local mirror without overwriting anything.
+    public func createRemoteDirectory(_ relativePath: String) async throws {
+        guard RemoteSyncRules.isSafeRelativePath(relativePath), !RemoteSyncRules.isExcludedPath(relativePath) else {
+            throw SSHError.remote(status: -1, message: "“\(relativePath)” cannot be created on \(deviceName).")
+        }
+        await acquire()
+        defer { release() }
+        let result = try await client.run(RemoteScripts.createDirectory, arguments: [remoteRoot, relativePath])
+        if result.status == 2 || result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines) == "EXISTS" {
+            throw SSHError.remote(status: 2, message: "“\(relativePath)” already exists on \(deviceName).")
+        }
+        guard result.status == 0 else {
+            throw SSHError.remote(status: result.status,
+                                  message: SSHClient.firstLine(result.stderrText) ?? "Could not create folder “\(relativePath)” on \(deviceName).")
+        }
+        try await commitLocally {
+            guard let destination = containedURL(relativePath, create: true) else {
+                throw SSHError.remote(status: -1, message: "\(relativePath) is not inside the project folder.")
+            }
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        }
+    }
+
+    /// Creates a new file in the local mirror and uploads it no-clobber to the device.
+    public func createRemoteFile(_ relativePath: String, content: Data) async throws {
+        guard RemoteSyncRules.isSafeRelativePath(relativePath), !RemoteSyncRules.isExcludedPath(relativePath) else {
+            throw SSHError.remote(status: -1, message: "“\(relativePath)” cannot be created on \(deviceName).")
+        }
+        await acquire()
+        defer { release() }
+        let localURL: URL
+        guard let url = containedURL(relativePath, create: true) else {
+            throw SSHError.remote(status: -1, message: "\(relativePath) is not inside the project folder.")
+        }
+        localURL = url
+        guard !itemExists(localURL) else {
+            throw SSHError.remote(status: 2, message: "“\(relativePath)” already exists.")
+        }
+        try await commitLocally {
+            try content.write(to: localURL, options: .withoutOverwriting)
+        }
+        do {
+            let outcome = try await upload([relativePath], expected: [:])[relativePath]
+            switch outcome {
+            case let .stored(hash, _)?:
+                manifest[relativePath] = hash
+                localCache[relativePath] = nil
+                conflicts.remove(relativePath)
+                try saveManifest()
+            case .conflict?:
+                try? FileManager.default.removeItem(at: localURL)
+                throw SSHError.remote(status: 2, message: "“\(relativePath)” already exists on \(deviceName).")
+            case .unsupported?:
+                try? FileManager.default.removeItem(at: localURL)
+                throw SSHError.remote(status: -1, message: "Could not create “\(relativePath)” on \(deviceName): folder refused hard links.")
+            case .failed?, nil:
+                try? FileManager.default.removeItem(at: localURL)
+                throw SSHError.remote(status: -1, message: "Could not create “\(relativePath)” on \(deviceName).")
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: localURL)
+            throw error
+        }
+    }
+
+    /// Moves or renames a file or folder on the device first, then updates the local mirror and manifest.
+    public func moveRemoteItem(from oldPath: String, to newPath: String, overwrite: Bool = false) async throws {
+        guard RemoteSyncRules.isSafeRelativePath(oldPath), !RemoteSyncRules.isExcludedPath(oldPath),
+              RemoteSyncRules.isSafeRelativePath(newPath), !RemoteSyncRules.isExcludedPath(newPath),
+              oldPath != newPath else {
+            throw SSHError.remote(status: -1, message: "Cannot move “\(oldPath)” to “\(newPath)” on \(deviceName).")
+        }
+        await acquire()
+        defer { release() }
+        if overwrite {
+            let state = try await probe([newPath])[newPath] ?? .unavailable
+            if case let .file(remoteHash) = state, manifest[newPath] != remoteHash {
+                throw SSHError.remote(
+                    status: 2,
+                    message: "“\(newPath)” changed on \(deviceName) since the last sync. Pull before replacing it."
+                )
+            }
+        }
+        let result = try await client.run(
+            RemoteScripts.moveItem,
+            arguments: [remoteRoot, oldPath, newPath, overwrite ? "1" : "0"]
+        )
+        let tag = result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status == 2 || tag == "EXISTS" {
+            throw SSHError.remote(status: 2, message: "“\(newPath)” already exists on \(deviceName).")
+        }
+        if result.status == 4 || tag == "MISSING" {
+            throw SSHError.remote(status: 4, message: "“\(oldPath)” was not found on \(deviceName).")
+        }
+        guard result.status == 0 else {
+            throw SSHError.remote(status: result.status,
+                                  message: SSHClient.firstLine(result.stderrText) ?? "Could not move “\(oldPath)” on \(deviceName).")
+        }
+        try await commitLocally {
+            guard let source = containedURL(oldPath, create: false),
+                  let destination = containedURL(newPath, create: true) else {
+                throw SSHError.remote(status: -1, message: "Path is outside the project folder.")
+            }
+            let fm = FileManager.default
+            if itemExists(source) {
+                if itemExists(destination), isSameFile(source, destination) {
+                    guard rename(source.path, destination.path) == 0 else {
+                        throw SSHError.remote(status: -1, message: "Could not rename local mirror item.")
+                    }
+                } else {
+                    if overwrite, itemExists(destination) {
+                        try fm.removeItem(at: destination)
+                    }
+                    try fm.moveItem(at: source, to: destination)
+                }
+            }
+            manifest = Self.remappedKeys(manifest, from: oldPath, to: newPath)
+            localCache = Self.remappedKeys(localCache, from: oldPath, to: newPath)
+            remoteStats = Self.remappedKeys(remoteStats, from: oldPath, to: newPath)
+            conflicts = Set(conflicts.map { Self.remapPath($0, from: oldPath, to: newPath) })
+            try saveManifest()
+        }
+    }
+
+    /// Duplicates a file or folder on the device (no-clobber) and mirrors the copy locally.
+    public func duplicateRemoteItem(from sourcePath: String, to destinationPath: String) async throws {
+        guard RemoteSyncRules.isSafeRelativePath(sourcePath), !RemoteSyncRules.isExcludedPath(sourcePath),
+              RemoteSyncRules.isSafeRelativePath(destinationPath), !RemoteSyncRules.isExcludedPath(destinationPath),
+              sourcePath != destinationPath else {
+            throw SSHError.remote(status: -1, message: "Cannot duplicate “\(sourcePath)” to “\(destinationPath)” on \(deviceName).")
+        }
+        await acquire()
+        defer { release() }
+        let result = try await client.run(RemoteScripts.copyItem, arguments: [remoteRoot, sourcePath, destinationPath])
+        let tag = result.stdoutText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status == 2 || tag == "EXISTS" {
+            throw SSHError.remote(status: 2, message: "“\(destinationPath)” already exists on \(deviceName).")
+        }
+        if result.status == 4 || tag == "MISSING" {
+            throw SSHError.remote(status: 4, message: "“\(sourcePath)” was not found on \(deviceName).")
+        }
+        guard result.status == 0 else {
+            throw SSHError.remote(status: result.status,
+                                  message: SSHClient.firstLine(result.stderrText) ?? "Could not duplicate “\(sourcePath)” on \(deviceName).")
+        }
+        try await commitLocally {
+            guard let source = containedURL(sourcePath, create: false),
+                  let destination = containedURL(destinationPath, create: true) else {
+                throw SSHError.remote(status: -1, message: "Path is outside the project folder.")
+            }
+            if itemExists(source), !itemExists(destination) {
+                try FileManager.default.copyItem(at: source, to: destination)
+            }
+            for (key, value) in manifest {
+                if key == sourcePath {
+                    manifest[destinationPath] = value
+                } else if key.hasPrefix(sourcePath + "/") {
+                    let suffix = String(key.dropFirst(sourcePath.count + 1))
+                    manifest[destinationPath + "/" + suffix] = value
+                }
+            }
+            try saveManifest()
+        }
+    }
+
+    /// Uploads files copied into the local mirror (e.g. Finder drag-in), probing
+    /// remote hashes for paths the user explicitly chose to replace.
+    public func uploadAddedFiles(_ relativePaths: [String], overwritePaths: Set<String> = []) async throws {
+        let safe = relativePaths.filter { RemoteSyncRules.isSafeRelativePath($0) && !RemoteSyncRules.isExcludedPath($0) }
+        guard !safe.isEmpty else { return }
+        await acquire()
+        defer { release() }
+        var expected: [String: String] = [:]
+        let toProbe = safe.filter { overwritePaths.contains($0) }
+        if !toProbe.isEmpty {
+            let states = try await probe(toProbe)
+            for path in toProbe {
+                if case let .file(hash) = states[path] {
+                    expected[path] = hash
+                }
+            }
+        }
+        let outcomes = try await upload(safe, expected: expected)
+        var failed: [String] = []
+        var conflicted: [String] = []
+        for path in safe {
+            switch outcomes[path] {
+            case let .stored(hash, _)?:
+                manifest[path] = hash
+                localCache[path] = nil
+                conflicts.remove(path)
+            case .conflict?:
+                conflicted.append(path)
+            case .failed?, .unsupported?, nil:
+                failed.append(path)
+            }
+        }
+        try saveManifest()
+        if !conflicted.isEmpty {
+            throw SSHError.remote(status: 2, message: "Already exists on \(deviceName): \(conflicted.joined(separator: ", ")).")
+        }
+        if !failed.isEmpty {
+            throw SSHError.remote(status: -1, message: "Could not upload \(failed.joined(separator: ", ")) to \(deviceName).")
+        }
+    }
+
+    private static func remapPath(_ path: String, from oldPath: String, to newPath: String) -> String {
+        if path == oldPath { return newPath }
+        if path.hasPrefix(oldPath + "/") {
+            return newPath + "/" + String(path.dropFirst(oldPath.count + 1))
+        }
+        return path
+    }
+
+    static func remappedKeys<V>(_ map: [String: V], from oldPath: String, to newPath: String) -> [String: V] {
+        var out: [String: V] = [:]
+        out.reserveCapacity(map.count)
+        // Drop entries at the overwritten destination first so dict iteration order
+        // can never let the replaced file's stale hash win over the moved file's hash.
+        for (key, value) in map {
+            if key == newPath || key.hasPrefix(newPath + "/") { continue }
+            out[remapPath(key, from: oldPath, to: newPath)] = value
+        }
+        return out
     }
 
     // MARK: - Transfers

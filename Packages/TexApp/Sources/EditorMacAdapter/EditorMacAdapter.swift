@@ -203,6 +203,71 @@ private final class SessionTextView: NSTextView {
 
     override var undoManager: UndoManager? { sessionUndoManager }
 
+    var fileDropHandler: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
+
+    private func droppedFileURLs(from sender: any NSDraggingInfo) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL]) ?? []
+    }
+
+    private func acceptedFileDrop(from sender: any NSDraggingInfo) -> (urls: [URL], option: Bool)? {
+        guard isEditable, !hasMarkedText(), let handler = fileDropHandler else { return nil }
+        let urls = droppedFileURLs(from: sender)
+        guard !urls.isEmpty else { return nil }
+        let option = NSEvent.modifierFlags.contains(.option)
+        guard let snippet = handler(urls, option), !snippet.isEmpty else { return nil }
+        return (urls, option)
+    }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if acceptedFileDrop(from: sender) != nil {
+            return .copy
+        }
+        if !droppedFileURLs(from: sender).isEmpty {
+            return []
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if acceptedFileDrop(from: sender) != nil {
+            let point = convert(sender.draggingLocation, from: nil)
+            let index = min(max(characterIndexForInsertion(at: point), 0), (string as NSString).length)
+            setSelectedRange(NSRange(location: index, length: 0))
+            return .copy
+        }
+        if !droppedFileURLs(from: sender).isEmpty {
+            return []
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if let accepted = acceptedFileDrop(from: sender) {
+            let point = convert(sender.draggingLocation, from: nil)
+            let index = min(max(characterIndexForInsertion(at: point), 0), (string as NSString).length)
+            return insertFileDrop(accepted.urls, at: index, optionPressed: accepted.option)
+        }
+        if !droppedFileURLs(from: sender).isEmpty {
+            return false
+        }
+        return super.performDragOperation(sender)
+    }
+
+    @discardableResult
+    func insertFileDrop(_ urls: [URL], at utf16Offset: Int, optionPressed: Bool) -> Bool {
+        guard isEditable, !hasMarkedText(),
+              let snippet = fileDropHandler?(urls, optionPressed), !snippet.isEmpty else { return false }
+        let bounded = min(max(utf16Offset, 0), (string as NSString).length)
+        let range = NSRange(location: bounded, length: 0)
+        guard shouldChangeText(in: range, replacementString: snippet) else { return false }
+        replaceCharacters(in: range, with: snippet)
+        didChangeText()
+        setSelectedRange(NSRange(location: bounded + (snippet as NSString).length, length: 0))
+        window?.makeFirstResponder(self)
+        return true
+    }
+
     func reveal(_ range: NSRange, highlight: Bool) {
         // Explicit navigation (SyncTeX, outline, find results) always wins
         // over a staged tab-switch viewport restore.
@@ -471,6 +536,18 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         didSet { sessionTextView.completionFollowUp = completionClosure }
     }
 
+    /// Formats dropped file URLs into an undoable insertion snippet at the drop caret.
+    public var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)? {
+        didSet { sessionTextView.fileDropHandler = onFileDrop }
+    }
+
+    /// Runs the file-drop insertion path at `utf16Offset` (or the current caret).
+    @discardableResult
+    public func performFileDrop(_ urls: [URL], at utf16Offset: Int? = nil, optionPressed: Bool = false) -> Bool {
+        let offset = utf16Offset ?? textView.selectedRange().location
+        return sessionTextView.insertFileDrop(urls, at: offset, optionPressed: optionPressed)
+    }
+
     private let session: any DocumentSessionPort
     private let sessionTextView: SessionTextView
     private var committed: DocumentSnapshot
@@ -497,6 +574,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         nativeView.importsGraphics = false
         nativeView.allowsUndo = true
         nativeView.layoutManager?.allowsNonContiguousLayout = true
+        nativeView.registerForDraggedTypes(nativeView.registeredDraggedTypes + [.fileURL])
         sessionTextView.sessionUndoManager.disableUndoRegistration()
         nativeView.string = snapshot.text
         sessionTextView.sessionUndoManager.enableUndoRegistration()

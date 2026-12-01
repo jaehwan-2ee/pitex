@@ -60,9 +60,9 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
         case .projectRoot:
             directory = remoteRoot
         case .sourceDirectory:
-            directory = await sync.remotePath(for: request.sourceDirectory) ?? remoteRoot
+            directory = sync.remotePath(for: request.sourceDirectory) ?? remoteRoot
         case let .explicit(path):
-            guard let mapped = await sync.remotePath(for: URL(fileURLWithPath: path)) else {
+            guard let mapped = sync.remotePath(for: URL(fileURLWithPath: path)) else {
                 throw BuildProcessExecutorError.launchFailed("\(path) is outside the remote project.")
             }
             directory = mapped
