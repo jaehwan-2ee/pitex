@@ -647,10 +647,18 @@ mod tests {
         std::fs::write(&file, "hello").unwrap();
         std::fs::write(folder.join("sub.tex"), "world").unwrap();
 
-        let prev = std::env::var_os("XDG_DATA_HOME");
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        let prev_home = std::env::var_os("HOME");
+        // GLib only routes files to $XDG_DATA_HOME/Trash when they share a
+        // mount with $HOME; set both under `base` for container CI mounts.
+        std::env::set_var("HOME", &base);
         std::env::set_var("XDG_DATA_HOME", &data_home);
         let result = LinuxWorkspaceOpener.trash_items(&[file.clone(), folder.clone()]);
-        match prev {
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_data {
             Some(v) => std::env::set_var("XDG_DATA_HOME", v),
             None => std::env::remove_var("XDG_DATA_HOME"),
         }

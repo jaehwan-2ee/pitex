@@ -328,45 +328,22 @@ impl app_ports::WorkspaceOpening for WindowsWorkspaceOpener {
         if urls.is_empty() {
             return Err(PlatformPortError::InvalidCapability);
         }
-        let mut roots_checked = std::collections::HashSet::new();
+        let mut clean_paths = Vec::with_capacity(urls.len());
         for url in urls {
             if std::fs::symlink_metadata(url).is_err() {
                 return Err(PlatformPortError::AccessDenied(url.clone()));
             }
-            let clean = clean_shell_path(url).ok_or_else(|| PlatformPortError::AccessDenied(url.clone()))?;
-            let Some(root) = fixed_drive_root(&clean) else {
+            let clean = clean_filesystem_path(url)
+                .ok_or_else(|| PlatformPortError::AccessDenied(url.clone()))?;
+            if fixed_drive_root(&clean).is_none() {
                 return Err(PlatformPortError::Unavailable {
                     feature: "Recycle Bin".to_string(),
                     platform: "network or removable path".to_string(),
                 });
-            };
-            if roots_checked.insert(root.clone()) && !drive_supports_recycle_bin(&root) {
-                return Err(PlatformPortError::Unavailable {
-                    feature: "Recycle Bin".to_string(),
-                    platform: root,
-                });
             }
+            clean_paths.push(clean);
         }
-        let from = trash_wide_buffer(urls)?;
-        let mut op = ShFileOpStructW {
-            hwnd: std::ptr::null_mut(),
-            w_func: FO_DELETE,
-            p_from: from.as_ptr(),
-            p_to: std::ptr::null(),
-            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
-            f_any_operations_aborted: 0,
-            h_name_mappings: std::ptr::null_mut(),
-            lpsz_progress_title: std::ptr::null(),
-        };
-        let status = unsafe { SHFileOperationW(&mut op) };
-        if status == 0 && op.f_any_operations_aborted == 0 {
-            Ok(())
-        } else {
-            Err(PlatformPortError::ProcessLaunchFailed {
-                executable: PathBuf::from("SHFileOperationW"),
-                reason: format!("Recycle Bin operation failed (code {status})."),
-            })
-        }
+        recycle_with_ifileoperation(&clean_paths)
     }
 }
 
@@ -376,21 +353,22 @@ enum ExplorerRevealArg {
     Folder(String),
 }
 
-fn clean_shell_path(path: &Path) -> Option<String> {
+fn clean_filesystem_path(path: &Path) -> Option<String> {
     let wide = shell_target(path.as_os_str()).ok()?;
-    String::from_utf16(&wide[..wide.len().saturating_sub(1)]).ok()
+    let text = String::from_utf16(&wide[..wide.len().saturating_sub(1)]).ok()?;
+    Some(text.replace('/', "\\"))
 }
 
 fn explorer_reveal_arg(urls: &[PathBuf]) -> ExplorerRevealArg {
     if urls.len() == 1 {
-        let clean = clean_shell_path(&urls[0])
-            .unwrap_or_else(|| urls[0].to_string_lossy().into_owned())
+        let clean = clean_filesystem_path(&urls[0])
+            .unwrap_or_else(|| urls[0].to_string_lossy().replace('/', "\\"))
             .replace('"', "");
         ExplorerRevealArg::SelectRaw(format!("/select,\"{clean}\""))
     } else {
         let parent = urls[0].parent().unwrap_or(&urls[0]);
-        let clean = clean_shell_path(parent)
-            .unwrap_or_else(|| parent.to_string_lossy().into_owned());
+        let clean = clean_filesystem_path(parent)
+            .unwrap_or_else(|| parent.to_string_lossy().replace('/', "\\"));
         ExplorerRevealArg::Folder(clean)
     }
 }
@@ -404,65 +382,187 @@ fn fixed_drive_root(clean_path: &str) -> Option<String> {
     }
 }
 
-fn trash_wide_buffer(urls: &[PathBuf]) -> Result<Vec<u16>, PlatformPortError> {
-    let mut wide = Vec::new();
-    for url in urls {
-        let item = shell_target(url.as_os_str())
-            .map_err(|_| PlatformPortError::AccessDenied(url.clone()))?;
-        wide.extend_from_slice(&item);
-    }
-    wide.push(0);
-    Ok(wide)
-}
-
-const FO_DELETE: u32 = 0x0003;
-const FOF_SILENT: u16 = 0x0004;
-const FOF_NOCONFIRMATION: u16 = 0x0010;
-const FOF_ALLOWUNDO: u16 = 0x0040;
-const FOF_NOERRORUI: u16 = 0x0400;
-const DRIVE_FIXED: u32 = 3;
+const FOF_SILENT: u32 = 0x0004;
+const FOF_NOCONFIRMATION: u32 = 0x0010;
+const FOF_ALLOWUNDO: u32 = 0x0040;
+const FOF_NOERRORUI: u32 = 0x0400;
+const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
+const FOFX_EARLYFAILURE: u32 = 0x0010_0000;
+const FOFX_ADDUNDORECORD: u32 = 0x2000_0000;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const CLSCTX_INPROC_SERVER: u32 = 0x1;
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 
 #[repr(C)]
-struct ShFileOpStructW {
-    hwnd: *mut std::ffi::c_void,
-    w_func: u32,
-    p_from: *const u16,
-    p_to: *const u16,
-    f_flags: u16,
-    f_any_operations_aborted: i32,
-    h_name_mappings: *mut std::ffi::c_void,
-    lpsz_progress_title: *const u16,
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
 }
 
-#[repr(C)]
-struct ShQueryRbInfo {
-    cb_size: u32,
-    i64_size: i64,
-    i64_num_items: i64,
-}
+const CLSID_FILE_OPERATION: Guid = Guid {
+    data1: 0x3ad0_5575,
+    data2: 0x8857,
+    data3: 0x4850,
+    data4: [0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09],
+};
 
-#[link(name = "kernel32")]
+const IID_IFILE_OPERATION: Guid = Guid {
+    data1: 0x947a_ab5f,
+    data2: 0x0a5c,
+    data3: 0x4c13,
+    data4: [0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8],
+};
+
+const IID_ISHELL_ITEM: Guid = Guid {
+    data1: 0x4382_6d1e,
+    data2: 0xe718,
+    data3: 0x42ee,
+    data4: [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe],
+};
+
+#[link(name = "ole32")]
 extern "system" {
-    fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+    fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+    fn CoCreateInstance(
+        rclsid: *const Guid,
+        p_unk_outer: *mut std::ffi::c_void,
+        dw_cls_context: u32,
+        riid: *const Guid,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
 }
 
 #[link(name = "shell32")]
 extern "system" {
-    fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
-    fn SHQueryRecycleBinW(psz_root_path: *const u16, p_sh_query_rb_info: *mut ShQueryRbInfo) -> i32;
+    fn SHCreateItemFromParsingName(
+        psz_path: *const u16,
+        pbc: *mut std::ffi::c_void,
+        riid: *const Guid,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
 }
 
-fn drive_supports_recycle_bin(root: &str) -> bool {
-    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-    if unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_FIXED {
-        return false;
+unsafe fn com_release(obj: *mut std::ffi::c_void) {
+    if obj.is_null() {
+        return;
     }
-    let mut info = ShQueryRbInfo {
-        cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
-        i64_size: 0,
-        i64_num_items: 0,
+    let vtbl = *(obj as *const *const usize);
+    let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        std::mem::transmute(*vtbl.add(2));
+    release(obj);
+}
+
+/// Uses Vista+ `IFileOperation` with `FOFX_RECYCLEONDELETE` so Windows fails
+/// closed instead of permanently deleting when Recycle Bin is disabled or
+/// unavailable for a path.
+fn recycle_with_ifileoperation(paths: &[String]) -> Result<(), PlatformPortError> {
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let hr_init = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+    if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+        return Err(PlatformPortError::ProcessLaunchFailed {
+            executable: PathBuf::from("IFileOperation"),
+            reason: format!("COM initialization failed (0x{:08x}).", hr_init as u32),
+        });
+    }
+    let _com = ComGuard(hr_init >= 0);
+
+    let mut file_op: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hr_create = unsafe {
+        CoCreateInstance(
+            &CLSID_FILE_OPERATION,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_OPERATION,
+            &mut file_op,
+        )
     };
-    unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) == 0 }
+    if hr_create < 0 || file_op.is_null() {
+        return Err(PlatformPortError::ProcessLaunchFailed {
+            executable: PathBuf::from("IFileOperation"),
+            reason: format!("Could not create IFileOperation (0x{:08x}).", hr_create as u32),
+        });
+    }
+    struct ReleaseGuard(*mut std::ffi::c_void);
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            unsafe { com_release(self.0) };
+        }
+    }
+    let _op_guard = ReleaseGuard(file_op);
+
+    unsafe {
+        let vtbl = *(file_op as *const *const usize);
+        let set_flags: extern "system" fn(*mut std::ffi::c_void, u32) -> i32 =
+            std::mem::transmute(*vtbl.add(5));
+        let delete_item: extern "system" fn(
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+            *mut std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(*vtbl.add(18));
+        let perform: extern "system" fn(*mut std::ffi::c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(21));
+        let aborted_fn: extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
+            std::mem::transmute(*vtbl.add(22));
+
+        let flags = FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_NOERRORUI
+            | FOF_SILENT
+            | FOFX_RECYCLEONDELETE
+            | FOFX_ADDUNDORECORD
+            | FOFX_EARLYFAILURE;
+        let hr = set_flags(file_op, flags);
+        if hr < 0 {
+            return Err(PlatformPortError::ProcessLaunchFailed {
+                executable: PathBuf::from("IFileOperation"),
+                reason: format!("SetOperationFlags failed (0x{:08x}).", hr as u32),
+            });
+        }
+
+        for path in paths {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut item: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = SHCreateItemFromParsingName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &IID_ISHELL_ITEM,
+                &mut item,
+            );
+            if hr < 0 || item.is_null() {
+                return Err(PlatformPortError::AccessDenied(PathBuf::from(path)));
+            }
+            let _item_guard = ReleaseGuard(item);
+            let hr = delete_item(file_op, item, std::ptr::null_mut());
+            if hr < 0 {
+                return Err(PlatformPortError::ProcessLaunchFailed {
+                    executable: PathBuf::from("IFileOperation"),
+                    reason: format!("DeleteItem failed (0x{:08x}).", hr as u32),
+                });
+            }
+        }
+
+        let hr = perform(file_op);
+        let mut aborted = 0i32;
+        let _ = aborted_fn(file_op, &mut aborted);
+        if hr >= 0 && aborted == 0 {
+            Ok(())
+        } else {
+            Err(PlatformPortError::Unavailable {
+                feature: "Recycle Bin".to_string(),
+                platform: format!("Windows (0x{:08x})", hr as u32),
+            })
+        }
+    }
 }
 
 #[link(name = "shell32")]
@@ -764,33 +864,28 @@ mod windows_platform_tests {
     }
 
     #[test]
-    fn explorer_reveal_strips_verbatim_prefix_and_quotes_spaces() {
+    fn explorer_reveal_strips_verbatim_prefix_normalizes_slashes_and_quotes_spaces() {
         assert_eq!(
-            explorer_reveal_arg(&[PathBuf::from(r"\\?\C:\Users\me\my paper\main.tex")]),
-            ExplorerRevealArg::SelectRaw(r#"/select,"C:\Users\me\my paper\main.tex""#.to_string())
+            explorer_reveal_arg(&[PathBuf::from(r"\\?\C:\Users\me\my paper/chapters/main.tex")]),
+            ExplorerRevealArg::SelectRaw(
+                r#"/select,"C:\Users\me\my paper\chapters\main.tex""#.to_string()
+            )
         );
         assert_eq!(
             explorer_reveal_arg(&[
-                PathBuf::from(r"\\?\C:\Users\me\paper\a.tex"),
-                PathBuf::from(r"\\?\C:\Users\me\paper\b.tex"),
+                PathBuf::from(r"\\?\C:\Users\me\paper/a.tex"),
+                PathBuf::from(r"\\?\C:\Users\me\paper/b.tex"),
             ]),
             ExplorerRevealArg::Folder(r"C:\Users\me\paper".to_string())
         );
     }
 
     #[test]
-    fn trash_wide_buffer_strips_verbatim_and_double_terminates() {
-        let wide = trash_wide_buffer(&[
-            PathBuf::from(r"\\?\C:\paper\a.tex"),
-            PathBuf::from(r"C:\paper\b.tex"),
-        ])
-        .unwrap();
-        assert!(wide.ends_with(&[0, 0]));
-        let decoded: Vec<String> = wide[..wide.len() - 2]
-            .split(|&u| u == 0)
-            .map(|chunk| String::from_utf16(chunk).unwrap())
-            .collect();
-        assert_eq!(decoded, vec![r"C:\paper\a.tex", r"C:\paper\b.tex"]);
+    fn clean_filesystem_path_and_fixed_drive_reject_unc() {
+        assert_eq!(
+            clean_filesystem_path(Path::new(r"\\?\C:\paper/sub/a.tex")).as_deref(),
+            Some(r"C:\paper\sub\a.tex")
+        );
         assert_eq!(fixed_drive_root(r"C:\paper\a.tex").as_deref(), Some(r"C:\"));
         assert_eq!(fixed_drive_root(r"\\server\share\a.tex"), None);
     }

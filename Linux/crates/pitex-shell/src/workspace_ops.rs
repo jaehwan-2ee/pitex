@@ -511,25 +511,62 @@ pub fn ensure_within_root(path: &Path, project_root: &Path) -> Result<PathBuf, W
             .canonicalize()
             .unwrap_or_else(|_| project_root.to_path_buf()),
     );
-    let norm_path = if path.exists() {
-        lexical_normalize(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
-    } else if let Some(parent) = path.parent() {
-        let base = parent
-            .canonicalize()
-            .map(|c| lexical_normalize(&c))
-            .unwrap_or_else(|_| lexical_normalize(parent));
-        match path.file_name() {
-            Some(name) => lexical_normalize(&base.join(name)),
-            None => base,
-        }
-    } else {
-        lexical_normalize(path)
-    };
-    if norm_path.starts_with(&norm_root) {
-        Ok(norm_path)
-    } else {
-        Err(WorkspaceOpError::OutsideProject(path.to_path_buf()))
+    let clean = strip_verbatim_prefix(path);
+    if clean.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(WorkspaceOpError::OutsideProject(path.to_path_buf()));
     }
+    if lexical_normalize(&clean) == norm_root {
+        return Ok(norm_root);
+    }
+    // Never canonicalize the leaf itself so entry-level operations act on a
+    // symlink rather than its target. Walk upward from the parent to the
+    // deepest existing ancestor so missing tails cannot bypass symlink checks.
+    let Some(leaf) = clean.file_name().map(|n| n.to_os_string()) else {
+        return Err(WorkspaceOpError::OutsideProject(path.to_path_buf()));
+    };
+    let mut tail = vec![leaf];
+    let mut cursor = clean.parent();
+    while let Some(dir) = cursor {
+        if std::fs::symlink_metadata(dir).is_ok() {
+            let resolved_dir = lexical_normalize(
+                &dir.canonicalize()
+                    .map_err(|_| WorkspaceOpError::OutsideProject(path.to_path_buf()))?,
+            );
+            if !resolved_dir.starts_with(&norm_root) {
+                return Err(WorkspaceOpError::OutsideProject(path.to_path_buf()));
+            }
+            let mut out = resolved_dir;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        let Some(name) = dir.file_name().map(|n| n.to_os_string()) else {
+            return Err(WorkspaceOpError::OutsideProject(path.to_path_buf()));
+        };
+        tail.push(name);
+        cursor = dir.parent();
+    }
+    Err(WorkspaceOpError::OutsideProject(path.to_path_buf()))
+}
+
+fn ensure_dir_within_root(dir: &Path, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
+    let norm_root = lexical_normalize(
+        &project_root
+            .canonicalize()
+            .unwrap_or_else(|_| project_root.to_path_buf()),
+    );
+    let resolved = lexical_normalize(
+        &dir.canonicalize()
+            .map_err(|_| WorkspaceOpError::NotFound(dir.to_path_buf()))?,
+    );
+    if !resolved.starts_with(&norm_root) {
+        return Err(WorkspaceOpError::OutsideProject(dir.to_path_buf()));
+    }
+    if !resolved.is_dir() {
+        return Err(WorkspaceOpError::TargetNotDirectory(resolved));
+    }
+    Ok(resolved)
 }
 
 pub fn relative_posix_path(path: &Path, root: &Path) -> Option<String> {
@@ -691,10 +728,7 @@ pub fn plan_copy_in(
     target_dir: &Path,
     project_root: &Path,
 ) -> Result<Vec<TransferOp>, WorkspaceOpError> {
-    let target = ensure_within_root(target_dir, project_root)?;
-    if !target.is_dir() {
-        return Err(WorkspaceOpError::TargetNotDirectory(target));
-    }
+    let target = ensure_dir_within_root(target_dir, project_root)?;
     let mut ops = Vec::new();
     let mut seen_dests: HashSet<PathBuf> = HashSet::new();
     for raw_source in sources {
@@ -766,10 +800,7 @@ pub fn plan_move(
     target_dir: &Path,
     project_root: &Path,
 ) -> Result<Vec<TransferOp>, WorkspaceOpError> {
-    let target = ensure_within_root(target_dir, project_root)?;
-    if !target.is_dir() {
-        return Err(WorkspaceOpError::TargetNotDirectory(target));
-    }
+    let target = ensure_dir_within_root(target_dir, project_root)?;
     let mut rels = Vec::new();
     for src in sources {
         let checked = ensure_within_root(src, project_root)?;
@@ -892,13 +923,9 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
     walk(from, to, 0)
 }
 
-/// Creates a new empty file without ever overwriting an existing entry.
 pub fn create_new_file(parent_dir: &Path, name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
     let valid = validate_entry_name(name)?;
-    let target_dir = ensure_within_root(parent_dir, project_root)?;
-    if !target_dir.is_dir() {
-        return Err(WorkspaceOpError::TargetNotDirectory(target_dir));
-    }
+    let target_dir = ensure_dir_within_root(parent_dir, project_root)?;
     let path = ensure_within_root(&target_dir.join(&valid), project_root)?;
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(WorkspaceOpError::AlreadyExists(path));
@@ -911,13 +938,9 @@ pub fn create_new_file(parent_dir: &Path, name: &str, project_root: &Path) -> Re
     Ok(path)
 }
 
-/// Creates a new empty folder without ever overwriting an existing entry.
 pub fn create_new_folder(parent_dir: &Path, name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
     let valid = validate_entry_name(name)?;
-    let target_dir = ensure_within_root(parent_dir, project_root)?;
-    if !target_dir.is_dir() {
-        return Err(WorkspaceOpError::TargetNotDirectory(target_dir));
-    }
+    let target_dir = ensure_dir_within_root(parent_dir, project_root)?;
     let path = ensure_within_root(&target_dir.join(&valid), project_root)?;
     if std::fs::symlink_metadata(&path).is_ok() {
         return Err(WorkspaceOpError::AlreadyExists(path));
@@ -927,7 +950,25 @@ pub fn create_new_folder(parent_dir: &Path, name: &str, project_root: &Path) -> 
     Ok(path)
 }
 
-/// Renames an item inside its current folder without overwriting an existing entry.
+fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(windows)]
+    {
+        a.parent() == b.parent()
+            && a.file_name()
+                .and_then(|n| n.to_str())
+                .zip(b.file_name().and_then(|n| n.to_str()))
+                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y) && x != y)
+    }
+}
+
 pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
     let valid = validate_entry_name(new_name)?;
     let src = ensure_within_root(source, project_root)?;
@@ -941,14 +982,7 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
     if lexical_normalize(&src) == lexical_normalize(&dest) {
         return Ok(dest);
     }
-    // On case-insensitive filesystems (Windows NTFS), renaming `Intro.tex` to
-    // `intro.tex` sees `dest` as existing on the same inode; allow case-only
-    // renames of the same file while rejecting distinct existing files.
-    let same_name_case_only = src
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|old| old.eq_ignore_ascii_case(&valid) && old != valid);
-    if !same_name_case_only && std::fs::symlink_metadata(&dest).is_ok() {
+    if std::fs::symlink_metadata(&dest).is_ok() && !is_same_filesystem_entry(&src, &dest) {
         return Err(WorkspaceOpError::AlreadyExists(dest));
     }
     std::fs::rename(&src, &dest)
@@ -1059,14 +1093,14 @@ pub fn latex_insertion_for_drop(
             continue;
         }
         if ext.eq_ignore_ascii_case("tex") {
-            let target = rel.strip_suffix(".tex").unwrap_or(&rel);
+            let target = strip_extension_ci(&rel, "tex");
             let cmd = if prefer_include { "\\include" } else { "\\input" };
             lines.push(format!("{cmd}{{{target}}}"));
         } else if ext.eq_ignore_ascii_case("bib") {
             if use_biblatex {
                 lines.push(format!("\\addbibresource{{{rel}}}"));
             } else {
-                let target = rel.strip_suffix(".bib").unwrap_or(&rel);
+                let target = strip_extension_ci(&rel, "bib");
                 lines.push(format!("\\bibliography{{{target}}}"));
             }
         } else if is_figure_extension(ext) {
@@ -1076,6 +1110,18 @@ pub fn latex_insertion_for_drop(
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn strip_extension_ci<'a>(path: &'a str, ext: &str) -> &'a str {
+    let suffix_len = ext.len() + 1;
+    if path.len() > suffix_len
+        && path.as_bytes()[path.len() - suffix_len] == b'.'
+        && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    {
+        &path[..path.len() - suffix_len]
+    } else {
+        path
+    }
 }
 
 // ─── Comment-aware LaTeX reference updates on rename/move ───────────────────
@@ -1088,22 +1134,27 @@ pub struct FileReferenceUpdate {
 }
 
 fn excluded_byte_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
+    let mut comment_ranges = Vec::new();
     if let Ok(snapshot) = LanguageFileSnapshot::new("ref-update", 0, text, TeXDialect::Latex) {
         for token in &snapshot.tokens {
             if matches!(token.kind, LanguageTokenKind::Comment(_)) {
                 let start = token.range.utf8_offset.max(0) as usize;
                 let end = (start + token.range.utf8_length.max(0) as usize).min(text.len());
-                ranges.push((start, end));
+                comment_ranges.push((start, end));
             }
         }
     }
+    let mut ranges = comment_ranges.clone();
     for env in ["verbatim", "lstlisting", "minted"] {
         let open = format!("\\begin{{{env}}}");
         let close = format!("\\end{{{env}}}");
         let mut cursor = 0usize;
         while let Some(pos) = text[cursor..].find(&open) {
             let start = cursor + pos;
+            if is_excluded(start, &comment_ranges) {
+                cursor = start + open.len();
+                continue;
+            }
             if let Some(end_rel) = text[start..].find(&close) {
                 let end = start + end_rel + close.len();
                 ranges.push((start, end));
@@ -1155,16 +1206,21 @@ fn rewrite_target_for_move(
     if trimmed.is_empty() {
         return None;
     }
-    let has_ext = Path::new(trimmed).extension().is_some();
+    let has_known_ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| default_exts.iter().any(|known| e.eq_ignore_ascii_case(known)));
     for base in search_bases {
-        let candidates: Vec<(PathBuf, Option<&str>)> = if has_ext {
-            vec![(lexical_normalize(&base.join(trimmed)), None)]
-        } else {
-            default_exts
-                .iter()
-                .map(|ext| (lexical_normalize(&base.join(format!("{trimmed}.{ext}"))), Some(*ext)))
-                .collect()
-        };
+        let mut candidates: Vec<(PathBuf, Option<&str>)> =
+            vec![(lexical_normalize(&base.join(trimmed)), None)];
+        if !has_known_ext {
+            for ext in default_exts {
+                candidates.push((
+                    lexical_normalize(&base.join(format!("{trimmed}.{ext}"))),
+                    Some(*ext),
+                ));
+            }
+        }
         for (resolved, implied_ext) in candidates {
             for (old_path, new_path) in moves {
                 let mapped = if resolved == *old_path {
@@ -1177,10 +1233,7 @@ fn rewrite_target_for_move(
                 if let Some(new_resolved) = mapped {
                     let mut new_rel = relative_path_between(base, &new_resolved)?;
                     if let Some(ext) = implied_ext {
-                        let suffix = format!(".{ext}");
-                        if let Some(stripped) = new_rel.strip_suffix(&suffix) {
-                            new_rel = stripped.to_string();
-                        }
+                        new_rel = strip_extension_ci(&new_rel, ext).to_string();
                     }
                     if new_rel != trimmed {
                         return Some(new_rel);
@@ -1347,9 +1400,18 @@ pub fn plan_reference_updates(
 
 // ─── Terminal cd command formatting ─────────────────────────────────────────
 
-pub fn local_cd_command(dir: &Path, is_windows: bool, windows_shell: Option<&str>) -> String {
+pub fn local_cd_command(
+    dir: &Path,
+    is_windows: bool,
+    windows_shell: Option<&str>,
+) -> Result<String, WorkspaceOpError> {
     let clean = strip_verbatim_prefix(dir);
     let text = clean.to_string_lossy();
+    if text.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        return Err(WorkspaceOpError::InvalidName(
+            "Directory path contains control characters.".into(),
+        ));
+    }
     if is_windows {
         let is_pwsh = windows_shell.is_some_and(|sh| {
             let low = sh.to_ascii_lowercase();
@@ -1357,14 +1419,18 @@ pub fn local_cd_command(dir: &Path, is_windows: bool, windows_shell: Option<&str
         });
         if is_pwsh {
             let escaped = text.replace('\'', "''");
-            format!("Set-Location -LiteralPath '{escaped}'")
+            Ok(format!("Set-Location -LiteralPath '{escaped}'"))
         } else {
-            let escaped = text.replace('"', "");
-            format!("cd /d \"{escaped}\"")
+            if text.contains('%') || text.contains('"') {
+                return Err(WorkspaceOpError::InvalidName(
+                    "cmd.exe cannot safely open folders containing '%' or '\"'; switch the terminal shell to PowerShell.".into(),
+                ));
+            }
+            Ok(format!("cd /d \"{text}\""))
         }
     } else {
         let escaped = text.replace('\'', "'\\''");
-        format!("cd -- '{escaped}'")
+        Ok(format!("cd -- '{escaped}'"))
     }
 }
 
@@ -1417,7 +1483,6 @@ mod tests {
         // Effective targets collapse children under selected `chapters`.
         assert_eq!(sel.effective_targets(Some("chapters")), vec!["chapters", "figures"]);
 
-        // Ctrl-toggle removes `chapters` and keeps its children unselected? Actually children were in range.
         sel.toggle("chapters");
         assert!(!sel.is_selected("chapters"));
         assert_eq!(
@@ -1728,18 +1793,87 @@ mod tests {
     }
 
     #[test]
-    fn local_cd_command_handles_unix_cmd_and_powershell() {
+    fn local_cd_command_handles_unix_cmd_and_powershell_and_rejects_injection() {
         assert_eq!(
-            local_cd_command(Path::new("/tmp/my 'paper'"), false, None),
+            local_cd_command(Path::new("/tmp/my 'paper'"), false, None).unwrap(),
             "cd -- '/tmp/my '\\''paper'\\'''"
         );
+        assert!(local_cd_command(Path::new("/tmp/bad\nrm -rf /"), false, None).is_err());
         assert_eq!(
-            local_cd_command(Path::new(r"\\?\C:\Users\me\paper"), true, None),
+            local_cd_command(Path::new(r"\\?\C:\Users\me\paper"), true, None).unwrap(),
             r#"cd /d "C:\Users\me\paper""#
         );
+        assert!(local_cd_command(Path::new(r"C:\Users\100%\paper"), true, None).is_err());
         assert_eq!(
-            local_cd_command(Path::new(r"\\?\C:\Users\me\O'Neil"), true, Some("pwsh.exe")),
+            local_cd_command(Path::new(r"\\?\C:\Users\me\O'Neil"), true, Some("pwsh.exe"))
+                .unwrap(),
             "Set-Location -LiteralPath 'C:\\Users\\me\\O''Neil'"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_does_not_overwrite_distinct_case_sibling_and_symlinks_stay_contained() {
+        let project = TempDir::new("case-and-symlink");
+        let outside = TempDir::new("outside");
+        let upper = project.0.join("Intro.tex");
+        let lower = project.0.join("intro.tex");
+        std::fs::write(&upper, "UPPER").unwrap();
+        std::fs::write(&lower, "lower").unwrap();
+        assert!(matches!(
+            rename_entry(&upper, "intro.tex", &project.0),
+            Err(WorkspaceOpError::AlreadyExists(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&upper).unwrap(), "UPPER");
+        assert_eq!(std::fs::read_to_string(&lower).unwrap(), "lower");
+
+        // Leaf symlink stays as link path rather than canonicalizing to target.
+        let alias = project.0.join("alias.tex");
+        std::os::unix::fs::symlink(&lower, &alias).unwrap();
+        let checked = ensure_within_root(&alias, &project.0).unwrap();
+        assert!(checked.ends_with("alias.tex"));
+
+        // Missing path under an escaping symlink is rejected.
+        let escape_dir = project.0.join("escape");
+        std::os::unix::fs::symlink(&outside.0, &escape_dir).unwrap();
+        assert!(matches!(
+            ensure_within_root(&escape_dir.join("missing/file.tex"), &project.0),
+            Err(WorkspaceOpError::OutsideProject(_))
+        ));
+    }
+
+    #[test]
+    fn reference_updater_handles_commented_verbatim_and_dotted_filenames() {
+        let project = TempDir::new("ref-edge");
+        let main = project.0.join("main.tex");
+        let src = concat!(
+            "% \\begin{verbatim}\n",
+            "\\input{chapters/sec1.2}\n",
+            "\\includegraphics{figures/fig1.2}\n",
+        );
+        let moves = vec![
+            (
+                project.0.join("chapters/sec1.2.tex"),
+                project.0.join("chapters/sec2.0.tex"),
+            ),
+            (
+                project.0.join("figures/fig1.2.png"),
+                project.0.join("figures/fig2.0.png"),
+            ),
+        ];
+        let updates = plan_reference_updates(&moves, &project.0, &[(main.clone(), src.into())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].replacements, 2);
+        assert!(updates[0].updated_text.contains("\\input{chapters/sec2.0}\n"));
+        assert!(updates[0]
+            .updated_text
+            .contains("\\includegraphics{figures/fig2.0}\n"));
+
+        // Uppercase .TEX / .BIB drop strips extension case-insensitively.
+        let upper_tex = project.0.join("chapters/INTRO.TEX");
+        let upper_bib = project.0.join("REFS.BIB");
+        let snippet = latex_insertion_for_drop(&[upper_tex, upper_bib], &main, &project.0, "")
+            .unwrap();
+        assert_eq!(snippet, "\\input{chapters/INTRO}\n\\bibliography{REFS}");
     }
 }

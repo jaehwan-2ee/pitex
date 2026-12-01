@@ -1798,6 +1798,10 @@ impl AppState {
     }
 
     fn open_selected_after_save(&mut self, path: PathBuf) {
+        crate::workspace_tree::dismiss_workspace_popover();
+        self.workspace_selection.clear();
+        self.workspace_visible_order.clear();
+        self.workspace_dir_set.clear();
         self.shutdown_agent();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
@@ -2465,6 +2469,7 @@ impl AppState {
         // the project; a reopen builds a fresh coordinator and subprocess.
         self.shutdown_agent();
         self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        crate::workspace_tree::dismiss_workspace_popover();
         self.workspace_selection.clear();
         self.workspace_visible_order.clear();
         self.workspace_dir_set.clear();

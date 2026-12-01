@@ -2767,12 +2767,24 @@ impl RemoteSync {
                 std::fs::create_dir_all(parent).map_err(remote_io)?;
             }
             if replace && item_exists(&local_to) {
-                remove_mirror_entry(&local_to)?;
+                #[cfg(windows)]
+                let case_only = from.eq_ignore_ascii_case(to);
+                #[cfg(not(windows))]
+                let case_only = false;
+                if !case_only {
+                    remove_mirror_entry(&local_to)?;
+                }
             }
             if let Some(local_from) = local_from {
                 if item_exists(&local_from) {
                     std::fs::rename(&local_from, &local_to).map_err(remote_io)?;
                 }
+            }
+            if replace {
+                remove_prefix_from_map(&mut inner.manifest, to);
+                remove_prefix_from_set(&mut inner.conflicts, to);
+                remove_prefix_from_map(&mut inner.remote_stats, to);
+                remove_prefix_from_map(&mut lock(&sync.local_cache), to);
             }
             remap_manifest_prefix(&mut inner.manifest, from, to);
             remap_set_prefix(&mut inner.conflicts, from, to);
@@ -2865,35 +2877,65 @@ impl RemoteSync {
     }
 
     /// Interactive `ssh` command line opening a login shell in `relative_dir`
-    /// under `remote_root` (or `remote_root` itself when `None`).
-    pub fn interactive_shell_command(&self, relative_dir: Option<&str>) -> String {
+    /// under `remote_root` (or `remote_root` itself when `None`), quoted for
+    /// the local terminal shell dialect.
+    pub fn interactive_shell_command(
+        &self,
+        relative_dir: Option<&str>,
+        shell: LocalShell,
+    ) -> Result<String, SshError> {
         let target = match relative_dir.filter(|d| !d.is_empty()) {
-            Some(rel) => format!("{}/{}", self.remote_root().trim_end_matches('/'), rel),
+            Some(rel) => {
+                self.validate_workspace_path(rel)?;
+                format!("{}/{}", self.remote_root().trim_end_matches('/'), rel)
+            }
             None => self.remote_root().to_string(),
         };
-        let mut parts = vec!["ssh".to_string(), "-t".to_string()];
+        if target.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(SshError::Remote {
+                status: -1,
+                message: "Remote directory contains control characters.".into(),
+            });
+        }
         let conn = &self.mirror.project.connection;
+        let mut argv: Vec<String> = vec!["ssh".into(), "-t".into()];
         if let Some(port) = conn.port {
-            parts.push("-p".to_string());
-            parts.push(port.to_string());
+            argv.push("-p".into());
+            argv.push(port.to_string());
         }
         if let Some(key) = &conn.identity_file {
             if !key.is_empty() {
-                parts.push("-i".to_string());
-                parts.push(SshClient::quote(&expand_tilde(key)));
+                let expanded = expand_tilde(key);
+                if expanded.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+                    return Err(SshError::Remote {
+                        status: -1,
+                        message: "SSH identity file path contains control characters.".into(),
+                    });
+                }
+                argv.push("-i".into());
+                argv.push(expanded);
+                argv.push("-o".into());
+                argv.push("IdentitiesOnly=yes".into());
             }
         }
         let target_host = match &conn.user {
             Some(u) if !u.is_empty() => format!("{u}@{}", conn.destination),
             _ => conn.destination.clone(),
         };
-        parts.push(SshClient::quote(&target_host));
+        if target_host.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return Err(SshError::Remote {
+                status: -1,
+                message: "SSH destination contains control characters.".into(),
+            });
+        }
+        argv.push("--".into());
+        argv.push(target_host);
         let remote_cmd = format!(
-            "cd -- {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+            "/bin/sh -c 'cd -- \"$1\" && exec \"${{SHELL:-/bin/sh}}\" -l' sh {}",
             SshClient::quote(&target)
         );
-        parts.push(SshClient::quote(&remote_cmd));
-        parts.join(" ")
+        argv.push(remote_cmd);
+        format_local_shell_command(&argv, shell)
     }
 
     fn validate_workspace_path(&self, path: &str) -> Result<(), SshError> {
@@ -4098,6 +4140,53 @@ mod windows_tests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalShell {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+fn format_local_shell_command(argv: &[String], shell: LocalShell) -> Result<String, SshError> {
+    match shell {
+        LocalShell::Posix => Ok(argv
+            .iter()
+            .enumerate()
+            .map(|(i, a)| if i == 0 { a.clone() } else { SshClient::quote(a) })
+            .collect::<Vec<_>>()
+            .join(" ")),
+        LocalShell::PowerShell => {
+            let mut parts = Vec::with_capacity(argv.len());
+            for (i, a) in argv.iter().enumerate() {
+                if i == 0 {
+                    parts.push(a.clone());
+                } else {
+                    parts.push(format!("'{}'", a.replace('\'', "''")));
+                }
+            }
+            Ok(parts.join(" "))
+        }
+        LocalShell::Cmd => {
+            let mut parts = Vec::with_capacity(argv.len());
+            for (i, a) in argv.iter().enumerate() {
+                if i == 0 {
+                    parts.push(a.clone());
+                } else {
+                    if a.contains('%') {
+                        return Err(SshError::Remote {
+                            status: -1,
+                            message: "cmd.exe cannot safely quote '%' in SSH terminal commands; switch the terminal shell to PowerShell.".into(),
+                        });
+                    }
+                    let escaped = a.replace('"', "\\\"");
+                    parts.push(format!("\"{escaped}\""));
+                }
+            }
+            Ok(parts.join(" "))
+        }
+    }
+}
+
 fn is_descendant_rel(candidate: &str, ancestor: &str) -> bool {
     candidate
         .strip_prefix(ancestor)
@@ -4276,13 +4365,13 @@ mod git_tests {
     }
 
     #[test]
-    fn interactive_shell_command_quotes_remote_path_and_connection() {
+    fn interactive_shell_command_quotes_per_local_shell_and_rejects_control_chars() {
         let conn = SshConnection::new(
             "lab",
             "gpu.example.edu",
             Some("alice".into()),
             Some(2222),
-            None,
+            Some("~/.ssh/id_ed25519".into()),
         );
         let mirror = RemoteMirror {
             project: RemoteProject::new(conn, "/srv/my paper"),
@@ -4290,10 +4379,31 @@ mod git_tests {
         };
         let client = SshClient::new(mirror.project.connection.clone());
         let sync = RemoteSync::new(mirror, client, None);
-        let cmd = sync.interactive_shell_command(Some("chapters/sec 1"));
-        assert!(cmd.contains("ssh -t -p 2222"));
-        assert!(cmd.contains("'alice@gpu.example.edu'"));
-        assert!(cmd.contains("/srv/my paper/chapters/sec 1"));
+
+        let posix = sync
+            .interactive_shell_command(Some("chapters/sec 1"), LocalShell::Posix)
+            .unwrap();
+        assert!(posix.contains("'-p' '2222'"));
+        assert!(posix.contains("'IdentitiesOnly=yes'"));
+        assert!(posix.contains("'--' 'alice@gpu.example.edu'"));
+        assert!(posix.contains("/bin/sh -c"));
+        assert!(posix.contains("/srv/my paper/chapters/sec 1"));
+
+        let cmd = sync
+            .interactive_shell_command(Some("chapters/sec 1"), LocalShell::Cmd)
+            .unwrap();
+        assert!(cmd.contains("\"--\" \"alice@gpu.example.edu\""));
+        assert!(cmd.contains("/bin/sh -c"));
+
+        let pwsh = sync
+            .interactive_shell_command(Some("chapters/sec 1"), LocalShell::PowerShell)
+            .unwrap();
+        assert!(pwsh.contains("'--' 'alice@gpu.example.edu'"));
+        assert!(pwsh.contains("''"));
+
+        assert!(sync
+            .interactive_shell_command(Some("bad\ninject"), LocalShell::Posix)
+            .is_err());
     }
 
     #[cfg(unix)]
@@ -4314,12 +4424,12 @@ mod git_tests {
         std::fs::create_dir_all(&remote_root).unwrap();
         std::fs::create_dir_all(&trash_dir).unwrap();
 
-        // Fake ssh that executes the remote command locally via /bin/sh.
         let fake_ssh = base.join("fake-ssh");
         std::fs::write(
             &fake_ssh,
             format!(
-                "#!/bin/sh\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                SshClient::quote(base.to_str().unwrap()),
                 SshClient::quote(trash_dir.to_str().unwrap())
             ),
         )

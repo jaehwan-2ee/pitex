@@ -25,6 +25,44 @@ use crate::workspace_ops::{
     self, ConflictChoice, FileReferenceUpdate, MenuTarget, TransferOp, WorkspaceMenuAction,
 };
 
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        out.push(part);
+    }
+    out
+}
+
+pub(crate) fn dismiss_workspace_popover() {
+    let prev = UI.with(|ui| ui.workspace_popover.borrow_mut().take());
+    if let Some(pop) = prev {
+        pop.popdown();
+        if pop.parent().is_some() {
+            pop.unparent();
+        }
+    }
+}
+
+fn drag_action_for_target(target: &gtk4::DropTarget) -> gdk::DragAction {
+    if target.current_drop().and_then(|d| d.drag()).is_some() {
+        gdk::DragAction::MOVE
+    } else {
+        gdk::DragAction::COPY
+    }
+}
+
+fn collect_subdirectories_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    out.push(dir.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            collect_subdirectories_recursive(&entry.path(), out);
+        }
+    }
+}
+
 // ─── Tree rendering ─────────────────────────────────────────────────────────
 
 pub(crate) fn render_workspace_tree(
@@ -32,11 +70,7 @@ pub(crate) fn render_workspace_tree(
     state: &mut AppState,
     lang: &str,
 ) {
-    let prev_popover = UI.with(|ui| ui.workspace_popover.borrow_mut().take());
-    if let Some(pop) = prev_popover {
-        pop.popdown();
-        pop.unparent();
-    }
+    dismiss_workspace_popover();
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
@@ -141,7 +175,7 @@ fn append_workspace_node(
 
     let url = root
         .as_ref()
-        .map(|r| r.join(&node.path))
+        .map(|r| join_rel(r, &node.path))
         .unwrap_or_else(|| PathBuf::from(&node.path));
 
     if node.is_directory {
@@ -160,8 +194,10 @@ fn append_workspace_node(
         row.append(&icon);
         row.append(&name);
 
-        attach_row_interactions(&row, &node.path, true, &url);
-        list.append(&row);
+        let lbr = gtk4::ListBoxRow::new();
+        lbr.set_child(Some(&row));
+        attach_row_interactions(&lbr, &node.path, true, &url);
+        list.append(&lbr);
 
         if !collapsed {
             for child in node.children.as_deref().unwrap_or(&[]) {
@@ -210,8 +246,10 @@ fn append_workspace_node(
         row.add_css_class("pitex-tab-active");
     }
 
-    attach_row_interactions(&row, &node.path, false, &url);
-    list.append(&row);
+    let lbr = gtk4::ListBoxRow::new();
+    lbr.set_child(Some(&row));
+    attach_row_interactions(&lbr, &node.path, false, &url);
+    list.append(&lbr);
 
     for child in node.children.as_deref().unwrap_or(&[]) {
         append_workspace_node(
@@ -228,12 +266,11 @@ fn append_workspace_node(
 }
 
 fn attach_row_interactions(
-    row: &gtk4::Box,
+    row: &gtk4::ListBoxRow,
     rel_path: &str,
     is_directory: bool,
     full_url: &Path,
 ) {
-    // Primary click: single/Ctrl/Shift selection + open/toggle.
     let left_click = gtk4::GestureClick::new();
     left_click.set_button(1);
     {
@@ -281,7 +318,6 @@ fn attach_row_interactions(
     }
     row.add_controller(left_click);
 
-    // Secondary (right) click: context menu.
     let right_click = gtk4::GestureClick::new();
     right_click.set_button(3);
     {
@@ -303,8 +339,6 @@ fn attach_row_interactions(
     }
     row.add_controller(right_click);
 
-    // Drag source: exports selected file(s) as GdkFileList so drops work into
-    // Workspace folders, into the Editor, and even into external apps.
     let drag = gtk4::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
     {
@@ -323,7 +357,7 @@ fn attach_row_interactions(
                 s.workspace_selection
                     .effective_targets(Some(&rel))
                     .into_iter()
-                    .map(|p| root.join(p))
+                    .map(|p| join_rel(root, &p))
                     .collect()
             });
             if paths.is_empty() {
@@ -351,8 +385,6 @@ fn attach_row_interactions(
     }
     row.add_controller(drag);
 
-    // Drop target: directories accept drops directly; files route drops to
-    // their parent directory so dropping anywhere inside a folder works.
     let drop_target_dir = if is_directory {
         full_url.to_path_buf()
     } else {
@@ -367,13 +399,14 @@ fn attach_row_interactions(
     );
     {
         let weak_row = row.downgrade();
-        drop.connect_enter(move |_, _, _| {
+        drop.connect_enter(move |target, _, _| {
             if let Some(w) = weak_row.upgrade() {
                 w.add_css_class("pitex-ws-drop-target");
             }
-            gdk::DragAction::MOVE
+            drag_action_for_target(target)
         });
     }
+    drop.connect_motion(|target, _, _| drag_action_for_target(target));
     {
         let weak_row = row.downgrade();
         drop.connect_leave(move |_| {
@@ -416,7 +449,6 @@ pub(crate) fn install_workspace_controllers(
     list.set_focusable(true);
     list.set_can_focus(true);
 
-    // Keyboard navigation and shortcuts on the Workspace tree.
     let key_ctrl = gtk4::EventControllerKey::new();
     {
         let state = state.clone();
@@ -434,14 +466,13 @@ pub(crate) fn install_workspace_controllers(
     }
     list.add_controller(key_ctrl);
 
-    // Empty-space right-click opens root context menu.
     let bg_click = gtk4::GestureClick::new();
     bg_click.set_button(3);
     {
         let state = state.clone();
-        let weak_list = list.downgrade();
+        let weak_scroll = scroll.downgrade();
         bg_click.connect_pressed(move |_, _, x, y| {
-            let Some(widget) = weak_list.upgrade() else { return };
+            let Some(widget) = weak_scroll.upgrade() else { return };
             with_state_mut(&state, move |s| {
                 s.workspace_open_context_menu(&widget, Some((x as i32, y as i32)), &[]);
             });
@@ -449,20 +480,20 @@ pub(crate) fn install_workspace_controllers(
     }
     scroll.add_controller(bg_click);
 
-    // Root DropTarget on the scrolled workspace pane (drops on empty space land in project root).
     let root_drop = gtk4::DropTarget::new(
         gdk::FileList::static_type(),
         gdk::DragAction::COPY | gdk::DragAction::MOVE,
     );
     {
         let weak_scroll = scroll.downgrade();
-        root_drop.connect_enter(move |_, _, _| {
+        root_drop.connect_enter(move |target, _, _| {
             if let Some(w) = weak_scroll.upgrade() {
                 w.add_css_class("pitex-ws-drop-target");
             }
-            gdk::DragAction::COPY
+            drag_action_for_target(target)
         });
     }
+    root_drop.connect_motion(|target, _, _| drag_action_for_target(target));
     {
         let weak_scroll = scroll.downgrade();
         root_drop.connect_leave(move |_| {
@@ -505,6 +536,8 @@ pub(crate) fn install_editor_drop_target(view: &sourceview5::View) {
         gdk::DragAction::COPY | gdk::DragAction::MOVE,
     );
     drop.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    drop.connect_enter(|_, _, _| gdk::DragAction::COPY);
+    drop.connect_motion(|_, _, _| gdk::DragAction::COPY);
     drop.connect_drop(move |_, value, x, y| {
         let Ok(files) = value.get::<gdk::FileList>() else {
             return false;
@@ -534,6 +567,7 @@ impl AppState {
             let Some(list) = ui.workspace_list.borrow().clone() else {
                 return;
             };
+            let mut focused_row: Option<gtk4::ListBoxRow> = None;
             let mut child = list.first_child();
             while let Some(row_widget) = child {
                 if let Some(lbr) = row_widget.downcast_ref::<gtk4::ListBoxRow>() {
@@ -547,6 +581,7 @@ impl AppState {
                             }
                             if self.workspace_selection.is_focused(rel) {
                                 box_child.add_css_class("pitex-ws-focused");
+                                focused_row = Some(lbr.clone());
                             } else {
                                 box_child.remove_css_class("pitex-ws-focused");
                             }
@@ -554,6 +589,19 @@ impl AppState {
                     }
                 }
                 child = row_widget.next_sibling();
+            }
+            if let Some(row) = focused_row {
+                if let Some(vadj) = list.adjustment() {
+                    let (_, y) = row.translate_coordinates(&list, 0.0, 0.0).unwrap_or((0.0, 0.0));
+                    let h = row.height() as f64;
+                    let cur = vadj.value();
+                    let page = vadj.page_size();
+                    if y < cur {
+                        vadj.set_value(y);
+                    } else if y + h > cur + page && page > 0.0 {
+                        vadj.set_value((y + h - page).max(0.0));
+                    }
+                }
             }
         });
     }
@@ -652,7 +700,7 @@ impl AppState {
                     return true;
                 }
                 if let Some(root) = self.model.project_url.clone() {
-                    let url = root.join(&focused);
+                    let url = join_rel(&root, &focused);
                     if WorkspaceModel::is_source_file(&url) {
                         self.activate_document(url);
                     } else {
@@ -750,7 +798,7 @@ impl AppState {
                 .model
                 .project_url
                 .as_ref()
-                .is_some_and(|r| r.join(rel).is_dir());
+                .is_some_and(|r| join_rel(r, rel).is_dir());
         if is_dir {
             MenuTarget::SingleDir {
                 rel_path: rel.clone(),
@@ -760,7 +808,7 @@ impl AppState {
                 .model
                 .project_url
                 .as_ref()
-                .map(|r| standardize(r.join(rel)));
+                .map(|r| standardize(join_rel(r, rel)));
             let is_tex = Path::new(rel)
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
@@ -786,12 +834,7 @@ impl AppState {
         let is_remote = self.model.remote.is_some();
         let specs = workspace_ops::menu_items_for(&menu_target, is_remote, self.model.read_write);
 
-        // Close any previously open Workspace popover cleanly.
-        let prev_popover = UI.with(|ui| ui.workspace_popover.borrow_mut().take());
-        if let Some(prev) = prev_popover {
-            prev.popdown();
-            prev.unparent();
-        }
+        dismiss_workspace_popover();
 
         let popover = gtk4::Popover::new();
         popover.set_has_arrow(false);
@@ -851,7 +894,11 @@ impl AppState {
                 }
             });
             let pop = pop.clone();
-            glib::idle_add_local_once(move || pop.unparent());
+            glib::idle_add_local_once(move || {
+                if pop.parent().is_some() {
+                    pop.unparent();
+                }
+            });
         });
         UI.with(|ui| {
             ui.workspace_popover.replace(Some(popover.clone()));
@@ -990,12 +1037,12 @@ impl AppState {
         };
         let created = if let Some(remote) = &self.model.remote {
             remote.sync.create_file(&rel).map_err(|e| e.to_string())?;
-            root.join(&rel)
+            join_rel(&root, &rel)
         } else {
             let parent = if parent_rel.is_empty() {
                 root.clone()
             } else {
-                root.join(parent_rel)
+                join_rel(&root, parent_rel)
             };
             workspace_ops::create_new_file(&parent, &valid, &root).map_err(|e| e.to_string())?
         };
@@ -1033,12 +1080,12 @@ impl AppState {
                 .sync
                 .create_directory(&rel)
                 .map_err(|e| e.to_string())?;
-            root.join(&rel)
+            join_rel(&root, &rel)
         } else {
             let parent = if parent_rel.is_empty() {
                 root.clone()
             } else {
-                root.join(parent_rel)
+                join_rel(&root, parent_rel)
             };
             workspace_ops::create_new_folder(&parent, &valid, &root).map_err(|e| e.to_string())?
         };
@@ -1071,9 +1118,9 @@ impl AppState {
         let entry = gtk4::Entry::new();
         entry.set_text(current_name);
         entry.set_activates_default(true);
-        // Select stem without extension so renaming files is fast.
         if let Some(dot) = current_name.rfind('.').filter(|&d| d > 0) {
-            entry.select_region(0, dot as i32);
+            let char_end = current_name[..dot].chars().count() as i32;
+            entry.select_region(0, char_end);
         } else {
             entry.select_region(0, -1);
         }
@@ -1123,13 +1170,13 @@ impl AppState {
         if new_rel == old_rel {
             return Ok(root.join(old_rel));
         }
-        let old_abs = root.join(old_rel);
+        let old_abs = join_rel(&root, old_rel);
         let new_abs = if let Some(remote) = &self.model.remote {
             remote
                 .sync
                 .move_entry(old_rel, &new_rel, false)
                 .map_err(|e| e.to_string())?;
-            root.join(&new_rel)
+            join_rel(&root, &new_rel)
         } else {
             workspace_ops::rename_entry(&old_abs, &valid, &root).map_err(|e| e.to_string())?
         };
@@ -1307,7 +1354,7 @@ impl AppState {
         let top = workspace_ops::top_level_targets(targets);
         let mut created_rels = Vec::new();
         for rel in top {
-            let src = root.join(&rel);
+            let src = join_rel(&root, &rel);
             let is_dir = src.is_dir();
             let result = if let Some(remote) = &self.model.remote {
                 let parent = src.parent().unwrap_or(&root);
@@ -1362,7 +1409,7 @@ impl AppState {
         if top.is_empty() {
             return;
         }
-        let abs_paths: Vec<PathBuf> = top.iter().map(|r| root.join(r)).collect();
+        let abs_paths: Vec<PathBuf> = top.iter().map(|r| join_rel(&root, r)).collect();
         let dirty = self.model.dirty_open_documents_under(&abs_paths);
 
         let heading = if top.len() == 1 {
@@ -1427,7 +1474,7 @@ impl AppState {
         }
         let mut abs_paths = Vec::new();
         for rel in &top {
-            let abs = workspace_ops::ensure_within_root(&root.join(rel), &root)
+            let abs = workspace_ops::ensure_within_root(&join_rel(&root, rel), &root)
                 .map_err(|e| e.to_string())?;
             abs_paths.push(abs);
         }
@@ -1465,7 +1512,7 @@ impl AppState {
         } else {
             workspace_ops::top_level_targets(targets)
                 .into_iter()
-                .map(|r| root.join(r))
+                .map(|r| join_rel(root, &r))
                 .collect()
         };
         if let Err(err) = PlatformWorkspaceOpener.reveal_in_file_manager(&urls) {
@@ -1481,7 +1528,7 @@ impl AppState {
         let Some(root) = self.model.project_url.as_ref() else {
             return;
         };
-        let path = root.join(rel_path);
+        let path = join_rel(root, rel_path);
         if let Err(err) = PlatformWorkspaceOpener.open_document(&path) {
             self.toast(&err.to_string());
         }
@@ -1508,7 +1555,7 @@ impl AppState {
                     } else if let Some(remote) = &self.model.remote {
                         remote
                             .sync
-                            .remote_path(&root.join(rel))
+                            .remote_path(&join_rel(root, rel))
                             .unwrap_or_else(|| {
                                 format!(
                                     "{}/{}",
@@ -1517,7 +1564,7 @@ impl AppState {
                                 )
                             })
                     } else {
-                        workspace_ops::strip_verbatim_prefix(&root.join(rel))
+                        workspace_ops::strip_verbatim_prefix(&join_rel(root, rel))
                             .to_string_lossy()
                             .into_owned()
                     }
@@ -1540,27 +1587,53 @@ impl AppState {
         let Some(root) = self.model.project_url.clone() else {
             return;
         };
+        let win_shell = {
+            #[cfg(windows)]
+            {
+                crate::settings::Preferences::standard().string("customShellExecutable")
+            }
+            #[cfg(not(windows))]
+            {
+                None::<String>
+            }
+        };
+        let local_shell = if cfg!(windows) {
+            let is_pwsh = win_shell.as_deref().is_some_and(|sh| {
+                let low = sh.to_ascii_lowercase();
+                low.contains("powershell") || low.contains("pwsh")
+            });
+            if is_pwsh {
+                remote_core::LocalShell::PowerShell
+            } else {
+                remote_core::LocalShell::Cmd
+            }
+        } else {
+            remote_core::LocalShell::Posix
+        };
         let command = if let Some(remote) = &self.model.remote {
-            remote
+            match remote
                 .sync
-                .interactive_shell_command((!dir_rel.is_empty()).then_some(dir_rel))
+                .interactive_shell_command((!dir_rel.is_empty()).then_some(dir_rel), local_shell)
+            {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.toast(&err.to_string());
+                    return;
+                }
+            }
         } else {
             let dir = if dir_rel.is_empty() {
                 root
             } else {
-                root.join(dir_rel)
+                join_rel(&root, dir_rel)
             };
-            let win_shell = {
-                #[cfg(windows)]
-                {
-                    crate::settings::Preferences::standard().string("customShellExecutable")
+            match workspace_ops::local_cd_command(&dir, cfg!(windows), win_shell.as_deref()) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    self.toast(&err.to_string());
+                    return;
                 }
-                #[cfg(not(windows))]
-                {
-                    None::<String>
-                }
-            };
-            workspace_ops::local_cd_command(&dir, cfg!(windows), win_shell.as_deref())
+            }
         };
         self.model.bottom_panel_visible = true;
         self.set_console_section(ConsoleSection::Terminal);
@@ -1574,7 +1647,7 @@ impl AppState {
 
     pub fn workspace_set_main_file(&mut self, rel_path: Option<&str>) {
         let target = match rel_path {
-            Some(rel) => self.model.project_url.as_ref().map(|r| r.join(rel)),
+            Some(rel) => self.model.project_url.as_ref().map(|r| join_rel(r, rel)),
             None => None,
         };
         self.model.set_pinned_build_target(target);
@@ -1649,11 +1722,27 @@ impl AppState {
         } else {
             String::new()
         };
-        let detail = format!(
+        let conflict_dests: Vec<PathBuf> = ops
+            .iter()
+            .filter(|o| o.conflict)
+            .map(|o| o.dest.clone())
+            .collect();
+        let dirty = self.model.dirty_open_documents_under(&conflict_dests);
+        let mut detail = format!(
             "Conflicting {}:\n{}{extra}\n\nChoose how to proceed without losing files.",
             if conflicts.len() == 1 { "item" } else { "items" },
             shown.join("\n")
         );
+        if !dirty.is_empty() {
+            let names: Vec<String> = dirty
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            detail.push_str(&format!(
+                "\n\nReplacing will discard unsaved edits in {}.",
+                names.join(", ")
+            ));
+        }
 
         let window = UI.with(|ui| ui.window.borrow().clone());
         let dialog = gtk4::MessageDialog::new(
@@ -1712,19 +1801,34 @@ impl AppState {
             .project_url
             .clone()
             .ok_or_else(|| "No project is open.".to_string())?;
+        let replaced_dests: Vec<PathBuf> = if policy == ConflictChoice::Replace {
+            ops.iter()
+                .filter(|o| o.conflict || std::fs::symlink_metadata(&o.dest).is_ok())
+                .map(|o| o.dest.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let created = if let Some(remote) = &self.model.remote {
             let sync = remote.sync.clone();
-            let created = workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
-                let rel = workspace_ops::relative_posix_path(existing, &root)
-                    .ok_or_else(|| "Conflicting path is outside the project.".to_string())?;
-                sync.trash_entry(&rel).map_err(|e| e.to_string())
-            })
-            .map_err(|e| e.to_string())?;
+            let created = {
+                let _write_gate = remote_core::MirrorWrites::shared().ticket();
+                workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
+                    let rel = workspace_ops::relative_posix_path(existing, &root)
+                        .ok_or_else(|| "Conflicting path is outside the project.".to_string())?;
+                    sync.trash_entry(&rel).map_err(|e| e.to_string())
+                })
+                .map_err(|e| e.to_string())?
+            };
+            let mut dirs = Vec::new();
             for path in &created {
                 if path.is_dir() {
-                    if let Some(rel) = workspace_ops::relative_posix_path(path, &root) {
-                        let _ = sync.create_directory(&rel);
-                    }
+                    collect_subdirectories_recursive(path, &mut dirs);
+                }
+            }
+            for dir in dirs {
+                if let Some(rel) = workspace_ops::relative_posix_path(&dir, &root) {
+                    let _ = sync.create_directory(&rel);
                 }
             }
             sync.push().map_err(|e| e.to_string())?;
@@ -1737,6 +1841,9 @@ impl AppState {
             })
             .map_err(|e| e.to_string())?
         };
+        if !replaced_dests.is_empty() {
+            self.model.close_documents_under(&replaced_dests);
+        }
         if !created.is_empty() {
             self.model.rescan_project();
             self.workspace_selection.clear();
@@ -1745,7 +1852,7 @@ impl AppState {
                     self.workspace_selection.toggle(&rel);
                 }
             }
-            self.refresh_sidebar();
+            self.refresh_after_document_change();
             self.install_watchers();
         }
         Ok(created)
@@ -1762,6 +1869,14 @@ impl AppState {
             .project_url
             .clone()
             .ok_or_else(|| "No project is open.".to_string())?;
+        let replaced_dests: Vec<PathBuf> = if policy == ConflictChoice::Replace {
+            ops.iter()
+                .filter(|o| o.conflict || std::fs::symlink_metadata(&o.dest).is_ok())
+                .map(|o| o.dest.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let moved = if let Some(remote) = &self.model.remote {
             let sync = remote.sync.clone();
             let mut moved = Vec::new();
@@ -1809,6 +1924,9 @@ impl AppState {
             }
             moved
         };
+        if !replaced_dests.is_empty() {
+            self.model.close_documents_under(&replaced_dests);
+        }
         if !moved.is_empty() {
             self.finish_after_moves(&moved, offer_ref_update);
         }
@@ -1831,9 +1949,6 @@ impl AppState {
         let Some(root) = self.model.project_url.clone() else {
             return false;
         };
-        // Only insert LaTeX commands for files inside the project (external
-        // drops onto the editor keep standard behavior or could copy-in via
-        // the Workspace pane).
         let in_project: Vec<PathBuf> = paths
             .iter()
             .filter(|p| workspace_ops::ensure_within_root(p, &root).is_ok())
@@ -1996,6 +2111,8 @@ mod gtk_tests {
 
     fn isolate_xdg(root: &Path) -> PathBuf {
         let data_home = root.join("xdg-data");
+        std::fs::create_dir_all(root).unwrap();
+        std::env::set_var("HOME", root);
         for (var, sub) in [
             ("XDG_CONFIG_HOME", "xdg-config"),
             ("XDG_CACHE_HOME", "xdg-cache"),
@@ -2292,7 +2409,8 @@ mod gtk_tests {
         crate::write_test_executable(
             &fake_ssh,
             &format!(
-                "#!/bin/sh\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                SshClient::quote(base.to_str().unwrap()),
                 SshClient::quote(data_home.to_str().unwrap())
             ),
             0o700,
