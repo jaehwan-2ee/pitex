@@ -232,7 +232,7 @@ fn direct_dependencies_returns_one_level_only() {
 #[test]
 fn selecting_and_closing_files_refreshes_highlight_without_changing_folders() {
     use document_session_core::DocumentSession;
-    use pitex_shell::model::{ActivatedDocument, WorkspaceModel};
+    use pitex_shell::model::{ActivatedDocument, TeXProjectResolver, WorkspaceModel};
     use project_core::ProjectFile;
     use tex_domain::{NormalizedRelativePath, StableDocumentID};
 
@@ -252,8 +252,8 @@ fn selecting_and_closing_files_refreshes_highlight_without_changing_folders() {
         let before = model.files_revision;
         model.apply_activate(ActivatedDocument {
             url: url.clone(), session: DocumentSession::new(&file, text.into(), None),
-            resolution: (Ok(Some(main.clone())), Default::default()), bibliography_items: Vec::new(),
-            label_scan: Default::default(), built_pdf: None,
+            resolution: (Ok(Some(main.clone())), Default::default()), bibliography: None,
+            label_scan: Default::default(), resolver: TeXProjectResolver::new(), built_pdf: None,
         });
         assert_eq!(model.active_document_url.as_ref(), Some(&url));
         assert!(model.files_revision > before, "selection must refresh when the build target stays the same");

@@ -659,3 +659,62 @@ fn recursive_outline_resolves_inputs_against_the_root_with_absolute_ids() {
         ]
     );
 }
+
+#[test]
+fn bibtex_matches_parity_across_ascii_and_unicode() {
+    let entries = [
+        BibTeXEntry {
+            key: "knuth1984".into(),
+            entry_type: "book".into(),
+            range: SourceRange::new(0, 1).unwrap(),
+            title: Some("The TeXbook".into()),
+            author: Some("Donald E. Knuth".into()),
+            year: Some("1984".into()),
+        },
+        BibTeXEntry {
+            key: "istanbul2020".into(),
+            entry_type: "article".into(),
+            range: SourceRange::new(0, 1).unwrap(),
+            title: Some("Über \u{0130}stanbul Straße".into()),
+            author: Some("Müller".into()),
+            year: Some("2020".into()),
+        },
+        BibTeXEntry {
+            key: "bare".into(),
+            entry_type: "misc".into(),
+            range: SourceRange::new(0, 1).unwrap(),
+            title: None,
+            author: None,
+            year: None,
+        },
+    ];
+    let queries = [
+        "",
+        "   ",
+        " \u{00A0} ",
+        "\x0b",
+        "knuth\x0b1984",
+        "knuth 1984",
+        "TEXBOOK donald",
+        "texbook missing",
+        "müller",
+        "MÜLLER",
+        "istanbul",
+        "i",
+        "straße",
+        "BARE",
+        "bare 2020",
+    ];
+    for entry in &entries {
+        let haystack = [Some(&entry.key), entry.title.as_ref(), entry.author.as_ref(), entry.year.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|f| f.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for query in queries {
+            let expected = query.to_lowercase().split_whitespace().all(|w| haystack.contains(w));
+            assert_eq!(entry.matches(query), expected, "mismatch for key={} query={query:?}", entry.key);
+        }
+    }
+}

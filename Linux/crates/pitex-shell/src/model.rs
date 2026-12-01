@@ -811,9 +811,13 @@ pub struct OpenedProject {
     /// Main-document resolution for the initially selected file.
     pub resolution: (Result<Option<PathBuf>, ResolutionError>, project_feature::DocumentProject),
     pub bibliography_items: Vec<BibliographyItem>,
+    pub bibliography_cache_key: Option<BibliographyCacheKey>,
     /// Project-wide `\label` scan — seeded into `label_scan_cache` so the
     /// first `refresh_structure` never re-reads the tree on the main thread.
     pub label_scan: LabelScanCache,
+    /// Warmed snapshot cache from the worker, avoiding a duplicate full parse
+    /// on the main thread during `apply_open`.
+    pub resolver: TeXProjectResolver,
     /// Bytes of the resolved main's PDF when it exists on disk.
     pub built_pdf: Option<Vec<u8>>,
     /// `beginRemoteSession`'s workspace — `Some` when `selected` lies in
@@ -826,8 +830,12 @@ pub struct ActivatedDocument {
     pub url: PathBuf,
     pub session: DocumentSession,
     pub resolution: (Result<Option<PathBuf>, ResolutionError>, project_feature::DocumentProject),
-    pub bibliography_items: Vec<BibliographyItem>,
+    /// `None` when the linked `.bib` files and their disk stamps did not change.
+    pub bibliography: Option<(Vec<BibliographyItem>, Option<BibliographyCacheKey>)>,
+    /// Incremental `\label` + vocabulary updates for files whose mtime changed
+    /// since the cached scan.
     pub label_scan: LabelScanCache,
+    pub resolver: TeXProjectResolver,
     pub built_pdf: Option<Vec<u8>>,
 }
 
@@ -848,6 +856,16 @@ type BibliographyCacheKey = (
     Option<PathBuf>,
     Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
 );
+
+/// How `refresh_structure_with` should handle `bibliography_disk`.
+enum BibliographyUpdate {
+    /// Re-check linked `.bib` files and `document_project` on the main thread.
+    Refresh,
+    /// Worker already verified `.bib` stamps and computed `document_project`.
+    Unchanged,
+    /// Worker parsed fresh items along with the stamp key taken before reading.
+    Parsed(Vec<BibliographyItem>, Option<BibliographyCacheKey>),
+}
 
 // ─── TeXProjectResolver (BuildSupport.swift port) ────────────────────────────
 
@@ -998,10 +1016,19 @@ fn scan_tex_directives(source: &str, need_stripped: bool) -> (bool, String) {
     (has_documentclass, stripped)
 }
 
+#[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
-    /// `open_texts`), so a long-lived resolver can keep unchanged ones.
-    snapshots: HashMap<PathBuf, (Option<FileStamp>, LanguageFileSnapshot, SnapshotScan)>,
+    /// `open_texts`), so a long-lived resolver can keep unchanged ones and
+    /// share them cheaply with background activation workers.
+    snapshots: HashMap<
+        PathBuf,
+        (
+            Option<FileStamp>,
+            std::sync::Arc<LanguageFileSnapshot>,
+            std::sync::Arc<SnapshotScan>,
+        ),
+    >,
     /// Unsaved text of open documents by canonical path, so freshly typed
     /// directives resolve before the session is persisted.
     pub open_texts: HashMap<PathBuf, String>,
@@ -1036,6 +1063,15 @@ impl TeXProjectResolver {
         }
     }
 
+    /// Clones only the `Arc`-backed disk snapshot cache without deep-copying
+    /// `open_texts` (which the worker immediately replaces via `reuse_unchanged`).
+    fn clone_snapshots(&self) -> Self {
+        Self {
+            snapshots: self.snapshots.clone(),
+            open_texts: HashMap::new(),
+        }
+    }
+
     fn canonical(url: &Path) -> PathBuf {
         standardize(url.to_path_buf())
     }
@@ -1052,7 +1088,14 @@ impl TeXProjectResolver {
         }
     }
 
-    fn snapshot_entry(&mut self, url: &Path) -> Option<&(Option<FileStamp>, LanguageFileSnapshot, SnapshotScan)> {
+    fn snapshot_entry(
+        &mut self,
+        url: &Path,
+    ) -> Option<&(
+        Option<FileStamp>,
+        std::sync::Arc<LanguageFileSnapshot>,
+        std::sync::Arc<SnapshotScan>,
+    )> {
         let file = Self::canonical(url);
         if self.snapshots.contains_key(&file) {
             return self.snapshots.get(&file);
@@ -1080,12 +1123,15 @@ impl TeXProjectResolver {
         } else {
             SnapshotScan::default()
         };
-        self.snapshots.insert(file.clone(), (stamp, parsed, scan));
+        self.snapshots.insert(
+            file.clone(),
+            (stamp, std::sync::Arc::new(parsed), std::sync::Arc::new(scan)),
+        );
         self.snapshots.get(&file)
     }
 
     fn snapshot(&mut self, url: &Path) -> Option<&LanguageFileSnapshot> {
-        self.snapshot_entry(url).map(|(_, s, _)| s)
+        self.snapshot_entry(url).map(|(_, s, _)| s.as_ref())
     }
 
     fn build_snapshot_scan(source: &str) -> SnapshotScan {
@@ -1276,7 +1322,25 @@ impl TeXProjectResolver {
         let relative = |p: &Path| p.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
         let Some(main_path) = relative(&main) else { return Default::default() };
         let paths: Vec<_> = files.iter().filter_map(|p| relative(p)).collect();
-        let available: HashSet<_> = files.iter().map(|p| Self::canonical(p)).collect();
+        // Avoid calling `std::fs::canonicalize` on every project file on every
+        // switch/refresh; match direct paths first and lazily canonicalize
+        // `files` only if a resolved link target misses (e.g. a symlinked file).
+        let canon_root = Self::canonical(root);
+        let available_direct: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let mut available_canon: Option<HashSet<PathBuf>> = None;
+        let mut is_available = |p: &Path| -> bool {
+            if available_direct.contains(p) {
+                return true;
+            }
+            if let Ok(rel) = p.strip_prefix(&canon_root) {
+                if available_direct.contains(root.join(rel).as_path()) {
+                    return true;
+                }
+            }
+            available_canon
+                .get_or_insert_with(|| files.iter().map(|f| Self::canonical(f)).collect())
+                .contains(p)
+        };
         let graphics_paths = self
             .snapshot_entry(&main)
             .map(|(_, _, scan)| scan.graphics_paths.clone())
@@ -1288,7 +1352,7 @@ impl TeXProjectResolver {
             if !seen.insert(file.clone()) || !file.extension().map(|e| e.eq_ignore_ascii_case("tex")).unwrap_or(false) { continue; }
             let Some(path) = relative(&file) else { continue };
             let children: Vec<_> = self.direct_links(&file, base, Some(&graphics_paths)).into_iter()
-                .filter(|p| available.contains(p)).collect();
+                .filter(|p| is_available(p)).collect();
             links.insert(path, children.iter().filter_map(|p| relative(p)).collect());
             pending.extend(children);
         }
@@ -2010,23 +2074,25 @@ impl WorkspaceModel {
         if verified != initial_text {
             return Err(WorkspaceOpenError::ChangedWhileOpening.into());
         }
-        let resolution = Self::resolve_build_target(
+        let resolution = Self::resolve_build_target_with(
+            &mut resolver,
             Some(&initial_url),
             Some(initial_text),
             &files,
             None,
             Some(&root),
         );
-        let built_pdf = resolution.0
-            .as_ref()
-            .ok()
-            .and_then(|m| m.as_ref())
-            .and_then(|main| Self::built_pdf_bytes(&root, main));
-        let bib_files = TeXProjectResolver::new().bibliography_files(
-            resolution.0.as_ref().ok().and_then(|m| m.as_deref()).or(Some(&initial_url)), &files);
+        let target_main = resolution.0.as_ref().ok().and_then(|m| m.as_deref());
+        let built_pdf = target_main.and_then(|main| Self::built_pdf_bytes(&root, main));
+        let bib_files = resolver.bibliography_files(target_main.or(Some(&initial_url)), &files);
+        let (bibliography_items, bibliography_cache_key) =
+            Self::read_bibliography_with_key(&bib_files, Some(&root));
+        let label_scan = Self::scan_project_labels_with(&files, None, &resolver);
         Ok(OpenedProject {
-            bibliography_items: Self::parse_bibliography(&bib_files, Some(&root)),
-            label_scan: Self::scan_project_labels(&files),
+            bibliography_items,
+            bibliography_cache_key,
+            label_scan,
+            resolver,
             resolution,
             built_pdf,
             root,
@@ -2085,8 +2151,12 @@ impl WorkspaceModel {
         self.phase = WorkspacePhase::Ready;
         self.restore_built_preview_with(opened.built_pdf);
         self.record_recent(store, &opened.selected);
+        self.project_resolver = opened.resolver;
         self.label_scan_cache = opened.label_scan;
-        self.refresh_structure_with(Some(opened.bibliography_items));
+        self.refresh_structure_with(BibliographyUpdate::Parsed(
+            opened.bibliography_items,
+            opened.bibliography_cache_key,
+        ));
         if let Some(cb) = &mut self.on_active_document_changed {
             cb();
         }
@@ -2119,34 +2189,102 @@ impl WorkspaceModel {
         let files = self.project_files.clone();
         let pinned = self.pinned_build_target.clone();
         let preferred = self.automatic_build_target.clone();
+        let existing_session = Self::relative_path(&url, &root)
+            .ok()
+            .and_then(|rel| {
+                self.registered_sessions
+                    .iter()
+                    .find(|s| s.path() == &rel)
+                    .cloned()
+            });
+        let mut open_texts: HashMap<PathBuf, String> = HashMap::new();
+        for snapshot in self.registered_sessions.iter().map(|s| s.snapshot()) {
+            if snapshot.save_state != DocumentSaveState::Clean {
+                open_texts.insert(standardize(root.join(snapshot.path.raw_value())), snapshot.text.into());
+            }
+        }
+        let mut resolver = self.project_resolver.clone_snapshots();
+        let cached_label_stamps: HashMap<PathBuf, Option<std::time::SystemTime>> = self
+            .label_scan_cache
+            .iter()
+            .map(|(file, (mtime, _, _))| (file.clone(), *mtime))
+            .collect();
+        let existing_bib_key = self.bibliography_cache_key.clone();
+        let skip_pdf_prefetch = self.displaying_editing_preview();
+        let bound_pdf_name = self
+            .synctex_binding
+            .is_some()
+            .then(|| self.latest_built_pdf_name.clone())
+            .flatten();
         let generation = self.activation_generation;
         self.activating = Some(url.clone());
         std::thread::spawn(move || {
             let result = (|| -> Result<ActivatedDocument, WorkspaceOpenError> {
-                let text = Self::read_exact_utf8(&url)?;
-                let file = Self::project_file(&url, &root)?;
-                let session = registry
-                    .open(&root, &file, text.clone(), Some(DiskContentHash::hashing(&text)))
-                    .map_err(|_| WorkspaceOpenError::UnreadableProject)?;
-                let resolution = Self::resolve_build_target(
+                let (session, text) = if let Some(session) = existing_session {
+                    let snap = session.snapshot();
+                    let text = (snap.save_state != DocumentSaveState::Clean)
+                        .then(|| snap.text.to_string());
+                    (session, text)
+                } else {
+                    let text = Self::read_exact_utf8(&url)?;
+                    let file = Self::project_file(&url, &root)?;
+                    let session = registry
+                        .open(&root, &file, text.clone(), Some(DiskContentHash::hashing(&text)))
+                        .map_err(|_| WorkspaceOpenError::UnreadableProject)?;
+                    (session, Some(text))
+                };
+                if let Some(text) = text {
+                    open_texts.insert(standardize(url.clone()), text);
+                }
+                resolver.reuse_unchanged(open_texts);
+                let resolution = Self::resolve_build_target_with(
+                    &mut resolver,
                     Some(&url),
-                    Some(text),
+                    None,
                     &files,
                     preferred.as_deref(),
                     Some(&root),
                 );
-                let built_pdf = pinned
-                    .as_ref()
-                    .or(resolution.0.as_ref().ok().and_then(|m| m.as_ref()))
-                    .and_then(|main| Self::built_pdf_bytes(&root, main));
-                let bib_files = TeXProjectResolver::new().bibliography_files(
-                    pinned.as_deref().or(resolution.0.as_ref().ok().and_then(|m| m.as_deref())).or(Some(&url)), &files);
+                let target_main = pinned
+                    .as_deref()
+                    .or(resolution.0.as_ref().ok().and_then(|m| m.as_deref()));
+                let built_pdf = (!skip_pdf_prefetch)
+                    .then(|| {
+                        target_main.and_then(|main| {
+                            let already_bound = bound_pdf_name.as_deref().is_some_and(|bound| {
+                                Self::relative_path(main, &root).ok().is_some_and(|rel| {
+                                    let sibling = Path::new(rel.raw_value())
+                                        .with_extension("pdf")
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    let live = LiveRunContext::for_source(rel.raw_value()).output_pdf;
+                                    bound == sibling || bound == live
+                                })
+                            });
+                            if already_bound {
+                                None
+                            } else {
+                                Self::built_pdf_bytes(&root, main)
+                            }
+                        })
+                    })
+                    .flatten();
+                let bib_files = resolver.bibliography_files(target_main.or(Some(&url)), &files);
+                let bib_key = Self::bibliography_key(&bib_files, Some(&root));
+                let bibliography = if bib_key.is_some() && existing_bib_key == bib_key {
+                    None
+                } else {
+                    Some(Self::read_bibliography_with_key(&bib_files, Some(&root)))
+                };
+                let label_scan =
+                    Self::scan_project_labels_with(&files, Some(&cached_label_stamps), &resolver);
                 Ok(ActivatedDocument {
                     url,
                     session,
                     resolution,
-                    bibliography_items: Self::parse_bibliography(&bib_files, Some(&root)),
-                    label_scan: Self::scan_project_labels(&files),
+                    bibliography,
+                    label_scan,
+                    resolver,
                     built_pdf,
                 })
             })();
@@ -2202,8 +2340,13 @@ impl WorkspaceModel {
         self.apply_build_resolution(activated.resolution);
         self.phase = WorkspacePhase::Ready;
         self.restore_built_preview_with(activated.built_pdf);
-        self.label_scan_cache = activated.label_scan;
-        self.refresh_structure_with(Some(activated.bibliography_items));
+        self.project_resolver = activated.resolver;
+        self.label_scan_cache.extend(activated.label_scan);
+        let bib_update = match activated.bibliography {
+            Some((items, key)) => BibliographyUpdate::Parsed(items, key),
+            None => BibliographyUpdate::Unchanged,
+        };
+        self.refresh_structure_with(bib_update);
         if let Some(cb) = &mut self.on_active_document_changed {
             cb();
         }
@@ -3062,22 +3205,20 @@ impl WorkspaceModel {
     // ── Sidebar structure (verbatim port) ──
 
     pub fn refresh_structure(&mut self) {
-        self.refresh_structure_with_opts(None, None);
+        self.refresh_structure_with_opts(BibliographyUpdate::Refresh, None);
     }
 
     pub fn refresh_structure_with_word_count(&mut self, word_count: Option<usize>) {
-        self.refresh_structure_with_opts(None, word_count);
+        self.refresh_structure_with_opts(BibliographyUpdate::Refresh, word_count);
     }
 
-    /// `bib` carries items already parsed off-thread; `None` reuses the
-    /// cached bibliography unless the project's .bib files changed.
-    fn refresh_structure_with(&mut self, bib: Option<Vec<BibliographyItem>>) {
+    fn refresh_structure_with(&mut self, bib: BibliographyUpdate) {
         self.refresh_structure_with_opts(bib, None);
     }
 
     fn refresh_structure_with_opts(
         &mut self,
-        bib: Option<Vec<BibliographyItem>>,
+        bib: BibliographyUpdate,
         word_count: Option<usize>,
     ) {
         let markdown = self.active_is_markdown();
@@ -3107,13 +3248,15 @@ impl WorkspaceModel {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize);
         let dependencies = main.as_deref().map(|m| self.project_resolver.dependencies(m)).unwrap_or_default();
         self.refresh_language_index(&dependencies);
-        if let Some(items) = bib {
-            self.bibliography_disk = items;
-            // Worker results may predate a disk edit. Establish the metadata
-            // key on the next read rather than caching old items under it.
-            self.bibliography_cache_key = None;
-        } else {
-            self.refresh_bibliography(main.as_deref(), &dependencies);
+        match bib {
+            BibliographyUpdate::Parsed(items, key) => {
+                self.bibliography_disk = items;
+                self.bibliography_cache_key = key;
+            }
+            BibliographyUpdate::Unchanged => {}
+            BibliographyUpdate::Refresh => {
+                self.refresh_bibliography(main.as_deref(), &dependencies);
+            }
         }
         self.apply_active_bibliography_buffer();
         self.refresh_todos();
@@ -3826,9 +3969,20 @@ impl WorkspaceModel {
         self.project_vocabulary = vocabulary;
     }
 
-    /// Off-thread `\label` scan of every project .tex — returns the
-    /// mtime-keyed cache `refresh_project_labels` incrementally reuses.
+    #[cfg(test)]
     fn scan_project_labels(files: &[PathBuf]) -> LabelScanCache {
+        Self::scan_project_labels_with(files, None, &TeXProjectResolver::new())
+    }
+
+    /// Off-thread `\label` and completion-vocabulary scan of project `.tex`
+    /// files. Skips files whose `mtime` matches `cached_stamps` and reuses any
+    /// snapshots `resolver` already parsed so opening or switching never reads
+    /// or lexes the same file twice.
+    fn scan_project_labels_with(
+        files: &[PathBuf],
+        cached_stamps: Option<&HashMap<PathBuf, Option<std::time::SystemTime>>>,
+        resolver: &TeXProjectResolver,
+    ) -> LabelScanCache {
         let mut cache = HashMap::new();
         for file in files {
             if file
@@ -3839,9 +3993,29 @@ impl WorkspaceModel {
                 continue;
             }
             let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-            let (labels, vocabulary) = read_text_capped(file)
-                .map(|text| Self::scan_completion_names(&text))
-                .unwrap_or_default();
+            if let Some(stamps) = cached_stamps {
+                if stamps.get(file).is_some_and(|cached| *cached == mtime) {
+                    continue;
+                }
+            }
+            let reused = resolver
+                .snapshots
+                .get(file)
+                .filter(|(stamp, _, _)| stamp.is_some_and(|(t, _)| Some(t) == mtime))
+                .map(|(_, snap, _)| snap);
+            let (labels, vocabulary) = if let Some(snap) = reused {
+                let labels = snap
+                    .references
+                    .iter()
+                    .filter(|r| r.kind == ReferenceKind::Label)
+                    .map(|r| r.key.clone())
+                    .collect();
+                (labels, language_core::CompletionVocabulary::scan(&snap.source))
+            } else {
+                read_text_capped(file)
+                    .map(|text| Self::scan_completion_names(&text))
+                    .unwrap_or_default()
+            };
             cache.insert(file.clone(), (mtime, labels, vocabulary));
         }
         cache
@@ -3951,6 +4125,24 @@ impl WorkspaceModel {
         if self.bibliography_items != items {
             self.bibliography_items = items;
         }
+    }
+
+    fn bibliography_key(files: &[PathBuf], root: Option<&Path>) -> Option<BibliographyCacheKey> {
+        let metadata: Vec<_> = files.iter().map(|file| (file.clone(), file_stamp(file))).collect();
+        metadata
+            .iter()
+            .all(|(_, stamp)| stamp.is_some())
+            .then_some((root.map(Path::to_path_buf), metadata))
+    }
+
+    fn read_bibliography_with_key(
+        files: &[PathBuf],
+        root: Option<&Path>,
+    ) -> (Vec<BibliographyItem>, Option<BibliographyCacheKey>) {
+        // Stamp before reading so a concurrent disk edit invalidates the cache.
+        let key = Self::bibliography_key(files, root);
+        let (items, complete) = Self::read_bibliography(files, root);
+        (items, complete.then_some(key).flatten())
     }
 
     pub fn parse_bibliography(files: &[PathBuf], root: Option<&Path>) -> Vec<BibliographyItem> {
@@ -4732,8 +4924,21 @@ impl WorkspaceModel {
         root: Option<&Path>,
     ) -> (Result<Option<PathBuf>, ResolutionError>, project_feature::DocumentProject) {
         let mut resolver = TeXProjectResolver::new();
+        Self::resolve_build_target_with(&mut resolver, active_url, active_text, files, preferred, root)
+    }
+
+    fn resolve_build_target_with(
+        resolver: &mut TeXProjectResolver,
+        active_url: Option<&Path>,
+        active_text: Option<String>,
+        files: &[PathBuf],
+        preferred: Option<&Path>,
+        root: Option<&Path>,
+    ) -> (Result<Option<PathBuf>, ResolutionError>, project_feature::DocumentProject) {
         if let (Some(url), Some(text)) = (active_url, active_text) {
-            resolver.open_texts.insert(standardize(url.to_path_buf()), text);
+            let key = standardize(url.to_path_buf());
+            resolver.snapshots.remove(&key);
+            resolver.open_texts.insert(key, text);
         }
         let result = resolver.resolve(active_url, files, preferred);
         let project = resolver.document_project(active_url, result.as_ref().ok().and_then(|p| p.as_deref()), root, files);
