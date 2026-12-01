@@ -49,10 +49,55 @@ pub(crate) fn start(state: &std::rc::Rc<RefCell<AppState>>) {
     glib::idle_add_local_once(move || offer(Orphans::find(&base, own.as_deref())));
 }
 
+/// Snapshot key of the unsaved sessions last written to `RecoveryStore`.
+pub(crate) type RecoverySignature = (
+    PathBuf,
+    Option<PathBuf>,
+    Vec<(
+        String,
+        u64,
+        document_session_core::DocumentSaveState,
+        document_session_core::DiskContentHash,
+        usize,
+    )>,
+);
+
 impl AppState {
     /// Makes this window's recovery folder hold exactly its unsaved buffers;
     /// false when it has no folder or a copy could not be written.
     pub(crate) fn record_recovery(&mut self) -> bool {
+        let Some(store_dir) = self.recovery.as_ref().map(|store| store.dir().to_path_buf()) else {
+            return false;
+        };
+        // Skip cloning and hashing every dirty buffer on the 5 s idle timer
+        // when neither the store, project root nor any unsaved session changed.
+        let signature: RecoverySignature = (
+            store_dir,
+            self.model.project_url.clone(),
+            match &self.model.project_url {
+                Some(_) => self
+                    .model
+                    .registered_sessions
+                    .iter()
+                    .filter_map(|session| {
+                        let snap = session.snapshot();
+                        (snap.save_state != document_session_core::DocumentSaveState::Clean).then(|| {
+                            (
+                                snap.path.raw_value().to_string(),
+                                snap.revision,
+                                snap.save_state,
+                                snap.disk_baseline_hash,
+                                snap.text.len(),
+                            )
+                        })
+                    })
+                    .collect(),
+                None => Vec::new(),
+            },
+        );
+        if self.recovery_signature.as_ref() == Some(&signature) {
+            return true;
+        }
         let Some(store) = self.recovery.as_mut() else { return false };
         let buffers: Vec<RecoveredBuffer> = match &self.model.project_url {
             Some(root) => self
@@ -67,11 +112,13 @@ impl AppState {
             eprintln!("pitex: could not keep a recovery copy: {error}");
             return false;
         }
+        self.recovery_signature = Some(signature);
         true
     }
 
     /// Every buffer was saved or discarded: nothing is left to recover.
     pub(crate) fn close_recovery(&mut self) {
+        self.recovery_signature = None;
         if let Some(store) = self.recovery.take() {
             store.close();
         }

@@ -121,6 +121,16 @@ struct Chunk {
     document_ends: Vec<usize>,
     /// Offsets just past each `\n`, relative.
     line_starts: Vec<usize>,
+    /// Prose word count (`ProseText::word_count` rules) across all `Prose`
+    /// tokens in this chunk (ignoring `\begin{document}`/`\end{document}`).
+    words: usize,
+}
+
+fn count_prose_words(slice: &str) -> usize {
+    slice
+        .split('~')
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
 }
 
 pub struct SyntaxIndex {
@@ -169,6 +179,7 @@ fn build(
         document_begins: Vec::new(),
         document_ends: Vec::new(),
         line_starts: Vec::new(),
+        words: 0,
     };
     let mut chunks = vec![new_chunk(start, &scanner)];
     let mut anchor = false;
@@ -190,9 +201,14 @@ fn build(
             chunk.openers.push(relative);
         }
         match scanner.feed(token) {
+            ProseEvent::Prose(found) => {
+                chunk.words += count_prose_words(
+                    &text[found.utf8_offset as usize..found.end_utf8_offset() as usize],
+                );
+            }
             ProseEvent::DocumentBegin(p) => chunk.document_begins.push(p - chunk.start),
             ProseEvent::DocumentEnd(p) => chunk.document_ends.push(p - chunk.start),
-            _ => {}
+            ProseEvent::None => {}
         }
         anchor = holds_line_break(text, token);
         if anchor {
@@ -448,6 +464,52 @@ impl SyntaxIndex {
             }
         }
         prose
+    }
+
+    /// Words in prose, matching `ProseText::word_count(text)` while summing
+    /// cached per-chunk totals for every chunk away from `\begin`/`\end{document}`.
+    pub fn word_count(&self, text: &str) -> usize {
+        let end = self.first(|chunk| &chunk.document_ends).unwrap_or(usize::MAX);
+        let begin = self
+            .chunks
+            .iter()
+            .flat_map(|chunk| chunk.document_begins.iter().map(move |relative| chunk.start + relative))
+            .filter(|at| *at < end)
+            .last();
+        let mut total = 0usize;
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let chunk_end = self.chunks.get(i + 1).map_or(self.len, |next| next.start);
+            if chunk.start >= end {
+                break;
+            }
+            if let Some(b) = begin {
+                if chunk_end <= b {
+                    continue;
+                }
+            }
+            let strictly_after_begin = begin.map_or(true, |b| chunk.start > b);
+            let strictly_before_end = chunk_end <= end;
+            if strictly_after_begin && strictly_before_end && chunk.document_begins.is_empty() && chunk.document_ends.is_empty() {
+                total += chunk.words;
+                continue;
+            }
+            let mut scanner = ProseScanner::new(text, chunk.state.resumed_at(chunk.start));
+            for token in &chunk.tokens {
+                let token = shifted(token, chunk.start as isize);
+                let at = token.range.utf8_offset as usize;
+                if at >= end {
+                    break;
+                }
+                if let ProseEvent::Prose(found) = scanner.feed(&token) {
+                    if begin.map_or(true, |b| at > b) {
+                        total += count_prose_words(
+                            &text[found.utf8_offset as usize..found.end_utf8_offset() as usize],
+                        );
+                    }
+                }
+            }
+        }
+        total
     }
 
     /// Every mark in order: its byte offset, its 0-based line and where

@@ -30,7 +30,7 @@ use document_session_core::{
 };
 use git_core::{GitCommit, GitStatus};
 use language_core::{
-    BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex, LanguageTokenKind,
+    BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
     ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
 };
 use project_core::search::{InvalidPattern, SearchMatch, SearchOptions};
@@ -853,10 +853,139 @@ type BibliographyCacheKey = (
 
 /// Resolves ordinary TeX inclusion trees without executing TeX or guessing by
 /// basename. The existing language parser excludes comments/verbatim examples.
+/// Directives and resource commands extracted once when a file snapshot is
+/// parsed, so `is_main`, `direct_links` and `document_project` never allocate
+/// the full token stream or re-strip comments across repeated walks.
+#[derive(Default)]
+struct SnapshotScan {
+    has_documentclass: bool,
+    extra_links: Vec<(String, &'static str)>,
+    graphics_paths: Vec<String>,
+    graphics: Vec<String>,
+}
+
+/// Lexer-equivalent single-pass scan over TeX source: checks for a top-level
+/// `\documentclass` control sequence and optionally produces a comment-stripped
+/// copy (matching `DeterministicTeXLexer` comment/math rules without allocating
+/// tokens).
+fn scan_tex_directives(source: &str, need_stripped: bool) -> (bool, String) {
+    let bytes = source.as_bytes();
+    let is_letter = |b: u8| b.is_ascii_alphabetic();
+    let mut stripped = if need_stripped { String::with_capacity(source.len()) } else { String::new() };
+    let mut kept = 0usize;
+    let mut has_documentclass = false;
+    let mut missing_math_closers = [false; 2]; // 0 = ')', 1 = ']'
+    let mut missing_dollar = [false; 2]; // 0 = '$', 1 = "$$"
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let start = index;
+        let byte = bytes[index];
+        if byte == b'%' {
+            index += 1;
+            while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
+                index += 1;
+            }
+            if need_stripped {
+                stripped.push_str(&source[kept..start]);
+                kept = index;
+            }
+        } else if byte == b'\\' {
+            index += 1;
+            if index < bytes.len() {
+                if is_letter(bytes[index]) {
+                    while index < bytes.len() && is_letter(bytes[index]) {
+                        index += 1;
+                    }
+                } else {
+                    index += 1;
+                    while index < bytes.len() && bytes[index] & 0xC0 == 0x80 {
+                        index += 1;
+                    }
+                }
+            }
+            let name = &source[start + 1..index];
+            if name == "(" || name == "[" {
+                let (closer, slot) = if name == "(" { (b')', 0) } else { (b']', 1) };
+                if !missing_math_closers[slot] {
+                    let mut scan = index;
+                    let mut closed = false;
+                    while scan < bytes.len() {
+                        if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                            if bytes[scan + 1] == closer {
+                                closed = true;
+                                scan += 2;
+                                break;
+                            }
+                            scan += 2;
+                            while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 {
+                                scan += 1;
+                            }
+                            continue;
+                        }
+                        scan += 1;
+                    }
+                    if closed {
+                        index = scan;
+                    } else {
+                        missing_math_closers[slot] = true;
+                    }
+                }
+            } else if name == "documentclass" {
+                has_documentclass = true;
+                if !need_stripped {
+                    return (true, stripped);
+                }
+            }
+        } else if byte == b'$' {
+            let is_double = index + 1 < bytes.len() && bytes[index + 1] == b'$';
+            let slot = usize::from(is_double);
+            index += if is_double { 2 } else { 1 };
+            if !missing_dollar[slot] {
+                let mut scan = index;
+                let mut end = None;
+                while scan < bytes.len() {
+                    if bytes[scan] == b'\\' {
+                        scan += 2;
+                        while scan < bytes.len() && bytes[scan] & 0xC0 == 0x80 {
+                            scan += 1;
+                        }
+                        continue;
+                    }
+                    if bytes[scan] == b'$' {
+                        if is_double {
+                            if scan + 1 < bytes.len() && bytes[scan + 1] == b'$' {
+                                end = Some(scan + 2);
+                                break;
+                            }
+                            scan += 1;
+                        } else {
+                            end = Some(scan + 1);
+                            break;
+                        }
+                    } else {
+                        scan += 1;
+                    }
+                }
+                if let Some(end) = end {
+                    index = end;
+                } else {
+                    missing_dollar[slot] = true;
+                }
+            }
+        } else {
+            index += 1;
+        }
+    }
+    if need_stripped {
+        stripped.push_str(&source[kept..]);
+    }
+    (has_documentclass, stripped)
+}
+
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
     /// `open_texts`), so a long-lived resolver can keep unchanged ones.
-    snapshots: HashMap<PathBuf, (Option<FileStamp>, LanguageFileSnapshot)>,
+    snapshots: HashMap<PathBuf, (Option<FileStamp>, LanguageFileSnapshot, SnapshotScan)>,
     /// Unsaved text of open documents by canonical path, so freshly typed
     /// directives resolve before the session is persisted.
     pub open_texts: HashMap<PathBuf, String>,
@@ -907,30 +1036,91 @@ impl TeXProjectResolver {
         }
     }
 
-    fn snapshot(&mut self, url: &Path) -> Option<&LanguageFileSnapshot> {
+    fn snapshot_entry(&mut self, url: &Path) -> Option<&(Option<FileStamp>, LanguageFileSnapshot, SnapshotScan)> {
         let file = Self::canonical(url);
         if self.snapshots.contains_key(&file) {
-            return self.snapshots.get(&file).map(|(_, s)| s);
+            return self.snapshots.get(&file);
         }
-        let open = self.open_texts.get(&file).cloned();
+        let open = self.open_texts.get(&file);
         let stamp = if open.is_some() { None } else { file_stamp(&file) };
-        let text = open.or_else(|| read_text_capped(&file))?;
-        let parsed = LanguageFileSnapshot::new(
+        let disk_text;
+        let text: &str = match open {
+            Some(s) => s.as_str(),
+            None => {
+                disk_text = read_text_capped(&file)?;
+                &disk_text
+            }
+        };
+        let dialect = Self::dialect_for(&file);
+        let parsed = LanguageFileSnapshot::parse_structure(
             &index_source_id(&file),
             0,
-            &text,
-            Self::dialect_for(&file),
+            text,
+            dialect,
         )
         .ok()?;
-        self.snapshots.insert(file.clone(), (stamp, parsed));
-        self.snapshots.get(&file).map(|(_, s)| s)
+        let scan = Self::build_snapshot_scan(&parsed.source);
+        self.snapshots.insert(file.clone(), (stamp, parsed, scan));
+        self.snapshots.get(&file)
+    }
+
+    fn snapshot(&mut self, url: &Path) -> Option<&LanguageFileSnapshot> {
+        self.snapshot_entry(url).map(|(_, s, _)| s)
+    }
+
+    fn build_snapshot_scan(source: &str) -> SnapshotScan {
+        let need_docclass = source.contains("\\documentclass");
+        let need_subfile = source.contains("\\subfile");
+        let need_bib = source.contains("\\bibliography");
+        let need_addbib = source.contains("\\addbibresource");
+        let need_graphicspath = source.contains("\\graphicspath");
+        let need_graphics = source.contains("\\includegraphics");
+        let need_stripped = need_subfile || need_bib || need_addbib || need_graphicspath || need_graphics;
+        if !need_docclass && !need_stripped {
+            return SnapshotScan::default();
+        }
+        let (has_documentclass, stripped) = scan_tex_directives(source, need_stripped);
+        let mut scan = SnapshotScan {
+            has_documentclass,
+            ..Default::default()
+        };
+        if need_subfile {
+            scan.extra_links.extend(
+                Self::captures(r"\\subfile\s*\{([^}]+)\}", &stripped)
+                    .into_iter()
+                    .map(|m| (m, "tex")),
+            );
+        }
+        if need_bib {
+            for group in Self::captures(r"\\bibliography\s*\{([^}]+)\}", &stripped) {
+                scan.extra_links.extend(
+                    group
+                        .split(',')
+                        .map(|s| (s.trim().to_string(), "bib")),
+                );
+            }
+        }
+        if need_addbib {
+            scan.extra_links.extend(
+                Self::captures(r"\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped)
+                    .into_iter()
+                    .map(|m| (m, "bib")),
+            );
+        }
+        if need_graphicspath {
+            scan.graphics_paths = Self::graphic_paths(&stripped);
+        }
+        if need_graphics {
+            scan.graphics = Self::captures(r"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped);
+        }
+        scan
     }
 
     /// Keeps the disk parses whose file stamp is unchanged and installs
     /// `open_texts`, which always re-parse — a debounced refresh re-reads
     /// only the files that changed.
     fn reuse_unchanged(&mut self, open_texts: HashMap<PathBuf, String>) {
-        self.snapshots.retain(|file, (stamp, _)| {
+        self.snapshots.retain(|file, (stamp, _, _)| {
             stamp.is_some() && !open_texts.contains_key(file) && *stamp == file_stamp(file)
         });
         self.open_texts = open_texts;
@@ -995,12 +1185,8 @@ impl TeXProjectResolver {
         {
             return false;
         }
-        self.snapshot(url)
-            .map(|s| {
-                s.tokens.iter().any(|t| {
-                    matches!(&t.kind, LanguageTokenKind::ControlSequence(name) if name == "documentclass")
-                })
-            })
+        self.snapshot_entry(url)
+            .map(|(_, _, scan)| scan.has_documentclass)
             .unwrap_or(false)
     }
 
@@ -1008,45 +1194,17 @@ impl TeXProjectResolver {
     /// against the main document's directory first, then the including
     /// file's. Only existing files are returned, canonicalized.
     fn direct_links(&mut self, file: &Path, base: &Path, graphics_paths: Option<&[String]>) -> Vec<PathBuf> {
-        let Some(parsed) = self.snapshot(file) else {
+        let Some((_, parsed, scan)) = self.snapshot_entry(file) else {
             return Vec::new();
         };
         let mut links: Vec<(String, &'static str)> = parsed
             .includes
             .iter()
             .map(|i| (i.target.clone(), "tex"))
+            .chain(scan.extra_links.iter().cloned())
             .collect();
-        // Remove lexer-recognized comments before scanning the resource
-        // commands not yet represented by LanguageFileSnapshot.includes.
-        let mut source = String::with_capacity(parsed.source.len());
-        let mut kept = 0;
-        for token in &parsed.tokens {
-            if matches!(token.kind, LanguageTokenKind::Comment(_)) {
-                let start = token.range.utf8_offset.max(0) as usize;
-                source.push_str(&parsed.source[kept..start]);
-                kept = start + token.range.utf8_length.max(0) as usize;
-            }
-        }
-        source.push_str(&parsed.source[kept..]);
-        links.extend(
-            Self::captures(r"\\subfile\s*\{([^}]+)\}", &source)
-                .into_iter()
-                .map(|m| (m, "tex")),
-        );
-        for group in Self::captures(r"\\bibliography\s*\{([^}]+)\}", &source) {
-            links.extend(
-                group
-                    .split(',')
-                    .map(|s| (s.trim().to_string(), "bib")),
-            );
-        }
-        links.extend(
-            Self::captures(r"\\addbibresource(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &source)
-                .into_iter()
-                .map(|m| (m, "bib")),
-        );
         let mut targets = Vec::new();
-        for (name, ext) in links {
+        for (name, ext) in links.drain(..) {
             if let Some(target) = Self::link_target(file, base, &name, ext) {
                 if !targets.contains(&target) {
                     targets.push(target);
@@ -1054,18 +1212,20 @@ impl TeXProjectResolver {
             }
         }
         if let Some(graphics_paths) = graphics_paths {
-            let mut directories = vec![base.to_path_buf(), file.parent().unwrap_or(base).to_path_buf()];
-            directories.extend(graphics_paths.iter().map(|p| base.join(p)));
-            directories.extend(Self::graphic_paths(&source).iter().map(|p| base.join(p)));
-            for name in Self::captures(r"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &source) {
-                let names: Vec<_> = if Path::new(&name).extension().is_none() {
-                    ["pdf", "png", "jpg", "jpeg", "eps", "svg"].iter().map(|ext| format!("{name}.{ext}")).collect()
-                } else { vec![name] };
-                let target = directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-                    .find(|p| is_readable_file(p));
-                if let Some(target) = target {
-                    let target = Self::canonical(&target);
-                    if !targets.contains(&target) { targets.push(target); }
+            if !scan.graphics.is_empty() {
+                let mut directories = vec![base.to_path_buf(), file.parent().unwrap_or(base).to_path_buf()];
+                directories.extend(graphics_paths.iter().map(|p| base.join(p)));
+                directories.extend(scan.graphics_paths.iter().map(|p| base.join(p)));
+                for name in &scan.graphics {
+                    let names: Vec<_> = if Path::new(name).extension().is_none() {
+                        ["pdf", "png", "jpg", "jpeg", "eps", "svg"].iter().map(|ext| format!("{name}.{ext}")).collect()
+                    } else { vec![name.clone()] };
+                    let target = directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+                        .find(|p| is_readable_file(p));
+                    if let Some(target) = target {
+                        let target = Self::canonical(&target);
+                        if !targets.contains(&target) { targets.push(target); }
+                    }
                 }
             }
         }
@@ -1097,8 +1257,10 @@ impl TeXProjectResolver {
         let Some(main_path) = relative(&main) else { return Default::default() };
         let paths: Vec<_> = files.iter().filter_map(|p| relative(p)).collect();
         let available: HashSet<_> = files.iter().map(|p| Self::canonical(p)).collect();
-        let source = self.snapshot(&main).map(|s| s.source.clone()).unwrap_or_default();
-        let graphics_paths = Self::graphic_paths(&source);
+        let graphics_paths = self
+            .snapshot_entry(&main)
+            .map(|(_, _, scan)| scan.graphics_paths.clone())
+            .unwrap_or_default();
         let mut links = HashMap::new();
         let mut seen = HashSet::new();
         let mut pending = vec![main.clone()];
@@ -2880,16 +3042,30 @@ impl WorkspaceModel {
     // ── Sidebar structure (verbatim port) ──
 
     pub fn refresh_structure(&mut self) {
-        self.refresh_structure_with(None);
+        self.refresh_structure_with_opts(None, None);
+    }
+
+    pub fn refresh_structure_with_word_count(&mut self, word_count: Option<usize>) {
+        self.refresh_structure_with_opts(None, word_count);
     }
 
     /// `bib` carries items already parsed off-thread; `None` reuses the
     /// cached bibliography unless the project's .bib files changed.
     fn refresh_structure_with(&mut self, bib: Option<Vec<BibliographyItem>>) {
+        self.refresh_structure_with_opts(bib, None);
+    }
+
+    fn refresh_structure_with_opts(
+        &mut self,
+        bib: Option<Vec<BibliographyItem>>,
+        word_count: Option<usize>,
+    ) {
         let markdown = self.active_is_markdown();
         self.cached_word_count = self.document_snapshot.as_ref().map_or(0, |s| {
             if markdown {
                 s.text.split(|c| c == ' ' || c == '\n' || c == '\t').filter(|w| !w.is_empty()).count()
+            } else if let Some(count) = word_count {
+                count
             } else {
                 language_core::ProseText::word_count(&s.text)
             }
@@ -2971,12 +3147,6 @@ impl WorkspaceModel {
         }
         let Ok(index) = ProjectLanguageIndex::new(snapshots) else { return };
         self.indexed_alone = alone;
-        self.indexed_bibitems = index
-            .references()
-            .into_iter()
-            .filter(|(_, r)| r.kind == ReferenceKind::BibliographyEntry)
-            .map(|(_, r)| r.key)
-            .collect();
         let newlines: HashMap<&str, Vec<usize>> = index
             .snapshots
             .iter()
@@ -2989,14 +3159,20 @@ impl WorkspaceModel {
             let start = if line == 0 { 0 } else { newlines[line - 1] + 1 };
             (line + 1, index.snapshots[id].source[start..offset].chars().count())
         };
-        let relative = |id: &str| {
-            let path = &paths[id];
-            self.project_url
-                .as_deref()
-                .and_then(|root| Self::relative_path(path, root).ok())
-                .map(|p| p.raw_value().to_string())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned())
-        };
+        // Canonicalize each file's relative path once instead of per diagnostic.
+        let relative_paths: HashMap<&str, String> = paths
+            .iter()
+            .map(|(id, path)| {
+                let rel = self
+                    .project_url
+                    .as_deref()
+                    .and_then(|root| Self::relative_path(path, root).ok())
+                    .map(|p| p.raw_value().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                (id.as_str(), rel)
+            })
+            .collect();
+        let relative = |id: &str| relative_paths[id].clone();
         self.outline_items = index
             .recursive_outline(&index_source_id(&root))
             .into_iter()
@@ -3007,16 +3183,20 @@ impl WorkspaceModel {
                 level: item.record.depth as usize,
             })
             .collect();
-        self.label_items = index
-            .references()
-            .into_iter()
-            .filter(|(_, r)| r.kind == ReferenceKind::Label)
-            .map(|(id, r)| DocumentLabelItem {
-                line: position(&id, r.range.utf8_offset).0,
-                file: paths[&id].clone(),
-                name: r.key,
-            })
-            .collect();
+        for (id, snapshot) in &index.snapshots {
+            let file = &paths[id];
+            for r in &snapshot.references {
+                match r.kind {
+                    ReferenceKind::BibliographyEntry => self.indexed_bibitems.push(r.key.clone()),
+                    ReferenceKind::Label => self.label_items.push(DocumentLabelItem {
+                        line: position(id, r.range.utf8_offset).0,
+                        file: file.clone(),
+                        name: r.key.clone(),
+                    }),
+                    _ => {}
+                }
+            }
+        }
         let language = self.language;
         let warning = |template: &str, key: &str, location: Option<&SourceLocation>| {
             let at = location.map(|l| position(&l.source_id, l.range.utf8_offset));
@@ -3154,20 +3334,20 @@ impl WorkspaceModel {
             }
             seen.insert(url.clone());
             let is_active = active_url.as_deref() == Some(standardize(url.clone()).as_path());
-            let (key, text) = if is_active {
+            let (key, parsed) = if is_active {
                 if let Some((cached_key, cached_items)) = self.todo_cache.get(url) {
                     if *cached_key == active_key {
                         items.extend(cached_items.iter().cloned());
                         continue;
                     }
                 }
-                (
-                    active_key,
-                    self.document_snapshot
-                        .as_ref()
-                        .map(|s| s.text.to_string())
-                        .unwrap_or_else(|| read_text_capped(url).unwrap_or_default()),
-                )
+                let parsed = if let Some(snapshot) = self.document_snapshot.as_ref() {
+                    Self::parse_todos(snapshot.text.as_str(), url, self.project_url.as_deref())
+                } else {
+                    let disk = read_text_capped(url).unwrap_or_default();
+                    Self::parse_todos(&disk, url, self.project_url.as_deref())
+                };
+                (active_key, parsed)
             } else {
                 let mtime = std::fs::metadata(url)
                     .and_then(|m| m.modified())
@@ -3182,9 +3362,9 @@ impl WorkspaceModel {
                         continue;
                     }
                 }
-                (key, read_text_capped(url).unwrap_or_default())
+                let disk = read_text_capped(url).unwrap_or_default();
+                (key, Self::parse_todos(&disk, url, self.project_url.as_deref()))
             };
-            let parsed = Self::parse_todos(&text, url, self.project_url.as_deref());
             self.todo_cache.insert(url.clone(), (key, parsed.clone()));
             items.extend(parsed);
         }
@@ -3656,7 +3836,7 @@ impl WorkspaceModel {
 
     /// The `\label` keys the lexer sees, so comments and verbatim stay out.
     fn label_names(text: &str) -> Vec<String> {
-        LanguageFileSnapshot::new("labels", 0, text, TeXDialect::Latex)
+        LanguageFileSnapshot::parse_structure("labels", 0, text, TeXDialect::Latex)
             .map(|s| s.references.into_iter().filter(|r| r.kind == ReferenceKind::Label).map(|r| r.key).collect())
             .unwrap_or_default()
     }
@@ -6585,6 +6765,42 @@ mod build_log_cap {
         append_build_log_capped(&mut log, "more", 12);
         assert_eq!(log, stopped);
         assert!(log.is_char_boundary(log.len()));
+    }
+
+    #[test]
+    fn directive_scanner_matches_full_lexer_comments_and_documentclass() {
+        let cases = [
+            "\\documentclass{article}\n% \\subfile{no}\n\\bibliography{refs}",
+            "% \\documentclass{article}\nbody \\% still body % comment\n",
+            "$a % not a comment \\documentclass$ \\includegraphics{fig}",
+            "$$\\documentclass % math$$\n% real comment\n\\addbibresource{a.bib}",
+            "\\(\\documentclass % math\\) \\[\\documentclass\\]",
+            "unclosed $ still \\documentclass{book} % tail",
+            "unclosed \\( still \\documentclass{book}\n\\subfile{c1}",
+            "\\documentclassx{not} \\\\documentclass{also_not} \\documentclass[a4]{report}",
+        ];
+        for source in cases {
+            let tokens = language_core::DeterministicTeXLexer::tokenize(source, language_core::TeXDialect::Latex);
+            let expected_docclass = tokens.iter().any(|t| {
+                matches!(&t.kind, language_core::LanguageTokenKind::ControlSequence(name) if name == "documentclass")
+            });
+            let mut expected_stripped = String::with_capacity(source.len());
+            let mut kept = 0;
+            for token in &tokens {
+                if matches!(token.kind, language_core::LanguageTokenKind::Comment(_)) {
+                    let start = token.range.utf8_offset.max(0) as usize;
+                    expected_stripped.push_str(&source[kept..start]);
+                    kept = start + token.range.utf8_length.max(0) as usize;
+                }
+            }
+            expected_stripped.push_str(&source[kept..]);
+
+            let (got_docclass, got_stripped) = super::scan_tex_directives(source, true);
+            assert_eq!(got_docclass, expected_docclass, "documentclass mismatch on: {source:?}");
+            assert_eq!(got_stripped, expected_stripped, "stripped mismatch on: {source:?}");
+            let (got_docclass_only, _) = super::scan_tex_directives(source, false);
+            assert_eq!(got_docclass_only, expected_docclass, "docclass-only mismatch on: {source:?}");
+        }
     }
 }
 

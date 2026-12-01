@@ -39,6 +39,14 @@ impl Highlight {
     pub fn painter(&self) -> Rc<dyn SpanPainter> {
         Rc::new(Highlighter { index: Some(self.index.clone()), spell: self.spell.clone() })
     }
+
+    /// Prose word count from the incremental index when it holds `text` in
+    /// LaTeX dialect, avoiding a full re-lex on every typing pause.
+    pub fn word_count(&self, text: &DocumentText) -> Option<usize> {
+        let index = self.index.borrow();
+        (index.dialect() == TeXDialect::Latex && self.text == *text)
+            .then(|| index.word_count(text))
+    }
 }
 
 /// Bytes `a` and `b` share at their start, compared with memcmp in halving

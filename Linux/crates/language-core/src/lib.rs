@@ -735,8 +735,20 @@ impl LanguageFileSnapshot {
         source: &str,
         dialect: TeXDialect,
     ) -> Result<Self, LanguageCoreError> {
+        let mut snapshot = Self::parse_structure(source_id, revision, source, dialect)?;
+        snapshot.tokens = DeterministicTeXLexer::tokenize(source, dialect);
+        Ok(snapshot)
+    }
+
+    /// Builds a snapshot's structural tables (outline, includes, references,
+    /// bibliography, diagnostics) without allocating the full token vector.
+    pub fn parse_structure(
+        source_id: &str,
+        revision: u64,
+        source: &str,
+        dialect: TeXDialect,
+    ) -> Result<Self, LanguageCoreError> {
         let revision = SnapshotRevision::new(source_id.to_string(), revision, source)?;
-        let tokens = DeterministicTeXLexer::tokenize(source, dialect);
         let parsed = language_parser::parse(source_id, source, dialect)?;
         let mut minimap_ranges = parsed.minimap;
         minimap_ranges.sort_by(|a, b| {
@@ -750,7 +762,7 @@ impl LanguageFileSnapshot {
             revision,
             source: source.to_string(),
             dialect,
-            tokens,
+            tokens: Vec::new(),
             outline: parsed.outline,
             includes: parsed.includes,
             references: parsed.references,
@@ -1302,8 +1314,11 @@ mod language_parser {
                 }
             } else {
                 index += 1;
+                while index < bytes.len() && bytes[index] & 0xC0 == 0x80 {
+                    index += 1;
+                }
             }
-            let command = text(bytes, name_start, index);
+            let command = std::str::from_utf8(&bytes[name_start..index]).unwrap_or("");
             if command == "verb" {
                 if index < bytes.len() {
                     let delimiter = bytes[index];
@@ -1318,20 +1333,18 @@ mod language_parser {
                 continue;
             }
             // Macro definitions: their bodies are not document content.
-            const DEFINITION_COMMANDS: &[&str] = &[
-                "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
-                "NewDocumentCommand", "RenewDocumentCommand", "ProvideDocumentCommand",
-                "DeclareDocumentCommand", "newenvironment", "renewenvironment",
-                "NewDocumentEnvironment", "RenewDocumentEnvironment", "def", "gdef", "edef",
-                "xdef", "let",
-            ];
-            if DEFINITION_COMMANDS.contains(&command.as_str()) {
+            if matches!(
+                command,
+                "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand"
+                    | "NewDocumentCommand" | "RenewDocumentCommand" | "ProvideDocumentCommand"
+                    | "DeclareDocumentCommand" | "newenvironment" | "renewenvironment"
+                    | "NewDocumentEnvironment" | "RenewDocumentEnvironment" | "def" | "gdef"
+                    | "edef" | "xdef" | "let"
+            ) {
                 index = skip_definition(index, bytes);
                 continue;
             }
-            let reference_command = CompletionContextDetector::REFERENCE_COMMANDS.contains(&command.as_str());
-            let citation_command = CompletionContextDetector::CITATION_COMMANDS.contains(&command.as_str());
-            let sectioning = match command.as_str() {
+            let sectioning = match command {
                 "part" => Some((OutlineKind::Part, 0)),
                 "chapter" => Some((OutlineKind::Chapter, 1)),
                 "section" => Some((OutlineKind::Section, 2)),
@@ -1340,17 +1353,22 @@ mod language_parser {
                 "paragraph" => Some((OutlineKind::Paragraph, 5)),
                 _ => None,
             };
-            if sectioning.is_none()
-                && !reference_command
-                && !citation_command
-                && ![
-                    "include", "input", "subfile", "label", "bibitem", "begin", "bibliography",
-                    "addbibresource",
-                ]
-                .contains(&command.as_str())
+            let (reference_command, citation_command) = if sectioning.is_some()
+                || matches!(
+                    command,
+                    "include" | "input" | "subfile" | "label" | "bibitem" | "begin"
+                        | "bibliography" | "addbibresource"
+                )
             {
-                continue;
-            }
+                (false, false)
+            } else {
+                let reference_command = CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
+                let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
+                if !reference_command && !citation_command {
+                    continue;
+                }
+                (reference_command, citation_command)
+            };
             if index < bytes.len() && bytes[index] == b'*' {
                 index += 1;
             }
@@ -1359,7 +1377,7 @@ mod language_parser {
                 let range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
                     source_id: source_id.to_string(),
-                    command,
+                    command: command.to_string(),
                     range,
                 });
                 continue;
@@ -1371,7 +1389,7 @@ mod language_parser {
             if value.is_empty() {
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
                     source_id: source_id.to_string(),
-                    command,
+                    command: command.to_string(),
                     range: command_range,
                 });
                 continue;
@@ -1413,7 +1431,7 @@ mod language_parser {
                 continue;
             }
             let single_key = keys.len() == 1 && keys[0] == value;
-            match command.as_str() {
+            match command {
                 "include" | "input" | "subfile" if !value.contains('\\') => {
                     result.includes.push(IncludeRecord::new(value, command_range)?);
                     result.minimap.push(MinimapRange {

@@ -476,6 +476,9 @@ pub struct AppState {
     remote_save_building: bool,
     /// This window's crash-recovery copies (`buffer_recovery`).
     pub(crate) recovery: Option<document_session_core::RecoveryStore>,
+    /// Last recorded `(store_dir, project_url, dirty sessions)` signature;
+    /// skips 5 s idle re-cloning and re-hashing of unchanged buffers.
+    pub(crate) recovery_signature: Option<crate::buffer_recovery::RecoverySignature>,
     /// A crashed window's copies being restored, locked until done.
     pub(crate) recovered: Option<document_session_core::Orphans>,
     pub(crate) restoring: Vec<document_session_core::RecoveredBuffer>,
@@ -629,6 +632,7 @@ impl AppState {
             allow_window_close: false,
             remote_save_building: false,
             recovery: None,
+            recovery_signature: None,
             recovered: None,
             restoring: Vec::new(),
             restore_requested: None,
@@ -1270,13 +1274,13 @@ impl AppState {
             .dispatch_live_requests(requests, &self.store, self.language);
         self.arm_live_timer();
         self.arm_embedded_timer();
-        // Structure parse is debounced — it re-parses the whole document
-        // and ran on every keystroke.
+        // Schedule highlighting before structure refresh so the incremental
+        // syntax index updates first and structure reuses its word count.
+        self.schedule_rehighlight();
         self.schedule_structure_refresh();
         self.refresh_after_document_change();
         self.model.sync_selection_attachment();
         self.schedule_autosave();
-        self.schedule_rehighlight();
     }
 
     /// (Re)arm the live-compile debounce. The delay comes from the
@@ -1389,7 +1393,9 @@ impl AppState {
         // FoldEngine attaches before the widget rebind so its chip layer
         // lands on the editor overlay, mirroring FoldEngine.attach.
         let dialect = dialect_for(self.model.active_document_url.as_deref());
-        let fold = crate::fold::FoldEngine::attach(
+        // `rehighlight()` below builds the syntax index and populates folds in
+        // one pass; deferring avoids lexing the entire document twice on open.
+        let fold = crate::fold::FoldEngine::attach_deferred(
             adapter.view(),
             dialect,
             self.store.code_folding(),
@@ -1771,11 +1777,18 @@ impl AppState {
     fn schedule_structure_refresh(&self) {
         restart_timer(&STRUCTURE_SOURCE, ANALYSIS_DEBOUNCE, || {
             with_app_state_mut(|st| {
-                st.model.refresh_structure();
+                st.refresh_structure_now();
                 st.refresh_sidebar();
                 st.refresh_footer();
             });
         });
+    }
+
+    pub(crate) fn refresh_structure_now(&mut self) {
+        let word_count = self.model.document_snapshot.as_ref().and_then(|snapshot| {
+            self.highlight.borrow().as_ref().and_then(|h| h.word_count(&snapshot.text))
+        });
+        self.model.refresh_structure_with_word_count(word_count);
     }
 
     // ── command actions ────────────────────────────────────────────────────
@@ -10327,6 +10340,10 @@ mod highlight_parity_tests;
 #[cfg(test)]
 #[path = "../tests/support/pdf_perf.rs"]
 mod pdf_perf_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/typing_pause_perf.rs"]
+mod typing_pause_perf_tests;
 
 #[cfg(test)]
 mod image_picture_tests {
