@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "7394eea5b22a8abe199d674242b12b523e5239594a4a09ada7a4303ab238a543",
+   "sha256": "56954d53518f4fecf4371150da3877ec64d1e5b98f2debc13ef101b76a617a7d",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -450,7 +450,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/fonts.rs",
-   "sha256": "42a2991b3aa02ef03ab5a3d0cf3c5706259c5dd4e4dfa61bcd875256c58ba6fd",
+   "sha256": "368dcf490c9896f25c9b03fed8916ac27b46b1d9a0c6a0a82765d458eefbc719",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/fonts.c",
@@ -503,7 +503,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/main.rs",
-   "sha256": "44a53f3fc76179448b80360901a8e868e9aff60ae9f84720b79f292bb3fe8e77",
+   "sha256": "ccb9cdb16f398f15690a238e02f73707a08897791b3734b41d32750a90fb19d3",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -575,7 +575,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/tbuf.rs",
-   "sha256": "a356c5061f52efa493cc51d5be7ba6121b07a87b8a1bf181e8669e867c9b618e",
+   "sha256": "1a8e0fc7aaafa18616bcf8f3bfc78d63a8265a9a4b446b56dab51e1ad7c40c13",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/tbuf.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "41da101208359b0ed15b0c34c74a053985e7df7f317cfda3e72408d333b1fb3b",
+   "sha256": "2b1c64d5dd5a8003625e93bd7acd43115454e3680ef4b8662cd7904c0b7354e2",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1059,7 +1059,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/fonts.rs",
-   "sha256": "8fc974429745d4381771b5bc9d42d0f2c8d9d8b3139c3f25c266dbda4e673f66",
+   "sha256": "31e3aa249d3e3caa45e7b43c8484f364568cc88cc3e0d10a8d860fd239d90b44",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/fonts.c",
@@ -1112,7 +1112,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/main.rs",
-   "sha256": "d582a128d13fd32a028303cc3f2bd019f78959d3a99bb0852c80138ee1a2a555",
+   "sha256": "a5b6ea9006a5edd1ec1011664a4ed1b8723783a0df1e8e1313ea6d9e1526db49",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/main.c",
@@ -1184,7 +1184,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/tbuf.rs",
-   "sha256": "78179ebad6415c3140a0e025047a74fc0454b87c31e24040ed613fa01887c2cd",
+   "sha256": "8ac08f9b54689c30e42a3b2befbc1f93ac07636485613c4a07b4c23294cd0916",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/tbuf.c",
@@ -1784,7 +1784,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/font_map_tests.rs",
-   "sha256": "c1e6bde65fb9c66b3412b30a13d0f42bc6c177ec986eba8c5f4341391771c5b7"
+   "sha256": "9dd42a420edd144885cbf3aae15c46f95150b004107a3ae6e69f8d2d347f8462"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

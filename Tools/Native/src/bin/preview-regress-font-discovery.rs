@@ -126,6 +126,26 @@ DiscoveryMarkerOriginal\par
                 return Err("saved font discovery source changed".into());
             }
         }
+        #[cfg(target_os = "linux")]
+        if case == "collection-face-index" {
+            let smaps = fs::read_to_string(format!("/proc/{}/smaps_rollup", session.child.id()))?;
+            let private_dirty_kb: u64 = smaps
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("Private_Dirty:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+                .ok_or("missing Private_Dirty in smaps_rollup")?;
+            if private_dirty_kb > 60 * 1024 {
+                return Err(format!(
+                    "{case}: driver Private_Dirty is {private_dirty_kb} kB (> 61440 kB budget)"
+                )
+                .into());
+            }
+        }
         println!("PASS: {case}, exact XeLaTeX font names/glyphs/metrics and two native updates");
     }
     Ok(())

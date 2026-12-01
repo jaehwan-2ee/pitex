@@ -940,6 +940,7 @@ unsafe extern "C" fn resolve(
         }
         r = (*r).next as *mut res_entry;
     }
+    let cache_data = kind != RES_NATIVE_FONT && kind != RES_TYPE1;
     if !r.is_null() && !(*r).path.is_null() {
         let mut st: stat = stat {
             st_dev: 0,
@@ -961,7 +962,15 @@ unsafe extern "C" fn resolve(
         if stat((*r).path, &raw mut st) == 0 as ::core::ffi::c_int
             && stat_equal(&raw mut st, &raw mut (*r).st) as ::core::ffi::c_int != 0
         {
-            return tbuf_keep((*r).data);
+            if !(*r).data.is_null() {
+                return tbuf_keep((*r).data);
+            }
+            if !cache_data {
+                let data = tbuf_read_file((*r).path);
+                if !data.is_null() {
+                    return data;
+                }
+            }
         }
     }
     let mut buf: [::core::ffi::c_char; 4096] = [0; 4096];
@@ -993,8 +1002,11 @@ unsafe extern "C" fn resolve(
     if !data.is_null() {
         (*r).path = strdup(path);
         stat(path, &raw mut (*r).st);
-        (*r).data = data;
-        return tbuf_keep(data);
+        if cache_data {
+            (*r).data = data;
+            return tbuf_keep(data);
+        }
+        return data;
     }
     return ::core::ptr::null_mut::<tbuf>();
 }

@@ -124,3 +124,70 @@ fn default_map_survives_reset_until_the_file_or_the_document_changes_it() {
         tbuf_drop(CURRENT);
     }
 }
+
+#[test]
+fn font_native_and_type1_release_raw_file_buffers_and_tbuf_reads_exact_capacity() {
+    extern "C" {
+        fn tbuf_from_copy(data: *const ::core::ffi::c_void, len: size_t) -> *mut tbuf;
+        fn tbuf_keep(b: *mut tbuf) -> *mut tbuf;
+        fn tbuf_read_file(path: *const ::core::ffi::c_char) -> *mut tbuf;
+    }
+    unsafe extern "C" fn load_tracked(
+        env: *mut ::core::ffi::c_void,
+        _: *const ::core::ffi::c_char,
+        _: xdv_res_kind,
+    ) -> *mut tbuf {
+        tbuf_keep(env as *mut tbuf)
+    }
+    unsafe {
+        let payload = b"not-a-valid-font-payload";
+        let shared = tbuf_from_copy(payload.as_ptr().cast(), payload.len() as size_t);
+        assert_eq!((*shared).refs, 1);
+        let fc = font_cache_new(xdv_resolver {
+            env: shared.cast(),
+            load: Some(load_tracked),
+        });
+        let mut warnings: pbuf = std::mem::zeroed();
+        let name = CString::new("dummy-native.otf").unwrap();
+        let _ = font_native(fc, name.as_ptr(), 0, &raw mut warnings);
+        let e = lookup(fc, K_NATIVE, name.as_ptr(), 0);
+        assert!(!e.is_null());
+        assert!((*e).file.is_null(), "font_native must not retain raw font tbuf");
+        assert_eq!((*shared).refs, 1, "font_native must drop its tbuf ref");
+
+        let t1 = CString::new("dummy-type1.pfb").unwrap();
+        let _ = font_type1(fc, t1.as_ptr(), &raw mut warnings);
+        let e1 = lookup(fc, K_TYPE1, t1.as_ptr(), 0);
+        assert!(!e1.is_null());
+        assert!((*e1).file.is_null(), "font_type1 must not retain raw font tbuf");
+        assert_eq!((*shared).refs, 1, "font_type1 must drop its tbuf ref");
+
+        pbuf_free(&raw mut warnings);
+        font_cache_free(fc);
+        tbuf_drop(shared);
+
+        // Regular-file read sizes the tbuf to the exact file length and preserves exact bytes.
+        assert!(tbuf_read_file(std::ptr::null()).is_null());
+        let missing = CString::new("/nonexistent-pitex-tbuf-test-path").unwrap();
+        assert!(tbuf_read_file(missing.as_ptr()).is_null());
+
+        let tmp = std::env::temp_dir().join(format!("pitex-tbuf-exact-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..5000usize).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&tmp, &data).unwrap();
+        let cpath = CString::new(tmp.to_str().unwrap()).unwrap();
+        let b = tbuf_read_file(cpath.as_ptr());
+        assert!(!b.is_null());
+        assert_eq!((*b).len, 5000);
+        assert_eq!((*b).cap, 5000, "tbuf_read_file should not double regular-file capacity");
+        assert_eq!(std::slice::from_raw_parts((*b).data, (*b).len), data.as_slice());
+        tbuf_drop(b);
+
+        // Empty regular file returns len == 0 without error.
+        std::fs::write(&tmp, b"").unwrap();
+        let empty = tbuf_read_file(cpath.as_ptr());
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!empty.is_null());
+        assert_eq!((*empty).len, 0);
+        tbuf_drop(empty);
+    }
+}
