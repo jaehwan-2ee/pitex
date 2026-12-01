@@ -35,6 +35,7 @@ fn check(index: &SyntaxIndex, text: &str, rng: &mut Rng, what: &str) {
         assert_eq!(index.prose_in(text, a..b), expected, "{what}: prose in {a}..{b}");
     }
     assert_eq!(index.prose_in(text, 0..text.len() + 1), prose, "{what}: all prose");
+    assert_eq!(index.word_count(text), ProseText::word_count(text), "{what}: word_count");
     let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let marks: Vec<_> = marks_of(&tokens)
         .into_iter()

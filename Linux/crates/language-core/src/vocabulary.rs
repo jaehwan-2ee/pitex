@@ -79,7 +79,7 @@ impl CompletionVocabulary {
                 index += 1;
                 continue;
             }
-            let command = text(bytes, name_start, index);
+            let command = &source[name_start..index];
             if command == "verb" {
                 if index < bytes.len() {
                     let delimiter = bytes[index];
@@ -97,16 +97,16 @@ impl CompletionVocabulary {
                 }
                 continue;
             }
-            if PRIMITIVE_DEFINERS.contains(&command.as_str()) {
+            if PRIMITIVE_DEFINERS.contains(&command) {
                 if let Some((name, end)) = control_sequence(index, bytes) {
                     result.commands.insert(name);
                     index = end;
                 }
                 continue;
             }
-            let is_definer = COMMAND_DEFINERS.contains(&command.as_str());
-            let is_environment = ENVIRONMENT_DEFINERS.contains(&command.as_str());
-            let is_loader = PACKAGE_LOADERS.contains(&command.as_str());
+            let is_definer = COMMAND_DEFINERS.contains(&command);
+            let is_environment = ENVIRONMENT_DEFINERS.contains(&command);
+            let is_loader = PACKAGE_LOADERS.contains(&command);
             if !(is_definer || is_environment || is_loader) {
                 continue;
             }

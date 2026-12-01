@@ -54,6 +54,14 @@ impl FoldEngine {
     /// `attach(to:)` — builds the tag, gutter renderer, chip layer and hooks.
     /// `chip_area()` is overlaid over the scroller by the caller.
     pub fn attach(view: &sourceview5::View, dialect: TeXDialect, enabled: bool) -> Rc<Self> {
+        let engine = Self::attach_deferred(view, dialect, enabled);
+        engine.recompute();
+        engine
+    }
+
+    /// Like `attach`, skipping the eager initial lex when the caller
+    /// populates folds immediately after through `recompute_from_index`.
+    pub fn attach_deferred(view: &sourceview5::View, dialect: TeXDialect, enabled: bool) -> Rc<Self> {
         let buffer = view
             .buffer()
             .downcast::<sourceview5::Buffer>()
@@ -109,7 +117,6 @@ impl FoldEngine {
         *engine.self_weak.borrow_mut() = Rc::downgrade(&engine);
 
         engine.install_hooks();
-        engine.recompute();
         engine
     }
 
