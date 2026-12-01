@@ -306,24 +306,17 @@ impl app_ports::WorkspaceOpening for WindowsWorkspaceOpener {
         if urls.is_empty() {
             return Err(PlatformPortError::InvalidCapability);
         }
-        // `explorer /select,<path>` selects the file — the counterpart of
-        // activateFileViewerSelecting/ShowItems. It takes one path; with
-        // several, open the shared parent instead.
-        let (program, args) = if urls.len() == 1 {
-            (
-                "explorer".to_string(),
-                vec![format!("/select,{}", urls[0].to_string_lossy())],
-            )
-        } else {
-            let parent = urls[0].parent().unwrap_or(&urls[0]).to_path_buf();
-            (
-                "explorer".to_string(),
-                vec![parent.to_string_lossy().into_owned()],
-            )
-        };
+        let mut command = std::process::Command::new("explorer");
+        match explorer_reveal_arg(urls) {
+            ExplorerRevealArg::SelectRaw(arg) => {
+                command.raw_arg(arg);
+            }
+            ExplorerRevealArg::Folder(folder) => {
+                command.arg(folder);
+            }
+        }
         spawn_reaped(
-            std::process::Command::new(program)
-                .args(&args)
+            command
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
@@ -331,6 +324,145 @@ impl app_ports::WorkspaceOpening for WindowsWorkspaceOpener {
         .map_err(|_| PlatformPortError::AccessDenied(urls[0].clone()))?;
         Ok(())
     }
+    fn trash_items(&self, urls: &[PathBuf]) -> Result<(), PlatformPortError> {
+        if urls.is_empty() {
+            return Err(PlatformPortError::InvalidCapability);
+        }
+        let mut roots_checked = std::collections::HashSet::new();
+        for url in urls {
+            if std::fs::symlink_metadata(url).is_err() {
+                return Err(PlatformPortError::AccessDenied(url.clone()));
+            }
+            let clean = clean_shell_path(url).ok_or_else(|| PlatformPortError::AccessDenied(url.clone()))?;
+            let Some(root) = fixed_drive_root(&clean) else {
+                return Err(PlatformPortError::Unavailable {
+                    feature: "Recycle Bin".to_string(),
+                    platform: "network or removable path".to_string(),
+                });
+            };
+            if roots_checked.insert(root.clone()) && !drive_supports_recycle_bin(&root) {
+                return Err(PlatformPortError::Unavailable {
+                    feature: "Recycle Bin".to_string(),
+                    platform: root,
+                });
+            }
+        }
+        let from = trash_wide_buffer(urls)?;
+        let mut op = ShFileOpStructW {
+            hwnd: std::ptr::null_mut(),
+            w_func: FO_DELETE,
+            p_from: from.as_ptr(),
+            p_to: std::ptr::null(),
+            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT,
+            f_any_operations_aborted: 0,
+            h_name_mappings: std::ptr::null_mut(),
+            lpsz_progress_title: std::ptr::null(),
+        };
+        let status = unsafe { SHFileOperationW(&mut op) };
+        if status == 0 && op.f_any_operations_aborted == 0 {
+            Ok(())
+        } else {
+            Err(PlatformPortError::ProcessLaunchFailed {
+                executable: PathBuf::from("SHFileOperationW"),
+                reason: format!("Recycle Bin operation failed (code {status})."),
+            })
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExplorerRevealArg {
+    SelectRaw(String),
+    Folder(String),
+}
+
+fn clean_shell_path(path: &Path) -> Option<String> {
+    let wide = shell_target(path.as_os_str()).ok()?;
+    String::from_utf16(&wide[..wide.len().saturating_sub(1)]).ok()
+}
+
+fn explorer_reveal_arg(urls: &[PathBuf]) -> ExplorerRevealArg {
+    if urls.len() == 1 {
+        let clean = clean_shell_path(&urls[0])
+            .unwrap_or_else(|| urls[0].to_string_lossy().into_owned())
+            .replace('"', "");
+        ExplorerRevealArg::SelectRaw(format!("/select,\"{clean}\""))
+    } else {
+        let parent = urls[0].parent().unwrap_or(&urls[0]);
+        let clean = clean_shell_path(parent)
+            .unwrap_or_else(|| parent.to_string_lossy().into_owned());
+        ExplorerRevealArg::Folder(clean)
+    }
+}
+
+fn fixed_drive_root(clean_path: &str) -> Option<String> {
+    let bytes = clean_path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn trash_wide_buffer(urls: &[PathBuf]) -> Result<Vec<u16>, PlatformPortError> {
+    let mut wide = Vec::new();
+    for url in urls {
+        let item = shell_target(url.as_os_str())
+            .map_err(|_| PlatformPortError::AccessDenied(url.clone()))?;
+        wide.extend_from_slice(&item);
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+const FO_DELETE: u32 = 0x0003;
+const FOF_SILENT: u16 = 0x0004;
+const FOF_NOCONFIRMATION: u16 = 0x0010;
+const FOF_ALLOWUNDO: u16 = 0x0040;
+const FOF_NOERRORUI: u16 = 0x0400;
+const DRIVE_FIXED: u32 = 3;
+
+#[repr(C)]
+struct ShFileOpStructW {
+    hwnd: *mut std::ffi::c_void,
+    w_func: u32,
+    p_from: *const u16,
+    p_to: *const u16,
+    f_flags: u16,
+    f_any_operations_aborted: i32,
+    h_name_mappings: *mut std::ffi::c_void,
+    lpsz_progress_title: *const u16,
+}
+
+#[repr(C)]
+struct ShQueryRbInfo {
+    cb_size: u32,
+    i64_size: i64,
+    i64_num_items: i64,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDriveTypeW(root_path_name: *const u16) -> u32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
+    fn SHQueryRecycleBinW(psz_root_path: *const u16, p_sh_query_rb_info: *mut ShQueryRbInfo) -> i32;
+}
+
+fn drive_supports_recycle_bin(root: &str) -> bool {
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    if unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_FIXED {
+        return false;
+    }
+    let mut info = ShQueryRbInfo {
+        cb_size: std::mem::size_of::<ShQueryRbInfo>() as u32,
+        i64_size: 0,
+        i64_num_items: 0,
+    };
+    unsafe { SHQueryRecycleBinW(wide.as_ptr(), &mut info) == 0 }
 }
 
 #[link(name = "shell32")]
@@ -629,6 +761,58 @@ mod windows_platform_tests {
         assert!(broker
             .issue_capability(&file, FileCapabilityAccess::ReadOnly)
             .is_ok());
+    }
+
+    #[test]
+    fn explorer_reveal_strips_verbatim_prefix_and_quotes_spaces() {
+        assert_eq!(
+            explorer_reveal_arg(&[PathBuf::from(r"\\?\C:\Users\me\my paper\main.tex")]),
+            ExplorerRevealArg::SelectRaw(r#"/select,"C:\Users\me\my paper\main.tex""#.to_string())
+        );
+        assert_eq!(
+            explorer_reveal_arg(&[
+                PathBuf::from(r"\\?\C:\Users\me\paper\a.tex"),
+                PathBuf::from(r"\\?\C:\Users\me\paper\b.tex"),
+            ]),
+            ExplorerRevealArg::Folder(r"C:\Users\me\paper".to_string())
+        );
+    }
+
+    #[test]
+    fn trash_wide_buffer_strips_verbatim_and_double_terminates() {
+        let wide = trash_wide_buffer(&[
+            PathBuf::from(r"\\?\C:\paper\a.tex"),
+            PathBuf::from(r"C:\paper\b.tex"),
+        ])
+        .unwrap();
+        assert!(wide.ends_with(&[0, 0]));
+        let decoded: Vec<String> = wide[..wide.len() - 2]
+            .split(|&u| u == 0)
+            .map(|chunk| String::from_utf16(chunk).unwrap())
+            .collect();
+        assert_eq!(decoded, vec![r"C:\paper\a.tex", r"C:\paper\b.tex"]);
+        assert_eq!(fixed_drive_root(r"C:\paper\a.tex").as_deref(), Some(r"C:\"));
+        assert_eq!(fixed_drive_root(r"\\server\share\a.tex"), None);
+    }
+
+    #[test]
+    fn trash_items_recycles_local_file_and_rejects_empty_or_missing() {
+        use app_ports::WorkspaceOpening;
+        let opener = WindowsWorkspaceOpener;
+        assert_eq!(opener.trash_items(&[]), Err(PlatformPortError::InvalidCapability));
+        let missing = std::env::temp_dir().join(format!("pitex-missing-{}", Uuid::new_v4()));
+        assert_eq!(
+            opener.trash_items(std::slice::from_ref(&missing)),
+            Err(PlatformPortError::AccessDenied(missing))
+        );
+        let root = std::env::temp_dir().join(format!("pitex-recycle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("draft.tex");
+        std::fs::write(&file, "recycle me").unwrap();
+        let canonical = file.canonicalize().unwrap();
+        opener.trash_items(std::slice::from_ref(&canonical)).unwrap();
+        assert!(!file.exists(), "recycled file should leave its directory");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

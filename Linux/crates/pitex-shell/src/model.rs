@@ -715,6 +715,7 @@ impl From<WorkspaceOpenError> for OpenFailure {
 /// or the sidebar list, so the UI can say the listing is incomplete.
 pub struct ProjectFileScan {
     pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
     pub limited: bool,
 }
 
@@ -802,6 +803,7 @@ pub struct OpenedProject {
     pub root: PathBuf,
     pub selected: PathBuf,
     pub files: Vec<PathBuf>,
+    pub directories: Vec<PathBuf>,
     /// The walk hit a bound. The sidebar says the listing is incomplete.
     pub scan_limited: bool,
     pub initial_url: PathBuf,
@@ -1347,6 +1349,7 @@ pub struct WorkspaceModel {
     pub phase: WorkspacePhase,
     pub project_url: Option<PathBuf>,
     pub project_files: Vec<PathBuf>,
+    pub project_dirs: Vec<PathBuf>,
     /// `discover_tex_files` stopped early. The project list is incomplete.
     pub project_scan_limited: bool,
     pub document_project: project_feature::DocumentProject,
@@ -1566,6 +1569,7 @@ impl WorkspaceModel {
             phase: WorkspacePhase::NoProject,
             project_url: None,
             project_files: Vec::new(),
+            project_dirs: Vec::new(),
             project_scan_limited: false,
             document_project: Default::default(),
             collapsed_project_dirs: std::collections::HashSet::new(),
@@ -1809,6 +1813,7 @@ impl WorkspaceModel {
         let initial_url =
             Self::initial_opened_document(is_directory, &scan, selected, &mut resolver)?;
         let files = scan.files;
+        let directories = scan.directories;
         let initial_text = Self::read_exact_utf8(&initial_url)?;
         let file = Self::project_file(&initial_url, &root)?;
         let session = registry
@@ -1845,6 +1850,7 @@ impl WorkspaceModel {
             root,
             selected: selected.to_path_buf(),
             files,
+            directories,
             scan_limited: scan.limited,
             initial_url,
             session,
@@ -1861,6 +1867,7 @@ impl WorkspaceModel {
         }
         self.project_url = Some(opened.root.clone());
         self.project_files = opened.files;
+        self.project_dirs = opened.directories;
         self.project_scan_limited = opened.scan_limited;
         self.files_revision += 1;
         self.registered_sessions = vec![opened.session.clone()];
@@ -2547,6 +2554,7 @@ impl WorkspaceModel {
             }
         }
         self.project_files.clear();
+        self.project_dirs.clear();
         self.project_scan_limited = false;
         self.document_project = Default::default();
         self.files_revision += 1;
@@ -3693,6 +3701,7 @@ impl WorkspaceModel {
         let Some(root) = self.project_url.clone() else { return };
         if let Ok(discovered) = Self::discover_tex_files(&root, &root, true) {
             self.project_files = discovered.files;
+            self.project_dirs = discovered.directories;
             self.project_scan_limited = discovered.limited;
             self.files_revision += 1;
             self.refresh_build_target();
@@ -4304,18 +4313,27 @@ impl WorkspaceModel {
 
     pub fn toggle_pinned_build_target(&mut self) {
         let Some(url) = self.active_document_url.clone() else { return };
-        if url
-            .extension()
-            .map(|e| !e.eq_ignore_ascii_case("tex"))
-            .unwrap_or(true)
-        {
+        if !Self::is_tex(&url) {
             return;
         }
-        self.pinned_build_target = if self.pinned_build_target.as_ref() == Some(&url) {
+        let next = if self.pinned_build_target.as_ref() == Some(&url) {
             None
         } else {
             Some(url)
         };
+        self.set_pinned_build_target(next);
+    }
+
+    pub fn set_pinned_build_target(&mut self, target: Option<PathBuf>) {
+        let next = match target {
+            Some(url) if Self::is_tex(&url) => Some(standardize(url)),
+            Some(_) => return,
+            None => None,
+        };
+        if self.pinned_build_target == next {
+            return;
+        }
+        self.pinned_build_target = next;
         // A different build target retires pending/live work.
         self.invalidate_live();
         // The helper session is bound to one main document.
@@ -5709,6 +5727,7 @@ impl WorkspaceModel {
         let root_id = directory_identity(&root, &root_meta)
             .ok_or(WorkspaceOpenError::UnreadableProject)?;
         let mut files = Vec::new();
+        let mut discovered_dirs = Vec::new();
         let mut seen_files = HashSet::new();
         let mut seen_dirs = HashSet::new();
         seen_dirs.insert(root_id);
@@ -5787,6 +5806,10 @@ impl WorkspaceModel {
                     if !seen_dirs.insert(id) {
                         continue;
                     }
+                    let std_dir = standardize(path.clone());
+                    if Self::relative_path(&std_dir, &root).is_ok() {
+                        discovered_dirs.push(std_dir);
+                    }
                     queue.push_back(path);
                     continue;
                 }
@@ -5813,7 +5836,12 @@ impl WorkspaceModel {
             }
         }
         sort_files(&mut files);
-        Ok(ProjectFileScan { files, limited })
+        sort_files(&mut discovered_dirs);
+        Ok(ProjectFileScan {
+            files,
+            directories: discovered_dirs,
+            limited,
+        })
     }
 
     pub fn relative_path(
@@ -6330,11 +6358,11 @@ mod open_bounds {
     #[test]
     fn a_truncated_folder_with_no_source_is_too_large_to_open() {
         let mut resolver = TeXProjectResolver::new();
-        let empty = ProjectFileScan { files: Vec::new(), limited: false };
+        let empty = ProjectFileScan { files: Vec::new(), directories: Vec::new(), limited: false };
         let err = WorkspaceModel::initial_opened_document(true, &empty, Path::new("."), &mut resolver)
             .unwrap_err();
         assert!(matches!(err, WorkspaceOpenError::NoTexSources));
-        let limited = ProjectFileScan { files: Vec::new(), limited: true };
+        let limited = ProjectFileScan { files: Vec::new(), directories: Vec::new(), limited: true };
         let err = WorkspaceModel::initial_opened_document(true, &limited, Path::new("."), &mut resolver)
             .unwrap_err();
         assert!(matches!(err, WorkspaceOpenError::FolderTooLarge));

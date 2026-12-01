@@ -168,6 +168,7 @@ pub trait PDFCoordinateConverting: Send + Sync {
 pub trait WorkspaceOpening: Send + Sync {
     fn open_document(&self, url: &std::path::Path) -> Result<(), PlatformPortError>;
     fn reveal_in_file_manager(&self, urls: &[PathBuf]) -> Result<(), PlatformPortError>;
+    fn trash_items(&self, urls: &[PathBuf]) -> Result<(), PlatformPortError>;
 }
 
 pub trait WallClock: Send + Sync {
