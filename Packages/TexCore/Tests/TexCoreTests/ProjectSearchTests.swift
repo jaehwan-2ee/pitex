@@ -163,4 +163,99 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(span("😀a😀", "😀b😀"), ["2..<3", "b"])
         XCTAssertEqual(span("e\u{301}", "\u{e9}"), ["0..<2", "\u{e9}"])
     }
+
+    func testCompiledQueryAndFastPathsMatchReferenceRegex() throws {
+        struct ExpectedMatch: Equatable {
+            let line: Int
+            let column: Int
+            let range: Range<Int>
+            let preview: String
+        }
+        // Reference implementation matching the pre-optimization NSRegularExpression behavior.
+        func referenceSearch(_ text: String, _ options: SearchOptions) throws -> [ExpectedMatch] {
+            guard !options.query.isEmpty else { return [] }
+            let pattern = options.regex ? options.query : NSRegularExpression.escapedPattern(for: options.query)
+            var flags: NSRegularExpression.Options = [.anchorsMatchLines]
+            if !options.caseSensitive { flags.insert(.caseInsensitive) }
+            let regex = try NSRegularExpression(pattern: pattern, options: flags)
+            let ns = text as NSString
+            func isWord(_ s: Unicode.Scalar) -> Bool {
+                s == "_" || s.properties.isAlphabetic || s.properties.numericType != nil
+            }
+            func before(_ loc: Int) -> Unicode.Scalar? {
+                guard loc > 0 else { return nil }
+                let start = loc >= 2 && UTF16.isTrailSurrogate(ns.character(at: loc - 1)) ? loc - 2 : loc - 1
+                return ns.substring(with: NSRange(location: start, length: loc - start)).unicodeScalars.first
+            }
+            func after(_ loc: Int) -> Unicode.Scalar? {
+                guard loc < ns.length else { return nil }
+                let len = loc + 1 < ns.length && UTF16.isLeadSurrogate(ns.character(at: loc)) ? 2 : 1
+                return ns.substring(with: NSRange(location: loc, length: len)).unicodeScalars.first
+            }
+            var line = 1, lineStart = 0, scanned = 0
+            var found: [ExpectedMatch] = []
+            for result in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let r = result.range
+                guard r.length > 0 else { continue }
+                if options.wholeWord {
+                    let sw = after(r.location).map(isWord) ?? false
+                    let ew = before(NSMaxRange(r)).map(isWord) ?? false
+                    if (sw && (before(r.location).map(isWord) ?? false)) || (ew && (after(NSMaxRange(r)).map(isWord) ?? false)) {
+                        continue
+                    }
+                }
+                for i in scanned..<r.location where ns.character(at: i) == 0x0A {
+                    line += 1
+                    lineStart = i + 1
+                }
+                scanned = r.location
+                let nl = ns.range(of: "\n", range: NSRange(location: lineStart, length: ns.length - lineStart))
+                var preview = ns.substring(with: NSRange(location: lineStart, length: (nl.location == NSNotFound ? ns.length : nl.location) - lineStart))
+                while preview.hasSuffix("\r") { preview.removeLast() }
+                found.append(ExpectedMatch(line: line, column: r.location - lineStart, range: r.location..<NSMaxRange(r), preview: preview))
+            }
+            return found
+        }
+
+        let texts = [
+            "foo FOO foo\r\nbar foo\r\r\n\\section{Intro} \\sections{More}\nxa-a-a a-a aaa",
+            "é😀 foo\n😀foo écat caté 😀cat😀\n한글 section Section SECTION\n",
+            "Kelvin \u{212A} and long \u{017F} and ÄRGER ärger",
+            "single_line_no_newline_match_at_end_foo",
+            "a\nb\na\nb\n",
+        ]
+        let queries: [SearchOptions] = [
+            opts("foo"),
+            opts("foo", caseSensitive: true),
+            opts("foo", wholeWord: true),
+            opts("foo", caseSensitive: true, wholeWord: true),
+            opts("\\section"),
+            opts("\\section", caseSensitive: true, wholeWord: true),
+            opts("a-a", wholeWord: true),
+            opts("a-a", caseSensitive: true, wholeWord: true),
+            opts("aa"),
+            opts("cat", caseSensitive: true, wholeWord: true),
+            opts("cat", wholeWord: true),
+            opts("k"),
+            opts("s"),
+            opts("a\nb"),
+            opts("a\nb", caseSensitive: true),
+            opts("section", caseSensitive: false),
+            opts("\\\\section\\{[^}]+\\}", regex: true),
+            opts("foo|bar", regex: true),
+        ]
+
+        for options in queries {
+            let compiled = try XCTUnwrap(try ProjectSearch.compile(options))
+            for text in texts {
+                let expected = try referenceSearch(text, options)
+                let actual = ProjectSearch.search(text, query: compiled).map {
+                    ExpectedMatch(line: $0.line, column: $0.column, range: $0.range, preview: $0.preview)
+                }
+                XCTAssertEqual(actual, expected, "Diverged for query=\(options) on text=\(text.debugDescription)")
+            }
+        }
+        XCTAssertNil(try ProjectSearch.compile(opts("")))
+        XCTAssertThrowsError(try ProjectSearch.compile(opts("(", regex: true)))
+    }
 }

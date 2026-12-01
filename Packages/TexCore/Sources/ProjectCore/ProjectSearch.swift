@@ -1,4 +1,11 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// Project-wide find/replace engine — ported to
 /// `Linux/crates/project-core/src/search.rs`.
@@ -32,36 +39,71 @@ public enum ProjectSearchError: Error, Equatable, Sendable {
 }
 
 public enum ProjectSearch {
-    public static func search(_ text: String, options: SearchOptions) throws -> [SearchMatch] {
-        guard let regex = try compile(options) else { return [] }
-        let ns = text as NSString
-        var line = 1, lineStart = 0, scanned = 0
-        var found: [SearchMatch] = []
-        for result in reportable(regex, ns, wholeWord: options.wholeWord) {
-            let range = result.range
-            for index in scanned..<range.location where ns.character(at: index) == 0x0A {
-                line += 1
-                lineStart = index + 1
+    /// Pre-compiled query reusable across all files in a project search.
+    public struct CompiledQuery: @unchecked Sendable {
+        fileprivate let options: SearchOptions
+        fileprivate let regex: NSRegularExpression
+        fileprivate let asciiNeedle: [UInt8]?
+        fileprivate let asciiNeedleLower: [UInt8]?
+        fileprivate let asciiStartsWord: Bool
+        fileprivate let asciiEndsWord: Bool
+    }
+
+    /// Compiles `options` once for reuse across many files; returns `nil` for an
+    /// empty query.
+    public static func compile(_ options: SearchOptions) throws -> CompiledQuery? {
+        guard let regex = try compileRegex(options) else { return nil }
+        var asciiNeedle: [UInt8]?
+        var asciiNeedleLower: [UInt8]?
+        var asciiStartsWord = false
+        var asciiEndsWord = false
+        if !options.regex, options.query.utf8.allSatisfy({ $0 < 0x80 }) {
+            let raw = Array(options.query.utf8)
+            asciiNeedle = raw
+            if !options.caseSensitive {
+                asciiNeedleLower = raw.map(asciiLower)
             }
-            scanned = range.location
-            let newline = ns.range(of: "\n", range: NSRange(location: lineStart, length: ns.length - lineStart))
-            var preview = ns.substring(with: NSRange(
-                location: lineStart,
-                length: (newline.location == NSNotFound ? ns.length : newline.location) - lineStart
-            ))
-            while preview.hasSuffix("\r") { preview.removeLast() }
-            found.append(SearchMatch(line: line, column: range.location - lineStart, range: range.location..<NSMaxRange(range), preview: preview))
+            if let first = raw.first { asciiStartsWord = isASCIIWord(first) }
+            if let last = raw.last { asciiEndsWord = isASCIIWord(last) }
         }
-        return found
+        return CompiledQuery(
+            options: options,
+            regex: regex,
+            asciiNeedle: asciiNeedle,
+            asciiNeedleLower: asciiNeedleLower,
+            asciiStartsWord: asciiStartsWord,
+            asciiEndsWord: asciiEndsWord
+        )
+    }
+
+    public static func search(_ text: String, options: SearchOptions) throws -> [SearchMatch] {
+        guard let compiled = try compile(options) else { return [] }
+        return search(text, query: compiled)
+    }
+
+    public static func search(_ text: String, query: CompiledQuery) -> [SearchMatch] {
+        if let needle = query.asciiNeedle, !needle.isEmpty {
+            let fast: [SearchMatch]?? = text.utf8.withContiguousStorageIfAvailable { bytes -> [SearchMatch]? in
+                if query.options.caseSensitive {
+                    return searchASCIICaseSensitive(bytes, needle: needle, query: query)
+                }
+                guard bytes.allSatisfy({ $0 < 0x80 }), let lower = query.asciiNeedleLower else {
+                    return nil
+                }
+                return searchASCIICaseInsensitive(bytes, lowerNeedle: lower, query: query)
+            }
+            if let matches = fast ?? nil { return matches }
+        }
+        return searchRegex(text, query: query)
     }
 
     /// Regex mode expands the template with `expand`; literal mode inserts `replacement` verbatim.
     public static func replaceAll(_ text: String, options: SearchOptions, with replacement: String) throws -> (text: String, count: Int) {
-        guard let regex = try compile(options) else { return (text, 0) }
+        guard let regex = try compileRegex(options) else { return (text, 0) }
         let ns = text as NSString
         let output = NSMutableString(capacity: ns.length)
         var last = 0, count = 0
-        for result in reportable(regex, ns, wholeWord: options.wholeWord) {
+        for result in reportable(regex, text, ns, wholeWord: options.wholeWord) {
             output.append(ns.substring(with: NSRange(location: last, length: result.range.location - last)))
             output.append(options.regex ? expand(replacement, result, ns) : replacement)
             last = NSMaxRange(result.range)
@@ -141,7 +183,7 @@ public enum ProjectSearch {
     }
 
     /// `nil` for an empty query, which finds nothing.
-    private static func compile(_ options: SearchOptions) throws -> NSRegularExpression? {
+    private static func compileRegex(_ options: SearchOptions) throws -> NSRegularExpression? {
         guard !options.query.isEmpty else { return nil }
         let pattern = options.regex ? options.query : NSRegularExpression.escapedPattern(for: options.query)
         var flags: NSRegularExpression.Options = [.anchorsMatchLines]
@@ -153,11 +195,311 @@ public enum ProjectSearch {
         }
     }
 
+    private static func searchRegex(_ text: String, query: CompiledQuery) -> [SearchMatch] {
+        let ns = text as NSString
+        let matches = reportable(query.regex, text, ns, wholeWord: query.options.wholeWord)
+        guard !matches.isEmpty else { return [] }
+        let fastASCII: [SearchMatch]?? = text.utf8.withContiguousStorageIfAvailable { bytes -> [SearchMatch]? in
+            guard bytes.allSatisfy({ $0 < 0x80 }), let base = bytes.baseAddress else { return nil }
+            var line = 1, lineStart = 0, scanned = 0
+            var cachedLineStart = -1, cachedPreview = ""
+            var found: [SearchMatch] = []
+            found.reserveCapacity(matches.count)
+            for result in matches {
+                let range = result.range
+                advanceASCIILines(base: base, from: &scanned, to: range.location, line: &line, lineStart: &lineStart)
+                let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStart,
+                                               cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
+                found.append(SearchMatch(
+                    line: line,
+                    column: range.location - lineStart,
+                    range: range.location..<NSMaxRange(range),
+                    preview: preview
+                ))
+            }
+            return found
+        }
+        if let asciiMatches = fastASCII ?? nil { return asciiMatches }
+
+        var line = 1, lineStart = 0, scanned = 0
+        var cachedLineStart = -1, cachedPreview = ""
+        var found: [SearchMatch] = []
+        found.reserveCapacity(matches.count)
+        for result in matches {
+            let range = result.range
+            while scanned < range.location {
+                let nl = ns.range(of: "\n", options: .literal, range: NSRange(location: scanned, length: range.location - scanned))
+                if nl.location == NSNotFound {
+                    scanned = range.location
+                    break
+                }
+                line += 1
+                lineStart = nl.location + 1
+                scanned = lineStart
+            }
+            let preview: String
+            if lineStart == cachedLineStart {
+                preview = cachedPreview
+            } else {
+                let newline = ns.range(of: "\n", options: .literal, range: NSRange(location: lineStart, length: ns.length - lineStart))
+                var extracted = ns.substring(with: NSRange(
+                    location: lineStart,
+                    length: (newline.location == NSNotFound ? ns.length : newline.location) - lineStart
+                ))
+                while extracted.hasSuffix("\r") { extracted.removeLast() }
+                cachedLineStart = lineStart
+                cachedPreview = extracted
+                preview = extracted
+            }
+            found.append(SearchMatch(
+                line: line,
+                column: range.location - lineStart,
+                range: range.location..<NSMaxRange(range),
+                preview: preview
+            ))
+        }
+        return found
+    }
+
+    private static func searchASCIICaseSensitive(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        needle: [UInt8],
+        query: CompiledQuery
+    ) -> [SearchMatch] {
+        let n = bytes.count, m = needle.count
+        guard m > 0, m <= n, let base = bytes.baseAddress else { return [] }
+        let firstByte = Int32(needle[0])
+        let wholeWord = query.options.wholeWord
+        let limit = n - m
+        var cursor = 0
+        var line = 1, lineStartByte = 0, lineStartUTF16 = 0
+        var scannedByte = 0, scannedUTF16 = 0
+        var cachedLineStart = -1, cachedPreview = ""
+        var found: [SearchMatch] = []
+
+        needle.withUnsafeBufferPointer { needleBuf in
+            let needleBase = needleBuf.baseAddress!
+            while cursor <= limit {
+                guard let hit = memchr(base + cursor, firstByte, limit - cursor + 1) else { break }
+                let pos = UnsafeRawPointer(hit) - UnsafeRawPointer(base)
+                if m == 1 || memcmp(base + pos + 1, needleBase + 1, m - 1) == 0 {
+                    let end = pos + m
+                    if !wholeWord || matchesWholeWordUTF8(bytes, start: pos, end: end,
+                                                          startsWord: query.asciiStartsWord,
+                                                          endsWord: query.asciiEndsWord) {
+                        var i = scannedByte
+                        while i < pos {
+                            let b = base[i]
+                            if b < 0x80 {
+                                scannedUTF16 += 1
+                                if b == 0x0A {
+                                    line += 1
+                                    lineStartByte = i + 1
+                                    lineStartUTF16 = scannedUTF16
+                                }
+                            } else if b >= 0xF0 {
+                                scannedUTF16 += 2
+                            } else if b >= 0xC0 {
+                                scannedUTF16 += 1
+                            }
+                            i += 1
+                        }
+                        scannedByte = pos
+                        let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStartByte,
+                                                       cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
+                        found.append(SearchMatch(
+                            line: line,
+                            column: scannedUTF16 - lineStartUTF16,
+                            range: scannedUTF16..<(scannedUTF16 + m),
+                            preview: preview
+                        ))
+                    }
+                    cursor = end
+                } else {
+                    cursor = pos + 1
+                }
+            }
+        }
+        return found
+    }
+
+    private static func searchASCIICaseInsensitive(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        lowerNeedle: [UInt8],
+        query: CompiledQuery
+    ) -> [SearchMatch] {
+        let n = bytes.count, m = lowerNeedle.count
+        guard m > 0, m <= n, let base = bytes.baseAddress else { return [] }
+        let firstLower = lowerNeedle[0]
+        let firstIsAlpha = firstLower >= 0x61 && firstLower <= 0x7A
+        let wholeWord = query.options.wholeWord
+        let limit = n - m
+        var cursor = 0
+        var line = 1, lineStart = 0, scanned = 0
+        var cachedLineStart = -1, cachedPreview = ""
+        var found: [SearchMatch] = []
+
+        lowerNeedle.withUnsafeBufferPointer { needleBuf in
+            let needleBase = needleBuf.baseAddress!
+            while cursor <= limit {
+                let pos: Int
+                if firstIsAlpha {
+                    var p = cursor
+                    while p <= limit && (base[p] | 0x20) != firstLower { p += 1 }
+                    if p > limit { break }
+                    pos = p
+                } else {
+                    guard let hit = memchr(base + cursor, Int32(firstLower), limit - cursor + 1) else { break }
+                    pos = UnsafeRawPointer(hit) - UnsafeRawPointer(base)
+                }
+                var matched = true
+                var k = 1
+                while k < m {
+                    if asciiLower(base[pos + k]) != needleBase[k] {
+                        matched = false
+                        break
+                    }
+                    k += 1
+                }
+                if matched {
+                    let end = pos + m
+                    if !wholeWord || matchesWholeWordASCII(bytes, start: pos, end: end,
+                                                           startsWord: query.asciiStartsWord,
+                                                           endsWord: query.asciiEndsWord) {
+                        advanceASCIILines(base: base, from: &scanned, to: pos, line: &line, lineStart: &lineStart)
+                        let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStart,
+                                                       cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
+                        found.append(SearchMatch(
+                            line: line,
+                            column: pos - lineStart,
+                            range: pos..<end,
+                            preview: preview
+                        ))
+                    }
+                    cursor = end
+                } else {
+                    cursor = pos + 1
+                }
+            }
+        }
+        return found
+    }
+
+    @inline(__always)
+    private static func advanceASCIILines(
+        base: UnsafePointer<UInt8>,
+        from scanned: inout Int,
+        to target: Int,
+        line: inout Int,
+        lineStart: inout Int
+    ) {
+        while scanned < target {
+            guard let nl = memchr(base + scanned, 0x0A, target - scanned) else {
+                scanned = target
+                return
+            }
+            let next = (UnsafeRawPointer(nl) - UnsafeRawPointer(base)) + 1
+            line += 1
+            lineStart = next
+            scanned = next
+        }
+    }
+
+    @inline(__always)
+    private static func asciiLinePreview(
+        bytes: UnsafeBufferPointer<UInt8>,
+        base: UnsafePointer<UInt8>,
+        lineStart: Int,
+        cachedLineStart: inout Int,
+        cachedPreview: inout String
+    ) -> String {
+        if lineStart == cachedLineStart { return cachedPreview }
+        let lineEnd: Int
+        if lineStart < bytes.count, let nl = memchr(base + lineStart, 0x0A, bytes.count - lineStart) {
+            lineEnd = UnsafeRawPointer(nl) - UnsafeRawPointer(base)
+        } else {
+            lineEnd = bytes.count
+        }
+        var trimmedEnd = lineEnd
+        while trimmedEnd > lineStart && base[trimmedEnd - 1] == 0x0D {
+            trimmedEnd -= 1
+        }
+        let preview = String(decoding: bytes[lineStart..<trimmedEnd], as: UTF8.self)
+        cachedLineStart = lineStart
+        cachedPreview = preview
+        return preview
+    }
+
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 0x41 && b <= 0x5A) ? (b | 0x20) : b
+    }
+
+    @inline(__always)
+    private static func isASCIIWord(_ b: UInt8) -> Bool {
+        (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39) || b == 0x5F
+    }
+
+    @inline(__always)
+    private static func matchesWholeWordASCII(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        startsWord: Bool,
+        endsWord: Bool
+    ) -> Bool {
+        if startsWord, start > 0, isASCIIWord(bytes[start - 1]) { return false }
+        if endsWord, end < bytes.count, isASCIIWord(bytes[end]) { return false }
+        return true
+    }
+
+    private static func matchesWholeWordUTF8(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        start: Int,
+        end: Int,
+        startsWord: Bool,
+        endsWord: Bool
+    ) -> Bool {
+        if startsWord, start > 0 {
+            let prev = bytes[start - 1]
+            if prev < 0x80 {
+                if isASCIIWord(prev) { return false }
+            } else if let s = utf8ScalarBefore(start, in: bytes), isWord(s) {
+                return false
+            }
+        }
+        if endsWord, end < bytes.count {
+            let next = bytes[end]
+            if next < 0x80 {
+                if isASCIIWord(next) { return false }
+            } else if let s = utf8ScalarAfter(end, in: bytes), isWord(s) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func utf8ScalarBefore(_ offset: Int, in bytes: UnsafeBufferPointer<UInt8>) -> Unicode.Scalar? {
+        var start = offset - 1
+        while start > 0 && (bytes[start] & 0xC0) == 0x80 { start -= 1 }
+        return String(decoding: bytes[start..<offset], as: UTF8.self).unicodeScalars.first
+    }
+
+    private static func utf8ScalarAfter(_ offset: Int, in bytes: UnsafeBufferPointer<UInt8>) -> Unicode.Scalar? {
+        let first = bytes[offset]
+        let len: Int
+        if first >= 0xF0 { len = 4 }
+        else if first >= 0xE0 { len = 3 }
+        else if first >= 0xC0 { len = 2 }
+        else { return nil }
+        return String(decoding: bytes[offset..<min(offset + len, bytes.count)], as: UTF8.self).unicodeScalars.first
+    }
+
     /// Zero-length matches are dropped: they have nothing to show or replace.
     /// Whole word only checks an edge whose own character is a word character,
     /// so `\section` still matches after a space.
-    private static func reportable(_ regex: NSRegularExpression, _ ns: NSString, wholeWord: Bool) -> [NSTextCheckingResult] {
-        regex.matches(in: ns as String, range: NSRange(location: 0, length: ns.length)).filter { result in
+    private static func reportable(_ regex: NSRegularExpression, _ text: String, _ ns: NSString, wholeWord: Bool) -> [NSTextCheckingResult] {
+        regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).filter { result in
             let range = result.range
             guard range.length > 0 else { return false }
             guard wholeWord else { return true }

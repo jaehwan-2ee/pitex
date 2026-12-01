@@ -108,4 +108,64 @@ final class SyncTeXIndexTests: XCTestCase {
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("main.pdf")
         XCTAssertNil(SyncTeXIndex(outputURL: pdf))
     }
+
+    func testGzipDecompressMatchesGzipCLIAndFailsClosed() throws {
+        var repository = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { repository.deleteLastPathComponent() }
+        let gz = repository.appendingPathComponent("Fixtures/synctex/corpus/math-tables/main.synctex.gz")
+
+        // Parity with `gzip -dc` on a real corpus fixture.
+        let cli = Process()
+        cli.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        cli.arguments = ["gzip", "-dc", gz.path]
+        let pipe = Pipe()
+        cli.standardOutput = pipe
+        try cli.run()
+        let expected = pipe.fileHandleForReading.readDataToEndOfFile()
+        cli.waitUntilExit()
+        XCTAssertEqual(cli.terminationStatus, 0)
+
+        let full = try SyncTeXGzip.decompress(at: gz)
+        XCTAssertEqual(full, expected)
+
+        let prefix = try SyncTeXGzip.decompress(at: gz, maxBytes: 128)
+        XCTAssertEqual(prefix, expected.prefix(128))
+        XCTAssertEqual(try SyncTeXGzip.decompress(at: gz, maxBytes: 0), Data())
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("synctex-gzip-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Plain (non-gzip) file must be rejected, not passed through transparently.
+        let plain = tempDir.appendingPathComponent("fake.synctex.gz")
+        try Data("SyncTeX Version:1\nInput:1:main.tex\n".utf8).write(to: plain)
+        XCTAssertThrowsError(try SyncTeXGzip.decompress(at: plain)) { error in
+            XCTAssertEqual(error as? SyncTeXGzip.Failure, .notGzip)
+        }
+
+        // Truncated gzip file must fail closed on full decompression.
+        let rawGz = try Data(contentsOf: gz)
+        let truncated = tempDir.appendingPathComponent("truncated.synctex.gz")
+        try rawGz.prefix(max(12, rawGz.count / 2)).write(to: truncated)
+        XCTAssertThrowsError(try SyncTeXGzip.decompress(at: truncated)) { error in
+            XCTAssertEqual(error as? SyncTeXGzip.Failure, .corruptStream)
+        }
+
+        // Corrupt gzip payload bytes must fail closed.
+        var corrupted = rawGz
+        if corrupted.count > 20 {
+            corrupted[16] ^= 0xFF
+            corrupted[17] ^= 0xFF
+        }
+        let corruptURL = tempDir.appendingPathComponent("corrupt.synctex.gz")
+        try corrupted.write(to: corruptURL)
+        XCTAssertThrowsError(try SyncTeXGzip.decompress(at: corruptURL)) { error in
+            XCTAssertEqual(error as? SyncTeXGzip.Failure, .corruptStream)
+        }
+
+        // Missing file fails cleanly.
+        XCTAssertThrowsError(try SyncTeXGzip.decompress(at: tempDir.appendingPathComponent("missing.gz"))) { error in
+            XCTAssertEqual(error as? SyncTeXGzip.Failure, .openFailed)
+        }
+    }
 }

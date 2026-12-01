@@ -3141,18 +3141,6 @@ final class WorkspaceModel: ObservableObject {
         projectSearchFocusRequest += 1
     }
 
-    /// The text project search and Replace all read for an open document:
-    /// the live text view for the active one, otherwise the session text
-    /// while it holds unsaved edits (`nil` reads the disk).
-    private func liveText(_ url: URL) async -> String? {
-        if isActiveDocument(url), let textView = environment?.editor.textView { return textView.string }
-        guard let root = projectURL,
-              let relative = try? Self.relativePath(for: url, root: root),
-              let session = registeredSessions.first(where: { $0.path == relative }) else { return nil }
-        let snapshot = await session.snapshot()
-        return snapshot.saveState == .clean ? nil : snapshot.text
-    }
-
     /// Same file as the active editor, however the path is spelled.
     private func isActiveDocument(_ url: URL) -> Bool {
         activeDocumentURL?.resolvingSymlinksInPath() == url.resolvingSymlinksInPath()
@@ -3161,25 +3149,98 @@ final class WorkspaceModel: ObservableObject {
     /// Searches every source file off the main actor; open documents
     /// contribute their live text.
     private func scanProject(_ options: SearchOptions) async -> Result<[ProjectSearchFile], Error> {
-        var inputs: [(URL, String?)] = []
-        for url in projectFiles where Self.isSourceFile(url) {
-            inputs.append((url, await liveText(url)))
-        }
-        return await Task.detached(priority: .userInitiated) { () -> Result<[ProjectSearchFile], Error> in
-            Result {
-                try inputs.compactMap { url, text in
-                    guard let text = text ?? (try? WorkspaceModel.readExactUTF8(url)) else { return nil }
-                    let matches = try ProjectSearch.search(text, options: options)
-                    return matches.isEmpty ? nil : ProjectSearchFile(url: url, matches: matches)
-                }
+        var dirtyByRelative: [String: String] = [:]
+        for session in registeredSessions {
+            if Task.isCancelled { return .success([]) }
+            let snapshot = await session.snapshot()
+            if snapshot.saveState != .clean {
+                dirtyByRelative[session.path.rawValue] = snapshot.text
             }
-        }.value
+        }
+        let sourceFiles = projectFiles.filter(Self.isSourceFile)
+        let root = projectURL
+        let activeURL = activeDocumentURL
+        let activeText = environment?.editor.textView.string
+        let overrides = dirtyByRelative
+        if Task.isCancelled { return .success([]) }
+        let task = Task.detached(priority: .userInitiated) { () -> Result<[ProjectSearchFile], Error> in
+            let compiled: ProjectSearch.CompiledQuery
+            do {
+                guard let q = try ProjectSearch.compile(options) else { return .success([]) }
+                compiled = q
+            } catch {
+                return .failure(error)
+            }
+            let activeStandardized = activeURL?.standardizedFileURL
+            let activeResolved = activeURL?.resolvingSymlinksInPath().standardizedFileURL
+            let activeIdentity: (dev: dev_t, ino: ino_t)? = activeURL.flatMap { url in
+                var st = stat()
+                return stat(url.path, &st) == 0 ? (st.st_dev, st.st_ino) : nil
+            }
+            @Sendable func isActive(_ url: URL) -> Bool {
+                let standardized = url.standardizedFileURL
+                if standardized == activeStandardized || standardized == activeResolved { return true }
+                guard let activeIdentity else { return false }
+                var st = stat()
+                return stat(url.path, &st) == 0 && st.st_dev == activeIdentity.dev && st.st_ino == activeIdentity.ino
+            }
+            @Sendable func searchSlice(_ slice: ArraySlice<URL>) -> [ProjectSearchFile] {
+                var results: [ProjectSearchFile] = []
+                for url in slice {
+                    if Task.isCancelled { return results }
+                    let text: String?
+                    if let activeText, isActive(url) {
+                        text = activeText
+                    } else if let root, let relative = try? WorkspaceModel.relativePath(for: url, root: root),
+                              let dirty = overrides[relative.rawValue] {
+                        text = dirty
+                    } else {
+                        text = try? WorkspaceModel.readExactUTF8(url)
+                    }
+                    guard let text else { continue }
+                    let matches = ProjectSearch.search(text, query: compiled)
+                    if !matches.isEmpty {
+                        results.append(ProjectSearchFile(url: url, matches: matches))
+                    }
+                }
+                return results
+            }
+            guard sourceFiles.count >= 16 else {
+                return .success(searchSlice(sourceFiles[...]))
+            }
+            let workers = min(max(ProcessInfo.processInfo.activeProcessorCount, 1), min(8, sourceFiles.count))
+            let chunkSize = (sourceFiles.count + workers - 1) / workers
+            let ordered = await withTaskGroup(of: (Int, [ProjectSearchFile]).self) { group in
+                for chunkIndex in 0..<workers {
+                    let start = chunkIndex * chunkSize
+                    guard start < sourceFiles.count else { break }
+                    let end = min(start + chunkSize, sourceFiles.count)
+                    let slice = sourceFiles[start..<end]
+                    group.addTask {
+                        (chunkIndex, searchSlice(slice))
+                    }
+                }
+                var buckets = Array(repeating: [ProjectSearchFile](), count: workers)
+                for await (index, found) in group {
+                    buckets[index] = found
+                }
+                return buckets.flatMap { $0 }
+            }
+            return .success(ordered)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func applyProjectSearch(_ options: SearchOptions, _ result: Result<[ProjectSearchFile], Error>) {
-        projectSearchOptions = options
-        projectSearchResults = (try? result.get()) ?? []
-        projectSearchInvalid = (try? result.get()) == nil
+        let matches = (try? result.get()) ?? []
+        let invalid = (try? result.get()) == nil
+        if projectSearchOptions != options { projectSearchOptions = options }
+        if projectSearchResults != matches { projectSearchResults = matches }
+        if projectSearchInvalid != invalid { projectSearchInvalid = invalid }
     }
 
     /// A search with the options already shown keeps a pending preview, so
@@ -3196,7 +3257,7 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let result = await scanProject(options)
-        guard projectSearchRequest == options else { return }
+        guard !Task.isCancelled, projectSearchRequest == options else { return }
         applyProjectSearch(options, result)
     }
 
@@ -3208,7 +3269,7 @@ final class WorkspaceModel: ObservableObject {
         projectReplacePreview = nil
         guard !options.query.isEmpty else { return }
         let result = await scanProject(options)
-        guard projectSearchRequest == options else { return }
+        guard !Task.isCancelled, projectSearchRequest == options else { return }
         applyProjectSearch(options, result)
         guard !projectSearchResults.isEmpty else { return }
         var skipped: Set<URL> = []
