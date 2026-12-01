@@ -1,5 +1,7 @@
 #[path = "shared/lsr_cache.rs"]
 pub mod lsr_cache;
+#[path = "shared/lazy_font_map.rs"]
+pub mod lazy_font_map;
 
 use std::ffi::OsStr;
 use std::io;

@@ -428,7 +428,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "src/lib.rs",
-   "sha256": "8957ea3c11f85e709f50414b83a2066e08e63bef58932cc5700e51d43ba357d6"
+   "sha256": "9e59583e34b919f179f15e2d1ad6f7c8703b4e2f51ccd8f3fcc4680452feb5b6"
   },
   {
    "license_in_file": "MIT",
@@ -450,7 +450,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/linux/driver/fonts.rs",
-   "sha256": "368dcf490c9896f25c9b03fed8916ac27b46b1d9a0c6a0a82765d458eefbc719",
+   "sha256": "a1575b00b560fc8f8eaabe4f166724eb750ecb951c3781af551f8c94d2843200",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/fonts.c",
@@ -1059,7 +1059,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/fonts.rs",
-   "sha256": "31e3aa249d3e3caa45e7b43c8484f364568cc88cc3e0d10a8d860fd239d90b44",
+   "sha256": "937544014af316aa53461fe86047ff37996c7d41daa855224ba97b328ad2cfe8",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/fonts.c",
@@ -1784,7 +1784,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/font_map_tests.rs",
-   "sha256": "9dd42a420edd144885cbf3aae15c46f95150b004107a3ae6e69f8d2d347f8462"
+   "sha256": "ec0572e2df4157a32e61d96aa8b799271f64cc54a5cc3a1523ac8d23d0a4aca4"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
@@ -1818,6 +1818,12 @@
    "upstream_license": "MIT/X11 (SIL International)",
    "upstream_path": "src/engine/layout/xetex-XeTeXFontMgr_FC.cpp",
    "upstream_sha256": "bffffa93891c0f81fe5760de09e4a8fb224dddba42bf84137ef276108bc94cd9"
+  },
+  {
+   "license_in_file": "AGPL-3.0-or-later (Pitex)",
+   "origin": "pitex",
+   "path": "src/shared/lazy_font_map.rs",
+   "sha256": "d6688a7eb08c6045f9996ba6027b2f2f461b53c727b3f314128b261082a53c89"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
