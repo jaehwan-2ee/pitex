@@ -3519,7 +3519,7 @@ final class WorkspaceModel: ObservableObject {
         let rootListing = RootListingFailure(scanRoot)
         guard let enumerator = FileManager.default.enumerator(
             at: scanRoot,
-            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants],
             errorHandler: { failedURL, _ in
                 rootListing.note(failedURL)
@@ -3536,7 +3536,7 @@ final class WorkspaceModel: ObservableObject {
         var sources = 0
         var figures = 0
         var limited = false
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
         while let url = enumerator.nextObject() as? URL {
             if rootListing.failed {
                 throw PlatformPortError.accessDenied(scanRoot)
@@ -3559,7 +3559,7 @@ final class WorkspaceModel: ObservableObject {
                 continue
             }
             if values?.isDirectory == true {
-                if Self.prunedDirectoryNames.contains(url.lastPathComponent.lowercased()) {
+                if values?.isPackage == true || Self.prunedDirectoryNames.contains(url.lastPathComponent.lowercased()) {
                     enumerator.skipDescendants()
                     continue
                 }

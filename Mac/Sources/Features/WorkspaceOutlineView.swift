@@ -32,9 +32,9 @@ struct WorkspaceOutlineView: NSViewRepresentable {
         let outline = WorkspaceNativeOutlineView()
         outline.coordinator = context.coordinator
         outline.headerView = nil
-        outline.style = .sourceList
+        outline.style = .plain
         outline.rowSizeStyle = .custom
-        outline.rowHeight = 22
+        outline.rowHeight = 20
         outline.intercellSpacing = NSSize(width: 0, height: 1)
         outline.indentationPerLevel = 14
         outline.allowsMultipleSelection = true
@@ -272,7 +272,7 @@ struct WorkspaceOutlineView: NSViewRepresentable {
 
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
             guard let box = item as? OutlineNodeBox else { return false }
-            return box.node.isDirectory
+            return box.node.isDirectory && !box.children.isEmpty
         }
 
         // MARK: - NSOutlineViewDelegate (Cell rendering)
@@ -800,7 +800,7 @@ private final class WorkspaceRowCellView: NSTableCellView {
         addSubview(iconView)
 
         nameField.translatesAutoresizingMaskIntoConstraints = false
-        nameField.font = NSFont.systemFont(ofSize: 13)
+        nameField.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         nameField.lineBreakMode = .byTruncatingMiddle
         nameField.isEditable = false
         nameField.isSelectable = false
