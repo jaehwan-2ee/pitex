@@ -1,0 +1,480 @@
+// Original Pitex ls-R hash-table cache: persists the parsed TeX Live file
+// index under PITEX_PREVIEW_CACHE and maps it read-only across helper and
+// engine processes so warm-cache sessions skip kpsewhich and ls-R parsing.
+// Copyright (c) 2026 Pitex contributors. SPDX-License-Identifier: AGPL-3.0-or-later
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::OsStr;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const CACHE_FILENAME: &str = "lsr-index-v1.bin";
+    const MAGIC: [u8; 8] = *b"PITXLSR1";
+    const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+    const MAX_POW: u32 = 26;
+    const CELL_BYTES: usize = 16;
+    const HEADER_BYTES: usize = 8 + 8 + 4 + 4 + 8 + 8 + 8 + 8 + (8 * 5 + 4 + 4);
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    pub struct MappedLsrCache {
+        base: *mut libc::c_void,
+        map_len: usize,
+        pub pow: i32,
+        pub count: i32,
+        pub cells_ptr: *const u8,
+        pub entries_ptr: *const u8,
+        pub entries_len: i32,
+        pub lsr_env: Vec<u8>,
+    }
+
+    impl Drop for MappedLsrCache {
+        fn drop(&mut self) {
+            if !self.base.is_null() && self.map_len > 0 {
+                unsafe {
+                    libc::munmap(self.base, self.map_len);
+                }
+            }
+        }
+    }
+
+    fn arch_tag() -> u64 {
+        (std::mem::size_of::<usize>() as u64)
+            | ((std::mem::size_of::<libc::c_ulong>() as u64) << 8)
+            | ((cfg!(target_endian = "little") as u64) << 16)
+    }
+
+    fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+
+    fn is_tex_env_key(key: &[u8]) -> bool {
+        key == b"PATH"
+            || key == b"HOME"
+            || key == b"WEB2C"
+            || key == b"VARTEXFONTS"
+            || key == b"OSFONTDIR"
+            || key.starts_with(b"TEX")
+            || key.starts_with(b"KPSE")
+            || key.starts_with(b"SELFAUTO")
+    }
+
+    fn current_env_hash() -> u64 {
+        let mut vars: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+            .filter_map(|(k, v)| {
+                let kb = k.as_bytes();
+                is_tex_env_key(kb).then(|| (kb.to_vec(), v.as_bytes().to_vec()))
+            })
+            .collect();
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut hash = 0xcbf29ce484222325u64;
+        for (k, v) in vars {
+            hash = fnv1a_update(hash, &k);
+            hash = fnv1a_update(hash, b"=");
+            hash = fnv1a_update(hash, &v);
+            hash = fnv1a_update(hash, &[0]);
+        }
+        hash
+    }
+
+    fn resolve_kpsewhich() -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("kpsewhich");
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if meta.is_file() && (meta.mode() & 0o111 != 0) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct FileStamp {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
+    }
+
+    fn stamp_of(path: &Path) -> Option<FileStamp> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+
+    fn read_u32(buf: &[u8], off: &mut usize) -> Option<u32> {
+        let bytes: [u8; 4] = buf.get(*off..*off + 4)?.try_into().ok()?;
+        *off += 4;
+        Some(u32::from_le_bytes(bytes))
+    }
+
+    fn read_u64(buf: &[u8], off: &mut usize) -> Option<u64> {
+        let bytes: [u8; 8] = buf.get(*off..*off + 8)?.try_into().ok()?;
+        *off += 8;
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    fn read_i64(buf: &[u8], off: &mut usize) -> Option<i64> {
+        let bytes: [u8; 8] = buf.get(*off..*off + 8)?.try_into().ok()?;
+        *off += 8;
+        Some(i64::from_le_bytes(bytes))
+    }
+
+    fn read_stamp(buf: &[u8], off: &mut usize) -> Option<FileStamp> {
+        Some(FileStamp {
+            dev: read_u64(buf, off)?,
+            ino: read_u64(buf, off)?,
+            size: read_u64(buf, off)?,
+            mtime_sec: read_i64(buf, off)?,
+            mtime_nsec: read_i64(buf, off)?,
+        })
+    }
+
+    fn write_stamp(out: &mut Vec<u8>, s: FileStamp) {
+        out.extend_from_slice(&s.dev.to_le_bytes());
+        out.extend_from_slice(&s.ino.to_le_bytes());
+        out.extend_from_slice(&s.size.to_le_bytes());
+        out.extend_from_slice(&s.mtime_sec.to_le_bytes());
+        out.extend_from_slice(&s.mtime_nsec.to_le_bytes());
+    }
+
+    fn align16(v: usize) -> usize {
+        (v + 15) & !15
+    }
+
+    /// Maps `<cache_dir>/lsr-index-v1.bin` read-only if it is intact and every
+    /// recorded input (`kpsewhich`, environment, and all `ls-R` files) matches.
+    pub fn try_load(cache_dir: &Path, expected_lsr_env: Option<&[u8]>) -> Option<MappedLsrCache> {
+        let path = cache_dir.join(CACHE_FILENAME);
+        let file = fs::File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let file_len = usize::try_from(meta.len()).ok()?;
+        if file_len < HEADER_BYTES || file_len > MAX_CACHE_BYTES {
+            return None;
+        }
+        let base = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        drop(file);
+        if base == libc::MAP_FAILED || base.is_null() {
+            return None;
+        }
+        let mut mapped = MappedLsrCache {
+            base,
+            map_len: file_len,
+            pow: 0,
+            count: 0,
+            cells_ptr: ptr::null(),
+            entries_ptr: ptr::null(),
+            entries_len: 0,
+            lsr_env: Vec::new(),
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, file_len) };
+        if bytes.get(0..8)? != MAGIC {
+            return None;
+        }
+        let mut off = 8usize;
+        if read_u64(bytes, &mut off)? != arch_tag() {
+            return None;
+        }
+        let pow = read_u32(bytes, &mut off)?;
+        let count = read_u32(bytes, &mut off)?;
+        let entries_len = usize::try_from(read_u64(bytes, &mut off)?).ok()?;
+        let cells_offset = usize::try_from(read_u64(bytes, &mut off)?).ok()?;
+        let entries_offset = usize::try_from(read_u64(bytes, &mut off)?).ok()?;
+        let env_hash = read_u64(bytes, &mut off)?;
+        let kpse_stamp = read_stamp(bytes, &mut off)?;
+        let kpse_path_len = read_u32(bytes, &mut off)? as usize;
+        let lsr_count = read_u32(bytes, &mut off)? as usize;
+
+        if pow < 1 || pow > MAX_POW || entries_len == 0 || entries_len > i32::MAX as usize {
+            return None;
+        }
+        if lsr_count == 0 || lsr_count > 1024 {
+            return None;
+        }
+        let cells_bytes = (1usize << pow).checked_mul(CELL_BYTES)?;
+        if cells_offset % 16 != 0
+            || entries_offset % 16 != 0
+            || cells_offset.checked_add(cells_bytes)? > entries_offset
+            || entries_offset.checked_add(entries_len)? > file_len
+        {
+            return None;
+        }
+        let kpse_path_bytes = bytes.get(off..off.checked_add(kpse_path_len)?)?;
+        off += kpse_path_len;
+
+        let expected_list: Option<Vec<&[u8]>> = expected_lsr_env.map(|raw| {
+            raw.split(|&b| b == b'\n')
+                .filter(|s| !s.is_empty())
+                .collect()
+        });
+        if expected_list.is_none() {
+            if env_hash != current_env_hash() {
+                return None;
+            }
+            let kpse = resolve_kpsewhich()?;
+            if kpse.as_os_str().as_bytes() != kpse_path_bytes {
+                return None;
+            }
+            if stamp_of(&kpse)? != kpse_stamp {
+                return None;
+            }
+        } else if expected_list.as_ref().is_some_and(|list| list.len() != lsr_count) {
+            return None;
+        }
+
+        let mut lsr_env = Vec::new();
+        for idx in 0..lsr_count {
+            let stamp = read_stamp(bytes, &mut off)?;
+            let plen = read_u32(bytes, &mut off)? as usize;
+            let pbytes = bytes.get(off..off.checked_add(plen)?)?;
+            off += plen;
+            if let Some(ref expected) = expected_list {
+                if expected[idx] != pbytes {
+                    return None;
+                }
+            }
+            let p = Path::new(OsStr::from_bytes(pbytes));
+            if stamp_of(p)? != stamp {
+                return None;
+            }
+            lsr_env.extend_from_slice(pbytes);
+            lsr_env.push(b'\n');
+        }
+        if off > cells_offset {
+            return None;
+        }
+        let entries_slice = bytes.get(entries_offset..entries_offset + entries_len)?;
+        if entries_slice[0] != 0 || entries_slice[entries_len - 1] != 0 {
+            return None;
+        }
+        mapped.pow = pow as i32;
+        mapped.count = i32::try_from(count).ok()?;
+        mapped.cells_ptr = unsafe { (base as *const u8).add(cells_offset) };
+        mapped.entries_ptr = unsafe { (base as *const u8).add(entries_offset) };
+        mapped.entries_len = entries_len as i32;
+        mapped.lsr_env = lsr_env;
+        Some(mapped)
+    }
+
+    /// Atomically writes the parsed `ls-R` hash table to `<cache_dir>/lsr-index-v1.bin`.
+    pub fn save(
+        cache_dir: &Path,
+        lsr_paths: &[Vec<u8>],
+        pow: i32,
+        count: i32,
+        cells: &[u8],
+        entries: &[u8],
+    ) -> bool {
+        if lsr_paths.is_empty() || lsr_paths.len() > 1024 {
+            return false;
+        }
+        let Ok(pow_u32) = u32::try_from(pow) else {
+            return false;
+        };
+        let Ok(count_u32) = u32::try_from(count) else {
+            return false;
+        };
+        if pow_u32 < 1 || pow_u32 > MAX_POW {
+            return false;
+        }
+        if cells.len() != (1usize << pow_u32) * CELL_BYTES {
+            return false;
+        }
+        if entries.is_empty() || entries[0] != 0 || entries[entries.len() - 1] != 0 {
+            return false;
+        }
+        let Some(kpse) = resolve_kpsewhich() else {
+            return false;
+        };
+        let Some(kpse_stamp) = stamp_of(&kpse) else {
+            return false;
+        };
+        let kpse_bytes = kpse.as_os_str().as_bytes();
+        let Ok(kpse_path_len) = u32::try_from(kpse_bytes.len()) else {
+            return false;
+        };
+
+        let mut stamped: Vec<(FileStamp, &[u8])> = Vec::with_capacity(lsr_paths.len());
+        for pbytes in lsr_paths {
+            let Some(stamp) = stamp_of(Path::new(OsStr::from_bytes(pbytes))) else {
+                return false;
+            };
+            if u32::try_from(pbytes.len()).is_err() {
+                return false;
+            }
+            stamped.push((stamp, pbytes.as_slice()));
+        }
+
+        let mut meta_buf = Vec::new();
+        meta_buf.extend_from_slice(kpse_bytes);
+        for &(stamp, pbytes) in &stamped {
+            write_stamp(&mut meta_buf, stamp);
+            meta_buf.extend_from_slice(&(pbytes.len() as u32).to_le_bytes());
+            meta_buf.extend_from_slice(pbytes);
+        }
+
+        let cells_offset = align16(HEADER_BYTES + meta_buf.len());
+        let entries_offset = align16(cells_offset + cells.len());
+        let pad1 = cells_offset - (HEADER_BYTES + meta_buf.len());
+        let pad2 = entries_offset - (cells_offset + cells.len());
+
+        let mut header = Vec::with_capacity(HEADER_BYTES);
+        header.extend_from_slice(&MAGIC);
+        header.extend_from_slice(&arch_tag().to_le_bytes());
+        header.extend_from_slice(&pow_u32.to_le_bytes());
+        header.extend_from_slice(&count_u32.to_le_bytes());
+        header.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(cells_offset as u64).to_le_bytes());
+        header.extend_from_slice(&(entries_offset as u64).to_le_bytes());
+        header.extend_from_slice(&current_env_hash().to_le_bytes());
+        write_stamp(&mut header, kpse_stamp);
+        header.extend_from_slice(&kpse_path_len.to_le_bytes());
+        header.extend_from_slice(&(stamped.len() as u32).to_le_bytes());
+        debug_assert_eq!(header.len(), HEADER_BYTES);
+
+        if fs::create_dir_all(cache_dir).is_err() {
+            return false;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = cache_dir.join(format!("lsr-index-v1.{}.{}.tmp", std::process::id(), seq));
+        let zeros = [0u8; 16];
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&header)?;
+            f.write_all(&meta_buf)?;
+            f.write_all(&zeros[..pad1])?;
+            f.write_all(cells)?;
+            f.write_all(&zeros[..pad2])?;
+            f.write_all(entries)?;
+            f.flush()?;
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        if fs::rename(&tmp, cache_dir.join(CACHE_FILENAME)).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "pitex-lsr-cache-{tag}-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn round_trip_mmap_invalidates_on_lsr_change_and_rejects_corruption() {
+            if resolve_kpsewhich().is_none() {
+                return;
+            }
+            let root = temp_dir("rt");
+            let cache = root.join("cache");
+            let lsr = root.join("ls-R");
+            fs::write(&lsr, b"./tex/latex/base:\narticle.cls\n").unwrap();
+
+            let pow = 4i32;
+            let cells = vec![0xABu8; (1usize << pow) * CELL_BYTES];
+            let entries = b"\0/usr/share/texmf/tex/latex/base/article.cls\0".to_vec();
+            let paths = vec![lsr.as_os_str().as_bytes().to_vec()];
+            assert!(save(&cache, &paths, pow, 1, &cells, &entries));
+
+            let mapped = try_load(&cache, None).expect("warm cache hit");
+            assert_eq!(mapped.pow, pow);
+            assert_eq!(mapped.count, 1);
+            assert_eq!(mapped.entries_len, entries.len() as i32);
+            let mapped_cells =
+                unsafe { std::slice::from_raw_parts(mapped.cells_ptr, cells.len()) };
+            let mapped_entries =
+                unsafe { std::slice::from_raw_parts(mapped.entries_ptr, entries.len()) };
+            assert_eq!(mapped_cells, cells.as_slice());
+            assert_eq!(mapped_entries, entries.as_slice());
+            let mut expected_env = lsr.as_os_str().as_bytes().to_vec();
+            expected_env.push(b'\n');
+            assert_eq!(mapped.lsr_env, expected_env);
+            assert!(try_load(&cache, Some(&expected_env)).is_some());
+            assert!(try_load(&cache, Some(b"/other/ls-R\n")).is_none());
+            drop(mapped);
+
+            // Modifying ls-R invalidates the cache.
+            fs::write(&lsr, b"./tex/latex/base:\narticle.cls\nbook.cls\n").unwrap();
+            assert!(try_load(&cache, None).is_none());
+            assert!(try_load(&cache, Some(&expected_env)).is_none());
+
+            // Rebuild, then verify truncation and bad magic are rejected cleanly.
+            assert!(save(&cache, &paths, pow, 1, &cells, &entries));
+            let bin_path = cache.join(CACHE_FILENAME);
+            let good = fs::read(&bin_path).unwrap();
+            let mut bad_magic = good.clone();
+            bad_magic[0] = b'X';
+            fs::write(&bin_path, &bad_magic).unwrap();
+            assert!(try_load(&cache, None).is_none());
+
+            fs::write(&bin_path, &good[..good.len() / 2]).unwrap();
+            assert!(try_load(&cache, None).is_none());
+
+            let mut bad_sentinel = good.clone();
+            *bad_sentinel.last_mut().unwrap() = b'Z';
+            fs::write(&bin_path, &bad_sentinel).unwrap();
+            assert!(try_load(&cache, None).is_none());
+
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{save, try_load, MappedLsrCache};

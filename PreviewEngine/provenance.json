@@ -22,7 +22,7 @@
   },
   {
    "license": "MIT",
-   "reason": "External `tectonic` CLI file provider (process spawn / automatic bundle download) was removed; texlive_provider.c is the only provider. Covered by TeXpresso's root MIT license (Frédéric Bour).",
+   "reason": "External `tectonic` CLI file provider (process spawn / automatic bundle download) was removed; texlive_provider.c is the only provider. Covered by TeXpresso's root MIT license (Fr\u00e9d\u00e9ric Bour).",
    "upstream": "src/common/tectonic_provider.c"
   },
   {
@@ -428,7 +428,7 @@
    "license_in_file": "none-in-file",
    "origin": "pitex",
    "path": "src/lib.rs",
-   "sha256": "48d8a175a1000018b8fa29ae750bdc0934eb2ef95038a2138fc264378bda8390"
+   "sha256": "8957ea3c11f85e709f50414b83a2066e08e63bef58932cc5700e51d43ba357d6"
   },
   {
    "license_in_file": "MIT",
@@ -660,7 +660,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/xetex/common/texlive_provider.rs",
-   "sha256": "4e2959c7a2af6468d6fcfdd0cff5376b6e51c1f617a0a441df99a52a4b75c7b0",
+   "sha256": "ab8f5b04723b850da15766f77594657f08ce9d6f1d54ae7a2c6932a2bef33b9d",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/common/texlive_provider.c",
@@ -1269,7 +1269,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/xetex/common/texlive_provider.rs",
-   "sha256": "b3b2520222b03423c0b2a4763a7dffb490869c83b036d3a2232812680955158b",
+   "sha256": "cf9274115e2ea526658031a6e60d775a4822f9a0a9f3cb4010cff514655cb9f6",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "xetex/common/texlive_provider.c",
@@ -1820,6 +1820,12 @@
    "upstream_sha256": "bffffa93891c0f81fe5760de09e4a8fb224dddba42bf84137ef276108bc94cd9"
   },
   {
+   "license_in_file": "AGPL-3.0-or-later (Pitex)",
+   "origin": "pitex",
+   "path": "src/shared/lsr_cache.rs",
+   "sha256": "54fec5df2e36d06d2551c245c2afde25f05834e9d653f1cdeca308ca5e148827"
+  },
+  {
    "license_in_file": "MIT/X11 (SIL International)",
    "modified": true,
    "origin": "texpresso",
@@ -2366,7 +2372,7 @@
   {
    "library": "FreeType",
    "license": "FTL OR GPL-2.0-or-later",
-   "license_notes": "FTL selected; copyright © The FreeType Project (www.freetype.org). All rights reserved.",
+   "license_notes": "FTL selected; copyright \u00a9 The FreeType Project (www.freetype.org). All rights reserved.",
    "linkage": "shared",
    "source_availability": "Debian/Ubuntu: apt source libfreetype6; macOS bundle: formula + pinned source URL/SHA256 in BUNDLED-VERSIONS.txt",
    "used_by": "both helpers"
@@ -2400,7 +2406,7 @@
   },
   {
    "library": "TeX distribution (TeX Live / MacTeX)",
-   "license_notes": "aggregate data read at run time; per-file licenses (LPPL, GPL variants, OFL, ...) ship inside the distribution itself — not a linked component, no single expression applies",
+   "license_notes": "aggregate data read at run time; per-file licenses (LPPL, GPL variants, OFL, ...) ship inside the distribution itself \u2014 not a linked component, no single expression applies",
    "linkage": "not linked: files read at run time via kpsewhich/ls-R, format generated locally",
    "used_by": "both helpers"
   }
@@ -2449,7 +2455,7 @@
  ],
  "upstream": {
   "commit": "e8df7709077b2f86f6e16e6c86ceefb86de06f8d",
-  "root_license": "MIT (Frédéric Bour); per-file notices retained",
+  "root_license": "MIT (Fr\u00e9d\u00e9ric Bour); per-file notices retained",
   "url": "https://github.com/let-def/texpresso"
  }
 }
