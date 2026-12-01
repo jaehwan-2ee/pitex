@@ -50,15 +50,15 @@ pub(crate) fn start(state: &std::rc::Rc<RefCell<AppState>>) {
 }
 
 /// Snapshot key of the unsaved sessions last written to `RecoveryStore`.
+/// `DocumentText` is `Arc`-backed so unchanged ticks match via pointer equality
+/// without cloning or hashing the buffer.
 pub(crate) type RecoverySignature = (
     PathBuf,
     Option<PathBuf>,
     Vec<(
         String,
-        u64,
-        document_session_core::DocumentSaveState,
+        document_session_core::DocumentText,
         document_session_core::DiskContentHash,
-        usize,
     )>,
 );
 
@@ -69,46 +69,45 @@ impl AppState {
         let Some(store_dir) = self.recovery.as_ref().map(|store| store.dir().to_path_buf()) else {
             return false;
         };
-        // Skip cloning and hashing every dirty buffer on the 5 s idle timer
-        // when neither the store, project root nor any unsaved session changed.
+        let dirty: Vec<document_session_core::DocumentSnapshot> = match &self.model.project_url {
+            Some(_) => self
+                .model
+                .registered_sessions
+                .iter()
+                .map(|session| session.snapshot())
+                .filter(|snap| snap.save_state != document_session_core::DocumentSaveState::Clean)
+                .collect(),
+            None => Vec::new(),
+        };
+        // Skip copying and hashing every dirty buffer on the 5 s idle timer
+        // when neither the store, project root nor any unsaved text changed.
         let signature: RecoverySignature = (
             store_dir,
             self.model.project_url.clone(),
-            match &self.model.project_url {
-                Some(_) => self
-                    .model
-                    .registered_sessions
-                    .iter()
-                    .filter_map(|session| {
-                        let snap = session.snapshot();
-                        (snap.save_state != document_session_core::DocumentSaveState::Clean).then(|| {
-                            (
-                                snap.path.raw_value().to_string(),
-                                snap.revision,
-                                snap.save_state,
-                                snap.disk_baseline_hash,
-                                snap.text.len(),
-                            )
-                        })
-                    })
-                    .collect(),
-                None => Vec::new(),
-            },
+            dirty
+                .iter()
+                .map(|snap| {
+                    (
+                        snap.path.raw_value().to_string(),
+                        snap.text.clone(),
+                        snap.disk_baseline_hash,
+                    )
+                })
+                .collect(),
         );
         if self.recovery_signature.as_ref() == Some(&signature) {
             return true;
         }
         let Some(store) = self.recovery.as_mut() else { return false };
         let buffers: Vec<RecoveredBuffer> = match &self.model.project_url {
-            Some(root) => self
-                .model
-                .registered_sessions
+            Some(root) => dirty
                 .iter()
-                .filter_map(|session| RecoveredBuffer::of(root, &session.snapshot()))
+                .filter_map(|snap| RecoveredBuffer::of(root, snap))
                 .collect(),
             None => Vec::new(),
         };
         if let Err(error) = store.record(&buffers) {
+            self.recovery_signature = None;
             eprintln!("pitex: could not keep a recovery copy: {error}");
             return false;
         }

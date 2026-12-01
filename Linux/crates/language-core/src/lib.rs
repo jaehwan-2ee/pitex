@@ -741,7 +741,8 @@ impl LanguageFileSnapshot {
     }
 
     /// Builds a snapshot's structural tables (outline, includes, references,
-    /// bibliography, diagnostics) without allocating the full token vector.
+    /// bibliography, diagnostics) without allocating the full token vector;
+    /// `tokens` is left empty.
     pub fn parse_structure(
         source_id: &str,
         revision: u64,

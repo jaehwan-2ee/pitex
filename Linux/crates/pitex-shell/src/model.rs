@@ -930,6 +930,22 @@ fn scan_tex_directives(source: &str, need_stripped: bool) -> (bool, String) {
                         missing_math_closers[slot] = true;
                     }
                 }
+            } else if name == "begin" || name == "end" {
+                let mut probe = index;
+                while probe < bytes.len() && (bytes[probe] == b' ' || bytes[probe] == b'\t') {
+                    probe += 1;
+                }
+                if probe < bytes.len() && bytes[probe] == b'{' {
+                    let mut cursor = probe + 1;
+                    while cursor < bytes.len()
+                        && bytes[cursor] != b'}'
+                        && bytes[cursor] != b'\n'
+                        && bytes[cursor] != b'\r'
+                    {
+                        cursor += 1;
+                    }
+                    index = cursor;
+                }
             } else if name == "documentclass" {
                 has_documentclass = true;
                 if !need_stripped {
@@ -1059,7 +1075,11 @@ impl TeXProjectResolver {
             dialect,
         )
         .ok()?;
-        let scan = Self::build_snapshot_scan(&parsed.source);
+        let scan = if dialect == TeXDialect::Latex {
+            Self::build_snapshot_scan(&parsed.source)
+        } else {
+            SnapshotScan::default()
+        };
         self.snapshots.insert(file.clone(), (stamp, parsed, scan));
         self.snapshots.get(&file)
     }
@@ -6778,6 +6798,9 @@ mod build_log_cap {
             "unclosed $ still \\documentclass{book} % tail",
             "unclosed \\( still \\documentclass{book}\n\\subfile{c1}",
             "\\documentclassx{not} \\\\documentclass{also_not} \\documentclass[a4]{report}",
+            "\\begin{foo$bar}\n% \\subfile{commented}\n\\documentclass{article}\n$",
+            "\\begin{foo%bar}\n\\documentclass{article}",
+            "\\begin{\\documentclass}",
         ];
         for source in cases {
             let tokens = language_core::DeterministicTeXLexer::tokenize(source, language_core::TeXDialect::Latex);

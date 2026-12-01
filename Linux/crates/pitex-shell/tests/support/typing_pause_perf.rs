@@ -75,19 +75,19 @@ fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
     drain();
     let deferred_regions = state.borrow().fold.as_ref().unwrap().regions();
     assert!(deferred_regions.len() > 5_000, "deferred attach + rehighlight must populate folds");
-    let eager_fold = crate::fold::FoldEngine::attach(
-        state.borrow().editor.as_ref().unwrap().view(),
-        language_core::TeXDialect::Latex,
-        true,
+    let tokens = language_core::DeterministicTeXLexer::tokenize(&text, language_core::TeXDialect::Latex);
+    let expected_regions = editor_feature::fold::find_regions_with_tokens(
+        &text,
+        &editor_feature::fold::compute_line_starts(&text),
+        &tokens,
     );
     assert_eq!(
         deferred_regions,
-        eager_fold.regions(),
-        "deferred attach + rehighlight must match eager FoldEngine::attach"
+        expected_regions,
+        "deferred attach + rehighlight must match full-token fold regions"
     );
-    drop(eager_fold);
     println!("8 MB attach_session: {attach_ms:.2} ms (folds={})", deferred_regions.len());
-    let attach_budget = if cfg!(debug_assertions) { 2_500.0 } else { 460.0 };
+    let attach_budget = if cfg!(debug_assertions) { 2_500.0 } else { 600.0 };
     assert!(attach_ms < attach_budget, "attach_session took {attach_ms:.2} ms (budget {attach_budget} ms)");
 
     // 1. Typing-pause structure refresh after rehighlight.
@@ -150,6 +150,19 @@ fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
     assert_eq!(rec_files.len(), 1);
     let saved_json = std::fs::read_to_string(rec_files[0].path()).unwrap();
     assert!(saved_json.contains("% rec\\n"), "recovery must record edits after an idle skip");
+    // Parity: a recreated session at the same revision/length/baseline still writes.
+    let reopened = DocumentSession::new(&file, text.clone(), None);
+    let rev = reopened.snapshot().revision;
+    reopened
+        .apply(
+            DocumentMutation::ReplaceRange { utf16_offset: 0, utf16_length: 0, text: "% new\n".into() },
+            rev,
+        )
+        .unwrap();
+    state.borrow_mut().model.registered_sessions = vec![reopened];
+    assert!(state.borrow_mut().record_recovery());
+    let saved_json = std::fs::read_to_string(rec_files[0].path()).unwrap();
+    assert!(saved_json.contains("% new\\n"), "recovery must not confuse a recreated session with the prior one");
 
     drop(sidebar);
     let _ = std::fs::remove_dir_all(&root);

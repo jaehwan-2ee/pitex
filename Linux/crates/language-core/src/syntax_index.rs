@@ -466,8 +466,8 @@ impl SyntaxIndex {
         prose
     }
 
-    /// Words in prose, matching `ProseText::word_count(text)` while summing
-    /// cached per-chunk totals for every chunk away from `\begin`/`\end{document}`.
+    /// Words in prose for `TeXDialect::Latex`, matching `ProseText::word_count(text)`
+    /// while summing cached per-chunk totals for every chunk away from `\begin`/`\end{document}`.
     pub fn word_count(&self, text: &str) -> usize {
         let end = self.first(|chunk| &chunk.document_ends).unwrap_or(usize::MAX);
         let begin = self

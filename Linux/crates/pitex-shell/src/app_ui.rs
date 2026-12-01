@@ -2492,6 +2492,7 @@ impl AppState {
         self.workspace_selection.clear();
         self.workspace_visible_order.clear();
         self.workspace_dir_set.clear();
+        self.recovery_signature = None;
         self.model.close();
         self.refresh_phase();
     }
