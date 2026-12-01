@@ -114,12 +114,192 @@ public enum ProseText {
     }
 
     /// Words in `ranges`: runs split at `~` (a typeset space) that hold a
-    /// letter or digit.
+    /// letter or digit. Streams through `DeterministicTeXLexer.scan` directly
+    /// so counting a multi-megabyte document allocates no `[LanguageToken]`.
     public static func wordCount(_ source: String) -> Int {
-        let bytes = Array(source.utf8)
-        return ranges(tokens: DeterministicTeXLexer.tokenize(source), source: source).reduce(0) { count, range in
-            let text = String(decoding: bytes[range.utf8Offset..<range.endUTF8Offset], as: UTF8.self)
-            return count + text.split(separator: "~").filter { $0.contains { $0.isLetter || $0.isNumber } }.count
+        func run(_ bytes: UnsafeBufferPointer<UInt8>) -> Int {
+            let count = bytes.count
+            func equals(_ start: Int, _ end: Int, _ lit: StaticString) -> Bool {
+                guard end - start == lit.utf8CodeUnitCount else { return false }
+                for i in 0..<lit.utf8CodeUnitCount where bytes[start + i] != lit.utf8Start[i] { return false }
+                return true
+            }
+            func hasPrefix(_ start: Int, _ end: Int, _ lit: StaticString) -> Bool {
+                guard end - start >= lit.utf8CodeUnitCount else { return false }
+                for i in 0..<lit.utf8CodeUnitCount where bytes[start + i] != lit.utf8Start[i] { return false }
+                return true
+            }
+            func hasSuffix(_ start: Int, _ end: Int, _ lit: StaticString) -> Bool {
+                let n = lit.utf8CodeUnitCount
+                guard end - start >= n else { return false }
+                let base = end - n
+                for i in 0..<n where bytes[base + i] != lit.utf8Start[i] { return false }
+                return true
+            }
+            func isVerbatimEnv(_ start: Int, _ end: Int) -> Bool {
+                equals(start, end, "verbatim") || equals(start, end, "verbatim*")
+                    || equals(start, end, "Verbatim") || equals(start, end, "Verbatim*")
+                    || equals(start, end, "lstlisting") || equals(start, end, "minted")
+                    || equals(start, end, "comment")
+            }
+            func skipsArg(_ start: Int, _ end: Int) -> Bool {
+                if hasPrefix(start, end, "cite") || hasSuffix(start, end, "cite")
+                    || hasPrefix(start, end, "bibliography") {
+                    return true
+                }
+                switch end - start {
+                case 3: return equals(start, end, "ref") || equals(start, end, "url")
+                case 4: return equals(start, end, "cref") || equals(start, end, "Cref") || equals(start, end, "href")
+                case 5: return equals(start, end, "label") || equals(start, end, "eqref") || equals(start, end, "input")
+                case 6: return equals(start, end, "vspace") || equals(start, end, "hspace")
+                case 7: return equals(start, end, "autoref") || equals(start, end, "pageref") || equals(start, end, "include")
+                case 10: return equals(start, end, "usepackage")
+                case 11: return equals(start, end, "includeonly")
+                case 13: return equals(start, end, "documentclass")
+                case 15: return equals(start, end, "includegraphics")
+                default: return false
+                }
+            }
+            func countWords(in start: Int, _ end: Int) -> Int {
+                var words = 0
+                var segStart = start
+                var i = start
+                func finishSegment(_ segEnd: Int) {
+                    guard segEnd > segStart else { return }
+                    var hasNonASCII = false
+                    var hasASCIIWord = false
+                    for j in segStart..<segEnd {
+                        let b = bytes[j]
+                        if b >= 0x80 {
+                            hasNonASCII = true
+                            break
+                        }
+                        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                            hasASCIIWord = true
+                        }
+                    }
+                    if !hasNonASCII {
+                        if hasASCIIWord { words += 1 }
+                    } else {
+                        let slice = String(decoding: UnsafeBufferPointer(rebasing: bytes[segStart..<segEnd]), as: UTF8.self)
+                        if slice.contains(where: { $0.isLetter || $0.isNumber }) { words += 1 }
+                    }
+                }
+                while i < end {
+                    if bytes[i] == 0x7E { // '~'
+                        finishSegment(i)
+                        segStart = i + 1
+                    }
+                    i += 1
+                }
+                finishSegment(end)
+                return words
+            }
+
+            enum EnvCmd { case none, begin, end }
+            var total = 0
+            var envCmd = EnvCmd.none
+            var verbatimRange: (start: Int, end: Int)?
+            var pending = Pending.none
+            var group: (open: UInt8, close: UInt8, depth: Int)?
+            var skipUntil = 0
+            var stopped = false
+
+            DeterministicTeXLexer.scan(bytes, dialect: .latex, step: { _ in !stopped }) { lexeme, start, end in
+                guard !stopped, start >= skipUntil else { return }
+                switch lexeme {
+                case .environmentName:
+                    if verbatimRange == nil, envCmd == .begin {
+                        if equals(start, end, "document") {
+                            total = 0
+                        } else if isVerbatimEnv(start, end) {
+                            verbatimRange = (start, end)
+                        } else if end < count, bytes[end] == 125 {
+                            skipUntil = end + 1
+                            pending = .arguments
+                        }
+                    } else if verbatimRange == nil, envCmd == .end, equals(start, end, "document") {
+                        stopped = true
+                    } else if envCmd == .end, let v = verbatimRange,
+                              end - start == v.end - v.start,
+                              (0..<(end - start)).allSatisfy({ bytes[start + $0] == bytes[v.start + $0] }) {
+                        verbatimRange = nil
+                    }
+                    return
+                case .controlSequence:
+                    let nameStart = start + 1
+                    if equals(nameStart, end, "begin") { envCmd = .begin }
+                    else if equals(nameStart, end, "end") { envCmd = .end }
+                    else { envCmd = .none }
+                default:
+                    break
+                }
+                if verbatimRange != nil { return }
+                if let current = group {
+                    switch lexeme {
+                    case .comment:
+                        for j in start..<end where bytes[j] == current.close {
+                            group = nil
+                            break
+                        }
+                    case .whitespace:
+                        var newlines = 0
+                        for j in start..<end where bytes[j] == 10 {
+                            newlines += 1
+                            if newlines > 1 { group = nil; break }
+                        }
+                    default:
+                        break
+                    }
+                }
+                if let current = group {
+                    if lexeme == .leftBrace, bytes[start] == current.open {
+                        group?.depth += 1
+                    } else if lexeme == .rightBrace, bytes[start] == current.close {
+                        group = current.depth == 1 ? nil : (current.open, current.close, current.depth - 1)
+                    }
+                    return
+                }
+                switch lexeme {
+                case .controlSequence where equals(start + 1, end, "verb"):
+                    pending = .none
+                    let at = end < count && bytes[end] == 42 ? end + 1 : end
+                    if at < count {
+                        let delimiter = bytes[at]
+                        var scan = at + 1
+                        while scan < count, bytes[scan] != delimiter { scan += 1 }
+                        skipUntil = scan < count ? scan + 1 : count
+                    }
+                case .controlSequence:
+                    let nameStart = start + 1
+                    if skipsArg(nameStart, end) {
+                        pending = .key
+                    } else if end - nameStart == 1, bytes[nameStart] == 92 {
+                        pending = .options
+                    } else {
+                        pending = .none
+                    }
+                case .leftBrace where (bytes[start] == 91 && pending != .none)
+                    || (bytes[start] == 123 && (pending == .key || pending == .arguments)):
+                    let open = bytes[start]
+                    if open == 123, pending == .key { pending = .none }
+                    group = (open, open == 123 ? 125 : 93, 1)
+                case .whitespace where pending == .key:
+                    break
+                case .text where pending != .none && end - start == 1 && bytes[start] == 42:
+                    break
+                case .text:
+                    pending = .none
+                    total += countWords(in: start, end)
+                default:
+                    pending = .none
+                }
+            }
+            return total
         }
+        if let result = source.utf8.withContiguousStorageIfAvailable(run) {
+            return result
+        }
+        return Array(source.utf8).withUnsafeBufferPointer(run)
     }
 }

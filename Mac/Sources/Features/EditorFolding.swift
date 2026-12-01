@@ -90,6 +90,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             clearHiddenGlyphs(layoutManager: layoutManager)
         }
         hiddenLines = []
+        hasFoldedRegions = false
         layoutState = LayoutState()
         textView?.layoutManager?.delegate = nil
         textView = nil
@@ -178,8 +179,20 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
 
     // MARK: - Folding
 
+    private(set) var hasFoldedRegions = false
+
+    private func regionIndex(atLine line: Int) -> Int? {
+        var lo = 0, hi = regions.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if regions[mid].headerLine < line { lo = mid + 1 } else { hi = mid }
+        }
+        guard lo < regions.count, regions[lo].headerLine == line else { return nil }
+        return lo
+    }
+
     func region(atLine line: Int) -> FoldRegion? {
-        regions.first { $0.headerLine == line }
+        regionIndex(atLine: line).map { regions[$0] }
     }
 
     /// True when `line` is currently collapsed inside a folded region — the
@@ -198,18 +211,26 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         if let storage = textView?.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
             recompute()
         }
-        guard let index = regions.firstIndex(where: { $0.headerLine == line }) else { return }
+        guard let index = regionIndex(atLine: line) else { return }
         regions[index].folded.toggle()
         if regions[index].folded { regions[index].signature = signature(of: regions[index]) }
         applyFolds()
         onChange?()
     }
 
-    /// Unfolds the region whose header line is `line` (chip click).
+    /// Unfolds any folded region whose header line is `line` (chip click).
     func unfold(atLine line: Int) {
-        guard let index = regions.firstIndex(where: { $0.headerLine == line }),
-              regions[index].folded else { return }
-        regions[index].folded = false
+        guard let first = regionIndex(atLine: line) else { return }
+        var changed = false
+        var index = first
+        while index < regions.count, regions[index].headerLine == line {
+            if regions[index].folded {
+                regions[index].folded = false
+                changed = true
+            }
+            index += 1
+        }
+        guard changed else { return }
         applyFolds()
         onChange?()
     }
@@ -221,7 +242,9 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
               let container = textView.textContainer else { return }
         var lines = IndexSet()
         var hiddenCharRanges: [NSRange] = []
+        var anyFolded = false
         for region in regions where region.folded {
+            anyFolded = true
             guard region.headerLine + 1 < lineStarts.count else { continue }
             let first = lineStarts[region.hiddenLineRange.lowerBound]
             let lastLine = min(region.hiddenLineRange.upperBound, lineStarts.count - 1)
@@ -233,6 +256,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
                 lines.insert(line)
             }
         }
+        hasFoldedRegions = anyFolded
         if lines == hiddenLines && lines.isEmpty { return }
         hiddenLines = lines
         layoutState = LayoutState(lineStarts: lineStarts, hiddenLines: lines)
@@ -509,32 +533,40 @@ final class FoldChipOverlayView: NSView {
               let layoutManager = textView.layoutManager,
               let container = textView.textContainer else { return }
         chipRects = []
+        guard engine.hasFoldedRegions else { return }
         let accent = AppearanceSettings.shared.color(for: .foldAccent)
         let inset = textView.textContainerInset
         let text = textView.string as NSString
         let font = textView.font ?? NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let chipText = " ⋯ " as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: max(font.pointSize - 2, 9), weight: .medium),
+            .foregroundColor: accent,
+        ]
+        let chipSize = chipText.size(withAttributes: attrs)
+        let chipHeight = chipSize.height + 4
+        let visibleContainerRect = textView.visibleRect.offsetBy(dx: -inset.width, dy: -inset.height)
+        let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: visibleContainerRect, in: container)
+        let visibleChars = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+        let minVisibleChar = text.length > 0
+            ? text.lineRange(for: NSRange(location: min(visibleChars.location, text.length), length: 0)).location
+            : 0
+        let maxVisibleChar = NSMaxRange(visibleChars)
 
         for region in engine.regions where region.folded {
             let headerStart = engine.lineStart(for: region.headerLine)
             guard headerStart >= 0, headerStart < text.length else { continue }
+            guard headerStart >= minVisibleChar, headerStart <= maxVisibleChar else { continue }
             let headerRange = text.lineRange(for: NSRange(location: headerStart, length: 0))
             let glyphs = layoutManager.glyphRange(forCharacterRange: headerRange, actualCharacterRange: nil)
             guard glyphs.length > 0 else { continue }
             let used = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
             // Chip sits just after the line's last glyph.
             var lastX = used.minX
-            var lastGlyphRect = NSRect.zero
             for glyph in glyphs.location..<NSMaxRange(glyphs) {
                 let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
-                if rect.maxX > lastX { lastX = rect.maxX; lastGlyphRect = rect }
+                if rect.maxX > lastX { lastX = rect.maxX }
             }
-            let chipText = " ⋯ " as NSString
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedSystemFont(ofSize: max(font.pointSize - 2, 9), weight: .medium),
-                .foregroundColor: accent,
-            ]
-            let chipSize = chipText.size(withAttributes: attrs)
-            let chipHeight = chipSize.height + 4
             let originInView = NSPoint(
                 x: lastX + inset.width + 6,
                 y: used.minY + inset.height + (used.height - chipHeight) / 2
