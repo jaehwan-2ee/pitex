@@ -456,9 +456,9 @@ final class WorkspaceModel: ObservableObject {
     @Published internal(set) var buildTargetMessage: String?
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
-    /// document activation doesn't re-read and re-tokenize every project
+    /// document activation doesn't re-read and re-parse every project
     /// .tex file. Stat-keyed (mtime + size); cleared with the workspace.
-    private var resolverDiskCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
+    private var resolverDiskCache: [URL: TeXProjectResolver.DiskEntry] = [:]
     /// Recently opened documents/projects, shown in the tab bar's + menu.
     @Published private(set) var recentDocuments: [URL] = []
     /// Build command shown in the console bar, remembered per project.
@@ -513,9 +513,9 @@ final class WorkspaceModel: ObservableObject {
     /// `buildIssues`, which a build clears.
     @Published private(set) var staticIssues: [BuildIssueRecord] = []
     private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
-    /// Unsaved text of open tabs other than the active one, by canonical
-    /// URL, gathered at each structure refresh for the project index.
-    private var openBufferTexts: [URL: String] = [:]
+    /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
+    private var structureGeneration: UInt64 = 0
+    private var todoGeneration: UInt64 = 0
     /// The last index covered a build root's tree, not the active file alone.
     private var indexedAsProject = false
     /// `\bibitem` keys from the last index.
@@ -962,7 +962,7 @@ final class WorkspaceModel: ObservableObject {
         // file is read; an unreachable device with nothing cached fails here.
         guard await beginRemoteSession(for: selectedURL), documentLoadGeneration == generation else { return }
         do {
-            let (root, files, directories, scanLimited, initialURL, initialText) = try await Task.detached(priority: .userInitiated) {
+            let (root, files, directories, scanLimited, initialURL, initialText, initialDiskCache) = try await Task.detached(priority: .userInitiated) {
                 let values = try selectedURL.resourceValues(forKeys: [.isDirectoryKey])
                 let isDirectory = values.isDirectory == true
                 // Standardize so symlinked roots (/tmp → /private/tmp) canonicalize
@@ -983,7 +983,7 @@ final class WorkspaceModel: ObservableObject {
 
                 // NSOpenPanel grants immediate access. AppShell's broker then owns the durable lease.
                 let initialText = try Self.readExactUTF8(initialURL)
-                return (root, files, scan.directories, scan.limited, initialURL, initialText)
+                return (root, files, scan.directories, scan.limited, initialURL, initialText, resolver.diskCache)
             }.value
             guard documentLoadGeneration == generation else { return }
             let relativePath = try Self.relativePath(for: initialURL, root: root)
@@ -1002,6 +1002,7 @@ final class WorkspaceModel: ObservableObject {
             projectScanLimited = scanLimited
             projectDirectories = directories
             projectFiles = files
+            resolverDiskCache = initialDiskCache
             registeredSessions = [session]
             loadProjectCommands(root: root)
             refreshGit()
@@ -1772,7 +1773,8 @@ final class WorkspaceModel: ObservableObject {
         labelItems = []
         staticIssues = []
         bibtexSnapshotCache = [:]
-        openBufferTexts = [:]
+        structureGeneration &+= 1
+        todoGeneration &+= 1
         bibliographyItems = []
         todoItems = []
         gitStatus = nil
@@ -2430,10 +2432,16 @@ final class WorkspaceModel: ObservableObject {
     /// Rebuilds the Outline / Labels / BibTeX / TODOs sidebar data from the
     /// active document text, the project's .bib files, and its .tex files.
     private func refreshStructure() {
+        structureGeneration &+= 1
+        todoGeneration &+= 1
+        let myStructureGen = structureGeneration
+        let myTodoGen = todoGeneration
+        let myProjectGen = projectGeneration
         let snapshot = documentSnapshot
         let root = projectURL
         let text = snapshot?.text ?? ""
         let markdown = activeDocumentIsMarkdown
+        let activeRevision = snapshot?.revision ?? 0
         // The active .tex document's TODOs parse off-actor with the rest of
         // the structure data; refreshTodos stores them under the revision key.
         let activeTodo = activeDocumentURL.flatMap { url in
@@ -2451,6 +2459,8 @@ final class WorkspaceModel: ObservableObject {
         let indexMain = buildSourceURL()
         let sessions = registeredSessions
         let bibtexCache = bibtexSnapshotCache
+        let existingTodoCache = todoCache
+        let existingLabelCache = projectLabelCache
         Task { @MainActor [weak self] in
             // Dirty non-active buffers feed the language index, which is built
             // off-actor with the disk reads.
@@ -2463,49 +2473,94 @@ final class WorkspaceModel: ObservableObject {
                     buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
                 }
             }
-            let (count, todos, disk) = await Task.detached(priority: .userInitiated) {
-                (markdown ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count
-                    : ProseText.wordCount(text),
-                 activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) },
-                 Self.readProjectDisk(
-                     active: active, activeText: snapshot == nil ? nil : text, bibliographyMain: bibliographyMain,
-                     indexMain: indexMain, buildMain: buildMain, root: root, files: files, diskCache: diskCache,
-                     bufferTexts: buffers, bibtexCache: bibtexCache, cachedBibliographyKey: cachedBibliographyKey
-                 ))
+            let (count, disk) = await Task.detached(priority: .userInitiated) {
+                let wordCount = markdown
+                    ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count
+                    : ProseText.wordCount(text)
+                let activeTodoItems = activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) }
+                let disk = Self.readProjectDisk(
+                    active: active, activeText: snapshot == nil ? nil : text, activeRevision: activeRevision,
+                    activeTodoItems: activeTodoItems, bibliographyMain: bibliographyMain,
+                    indexMain: indexMain, buildMain: buildMain, root: root, files: files, diskCache: diskCache,
+                    bufferTexts: buffers, bibtexCache: bibtexCache, cachedBibliographyKey: cachedBibliographyKey,
+                    todoCache: existingTodoCache, labelCache: existingLabelCache
+                )
+                return (wordCount, disk)
             }.value
-            guard let self, projectURL == root,
+            guard let self,
+                  projectGeneration == myProjectGen,
+                  structureGeneration == myStructureGen,
+                  projectURL == root,
+                  projectFiles == files,
+                  buildSourceURL() == indexMain,
                   documentSnapshot?.documentID == snapshot?.documentID,
                   documentSnapshot?.revision == snapshot?.revision else { return }
-            openBufferTexts = buffers
             bibtexSnapshotCache = disk.bibtexCache
             if wordCount != count { wordCount = count }
-            // Outline, labels and static issues come from the project index
-            // built alongside the bibliography list.
+            // Outline, labels, TODOs, and completion keys all arrive prebuilt
+            // from the detached pass so main-actor application only assigns state.
             refreshBibliography(disk, resolverInputsCurrent: automaticBuildTarget == buildMain && projectFiles == files)
-            refreshTodos(activeItems: todos, mtimes: disk.mtimes)
-            refreshCompletionKeys(text: text, mtimes: disk.mtimes)
+            if todoGeneration == myTodoGen {
+                refreshTodos(precomputed: disk.todos)
+            }
+            refreshCompletionKeys(disk: disk)
         }
     }
 
+    private struct IndexedStructure: Sendable {
+        var isProject: Bool
+        var bibitems: [String]
+        var outline: [DocumentOutlineItem]
+        var labels: [DocumentLabelItem]
+        var issues: [BuildIssueRecord]
+    }
+
+    private struct TodoCacheEntry: Sendable {
+        let key: String
+        let items: [DocumentTodoItem]
+    }
+
+    private struct TodoScanResult: Sendable {
+        var items: [DocumentTodoItem]
+        var cache: [URL: TodoCacheEntry]
+    }
+
+    private struct ProjectLabelCacheEntry: Sendable {
+        let key: Double
+        let labels: Set<String>
+        let vocabulary: CompletionVocabulary
+    }
+
+    private struct ProjectLabelScanResult: Sendable {
+        var scannedLabels: Set<String>
+        var vocabulary: CompletionVocabulary
+        var cache: [URL: ProjectLabelCacheEntry]
+    }
+
     /// What a structure refresh needs from disk. On a 2,000-file project the
-    /// stats alone cost ~30 ms, so it is gathered off the main actor.
+    /// stats, parses, TODO scans, and label scans all run off the main actor.
     private struct ProjectDisk: Sendable {
         var project: DocumentProject
-        var diskCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        var diskCache: [URL: TeXProjectResolver.DiskEntry]
         var bibliographyKey: [String]
         /// nil when `bibliographyKey` matches the cached parse.
         var bibliography: [BibliographyItem]?
         /// Modification time of every project .tex file.
         var mtimes: [URL: Double]
-        var indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?
+        var indexedStructure: IndexedStructure?
         var bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        var todos: TodoScanResult
+        var projectLabels: ProjectLabelScanResult
     }
 
     nonisolated private static func readProjectDisk(
-        active: URL?, activeText: String?, bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
-        files: [URL], diskCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)],
+        active: URL?, activeText: String?, activeRevision: UInt64, activeTodoItems: [DocumentTodoItem]?,
+        bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
+        files: [URL], diskCache: [URL: TeXProjectResolver.DiskEntry],
         bufferTexts: [URL: String], bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)],
-        cachedBibliographyKey: [String]?
+        cachedBibliographyKey: [String]?,
+        todoCache: [URL: TodoCacheEntry],
+        labelCache: [URL: ProjectLabelCacheEntry]
     ) -> ProjectDisk {
         var resolver = TeXProjectResolver()
         resolver.diskCache = diskCache
@@ -2516,13 +2571,24 @@ final class WorkspaceModel: ObservableObject {
         var bibtexCache = bibtexCache
         let indexed = resolver.languageIndex(main: indexMain, active: active, bibliographies: bibFiles,
                                              bibtexCache: &bibtexCache)
+        let indexedStructure = buildIndexedStructure(indexed, projectURL: root)
         let key = bibFiles.map { "\($0.path)#\(modificationTime($0))" }
         let tex = files.filter { $0.pathExtension.lowercased() == "tex" }
+        let mtimes = Dictionary(tex.map { ($0, modificationTime($0)) }, uniquingKeysWith: { first, _ in first })
+        let todos = scanTodos(
+            texFiles: tex, active: active, activeText: activeText, activeRevision: activeRevision,
+            activeItems: activeTodoItems, mtimes: mtimes, root: root,
+            resolver: &resolver, existingCache: todoCache
+        )
+        let labels = scanProjectLabels(
+            texFiles: tex, active: active, activeText: activeText, mtimes: mtimes,
+            resolver: &resolver, existingCache: labelCache
+        )
         return ProjectDisk(
             project: project, diskCache: resolver.diskCache, bibliographyKey: key,
             bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
-            mtimes: Dictionary(tex.map { ($0, modificationTime($0)) }, uniquingKeysWith: { first, _ in first }),
-            indexed: indexed, bibtexCache: bibtexCache
+            mtimes: mtimes, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
+            todos: todos, projectLabels: labels
         )
     }
 
@@ -2531,18 +2597,94 @@ final class WorkspaceModel: ObservableObject {
             .contentModificationDate?.timeIntervalSince1970) ?? 0
     }
 
+    nonisolated private static func scanTodos(
+        texFiles: [URL], active: URL?, activeText: String?, activeRevision: UInt64,
+        activeItems: [DocumentTodoItem]?, mtimes: [URL: Double], root: URL?,
+        resolver: inout TeXProjectResolver, existingCache: [URL: TodoCacheEntry]
+    ) -> TodoScanResult {
+        var cache = existingCache
+        var items: [DocumentTodoItem] = []
+        for file in texFiles {
+            let isActive = file == active
+            let modified = isActive ? 0 : (mtimes[file] ?? modificationTime(file))
+            let key = isActive ? "r\(activeRevision)" : "m\(modified)"
+            if let entry = cache[file], entry.key == key {
+                items.append(contentsOf: entry.items)
+                continue
+            }
+            let name = (try? relativePath(for: file, root: root ?? file.deletingLastPathComponent()).rawValue)
+                ?? file.lastPathComponent
+            let parsed: [DocumentTodoItem]
+            if isActive {
+                parsed = activeItems ?? activeText.map { parseTodos($0, file: name, url: file) } ?? []
+            } else {
+                let canonical = resolver.canonical(file)
+                let cachedSource = resolver.diskCache[canonical].flatMap { $0.mtime == modified ? $0.info.snapshot.source : nil }
+                let text = cachedSource ?? (try? readExactUTF8(file))
+                parsed = text.map { parseTodos($0, file: name, url: file) } ?? []
+            }
+            cache[file] = TodoCacheEntry(key: key, items: parsed)
+            items.append(contentsOf: parsed)
+        }
+        let alive = Set(texFiles)
+        cache = cache.filter { alive.contains($0.key) }
+        return TodoScanResult(items: items, cache: cache)
+    }
+
+    nonisolated private static func scanProjectLabels(
+        texFiles: [URL], active: URL?, activeText: String?, mtimes: [URL: Double],
+        resolver: inout TeXProjectResolver, existingCache: [URL: ProjectLabelCacheEntry]
+    ) -> ProjectLabelScanResult {
+        let activePath = active?.standardizedFileURL.path
+        let files = texFiles.filter { $0.standardizedFileURL.path != activePath }
+        var cache = existingCache
+        var labels = Set<String>()
+        var vocabulary = CompletionVocabulary()
+        for file in files {
+            let modified = mtimes[file] ?? modificationTime(file)
+            if let entry = cache[file], entry.key == modified {
+                labels.formUnion(entry.labels)
+                vocabulary.formUnion(entry.vocabulary)
+                continue
+            }
+            let canonical = resolver.canonical(file)
+            let parsedLabels: Set<String>
+            let sourceText: String?
+            if let entry = resolver.diskCache[canonical], entry.mtime == modified {
+                let cached = entry.info.snapshot
+                parsedLabels = Set(cached.references.filter { $0.kind == .label }.map(\.key))
+                sourceText = cached.source
+            } else if let text = try? readExactUTF8(file) {
+                // The parser's labels, so comments and verbatim stay out.
+                parsedLabels = (try? LanguageFileSnapshot(sourceID: "labels", revision: 0, source: text, includeTokens: false))
+                    .map { Set($0.references.filter { $0.kind == .label }.map(\.key)) } ?? []
+                sourceText = text
+            } else {
+                parsedLabels = []
+                sourceText = nil
+            }
+            let scanned = sourceText.map(CompletionVocabulary.scan) ?? CompletionVocabulary()
+            cache[file] = ProjectLabelCacheEntry(key: modified, labels: parsedLabels, vocabulary: scanned)
+            labels.formUnion(parsedLabels)
+            vocabulary.formUnion(scanned)
+        }
+        if active?.pathExtension.lowercased() == "tex", let activeText {
+            vocabulary.formUnion(CompletionVocabulary.scan(activeText))
+        }
+        let alive = Set(files)
+        cache = cache.filter { alive.contains($0.key) }
+        return ProjectLabelScanResult(scannedLabels: labels, vocabulary: vocabulary, cache: cache)
+    }
+
     /// Completion key sets: labels are the index's (the build root's tree,
     /// unsaved buffers included); with the active file indexed alone, the
     /// lexed labels of every other project .tex (mtime-cached) join them.
     /// Citations are the keys of `bibliographyItems`, which already read an
     /// open .bib from its buffer, plus `\bibitem` keys.
-    private func refreshCompletionKeys(text: String, mtimes: [URL: Double]) {
-        var (scanned, vocabulary) = cachedProjectLabels(mtimes: mtimes)
+    private func refreshCompletionKeys(disk: ProjectDisk) {
+        let (scanned, vocabulary) = cachedProjectLabels(from: disk.projectLabels)
         var labels = Set(labelItems.map(\.name))
         if !indexedAsProject { labels.formUnion(scanned) }
-        if activeDocumentURL?.pathExtension.lowercased() == "tex" {
-            vocabulary.formUnion(CompletionVocabulary.scan(text))
-        }
         if projectLabels != labels { projectLabels = labels }
         projectVocabulary = vocabulary
 
@@ -2551,39 +2693,12 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// mtime-keyed per-file label cache on the same contract as
-    /// `todoCache` — a tab switch re-reads only files whose modification
-    /// date changed instead of re-parsing every project .tex file. The
-    /// active document is excluded: its in-memory buffer is the authority
-    /// for its labels.
-    private var projectLabelCache: [URL: (key: Double, labels: Set<String>, vocabulary: CompletionVocabulary)] = [:]
+    /// `todoCache` — populated off the main actor in `readProjectDisk`.
+    private var projectLabelCache: [URL: ProjectLabelCacheEntry] = [:]
 
-    private func cachedProjectLabels(mtimes: [URL: Double]) -> (Set<String>, CompletionVocabulary) {
-        let activePath = activeDocumentURL?.standardizedFileURL.path
-        let files = projectFiles.filter {
-            $0.pathExtension.lowercased() == "tex"
-                && $0.standardizedFileURL.path != activePath
-        }
-        var labels = Set<String>()
-        var vocabulary = CompletionVocabulary()
-        for file in files {
-            let modified = mtimes[file] ?? Self.modificationTime(file)
-            if let entry = projectLabelCache[file], entry.key == modified {
-                labels.formUnion(entry.labels)
-                vocabulary.formUnion(entry.vocabulary)
-                continue
-            }
-            let text = try? Self.readExactUTF8(file)
-            // The lexer's labels, so comments and verbatim stay out.
-            let parsed = text.flatMap { try? LanguageFileSnapshot(sourceID: "labels", revision: 0, source: $0) }
-                .map { Set($0.references.filter { $0.kind == .label }.map(\.key)) } ?? []
-            let scanned = text.map(CompletionVocabulary.scan) ?? CompletionVocabulary()
-            projectLabelCache[file] = (modified, parsed, scanned)
-            labels.formUnion(parsed)
-            vocabulary.formUnion(scanned)
-        }
-        let alive = Set(files)
-        projectLabelCache = projectLabelCache.filter { alive.contains($0.key) }
-        return (labels, vocabulary)
+    private func cachedProjectLabels(from scanned: ProjectLabelScanResult) -> (Set<String>, CompletionVocabulary) {
+        projectLabelCache = scanned.cache
+        return (scanned.scannedLabels, scanned.vocabulary)
     }
 
     /// The editor's completion source: shared context detection plus the
@@ -2638,26 +2753,28 @@ final class WorkspaceModel: ObservableObject {
         )
     }
 
-    /// Publishes the project index as the outline, the labels list and the
-    /// static issues. Index IDs are canonical paths; rows carry the
+    /// Builds the outline, labels and static issues from the project language
+    /// index off the main actor. Index IDs are canonical paths; rows carry the
     /// project's own URL form so a click activates the file like a tab.
-    private func applyLanguageIndex(_ indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?) {
-        indexedAsProject = indexed?.isProject ?? false
-        indexedBibitems = indexed?.index.references.filter { $0.record.kind == .bibliographyEntry }.map(\.record.key) ?? []
-        guard let indexed, let projectURL else {
-            if !outlineItems.isEmpty { outlineItems = [] }
-            if !labelItems.isEmpty { labelItems = [] }
-            if !staticIssues.isEmpty { staticIssues = [] }
-            return
-        }
+    nonisolated private static func buildIndexedStructure(
+        _ indexed: (index: ProjectLanguageIndex, root: String, isProject: Bool)?,
+        projectURL: URL?
+    ) -> IndexedStructure? {
+        guard let indexed, let projectURL else { return nil }
         let index = indexed.index
+        let bibitems = index.references.filter { $0.record.kind == .bibliographyEntry }.map(\.record.key)
         let rootPrefix = projectURL.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         func relative(_ id: String) -> String? { id.hasPrefix(rootPrefix) ? String(id.dropFirst(rootPrefix.count)) : nil }
         func url(_ id: String) -> URL { relative(id).map { projectURL.appendingPathComponent($0) } ?? URL(fileURLWithPath: id) }
-        // UTF-8 offsets of line starts per indexed file, built once.
+        // UTF-8 offsets of line starts per indexed file, built once off the main actor.
         let lineStarts: [String: [Int]] = index.snapshots.mapValues { snapshot in
             var starts = [0]
-            for (offset, byte) in snapshot.source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
+            func scan(_ buf: UnsafeBufferPointer<UInt8>) {
+                for offset in 0..<buf.count where buf[offset] == 10 { starts.append(offset + 1) }
+            }
+            if snapshot.source.utf8.withContiguousStorageIfAvailable(scan) == nil {
+                for (offset, byte) in snapshot.source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
+            }
             return starts
         }
         // 1-based line and UTF-16 column of a UTF-8 offset in an indexed file.
@@ -2717,9 +2834,27 @@ final class WorkspaceModel: ObservableObject {
                 continue
             }
         }
-        if outlineItems != outline { outlineItems = outline }
-        if labelItems != labels { labelItems = labels }
-        if staticIssues != issues { staticIssues = issues }
+        return IndexedStructure(
+            isProject: indexed.isProject,
+            bibitems: bibitems,
+            outline: outline,
+            labels: labels,
+            issues: issues
+        )
+    }
+
+    private func applyLanguageIndex(_ indexed: IndexedStructure?) {
+        indexedAsProject = indexed?.isProject ?? false
+        indexedBibitems = indexed?.bibitems ?? []
+        guard let indexed else {
+            if !outlineItems.isEmpty { outlineItems = [] }
+            if !labelItems.isEmpty { labelItems = [] }
+            if !staticIssues.isEmpty { staticIssues = [] }
+            return
+        }
+        if outlineItems != indexed.outline { outlineItems = indexed.outline }
+        if labelItems != indexed.labels { labelItems = indexed.labels }
+        if staticIssues != indexed.issues { staticIssues = indexed.issues }
     }
 
     /// Opens `file` (when it is not the active document) and moves the
@@ -2785,7 +2920,7 @@ final class WorkspaceModel: ObservableObject {
             if documentProject != disk.project { documentProject = disk.project }
             resolverDiskCache = disk.diskCache
         }
-        applyLanguageIndex(disk.indexed)
+        applyLanguageIndex(disk.indexedStructure)
         if let items = disk.bibliography { bibliographyCache = (disk.bibliographyKey, items) }
         // A newer refresh already replaced the cache this result was read against.
         guard let cache = bibliographyCache, cache.key == disk.bibliographyKey else { return }
@@ -2805,40 +2940,45 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// The active file's todos parse from the live snapshot (keyed by
-    /// revision) while the rest keep mtime-keyed disk parses, so a typing
-    /// refresh re-reads only the file that changed.
-    private var todoCache: [URL: (key: String, items: [DocumentTodoItem])] = [:]
+    /// revision) while the rest keep mtime-keyed disk parses, populated off
+    /// the main actor by `scanTodos`.
+    private var todoCache: [URL: TodoCacheEntry] = [:]
 
-    private func refreshTodos(activeItems: [DocumentTodoItem]? = nil, mtimes: [URL: Double] = [:]) {
+    private func refreshTodos(precomputed: TodoScanResult) {
+        todoCache = precomputed.cache
+        if todoItems != precomputed.items { todoItems = precomputed.items }
+    }
+
+    private func refreshTodosFromDisk() async {
+        todoGeneration &+= 1
+        let myTodoGen = todoGeneration
+        let myProjectGen = projectGeneration
+        let root = projectURL
         let active = activeDocumentURL
+        let docID = documentSnapshot?.documentID
+        let activeText = documentSnapshot?.text
         let revision = documentSnapshot?.revision ?? 0
-        let texFiles = projectFiles.filter { $0.pathExtension.lowercased() == "tex" }
-        var items: [DocumentTodoItem] = []
-        for file in texFiles {
-            let isActive = file == active
-            let key: String
-            if isActive {
-                key = "r\(revision)"
-            } else {
-                key = "m\(mtimes[file] ?? Self.modificationTime(file))"
-            }
-            if let entry = todoCache[file], entry.key == key {
-                items.append(contentsOf: entry.items)
-                continue
-            }
-            let name = (try? Self.relativePath(for: file, root: projectURL ?? file.deletingLastPathComponent()).rawValue)
-                ?? file.lastPathComponent
-            // refreshStructure hands over the active document's parse,
-            // already computed off-actor from this same revision.
-            let parsed = (isActive ? activeItems : nil)
-                ?? (isActive ? documentSnapshot?.text : try? Self.readExactUTF8(file))
-                    .map { Self.parseTodos($0, file: name, url: file) } ?? []
-            todoCache[file] = (key, parsed)
-            items.append(contentsOf: parsed)
-        }
-        let alive = Set(texFiles)
-        todoCache = todoCache.filter { alive.contains($0.key) }
-        if todoItems != items { todoItems = items }
+        let files = projectFiles
+        let texFiles = files.filter { $0.pathExtension.lowercased() == "tex" }
+        let diskCache = resolverDiskCache
+        let existingCache = todoCache
+        let scanned = await Task.detached(priority: .userInitiated) {
+            var resolver = TeXProjectResolver()
+            resolver.diskCache = diskCache
+            let mtimes = Dictionary(texFiles.map { ($0, Self.modificationTime($0)) }, uniquingKeysWith: { first, _ in first })
+            return Self.scanTodos(
+                texFiles: texFiles, active: active, activeText: activeText, activeRevision: revision,
+                activeItems: nil, mtimes: mtimes, root: root, resolver: &resolver, existingCache: existingCache
+            )
+        }.value
+        guard projectGeneration == myProjectGen,
+              todoGeneration == myTodoGen,
+              projectURL == root,
+              projectFiles == files,
+              activeDocumentURL == active,
+              documentSnapshot?.documentID == docID,
+              documentSnapshot?.revision == revision else { return }
+        refreshTodos(precomputed: scanned)
     }
 
     // MARK: - TODO sidebar
@@ -2975,7 +3115,7 @@ final class WorkspaceModel: ObservableObject {
                   let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator) else { return nil }
             return nsText.replacingCharacters(in: bounds.range, with: replacement)
         }
-        if result == .saved { refreshTodos() }
+        if result == .saved { await refreshTodosFromDisk() }
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
@@ -2985,7 +3125,7 @@ final class WorkspaceModel: ObservableObject {
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
             return diskText + separator + "% TODO: \n"
         }
-        if result == .saved { refreshTodos() }
+        if result == .saved { await refreshTodosFromDisk() }
     }
 
     // MARK: - Project search
@@ -3125,7 +3265,7 @@ final class WorkspaceModel: ObservableObject {
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
-        refreshTodos()
+        await refreshTodosFromDisk()
         // A query typed during the writes owns the list now; don't overwrite it.
         guard projectSearchRequest == options else { projectSearchNote = note; return }
         await searchProject(options)
@@ -3258,18 +3398,52 @@ final class WorkspaceModel: ObservableObject {
     /// `%[ \t]*(TODO|DONE):[ \t]*(…)` — one item per comment line, in file
     /// order like the reference editor's checklist.
     nonisolated static func parseTodos(_ text: String, file: String, url: URL) -> [DocumentTodoItem] {
-        var items: [DocumentTodoItem] = []
-        var line = 1
-        for rawLine in (text as NSString).components(separatedBy: "\n") {
-            if let marker = todoMarker(in: rawLine) {
-                let body = rawLine[marker.tail].drop(while: { $0 == " " || $0 == "\t" })
-                items.append(DocumentTodoItem(
-                    file: file, url: url, line: line, text: String(body), done: marker.done
-                ))
+        func scan(_ bytes: UnsafeBufferPointer<UInt8>) -> [DocumentTodoItem] {
+            var items: [DocumentTodoItem] = []
+            let count = bytes.count
+            var line = 1
+            var i = 0
+            while i < count {
+                let b = bytes[i]
+                if b == 0x0A {
+                    line += 1
+                    i += 1
+                    continue
+                }
+                if b == 0x25 {
+                    var cursor = i + 1
+                    while cursor < count, bytes[cursor] == 0x20 || bytes[cursor] == 0x09 {
+                        cursor += 1
+                    }
+                    if cursor + 5 <= count, bytes[cursor + 4] == 0x3A {
+                        let isTodo = bytes[cursor] == 0x54 && bytes[cursor + 1] == 0x4F
+                            && bytes[cursor + 2] == 0x44 && bytes[cursor + 3] == 0x4F
+                        let isDone = !isTodo && bytes[cursor] == 0x44 && bytes[cursor + 1] == 0x4F
+                            && bytes[cursor + 2] == 0x4E && bytes[cursor + 3] == 0x45
+                        if isTodo || isDone {
+                            var bodyStart = cursor + 5
+                            while bodyStart < count, bytes[bodyStart] == 0x20 || bytes[bodyStart] == 0x09 {
+                                bodyStart += 1
+                            }
+                            var lineEnd = bodyStart
+                            while lineEnd < count, bytes[lineEnd] != 0x0A {
+                                lineEnd += 1
+                            }
+                            let body = String(decoding: UnsafeBufferPointer(rebasing: bytes[bodyStart..<lineEnd]), as: UTF8.self)
+                            items.append(DocumentTodoItem(file: file, url: url, line: line, text: body, done: isDone))
+                            i = lineEnd
+                            continue
+                        }
+                    }
+                }
+                i += 1
             }
-            line += 1
+            return items
         }
-        return items
+        if let result = text.utf8.withContiguousStorageIfAvailable(scan) {
+            return result
+        }
+        return Array(text.utf8).withUnsafeBufferPointer(scan)
     }
 
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {

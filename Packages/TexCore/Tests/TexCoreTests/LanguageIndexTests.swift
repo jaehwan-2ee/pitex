@@ -264,4 +264,61 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(snapshot.minimapRanges.map { $0.kind }, [.outline, .definition, .use, .include])
         XCTAssertEqual(snapshot.minimapRanges.map { $0.range.utf8Offset }, snapshot.minimapRanges.map { $0.range.utf8Offset }.sorted())
     }
+
+    func testTokenlessSnapshotAndStripCommentsMatchFullTokenization() throws {
+        let samples = [
+            "",
+            "% \\documentclass{article}\n\\section{Commented}\n",
+            """
+            % !TeX root = main.tex
+            \\documentclass[11pt]{article} % trailing comment 한글 🚀
+            \\begin{document}
+            50\\% done and $a%notcomment$ and \\(x%y\\)
+            \\section{Intro}\\label{sec:intro}
+            See \\ref{sec:intro} and \\cite{knuth84}. % \\bibliography{ignored}
+            \\input{chapters/one}
+            \\subfile{chapters/two}
+            \\bibliography{refs}
+            \\addbibresource{extra.bib}
+            \\includegraphics{fig1}
+            % EOF comment without newline
+            """,
+            "Plain text with no comments and no documentclass.\n"
+        ]
+        for (i, source) in samples.enumerated() {
+            let full = try LanguageFileSnapshot(sourceID: "s\(i).tex", revision: 1, source: source)
+            let tokenless = try LanguageFileSnapshot(sourceID: "s\(i).tex", revision: 1, source: source, includeTokens: false)
+            XCTAssertTrue(tokenless.tokens.isEmpty)
+            XCTAssertEqual(tokenless.revision, full.revision)
+            XCTAssertEqual(tokenless.outline, full.outline)
+            XCTAssertEqual(tokenless.includes, full.includes)
+            XCTAssertEqual(tokenless.references, full.references)
+            XCTAssertEqual(tokenless.bibliography, full.bibliography)
+            XCTAssertEqual(tokenless.minimapRanges, full.minimapRanges)
+            XCTAssertEqual(tokenless.diagnostics, full.diagnostics)
+            XCTAssertEqual(tokenless.bibliographyResources, full.bibliographyResources)
+
+            // Reference behavior: remove lexer .comment tokens and check for .controlSequence("documentclass").
+            var expectedCommentFree = source
+            for token in full.tokens.reversed() {
+                guard case .comment = token.kind else { continue }
+                let bytes = expectedCommentFree.utf8
+                let lower = bytes.index(bytes.startIndex, offsetBy: token.range.utf8Offset)
+                let upper = bytes.index(lower, offsetBy: token.range.utf8Length)
+                expectedCommentFree.removeSubrange(lower..<upper)
+            }
+            let expectedDocClass = full.tokens.contains { $0.kind == .controlSequence("documentclass") }
+            let actual = DeterministicTeXLexer.stripCommentsAndDetectDocumentClass(source)
+            XCTAssertEqual(actual.commentFree, expectedCommentFree, "Comment stripping mismatch on sample \(i)")
+            XCTAssertEqual(actual.hasDocumentClass, expectedDocClass, "documentclass detection mismatch on sample \(i)")
+        }
+
+        let bibSource = "% comment\n@article{knuth84, title={TeX}, author={Knuth}, year={1984}}\n"
+        let fullBib = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: bibSource, dialect: .bibtex)
+        let tokenlessBib = try LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: bibSource, dialect: .bibtex, includeTokens: false)
+        XCTAssertTrue(tokenlessBib.tokens.isEmpty)
+        XCTAssertEqual(tokenlessBib.bibliography, fullBib.bibliography)
+        XCTAssertEqual(tokenlessBib.minimapRanges, fullBib.minimapRanges)
+        XCTAssertEqual(tokenlessBib.diagnostics, fullBib.diagnostics)
+    }
 }
