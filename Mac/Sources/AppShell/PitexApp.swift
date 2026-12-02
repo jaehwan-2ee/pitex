@@ -308,7 +308,11 @@ final class WorkspaceModel: ObservableObject {
     internal(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
-            liveText.text = documentSnapshot?.text ?? ""
+            if activeDocumentIsMarkdown {
+                liveText.text = documentSnapshot?.text ?? ""
+            } else if !liveText.text.isEmpty {
+                liveText.text = ""
+            }
             scheduleStructureRefresh()
             scheduleAutosave()
             noteLiveCompileEdit(oldValue: oldValue)

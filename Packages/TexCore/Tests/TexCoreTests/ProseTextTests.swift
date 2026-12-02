@@ -67,4 +67,35 @@ final class ProseTextTests: XCTestCase {
         XCTAssertEqual(prose(source), ["Caption", "a", "b", "c", "Title", "end"])
         XCTAssertEqual(ProseText.wordCount("\\begin{figure}[htbp]\n\\vspace{1em}Text\\\\[2pt]\n\\end{figure}"), 1)
     }
+
+    func testStreamingWordCountMatchesTokenizedRangesAcrossEdgeCases() {
+        func referenceWordCount(_ source: String) -> Int {
+            let bytes = Array(source.utf8)
+            return ProseText.ranges(tokens: DeterministicTeXLexer.tokenize(source), source: source).reduce(0) { count, range in
+                let text = String(decoding: bytes[range.utf8Offset..<range.endUTF8Offset], as: UTF8.self)
+                return count + text.split(separator: "~").filter { $0.contains { $0.isLetter || $0.isNumber } }.count
+            }
+        }
+        let samples = [
+            "",
+            "--- ... ~~~",
+            "Fig.~1~and~2 a~~b",
+            "café naïve 한글~세계 1\u{FE0F}\u{20E3} 🚀 a\u{0301}",
+            "\\documentclass{article}\\usepackage{amsmath}\\begin{document}\n"
+                + "\\section{Title}\\label{sec:1}\n"
+                + "Hello~world $x^2+y^2$ \\verb|skip me| \\verb*+skip+ \\begin{verbatim}not prose\\end{verbatim}\n"
+                + "\\begin{minted}{python}def f(): pass\\end{minted}\n"
+                + "\\begin{comment}hidden\\end{comment}\n"
+                + "\\cite[p.~5]{k1,k2} \\citep{a} \\parencite{b} \\bibliography{refs} \\href{https://x}{link text}\n"
+                + "\\begin{tabular}[t]{ll} a & b \\\\[2pt] c \\end{tabular} \\hspace*{2mm} end.\n"
+                + "\\end{document}\nIgnored trailing words",
+            "\\url{http://x/a%20} rest\nNext line words",
+            "Typing \\cite{knu\n\nNew paragraph",
+            "\\includegraphics[%\n  width=\\linewidth]{fig} Caption",
+            "\\begin{Verbatim*}raw\\end{Verbatim*} kept"
+        ]
+        for (i, sample) in samples.enumerated() {
+            XCTAssertEqual(ProseText.wordCount(sample), referenceWordCount(sample), "Mismatch on sample \(i)")
+        }
+    }
 }

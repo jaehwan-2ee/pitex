@@ -493,7 +493,6 @@ final class LineNumberGutterView: NSView {
             object: textView,
             queue: .main
         ) { [weak self] _ in
-            self?.lineStartsDirty = true
             self?.needsDisplay = true
         })
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -517,26 +516,11 @@ final class LineNumberGutterView: NSView {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
-    /// Line-start offsets (NSString lineRange semantics), rebuilt lazily on
-    /// the first draw after a text change — counting up to the first visible
-    /// line per draw was O(topLine) per scroll frame.
-    private var cachedLineStarts: [Int] = []
-    private var lineStartsDirty = true
-
-    private func lineStarts(for text: NSString) -> [Int] {
-        if lineStartsDirty {
-            var starts = [0]
-            var location = 0
-            while location < text.length {
-                let next = NSMaxRange(text.lineRange(for: NSRange(location: location, length: 0)))
-                guard next > location else { break }
-                starts.append(next)
-                location = next
-            }
-            cachedLineStarts = starts
-            lineStartsDirty = false
+    private func lineStarts(for textView: NSTextView) -> [Int] {
+        if let storage = textView.textStorage {
+            return EditorAnalysis.shared(for: storage).lineStarts
         }
-        return cachedLineStarts
+        return [0]
     }
 
     func reposition() {
@@ -583,9 +567,9 @@ final class LineNumberGutterView: NSView {
         // charRange.location can fall mid-line; anchor the walk at the
         // start of the line containing it so numbers and rows stay paired.
         let firstLine = text.lineRange(for: NSRange(location: charRange.location, length: 0))
-        // The first visible line's number is its index in the cached
-        // line-start table — a binary search instead of a rescan from 0.
-        let starts = lineStarts(for: text)
+        // The first visible line's number is its index in the incremental
+        // EditorAnalysis line-start table — a binary search with no full-buffer rebuild.
+        let starts = lineStarts(for: textView)
         var lo = 0, hi = starts.count - 1
         while lo < hi {
             let mid = (lo + hi + 1) / 2
@@ -598,6 +582,7 @@ final class LineNumberGutterView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
             .foregroundColor: appearance.color(for: .lineNumbers)
         ]
+        let foldAccent = appearance.color(for: .foldAccent)
 
         triangleRects = []
         var cursor = firstLine.location
@@ -646,7 +631,8 @@ final class LineNumberGutterView: NSView {
                     drawFoldTriangle(
                         centredOn: yPos + lineRect.height / 2,
                         folded: region.folded,
-                        line: lineIndex
+                        line: lineIndex,
+                        accent: foldAccent
                     )
                 }
             }
@@ -659,7 +645,7 @@ final class LineNumberGutterView: NSView {
 
     /// Fold triangle at the gutter's left edge: ▾ while expanded, ▸ once
     /// folded, in the theme's fold accent colour.
-    private func drawFoldTriangle(centredOn y: CGFloat, folded: Bool, line: Int) {
+    private func drawFoldTriangle(centredOn y: CGFloat, folded: Bool, line: Int, accent: NSColor) {
         let size: CGFloat = 7
         let x: CGFloat = 9
         let rect = NSRect(
@@ -681,7 +667,7 @@ final class LineNumberGutterView: NSView {
             path.line(to: NSPoint(x: x, y: y + size / 2))
         }
         path.close()
-        AppearanceSettings.shared.color(for: .foldAccent).setFill()
+        accent.setFill()
         path.fill()
     }
 }

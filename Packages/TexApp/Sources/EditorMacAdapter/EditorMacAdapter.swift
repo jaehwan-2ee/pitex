@@ -595,6 +595,12 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     private var submissionTask: Task<Void, Never>?
     private var inputVersion: UInt64 = 0
     private var acknowledgedInputVersion: UInt64 = 0
+    private enum PendingStorageEdit {
+        case none
+        case single(oldRange: NSRange, replacement: String, expectedNewLength: Int)
+        case complex
+    }
+    private var pendingStorageEdit: PendingStorageEdit = .none
     nonisolated(unsafe) private var undoObservers: [NSObjectProtocol] = []
 
     private init(session: any DocumentSessionPort, snapshot: DocumentSnapshot) {
@@ -627,6 +633,17 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
             self?.completionTriggerTimer?.invalidate()
             self?.completionTriggerTimer = nil
         }
+        if let storage = nativeView.textStorage {
+            undoObservers.append(NotificationCenter.default.addObserver(
+                forName: NSTextStorage.didProcessEditingNotification,
+                object: storage,
+                queue: nil
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.recordStorageEdit()
+                }
+            })
+        }
         // AppKit can change storage during Undo/Redo without notifying the
         // text-view delegate. Synchronize after the entire native group ends.
         for name in [Notification.Name.NSUndoManagerDidUndoChange, Notification.Name.NSUndoManagerDidRedoChange] {
@@ -635,6 +652,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !Self.sameText(self.desiredText, (self.textView.string as NSString).nativeCopy()) else { return }
+                    self.pendingStorageEdit = .complex
                     self.textDidChange(Notification(name: NSText.didChangeNotification, object: self.textView))
                 }
             })
@@ -861,16 +879,80 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         return spellingAllowed?(affectedCharRange) == false ? 0 : value
     }
 
+    private func recordStorageEdit() {
+        guard !isApplyingSessionSnapshot,
+              let storage = textView.textStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        guard case .none = pendingStorageEdit else {
+            pendingStorageEdit = .complex
+            return
+        }
+        let edited = storage.editedRange
+        let oldLength = edited.length - storage.changeInLength
+        guard edited.location != NSNotFound,
+              oldLength >= 0,
+              edited.length <= 4096,
+              NSMaxRange(edited) <= storage.length else {
+            pendingStorageEdit = .complex
+            return
+        }
+        let replacement = (storage.string as NSString).substring(with: edited)
+        pendingStorageEdit = .single(
+            oldRange: NSRange(location: edited.location, length: oldLength),
+            replacement: replacement,
+            expectedNewLength: storage.length
+        )
+    }
+
     public func textDidChange(_ notification: Notification) {
         guard !isApplyingSessionSnapshot else { return }
-        // The text view bridges an NSString; a native copy keeps equality
-        // and hashing off the slow foreign path on every keystroke.
-        desiredText = (textView.string as NSString).nativeCopy()
+        let captured = pendingStorageEdit
+        pendingStorageEdit = .none
+        var directEdit: (range: NSRange, replacement: String)?
+        if case let .single(oldRange, replacement, expectedNewLength) = captured,
+           !textView.hasMarkedText(),
+           let storage = textView.textStorage,
+           storage.length == expectedNewLength,
+           replacement.utf8.count == replacement.utf16.count {
+            let oldUTF16Length = expectedNewLength - (replacement.utf8.count - oldRange.length)
+            if desiredText.utf8.count == oldUTF16Length,
+               oldRange.location >= 0,
+               oldRange.location + oldRange.length <= oldUTF16Length {
+                let wasSynced = !isSubmitting && Self.sameText(desiredText, committed.text)
+                let start = desiredText.utf8.index(desiredText.startIndex, offsetBy: oldRange.location)
+                let end = desiredText.utf8.index(start, offsetBy: oldRange.length)
+                let oldSlice = desiredText[start..<end]
+                if oldRange.length != replacement.utf8.count || !oldSlice.utf8.elementsEqual(replacement.utf8) {
+                    if wasSynced {
+                        // Trim shared ASCII prefix/suffix so the submitted mutation matches differingRange.
+                        let oldBytes = Array(oldSlice.utf8)
+                        let newBytes = Array(replacement.utf8)
+                        let limit = min(oldBytes.count, newBytes.count)
+                        var prefix = 0
+                        while prefix < limit, oldBytes[prefix] == newBytes[prefix] { prefix += 1 }
+                        var suffix = 0
+                        while suffix < limit - prefix, oldBytes[oldBytes.count - 1 - suffix] == newBytes[newBytes.count - 1 - suffix] {
+                            suffix += 1
+                        }
+                        let trimmedRange = NSRange(location: oldRange.location + prefix, length: oldBytes.count - prefix - suffix)
+                        let trimmedReplacement = String(decoding: newBytes[prefix..<(newBytes.count - suffix)], as: UTF8.self)
+                        directEdit = (trimmedRange, trimmedReplacement)
+                    }
+                    desiredText.replaceSubrange(start..<end, with: replacement)
+                }
+            } else {
+                desiredText = (textView.string as NSString).nativeCopy()
+            }
+        } else {
+            // The text view bridges an NSString; a native copy keeps equality
+            // and hashing off the slow foreign path on every keystroke.
+            desiredText = (textView.string as NSString).nativeCopy()
+        }
         inputVersion += 1
         scrollLineStarts = nil
         sessionTextView.findController?.contentDidChange()
         scheduleCompletionTrigger()
-        submitPendingChangeIfNeeded()
+        submitPendingChangeIfNeeded(knownEdit: directEdit)
     }
 
     /// The native completion popup's candidate query after `complete:`
@@ -938,8 +1020,8 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         textView.complete(nil)
     }
 
-    private func submitPendingChangeIfNeeded() {
-        guard !isSubmitting, !Self.sameText(desiredText, committed.text) else { return }
+    private func submitPendingChangeIfNeeded(knownEdit: (range: NSRange, replacement: String)? = nil) {
+        guard !isSubmitting, knownEdit != nil || !Self.sameText(desiredText, committed.text) else { return }
         isSubmitting = true
         let submittedText = desiredText
         let submittedVersion = inputVersion
@@ -948,7 +1030,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         // or restore a provisional completion before didChangeText. Replay
         // only the change actually present in the native buffer, otherwise
         // its acknowledgement can delete unrelated text (including newlines).
-        let edit = Self.differingRange(from: committed.text, to: submittedText)
+        let edit = knownEdit ?? Self.differingRange(from: committed.text, to: submittedText)
         var mutation = DocumentMutation(
             baseRevision: committed.revision,
             range: DocumentTextRange(location: edit.range.location, length: edit.range.length),
@@ -972,8 +1054,13 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
                     switch try await session.submit(mutation) {
                     case let .applied(snapshot):
                         committed = snapshot
-                        if Self.sameText(desiredText, submittedText), !Self.sameText(snapshot.text, submittedText) {
-                            apply(snapshot)
+                        if Self.sameText(desiredText, submittedText) {
+                            if Self.sameText(snapshot.text, submittedText) {
+                                // Share backing storage so the next keystroke's sameText check is O(1).
+                                desiredText = snapshot.text
+                            } else {
+                                apply(snapshot)
+                            }
                         }
                     case let .rejected(current):
                         if Self.sameText(current.text, committed.text), attempts < 3 {
@@ -1019,6 +1106,7 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         guard snapshot.revision >= committed.revision else { return }
         committed = snapshot
         desiredText = pending ?? snapshot.text
+        pendingStorageEdit = .none
         var current = (textView.string as NSString).nativeCopy()
         guard !Self.sameText(current, desiredText) else { return }
 
