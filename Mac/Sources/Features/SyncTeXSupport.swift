@@ -54,26 +54,26 @@ private func synctexCompanionFileUsable(_ url: URL, pdfDate: Date?) -> Bool {
 }
 
 private func synctexCompanionHasInput(_ url: URL) -> Bool {
-    let text: String
+    let limit = 262_144
+    let data: Data
     if url.pathExtension == "gz" {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
-        process.arguments = ["-dc", url.path]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return false }
-        let data = pipe.fileHandleForReading.readData(ofLength: 262_144)
-        if process.isRunning { process.terminate() }
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 || !data.isEmpty,
-              let decoded = String(data: data, encoding: .utf8) else { return false }
-        text = decoded
+        guard let decompressed = try? SyncTeXGzip.decompress(at: url, maxBytes: limit) else {
+            return false
+        }
+        data = decompressed
     } else {
-        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-              let decoded = String(data: data.prefix(262_144), encoding: .utf8) else { return false }
-        text = decoded
+        guard let mapped = try? Data(contentsOf: url, options: [.mappedIfSafe]) else { return false }
+        data = mapped.prefix(limit)
     }
+    // When capped at `limit`, trim to the last newline so we never split a
+    // multi-byte UTF-8 path or partial `Input:` line.
+    let slice: Data
+    if data.count == limit, let lastNewline = data.lastIndex(of: 0x0A) {
+        slice = data[..<lastNewline]
+    } else {
+        slice = data
+    }
+    guard let text = String(data: slice, encoding: .utf8) else { return false }
     for line in text.split(separator: "\n", omittingEmptySubsequences: false) where line.hasPrefix("Input:") {
         let body = line.dropFirst("Input:".count)
         guard let separator = body.firstIndex(of: ":"),
@@ -137,10 +137,11 @@ actor SyncTeXRunner {
         let gz = plain.appendingPathExtension("gz")
         let metadata: Data
         if FileManager.default.fileExists(atPath: gz.path) {
-            let result = try await runner.run(DirectCommandPlan(executable: "/usr/bin/gzip", arguments: ["-cd", gz.path]),
-                                              projectRoot: root, timeout: .seconds(15))
-            guard result.termination == .exited(code: 0) else { throw SyncTeXSupportError.missingMetadata }
-            metadata = result.standardOutput
+            do {
+                metadata = try SyncTeXGzip.decompress(at: gz)
+            } catch {
+                throw SyncTeXSupportError.missingMetadata
+            }
         } else {
             metadata = try Data(contentsOf: plain)
         }

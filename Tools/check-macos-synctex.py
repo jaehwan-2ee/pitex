@@ -96,6 +96,38 @@ struct SyncTeXCheck {
             }
         }
 
+        // Verify swap cover creation, cached second swap pixel parity, and appearance-change invalidation.
+        func coverCornerPixel(_ pdfView: PDFView) -> [UInt8] {
+            let coverLayer = pdfView.subviews.last!.layer!
+            let cgImage = coverLayer.contents as! CGImage
+            let rep = NSBitmapImageRep(cgImage: cgImage)
+            let c = rep.colorAt(x: 2, y: 2)!.usingColorSpace(.deviceRGB)!
+            return [UInt8((c.redComponent * 255).rounded()),
+                    UInt8((c.greenComponent * 255).rounded()),
+                    UInt8((c.blueComponent * 255).rounded())]
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        view.scaleFactor = 0.75
+        view.layoutSubtreeIfNeeded()
+        coordinator.coverOutgoing(view, sameTarget: true)
+        precondition(coordinator.hasCover, "first swap must install cover")
+        let aquaFirst = coverCornerPixel(view)
+        coordinator.removeCover()
+        precondition(!coordinator.hasCover, "removeCover must clear cover")
+        coordinator.coverOutgoing(view, sameTarget: true)
+        precondition(coordinator.hasCover, "cached under-page swap must install cover")
+        let aquaCached = coverCornerPixel(view)
+        precondition(aquaFirst == aquaCached, "cached under-page cover pixel must match first sample: \(aquaFirst) vs \(aquaCached)")
+        coordinator.removeCover()
+        window.appearance = NSAppearance(named: .darkAqua)
+        view.layoutSubtreeIfNeeded()
+        coordinator.coverOutgoing(view, sameTarget: true)
+        precondition(coordinator.hasCover, "appearance-changed swap must re-sample and install cover")
+        let darkPixel = coverCornerPixel(view)
+        precondition(darkPixel != aquaFirst, "appearance change must invalidate cached under-page color: \(aquaFirst) vs \(darkPixel)")
+        coordinator.removeCover()
+        print("PASS swap cover: cache hit parity (\(aquaFirst)) and darkAqua invalidation (\(darkPixel))")
+
         let text = NSTextView()
         text.string = try String(contentsOf: root.appendingPathComponent("main.tex"), encoding: .utf8)
         text.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
@@ -175,6 +207,23 @@ struct SyncTeXCheck {
         precondition(relInverse.source.path.value == "sections/child.tex",
             "relative inverse input must map back under the project root")
         print("PASS relative inputs: forward+inverse anchored on sourceRoot, not PDF dir")
+
+        // Verify in-process synctexCompanionUsable accepts valid .synctex.gz
+        // and fails closed on plain-text or corrupt .synctex.gz files.
+        precondition(synctexCompanionUsable(pdfURL: pdf), "valid .synctex.gz must be usable")
+        let fakePdf = root.appendingPathComponent("fake-plain.pdf")
+        try Data(contentsOf: pdf).write(to: fakePdf)
+        let fakeGz = root.appendingPathComponent("fake-plain.synctex.gz")
+        try Data("SyncTeX Version:1\nInput:1:main.tex\n".utf8).write(to: fakeGz)
+        precondition(!synctexCompanionUsable(pdfURL: fakePdf), "plain text named .synctex.gz must fail closed")
+
+        let corruptPdf = root.appendingPathComponent("corrupt.pdf")
+        try Data(contentsOf: pdf).write(to: corruptPdf)
+        var rawGz = try Data(contentsOf: root.appendingPathComponent("main.synctex.gz"))
+        if rawGz.count > 20 { rawGz[16] ^= 0xFF; rawGz[17] ^= 0xFF }
+        try rawGz.write(to: root.appendingPathComponent("corrupt.synctex.gz"))
+        precondition(!synctexCompanionUsable(pdfURL: corruptPdf), "corrupt .synctex.gz must fail closed")
+        print("PASS synctexCompanionUsable: in-process zlib parity and fail-closed checks")
         window.orderOut(nil)
     }
 }
@@ -286,6 +335,7 @@ final class EquationPreviewController {
                     "-I", str(products), str(root / "Check.swift"),
                     *[str(features / name) for name in sources],
                     *[str(products / (name + ".o")) for name in modules],
+                    "-lz",
                     "-o", str(executable)], check=False, capture_output=True, text=True)
     print(_cc.stdout + _cc.stderr, end="")
     if _cc.returncode != 0:

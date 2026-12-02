@@ -7,6 +7,8 @@
 #ifndef PITEX_SYNCTEX_H
 #define PITEX_SYNCTEX_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -23,6 +25,19 @@ char *pitex_synctex_view(pitex_synctex *handle, const char *input, int line, int
 /* `synctex edit -o page:x:y:output_label`. NULL only when out of memory. */
 char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, const char *output_label);
 void pitex_synctex_free_text(char *text);
+
+enum {
+    PITEX_GUNZIP_OK = 0,
+    PITEX_GUNZIP_OPEN_FAILED = 1,
+    PITEX_GUNZIP_NOT_GZIP = 2,
+    PITEX_GUNZIP_CORRUPT = 3,
+    PITEX_GUNZIP_OOM = 4,
+};
+
+/* Decompresses a gzip file at `path` via zlib, rejecting plain (non-gzip) or
+ * corrupt streams. When `max_bytes > 0`, stops after reading up to `max_bytes`
+ * uncompressed bytes. Caller frees `*out_bytes` with `pitex_synctex_free_text`. */
+int pitex_synctex_gunzip(const char *path, size_t max_bytes, char **out_bytes, size_t *out_len);
 
 #ifdef __cplusplus
 }

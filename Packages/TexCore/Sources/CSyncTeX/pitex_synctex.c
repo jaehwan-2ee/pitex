@@ -8,9 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 #if defined(_WIN32)
 #include <windows.h>
-#include <zlib.h>
 #else
 #include <pthread.h>
 #if defined(__APPLE__)
@@ -335,4 +335,95 @@ char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, co
 void pitex_synctex_free_text(char *text)
 {
     free(text);
+}
+
+int pitex_synctex_gunzip(const char *path, size_t max_bytes, char **out_bytes, size_t *out_len)
+{
+    gzFile file;
+    char *buffer = NULL;
+    size_t length = 0;
+    size_t capacity = 0;
+    const size_t chunk = 65536;
+
+    if (out_bytes == NULL || out_len == NULL || path == NULL) {
+        return PITEX_GUNZIP_OPEN_FAILED;
+    }
+    *out_bytes = NULL;
+    *out_len = 0;
+
+#if defined(_WIN32)
+    file = pitex_synctex_gzopen_utf8(path, "rb");
+#else
+    file = gzopen(path, "rb");
+#endif
+    if (file == NULL) {
+        return PITEX_GUNZIP_OPEN_FAILED;
+    }
+    /* zlib reads plain files transparently (`gzdirect == 1`). Reject them to
+     * match `/usr/bin/gzip -dc`. */
+    if (gzdirect(file) != 0) {
+        gzclose(file);
+        return PITEX_GUNZIP_NOT_GZIP;
+    }
+
+    for (;;) {
+        size_t want = chunk;
+        int got;
+        if (max_bytes > 0) {
+            if (length >= max_bytes) {
+                break;
+            }
+            if (want > max_bytes - length) {
+                want = max_bytes - length;
+            }
+        }
+        if (length + want > capacity) {
+            size_t next_cap = capacity ? capacity * 2 : chunk;
+            char *grown;
+            while (next_cap < length + want) {
+                if (next_cap > ((size_t)-1) / 2) {
+                    free(buffer);
+                    gzclose(file);
+                    return PITEX_GUNZIP_OOM;
+                }
+                next_cap *= 2;
+            }
+            if (max_bytes > 0 && next_cap > max_bytes) {
+                next_cap = max_bytes;
+            }
+            grown = realloc(buffer, next_cap);
+            if (grown == NULL) {
+                free(buffer);
+                gzclose(file);
+                return PITEX_GUNZIP_OOM;
+            }
+            buffer = grown;
+            capacity = next_cap;
+        }
+        got = gzread(file, buffer + length, (unsigned int)want);
+        if (got < 0) {
+            free(buffer);
+            gzclose(file);
+            return PITEX_GUNZIP_CORRUPT;
+        }
+        if (got == 0) {
+            int errnum = Z_OK;
+            (void)gzerror(file, &errnum);
+            if ((errnum != Z_OK && errnum != Z_STREAM_END) || gzeof(file) == 0) {
+                free(buffer);
+                gzclose(file);
+                return PITEX_GUNZIP_CORRUPT;
+            }
+            break;
+        }
+        length += (size_t)got;
+    }
+
+    if (gzclose(file) != Z_OK) {
+        free(buffer);
+        return PITEX_GUNZIP_CORRUPT;
+    }
+    *out_bytes = buffer;
+    *out_len = length;
+    return PITEX_GUNZIP_OK;
 }

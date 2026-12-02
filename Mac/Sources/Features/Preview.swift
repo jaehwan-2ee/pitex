@@ -674,6 +674,7 @@ private struct PDFDocumentView: NSViewRepresentable {
         private var coverGeneration = 0
         private var drawGeneration = 0
         private var frameObserver: NSObjectProtocol?
+        private var cachedUnderPage: (appearance: NSAppearance.Name, background: CGColor, color: CGColor)?
         /// `PDFDocument.delegate` is weak: the coordinator keeps the one delegate alive.
         let drawDelegate = SwapDrawDelegate()
         var hasCover: Bool { cover != nil }
@@ -694,9 +695,9 @@ private struct PDFDocumentView: NSViewRepresentable {
             let scale = window.backingScaleFactor
             let rects = pages.map { view.convert($0.bounds(for: .cropBox), from: $0) }
             // c31:sample
-            let sampled = Self.underPageColor(of: view, clip: clip, pageRects: rects)
+            let underPage = resolvedUnderPageColor(of: view, clip: clip, pageRects: rects)
             // c31:sampled
-            guard let image = Self.renderOutgoing(view, pages: pages, rects: rects, clip: clip, underPage: sampled.0, scale: scale)
+            guard let image = Self.renderOutgoing(view, pages: pages, rects: rects, clip: clip, underPage: underPage, scale: scale)
             else { return }
             let swapCover = SwapCoverView(frame: clip, image: image, scale: scale)
             view.addSubview(swapCover)
@@ -786,13 +787,30 @@ private struct PDFDocumentView: NSViewRepresentable {
             return view.convert(clipView.frame, from: parent).intersection(view.bounds)
         }
 
+        private func resolvedUnderPageColor(of view: PDFView, clip: NSRect, pageRects: [NSRect]) -> CGColor {
+            let appearance = view.effectiveAppearance.name
+            var resolvedBackground: CGColor?
+            view.effectiveAppearance.performAsCurrentDrawingAppearance {
+                resolvedBackground = view.backgroundColor.cgColor
+            }
+            let background = resolvedBackground ?? view.backgroundColor.cgColor
+            if let cached = cachedUnderPage,
+               cached.appearance == appearance,
+               cached.background == background {
+                return cached.color
+            }
+            let sampled = Self.underPageColor(of: view, clip: clip, pageRects: pageRects, background: background)
+            if sampled.1 != nil {
+                cachedUnderPage = (appearance, background, sampled.0)
+            }
+            return sampled.0
+        }
+
         /// What PDFKit shows where no page is: a point on the left edge of the content area that no page covers
         /// (top, bottom, then the gaps between pages; never the right or bottom band where an overlay scroller can
         /// appear), read with `cacheDisplay`. With no such point the pages fill the area and the view's background
         /// is used (it cannot be seen).
-        private static func underPageColor(of view: PDFView, clip: NSRect, pageRects: [NSRect]) -> (CGColor, NSPoint?) {
-            var background = view.backgroundColor.cgColor
-            view.effectiveAppearance.performAsCurrentDrawingAppearance { background = view.backgroundColor.cgColor }
+        private static func underPageColor(of view: PDFView, clip: NSRect, pageRects: [NSRect], background: CGColor) -> (CGColor, NSPoint?) {
             let x = clip.minX + 2
             var candidates = [NSPoint(x: x, y: clip.maxY - 2), NSPoint(x: x, y: clip.minY + 2)]
             let rows = pageRects.map { ($0.minY, $0.maxY) }.sorted { $0.0 < $1.0 }

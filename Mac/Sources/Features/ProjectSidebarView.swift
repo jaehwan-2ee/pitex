@@ -462,6 +462,7 @@ struct ProjectSidebarView: View {
     private static let searchRowCap = 2000
 
     private var shownSearchResults: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] {
+        guard workspace.navigatorSection == .search else { return [] }
         var left = Self.searchRowCap
         var shown: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] = []
         for file in workspace.projectSearchResults where left > 0 {
