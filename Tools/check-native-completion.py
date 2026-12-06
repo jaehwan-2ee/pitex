@@ -179,6 +179,9 @@ struct StepDelay: ExpressibleByFloatLiteral {
         let root = ProcessInfo.processInfo.environment["PITEX_COMPLETION_FIXTURE"] ?? ""
         stage("opening fixture project")
         let workspace = WorkspaceModel()
+        // The stages below assert the typed text stays literal, so delimiters
+        // are not auto-closed until the last stage turns that back on.
+        workspace.settings.updateEditor { try $0.editor.with(completesDelimiters: false) }
         await workspace.open(URL(fileURLWithPath: root + "/main.tex").standardizedFileURL)
         require(await until { if case .ready = workspace.phase { return true }; return false },
                 "Fixture project must reach .ready")
@@ -878,6 +881,36 @@ struct StepDelay: ExpressibleByFloatLiteral {
                 requireClosed("Return on \\ref{")
                 type("}")
                 stage("paste (Cmd+V, Edit->Paste, Undo), outside click, closing brace, double-click, and Return on \\ref/\\eqref/\\cite")
+            }),
+            // Auto-close on (the default): the typed `{` gets its `}`, the
+            // popup still opens between them, a paste lands inside the pair,
+            // and the typed `}` steps over the inserted one.
+            (0.3, {
+                workspace.settings.updateEditor { try $0.editor.with(completesDelimiters: true) }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("eq:foo", forType: .string)
+            }),
+            (0.3, { type("\n\\ref{") }),
+            gated(0.4, "\\ref{}", visible: true) {
+                requirePopup("inside an auto-closed \\ref{}")
+                require(textView.selectedRange() == NSRange(location: (textView.string as NSString).length - 1, length: 0),
+                        "auto-close must leave the caret between the braces, selection=\(textView.selectedRange())")
+                require(lastCandidates?.contains("sec:intro") == true,
+                        "\\ref{ inside an auto-closed pair must offer labels, got \(String(describing: lastCandidates))")
+                key(9, chars: "v", mods: [.command])
+            },
+            (0.2, {
+                literal("\\ref{eq:foo}", "Cmd+V inside an auto-closed pair")
+                requireClosed("Cmd+V inside an auto-closed pair")
+                type("}")
+            }),
+            (0.2, {
+                literal("\\ref{eq:foo}", "typed closer steps over the auto-inserted one")
+                require(textView.selectedRange().location == (textView.string as NSString).length,
+                        "the typed closer must move the caret past the pair, selection=\(textView.selectedRange())")
+                NSPasteboard.general.clearContents()
+                if let previousPasteboard { NSPasteboard.general.setString(previousPasteboard, forType: .string) }
+                stage("auto-close on: \\ref{} popup, paste inside the pair, closer stepped over")
             }),
             // The session submit is async — poll until it lands or the
             // bound is hit.
