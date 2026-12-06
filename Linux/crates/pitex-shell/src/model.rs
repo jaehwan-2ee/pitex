@@ -7039,7 +7039,7 @@ fn remove_build_outputs(root: &Path, targets: &[String]) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // the test links a file, which needs privileges on Windows
 mod clean_outputs {
     use super::*;
 
