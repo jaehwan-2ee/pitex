@@ -133,23 +133,11 @@ actor SyncTeXRunner {
         } else {
             _ = try await resolvedTool()
         }
-        let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
-        let gz = plain.appendingPathExtension("gz")
-        let metadata: Data
-        if FileManager.default.fileExists(atPath: gz.path) {
-            do {
-                metadata = try SyncTeXGzip.decompress(at: gz)
-            } catch {
-                throw SyncTeXSupportError.missingMetadata
-            }
-        } else {
-            metadata = try Data(contentsOf: plain)
-        }
         // Input tag 1 records the original main source. Its absolute path
         // on the build device minus the known project-relative main
         // reveals the remote project root; a relative recording means the
         // build ran here and inputs are already local anchors.
-        let inputs = try SyncTeXTextParser.parse(Self.inputLines(metadata)).inputs
+        let inputs = try SyncTeXTextParser.parse(parsed?.index.inputLines ?? Self.inputLines(of: pdf)).inputs
         let recordedRoot = (inputs.first { $0.tag == 1 }?.path.value).flatMap {
             SyncTeXSourceMapper.recordedProjectRoot(originalMain: $0, mainRelative: mainRelativePath)
         }
@@ -310,6 +298,19 @@ actor SyncTeXRunner {
     /// lines starting with "Input:" (the prefix is ASCII, and \n can never
     /// sit inside a multi-byte UTF-8 sequence, so per-line decoding is
     /// identical to decoding the whole file first).
+    /// The `Input:` lines of the .synctex(.gz) next to `pdf`, read from disk —
+    /// only when the in-process parse failed and left no index to ask.
+    private static func inputLines(of pdf: URL) throws -> String {
+        let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
+        let gz = plain.appendingPathExtension("gz")
+        guard FileManager.default.fileExists(atPath: gz.path) else { return inputLines(try Data(contentsOf: plain)) }
+        do {
+            return inputLines(try SyncTeXGzip.decompress(at: gz))
+        } catch {
+            throw SyncTeXSupportError.missingMetadata
+        }
+    }
+
     static func inputLines(_ metadata: Data) -> String {
         var lines: [String] = []
         var start = metadata.startIndex

@@ -31,6 +31,12 @@ public final class SyncTeXIndex: @unchecked Sendable {
         lock.withLock { Self.take(pitex_synctex_edit(handle, Int32(clamping: page), x, y, outputLabel)) }
     }
 
+    /// The `Input:tag:name` records the parse kept, one per line, so a caller
+    /// needing the source table never decompresses the file again.
+    public var inputLines: String {
+        lock.withLock { Self.take(pitex_synctex_inputs(handle)) ?? "" }
+    }
+
     private static func take(_ text: UnsafeMutablePointer<CChar>?) -> String? {
         guard let text else { return nil }
         defer { pitex_synctex_free_text(text) }
