@@ -72,8 +72,8 @@ impl BibliographyImport {
         };
         let value = |name: &str| fields.iter().find(|(n, _)| n == name).map(|(_, v)| plain(v));
         let key = unique_key(citation_key(value("author"), value("year"), value("title")), existing_keys);
-        let body: Vec<String> = fields.iter().map(|(name, value)| format!("  {name} = {value}")).collect();
-        Some((key.clone(), format!("@{entry_type}{{{key},\n{}\n}}", body.join(",\n"))))
+        let body: Vec<String> = fields.iter().map(|(name, value)| format!("\n  {name} = {value}")).collect();
+        Some((key.clone(), format!("@{entry_type}{{{key},{}\n}}", body.join(","))))
     }
 
     /// The key of the first entry in `bib` whose `doi` field is `doi`,
@@ -163,8 +163,8 @@ fn all_digits(text: &str) -> bool {
 fn parse_doi(input: &str) -> Option<String> {
     let body = ["doi:", "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/"]
         .iter()
-        .find_map(|prefix| strip_prefix_ignoring_case(input, prefix))
-        .map_or(input, str::trim_start);
+        .find_map(|prefix| input.strip_prefix(prefix))
+        .unwrap_or(input);
     let registrant = body.strip_prefix("10.")?;
     let digits = registrant.bytes().take_while(u8::is_ascii_digit).count();
     let suffix = registrant[digits..].strip_prefix('/')?;
@@ -177,7 +177,7 @@ fn parse_doi(input: &str) -> Option<String> {
 fn parse_arxiv(input: &str) -> Option<String> {
     let url = ["https://arxiv.org/abs/", "https://arxiv.org/pdf/", "http://arxiv.org/abs/", "http://arxiv.org/pdf/"]
         .iter()
-        .find_map(|prefix| strip_prefix_ignoring_case(input, prefix));
+        .find_map(|prefix| input.strip_prefix(prefix));
     let body = match url {
         Some(rest) => rest.strip_suffix(".pdf").unwrap_or(rest),
         None => strip_prefix_ignoring_case(input, "arXiv:").unwrap_or(input),
@@ -201,19 +201,14 @@ fn parse_arxiv(input: &str) -> Option<String> {
     (new_style || old_style).then(|| id.to_string())
 }
 
-/// ISBN-10 or ISBN-13 with a valid checksum, after dropping spaces, hyphens
-/// and an optional `ISBN`, `ISBN-10:` or `ISBN-13:` prefix.
+/// ISBN-10 or ISBN-13 with a valid checksum, after an optional `ISBN`,
+/// `ISBN-10` or `ISBN-13` prefix (and `:`) and without spaces and hyphens.
 fn parse_isbn(input: &str) -> Option<String> {
-    let compact: String = input.chars().filter(|c| *c != ' ' && *c != '-').collect();
-    let Some(rest) = strip_prefix_ignoring_case(&compact, "ISBN") else {
-        return valid_isbn(&compact);
-    };
-    // `ISBN-13:978…` loses its hyphen above; the tag is tried second so a
-    // bare ISBN that starts with 10 or 13 keeps its digits.
-    let tagged = rest.strip_prefix("10").or_else(|| rest.strip_prefix("13"));
-    let parse = |body: &str| valid_isbn(body.strip_prefix(':').unwrap_or(body));
-    let isbn = parse(rest).or_else(|| tagged.and_then(parse));
-    isbn
+    let body = input.strip_prefix("ISBN").map_or(input, |rest| {
+        let rest = rest.strip_prefix("-10").or_else(|| rest.strip_prefix("-13")).unwrap_or(rest);
+        rest.strip_prefix(':').unwrap_or(rest)
+    });
+    valid_isbn(&body.chars().filter(|c| *c != ' ' && *c != '-').collect::<String>())
 }
 
 fn valid_isbn(candidate: &str) -> Option<String> {
@@ -263,49 +258,50 @@ fn decode_entities(text: &str) -> String {
 
 /// `(type, [(name, value)])` of the first `@type{key, name = value, …}` in
 /// `text`: names lowercased, values as written, empty fields dropped. None
-/// without a closed entry holding at least one field.
+/// unless `@type{key,` starts it; an unclosed entry ends with the text.
 fn bibtex_fields(text: &str) -> Option<(String, Vec<(String, String)>)> {
     let rest = &text[text.find('@')? + 1..];
-    let open = rest.find(['{', '('])?;
-    let entry_type = rest[..open].trim().to_ascii_lowercase();
-    if entry_type.is_empty() || !entry_type.bytes().all(|b| b.is_ascii_alphabetic()) {
+    let type_end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let entry_type = rest[..type_end].to_ascii_lowercase();
+    let body = rest[type_end..].trim_start().strip_prefix('{')?;
+    let key_end = body.find([',', '}']).filter(|&i| body.as_bytes()[i] == b',')?;
+    if entry_type.is_empty() {
         return None;
     }
-    let close = if rest.as_bytes()[open] == b'{' { b'}' } else { b')' };
-    let body = &rest[open + 1..];
     let bytes = body.as_bytes();
-    let mut fields = Vec::new();
-    let mut push = |segment: &str| {
-        if let Some((name, value)) = segment.split_once('=') {
-            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
-            if !name.is_empty() && !plain(value).is_empty() {
-                fields.push((name, value.to_string()));
-            }
-        }
-    };
     let (mut depth, mut quoted) = (0usize, false);
-    let mut start = body.find(',')? + 1;
+    let mut start = key_end + 1;
+    let mut segments = Vec::new();
     let mut index = start;
-    loop {
-        let byte = *bytes.get(index)?;
-        match byte {
+    while index < bytes.len() {
+        match bytes[index] {
             b'\\' => index += 1,
-            b'{' => depth += 1,
-            b'}' if depth > 0 => depth -= 1,
             b'"' if depth == 0 => quoted = !quoted,
+            b'{' if !quoted => depth += 1,
+            b'}' if !quoted && depth == 0 => break,
+            b'}' if !quoted => depth -= 1,
             b',' if depth == 0 && !quoted => {
-                push(&body[start..index]);
+                segments.push(&body[start..index]);
                 start = index + 1;
-            }
-            _ if byte == close && depth == 0 && !quoted => {
-                push(&body[start..index]);
-                break;
             }
             _ => {}
         }
         index += 1;
     }
-    (!fields.is_empty()).then_some((entry_type, fields))
+    segments.push(&body[start..index.min(bytes.len())]);
+    let fields = segments
+        .into_iter()
+        .filter_map(|segment| {
+            let (name, value) = segment.split_once('=')?;
+            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+            let inner = [('{', '}'), ('"', '"')]
+                .iter()
+                .find_map(|&(open, close)| value.strip_prefix(open)?.strip_suffix(close))
+                .unwrap_or(value);
+            (!name.is_empty() && !inner.trim().is_empty()).then(|| (name, value.to_string()))
+        })
+        .collect();
+    Some((entry_type, fields))
 }
 
 /// The Open Library `jscmd=data` record for `isbn` as `@book` fields.
@@ -350,11 +346,9 @@ fn escape_tex(value: &str) -> String {
     out
 }
 
-/// A field value for reading: braces and surrounding quotes dropped,
-/// whitespace collapsed (the parser's display form).
+/// A field value without its braces and quotes.
 fn plain(value: &str) -> String {
-    let unbraced = value.replace(['{', '}'], "");
-    unbraced.trim().trim_matches('"').split_whitespace().collect::<Vec<_>>().join(" ")
+    value.replace(['{', '}', '"'], "")
 }
 
 fn first_year(text: &str) -> Option<String> {
@@ -364,9 +358,10 @@ fn first_year(text: &str) -> Option<String> {
         .map(|i| text[i..i + 4].to_string())
 }
 
-/// `<family><year><word>` in lowercase ASCII letters: the first author's
-/// family name (the completion-detail rule), the year, and the first title
-/// word that is not a stop word; `ref` when all three are missing.
+/// `<family><year><word>`: the first author's family name (the
+/// completion-detail rule) and the first title word that is not a stop
+/// word in lowercase ASCII letters, with the year's digits between them;
+/// `ref` when all three are missing.
 fn citation_key(author: Option<String>, year: Option<String>, title: Option<String>) -> String {
     let family = author
         .as_deref()
@@ -379,7 +374,7 @@ fn citation_key(author: Option<String>, year: Option<String>, title: Option<Stri
         })
         .map(key_letters)
         .unwrap_or_default();
-    let year = year.as_deref().and_then(first_year).unwrap_or_default();
+    let year: String = year.unwrap_or_default().chars().filter(char::is_ascii_digit).collect();
     let word = title
         .as_deref()
         .and_then(|title| {

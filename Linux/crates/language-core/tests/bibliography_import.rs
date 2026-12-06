@@ -310,3 +310,80 @@ fn citation_insertion_counts_utf16_units() {
     assert_eq!(inserted("é𝔸 \\cite{a,|}", &["b"], &[]), "é𝔸 \\cite{a,b}");
     assert_eq!(inserted("é𝔸 |", &["b"], &[]), "é𝔸 \\cite{b}");
 }
+
+// ---------------------------------------------------------------------------
+// Cases from the Swift suite (`BibliographyImportTests`)
+
+#[test]
+fn parse_swift_suite_forms() {
+    assert_eq!(ReferenceIdentifier::parse("  doi:10.1145/3292500.3330701 \n"), doi("10.1145/3292500.3330701"));
+    assert_eq!(ReferenceIdentifier::parse("http://dx.doi.org/10.1000/ABC-def"), doi("10.1000/ABC-def"));
+    assert_eq!(ReferenceIdentifier::parse("ARXIV:2401.12345"), arxiv("2401.12345"));
+    assert_eq!(ReferenceIdentifier::parse("ISBN 0-262-03384-4"), isbn("0262033844"));
+    assert_eq!(ReferenceIdentifier::parse("ISBN:080442957x"), isbn("080442957X"));
+    for input in ["10.123/abc", "10.1145/ 3292500", "hep-th/990100", "026203384"] {
+        assert_eq!(ReferenceIdentifier::parse(input), None, "{input:?}");
+    }
+}
+
+#[test]
+fn imported_entry_swift_suite_cases() {
+    let id = doi("10.1000/x").unwrap();
+    let (key, bibtex) = BibliographyImport::imported_entry(
+        r#"{"ISBN:0262033844": {"title": "R&D 100% $5 #1 a_b", "publish_date": "March 2001"}}"#,
+        &isbn("0262033844").unwrap(),
+        &set(&[]),
+    )
+    .unwrap();
+    assert_eq!(key, "2001rd");
+    assert_eq!(bibtex, "@book{2001rd,\n  title = {R\\&D 100\\% \\$5 \\#1 a\\_b},\n  year = {2001},\n  isbn = {0262033844}\n}");
+
+    let response = r#"@Article{X, author = {M{\"u}ller, Jörg and Doe, Jane}, title = {The Ölfeld & R\&D}, year = 2020, note = {}, abstract = "", journal = "J. A, B"}"#;
+    let (key, bibtex) = BibliographyImport::imported_entry(response, &id, &set(&[])).unwrap();
+    assert_eq!(key, "muller2020olfeld");
+    assert_eq!(
+        bibtex,
+        "@article{muller2020olfeld,\n  author = {M{\\\"u}ller, Jörg and Doe, Jane},\n  title = {The Ölfeld \\& R\\&D},\n  year = 2020,\n  journal = \"J. A, B\"\n}"
+    );
+
+    let response = "@misc{k, title = {a &lt;b&gt; &quot;c&quot; &#39;d&#39; &amp; e \\& f &amp;amp;}}";
+    let (key, bibtex) = BibliographyImport::imported_entry(response, &id, &set(&[])).unwrap();
+    assert_eq!(key, "b");
+    assert_eq!(bibtex, "@misc{b,\n  title = {a <b> \"c\" 'd' \\& e \\& f \\&amp;}\n}");
+
+    let (key, bibtex) =
+        BibliographyImport::imported_entry("@misc{k, note = {only a note}}", &id, &set(&[])).unwrap();
+    assert_eq!((key.as_str(), bibtex.as_str()), ("ref", "@misc{ref,\n  note = {only a note}\n}"));
+    assert_eq!(BibliographyImport::imported_entry("<html>DOI Not Found</html>", &id, &set(&[])), None);
+
+    let mut taken = set(&["vaswani2017attention", "vaswani2017attention2"]);
+    taken.extend(('a'..='z').map(|c| format!("vaswani2017attention{c}")));
+    let (key, _) = BibliographyImport::imported_entry(DATACITE, &arxiv("1706.03762").unwrap(), &taken).unwrap();
+    assert_eq!(key, "vaswani2017attention3");
+}
+
+#[test]
+fn zotero_and_appending_swift_suite_cases() {
+    let response = "@article{smith2020deep,\n  title = {Déjà {Nets}},\n  year = {2020}\n}\n\n@book{doe2019book,\n  title = {Book}\n}\n";
+    let (picked, new_entries) = BibliographyImport::zotero_entries(response, &set(&["smith2020deep"]));
+    assert_eq!(picked, keys(&["smith2020deep", "doe2019book"]));
+    assert_eq!(new_entries, keys(&["@book{doe2019book,\n  title = {Book}\n}"]));
+    let (_, fresh) = BibliographyImport::zotero_entries(response, &set(&[]));
+    assert_eq!(
+        fresh,
+        keys(&["@article{smith2020deep,\n  title = {Déjà {Nets}},\n  year = {2020}\n}", "@book{doe2019book,\n  title = {Book}\n}"])
+    );
+    assert_eq!(BibliographyImport::appending(&keys(&["@a{x,\n}"]), ""), "@a{x,\n}\n");
+    assert_eq!(BibliographyImport::appending(&keys(&["@a{x,\n}"]), "@b{y,\n}"), "@b{y,\n}\n\n@a{x,\n}\n");
+    assert_eq!(BibliographyImport::appending(&keys(&["@a{x,\n}"]), "@b{y,\n}\n"), "@b{y,\n}\n\n@a{x,\n}\n");
+    assert_eq!(BibliographyImport::appending(&keys(&["@a{x,\n}", "@c{z,\n}"]), ""), "@a{x,\n}\n\n@c{z,\n}\n");
+}
+
+#[test]
+fn zotero_probe_and_pick_urls() {
+    assert_eq!(BibliographyImport::ZOTERO_PROBE_URL, "http://127.0.0.1:23119/better-bibtex/cayw?probe=true");
+    assert_eq!(
+        BibliographyImport::ZOTERO_PICK_URL,
+        "http://127.0.0.1:23119/better-bibtex/cayw?format=translate&translator=bibtex&minimize=true"
+    );
+}
