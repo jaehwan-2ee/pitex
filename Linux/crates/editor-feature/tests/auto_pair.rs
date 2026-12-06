@@ -30,6 +30,11 @@ fn apply(before: &str, selected: &str, after: &str, action: PairAction) -> Strin
             let skipped = rest.next().unwrap();
             format!("{before}{selected}{skipped}‸{}", rest.as_str())
         }
+        PairAction::TypeOverEscaped => {
+            let mut kept = before.to_string();
+            kept.pop();
+            format!("{kept}{}‸{}", &after[..2], &after[2..])
+        }
         PairAction::DeletePair { after: count } => {
             let mut kept = before.to_string();
             kept.pop();

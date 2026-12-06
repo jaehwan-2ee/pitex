@@ -13,6 +13,10 @@ pub enum PairAction {
     Surround { open: char, close: &'static str },
     /// Move the caret past the next character instead of typing it.
     TypeOver,
+    /// A closer typed after a backslash, with the same escaped closer next
+    /// (`\[x\‸\]` then `]`): drop the typed backslash and move the caret past
+    /// the escaped closer that follows.
+    TypeOverEscaped,
     /// Delete the character before the caret and `after` characters after it.
     DeletePair { after: usize },
 }
@@ -25,6 +29,9 @@ pub fn typed(before: &str, selected: &str, after: &str, ch: char) -> Option<Pair
     }
     if matches!(ch, '}' | ']' | ')' | '$') && !escaped && after.starts_with(ch) {
         return Some(PairAction::TypeOver);
+    }
+    if matches!(ch, '}' | ']' | ')') && escaped && after.strip_prefix('\\').is_some_and(|rest| rest.starts_with(ch)) {
+        return Some(PairAction::TypeOverEscaped);
     }
     // `\begin{` is closed with its `\end{…}` by environment completion.
     if ch == '{' && before.ends_with("\\begin") {

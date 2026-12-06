@@ -128,6 +128,30 @@
    "expected": "(a)‸"
   },
   {
+   "name": "typed escaped bracket closer steps over the paired one",
+   "before": "\\[x\\‸\\]",
+   "input": "]",
+   "expected": "\\[x\\]‸"
+  },
+  {
+   "name": "typed escaped parenthesis closer steps over the paired one",
+   "before": "\\(x\\‸\\)",
+   "input": ")",
+   "expected": "\\(x\\)‸"
+  },
+  {
+   "name": "typed escaped brace closer steps over the paired one",
+   "before": "\\{x\\‸\\}",
+   "input": "}",
+   "expected": "\\{x\\}‸"
+  },
+  {
+   "name": "escaped closer without a paired one is typed",
+   "before": "\\[x\\‸",
+   "input": "]",
+   "expected": null
+  },
+  {
    "name": "brace wraps the selection",
    "before": "\\textbf«word»",
    "input": "{",

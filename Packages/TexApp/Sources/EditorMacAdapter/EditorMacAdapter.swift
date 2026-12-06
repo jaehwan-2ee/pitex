@@ -249,6 +249,8 @@ private final class SessionTextView: NSTextView {
         case .typeOver:
             setSelectedRange(NSRange(location: NSMaxRange(selection) + 1, length: 0))
             return true
+        case .typeOverEscaped:
+            edit = (NSRange(location: selection.location - 1, length: 1), "", NSRange(location: selection.location + 1, length: 0))
         case let .surround(open, close):
             let opened = (open as NSString).length
             edit = (selection, open + selected + close, NSRange(location: selection.location + opened, length: selection.length))

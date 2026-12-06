@@ -20,6 +20,10 @@ public enum PairAction: Equatable {
     case surround(open: String, close: String)
     /// Move the caret past the next character instead of typing it.
     case typeOver
+    /// A closer typed after a backslash, with the same escaped closer next
+    /// (`\[x\‸\]` then `]`): drop the typed backslash and move the caret past
+    /// the escaped closer that follows.
+    case typeOverEscaped
     /// Delete the character before the caret and `after` UTF-16 units after it.
     case deletePair(after: Int)
 }
@@ -89,6 +93,7 @@ enum EditorText {
             return .surround(open: String(typed), close: close)
         }
         if "}])$".contains(typed), !escaped, after.first == typed { return .typeOver }
+        if "}])".contains(typed), escaped, after.hasPrefix("\\" + String(typed)) { return .typeOverEscaped }
         // `\begin{` is closed with its `\end{…}` by environment completion.
         if typed == "{", before.hasSuffix("\\begin") { return nil }
         // shortcut: inline math is counted on the caret line only; upgrade if `$…$` spanning lines matters.

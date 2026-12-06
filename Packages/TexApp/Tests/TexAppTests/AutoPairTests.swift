@@ -22,6 +22,8 @@ final class AutoPairTests: XCTestCase {
             return before + open + (selected.isEmpty ? "\u{2038}" : "«\(selected)»") + close + after
         case .typeOver:
             return before + selected + String(after.prefix(1)) + "\u{2038}" + String(after.dropFirst())
+        case .typeOverEscaped:
+            return String(before.dropLast()) + String(after.prefix(2)) + "\u{2038}" + String(after.dropFirst(2))
         case let .deletePair(count):
             return String(before.dropLast()) + "\u{2038}" + String(after.dropFirst(count))
         }
