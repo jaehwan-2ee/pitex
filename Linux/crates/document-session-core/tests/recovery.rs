@@ -88,6 +88,24 @@ fn discarding_every_copy_removes_the_folder() {
 }
 
 #[test]
+fn a_crash_before_the_lock_is_renamed_leaves_nothing_behind() {
+    let base = temp_dir("pending");
+    let stale = base.join("4242-000000001");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("lock.pending"), b"").unwrap();
+    let live = RecoveryStore::open(&base).unwrap();
+
+    let orphans = Orphans::find(&base, Some(live.dir()));
+    assert!(orphans.buffers.is_empty());
+    drop(orphans);
+
+    assert!(!stale.exists());
+    assert!(live.dir().exists());
+    live.close();
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
 fn a_clean_exit_and_a_discard_leave_nothing() {
     let base = temp_dir("clean");
     let root = PathBuf::from("/projects/paper");
