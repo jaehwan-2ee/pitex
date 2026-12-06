@@ -179,7 +179,7 @@ driver/main.rs	const SIZE_MAX	c6c0f8328c
 driver/main.rs	const S_IFMT	33d5de206c
 driver/main.rs	const S_IFREG	9b5e9ea8be
 driver/main.rs	const UINTPTR_MAX	5bb06ed177
-driver/main.rs	const X_OK	2ee7883725 aad69b8a3e
+driver/main.rs	const X_OK	2ee7883725 3ada968542
 driver/main.rs	const _CLOCK_MONOTONIC	001a2226f3
 driver/main.rs	const _CLOCK_MONOTONIC_RAW	33b8cee2cb
 driver/main.rs	const _CLOCK_MONOTONIC_RAW_APPROX	ef417ea5be
@@ -198,7 +198,7 @@ driver/main.rs	fn default_engine_path	130cf903c6 33981dfe24 3b9b2560f2 3ba1c7942
 driver/main.rs	fn find_on_disk	0817594aec 0b3833a528 0b3833a528 0e9bb21eee 0e9bb21eee 1685576077 2f000a4484 3fbc1e61bc 42436465d7 42436465d7 44debf643f 4ac4e55149 6442a5ca4f 92ef039aa9 96ed520f59 99086ff9f7 b2098013f6 b2098013f6 b2098013f6 b2098013f6 bbe5ba2968 be843810dc f6fc370274
 driver/main.rs	fn main_0	267ff33d24 5abfddd828 731a03970d 828f8d666e 9de7f4f05b a90c698be7 a90c698be7 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 bb19ef115e bec2b781c6 ce10277785 e7d89eaef5 e7d89eaef5 f80efd3231 f9992670f1
 driver/main.rs	fn now_ms	617af843a6 8045c9585e
-driver/main.rs	fn on_fatal_signal	267ff33d24 bb19ef115e
+driver/main.rs	fn on_fatal_signal	cb9c498ceb
 driver/main.rs	fn prctl	c01be418a2
 driver/main.rs	fn publish	b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6 b2098013f6
 driver/main.rs	fn readlink	03e42908a1
@@ -305,7 +305,7 @@ driver/pdfw.rs	type size_t'	6d59dc6de3
 driver/sprotocol.rs	const ECONNRESET	a2da00fc6a
 driver/sprotocol.rs	const NULL'	5531c13e02
 driver/sprotocol.rs	const __DARWIN_ALIGNBYTES32	f6742f955a
-driver/sprotocol.rs	fn read_	052ac41270 0531221409 17d5f5a33a 2ee7883725 3304b8b8b0 38b0156a70 3c9338e6f2 3fefd29c50 4ec37e455f 6a48163ae0 8ded1b1031 a6a205af5d b5583e5c91 b5583e5c91 c2c4508517 c6a758e0e6 cd23a9a9f9 d6f47db5be e4ab5012ef ffebf860ea
+driver/sprotocol.rs	fn read_	052ac41270 0531221409 17d5f5a33a 2ee7883725 3304b8b8b0 38b0156a70 4ec37e455f 6a48163ae0 6c5b689731 a6a205af5d b5583e5c91 b5583e5c91 c2c4508517 c6a758e0e6 cd23a9a9f9 d6f47db5be e4ab5012ef ffebf860ea
 driver/sprotocol.rs	struct _IO_FILE	e91f2021d3
 driver/sprotocol.rs	struct __sFILE	fdf0cbd777
 driver/sprotocol.rs	struct __sbuf	f68ad658b0
@@ -479,9 +479,9 @@ shared/pitex_buf.rs	const ZLIB_VERSION	7ec70609e9 7ec70609e9 7ec70609e9 81edb81f
 shared/pitex_buf.rs	fn __inline_isfinited	9ba8635b8a
 shared/pitex_buf.rs	fn __inline_isfinitef	2f3d1d733b
 shared/pitex_buf.rs	fn __inline_isfinitel	696b4004f6
-shared/pitex_buf.rs	fn pbuf_real	4b99790d03 4daa3422c9 4e3c63ca98 9fd305f8d9
+shared/pitex_buf.rs	fn pbuf_real	4b99790d03 9fd305f8d9 fa1174f199
 shared/pitex_buf.rs	struct __va_list_tag	e8b5f61166
-shared/pitex_buf.rs	type __builtin_va_list	8cf70288f9 b1bd36eef2
+shared/pitex_buf.rs	type __builtin_va_list	e22534e9ab
 shared/pitex_buf.rs	type size_t'	6d59dc6de3
 tools/selftest.rs	const NULL'	5531c13e02
 tools/selftest.rs	const ZLIB_VERSION	7ec70609e9 7ec70609e9 7ec70609e9 81edb81fee
@@ -656,7 +656,7 @@ xetex/engine/xetex_ext.rs	fn aat_font_get_2	5ea4000261
 xetex/engine/xetex_ext.rs	fn aat_font_get_named	e7e45f5ca0
 xetex/engine/xetex_ext.rs	fn aat_font_get_named_1	ebecb9221a
 xetex/engine/xetex_ext.rs	fn aat_get_font_metrics	4134c90d21
-xetex/engine/xetex_ext.rs	fn aat_print_font_name	35dd39e008 43d1d5f8e3
+xetex/engine/xetex_ext.rs	fn aat_print_font_name	b5fd738d25
 xetex/engine/xetex_ext.rs	fn cgColorToRGBA32	7dbdd3b9df
 xetex/engine/xetex_ext.rs	fn findDictionaryInArray	8da2db73a8
 xetex/engine/xetex_ext.rs	fn findDictionaryInArrayWithIdentifier	a356b776be
@@ -682,11 +682,11 @@ xetex/engine/xetex_ext.rs	fn make_font_def	004935fdde 067658d70c 1c007ea678 2092
 xetex/engine/xetex_ext.rs	fn map_char_to_glyph	7defe8a317
 xetex/engine/xetex_ext.rs	fn map_glyph_to_index	2b3de6f477
 xetex/engine/xetex_ext.rs	fn measure_native_glyph	77489b2121
-xetex/engine/xetex_ext.rs	fn measure_native_node	23b09ab913 4e68a2ccb0 5141af45fb 5e771273c9 6a0b4dd77c 6a0b4dd77c 6a0b4dd77c 704a1d181f 74ee78e792 7d67b96a5b a13e47e0b9 b59dab8d92 d92e542b8a fbaf0098f5 fbaf0098f5
+xetex/engine/xetex_ext.rs	fn measure_native_node	23b09ab913 4e68a2ccb0 5141af45fb 6a0b4dd77c 6a0b4dd77c 6a0b4dd77c 704a1d181f 74ee78e792 7d67b96a5b 809c7f7871 a13e47e0b9 b59dab8d92 d92e542b8a fbaf0098f5 fbaf0098f5
 xetex/engine/xetex_ext.rs	fn print_glyph_name	61ff0362fb
 xetex/engine/xetex_ext.rs	fn real_get_native_glyph_italic_correction	b20750c8f6
 xetex/engine/xetex_ext.rs	fn real_get_native_italic_correction	fa0f974d0e
-xetex/engine/xetex_ext.rs	fn real_get_native_word_cp	1c007ea678 57361f1aa1 5c35ca6b2d 7c7d50c8f7 7cf95d2d0b 96ed520f59 a0efb66dac c8aedf693d
+xetex/engine/xetex_ext.rs	fn real_get_native_word_cp	51b013788a 57361f1aa1 5c35ca6b2d 7c7d50c8f7 7cf95d2d0b a0efb66dac c8aedf693d
 xetex/engine/xetex_ext.rs	fn release_font_engine	a256b22b2c
 xetex/engine/xetex_ext.rs	fn store_justified_native_glyphs	c0474eabb6
 xetex/engine/xetex_ext.rs	fn tan	2081fe75f0
@@ -727,7 +727,7 @@ xetex/engine/xetex_ext.rs	static kCTVerticalFormsAttributeName	16a0f26de4
 xetex/engine/xetex_ext.rs	static kXeTeXEmboldenAttributeName	7c06cdefaa
 xetex/engine/xetex_ext.rs	struct CFRange	0829ecd867
 xetex/engine/xetex_ext.rs	struct CGAffineTransform	13020f632f
-xetex/engine/xetex_ext.rs	struct FixedPoint	9f779d6b54 aed9f5e8de
+xetex/engine/xetex_ext.rs	struct FixedPoint	3e27c92880
 xetex/engine/xetex_ext.rs	type Boolean	c1951cd75e
 xetex/engine/xetex_ext.rs	type C2RustUnnamed	a1012ca9a8
 xetex/engine/xetex_ext.rs	type CFArrayRef	29f9c0508a
@@ -785,7 +785,7 @@ xetex/engine/xetex_io.rs	const U_MF_UNKNOWN_FUNCTION_ERROR	eaf56e5b8a
 xetex/engine/xetex_io.rs	const U_MF_UNRESOLVED_VARIABLE_ERROR	667d7d96c8
 xetex/engine/xetex_io.rs	const U_MF_VARIANT_KEY_MISMATCH_ERROR	046819046c
 xetex/engine/xetex_io.rs	fn input_line	21a670cdaf 21a670cdaf
-xetex/engine/xetex_io.rs	fn make_utf16_name	30f488ac3c 30f488ac3c 47b0581b6f 47b0581b6f 565e660cec 565e660cec 638b621cac 638b621cac
+xetex/engine/xetex_io.rs	fn make_utf16_name	30f488ac3c 30f488ac3c 30f488ac3c 47b0581b6f 47b0581b6f 47b0581b6f 565e660cec 565e660cec 565e660cec 638b621cac 638b621cac 638b621cac
 xetex/engine/xetex_io.rs	fn set_input_file_encoding	3f37eaac16 4571220bd1
 xetex/engine/xetex_io.rs	fn u_close	4571220bd1
 xetex/engine/xetex_io.rs	fn ucnv_close_74	535a01031c
@@ -1066,7 +1066,7 @@ xetex/engine/xetex_macos.rs	union memory_word	223bf845c6
 xetex/engine/xetex_macos.rs	use core :: ffi :: { c_int ,	1e314b714a
 xetex/engine/xetex_math.rs	const NULL'	5531c13e02
 xetex/engine/xetex_math.rs	fn make_op	ed13222825
-xetex/engine/xetex_math.rs	fn mlist_to_hlist	e0ec8b931f e0ec8b931f
+xetex/engine/xetex_math.rs	fn mlist_to_hlist	e0ec8b931f e0ec8b931f e0ec8b931f
 xetex/engine/xetex_math.rs	type int32_t'	47da50339c
 xetex/engine/xetex_math.rs	type uint16_t'	f5113ea4a7
 xetex/engine/xetex_math.rs	type uint32_t'	a5931251e1
@@ -1104,10 +1104,10 @@ xetex/engine/xetex_synctex.rs	type int32_t'	47da50339c
 xetex/engine/xetex_synctex.rs	type size_t'	6d59dc6de3
 xetex/engine/xetex_synctex.rs	type uint16_t'	f5113ea4a7
 xetex/engine/xetex_texmfmp.rs	const NULL'	5531c13e02
-xetex/engine/xetex_texmfmp.rs	fn gettexstring	4e45d4673b 4e45d4673b c614b4a30b c614b4a30b e34ea30b45 e34ea30b45
+xetex/engine/xetex_texmfmp.rs	fn gettexstring	4e45d4673b 4e45d4673b 4e45d4673b c614b4a30b c614b4a30b c614b4a30b e34ea30b45 e34ea30b45 e34ea30b45
 xetex/engine/xetex_texmfmp.rs	fn gettimeofday	f19928677b
 xetex/engine/xetex_texmfmp.rs	fn makepdftime	dc7e176593 dc7e176593
-xetex/engine/xetex_texmfmp.rs	fn maketexstring	2bea5bd432 2bea5bd432 aaae7cb9b0 aaae7cb9b0 b1272b13c4 b1272b13c4 d9c2ce06a7 d9c2ce06a7
+xetex/engine/xetex_texmfmp.rs	fn maketexstring	2bea5bd432 2bea5bd432 2bea5bd432 aaae7cb9b0 aaae7cb9b0 aaae7cb9b0 b1272b13c4 b1272b13c4 b1272b13c4 d9c2ce06a7 d9c2ce06a7 d9c2ce06a7
 xetex/engine/xetex_texmfmp.rs	fn snprintf	75f8e0fe5d
 xetex/engine/xetex_texmfmp.rs	struct tm	0f9d0bfeed
 xetex/engine/xetex_texmfmp.rs	type int32_t'	ea1f9144bd
@@ -1121,13 +1121,13 @@ xetex/engine/xetex_xetex0.rs	const NULL'	5531c13e02
 xetex/engine/xetex_xetex0.rs	const NULL_0	62787090e3
 xetex/engine/xetex_xetex0.rs	fn copy_node_list	1b5cfc27f4 4d74440c32 ee6b5e70ac
 xetex/engine/xetex_xetex0.rs	fn hpack	13d8099c81 4d74440c32 ad530011c6 ee6b5e70ac
-xetex/engine/xetex_xetex0.rs	fn just_copy	16063c4137 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 485e87cddf 658caaa6b0 a08e801b66 b3908b1d87 dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf f11d34ff90 f32b50f7d0
+xetex/engine/xetex_xetex0.rs	fn just_copy	16063c4137 16063c4137 16063c4137 16063c4137 16063c4137 16063c4137 16063c4137 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 1b5cfc27f4 485e87cddf 658caaa6b0 658caaa6b0 658caaa6b0 658caaa6b0 658caaa6b0 658caaa6b0 658caaa6b0 a08e801b66 a08e801b66 a08e801b66 a08e801b66 a08e801b66 a08e801b66 a08e801b66 b3908b1d87 b3908b1d87 b3908b1d87 b3908b1d87 b3908b1d87 b3908b1d87 b3908b1d87 dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf dacd7febcf f11d34ff90 f11d34ff90 f11d34ff90 f11d34ff90 f11d34ff90 f11d34ff90 f11d34ff90 f32b50f7d0
 xetex/engine/xetex_xetex0.rs	fn new_native_character	1b5cfc27f4
 xetex/engine/xetex_xetex0.rs	fn new_native_word_node	1b5cfc27f4
 xetex/engine/xetex_xetex0.rs	fn print_cmd_chr	4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 4d74440c32 ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac ee6b5e70ac
 xetex/engine/xetex_xetex0.rs	fn short_display	4d74440c32 ee6b5e70ac
 xetex/engine/xetex_xetex0.rs	fn show_node_list	4d74440c32 ee6b5e70ac
-xetex/engine/xetex_xetex0.rs	fn start_input	6da82fbafc 6da82fbafc ad8d371cb2 ad8d371cb2 e4016f0036 e4016f0036 f7a6acc215 f7a6acc215
+xetex/engine/xetex_xetex0.rs	fn start_input	6da82fbafc 6da82fbafc 6da82fbafc ad8d371cb2 ad8d371cb2 ad8d371cb2 e4016f0036 e4016f0036 e4016f0036 f7a6acc215 f7a6acc215 f7a6acc215
 xetex/engine/xetex_xetex0.rs	type CFDictionaryRef	a4287d470a
 xetex/engine/xetex_xetex0.rs	type Fixed	ff5a090b93
 xetex/engine/xetex_xetex0.rs	type SInt32	2fee16f656
@@ -1149,7 +1149,7 @@ xetex/main/fork.rs	const SOCK_SEQPACKET	797e5de608
 xetex/main/fork.rs	const SOCK_STREAM	95014366c6
 xetex/main/fork.rs	const SOL_SOCKET	b05774721e
 xetex/main/fork.rs	const __DARWIN_ALIGNBYTES32	f6742f955a
-xetex/main/fork.rs	fn send_child_fd	02de8e4a5f 02de8e4a5f 052ac41270 0531221409 17d5f5a33a 2c87d949e0 2ee7883725 3304b8b8b0 33981dfe24 3536ef4a91 3536ef4a91 38b0156a70 3c9338e6f2 3fefd29c50 3fefd29c50 3fefd29c50 47cdfd56ac 48b4f72547 4e2e523ccb 4ec37e455f 4ec37e455f 632509c3f9 6a48163ae0 7978c396a7 7c18603329 7f7a2c65ab 8ded1b1031 8ded1b1031 8ded1b1031 a17ae14227 a2d5cadbfb a6a205af5d b5583e5c91 bcc973ce84 c6a758e0e6 cd23a9a9f9 d6f47db5be e4ab5012ef e4ab5012ef ffebf860ea
+xetex/main/fork.rs	fn send_child_fd	02de8e4a5f 02de8e4a5f 0531221409 17d5f5a33a 2c87d949e0 2ee7883725 3304b8b8b0 33981dfe24 3536ef4a91 3536ef4a91 38b0156a70 3c9338e6f2 3fefd29c50 3fefd29c50 3fefd29c50 47cdfd56ac 48b4f72547 4e2e523ccb 4ec37e455f 4ec37e455f 632509c3f9 6a48163ae0 6c707fc8e2 7978c396a7 7c18603329 7f7a2c65ab 8ded1b1031 8ded1b1031 8ded1b1031 a17ae14227 a2d5cadbfb a6a205af5d b5583e5c91 bcc973ce84 c6a758e0e6 d6f47db5be e4ab5012ef e4ab5012ef ffebf860ea
 xetex/main/fork.rs	fn texpresso_fork_with_channel	12e8af1cfd 12e8af1cfd 12e8af1cfd 3b2c647c5b 48812f27f1 48812f27f1
 xetex/main/fork.rs	struct _IO_FILE	e91f2021d3
 xetex/main/fork.rs	struct __sFILE	fdf0cbd777
@@ -1181,7 +1181,7 @@ xetex/main/main.rs	const NULL	601aa7c4bc
 xetex/main/main.rs	const NULL'	f5b98dd64a
 xetex/main/main.rs	const O_CREAT	4d09aaafb2
 xetex/main/main.rs	const O_RDWR	69ab5c0119
-xetex/main/main.rs	const R_OK	10c284756b b1787da4fe
+xetex/main/main.rs	const R_OK	fb1946ec15
 xetex/main/main.rs	const UINT64_MAX	ca0dd6991c ca0dd6991c
 xetex/main/main.rs	fn bootstrap_format	21fa8b274b 21fa8b274b 21fa8b274b 21fa8b274b 21fa8b274b 21fa8b274b
 xetex/main/main.rs	fn lock_format	21fa8b274b 21fa8b274b 21fa8b274b
@@ -1206,7 +1206,7 @@ xetex/main/main.rs	type _IO_codecvt	a7d71ea72a
 xetex/main/main.rs	type _IO_lock_t	7a15151e94
 xetex/main/main.rs	type _IO_marker	7d9a2c2107
 xetex/main/main.rs	type _IO_wide_data	01d8f45110
-xetex/main/main.rs	type __builtin_va_list	8cf70288f9 b1bd36eef2
+xetex/main/main.rs	type __builtin_va_list	e22534e9ab
 xetex/main/main.rs	type __gnuc_va_list	94b9ecbfa7
 xetex/main/main.rs	type __sFILEX	1e458dc23e
 xetex/main/main.rs	type blkcnt_t	0f8d872a05
@@ -1265,8 +1265,8 @@ xetex/main/texpresso_protocol.rs	type uint8_t'	cf63392fa0
 xetex/main/zlib_md5.rs	const NULL'	5531c13e02
 xetex/main/zlib_md5.rs	const ZLIB_VERSION	7ec70609e9 7ec70609e9 7ec70609e9 81edb81fee
 xetex/main/zlib_md5.rs	fn _picohash_md5_body	0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 0194965f42 02a83fc361 0410298117 060d717492 068484ce4f 087152fcae 089d6753eb 0913cbbb03 098341e9bc 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a039e21ea 0a86d5d29b 0dea4eb9a5 0ef51fca2a 10b32721d0 10b32721d0 10b32721d0 10b32721d0 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 141c8c08e9 1512e31c18 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 17d5f5a33a 1a66eb2582 1ac0bf8124 1c67a59c88 1d632ddf20 1f03257ddb 20e6f9d15c 20f2f6bc86 214c25a663 21f75b9b2d 2276cd1434 25086f6211 25e4e43000 260fa64ce1 263afab93b 2720322934 288de0b1c0 2cdb1e0eb4 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2e9f6098fc 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2ee7883725 2fb9918b3c 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 32243dd949 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 3479063327 349bab9934 359a5e1f26 35fa0b6a9f 36304358d3 38133e28e5 38393f9af5 3bfa168501 3ca45bcdc9 3da7d307a2 3e25fd0174 42ac32a218 4778fcd49a 4876c05f3f 4876c05f3f 4876c05f3f 48cefeb278 498509e7d4 4adaff7b34 4adaff7b34 4adaff7b34 4adaff7b34 4c839e2b0f 4c87640d42 4ced8f9214 4f1dfdc6a8 4fbea3a46c 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 52dae44b7f 53a37a0a58 54d98dc160 55431a7cde 55fc1fbefb 57d490ddac 585ea48052 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 587bae7288 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5af6ff2b20 5cafe031b4 5e7938d5dd 5fbbde1461 620d9fd315 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 620f3cf9fc 64a71f2ea1 655716fd24 66583b38ea 67de7490f7 6a74840897 6aa1fe6fda 6aabea0b39 6ae0ba289a 6b5342f508 6df602f5ae 6e85523a5d 6ebb54fd47 6f634846c3 6ff27ec44a 7052d860a8 71ee44623f 7d140ea6ca 7d233d71ad 7d233d71ad 7d233d71ad 7e16c8fc76 7e7979efee 7f0996e6ec 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 823a71959a 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 84ace61e19 851a85d457 86649264e2 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 869e0463d9 88f136f666 89f57bfec2 8e1d0bf396 8f10ca07d4 8f609680a2 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 90657b824c 92716433d8 93c89921be 96453fbe7c 9831ba1820 98fb72dc3f 9aa510613f 9ba30bb0dc 9bd026bbfd 9cbd5b1d30 9ccf46d3af 9d62d06ed6 9e32ca6386 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9f4fccf175 9fd2b0b6d2 a0a9c6e234 a19d41ef91 a4d27c812f a61d786571 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a6ee1cde10 a768a74a88 a8eb671503 a9f2c8ee45 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 aa73b40ad0 ab0edbab6d ad082e5283 af2e5cf0ab b28a504a32 b3f2794505 b422689c94 bd7517530d bf60b36502 c0136a3e71 c02b009ec0 c4ec27b49f c5c49decdb c5e9c63ac3 c67e3a7efa c748588177 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c896242540 c897cc62b4 caaddbb268 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 cd23a9a9f9 d336c8f1fd d3492cde88 d3492cde88 d3492cde88 d57d16005b d87d1f4e03 d88be4a53f d88be4a53f d8c4d26fc8 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 d9ad044813 daa12f9dd9 dc50bf7c49 dde1ae0538 de40aaa1fd de4dab1441 df091d9c53 df091d9c53 df091d9c53 df091d9c53 e09e367a48 e308603cb3 e3c886547b e8714d83d6 ed785ac296 ed785ac296 ed785ac296 ed785ac296 edd91781cd efddfbc76d f0f71c4b80 f1e2b2a418 f2e2680c75 f4563aa86b f4d0a61770 f4df7af071 f4f03d6615 f54a44d7ae f6e7b05304 f6e7b05304 fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d fb7c4ddc4d ff33b5781e ff54d37448 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ff756c5c61 ffd2b24884
-xetex/main/zlib_md5.rs	fn _picohash_md5_init	0db73736f8 0db73736f8
-xetex/main/zlib_md5.rs	fn _picohash_md5_update	2869f4446d 7ea20160ec e4ab5012ef
+xetex/main/zlib_md5.rs	fn _picohash_md5_init	0db73736f8 823a71959a
+xetex/main/zlib_md5.rs	fn _picohash_md5_update	08e97a1547 7ea20160ec e4ab5012ef
 xetex/main/zlib_md5.rs	type size_t'	6d59dc6de3
 xetex/main/zlib_md5.rs	type ssize_t'	8c13cf69e6
 xetex/main/zlib_md5.rs	type uint32_t'	a5931251e1

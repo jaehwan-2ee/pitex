@@ -26,9 +26,11 @@ const SPELLING = [
 function tokens(text) {
   const all = (text.match(TOKEN) ?? []).filter((t) => !/^(\s|\/\/|\/\*)/.test(t))
     .map((t) => SPELLING.reduce((s, [re, to]) => s.replace(re, to), t));
-  // rustfmt and C2Rust disagree on trailing commas, `;` before `}`, and C2Rust's random block labels.
+  // C2Rust numbers its goto-emulation blocks at random: `current_block = 9524438463158159541;` and the matching arms.
+  const labels = new Set(all.filter((t, i) => all[i - 2] === 'current_block' && all[i - 1] === '=' && /^\d+$/.test(t)));
+  // rustfmt and C2Rust disagree on trailing commas and `;` before `}`.
   return all.filter((t, i) => !(t === ',' && ')]}>'.includes(all[i + 1])) && !(t === ';' && all[i + 1] === '}'))
-    .map((t, i, a) => (a[i - 2] === 'current_block' && /^\d+$/.test(t)) || (/^\d{8,}$/.test(t) && a[i + 1] === '=>') ? 'N' : t);
+    .map((t, i, a) => (labels.has(t) ? 'N' : t));
 }
 
 // fn/struct/impl/extern blocks end at their brace; static/const/type/use at `;`.
@@ -73,24 +75,34 @@ function index(file) {
 }
 
 // Myers diff of two token arrays -> hunks as [removed, added] token strings.
+// Common ends are trimmed first; the trace keeps only the live diagonals (O(D^2) ints).
 function hunks(a, b) {
-  if (a.join(' ') === b.join(' ')) return [];
-  const max = a.length + b.length, v = new Map([[1, 0]]), trace = [];
-  outer: for (let d = 0; d <= max; d++) {
-    trace.push(new Map(v));
+  let lo = 0, ha = a.length, hb = b.length;
+  while (lo < ha && lo < hb && a[lo] === b[lo]) lo++;
+  while (ha > lo && hb > lo && a[ha - 1] === b[hb - 1]) { ha--; hb--; }
+  if (lo === ha && lo === hb) return [];
+  a = a.slice(lo, ha); b = b.slice(lo, hb);
+  const whole = [[a.join(' '), b.join(' ')]];
+  if (!a.length || !b.length) return whole;
+  const max = a.length + b.length, off = max + 1, v = new Int32Array(2 * max + 3), trace = [];
+  v[off + 1] = 0;
+  let found = false;
+  for (let d = 0; d <= max && !found; d++) {
+    if (d > 20000) return whole; // too different to align usefully; one hunk
+    trace.push(v.slice(off - d - 1, off + d + 2));
     for (let k = -d; k <= d; k += 2) {
-      let x = k === -d || (k !== d && v.get(k - 1) < v.get(k + 1)) ? v.get(k + 1) : v.get(k - 1) + 1;
+      let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
       let y = x - k;
       while (x < a.length && y < b.length && a[x] === b[y]) { x++; y++; }
-      v.set(k, x);
-      if (x >= a.length && y >= b.length) break outer;
+      v[off + k] = x;
+      if (x >= a.length && y >= b.length) { found = true; break; }
     }
   }
   const ops = [];
   for (let d = trace.length - 1, x = a.length, y = b.length; d > 0; d--) {
-    const vd = trace[d], k = x - y;
-    const prev = k === -d || (k !== d && vd.get(k - 1) < vd.get(k + 1)) ? k + 1 : k - 1;
-    const px = vd.get(prev), py = px - prev;
+    const vd = trace[d], at = (k) => vd[k + d + 1], k = x - y;
+    const prev = k === -d || (k !== d && at(k - 1) < at(k + 1)) ? k + 1 : k - 1;
+    const px = at(prev), py = px - prev;
     while (x > px && y > py) { ops.push(['=']); x--; y--; }
     ops.push(x === px ? ['+', b[--y]] : ['-', a[--x]]);
   }
