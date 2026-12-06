@@ -118,3 +118,29 @@ fn reselecting_a_superseded_file_keeps_its_session() {
     assert!(held.same_session(&session), "the registry lost the active tab's session");
     assert_eq!(model.registry.count(), 1);
 }
+
+/// A save that fails keeps the workspace and its unsaved text on screen, as
+/// on the Mac: the error page is only for opening.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_keeps_the_workspace_and_its_unsaved_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut model, dir, [a, _, _]) = project("failed-save");
+    activate(&mut model, &a);
+    model.phase = WorkspacePhase::Ready;
+    let session = model.registered_sessions[0].clone();
+    let draft = session.apply(DocumentMutation::ReplaceText("unsaved draft\n".into()), 0).unwrap();
+    model.document_snapshot = Some(draft);
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let root = std::fs::write(dir.0.join("probe"), b"").is_ok();
+    model.save();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        return;
+    }
+    assert!(matches!(model.phase, WorkspacePhase::Ready), "{:?}", model.phase);
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "unsaved draft\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+}
