@@ -1721,22 +1721,32 @@ impl AppState {
             abs_paths.push(abs);
         }
 
-        if let Some(remote) = &self.model.remote {
-            for rel in &top {
-                remote.sync.trash_entry(rel).map_err(|e| e.to_string())?;
+        // One item at a time: a failed item must not hide the ones already trashed.
+        let mut trashed = Vec::new();
+        let mut error = None;
+        for (rel, abs) in top.iter().zip(abs_paths) {
+            let result = match &self.model.remote {
+                Some(remote) => remote.sync.trash_entry(rel).map_err(|e| e.to_string()),
+                None => PlatformWorkspaceOpener
+                    .trash_items(std::slice::from_ref(&abs))
+                    .map_err(|e| e.to_string()),
+            };
+            match result {
+                Ok(()) => trashed.push(abs),
+                Err(message) => {
+                    error.get_or_insert(message);
+                }
             }
-        } else {
-            PlatformWorkspaceOpener
-                .trash_items(&abs_paths)
-                .map_err(|e| e.to_string())?;
         }
 
-        self.model.close_documents_under(&abs_paths);
-        self.model.rescan_project();
-        self.restart_embedded_preview();
-        self.refresh_after_document_change();
-        self.install_watchers();
-        Ok(())
+        if !trashed.is_empty() {
+            self.model.close_documents_under(&trashed);
+            self.model.rescan_project();
+            self.restart_embedded_preview();
+            self.refresh_after_document_change();
+            self.install_watchers();
+        }
+        error.map_or(Ok(()), Err)
     }
 
     // ── Reveal, Open with Default App, Copy Path, Open in Terminal, Main ────
@@ -2051,17 +2061,17 @@ impl AppState {
         } else {
             Vec::new()
         };
-        let created = if let Some(remote) = &self.model.remote {
+        let (created, error) = if let Some(remote) = &self.model.remote {
             let sync = remote.sync.clone();
-            let created = {
+            let (created, error) = {
                 let _write_gate = remote_core::MirrorWrites::shared().ticket();
                 workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
                     let rel = workspace_ops::relative_posix_path(existing, &root)
                         .ok_or_else(|| "Conflicting path is outside the project.".to_string())?;
                     sync.trash_entry(&rel).map_err(|e| e.to_string())
                 })
-                .map_err(|e| e.to_string())?
             };
+            let mut error = error.map(|e| e.to_string());
             let mut dirs = Vec::new();
             for path in &created {
                 if path.is_dir() {
@@ -2073,18 +2083,22 @@ impl AppState {
                     let _ = sync.create_directory(&rel);
                 }
             }
-            sync.push().map_err(|e| e.to_string())?;
-            created
+            if let Err(push) = sync.push() {
+                error.get_or_insert(push.to_string());
+            }
+            (created, error)
         } else {
-            workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
+            let (created, error) = workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
                 PlatformWorkspaceOpener
                     .trash_items(&[existing.to_path_buf()])
                     .map_err(|e| e.to_string())
-            })
-            .map_err(|e| e.to_string())?
+            });
+            (created, error.map(|e| e.to_string()))
         };
-        if !replaced_dests.is_empty() {
-            self.model.close_documents_under(&replaced_dests);
+        let replaced: Vec<PathBuf> =
+            created.iter().filter(|dest| replaced_dests.contains(dest)).cloned().collect();
+        if !replaced.is_empty() {
+            self.model.close_documents_under(&replaced);
         }
         if !created.is_empty() {
             self.model.rescan_project();
@@ -2097,7 +2111,10 @@ impl AppState {
             self.refresh_after_document_change();
             self.install_watchers();
         }
-        Ok(created)
+        match error {
+            Some(message) => Err(message),
+            None => Ok(created),
+        }
     }
 
     pub fn apply_workspace_move(
@@ -2119,6 +2136,7 @@ impl AppState {
         } else {
             Vec::new()
         };
+        let mut error: Option<String> = None;
         let moved = if let Some(remote) = &self.model.remote {
             let sync = remote.sync.clone();
             let mut moved = Vec::new();
@@ -2143,19 +2161,21 @@ impl AppState {
                 let Some(to_rel) = workspace_ops::relative_posix_path(&dest_path, &root) else {
                     continue;
                 };
-                sync.move_entry(&from_rel, &to_rel, replace)
-                    .map_err(|e| e.to_string())?;
+                if let Err(e) = sync.move_entry(&from_rel, &to_rel, replace) {
+                    error.get_or_insert(e.to_string());
+                    continue;
+                }
                 self.workspace_selection.remap_prefix(&from_rel, &to_rel);
                 moved.push((op.source.clone(), dest_path));
             }
             moved
         } else {
-            let moved = workspace_ops::execute_move(ops, policy, &mut |existing| {
+            let (moved, failed) = workspace_ops::execute_move(ops, policy, &mut |existing| {
                 PlatformWorkspaceOpener
                     .trash_items(&[existing.to_path_buf()])
                     .map_err(|e| e.to_string())
-            })
-            .map_err(|e| e.to_string())?;
+            });
+            error = failed.map(|e| e.to_string());
             for (old, new) in &moved {
                 if let (Some(old_rel), Some(new_rel)) = (
                     workspace_ops::relative_posix_path(old, &root),
@@ -2166,13 +2186,21 @@ impl AppState {
             }
             moved
         };
-        if !replaced_dests.is_empty() {
-            self.model.close_documents_under(&replaced_dests);
+        let replaced: Vec<PathBuf> = moved
+            .iter()
+            .map(|(_, dest)| dest.clone())
+            .filter(|dest| replaced_dests.contains(dest))
+            .collect();
+        if !replaced.is_empty() {
+            self.model.close_documents_under(&replaced);
         }
         if !moved.is_empty() {
             self.finish_after_moves(&moved, offer_ref_update);
         }
-        Ok(moved)
+        match error {
+            Some(message) => Err(message),
+            None => Ok(moved),
+        }
     }
 
     // ── Drag-and-drop: Workspace file into Editor ───────────────────────────
