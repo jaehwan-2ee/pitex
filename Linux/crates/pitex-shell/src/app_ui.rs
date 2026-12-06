@@ -475,7 +475,7 @@ pub struct AppState {
     allow_window_close: bool,
     remote_save_building: bool,
     /// This window's crash-recovery copies (`buffer_recovery`).
-    pub(crate) recovery: Option<document_session_core::RecoveryStore>,
+    pub(crate) recovery: Option<crate::buffer_recovery::RecoveryWriter>,
     /// Last recorded `(store_dir, project_url, dirty sessions)` signature;
     /// skips 5 s idle re-cloning and re-hashing of unchanged buffers.
     pub(crate) recovery_signature: Option<crate::buffer_recovery::RecoverySignature>,
