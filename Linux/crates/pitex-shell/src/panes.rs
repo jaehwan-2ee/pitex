@@ -1765,7 +1765,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
 
     // Page navigation + zoom.
-    let nav = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let nav = gtk4::FlowBox::new();
     nav.set_margin_start(10);
     nav.set_margin_end(10);
     nav.set_margin_top(4);
@@ -1836,18 +1836,47 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
             with_state_mut(&s, move |s| s.set_pdf_invert(on));
         });
     }
-    nav.append(&prev);
-    nav.append(&next);
-    nav.append(&page_entry);
-    nav.append(&page_label);
-    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
-    nav.append(&spacer);
-    nav.append(&zoom_out);
-    nav.append(&zoom_label);
-    nav.append(&zoom_in);
-    nav.append(&fit);
-    nav.append(&invert);
+    let find = gtk4::ToggleButton::new();
+    find.set_icon_name("edit-find-symbolic");
+    compat::initial_tooltip(&find, &tr(lang, "preview.find"));
+    a11y(&find, "pitex.pdf.find", "preview.find");
+    {
+        let s = state.clone();
+        find.connect_toggled(move |b| {
+            let on = b.is_active();
+            with_state_mut(&s, move |s| s.set_pdf_find_visible(on));
+        });
+    }
+    let sidebar_toggle = gtk4::ToggleButton::new();
+    sidebar_toggle.set_icon_name("sidebar-show-symbolic");
+    compat::initial_tooltip(&sidebar_toggle, &tr(lang, "preview.sidebar"));
+    a11y(&sidebar_toggle, "pitex.pdf.sidebar", "preview.sidebar");
+    // The page and view groups wrap onto a second line in a narrow column
+    // instead of widening it.
+    let group = |widgets: &[&gtk4::Widget]| {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        for widget in widgets {
+            row.append(*widget);
+        }
+        row
+    };
+    nav.set_selection_mode(gtk4::SelectionMode::None);
+    nav.set_homogeneous(false);
+    nav.set_column_spacing(12);
+    nav.set_row_spacing(4);
+    nav.set_max_children_per_line(2);
+    for row in [
+        group(&[sidebar_toggle.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), page_entry.upcast_ref(), page_label.upcast_ref()]),
+        group(&[zoom_out.upcast_ref(), zoom_label.upcast_ref(), zoom_in.upcast_ref(), fit.upcast_ref(), invert.upcast_ref(), find.upcast_ref()]),
+    ] {
+        nav.insert(&row, -1);
+        // Keyboard focus belongs to the buttons, not the flow box cells.
+        if let Some(cell) = row.parent() {
+            cell.set_focusable(false);
+        }
+    }
+    ui.pdf_find_button.replace(Some(find));
+    ui.pdf_sidebar_button.replace(Some(sidebar_toggle.clone()));
     ui.pdf_page_entry.replace(Some(page_entry));
     ui.pdf_zoom_label.replace(Some(zoom_label));
     ui.pdf_fit_button.replace(Some(fit));
@@ -1941,7 +1970,23 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     highlight.set_can_target(false);
     ui.pdf_highlight.replace(Some(highlight));
     ui.pdf_scroll.replace(Some(scroll.clone()));
-    root.append(&scroll);
+    root.append(&build_pdf_find_bar(state, ui, lang));
+    let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    body.set_vexpand(true);
+    let sidebar = build_pdf_sidebar(state, ui, lang);
+    sidebar.set_visible(false);
+    {
+        let s = state.clone();
+        let sidebar = sidebar.clone();
+        sidebar_toggle.connect_toggled(move |b| {
+            sidebar.set_visible(b.is_active());
+            with_state_mut(&s, |s| s.refresh_pdf_sidebar());
+        });
+    }
+    scroll.set_hexpand(true);
+    body.append(&sidebar);
+    body.append(&scroll);
+    root.append(&body);
 
     // Empty state shown when no PDF is available.
     let empty = adw::StatusPage::new();
@@ -1962,6 +2007,206 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     outer.append(&root);
     outer.append(&markdown);
     outer.upcast()
+}
+
+/// Width of a sidebar thumbnail, in pixels.
+pub(crate) const PDF_THUMB_WIDTH: f64 = 110.0;
+
+/// Find in PDF: the query field, the hit count, previous/next and close.
+/// Enter steps forward, Shift+Enter back, Escape closes.
+fn build_pdf_find_bar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'static str) -> gtk4::Box {
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    bar.set_margin_start(10);
+    bar.set_margin_end(10);
+    bar.set_margin_bottom(4);
+    let entry = gtk4::SearchEntry::new();
+    entry.set_hexpand(true);
+    entry.set_placeholder_text(Some(&tr(lang, "preview.find")));
+    a11y(&entry, "pitex.pdf.findField", "preview.find");
+    let count = gtk4::Label::new(None);
+    count.add_css_class("dim-label");
+    count.add_css_class("caption");
+    let previous = gtk4::Button::from_icon_name("go-up-symbolic");
+    compat::initial_tooltip(&previous, &tr(lang, "preview.find_previous"));
+    a11y(&previous, "pitex.pdf.findPrevious", "preview.find_previous");
+    let next = gtk4::Button::from_icon_name("go-down-symbolic");
+    compat::initial_tooltip(&next, &tr(lang, "preview.find_next"));
+    a11y(&next, "pitex.pdf.findNext", "preview.find_next");
+    {
+        let s = state.clone();
+        entry.connect_search_changed(move |e| {
+            let query = e.text().to_string();
+            with_state_mut(&s, move |s| s.pdf_find(query));
+        });
+    }
+    {
+        let s = state.clone();
+        entry.connect_activate(move |_| with_state_mut(&s, |s| s.pdf_find_step(true)));
+    }
+    {
+        let s = state.clone();
+        entry.connect_stop_search(move |_| with_state_mut(&s, |s| s.set_pdf_find_visible(false)));
+    }
+    let keys = gtk4::EventControllerKey::new();
+    {
+        let s = state.clone();
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter)
+                && modifiers.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+            {
+                with_state_mut(&s, |s| s.pdf_find_step(false));
+                return gtk4::glib::Propagation::Stop;
+            }
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    entry.add_controller(keys);
+    {
+        let s = state.clone();
+        previous.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_find_step(false)));
+    }
+    {
+        let s = state.clone();
+        next.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_find_step(true)));
+    }
+    bar.append(&entry);
+    bar.append(&count);
+    bar.append(&previous);
+    bar.append(&next);
+    bar.set_visible(false);
+    ui.pdf_find_bar.replace(Some(bar.clone()));
+    ui.pdf_find_entry.replace(Some(entry));
+    ui.pdf_find_label.replace(Some(count));
+    bar
+}
+
+/// Outline and thumbnails beside the pages, filled for each document by
+/// `fill_pdf_outline` / `fill_pdf_thumbnails`.
+fn build_pdf_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'static str) -> gtk4::Box {
+    let sidebar = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    sidebar.set_size_request(PDF_THUMB_WIDTH as i32 + 40, -1);
+    a11y(&sidebar, "pitex.pdf.sidebarPane", "preview.sidebar");
+    let stack = gtk4::Stack::new();
+    stack.set_vexpand(true);
+    let outline = gtk4::ListBox::new();
+    outline.set_selection_mode(gtk4::SelectionMode::None);
+    outline.set_activate_on_single_click(true);
+    a11y(&outline, "pitex.pdf.outline", "preview.outline");
+    let empty = gtk4::Label::new(Some(&tr(lang, "preview.no_outline")));
+    empty.add_css_class("dim-label");
+    empty.set_wrap(true);
+    empty.set_margin_top(12);
+    outline.set_placeholder(Some(&empty));
+    {
+        let s = state.clone();
+        outline.connect_row_activated(move |_, row| {
+            let index = row.index().max(0) as usize;
+            with_state_mut(&s, move |s| {
+                if let Some(target) = s.pdf_sidebar_outline.get(index).and_then(|i| i.target.clone()) {
+                    s.pdf_follow_target(target);
+                }
+            });
+        });
+    }
+    let outline_scroll = gtk4::ScrolledWindow::new();
+    outline_scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
+    outline_scroll.set_child(Some(&outline));
+    // Icons keep the switcher (and so the sidebar) narrow; titles stay as tooltips.
+    stack.add_titled(&outline_scroll, Some("outline"), &tr(lang, "preview.outline"))
+        .set_icon_name("view-list-symbolic");
+    let thumbs = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    thumbs.set_margin_top(6);
+    thumbs.set_margin_bottom(6);
+    let thumb_scroll = gtk4::ScrolledWindow::new();
+    thumb_scroll.set_hscrollbar_policy(gtk4::PolicyType::Never);
+    thumb_scroll.set_child(Some(&thumbs));
+    a11y(&thumb_scroll, "pitex.pdf.thumbnails", "preview.thumbnails");
+    {
+        let s = state.clone();
+        thumb_scroll.vadjustment().connect_value_changed(move |_| with_state_mut(&s, |s| s.render_visible_pdf_thumbnails()));
+    }
+    {
+        let s = state.clone();
+        thumb_scroll.connect_map(move |_| with_state_mut(&s, |s| s.render_visible_pdf_thumbnails()));
+    }
+    stack.add_titled(&thumb_scroll, Some("thumbnails"), &tr(lang, "preview.thumbnails"))
+        .set_icon_name("view-grid-symbolic");
+    let switcher = gtk4::StackSwitcher::new();
+    switcher.set_stack(Some(&stack));
+    switcher.set_halign(gtk4::Align::Center);
+    sidebar.append(&switcher);
+    sidebar.append(&stack);
+    ui.pdf_sidebar.replace(Some(sidebar.clone()));
+    ui.pdf_sidebar_stack.replace(Some(stack.clone()));
+    ui.pdf_outline_list.replace(Some(outline));
+    ui.pdf_thumb_scroll.replace(Some(thumb_scroll));
+    ui.pdf_thumb_box.replace(Some(thumbs));
+    let wrapper = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    wrapper.append(&sidebar);
+    wrapper.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+    // The separator hides with the sidebar.
+    sidebar.bind_property("visible", &wrapper, "visible").sync_create().build();
+    wrapper
+}
+
+/// One row per outline entry, indented by depth; a placeholder when empty.
+pub(crate) fn fill_pdf_outline(items: &[crate::pdf::PdfOutlineItem]) {
+    UI.with(|ui| {
+        let Some(list) = ui.pdf_outline_list.borrow().clone() else { return };
+        while let Some(row) = list.row_at_index(0) {
+            list.remove(&row);
+        }
+        for item in items {
+            let label = gtk4::Label::new(Some(&item.title));
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            label.set_tooltip_text(Some(&item.title));
+            label.set_margin_start(6 + 12 * item.depth.min(8) as i32);
+            label.set_margin_top(3);
+            label.set_margin_bottom(3);
+            list.append(&label);
+        }
+    });
+}
+
+/// One button per page (a picture filled by `render_visible_pdf_thumbnails`
+/// and the page number); kept when the page count is unchanged.
+pub(crate) fn fill_pdf_thumbnails(count: usize) {
+    let state = STATE.with(|slot| slot.borrow().as_ref().cloned());
+    UI.with(|ui| {
+        let Some(column) = ui.pdf_thumb_box.borrow().clone() else { return };
+        if ui.pdf_thumb_pictures.borrow().len() == count { return; }
+        while let Some(child) = column.first_child() {
+            column.remove(&child);
+        }
+        let mut pictures = ui.pdf_thumb_pictures.borrow_mut();
+        pictures.clear();
+        for page in 0..count {
+            let picture = gtk4::Picture::new();
+            picture.set_size_request(PDF_THUMB_WIDTH as i32, (PDF_THUMB_WIDTH * 1.3) as i32);
+            picture.set_can_shrink(true);
+            let caption = gtk4::Label::new(Some(&(page + 1).to_string()));
+            caption.add_css_class("caption");
+            let content = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            content.append(&picture);
+            content.append(&caption);
+            let button = gtk4::Button::new();
+            button.set_child(Some(&content));
+            button.add_css_class("flat");
+            button.set_halign(gtk4::Align::Center);
+            if let Some(state) = &state {
+                let state = Rc::downgrade(state);
+                button.connect_clicked(move |_| {
+                    let Some(state) = state.upgrade() else { return };
+                    with_state_mut(&state, move |s| {
+                        s.pdf_follow_target(crate::pdf::PdfLinkTarget::Page { page, top: None });
+                    });
+                });
+            }
+            column.append(&button);
+            pictures.push(picture);
+        }
+    });
 }
 
 /// Moves the preview column into its own window, the Mac `detachPreview()`.
@@ -2082,10 +2327,21 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
         move |_, cr, width, height| {
             let Some(state) = state.as_ref().and_then(|s| s.upgrade()) else { return };
             let Ok(state) = state.try_borrow() else { return };
+            let Some((scale, ox, oy)) = state.pdf_transform_for(page, width, height) else { return };
+            // Find in PDF hits: all in yellow, the selected one in orange.
+            for (index, hit) in state.pdf_matches.iter().enumerate().filter(|(_, m)| m.page == page) {
+                if state.pdf_match == Some(index) {
+                    cr.set_source_rgba(1.0, 0.55, 0.0, 0.5);
+                } else {
+                    cr.set_source_rgba(1.0, 0.85, 0.0, 0.4);
+                }
+                cr.rectangle(ox + hit.rect.x1 * scale, oy + hit.rect.y1 * scale,
+                    (hit.rect.x2 - hit.rect.x1) * scale, (hit.rect.y2 - hit.rect.y1) * scale);
+                let _ = cr.fill();
+            }
             if state.pdf_selection_page != page || state.pdf_selection.regions.is_empty() {
                 return;
             }
-            let Some((scale, ox, oy)) = state.pdf_transform_for(page, width, height) else { return };
             cr.set_source_rgba(0.2, 0.45, 0.9, 0.3);
             for region in &state.pdf_selection.regions {
                 cr.rectangle(ox + region.x as f64 * scale, oy + region.y as f64 * scale,

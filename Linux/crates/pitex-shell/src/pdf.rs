@@ -79,6 +79,17 @@ pub fn pdf_uri_allowed(uri: &str) -> bool {
     uri.contains(':') && matches!(scheme.as_str(), "http" | "https" | "mailto")
 }
 
+/// One entry of the PDF's outline (bookmarks), flattened in reading order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfOutlineItem { pub title: String, pub depth: usize, pub target: Option<PdfLinkTarget> }
+
+/// One search hit: its page and its box in top-left PDF points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfMatch { pub page: usize, pub rect: SelectionRect }
+
+/// A search stops collecting here; a longer list is not worth stepping through.
+pub const PDF_FIND_LIMIT: usize = 5_000;
+
 /// A link's clickable area in top-left PDF points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdfLink { pub rect: SelectionRect, pub target: PdfLinkTarget }
@@ -107,6 +118,14 @@ extern "C" {
     fn poppler_page_get_text(page: *mut PopplerPage) -> *mut c_char;
     fn poppler_page_get_selected_text(page: *mut PopplerPage, style: c_int, selection: *mut SelectionRect) -> *mut c_char;
     fn poppler_page_get_selected_region(page: *mut PopplerPage, scale: f64, style: c_int, selection: *mut SelectionRect) -> *mut c_void;
+    fn poppler_page_find_text_with_options(page: *mut PopplerPage, text: *const c_char, options: c_int) -> *mut GList;
+    fn poppler_rectangle_free(rectangle: *mut PopplerRectangle);
+    fn poppler_index_iter_new(document: *mut PopplerDocument) -> *mut c_void;
+    fn poppler_index_iter_get_child(parent: *mut c_void) -> *mut c_void;
+    fn poppler_index_iter_get_action(iter: *mut c_void) -> *mut PopplerActionHead;
+    fn poppler_index_iter_next(iter: *mut c_void) -> c_int;
+    fn poppler_index_iter_free(iter: *mut c_void);
+    fn poppler_action_free(action: *mut PopplerActionHead);
     fn poppler_page_get_link_mapping(page: *mut PopplerPage) -> *mut GList;
     fn poppler_page_free_link_mapping(list: *mut GList);
     fn poppler_document_find_dest(document: *mut PopplerDocument, name: *const c_char) -> *mut PopplerDest;
@@ -121,6 +140,7 @@ extern "C" {
     fn g_free(mem: *mut c_void);
     fn g_bytes_new(data: *const c_void, size: usize) -> *mut GBytes;
     fn g_bytes_unref(bytes: *mut GBytes);
+    fn g_list_free(list: *mut GList);
 }
 #[link(name = "cairo")]
 extern "C" {
@@ -342,6 +362,83 @@ impl PdfDocument {
             g_object_unref(page);
         }
         links
+    }
+
+    /// Case-insensitive matches of `query` on every page, in reading order.
+    pub fn find(&self, query: &str) -> Vec<PdfMatch> {
+        let mut matches = Vec::new();
+        let Ok(text) = std::ffi::CString::new(query) else { return matches };
+        if query.trim().is_empty() { return matches; }
+        for index in 0..self.page_count {
+            let Some((_, height)) = self.page_size(index) else { continue };
+            let page = unsafe { poppler_document_get_page(self.raw, index as c_int) };
+            if page.is_null() { continue; }
+            unsafe {
+                // POPPLER_FIND_DEFAULT: case-insensitive, forward.
+                let list = poppler_page_find_text_with_options(page, text.as_ptr(), 0);
+                let mut node = list;
+                while !node.is_null() {
+                    let rect = (*node).data as *mut PopplerRectangle;
+                    node = (*node).next;
+                    if rect.is_null() { continue; }
+                    // Bottom-left origin, like link areas.
+                    if matches.len() < PDF_FIND_LIMIT {
+                        matches.push(PdfMatch {
+                            page: index,
+                            rect: SelectionRect { x1: (*rect).x1, y1: height - (*rect).y2, x2: (*rect).x2, y2: height - (*rect).y1 },
+                        });
+                    }
+                    poppler_rectangle_free(rect);
+                }
+                g_list_free(list);
+                g_object_unref(page);
+            }
+            if matches.len() >= PDF_FIND_LIMIT { break; }
+        }
+        matches
+    }
+
+    /// The outline (bookmarks) tree, flattened depth-first.
+    pub fn outline(&self) -> Vec<PdfOutlineItem> {
+        let mut items = Vec::new();
+        unsafe {
+            let iter = poppler_index_iter_new(self.raw);
+            if !iter.is_null() {
+                self.walk_outline(iter, 0, &mut items);
+                poppler_index_iter_free(iter);
+            }
+        }
+        items
+    }
+
+    unsafe fn walk_outline(&self, iter: *mut c_void, depth: usize, items: &mut Vec<PdfOutlineItem>) {
+        // A malformed outline can nest without end; real ones are shallow.
+        if depth > 32 || items.len() > 10_000 { return; }
+        loop {
+            let action = poppler_index_iter_get_action(iter);
+            if !action.is_null() {
+                let title = if (*action).title.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr((*action).title).to_string_lossy().into_owned()
+                };
+                let target = match (*action).kind {
+                    POPPLER_ACTION_GOTO_DEST => self.dest_target((*action).payload as *mut PopplerDest),
+                    POPPLER_ACTION_URI if !(*action).payload.is_null() => Some(PdfLinkTarget::Uri(
+                        std::ffi::CStr::from_ptr((*action).payload as *const c_char).to_string_lossy().into_owned(),
+                    )),
+                    _ => None,
+                };
+                items.push(PdfOutlineItem { title, depth, target });
+                poppler_action_free(action);
+            }
+            let child = poppler_index_iter_get_child(iter);
+            if !child.is_null() {
+                self.walk_outline(child, depth + 1, items);
+                poppler_index_iter_free(child);
+            }
+            if poppler_index_iter_next(iter) == 0 { break; }
+        }
     }
 
     /// Resolves a go-to destination, named ones (hyperref's) included.
@@ -577,8 +674,9 @@ pub fn pdf_drag_is_page_pan(dx: f64, dy: f64, scrollable: bool) -> Option<bool> 
 
 /// Only plain metadata/pixels cross threads; each worker owns its Poppler document.
 #[derive(Clone, Debug)]
-pub struct PdfInfo { sizes: Vec<(f64, f64)>, links: Vec<Vec<PdfLink>> }
+pub struct PdfInfo { sizes: Vec<(f64, f64)>, links: Vec<Vec<PdfLink>>, outline: Vec<PdfOutlineItem> }
 impl PdfInfo {
+    pub fn outline(&self) -> &[PdfOutlineItem] { &self.outline }
     pub fn links(&self, index: usize) -> &[PdfLink] { self.links.get(index).map_or(&[], Vec::as_slice) }
     pub fn page_count(&self) -> usize { self.sizes.len() }
     pub fn page_size(&self, index: usize) -> Option<(f64, f64)> { self.sizes.get(index).copied() }
@@ -591,6 +689,7 @@ enum RenderRequest {
     Load(u64, Arc<[u8]>),
     Render { hash: u64, key: u64, page: usize, scale: f64, invert: bool },
     Select { hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect },
+    Find { hash: u64, id: u64, query: String },
 }
 pub struct PdfRenderer { sender: Sender<RenderRequest> }
 impl PdfRenderer {
@@ -611,6 +710,7 @@ impl PdfRenderer {
                     let info = document.as_ref().map(|(_, pdf)| PdfInfo {
                         sizes: (0..pdf.page_count()).map(|i| pdf.page_size(i).unwrap_or((612.0, 792.0))).collect(),
                         links: (0..pdf.page_count()).map(|i| pdf.links(i)).collect(),
+                        outline: pdf.outline(),
                     });
                     let _ = sink.send(crate::model::WorkspaceMessage::PdfLoaded { hash, info });
                     continue;
@@ -628,6 +728,7 @@ impl PdfRenderer {
                 }
                 let mut renders: Vec<RenderRequest> = Vec::new();
                 let mut select = None;
+                let mut find = None;
                 for request in incoming {
                     match request {
                         RenderRequest::Render { page, .. } => {
@@ -640,6 +741,8 @@ impl PdfRenderer {
                             }
                         }
                         RenderRequest::Select { .. } => select = Some(request),
+                        // The newest search in the batch wins.
+                        RenderRequest::Find { .. } => find = Some(request),
                         RenderRequest::Load(..) => {}
                     }
                 }
@@ -665,6 +768,14 @@ impl PdfRenderer {
                         let _ = sink.send(crate::model::WorkspaceMessage::PdfRendered { key, raster });
                     }
                 }
+                if let Some(RenderRequest::Find { hash, id, query }) = find {
+                    if let Some((current, pdf)) = &document {
+                        if hash == *current {
+                            let matches = pdf.find(&query);
+                            let _ = sink.send(crate::model::WorkspaceMessage::PdfFound { id, matches });
+                        }
+                    }
+                }
                 if let Some(RenderRequest::Select { hash, key, id, page, rectangle }) = select {
                     let Some((current, pdf)) = &document else { continue };
                     if hash != *current { continue; }
@@ -679,6 +790,9 @@ impl PdfRenderer {
     /// `key` must differ between `invert` values: it also keys the raster cache.
     pub fn render(&self, hash: u64, key: u64, page: usize, scale: f64, invert: bool) {
         let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert });
+    }
+    pub fn find(&self, hash: u64, id: u64, query: String) {
+        let _ = self.sender.send(RenderRequest::Find { hash, id, query });
     }
     pub fn select(&self, hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect) {
         let _ = self.sender.send(RenderRequest::Select { hash, key, id, page, rectangle });
@@ -841,6 +955,43 @@ mod tests {
         for uri in ["file:///bin/sh", "javascript:alert(1)", "smb://host/share", "x-scheme:run", "relative/path", ""] {
             assert!(!pdf_uri_allowed(uri), "{uri}");
         }
+    }
+
+    #[test]
+    fn find_and_outline_read_the_text_and_bookmarks() {
+        let page1 = b"BT /F1 12 Tf 20 250 Td (alpha beta alpha) Tj ET";
+        let page2 = b"BT /F1 12 Tf 20 100 Td (Alpha) Tj ET";
+        let stream = |body: &[u8]| format!("<< /Length {} >>\nstream\n{}\nendstream", body.len(), std::str::from_utf8(body).unwrap()).into_bytes();
+        let (s1, s2) = (stream(page1), stream(page2));
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 8 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Outlines /First 9 0 R /Last 10 0 R /Count 2 >>",
+            &s1,
+            &s2,
+            b"<< /Title (Intro) /Parent 6 0 R /Next 10 0 R /First 11 0 R /Last 11 0 R /Count 1 /Dest [3 0 R /XYZ 0 300 null] >>",
+            b"<< /Title (End) /Parent 6 0 R /Prev 9 0 R /Dest [4 0 R /XYZ 0 150 null] >>",
+            b"<< /Title (Sub) /Parent 9 0 R /Dest [4 0 R /Fit] >>",
+        ]);
+        let doc = PdfDocument::from_data(&pdf).expect("synthetic pdf");
+
+        let matches = doc.find("alpha");
+        assert_eq!(matches.iter().map(|m| m.page).collect::<Vec<_>>(), [0, 0, 1], "case-insensitive, in reading order: {matches:?}");
+        // The first hit sits on the baseline 250 pt up a 300 pt page: near the top.
+        let first = matches[0].rect;
+        assert!(first.y1 < 50.0 && first.y2 > 45.0 && first.x1 >= 19.0 && first.x2 > first.x1, "{first:?}");
+        assert!(matches[1].rect.x1 > first.x2, "the second hit is further right");
+        assert!(doc.find("").is_empty() && doc.find("gamma").is_empty());
+
+        let outline: Vec<_> = doc.outline().into_iter().map(|i| (i.title, i.depth, i.target)).collect();
+        assert_eq!(outline, [
+            ("Intro".to_string(), 0, Some(PdfLinkTarget::Page { page: 0, top: Some(0.0) })),
+            ("Sub".to_string(), 1, Some(PdfLinkTarget::Page { page: 1, top: None })),
+            ("End".to_string(), 0, Some(PdfLinkTarget::Page { page: 1, top: Some(150.0) })),
+        ]);
     }
 
     #[test]

@@ -177,6 +177,17 @@ pub struct UiHandles {
     pub pdf_zoom_label: RefCell<Option<gtk4::Label>>,
     pub pdf_fit_button: RefCell<Option<gtk4::Button>>,
     pub pdf_invert_button: RefCell<Option<gtk4::ToggleButton>>,
+    pub pdf_find_bar: RefCell<Option<gtk4::Box>>,
+    pub pdf_find_entry: RefCell<Option<gtk4::SearchEntry>>,
+    pub pdf_find_label: RefCell<Option<gtk4::Label>>,
+    pub pdf_find_button: RefCell<Option<gtk4::ToggleButton>>,
+    pub pdf_sidebar: RefCell<Option<gtk4::Box>>,
+    pub pdf_sidebar_button: RefCell<Option<gtk4::ToggleButton>>,
+    pub pdf_sidebar_stack: RefCell<Option<gtk4::Stack>>,
+    pub pdf_outline_list: RefCell<Option<gtk4::ListBox>>,
+    pub pdf_thumb_scroll: RefCell<Option<gtk4::ScrolledWindow>>,
+    pub pdf_thumb_box: RefCell<Option<gtk4::Box>>,
+    pub pdf_thumb_pictures: RefCell<Vec<gtk4::Picture>>,
     pub pdf_next_button: RefCell<Option<gtk4::Button>>,
     pub pdf_back_button: RefCell<Option<gtk4::Button>>,
     pub pdf_forward_button: RefCell<Option<gtk4::Button>>,
@@ -446,6 +457,17 @@ pub struct AppState {
     /// Back/Forward through the positions left by following PDF links. Reset
     /// with the viewport when the target changes.
     pdf_history: tex_domain::NavigationHistory<crate::pdf::PdfPosition>,
+    /// Find in PDF: the newest search's id and query, its hits, and the
+    /// selected hit. Hits are drawn on the pages' selection layers.
+    pdf_find_id: u64,
+    pdf_find_query: String,
+    pub(crate) pdf_matches: Vec<crate::pdf::PdfMatch>,
+    pub(crate) pdf_match: Option<usize>,
+    /// Render keys of the sidebar thumbnails, by page (0: none requested).
+    pdf_thumb_keys: RefCell<Vec<u64>>,
+    /// Document the outline list and thumbnails were built for.
+    pdf_sidebar_hash: Cell<u64>,
+    pub(crate) pdf_sidebar_outline: Vec<crate::pdf::PdfOutlineItem>,
     /// Hash of the PDF byte buffer currently loaded in `pdf`.
     pub pdf_hash: u64,
     /// Bumps on every workspace open AND close — reopening the same
@@ -626,6 +648,13 @@ impl AppState {
             agent_config_generation: Cell::new(0),
             pdf_auto_fit: true,
             pdf_history: Default::default(),
+            pdf_find_id: 0,
+            pdf_find_query: String::new(),
+            pdf_matches: Vec::new(),
+            pdf_match: None,
+            pdf_thumb_keys: RefCell::new(Vec::new()),
+            pdf_sidebar_hash: Cell::new(0),
+            pdf_sidebar_outline: Vec::new(),
             pdf_hash: 0,
             workspace_epoch: 0,
             pdf_identity: None,
@@ -2637,6 +2666,7 @@ impl AppState {
         self.store.set_pdf_invert(on);
         self.invalidate_pdf_page_rasters();
         self.render_pdf_page();
+        self.render_visible_pdf_thumbnails();
     }
 
     pub fn set_pdf_page_layout(&mut self, layout: settings_feature::PDFPageLayout) {
@@ -2966,7 +2996,13 @@ impl AppState {
     /// schemes (`file:`, `javascript:`) are ignored, as a document must not
     /// launch local programs.
     fn pdf_follow_link(&mut self, link: crate::pdf::PdfLink) {
-        match link.target {
+        self.pdf_follow_target(link.target);
+    }
+
+    /// Links and outline entries: an internal target jumps and records where
+    /// the reader was (Back returns there).
+    pub(crate) fn pdf_follow_target(&mut self, target: crate::pdf::PdfLinkTarget) {
+        match target {
             crate::pdf::PdfLinkTarget::Page { page, top } => {
                 if let Some(current) = self.pdf_position() {
                     self.pdf_history.jump(current);
@@ -2978,6 +3014,129 @@ impl AppState {
                     self.open_external_uri(&uri);
                 }
             }
+        }
+    }
+
+    /// Find in PDF: searches the whole document on the render worker; an
+    /// empty query clears the hits.
+    pub fn pdf_find(&mut self, query: String) {
+        self.pdf_find_id += 1;
+        self.pdf_matches.clear();
+        self.pdf_match = None;
+        self.pdf_find_query = query;
+        if !self.pdf_find_query.trim().is_empty() && self.pdf.is_some() {
+            self.pdf_renderer.find(self.pdf_hash, self.pdf_find_id, self.pdf_find_query.clone());
+        }
+        self.show_pdf_match();
+    }
+
+    /// Next/previous hit, wrapping around the document.
+    pub fn pdf_find_step(&mut self, forward: bool) {
+        let count = self.pdf_matches.len();
+        if count == 0 { return; }
+        self.pdf_match = Some(match self.pdf_match {
+            Some(i) if forward => (i + 1) % count,
+            Some(i) => (i + count - 1) % count,
+            None => 0,
+        });
+        self.show_pdf_match();
+    }
+
+    /// Scrolls the selected hit into view, repaints the hits and the count.
+    fn show_pdf_match(&mut self) {
+        let label = match (self.pdf_match, self.pdf_matches.len()) {
+            (_, 0) if self.pdf_find_query.trim().is_empty() => String::new(),
+            (_, 0) => tr(self.language, "preview.find_none"),
+            (Some(i), n) => format!("{} / {n}", i + 1),
+            (None, n) => n.to_string(),
+        };
+        UI.with(|ui| {
+            if let Some(l) = ui.pdf_find_label.borrow().as_ref() {
+                l.set_text(&label);
+            }
+            for area in ui.pdf_page_selections.borrow().iter() {
+                area.queue_draw();
+            }
+        });
+        let Some(hit) = self.pdf_match.and_then(|i| self.pdf_matches.get(i)).copied() else { return };
+        if hit.page != self.pdf_page {
+            self.pdf_page = hit.page;
+            self.render_pdf_page();
+        }
+        self.scroll_pdf_highlight_into_view(hit.page, hit.rect.y1, hit.rect.y2 - hit.rect.y1);
+    }
+
+    /// Shows or hides the find bar; hiding clears the hits.
+    pub fn set_pdf_find_visible(&mut self, visible: bool) {
+        let entry = UI.with(|ui| {
+            if let Some(bar) = ui.pdf_find_bar.borrow().as_ref() {
+                bar.set_visible(visible);
+            }
+            if let Some(button) = ui.pdf_find_button.borrow().as_ref() {
+                if button.is_active() != visible {
+                    button.set_active(visible);
+                }
+            }
+            ui.pdf_find_entry.borrow().clone()
+        });
+        if let Some(entry) = entry {
+            if visible {
+                entry.grab_focus();
+            } else if !entry.text().is_empty() {
+                entry.set_text("");
+            }
+        }
+        if !visible {
+            self.pdf_find(String::new());
+        }
+    }
+
+    /// The outline list and thumbnail placeholders follow the document; the
+    /// sidebar rebuilds them only when it is shown and the bytes changed.
+    pub fn refresh_pdf_sidebar(&mut self) {
+        let shown = UI.with(|ui| ui.pdf_sidebar.borrow().as_ref().is_some_and(|s| s.is_visible()));
+        if !shown || self.pdf_sidebar_hash.get() == self.pdf_hash {
+            self.render_visible_pdf_thumbnails();
+            return;
+        }
+        let Some(info) = self.pdf.clone() else { return };
+        self.pdf_sidebar_hash.set(self.pdf_hash);
+        // A live rebuild usually keeps the outline and page count: rebuild
+        // only what changed, and re-render the visible thumbnails.
+        if self.pdf_sidebar_outline != info.outline() {
+            self.pdf_sidebar_outline = info.outline().to_vec();
+            crate::panes::fill_pdf_outline(&self.pdf_sidebar_outline);
+        }
+        crate::panes::fill_pdf_thumbnails(info.page_count());
+        *self.pdf_thumb_keys.borrow_mut() = vec![0; info.page_count()];
+        self.render_visible_pdf_thumbnails();
+    }
+
+    /// Thumbnails render on demand, only those scrolled into view, so a long
+    /// document never queues hundreds of rasters ahead of the main pages.
+    pub fn render_visible_pdf_thumbnails(&self) {
+        let Some(info) = self.pdf.as_ref() else { return };
+        let invert = self.store.pdf_invert();
+        let visible: Vec<usize> = UI.with(|ui| {
+            let (Some(scroll), Some(column)) = (ui.pdf_thumb_scroll.borrow().clone(), ui.pdf_thumb_box.borrow().clone()) else { return Vec::new() };
+            if !scroll.is_mapped() { return Vec::new(); }
+            let adj = scroll.vadjustment();
+            let (top, bottom) = (adj.value() - 200.0, adj.value() + adj.page_size() + 200.0);
+            ui.pdf_thumb_pictures.borrow().iter().enumerate().filter_map(|(page, picture)| {
+                let bounds = picture.compute_bounds(&column)?;
+                let (y0, y1) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+                (y1 >= top && y0 <= bottom).then_some(page)
+            }).collect()
+        });
+        let mut keys = self.pdf_thumb_keys.borrow_mut();
+        for page in visible {
+            let Some((width, _)) = info.page_size(page) else { continue };
+            let scale = crate::panes::PDF_THUMB_WIDTH / width.max(1.0);
+            // A distinct hash input keeps thumbnail keys apart from page keys at the same scale.
+            let key = pdf_render_key(self.pdf_hash ^ 0x7468_756d_6273, page, scale, invert);
+            if keys.get(page) == Some(&key) { continue; }
+            if let Some(slot) = keys.get_mut(page) { *slot = key; }
+            self.pdf_renderer.render(self.pdf_hash, key, page, scale, invert);
         }
     }
 
@@ -4789,7 +4948,7 @@ impl AppState {
                         .pdf_page_label
                         .borrow()
                         .as_ref()
-                        .and_then(|l| l.parent())
+                        .and_then(|l| l.ancestor(gtk4::FlowBox::static_type()))
                     {
                         nav.set_visible(true);
                     }
@@ -4831,7 +4990,7 @@ impl AppState {
                         .pdf_page_label
                         .borrow()
                         .as_ref()
-                        .and_then(|l| l.parent())
+                        .and_then(|l| l.ancestor(gtk4::FlowBox::static_type()))
                     {
                         nav.set_visible(false);
                     }
@@ -5593,9 +5752,30 @@ impl AppState {
                     self.pdf = info;
                     self.rendered_pdf_key.set(0);
                     self.render_pdf_page();
+                    // A rebuild moves the hits; search the new document again.
+                    let query = self.pdf_find_query.clone();
+                    self.pdf_find(query);
+                    self.refresh_pdf_sidebar();
+                }
+            }
+            WorkspaceMessage::PdfFound { id, matches } => {
+                if id == self.pdf_find_id {
+                    let from = self.pdf_page;
+                    self.pdf_match = matches.iter().position(|m| m.page >= from).or((!matches.is_empty()).then_some(0));
+                    self.pdf_matches = matches;
+                    self.show_pdf_match();
                 }
             }
             WorkspaceMessage::PdfRendered { key, raster } => {
+                if let Some(page) = self.pdf_thumb_keys.borrow().iter().position(|candidate| *candidate == key) {
+                    UI.with(|ui| {
+                        if let Some(picture) = ui.pdf_thumb_pictures.borrow().get(page) {
+                            let texture = crate::pdf::texture_from_pixels(raster.pixels.clone(), raster.width, raster.height, raster.stride);
+                            picture.set_paintable(Some(&texture));
+                        }
+                    });
+                    return;
+                }
                 let page = self.pdf_page_keys.borrow().iter().position(|candidate| *candidate == key);
                 if let Some(page) = page {
                     if page < self.pdf_page_shown.borrow().len() {

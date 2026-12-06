@@ -33,8 +33,10 @@ fn linked_pdf() -> Vec<u8> {
     // 1 catalog, 2 pages, 3 font, then per page: page + content; then the link.
     let page_id = |i: usize| 4 + 2 * i;
     let link_id = 4 + 2 * PAGES;
+    // Outline: "Introduction" -> page 1, "Results" (child "Table 3") -> page 3.
+    let (outlines, intro, results, table) = (link_id + 1, link_id + 2, link_id + 3, link_id + 4);
     let mut objs = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Catalog /Pages 2 0 R /Outlines {outlines} 0 R >>"),
         format!(
             "<< /Type /Pages /Kids [{}] /Count {PAGES} >>",
             (0..PAGES).map(|i| format!("{} 0 R", page_id(i))).collect::<Vec<_>>().join(" ")
@@ -57,6 +59,13 @@ fn linked_pdf() -> Vec<u8> {
         "<< /Type /Annot /Subtype /Link /Rect [40 480 360 520] /Border [0 0 0] /Dest [{} 0 R /XYZ 0 400 null] >>",
         page_id(2)
     ));
+    objs.push(format!("<< /Type /Outlines /First {intro} 0 R /Last {results} 0 R /Count 3 >>"));
+    objs.push(format!("<< /Title (Introduction) /Parent {outlines} 0 R /Next {results} 0 R /Dest [{} 0 R /XYZ 0 600 null] >>", page_id(0)));
+    objs.push(format!(
+        "<< /Title (Results) /Parent {outlines} 0 R /Prev {intro} 0 R /First {table} 0 R /Last {table} 0 R /Count 1 /Dest [{} 0 R /XYZ 0 600 null] >>",
+        page_id(2)
+    ));
+    objs.push(format!("<< /Title (Table 3) /Parent {results} 0 R /Dest [{} 0 R /XYZ 0 220 null] >>", page_id(5)));
     build_pdf(&objs)
 }
 
@@ -240,7 +249,13 @@ fn view_controls_jump_zoom_fit_and_invert(state: &Rc<RefCell<AppState>>, window:
     state.borrow_mut().pdf_go_to_page_number(5);
     pump_until("the page entry jumped to page 5", || position(state).page == 4);
     state.borrow_mut().pdf_go_to_page_number(99);
-    pump_until("a page past the end clamps to the last page", || state.borrow().pdf_page == 7);
+    // The last page cannot reach the top edge: the view stops at the end.
+    pump_until("a page past the end clamps to the last page", || {
+        UI.with(|ui| {
+            let adj = ui.pdf_scroll.borrow().as_ref().unwrap().vadjustment();
+            adj.value() > 0.0 && (adj.upper() - adj.page_size() - adj.value()).abs() < 1.0
+        })
+    });
     state.borrow_mut().pdf_go_to_page_number(1);
     pump_until("back on page 1", || position(state).page == 0);
 
@@ -279,9 +294,12 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     });
     pump_until("both pages of the first row rendered", || shown(state, 0) && shown(state, 1));
     snap(window, "pdf-two-up");
-    // A link still lands on its page in rows.
+    // A link still lands on its row; zoomed in so the rows can scroll.
+    state.borrow_mut().pdf_zoom(2.5);
+    pump_until("page 1 rendered zoomed", || shown(state, 0));
     click(state, 0, 200.0, 100.0);
     pump_until("the link jumped in two-page layout", || position(state).page == 2);
+    state.borrow_mut().pdf_zoom_to_fit();
 
     state.borrow_mut().set_pdf_page_layout(PDFPageLayout::SinglePage);
     pump_until("only page 3 is on screen", || {
@@ -301,6 +319,67 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
         b.1 > a.1 && UI.with(|ui| ui.pdf_page_overlays.borrow().iter().all(|o| o.is_visible()))
     });
     pump_until("the current page survives the layout change", || position(state).page == 3);
+}
+
+fn find_outline_and_thumbnails(state: &Rc<RefCell<AppState>>, window: &adw::ApplicationWindow) {
+    let label = || UI.with(|ui| ui.pdf_find_label.borrow().as_ref().unwrap().text().to_string());
+    state.borrow_mut().pdf_go_to_page_number(4);
+    pump_until("on page 4", || position(state).page == 3);
+    let find = UI.with(|ui| ui.pdf_find_button.borrow().clone().unwrap());
+    find.set_active(true);
+    settle();
+    let entry = UI.with(|ui| ui.pdf_find_entry.borrow().clone().unwrap());
+    assert!(entry.is_mapped(), "the find bar opens");
+    entry.set_text("BODY TEXT");
+    // Case-insensitive, one hit per page; the first hit at or after the current page is selected.
+    pump_until("eight hits, page 4's selected", || state.borrow().pdf_matches.len() == 8 && label() == "4 / 8");
+    assert_eq!(state.borrow().pdf_match, Some(3));
+    pump_until("page 4 rendered", || shown(state, 3));
+    snap(window, "pdf-find");
+    state.borrow_mut().pdf_find_step(true);
+    assert_eq!(label(), "5 / 8");
+    for _ in 0..5 {
+        state.borrow_mut().pdf_find_step(false);
+    }
+    assert_eq!(label(), "8 / 8", "stepping back wraps around");
+    pump_until("the last hit's page is on screen", || position(state).page >= 6);
+    entry.set_text("no such words");
+    pump_until("no matches", || label() == tr("en", "preview.find_none"));
+    find.set_active(false);
+    settle();
+    assert!(state.borrow().pdf_matches.is_empty() && entry.text().is_empty(), "closing clears the search");
+
+    // Outline: three entries, nested; a click jumps and can be retraced with Back.
+    let sidebar = UI.with(|ui| ui.pdf_sidebar_button.borrow().clone().unwrap());
+    sidebar.set_active(true);
+    let outline = UI.with(|ui| ui.pdf_outline_list.borrow().clone().unwrap());
+    pump_until("the outline lists the bookmarks", || outline.row_at_index(2).is_some());
+    assert_eq!(state.borrow().pdf_sidebar_outline.iter().map(|i| (i.title.as_str(), i.depth)).collect::<Vec<_>>(),
+        [("Introduction", 0), ("Results", 0), ("Table 3", 1)]);
+    state.borrow_mut().pdf_go_to_page_number(1);
+    pump_until("on page 1", || position(state).page == 0);
+    outline.row_at_index(2).unwrap().activate();
+    pump_until("the outline entry jumped to page 6, 380 pt down", || {
+        let p = position(state);
+        p.page == 5 && (p.top - 380.0).abs() < 2.0
+    });
+    assert!(button_sensitive(|ui| ui.pdf_back_button.borrow().clone()));
+    pump_until("page 6 rendered", || shown(state, 5));
+    snap(window, "pdf-outline");
+
+    // Thumbnails render when scrolled into view; a click goes to the page.
+    let stack = UI.with(|ui| ui.pdf_sidebar_stack.borrow().clone().unwrap());
+    stack.set_visible_child_name("thumbnails");
+    pump_until("the first thumbnails rendered", || {
+        UI.with(|ui| ui.pdf_thumb_pictures.borrow().first().is_some_and(|p| p.paintable().is_some()))
+    });
+    let thumb = UI.with(|ui| ui.pdf_thumb_pictures.borrow()[1].clone());
+    let button = thumb.parent().and_then(|content| content.parent()).and_then(|b| b.downcast::<gtk4::Button>().ok()).unwrap();
+    button.emit_clicked();
+    pump_until("the thumbnail went to page 2", || position(state).page == 1);
+    snap(window, "pdf-thumbnails");
+    sidebar.set_active(false);
+    settle();
 }
 
 #[test]
@@ -343,6 +422,7 @@ fn pdf_viewer_scenarios() {
     detach_moves_the_preview_into_its_own_window(&state, &window);
     view_controls_jump_zoom_fit_and_invert(&state, &window);
     page_layouts_place_pages(&state, &window);
+    find_outline_and_thumbnails(&state, &window);
 
     window.close();
     let _ = std::fs::remove_dir_all(&root);
