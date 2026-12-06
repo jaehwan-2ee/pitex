@@ -3069,12 +3069,7 @@ final class WorkspaceModel: ObservableObject {
         Task { @MainActor in
             guard let target = await bibliographyImportTarget() else { return }
             let bib = await bibliographyText(target)
-            let doi: String? = switch id {
-            case .doi(let doi): doi
-            case .arxiv(let arxiv): "10.48550/arXiv." + arxiv
-            case .isbn: nil
-            }
-            if let doi, let key = Self.bibliographyKey(withDOI: doi, in: bib) {
+            if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
                 citeImported([key], note: nil, created: nil)
                 return
             }
@@ -3208,18 +3203,6 @@ final class WorkspaceModel: ObservableObject {
         try written.get()
         if exists { scheduleStructureRefresh() } else { await rescanProjectNow() }
         return exists ? nil : url
-    }
-
-    /// The key of the entry in `bib` whose `doi` field is `doi`, ignoring case.
-    nonisolated private static func bibliographyKey(withDOI doi: String, in bib: String) -> String? {
-        let pattern = #"(?i)\bdoi\s*=\s*[{"]\s*"# + NSRegularExpression.escapedPattern(for: doi) + #"\s*[}"]"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let bytes = Array(bib.utf8)
-        return LanguageIndex.bibliographyEntries(in: bib).first { entry in
-            let range = entry.range.utf8Offset..<entry.range.utf8Offset + entry.range.utf8Length
-            let text = String(decoding: bytes[range], as: UTF8.self)
-            return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
-        }?.key
     }
 
     /// GETs `address` for a reference import; any status but 200 throws.
