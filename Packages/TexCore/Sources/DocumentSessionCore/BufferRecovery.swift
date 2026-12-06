@@ -189,7 +189,7 @@ private func recoveryLock(_ url: URL, create: Bool) -> Int32? {
     return fd
 }
 
-/// `close(2)`, which `RecoveryStore.close()` shadows inside the class.
+/// `close(2)`, which `RecoveryStore.close()` shadows inside the actor.
 private func closeDescriptor(_ fd: Int32) {
     _ = close(fd)
 }

@@ -101,6 +101,30 @@ final class BufferRecoveryTests: XCTestCase {
         _ = store
     }
 
+    /// The 5 s timer must cost nothing for a buffer that did not change:
+    /// its copy is not written again. A copy is never written after close.
+    func testAnUnchangedBufferIsNotWrittenAgainAndCloseIsFinal() async throws {
+        let base = try temporaryDirectory("unchanged")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let main = try session("main.tex", "saved")
+        try await edit(main, "draft")
+        let store = try RecoveryStore(base: base)
+        try await store.record(await unsaved([main], in: root))
+        let copies = try FileManager.default.contentsOfDirectory(at: store.directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+        XCTAssertEqual(copies.count, 1)
+        try FileManager.default.removeItem(at: copies[0])
+        try await store.record(await unsaved([main], in: root))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies[0].path))
+        try await edit(main, "second draft")
+        try await store.record(await unsaved([main], in: root))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copies[0].path))
+
+        await store.close()
+        try? await store.record(await unsaved([main], in: root))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path), [])
+    }
+
     func testARestoredBufferSavesOnlyOverTheDiskTextItWasBasedOn() async throws {
         let directory = try temporaryDirectory("restore")
         defer { try? FileManager.default.removeItem(at: directory) }
