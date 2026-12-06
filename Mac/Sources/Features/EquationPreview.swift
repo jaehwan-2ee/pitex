@@ -1118,7 +1118,12 @@ extension EquationPreviewController {
             guard let self, !Task.isCancelled, let text = textView?.string,
                   let preview = await workspace.referencePreview(text, location),
                   !Task.isCancelled, !popover.isShown, let textView, let rect = anchorRect(for: preview.range) else { return }
-            referenceRange = preview.range
+            // Resting on the command name shows its first key: stay open from its backslash on.
+            let name = location < preview.range.location
+                ? (text as NSString).range(of: "\\", options: .backwards, range: NSRange(location: 0, length: location + 1)).location
+                : NSNotFound
+            let from = name == NSNotFound ? preview.range.location : name
+            referenceRange = NSRange(location: from, length: NSMaxRange(preview.range) - from)
             let body: EquationPreviewPopover.Body = preview.image.map { .exact($0, scale: preview.scale) } ?? .message(preview.text)
             referencePopover.present(body, label: preview.image == nil ? "" : preview.text, source: preview.text,
                                      rect: rect, in: textView, placement: .above, background: colors.background)

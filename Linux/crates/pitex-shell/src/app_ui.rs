@@ -12725,6 +12725,16 @@ mod reference_hover_tests {
         hover.pointer_moved(Some(at("knuth") + 6));
         assert_eq!(hover.shown(), None, "leaving the key hides it");
 
+        // Resting on the command name shows its first key; moving along the
+        // name to the key keeps it.
+        let citation = rest("cite{knuth}", "the citation from its command name");
+        let backslash = at("\\cite{knuth}") - 1;
+        for (offset, place) in [(backslash + 1, "the name"), (backslash, "the backslash"), (backslash + 5, "the brace"), (backslash + 7, "the key")] {
+            hover.pointer_moved(Some(offset));
+            assert_eq!(hover.shown(), Some(citation.clone()), "moving onto {place} keeps it");
+        }
+        hover.pointer_moved(None);
+
         assert_eq!(rest("sec:intro} and", "the label").0, "sec:intro\n\\section{Intro}\nmain.tex:3");
         let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
         buffer.insert(&mut buffer.end_iter(), " ");

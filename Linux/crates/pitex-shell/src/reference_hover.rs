@@ -30,7 +30,8 @@ pub struct ReferenceHover {
     source: RefCell<Option<PreviewSource>>,
     /// The character under the pointer.
     pointer: Cell<Option<usize>>,
-    /// The char range of the key whose preview is showing.
+    /// The char range the showing preview stays open over: its key, from
+    /// the command's backslash when the name was hovered.
     shown: Cell<Option<(usize, usize)>>,
     timer: RefCell<Option<glib::SourceId>>,
     /// Bumped by `hide`, so a thumbnail that finishes later is dropped.
@@ -205,8 +206,11 @@ impl ReferenceHover {
         let Some(preview) = preview else { return };
         let start = text[..preview.range.start].chars().count();
         let range = (start, start + text[preview.range.clone()].chars().count());
+        // Resting on the command name shows its first key: stay open from its backslash on.
+        let name = (offset < preview.range.start).then(|| text.as_bytes()[..=offset].iter().rposition(|&b| b == b'\\')).flatten();
+        let from = name.map_or(start, |backslash| start - text[backslash..preview.range.start].chars().count());
         let Some(path) = preview.graphic.clone() else {
-            return self.present(range, &preview.text, None);
+            return self.present(range, from, &preview.text, None);
         };
         let generation = self.generation.get();
         let scale = view.scale_factor().max(1) as f64;
@@ -215,12 +219,14 @@ impl ReferenceHover {
             let texture = gio::spawn_blocking(move || thumbnail(&path, scale)).await.ok().flatten();
             let Some(hover) = weak.upgrade() else { return };
             if hover.generation.get() == generation {
-                hover.present(range, &preview.text, texture.map(|texture| (texture, scale)));
+                hover.present(range, from, &preview.text, texture.map(|texture| (texture, scale)));
             }
         });
     }
 
-    fn present(&self, range: (usize, usize), text: &str, thumbnail: Option<(gdk::Texture, f64)>) {
+    /// Shows `text` (or `thumbnail` captioned with it) at the key `range`,
+    /// staying open while the pointer is within `from..range.1`.
+    fn present(&self, range: (usize, usize), from: usize, text: &str, thumbnail: Option<(gdk::Texture, f64)>) {
         let Some(view) = self.view.borrow().upgrade() else { return };
         let Some(rect) = anchor_rect(&view, range.0, range.1) else { return };
         match &thumbnail {
@@ -240,7 +246,7 @@ impl ReferenceHover {
         self.frame.set_visible(thumbnail.is_some());
         self.caption.set_visible(thumbnail.is_some());
         self.message.set_visible(thumbnail.is_none());
-        self.shown.set(Some(range));
+        self.shown.set(Some((from, range.1)));
         self.popover.set_pointing_to(Some(&rect));
         self.popover.popup();
     }
