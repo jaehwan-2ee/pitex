@@ -2095,8 +2095,12 @@ impl AppState {
             });
             (created, error.map(|e| e.to_string()))
         };
-        let replaced: Vec<PathBuf> =
-            created.iter().filter(|dest| replaced_dests.contains(dest)).cloned().collect();
+        // Replaced by this batch, or trashed before its copy failed.
+        let replaced: Vec<PathBuf> = replaced_dests
+            .iter()
+            .filter(|dest| created.contains(dest) || std::fs::symlink_metadata(dest).is_err())
+            .cloned()
+            .collect();
         if !replaced.is_empty() {
             self.model.close_documents_under(&replaced);
         }
@@ -2186,10 +2190,11 @@ impl AppState {
             }
             moved
         };
-        let replaced: Vec<PathBuf> = moved
+        // Replaced by this batch, or trashed before its move failed.
+        let replaced: Vec<PathBuf> = replaced_dests
             .iter()
-            .map(|(_, dest)| dest.clone())
-            .filter(|dest| replaced_dests.contains(dest))
+            .filter(|dest| moved.iter().any(|(_, done)| done == *dest) || std::fs::symlink_metadata(dest).is_err())
+            .cloned()
             .collect();
         if !replaced.is_empty() {
             self.model.close_documents_under(&replaced);
