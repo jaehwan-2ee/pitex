@@ -17,11 +17,44 @@ final class BuildOutputCleanerTests: XCTestCase {
         try Data("figure".utf8).write(to: figure)
         try fm.createSymbolicLink(at: root.appendingPathComponent("paper.pdf"), withDestinationURL: figure)
 
-        BuildOutputCleaner.clean(stem: "paper", extensions: ["aux", "out", "pdf", "log"], in: root)
+        BuildOutputCleaner.clean(["paper.aux", "paper.out", "paper.pdf", "paper.log"], in: root)
 
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("paper.aux").path))
         XCTAssertEqual(try String(contentsOf: notes, encoding: .utf8), "hand-written")
         XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: root.appendingPathComponent("paper.pdf").path))
         XCTAssertEqual(try String(contentsOf: figure, encoding: .utf8), "figure")
+    }
+
+    /// GAP-12: Clean also removes the .aux of included chapters, glossary
+    /// files and minted's cache, and nothing a user wrote.
+    func testCleanRemovesIncludedAuxGlossariesAndMintedButKeepsSources() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let generated = ["thesis/main.pdf", "thesis/main.aux", "thesis/main.gls", "thesis/main.acn", "thesis/main.nlo",
+                         "thesis/chapters/ch1.aux", "thesis/_minted-main/x.pygtex", "thesis/_minted/y.pygtex"]
+        let kept = ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/notes.aux.txt",
+                    "thesis/other.aux"]
+        for path in generated + kept {
+            let url = root.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: url)
+        }
+        let targets = BuildOutputCleaner.targets(
+            stem: "thesis/main", extensions: ["pdf", "aux", "log"],
+            sources: ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/refs.bib"]
+        )
+        XCTAssertTrue(targets.contains("thesis/_minted-main/"))
+        XCTAssertEqual(targets.filter { $0 == "thesis/main.aux" }.count, 1)
+
+        BuildOutputCleaner.clean(targets, in: root)
+
+        for path in generated {
+            XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(path).path), path)
+        }
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("thesis/_minted-main").path))
+        for path in kept {
+            XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent(path).path), path)
+        }
     }
 }

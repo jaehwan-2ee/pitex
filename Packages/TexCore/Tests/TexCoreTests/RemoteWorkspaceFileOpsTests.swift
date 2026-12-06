@@ -25,6 +25,7 @@ final class RemoteWorkspaceFileOpsTests: XCTestCase {
             RemoteScripts.moveItem,
             RemoteScripts.copyItem,
             RemoteScripts.entriesExist,
+            RemoteScripts.removeBuildOutputs,
         ] {
             XCTAssertFalse(script.contains("\n"), "csh login shells need single-line scripts")
             let process = Process()
@@ -34,6 +35,33 @@ final class RemoteWorkspaceFileOpsTests: XCTestCase {
             process.waitUntilExit()
             XCTAssertEqual(process.terminationStatus, 0, script)
         }
+    }
+
+    /// GAP-12: Clean on an SSH project removes the listed outputs on the
+    /// device, never a link, a source behind a folder target, or a path
+    /// outside the root.
+    func testRemoteCleanRemovesListedOutputsButNotLinksOrSources() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("pitex-remclean-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root.appendingPathComponent("thesis/_minted-main"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent("thesis/chapters"), withIntermediateDirectories: true)
+        for path in ["thesis/main.pdf", "thesis/main.gls", "thesis/chapters/ch1.aux", "thesis/_minted-main/a.pygtex",
+                     "thesis/main.tex", "thesis/figure.pdf"] {
+            try Data("x".utf8).write(to: root.appendingPathComponent(path))
+        }
+        try fm.createSymbolicLink(at: root.appendingPathComponent("thesis/main.log"),
+                                  withDestinationURL: root.appendingPathComponent("thesis/figure.pdf"))
+        let input = ["thesis/main.pdf", "thesis/main.gls", "thesis/main.log", "thesis/chapters/ch1.aux",
+                     "thesis/_minted-main/", "thesis/_minted/", "thesis/main.tex/"].map { $0 + "\n" }.joined()
+        let result = try runScript(RemoteScripts.removeBuildOutputs, arguments: [root.path], input: Data(input.utf8))
+        XCTAssertEqual(result.status, 0)
+        for gone in ["thesis/main.pdf", "thesis/main.gls", "thesis/chapters/ch1.aux", "thesis/_minted-main"] {
+            XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(gone).path), gone)
+        }
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("thesis/main.tex").path))
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: root.appendingPathComponent("thesis/main.log").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("thesis/figure.pdf").path))
     }
 
     func testRemoteCreateMoveCopyAndExistsScriptsEnforceNoClobberSafety() throws {
