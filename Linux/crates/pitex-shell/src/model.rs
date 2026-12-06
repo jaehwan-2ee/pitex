@@ -412,6 +412,9 @@ pub enum WorkspaceMessage {
     /// drops a result a later selection or a workspace close superseded.
     ActivateFinished { generation: u64, root: PathBuf, result: Result<ActivatedDocument, String> },
     AgentActivityFinished,
+    /// The project walk after agent activity or a pull finished; `None`
+    /// when the folder could not be read.
+    AgentFilesScanned { root: PathBuf, scan: Option<ProjectFileScan> },
     /// Git Integration refresh — `Ok(None)` means the project is not a
     /// repository; `Err` means git itself could not run.
     GitRefreshed {
@@ -691,6 +694,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::RemoteCleanFailed { .. } => write!(f, "RemoteCleanFailed"),
             Self::ActivateFinished { .. } => write!(f, "ActivateFinished"),
             Self::AgentActivityFinished => write!(f, "AgentActivityFinished"),
+            Self::AgentFilesScanned { .. } => write!(f, "AgentFilesScanned"),
             Self::GitRefreshed { .. } => write!(f, "GitRefreshed"),
             Self::GitOpFinished { .. } => write!(f, "GitOpFinished"),
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
@@ -1592,6 +1596,30 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
+/// `FileStamp` plus, on Unix, inode and change time: an atomic replace or a
+/// pull that keeps the old mtime still moves them.
+type SettledStamp = (FileStamp, u64, i64, i64);
+
+/// The stamp the agent refresh compares to skip an unchanged open file, or
+/// `None` while the last change is under 2 s old: a same-size rewrite in
+/// the same timestamp tick (2 s on FAT) would repeat it.
+fn settled_stamp(path: &Path) -> Option<SettledStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let stamp = (metadata.modified().ok()?, metadata.len());
+    #[cfg(unix)]
+    let (inode, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        let changed = std::time::UNIX_EPOCH
+            + std::time::Duration::new(u64::try_from(metadata.ctime()).ok()?, metadata.ctime_nsec() as u32);
+        ((metadata.ino(), metadata.ctime(), metadata.ctime_nsec()), changed)
+    };
+    #[cfg(not(unix))]
+    let (inode, changed) = ((0, 0, 0), stamp.0);
+    let changed = changed.max(stamp.0);
+    changed.elapsed().ok().filter(|age| *age > std::time::Duration::from_secs(2))?;
+    Some((stamp, inode.0, inode.1, inode.2))
+}
+
 /// `ProjectLanguageIndex` source ID: '/'-separated with empty segments
 /// collapsed, the spelling the index itself gives a joined include target.
 /// Always rooted (`/C:/…` on Windows), so the index takes an ID used as an
@@ -1781,6 +1809,8 @@ pub struct WorkspaceModel {
     /// Bumped when project files, selection, folders, or build-target badges
     /// change — the sidebar's file tree rebuilds only on a bump.
     pub files_revision: u64,
+    /// Disk stamp of each open file when the last agent refresh read it.
+    agent_refresh_stamps: HashMap<PathBuf, SettledStamp>,
 
     /// Linux has no sandbox lease — true whenever the filesystem allows it.
     pub read_write: bool,
@@ -1929,6 +1959,7 @@ impl WorkspaceModel {
             structure_revision: 0,
             cached_word_count: 0,
             files_revision: 0,
+            agent_refresh_stamps: HashMap::new(),
             read_write: true,
             files: PlatformFileCapabilityBroker::new(),
             capability_lease: None,
@@ -3227,27 +3258,35 @@ impl WorkspaceModel {
     }
 
     /// `refreshAfterAgentActivity` — adopt agent edits and rescan the tree.
+    /// Runs on the GTK thread after every agent turn and pull, so it reads
+    /// only open files whose stamp moved and walks the tree on a worker.
     pub fn refresh_after_agent_activity(&mut self, confirm_overwrite: bool) {
         let Some(root) = self.project_url.clone() else { return };
-        for session in self.registered_sessions.clone() {
-            let url = root.join(session.path().raw_value());
+        let open: HashSet<PathBuf> =
+            self.registered_sessions.iter().map(|s| root.join(s.path().raw_value())).collect();
+        self.agent_refresh_stamps.retain(|url, _| open.contains(url));
+        for url in open {
+            let stamp = settled_stamp(&url);
+            if stamp.is_some() && self.agent_refresh_stamps.get(&url) == stamp.as_ref() {
+                continue;
+            }
             self.process_disk_change(&url, confirm_overwrite);
+            match stamp {
+                Some(stamp) => self.agent_refresh_stamps.insert(url, stamp),
+                None => self.agent_refresh_stamps.remove(&url),
+            };
         }
-        if let Ok(discovered) = Self::discover_tex_files(&root, &root, true) {
-            let known: HashSet<PathBuf> = self.project_files.iter().cloned().collect();
-            let limited = discovered.limited;
-            let additions: Vec<PathBuf> = discovered
-                .files
-                .into_iter()
-                .filter(|f| !known.contains(f))
-                .collect();
-            if !additions.is_empty() || self.project_scan_limited != limited {
-                if !additions.is_empty() {
-                    self.project_files.extend(additions);
-                    sort_files(&mut self.project_files);
+        match self.sink() {
+            Some(sink) => {
+                std::thread::spawn(move || {
+                    let scan = Self::discover_tex_files(&root, &root, true).ok();
+                    let _ = sink.send(WorkspaceMessage::AgentFilesScanned { root, scan });
+                });
+            }
+            None => {
+                if let Ok(scan) = Self::discover_tex_files(&root, &root, true) {
+                    self.apply_agent_files_scan(&root, scan);
                 }
-                self.project_scan_limited = limited;
-                self.files_revision += 1;
             }
         }
         self.refresh_structure();
@@ -3256,6 +3295,26 @@ impl WorkspaceModel {
         if self.embedded.is_running() {
             self.embedded.request_flush_forced(self.live_now_ms());
         }
+    }
+
+    /// Adds the files an agent or pull created (never removes any). True
+    /// when the list changed and the sidebar needs a refresh.
+    pub fn apply_agent_files_scan(&mut self, root: &Path, scan: ProjectFileScan) -> bool {
+        if self.project_url.as_deref() != Some(root) {
+            return false;
+        }
+        let known: HashSet<&PathBuf> = self.project_files.iter().collect();
+        // A walk can land after a sidebar rename or trash: skip what is gone.
+        let additions: Vec<PathBuf> =
+            scan.files.into_iter().filter(|f| !known.contains(f) && f.exists()).collect();
+        if additions.is_empty() && self.project_scan_limited == scan.limited {
+            return false;
+        }
+        self.project_files.extend(additions);
+        sort_files(&mut self.project_files);
+        self.project_scan_limited = scan.limited;
+        self.files_revision += 1;
+        true
     }
 
     // ── Sidebar structure (verbatim port) ──

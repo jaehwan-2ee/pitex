@@ -5614,6 +5614,12 @@ impl AppState {
                 self.arm_embedded_timer();
 
             }
+            WorkspaceMessage::AgentFilesScanned { root, scan } => {
+                if scan.is_some_and(|scan| self.model.apply_agent_files_scan(&root, scan)) {
+                    self.model.refresh_structure();
+                    self.refresh_sidebar();
+                }
+            }
             WorkspaceMessage::RemoteSaveFinished { root, result } => {
                 self.finish_remote_save(root, result);
             }

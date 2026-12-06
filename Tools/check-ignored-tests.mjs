@@ -15,6 +15,7 @@ const ROOT = rootArg > 0 ? resolve(process.argv[rootArg + 1]) : resolve(dirname(
 const MANUAL = {
   'remote-core test:remote_core pull_perf_large_tree': 'measurement only (prints timings, asserts nothing) over a 900 MiB tree; the idle-pull rehash guard is the unignored pull_rehashes_only_changed_remote_files',
   'pitex-shell lib agent::pi_installer::tests::pinned_node_runs_the_agent_install_without_a_system_runtime': 'downloads the pinned Node.js release and pi from the network; run by hand when the pinned runtime changes',
+  'pitex-shell test:agent_refresh_perf agent_refresh_on_a_large_project': 'measurement only (prints the cost of refresh_after_agent_activity on a 2,000-file project; run in release)',
 };
 
 const read = (file) => readFileSync(join(ROOT, file), 'utf8');
