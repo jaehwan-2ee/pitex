@@ -93,6 +93,12 @@ fn a_crash_before_the_lock_is_renamed_leaves_nothing_behind() {
     let stale = base.join("4242-000000001");
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(stale.join("lock.pending"), b"").unwrap();
+    // Just created: it may be a live process that has not locked it yet.
+    let starting = base.join("4243-000000002");
+    std::fs::create_dir_all(&starting).unwrap();
+    std::fs::write(starting.join("lock.pending"), b"").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::File::options().write(true).open(stale.join("lock.pending")).unwrap().set_modified(old).unwrap();
     let live = RecoveryStore::open(&base).unwrap();
 
     let orphans = Orphans::find(&base, Some(live.dir()));
@@ -100,6 +106,7 @@ fn a_crash_before_the_lock_is_renamed_leaves_nothing_behind() {
     drop(orphans);
 
     assert!(!stale.exists());
+    assert!(starting.join("lock.pending").exists());
     assert!(live.dir().exists());
     live.close();
     std::fs::remove_dir_all(&base).unwrap();
