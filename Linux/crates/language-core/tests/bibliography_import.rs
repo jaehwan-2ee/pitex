@@ -299,10 +299,12 @@ fn citation_insertion_inside_a_cite_group_never_nests_a_cite() {
 }
 
 #[test]
-fn citation_insertion_replaces_the_typed_key_prefix() {
-    assert_eq!(inserted("\\cite{vas|}", &["vaswani2017attention"], &[]), "\\cite{vaswani2017attention}");
-    assert_eq!(inserted("\\cite{a,vas|}", &["vaswani2017attention"], &[]), "\\cite{a,vaswani2017attention}");
-    assert_eq!(inserted("\\textcite{a|}", &["b"], &[]), "\\textcite{b}");
+fn citation_insertion_never_deletes_typed_text() {
+    assert_eq!(inserted("\\cite{knuth|}", &["lamport"], &[]), "\\cite{knuth,lamport}");
+    assert_eq!(inserted("\\cite{vas|}", &["vaswani2017attention"], &[]), "\\cite{vas,vaswani2017attention}");
+    assert_eq!(inserted("\\cite{a,vas|}", &["b"], &[]), "\\cite{a,vas,b}");
+    assert_eq!(inserted("\\textcite{a|}", &["b"], &[]), "\\textcite{a,b}");
+    assert_eq!(inserted("\\cite{ab|cd}", &["x"], &[]), "\\cite{ab,x,cd}");
 }
 
 #[test]

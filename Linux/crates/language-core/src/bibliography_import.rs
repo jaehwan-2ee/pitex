@@ -112,9 +112,9 @@ impl BibliographyImport {
     }
 
     /// The UTF-16 range to replace, and its text, to cite `keys` at the
-    /// caret. Inside a cite group the typed key prefix becomes the keys,
-    /// with the commas the list needs; elsewhere a new `\autocite`
-    /// (biblatex), `\citep` (natbib) or `\cite` goes in at the caret.
+    /// caret. Inside a cite group the keys join the list at the caret with
+    /// the commas it needs, keeping everything typed; elsewhere a new
+    /// `\autocite` (biblatex), `\citep` (natbib) or `\cite` goes in.
     pub fn citation_insertion(
         source: &str,
         caret_utf16_offset: usize,
@@ -125,15 +125,14 @@ impl BibliographyImport {
         let caret = caret_utf16_offset;
         match CompletionContextDetector::context(source, caret) {
             Some(context) if context.kind == CompletionContextKind::Citation => {
-                let start = context.prefix_utf16_offset;
                 let units: Vec<u16> = source.encode_utf16().collect();
                 let is_space = |unit: &&u16| matches!(**unit, 0x20 | 0x09 | 0x0a | 0x0d);
-                let before = units[..start].iter().rev().find(|u| !is_space(u));
+                let before = units[..caret].iter().rev().find(|u| !is_space(u));
                 let after = units[caret..].iter().find(|u| !is_space(u));
                 let lead = before.is_some_and(|&u| u != u16::from(b'{') && u != u16::from(b','));
                 let trail = after.is_some_and(|&u| u != u16::from(b'}') && u != u16::from(b','));
                 let comma = |needed: bool| if needed { "," } else { "" };
-                (start..caret, format!("{}{joined}{}", comma(lead), comma(trail)))
+                (caret..caret, format!("{}{joined}{}", comma(lead), comma(trail)))
             }
             _ => {
                 let command = if packages.contains("biblatex") {

@@ -11108,7 +11108,7 @@ mod bibliography_insert_tests {
     fn sidebar_citation_joins_an_open_cite_group_and_follows_the_packages() {
         adw::init().unwrap();
         assert_eq!(cite_from_sidebar("See \\cite{a,}.", 12, &[]), ("See \\cite{a,b}.".into(), "See \\cite{a,}.".into()));
-        assert_eq!(cite_from_sidebar("See \\cite{a}.", 11, &[]), ("See \\cite{b}.".into(), "See \\cite{a}.".into()));
+        assert_eq!(cite_from_sidebar("See \\cite{a}.", 11, &[]), ("See \\cite{a,b}.".into(), "See \\cite{a}.".into()));
         assert_eq!(cite_from_sidebar("See .", 4, &[]).0, "See \\cite{b}.");
         assert_eq!(cite_from_sidebar("See .", 4, &["natbib"]).0, "See \\citep{b}.");
         assert_eq!(cite_from_sidebar("See .", 4, &["natbib", "biblatex"]).0, "See \\autocite{b}.");
