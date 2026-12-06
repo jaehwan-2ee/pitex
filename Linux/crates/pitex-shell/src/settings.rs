@@ -511,6 +511,20 @@ impl SettingsStore {
     pub fn set_minimap(&mut self, v: bool) {
         self.prefs.set("pitex.pref.editor.minimap", v);
     }
+    /// `pitex.pref.editor.snippets` — user snippet library text; default
+    /// library is returned when unset, and only a changed library is stored.
+    pub fn snippets(&self) -> String {
+        self.prefs
+            .string(editor_feature::snippets::PREFERENCE_KEY)
+            .unwrap_or_else(|| editor_feature::snippets::DEFAULT_SNIPPETS.to_string())
+    }
+    pub fn set_snippets(&mut self, v: &str) {
+        if v == editor_feature::snippets::DEFAULT_SNIPPETS {
+            self.prefs.remove(editor_feature::snippets::PREFERENCE_KEY);
+        } else {
+            self.prefs.set(editor_feature::snippets::PREFERENCE_KEY, v);
+        }
+    }
     /// `inverseSyncHighlight`/`forwardSyncHighlight` — persisted separately,
     /// default off; navigation still works with highlights disabled.
     pub fn inverse_sync_highlight(&self) -> bool {

@@ -3259,6 +3259,61 @@ final class WorkspaceModel: ObservableObject {
         return insertAtCaret(edit.text, replacing: edit.range)
     }
 
+    /// Insert → Table…: TeXstudio's tabular wizard; the table goes in at the caret.
+    func insertTable() {
+        guard gitDiff == nil,
+              let textView = environment?.editor.textView,
+              textView.isEditable,
+              !textView.hasMarkedText() else { return }
+        let form = InsertTableForm()
+        let booktabsLoaded = InsertSnippet.loadsBooktabs(textView.string)
+        guard Self.runInsertForm(title: "command.insert_table", InsertTableView(form: form, booktabsLoaded: booktabsLoaded))
+        else { return }
+        insertAtCaret(InsertSnippet.table(rows: form.rows, columns: form.columns, alignment: form.alignment,
+                                          booktabs: form.booktabs,
+                                          caption: form.caption.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          label: form.label.trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
+
+    /// Insert → Figure…: an image chosen inside the project, linked
+    /// relative to the active document's folder.
+    func insertFigure() {
+        guard gitDiff == nil,
+              let textView = environment?.editor.textView,
+              textView.isEditable,
+              !textView.hasMarkedText(),
+              let root = projectURL, let document = activeDocumentURL,
+              let documentPath = try? Self.relativePath(for: document, root: root) else { return }
+        let documentDirectory = WorkspacePathRules.parentDirectory(of: documentPath.rawValue)
+        let form = InsertFigureForm()
+        let choose: @MainActor () -> Void = {
+            let panel = NSOpenPanel()
+            panel.directoryURL = root
+            panel.allowedContentTypes = [.image, .pdf]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            guard let image = try? Self.relativePath(for: url.standardizedFileURL, root: root) else { return NSSound.beep() }
+            form.path = WorkspacePathRules.relativePath(fromDirectory: documentDirectory, to: image.rawValue)
+        }
+        guard Self.runInsertForm(title: "command.insert_figure", InsertFigureView(form: form, choose: choose)),
+              !form.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        insertAtCaret(InsertSnippet.figure(path: form.path.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           width: form.width,
+                                           caption: form.caption.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           label: form.label.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           placement: form.placement.trimmingCharacters(in: .whitespacesAndNewlines)))
+    }
+
+    private static func runInsertForm(title: String, _ form: some View) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = String(localized: String.LocalizationValue(title))
+        alert.addButton(withTitle: String(localized: "insert.insert"))
+        alert.addButton(withTitle: String(localized: "workspace.prompt_cancel"))
+        let host = NSHostingView(rootView: form)
+        host.frame.size = host.fittingSize
+        alert.accessoryView = host
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
     /// BibTeX row: cites the key at the caret of an editable .tex document;
     /// otherwise, or when `open` is set, shows the entry's line in its .bib
     /// file.
@@ -4872,6 +4927,12 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(workspace.environment == nil || workspace.agent == nil)
         }
+        CommandMenu("command.insert_menu") {
+            Button("command.insert_table") { workspace.insertTable() }
+                .disabled(workspace.documentSaveState == nil)
+            Button("command.insert_figure") { workspace.insertFigure() }
+                .disabled(workspace.documentSaveState == nil)
+        }
         CommandMenu("command.build_menu") {
             Button("command.build") { Task { await workspace.startBuild() } }
                 .keyboardShortcut("b")
@@ -5324,5 +5385,77 @@ private struct WindowReader: NSViewRepresentable {
             super.viewDidMoveToWindow()
             if let window { onWindow(window) }
         }
+    }
+}
+
+/// Insert → Table… fields, read after the alert closes.
+@MainActor
+private final class InsertTableForm: ObservableObject {
+    @Published var rows = 3
+    @Published var columns = 3
+    @Published var alignment: Character = "c"
+    @Published var booktabs = true
+    @Published var caption = ""
+    @Published var label = ""
+}
+
+private struct InsertTableView: View {
+    @ObservedObject var form: InsertTableForm
+    let booktabsLoaded: Bool
+
+    var body: some View {
+        Form {
+            Stepper(value: $form.rows, in: 1...100) { LabeledContent("insert.rows", value: "\(form.rows)") }
+            Stepper(value: $form.columns, in: 1...26) { LabeledContent("insert.columns", value: "\(form.columns)") }
+            Picker("insert.alignment", selection: $form.alignment) {
+                Text("insert.align_left").tag(Character("l"))
+                Text("insert.align_center").tag(Character("c"))
+                Text("insert.align_right").tag(Character("r"))
+            }
+            Toggle("insert.booktabs", isOn: $form.booktabs)
+            Text("insert.booktabs_hint")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .opacity(form.booktabs && !booktabsLoaded ? 1 : 0)
+            TextField("insert.caption", text: $form.caption)
+            TextField("insert.label", text: $form.label)
+        }
+        .frame(width: 340)
+    }
+}
+
+/// Insert → Figure… fields, read after the alert closes.
+@MainActor
+private final class InsertFigureForm: ObservableObject {
+    @Published var path = ""
+    @Published var width = 0.8
+    @Published var caption = ""
+    @Published var label = ""
+    @Published var placement = "htbp"
+}
+
+private struct InsertFigureView: View {
+    @ObservedObject var form: InsertFigureForm
+    let choose: () -> Void
+
+    var body: some View {
+        Form {
+            LabeledContent("insert.image") {
+                HStack {
+                    Text(form.path.isEmpty ? "—" : form.path).lineLimit(1).truncationMode(.middle)
+                    Button("insert.choose", action: choose)
+                }
+            }
+            LabeledContent("insert.width") {
+                HStack {
+                    Slider(value: $form.width, in: 0.1...1, step: 0.05)
+                    Text(String(format: "%.2f", form.width)).monospacedDigit()
+                }
+            }
+            TextField("insert.caption", text: $form.caption)
+            TextField("insert.label", text: $form.label)
+            TextField("insert.placement", text: $form.placement)
+        }
+        .frame(width: 380)
     }
 }
