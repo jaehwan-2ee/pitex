@@ -173,6 +173,22 @@ pub struct UiHandles {
     pub pdf_empty: RefCell<Option<adw::StatusPage>>,
     pub pdf_page_label: RefCell<Option<gtk4::Label>>,
     pub pdf_prev_button: RefCell<Option<gtk4::Button>>,
+    pub pdf_page_entry: RefCell<Option<gtk4::Entry>>,
+    pub pdf_zoom_label: RefCell<Option<gtk4::Label>>,
+    pub pdf_fit_button: RefCell<Option<gtk4::Button>>,
+    pub pdf_fit_page_button: RefCell<Option<gtk4::Button>>,
+    pub pdf_invert_button: RefCell<Option<gtk4::ToggleButton>>,
+    pub pdf_find_bar: RefCell<Option<gtk4::Box>>,
+    pub pdf_find_entry: RefCell<Option<gtk4::SearchEntry>>,
+    pub pdf_find_label: RefCell<Option<gtk4::Label>>,
+    pub pdf_find_button: RefCell<Option<gtk4::ToggleButton>>,
+    pub pdf_sidebar: RefCell<Option<gtk4::Box>>,
+    pub pdf_sidebar_button: RefCell<Option<gtk4::ToggleButton>>,
+    pub pdf_sidebar_stack: RefCell<Option<gtk4::Stack>>,
+    pub pdf_outline_list: RefCell<Option<gtk4::ListBox>>,
+    pub pdf_thumb_scroll: RefCell<Option<gtk4::ScrolledWindow>>,
+    pub pdf_thumb_box: RefCell<Option<gtk4::Box>>,
+    pub pdf_thumb_pictures: RefCell<Vec<gtk4::Picture>>,
     pub pdf_next_button: RefCell<Option<gtk4::Button>>,
     pub pdf_back_button: RefCell<Option<gtk4::Button>>,
     pub pdf_forward_button: RefCell<Option<gtk4::Button>>,
@@ -425,6 +441,8 @@ pub struct AppState {
     pdf_layout_scale_bits: Cell<u64>,
     pdf_layout_pages: Cell<usize>,
     pdf_layout_hash: Cell<u64>,
+    /// Page layout the page widgets were built for (rows differ per layout).
+    pdf_built_layout: Cell<Option<settings_feature::PDFPageLayout>>,
     /// Scroll offset applied once the column's adjustment knows its new upper.
     pdf_scroll_anchor: Cell<Option<f64>>,
     pdf_scroll_anchor_retries: Cell<u8>,
@@ -435,11 +453,28 @@ pub struct AppState {
     pub agent_config_monitor: Option<gio::FileMonitor>,
     /// Debounce generation for the agent-config monitor (~500ms).
     pub agent_config_generation: Cell<u64>,
-    /// PDFView `autoScales` — fit page width to the pane until the user zooms.
-    pub pdf_auto_fit: bool,
+    /// What the preview fits to the pane; `None` once the user zooms.
+    pub pdf_auto_fit: Option<crate::pdf::PdfFit>,
+    /// Wheel travel past the page's edge in single-page layout, in notches.
+    pdf_wheel_overscroll: f64,
+    pdf_wheel_flipped_at: Option<std::time::Instant>,
     /// Back/Forward through the positions left by following PDF links. Reset
     /// with the viewport when the target changes.
     pdf_history: tex_domain::NavigationHistory<crate::pdf::PdfPosition>,
+    /// Find in PDF: the newest search's id and query, its hits, and the
+    /// selected hit. Hits are drawn on the pages' selection layers.
+    pdf_find_id: u64,
+    pdf_find_query: String,
+    /// A search is in flight; whether its result scrolls to a hit.
+    pdf_find_pending: bool,
+    pdf_find_reveal: bool,
+    pub(crate) pdf_matches: Vec<crate::pdf::PdfMatch>,
+    pub(crate) pdf_match: Option<usize>,
+    /// Render keys of the sidebar thumbnails, by page (0: none requested).
+    pdf_thumb_keys: RefCell<Vec<u64>>,
+    /// Document the outline list and thumbnails were built for.
+    pdf_sidebar_hash: Cell<u64>,
+    pub(crate) pdf_sidebar_outline: Vec<crate::pdf::PdfOutlineItem>,
     /// Hash of the PDF byte buffer currently loaded in `pdf`.
     pub pdf_hash: u64,
     /// Bumps on every workspace open AND close — reopening the same
@@ -498,12 +533,13 @@ pub struct AppState {
     pub(crate) workspace_tree_cache: RefCell<crate::workspace_tree::WorkspaceTreeCache>,
 }
 
-fn pdf_render_key(hash: u64, page: usize, scale: f64) -> u64 {
+fn pdf_render_key(hash: u64, page: usize, scale: f64, invert: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hash.hash(&mut hasher);
     page.hash(&mut hasher);
     scale.to_bits().hash(&mut hasher);
+    invert.hash(&mut hasher);
     let key = hasher.finish();
     if key == 0 { 1 } else { key }
 }
@@ -610,14 +646,26 @@ impl AppState {
             pdf_layout_scale_bits: Cell::new(0),
             pdf_layout_pages: Cell::new(0),
             pdf_layout_hash: Cell::new(0),
+            pdf_built_layout: Cell::new(None),
             pdf_scroll_anchor: Cell::new(None),
             pdf_scroll_anchor_retries: Cell::new(0),
             pdf_page: 0,
             pdf_scale: 1.5,
             agent_config_monitor: None,
             agent_config_generation: Cell::new(0),
-            pdf_auto_fit: true,
+            pdf_auto_fit: Some(crate::pdf::PdfFit::Width),
+            pdf_wheel_overscroll: 0.0,
+            pdf_wheel_flipped_at: None,
             pdf_history: Default::default(),
+            pdf_find_id: 0,
+            pdf_find_query: String::new(),
+            pdf_find_pending: false,
+            pdf_find_reveal: true,
+            pdf_matches: Vec::new(),
+            pdf_match: None,
+            pdf_thumb_keys: RefCell::new(Vec::new()),
+            pdf_sidebar_hash: Cell::new(0),
+            pdf_sidebar_outline: Vec::new(),
             pdf_hash: 0,
             workspace_epoch: 0,
             pdf_identity: None,
@@ -2664,56 +2712,158 @@ impl AppState {
         self.model.sync_forward_at(line, column);
     }
 
+    /// Previous/Next move by a row: one page, or two side by side.
     pub fn pdf_prev_page(&mut self) {
-        if self.pdf_page > 0 {
-            self.scroll_pdf_to_page(self.pdf_page - 1);
+        let row = self.pdf_page - self.pdf_page % self.pdf_columns();
+        if row > 0 {
+            self.scroll_pdf_to_page(row.saturating_sub(self.pdf_columns()));
         }
     }
 
     pub fn pdf_next_page(&mut self) {
-        if let Some(doc) = &self.pdf {
-            if self.pdf_page + 1 < doc.page_count() {
-                self.scroll_pdf_to_page(self.pdf_page + 1);
-            }
+        let next = self.pdf_page - self.pdf_page % self.pdf_columns() + self.pdf_columns();
+        if self.pdf.as_ref().is_some_and(|doc| next < doc.page_count()) {
+            self.scroll_pdf_to_page(next);
         }
+    }
+
+    /// How long the wheel is ignored at a page's edge after a flip, so one
+    /// touchpad swipe or wheel spin over pages that fit the pane turns one page.
+    pub(crate) const PDF_WHEEL_FLIP_PAUSE: Duration = Duration::from_millis(300);
+
+    /// Single-page layout: a wheel scroll past the page's end shows the next
+    /// page, and one before its start the previous page's end, like PDFView
+    /// `.singlePage`. `dy` is in wheel notches; a flip takes a whole one.
+    /// Returns whether the scroll was used.
+    pub fn pdf_wheel_flip(&mut self, dy: f64) -> bool {
+        if !self.pdf_single_page() || dy == 0.0 { return false; }
+        let Some((value, max)) = UI.with(|ui| {
+            ui.pdf_scroll.borrow().as_ref().map(|s| {
+                let v = s.vadjustment();
+                (v.value(), (v.upper() - v.page_size()).max(0.0))
+            })
+        }) else { return false };
+        let at_edge = if dy > 0.0 { value >= max - 0.5 } else { value <= 0.5 };
+        if !at_edge || self.pdf_wheel_overscroll * dy < 0.0 {
+            self.pdf_wheel_overscroll = 0.0;
+        }
+        if !at_edge { return false; }
+        // Also covers the frames in which the new page's scroll offset is not applied yet.
+        if self.pdf_wheel_flipped_at.is_some_and(|at| at.elapsed() < Self::PDF_WHEEL_FLIP_PAUSE) { return true; }
+        self.pdf_wheel_overscroll += dy;
+        if self.pdf_wheel_overscroll.abs() < 1.0 { return true; }
+        self.pdf_wheel_flipped_at = Some(std::time::Instant::now());
+        if dy > 0.0 {
+            self.pdf_next_page();
+        } else if self.pdf_page > 0 {
+            let page = self.pdf_page - 1;
+            // The page's own height as the offset: the scroll clamps to its end.
+            let top = self.pdf.as_ref().and_then(|doc| doc.page_size(page)).map_or(0.0, |(_, h)| h);
+            self.scroll_pdf_to_position(crate::pdf::PdfPosition { page, top });
+        }
+        true
     }
 
     pub fn pdf_zoom(&mut self, factor: f64) {
-        self.pdf_auto_fit = false;
-        self.pdf_scale = (self.pdf_scale * factor).clamp(0.4, 6.0);
+        if self.pdf_auto_fit.is_some() {
+            // Zoom from the fitted scale the user is looking at.
+            self.pdf_scale = self.pdf_fit_scale();
+        }
+        self.pdf_auto_fit = None;
+        // The fit range, so Zoom Out from a small fitted scale never zooms in.
+        self.pdf_scale = (self.pdf_scale * factor).clamp(0.2, 6.0);
         self.render_pdf_page();
     }
 
-    /// Scale that fits the widest page inside the preview scroller.
-    /// One scale for the whole column, like PDFView `autoScales`, so
-    /// scrolling does not re-fit on every page.
+    /// Fit Width or Fit Page: fit the pane again after a zoom, and keep
+    /// fitting as it resizes.
+    pub fn pdf_zoom_to_fit(&mut self, fit: crate::pdf::PdfFit) {
+        self.pdf_auto_fit = Some(fit);
+        self.render_pdf_page();
+    }
+
+    /// The page entry: 1-based, clamped to the document.
+    pub fn pdf_go_to_page_number(&mut self, number: usize) {
+        let Some(count) = self.pdf.as_ref().map(|d| d.page_count()) else { return };
+        if count == 0 { return; }
+        self.scroll_pdf_to_page(number.clamp(1, count) - 1);
+    }
+
+    /// Dark PDF: pages re-render inverted (a view-only filter; Download and
+    /// Open External still hand over the original bytes).
+    pub fn set_pdf_invert(&mut self, on: bool) {
+        if self.store.pdf_invert() == on { return; }
+        self.store.set_pdf_invert(on);
+        self.invalidate_pdf_page_rasters();
+        self.render_pdf_page();
+        self.render_visible_pdf_thumbnails();
+    }
+
+    pub fn set_pdf_page_layout(&mut self, layout: settings_feature::PDFPageLayout) {
+        if self.store.settings.pdf.page_layout == layout { return; }
+        let mut next = self.store.settings.clone();
+        next.pdf.page_layout = layout;
+        self.store.update_settings(next);
+        let page = self.pdf_page;
+        self.render_pdf_page();
+        self.scroll_pdf_to_page(page);
+    }
+
+    fn pdf_columns(&self) -> usize {
+        match self.store.settings.pdf.page_layout {
+            settings_feature::PDFPageLayout::TwoUp => 2,
+            _ => 1,
+        }
+    }
+
+    fn pdf_single_page(&self) -> bool {
+        self.store.settings.pdf.page_layout == settings_feature::PDFPageLayout::SinglePage
+    }
+
+    /// The page the viewport shows: in single-page layout, scrolling stays on
+    /// the current page.
+    fn pdf_page_at(&self, spans: &[crate::pdf::PdfPageSpan], y: f64, viewport: f64) -> usize {
+        if self.pdf_single_page() {
+            return self.pdf_page.min(spans.len().saturating_sub(1));
+        }
+        let first = crate::pdf::pdf_page_at_viewport(spans, y, viewport);
+        // In two-up rows a jump to the right-hand page keeps it current.
+        let same_row = spans.get(self.pdf_page).zip(spans.get(first)).is_some_and(|(a, b)| a.y == b.y);
+        if same_row { self.pdf_page } else { first }
+    }
+
+    /// Scale that fits the widest page inside the preview scroller, and for
+    /// Fit Page the tallest one too. One scale for the whole column, like
+    /// PDFView `autoScales`, so scrolling does not re-fit on every page.
     fn pdf_fit_scale(&self) -> f64 {
         let Some(doc) = &self.pdf else { return self.pdf_scale };
-        let width_pt = (0..doc.page_count())
+        let (width_pt, height_pt) = (0..doc.page_count())
             .filter_map(|i| doc.page_size(i))
-            .map(|(w, _)| w)
-            .fold(0.0_f64, f64::max);
-        if width_pt <= 0.0 {
+            .fold((0.0_f64, 0.0_f64), |(w, h), (pw, ph)| (w.max(pw), h.max(ph)));
+        let (viewport, viewport_height) = UI.with(|ui| {
+            ui.pdf_scroll.borrow().as_ref().map(|s| (s.width(), s.height())).unwrap_or((0, 0))
+        });
+        if width_pt <= 0.0 || viewport <= 0 {
             return self.pdf_scale;
         }
-        let viewport = UI.with(|ui| {
-            ui.pdf_scroll.borrow().as_ref().map(|s| s.width()).unwrap_or(0)
-        });
-        if viewport > 0 {
-            ((viewport as f64 - 16.0) / width_pt).clamp(0.2, 6.0)
-        } else {
-            self.pdf_scale
+        let columns = self.pdf_columns().min(doc.page_count()).max(1) as f64;
+        let room = viewport as f64 - 16.0 - crate::pdf::PDF_PAGE_GAP * (columns - 1.0);
+        let mut fit = room / (width_pt * columns);
+        if self.pdf_auto_fit == Some(crate::pdf::PdfFit::Page) && height_pt > 0.0 && viewport_height > 0 {
+            fit = fit.min((viewport_height as f64 - 16.0) / height_pt);
         }
+        fit.clamp(0.2, 6.0)
     }
 
     /// Called when the preview scroller changes size — refits while
     /// `pdf_auto_fit` is on, like PDFView `autoScales`.
     pub fn pdf_viewport_resized(&mut self) {
-        if !self.pdf_auto_fit || self.pdf.is_none() {
+        if self.pdf_auto_fit.is_none() || self.pdf.is_none() {
             return;
         }
         let fit = self.pdf_fit_scale();
-        if (fit - self.pdf_scale).abs() > 0.01 {
+        // Against the scale on screen: `pdf_scale` is not updated by a fit.
+        if (fit - f64::from_bits(self.pdf_layout_scale_bits.get())).abs() > 0.01 {
             self.pdf_scale = fit;
             self.render_pdf_page();
         }
@@ -2850,11 +3000,13 @@ impl AppState {
         let applied = UI.with(|ui| {
             let Some(scroll) = ui.pdf_scroll.borrow().clone() else { return true };
             let Some(pages) = ui.pdf_pages.borrow().clone() else { return true };
-            let requested = {
-                let pictures = ui.pdf_page_pictures.borrow();
-                let gaps = pictures.len().saturating_sub(1) as i32 * crate::pdf::PDF_PAGE_GAP as i32;
-                pictures.iter().map(|p| p.size_request().1.max(0)).sum::<i32>() + gaps
-            };
+            let single = self.pdf_single_page().then_some(self.pdf_page);
+            let requested = self.pdf_spans()
+                .map(|spans| match single {
+                    Some(page) => spans.get(page).map_or(0.0, |s| s.height),
+                    None => spans.iter().map(|s| s.y + s.height).fold(0.0, f64::max),
+                }.round() as i32)
+                .unwrap_or(0);
             if requested > 0 && pages.height() + 4 < requested {
                 let retries = self.pdf_scroll_anchor_retries.get();
                 if retries < 16 {
@@ -2880,7 +3032,7 @@ impl AppState {
     pub fn on_pdf_scrolled(&mut self) {
         let Some(spans) = self.pdf_spans() else { return };
         let (value, viewport) = self.pdf_viewport_origin();
-        let page = crate::pdf::pdf_page_at_viewport(&spans, value, viewport);
+        let page = self.pdf_page_at(&spans, value, viewport);
         if page != self.pdf_page {
             self.pdf_page = page;
             self.bind_pdf_page_handles(page);
@@ -2898,7 +3050,7 @@ impl AppState {
         if self.pdf_page >= page_count {
             self.pdf_page = page_count - 1;
         }
-        let scale = if self.pdf_auto_fit { self.pdf_fit_scale() } else { self.pdf_scale };
+        let scale = if self.pdf_auto_fit.is_some() { self.pdf_fit_scale() } else { self.pdf_scale };
         let Some(spans) = self.pdf_spans_at(scale) else { return };
         let rebuilt = self.ensure_pdf_page_widgets(page_count);
         let hash_changed = self.pdf_layout_hash.get() != self.pdf_hash;
@@ -2925,6 +3077,14 @@ impl AppState {
         self.pdf_layout_hash.set(self.pdf_hash);
         self.pdf_layout_scale_bits.set(scale.to_bits());
         self.pdf_layout_pages.set(page_count);
+        if self.pdf_single_page() {
+            let current = self.pdf_page;
+            UI.with(|ui| {
+                for (page, overlay) in ui.pdf_page_overlays.borrow().iter().enumerate() {
+                    overlay.set_visible(page == current);
+                }
+            });
+        }
         self.bind_pdf_page_handles(self.pdf_page);
         self.update_pdf_nav_chrome();
         self.render_visible_pdf_pages(&spans);
@@ -2941,6 +3101,7 @@ impl AppState {
         if count == 0 { return; }
         let page = position.page.min(count - 1);
         self.pdf_page = page;
+        self.pdf_wheel_overscroll = 0.0;
         self.render_pdf_page();
         let scale = f64::from_bits(self.pdf_layout_scale_bits.get());
         if let Some(span) = self.pdf_spans().and_then(|spans| spans.get(page).copied()) {
@@ -2957,7 +3118,7 @@ impl AppState {
         let spans = self.pdf_spans()?;
         let scale = f64::from_bits(self.pdf_layout_scale_bits.get());
         let (y, viewport) = self.pdf_viewport_origin();
-        let page = crate::pdf::pdf_page_at_viewport(&spans, y, viewport);
+        let page = self.pdf_page_at(&spans, y, viewport);
         let span = spans.get(page)?;
         Some(crate::pdf::PdfPosition { page, top: ((y - span.y) / scale).max(0.0) })
     }
@@ -2973,7 +3134,13 @@ impl AppState {
     /// schemes (`file:`, `javascript:`) are ignored, as a document must not
     /// launch local programs.
     fn pdf_follow_link(&mut self, link: crate::pdf::PdfLink) {
-        match link.target {
+        self.pdf_follow_target(link.target);
+    }
+
+    /// Links and outline entries: an internal target jumps and records where
+    /// the reader was (Back returns there).
+    pub(crate) fn pdf_follow_target(&mut self, target: crate::pdf::PdfLinkTarget) {
+        match target {
             crate::pdf::PdfLinkTarget::Page { page, top } => {
                 if let Some(current) = self.pdf_position() {
                     self.pdf_history.jump(current);
@@ -2985,6 +3152,161 @@ impl AppState {
                     self.open_external_uri(&uri);
                 }
             }
+        }
+    }
+
+    /// Find in PDF: searches the whole document on the render worker; an
+    /// empty query clears the hits.
+    pub fn pdf_find(&mut self, query: String) {
+        self.pdf_find_reveal = true;
+        self.start_pdf_find(query);
+    }
+
+    /// A rebuild searches the new bytes but leaves the view and the selected
+    /// hit alone: the reader may be anywhere, typing.
+    fn refresh_pdf_find(&mut self) {
+        self.pdf_find_reveal = false;
+        let query = self.pdf_find_query.clone();
+        self.start_pdf_find(query);
+    }
+
+    fn start_pdf_find(&mut self, query: String) {
+        self.pdf_find_id += 1;
+        if self.pdf_find_reveal {
+            self.pdf_matches.clear();
+            self.pdf_match = None;
+        }
+        self.pdf_find_query = query;
+        self.pdf_find_pending = !self.pdf_find_query.trim().is_empty() && self.pdf.is_some();
+        if self.pdf_find_pending {
+            self.pdf_renderer.find(self.pdf_hash, self.pdf_find_id, self.pdf_find_query.clone());
+        } else {
+            self.pdf_matches.clear();
+            self.pdf_match = None;
+        }
+        if self.pdf_find_reveal {
+            self.show_pdf_match();
+        }
+    }
+
+    /// Next/previous hit, wrapping around the document.
+    pub fn pdf_find_step(&mut self, forward: bool) {
+        let count = self.pdf_matches.len();
+        if count == 0 { return; }
+        self.pdf_match = Some(match self.pdf_match {
+            Some(i) if forward => (i + 1) % count,
+            Some(i) => (i + count - 1) % count,
+            None => 0,
+        });
+        self.show_pdf_match();
+    }
+
+    /// Scrolls the selected hit into view, repaints the hits and the count.
+    fn show_pdf_match(&mut self) {
+        self.update_pdf_find_status();
+        let Some(hit) = self.pdf_match.and_then(|i| self.pdf_matches.get(i)).copied() else { return };
+        if hit.page != self.pdf_page {
+            self.pdf_page = hit.page;
+            self.render_pdf_page();
+        }
+        self.scroll_pdf_highlight_into_view(hit.page, hit.rect.y1, hit.rect.y2 - hit.rect.y1);
+    }
+
+    /// The hit count and the hits drawn on the pages.
+    fn update_pdf_find_status(&self) {
+        let label = match (self.pdf_match, self.pdf_matches.len()) {
+            (_, 0) if self.pdf_find_query.trim().is_empty() || self.pdf_find_pending => String::new(),
+            (_, 0) => tr(self.language, "preview.find_none"),
+            (Some(i), n) => format!("{} / {n}", i + 1),
+            (None, n) => n.to_string(),
+        };
+        UI.with(|ui| {
+            if let Some(l) = ui.pdf_find_label.borrow().as_ref() {
+                l.set_text(&label);
+            }
+            for area in ui.pdf_page_selections.borrow().iter() {
+                area.queue_draw();
+            }
+        });
+    }
+
+    /// Shows or hides the find bar; hiding clears the hits.
+    pub fn set_pdf_find_visible(&mut self, visible: bool) {
+        let entry = UI.with(|ui| {
+            if let Some(bar) = ui.pdf_find_bar.borrow().as_ref() {
+                bar.set_visible(visible);
+            }
+            if let Some(button) = ui.pdf_find_button.borrow().as_ref() {
+                if button.is_active() != visible {
+                    button.set_active(visible);
+                }
+            }
+            ui.pdf_find_entry.borrow().clone()
+        });
+        if let Some(entry) = entry {
+            if visible {
+                entry.grab_focus();
+            } else if !entry.text().is_empty() {
+                entry.set_text("");
+            }
+        }
+        if !visible {
+            self.pdf_find(String::new());
+        }
+    }
+
+    /// The outline list and thumbnail placeholders follow the document; the
+    /// sidebar rebuilds them only when it is shown and the bytes changed.
+    pub fn refresh_pdf_sidebar(&mut self) {
+        let shown = UI.with(|ui| ui.pdf_sidebar.borrow().as_ref().is_some_and(|s| s.is_visible()));
+        if !shown || self.pdf_sidebar_hash.get() == self.pdf_hash {
+            self.render_visible_pdf_thumbnails();
+            return;
+        }
+        let Some(info) = self.pdf.clone() else { return };
+        self.pdf_sidebar_hash.set(self.pdf_hash);
+        // A live rebuild usually keeps the outline and page count: rebuild
+        // only what changed, and re-render the visible thumbnails.
+        if self.pdf_sidebar_outline != info.outline() {
+            self.pdf_sidebar_outline = info.outline().to_vec();
+            crate::panes::fill_pdf_outline(&self.pdf_sidebar_outline);
+        }
+        crate::panes::fill_pdf_thumbnails(info.page_count());
+        *self.pdf_thumb_keys.borrow_mut() = vec![0; info.page_count()];
+        self.render_visible_pdf_thumbnails();
+        // New thumbnail widgets have no position until the next layout.
+        if let Some(state) = STATE.with(|slot| slot.borrow().as_ref().cloned()) {
+            glib::idle_add_local_once(move || with_state_mut(&state, |s| s.render_visible_pdf_thumbnails()));
+        }
+    }
+
+    /// Thumbnails render on demand, only those scrolled into view, so a long
+    /// document never queues hundreds of rasters ahead of the main pages.
+    pub fn render_visible_pdf_thumbnails(&self) {
+        let Some(info) = self.pdf.as_ref() else { return };
+        let invert = self.store.pdf_invert();
+        let visible: Vec<usize> = UI.with(|ui| {
+            let (Some(scroll), Some(column)) = (ui.pdf_thumb_scroll.borrow().clone(), ui.pdf_thumb_box.borrow().clone()) else { return Vec::new() };
+            if !scroll.is_mapped() { return Vec::new(); }
+            let adj = scroll.vadjustment();
+            let (top, bottom) = (adj.value() - 200.0, adj.value() + adj.page_size() + 200.0);
+            ui.pdf_thumb_pictures.borrow().iter().enumerate().filter_map(|(page, picture)| {
+                let bounds = picture.compute_bounds(&column)?;
+                // Not laid out yet: the idle pass after layout picks it up.
+                if bounds.height() <= 0.0 { return None; }
+                let (y0, y1) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
+                (y1 >= top && y0 <= bottom).then_some(page)
+            }).collect()
+        });
+        let mut keys = self.pdf_thumb_keys.borrow_mut();
+        for page in visible {
+            let Some((width, _)) = info.page_size(page) else { continue };
+            let scale = crate::panes::PDF_THUMB_WIDTH / width.max(1.0);
+            // A distinct hash input keeps thumbnail keys apart from page keys at the same scale.
+            let key = pdf_render_key(self.pdf_hash ^ 0x7468_756d_6273, page, scale, invert);
+            if keys.get(page) == Some(&key) { continue; }
+            if let Some(slot) = keys.get_mut(page) { *slot = key; }
+            self.pdf_renderer.render_thumbnail(self.pdf_hash, key, page, scale, invert);
         }
     }
 
@@ -3008,7 +3330,14 @@ impl AppState {
         let sizes: Vec<(f64, f64)> = (0..doc.page_count())
             .map(|i| doc.page_size(i).unwrap_or((612.0, 792.0)))
             .collect();
-        Some(crate::pdf::pdf_page_spans(&sizes, scale, crate::pdf::PDF_PAGE_GAP))
+        let mut spans = crate::pdf::pdf_page_spans(&sizes, scale, crate::pdf::PDF_PAGE_GAP, self.pdf_columns());
+        if self.pdf_single_page() {
+            // One page on screen at a time: each page is the whole document.
+            for span in &mut spans {
+                span.y = 0.0;
+            }
+        }
+        Some(spans)
     }
 
     fn pdf_spans(&self) -> Option<Vec<crate::pdf::PdfPageSpan>> {
@@ -3075,7 +3404,7 @@ impl AppState {
     fn retarget_pdf_scroll(&mut self, old: &[crate::pdf::PdfPageSpan], new: &[crate::pdf::PdfPageSpan]) {
         if old.is_empty() || new.is_empty() { return; }
         let (y, viewport) = self.pdf_viewport_origin();
-        let page = crate::pdf::pdf_page_at_viewport(old, y, viewport).min(new.len() - 1);
+        let page = self.pdf_page_at(old, y, viewport).min(new.len() - 1);
         let from = &old[page.min(old.len() - 1)];
         let rel = if from.height > 0.0 {
             ((y - from.y) / from.height).clamp(0.0, 1.0)
@@ -3087,13 +3416,30 @@ impl AppState {
 
     fn ensure_pdf_page_widgets(&mut self, count: usize) -> bool {
         let existing = UI.with(|ui| ui.pdf_page_pictures.borrow().len());
-        if existing == count { return false; }
+        let layout = self.store.settings.pdf.page_layout;
+        if existing == count && self.pdf_built_layout.get() == Some(layout) { return false; }
         self.clear_pdf_page_widgets();
+        self.pdf_built_layout.set(Some(layout));
+        let columns = self.pdf_columns();
+        let mut row: Option<gtk4::Box> = None;
         for page in 0..count {
             let (overlay, picture, selection) = crate::panes::mount_pdf_page(page);
             UI.with(|ui| {
-                if let Some(box_) = ui.pdf_pages.borrow().as_ref() {
-                    box_.append(&overlay);
+                let Some(column) = ui.pdf_pages.borrow().clone() else { return };
+                if columns == 1 {
+                    column.append(&overlay);
+                } else {
+                    // Rows of `columns` pages, centered like the single column.
+                    if page % columns == 0 {
+                        let next = gtk4::Box::new(gtk4::Orientation::Horizontal, crate::pdf::PDF_PAGE_GAP as i32);
+                        next.set_halign(gtk4::Align::Center);
+                        next.set_valign(gtk4::Align::Start);
+                        column.append(&next);
+                        row = Some(next);
+                    }
+                    if let Some(row) = &row {
+                        row.append(&overlay);
+                    }
                 }
                 ui.pdf_page_pictures.borrow_mut().push(picture);
                 ui.pdf_page_overlays.borrow_mut().push(overlay);
@@ -3184,11 +3530,27 @@ impl AppState {
         });
     }
 
-    fn update_pdf_nav_chrome(&self) {
+    pub(crate) fn update_pdf_nav_chrome(&self) {
         let page_count = self.pdf.as_ref().map(|d| d.page_count()).unwrap_or(0);
         UI.with(|ui| {
             if let Some(label) = ui.pdf_page_label.borrow().as_ref() {
-                label.set_text(&format!("{} / {}", self.pdf_page + 1, page_count));
+                label.set_text(&format!("/ {page_count}"));
+            }
+            if let Some(entry) = ui.pdf_page_entry.borrow().as_ref() {
+                // Leave a number the user is typing alone.
+                if entry.focus_child().is_none() && !entry.has_focus() {
+                    entry.set_text(&(self.pdf_page + 1).to_string());
+                }
+            }
+            let scale = f64::from_bits(self.pdf_layout_scale_bits.get());
+            if let Some(label) = ui.pdf_zoom_label.borrow().as_ref() {
+                label.set_text(&if scale > 0.0 { format!("{:.0}%", scale * 100.0) } else { String::new() });
+            }
+            if let Some(button) = ui.pdf_fit_button.borrow().as_ref() {
+                button.set_sensitive(self.pdf_auto_fit != Some(crate::pdf::PdfFit::Width));
+            }
+            if let Some(button) = ui.pdf_fit_page_button.borrow().as_ref() {
+                button.set_sensitive(self.pdf_auto_fit != Some(crate::pdf::PdfFit::Page));
             }
             if let Some(b) = ui.pdf_prev_button.borrow().as_ref() {
                 b.set_sensitive(self.pdf_page > 0);
@@ -3246,10 +3608,14 @@ impl AppState {
         if scale <= 0.0 { return; }
         let last_index = spans.len() - 1;
         let (scroll_y, viewport_h) = self.pdf_viewport_origin();
-        let (v_first, v_last) = crate::pdf::pdf_pages_intersecting(spans, scroll_y, scroll_y + viewport_h.max(1.0));
+        let (v_first, v_last) = if self.pdf_single_page() {
+            (self.pdf_page, self.pdf_page)
+        } else {
+            crate::pdf::pdf_pages_intersecting(spans, scroll_y, scroll_y + viewport_h.max(1.0))
+        };
         let visible = v_first.saturating_sub(1)..=(v_last + 1).min(last_index);
         let anchor = self.pdf_scroll_anchor.get().map(|y| {
-            let page = crate::pdf::pdf_page_at_viewport(spans, y, viewport_h).min(last_index);
+            let page = self.pdf_page_at(spans, y, viewport_h).min(last_index);
             page.saturating_sub(1)..=(page + 1).min(last_index)
         });
         // Keep textures only near the viewport (and any pending jump target),
@@ -3260,16 +3626,17 @@ impl AppState {
             keep_visible.contains(&page) || keep_anchor.as_ref().is_some_and(|r| r.contains(&page))
         });
         let hash = self.pdf_hash;
+        let invert = self.store.pdf_invert();
         for range in std::iter::once(visible).chain(anchor) {
             for page in range {
-                let key = pdf_render_key(hash, page, scale);
+                let key = pdf_render_key(hash, page, scale, invert);
                 if key == 0 { continue; }
                 if self.pdf_page_keys.borrow().get(page).copied() == Some(key) { continue; }
                 self.pdf_page_keys.borrow_mut()[page] = key;
                 if page == self.pdf_page {
                     self.rendered_pdf_key.set(key);
                 }
-                self.pdf_renderer.render(hash, key, page, scale);
+                self.pdf_renderer.render(hash, key, page, scale, invert);
             }
         }
     }
@@ -4705,7 +5072,7 @@ impl AppState {
             Some(retained) => {
                 if self.pdf_identity != identity {
                     self.pdf_page = 0;
-                    self.pdf_auto_fit = true;
+                    self.pdf_auto_fit = Some(crate::pdf::PdfFit::Width);
                     self.pdf_history = Default::default();
                     self.pdf = None;
                     self.pdf_hash = 0;
@@ -4753,7 +5120,7 @@ impl AppState {
                         .pdf_page_label
                         .borrow()
                         .as_ref()
-                        .and_then(|l| l.parent())
+                        .and_then(|l| l.ancestor(gtk4::FlowBox::static_type()))
                     {
                         nav.set_visible(true);
                     }
@@ -4773,7 +5140,7 @@ impl AppState {
                 // No artifact on screen — viewport and identity reset so a
                 // later document starts from page 1 fit-to-width.
                 self.pdf_page = 0;
-                self.pdf_auto_fit = true;
+                self.pdf_auto_fit = Some(crate::pdf::PdfFit::Width);
                 self.pdf_history = Default::default();
                 self.pdf_identity = None;
                 self.reset_pdf_layout();
@@ -4795,7 +5162,7 @@ impl AppState {
                         .pdf_page_label
                         .borrow()
                         .as_ref()
-                        .and_then(|l| l.parent())
+                        .and_then(|l| l.ancestor(gtk4::FlowBox::static_type()))
                     {
                         nav.set_visible(false);
                     }
@@ -5557,9 +5924,36 @@ impl AppState {
                     self.pdf = info;
                     self.rendered_pdf_key.set(0);
                     self.render_pdf_page();
+                    // A rebuild moves the hits; search the new document again.
+                    self.refresh_pdf_find();
+                    self.refresh_pdf_sidebar();
+                }
+            }
+            WorkspaceMessage::PdfFound { id, matches } => {
+                if id == self.pdf_find_id {
+                    self.pdf_find_pending = false;
+                    if self.pdf_find_reveal {
+                        let from = self.pdf_page;
+                        self.pdf_match = matches.iter().position(|m| m.page >= from).or((!matches.is_empty()).then_some(0));
+                        self.pdf_matches = matches;
+                        self.show_pdf_match();
+                    } else {
+                        self.pdf_match = self.pdf_match.filter(|_| !matches.is_empty()).map(|i| i.min(matches.len() - 1));
+                        self.pdf_matches = matches;
+                        self.update_pdf_find_status();
+                    }
                 }
             }
             WorkspaceMessage::PdfRendered { key, raster } => {
+                if let Some(page) = self.pdf_thumb_keys.borrow().iter().position(|candidate| *candidate == key) {
+                    UI.with(|ui| {
+                        if let Some(picture) = ui.pdf_thumb_pictures.borrow().get(page) {
+                            let texture = crate::pdf::texture_from_pixels(raster.pixels.clone(), raster.width, raster.height, raster.stride);
+                            picture.set_paintable(Some(&texture));
+                        }
+                    });
+                    return;
+                }
                 let page = self.pdf_page_keys.borrow().iter().position(|candidate| *candidate == key);
                 if let Some(page) = page {
                     if page < self.pdf_page_shown.borrow().len() {

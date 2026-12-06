@@ -55,6 +55,22 @@
 "preview.embedded_warnings" = "Предупреждения предпросмотра правок";
 "preview.embedded_failed" = "Сбой предпросмотра правок";
 "preview.embedded_updating" = "Обновление предпросмотра правок…";
+"preview.page_number" = "Номер страницы";
+"preview.invert" = "Тёмный PDF (инверсия цветов)";
+"preview.fit_width" = "По ширине";
+"preview.fit_page" = "По размеру страницы";
+"settings.pdf.page_layout" = "Расположение страниц PDF";
+"settings.pdf.layout.single_page" = "Одна страница";
+"settings.pdf.layout.continuous" = "Непрерывно";
+"settings.pdf.layout.two_up" = "Две страницы рядом";
+"preview.find" = "Найти в PDF";
+"preview.find_previous" = "Предыдущее совпадение";
+"preview.find_next" = "Следующее совпадение";
+"preview.find_none" = "Нет совпадений";
+"preview.sidebar" = "Оглавление и миниатюры";
+"preview.outline" = "Оглавление";
+"preview.thumbnails" = "Миниатюры";
+"preview.no_outline" = "В этом PDF нет оглавления.";
 
 "assistant.title" = "Ассистент";
 "assistant.sign_in" = "Войти";

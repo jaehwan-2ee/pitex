@@ -1,4 +1,6 @@
+import CoreImage
 import PDFKit
+import SettingsFeature
 import SwiftUI
 import SyncTeXCore
 import TexDomain
@@ -16,6 +18,16 @@ struct Preview: View {
     @State private var markdownExport = MarkdownPDFExport()
     /// The PDF toolbar's Back/Forward retrace jumps made through links.
     @StateObject private var linkHistory = PDFLinkHistory()
+    /// Page, zoom and fit state of the PDF view, for the bar under it.
+    @StateObject private var viewControls = PDFViewControls()
+    /// The page-number field's text while the user edits it.
+    @State private var pageText = ""
+    @FocusState private var pageFieldFocused: Bool
+    @FocusState private var findFieldFocused: Bool
+    @State private var findVisible = false
+    @State private var findQuery = ""
+    @State private var sidebarVisible = false
+    @State private var sidebarShowsThumbnails = false
     /// True inside the popped-out window — the toolbar's third button then
     /// offers Reattach instead of Detach.
     private let detached: Bool
@@ -160,26 +172,42 @@ struct Preview: View {
                 // The last-good PDF stays up but the failure is still
                 // visible — details live in Build Log/Issues.
                 buildFailureLine
-                PDFDocumentView(
-                    data: retained.data,
-                    // Identity is the workspace + resolved source, NOT the
-                    // artifact path: a manual main.pdf and a live
-                    // .pitex-live/main/main.pdf of the same source must keep
-                    // the viewport across the first auto build.
-                    target: "\(workspace.projectGeneration.uuidString)/\(retained.sourceTarget)",
-                    workspace: workspace,
-                    highlightSync: settings.forwardSyncHighlight,
-                    linkHistory: linkHistory,
-                    onInverseSync: { page, point in
-                        Task { await workspace.syncInverse(page: page, point: point) }
+                HStack(spacing: 0) {
+                    if sidebarVisible {
+                        pdfSidebar
+                            .frame(width: 170)
+                        Divider()
                     }
-                )
-                .frame(maxHeight: .infinity)
-                .accessibilityIdentifier("pitex.pdf")
-                // The embedded status overlays the PDF instead of sitting in
-                // the column above it: a row that is inserted and removed on
-                // every typing cycle moved the PDF view by its own height.
-                .overlay(alignment: .top) { embeddedStatusOverlay }
+                    PDFDocumentView(
+                        data: retained.data,
+                        // Identity is the workspace + resolved source, NOT the
+                        // artifact path: a manual main.pdf and a live
+                        // .pitex-live/main/main.pdf of the same source must keep
+                        // the viewport across the first auto build.
+                        target: "\(workspace.projectGeneration.uuidString)/\(retained.sourceTarget)",
+                        workspace: workspace,
+                        highlightSync: settings.forwardSyncHighlight,
+                        linkHistory: linkHistory,
+                        controls: viewControls,
+                        displayMode: Self.displayMode(for: settings.settings.pdf.pageLayout),
+                        inverted: settings.invertPDF,
+                        onInverseSync: { page, point in
+                            Task { await workspace.syncInverse(page: page, point: point) }
+                        }
+                    )
+                    .frame(maxHeight: .infinity)
+                    .accessibilityIdentifier("pitex.pdf")
+                    // The embedded status overlays the PDF instead of sitting in
+                    // the column above it: a row that is inserted and removed on
+                    // every typing cycle moved the PDF view by its own height.
+                    .overlay(alignment: .top) { embeddedStatusOverlay }
+                }
+                if findVisible {
+                    Divider()
+                    pdfFindBar
+                }
+                Divider()
+                pdfNavigationBar
             } else {
                 embeddedStatusLine
                 buildFailureLine
@@ -194,6 +222,205 @@ struct Preview: View {
         }
         .frame(maxHeight: .infinity)
         .accessibilityIdentifier("pitex.preview")
+    }
+
+    /// `PDFPreferences.pageLayout` in PDFKit terms. Here, not in the PDF view:
+    /// the SyncTeX check compiles that view without SettingsFeature.
+    private static func displayMode(for layout: PDFPageLayout) -> PDFDisplayMode {
+        switch layout {
+        case .singlePage: .singlePage
+        case .continuous: .singlePageContinuous
+        case .twoUp: .twoUpContinuous
+        }
+    }
+
+    /// Page number, zoom level, Fit Width and Dark PDF. Below the PDF, so the
+    /// toolbar above it keeps its layout.
+    private var pdfNavigationBar: some View {
+        HStack(spacing: 8) {
+            Toggle(isOn: $sidebarVisible) {
+                Image(systemName: "sidebar.left")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.sidebar"))
+            .accessibilityIdentifier("pitex.pdf.sidebar")
+            TextField(String(localized: "preview.page_number"), text: $pageText)
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 44)
+                .focused($pageFieldFocused)
+                .onSubmit {
+                    if let number = Int(pageText.trimmingCharacters(in: .whitespaces)) {
+                        viewControls.goToPage(number: number)
+                    }
+                    pageText = "\(viewControls.pageIndex + 1)"
+                }
+                .help(String(localized: "preview.page_number"))
+                .accessibilityIdentifier("pitex.pdf.pageNumber")
+            Text(verbatim: "/ \(viewControls.pageCount)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                viewControls.zoom(by: 1 / 1.15)
+            } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.zoom_out"))
+            .accessibilityIdentifier("pitex.pdf.zoomOut")
+            Text(verbatim: "\(Int((viewControls.scale * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .frame(minWidth: 40)
+                .accessibilityIdentifier("pitex.pdf.zoomLevel")
+            Button {
+                viewControls.zoom(by: 1.15)
+            } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.zoom_in"))
+            .accessibilityIdentifier("pitex.pdf.zoomIn")
+            Button {
+                viewControls.zoomToFit()
+            } label: {
+                Image(systemName: "arrow.left.and.right.square")
+                    .dimmedWhenDisabled()
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.autoScales)
+            .help(String(localized: "preview.fit_width"))
+            .accessibilityIdentifier("pitex.pdf.zoomFit")
+            Button {
+                viewControls.zoomToFitPage()
+            } label: {
+                Image(systemName: "arrow.up.and.down.square")
+                    .dimmedWhenDisabled()
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.fitsPage)
+            .help(String(localized: "preview.fit_page"))
+            .accessibilityIdentifier("pitex.pdf.zoomFitPage")
+            Toggle(isOn: $settings.invertPDF) {
+                Image(systemName: settings.invertPDF ? "moon.fill" : "moon")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.invert"))
+            .accessibilityIdentifier("pitex.pdf.invert")
+            Toggle(isOn: $findVisible) {
+                Image(systemName: "magnifyingglass")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.find"))
+            .accessibilityIdentifier("pitex.pdf.find")
+            .onChange(of: findVisible) { _, visible in
+                // Opening the bar puts the caret in its field, as on Linux.
+                if visible { DispatchQueue.main.async { findFieldFocused = true } }
+                if !visible {
+                    findQuery = ""
+                    viewControls.find("")
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .onChange(of: viewControls.pageIndex, initial: true) { _, index in
+            // Leave a number the user is typing alone.
+            if !pageFieldFocused { pageText = "\(index + 1)" }
+        }
+    }
+
+    /// Find in PDF: Return steps forward, Shift-Return back, Escape closes.
+    private var pdfFindBar: some View {
+        HStack(spacing: 8) {
+            TextField(String(localized: "preview.find"), text: $findQuery)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { viewControls.findStep(forward: !NSEvent.modifierFlags.contains(.shift)) }
+                .onChange(of: findQuery) { _, query in viewControls.find(query) }
+                .onExitCommand { findVisible = false }
+                .focused($findFieldFocused)
+                .accessibilityIdentifier("pitex.pdf.findField")
+            Text(verbatim: findStatus)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("pitex.pdf.findCount")
+            Button {
+                viewControls.findStep(forward: false)
+            } label: {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.findCount == 0)
+            .help(String(localized: "preview.find_previous"))
+            .accessibilityIdentifier("pitex.pdf.findPrevious")
+            Button {
+                viewControls.findStep(forward: true)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.findCount == 0)
+            .help(String(localized: "preview.find_next"))
+            .accessibilityIdentifier("pitex.pdf.findNext")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+    }
+
+    private var findStatus: String {
+        if findQuery.trimmingCharacters(in: .whitespaces).isEmpty || viewControls.searching { return "" }
+        guard viewControls.findCount > 0 else { return String(localized: "preview.find_none") }
+        guard let index = viewControls.findIndex else { return "\(viewControls.findCount)" }
+        return "\(index + 1) / \(viewControls.findCount)"
+    }
+
+    /// Outline and thumbnails beside the pages.
+    private var pdfSidebar: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $sidebarShowsThumbnails) {
+                Image(systemName: "list.bullet")
+                    .help(String(localized: "preview.outline"))
+                    .tag(false)
+                Image(systemName: "square.grid.2x2")
+                    .help(String(localized: "preview.thumbnails"))
+                    .tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(6)
+            Divider()
+            if sidebarShowsThumbnails {
+                PDFThumbnails(pdfView: viewControls.pdfView, inverted: settings.invertPDF)
+                    .accessibilityIdentifier("pitex.pdf.thumbnails")
+            } else if viewControls.outline.isEmpty {
+                Text("preview.no_outline")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding()
+                    .frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                List(viewControls.outline) { entry in
+                    Button {
+                        linkHistory.recordJump()
+                        viewControls.go(to: entry)
+                    } label: {
+                        Text(verbatim: entry.title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.leading, CGFloat(min(entry.depth, 8)) * 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(entry.title)
+                }
+                .listStyle(.sidebar)
+                .accessibilityIdentifier("pitex.pdf.outline")
+            }
+        }
     }
 
     private var syncTeXStatus: some View {
@@ -420,13 +647,52 @@ private struct PDFDocumentView: NSViewRepresentable {
     let workspace: AnyObject
     var highlightSync = false
     let linkHistory: PDFLinkHistory
+    let controls: PDFViewControls
+    var displayMode: PDFDisplayMode = .singlePageContinuous
+    var inverted = false
     var onInverseSync: (Int, SyncTeXCore.PDFPoint) -> Void = { _, _ in }
+
+    /// Dark PDF: inverts luma and keeps chroma (YIQ), so white paper turns
+    /// black, black text white, and figures keep their hue — the same matrix
+    /// the Linux preview applies to its rasters. A view filter only: the
+    /// document bytes, and so Download and Open External, are untouched.
+    static let darkPaper: [CIFilter] = {
+        let (r, g, b) = (0.299 * 2, 0.587 * 2, 0.114 * 2)
+        let matrix = CIFilter(name: "CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 1 - r, y: -g, z: -b, w: 0),
+            "inputGVector": CIVector(x: -r, y: 1 - g, z: -b, w: 0),
+            "inputBVector": CIVector(x: -r, y: -g, z: 1 - b, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 0),
+        ])
+        // Layer filters see linear light. The matrix is for encoded sRGB, as
+        // on Linux: in linear light a light-gray box would come out mid-gray.
+        guard let matrix, let encode = CIFilter(name: "CILinearToSRGBToneCurve"),
+              let decode = CIFilter(name: "CISRGBToneCurveToLinear") else { return [] }
+        return [encode, matrix, decode]
+    }()
+
+    private func applyAppearance(to view: PDFView, _ coordinator: Coordinator) {
+        if coordinator.appliedDisplayMode != displayMode {
+            coordinator.appliedDisplayMode = displayMode
+            view.displayMode = displayMode
+            view.displaysAsBook = false
+        }
+        if coordinator.appliedInverted != inverted {
+            coordinator.appliedInverted = inverted
+            view.wantsLayer = true
+            view.layerUsesCoreImageFilters = true
+            view.contentFilters = inverted ? Self.darkPaper : []
+            controls.inverted = inverted
+        }
+    }
 
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        view.displayMode = .singlePageContinuous
+        applyAppearance(to: view, context.coordinator)
         view.displaysPageBreaks = true
+        controls.documentData = data
         view.document = PDFDocument(data: data)
 
         // Cmd-click on a PDF location triggers inverse SyncTeX — the
@@ -455,6 +721,7 @@ private struct PDFDocumentView: NSViewRepresentable {
         context.coordinator.highlightSync = highlightSync
         context.coordinator.linkHistory = linkHistory
         linkHistory.attach(view, target: target)
+        controls.attach(view)
 
         NotificationCenter.default.addObserver(
             context.coordinator,
@@ -468,6 +735,8 @@ private struct PDFDocumentView: NSViewRepresentable {
     func updateNSView(_ view: PDFView, context: Context) {
         context.coordinator.onInverseSync = onInverseSync
         context.coordinator.highlightSync = highlightSync
+        applyAppearance(to: view, context.coordinator)
+        controls.attach(view)
         let sameTarget = context.coordinator.renderedTarget == target
         // Fast path: Data is a value type over shared storage, so the same
         // buffer compares equal by base address without a multi-MB memcmp
@@ -523,6 +792,7 @@ private struct PDFDocumentView: NSViewRepresentable {
             incoming?.delegate = context.coordinator.drawDelegate
             context.coordinator.awaitDraw(incoming)
         }
+        controls.documentData = data
         view.document = incoming
         guard sameTarget, let document = view.document, document.pageCount > 0 else { return }
         view.autoScales = autoScales
@@ -566,6 +836,9 @@ private struct PDFDocumentView: NSViewRepresentable {
         /// distinguishes a rebuild of the same target (preserve
         /// position) from a target or workspace switch (reset).
         var renderedTarget = ""
+        /// Layout and Dark PDF last applied to the view (nil: not yet).
+        var appliedDisplayMode: PDFDisplayMode?
+        var appliedInverted: Bool?
         var syncMonitor: Any?
         weak var linkHistory: PDFLinkHistory?
         /// The previously displayed document, kept alive one swap: PDFView
@@ -653,7 +926,7 @@ private struct PDFDocumentView: NSViewRepresentable {
             view.go(to: bounds.insetBy(dx: -8, dy: -8), on: page)
             guard highlightSync else { return }
             let marker = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
-            marker.color = NSColor.systemYellow.withAlphaComponent(0.35)
+            marker.color = NSColor.systemYellow.withAlphaComponent(0.35).onPaper(inverted: appliedInverted == true)
             marker.shouldPrint = false
             page.addAnnotation(marker)
             syncHighlight = marker
@@ -1182,6 +1455,310 @@ final class PDFLinkHistory: ObservableObject {
               let index = view.document?.index(for: page), index != NSNotFound
         else { return nil }
         return Position(page: index, point: destination.point)
+    }
+}
+
+/// Page, zoom and fit state of the PDF view, published for the bar under it.
+@MainActor
+final class PDFViewControls: ObservableObject {
+    @Published private(set) var pageIndex = 0
+    @Published private(set) var pageCount = 0
+    @Published private(set) var scale: CGFloat = 1
+    @Published private(set) var autoScales = true
+    /// Fit Page is on. PDFKit has no such mode: the scale is set here, and
+    /// again when the pane resizes or the layout changes.
+    @Published private(set) var fitsPage = false
+    private var fitPageScale: CGFloat = 0
+    /// Height of the document's tallest page in points (0: not measured).
+    /// Fit Page fits that one, like Linux, so every page fits and scrolling
+    /// never refits.
+    private var tallestPage: CGFloat = 0
+    /// The document's outline, flattened depth-first.
+    @Published private(set) var outline: [PDFOutlineEntry] = []
+    @Published private(set) var findCount = 0
+    @Published private(set) var findIndex: Int?
+    @Published private(set) var searching = false
+    /// The attached view; the sidebar's thumbnails bind to it.
+    private(set) weak var pdfView: PDFView?
+    private var observers: [NSObjectProtocol] = []
+    private var findQuery = ""
+    private var findGeneration = 0
+    private var found: [PDFSelection] = []
+    /// The bytes of the document on screen; searches read their own copy.
+    var documentData: Data?
+    /// A search stops collecting here, like the Linux preview.
+    private static let findLimit = 5_000
+    /// Hits are yellow and the current one orange, as on Linux. The current
+    /// hit is not the view's selection: the system draws that in its own
+    /// color, which Dark PDF's filter can turn pale under the white text.
+    private static let hitColor = NSColor.systemYellow.withAlphaComponent(0.5)
+    private static let currentHitColor = NSColor.systemOrange.withAlphaComponent(0.6)
+    /// Dark PDF is on: hits are colored so its filter does not turn them dark.
+    var inverted = false {
+        didSet {
+            guard inverted != oldValue else { return }
+            showHits(reveal: false)
+            applyPaperAppearance()
+        }
+    }
+
+    /// Dark PDF shows light-appearance colors through its filter. In a dark
+    /// window the selection color and the gap between pages are dark, and the
+    /// filter would turn them pale: white text on a pale selection.
+    private func applyPaperAppearance() {
+        pdfView?.appearance = inverted ? NSAppearance(named: .aqua) : nil
+    }
+
+    func attach(_ view: PDFView) {
+        guard view !== pdfView else { return }
+        pdfView = view
+        applyPaperAppearance()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = [Notification.Name.PDFViewPageChanged, .PDFViewScaleChanged].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        // A resize arrives inside a layout pass, where publishing is not allowed.
+        observers += [NSView.frameDidChangeNotification, .PDFViewDisplayModeChanged].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyFitPage() } }
+            }
+        }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .PDFViewDocumentChanged, object: view, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.documentChanged() }
+        })
+        // Called from a SwiftUI view update, where publishing is not allowed.
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.documentChanged() } }
+    }
+
+    /// A new document (a rebuild or a target change): fresh outline, and the
+    /// search runs again on the new bytes without moving the view.
+    private func documentChanged() {
+        refresh()
+        tallestPage = 0
+        // After the swap has put the reader's scale and place back.
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.applyFitPage() } }
+        outline = pdfView?.document?.outlineRoot.map(PDFOutlineEntry.flatten) ?? []
+        search(findQuery, reveal: false)
+    }
+
+    /// Find in PDF: an empty query clears.
+    func find(_ query: String) { search(query, reveal: true) }
+
+    /// Searches a private copy of the bytes off the main thread (a PDFDocument
+    /// is confined to one thread), then maps each hit's page and character
+    /// range onto the document on screen. A newer search or document drops
+    /// an older result.
+    private func search(_ query: String, reveal: Bool) {
+        findQuery = query
+        findGeneration += 1
+        let generation = findGeneration
+        if reveal {
+            found = []
+            findCount = 0
+            findIndex = nil
+            showHits(reveal: false)
+        }
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let data = documentData else {
+            searching = false
+            found = []
+            findCount = 0
+            findIndex = nil
+            showHits(reveal: false)
+            return
+        }
+        searching = true
+        let limit = Self.findLimit
+        Task { [weak self] in
+            let hits = await Task.detached(priority: .userInitiated) { () -> [PDFTextHit] in
+                guard let document = PDFDocument(data: data) else { return [] }
+                return document.findString(query, withOptions: [.caseInsensitive]).prefix(limit).compactMap { selection in
+                    guard let page = selection.pages.first else { return nil }
+                    let index = document.index(for: page)
+                    return index == NSNotFound ? nil : PDFTextHit(page: index, range: selection.range(at: 0, on: page))
+                }
+            }.value
+            guard let self, generation == self.findGeneration, let document = self.pdfView?.document else { return }
+            self.searching = false
+            let previous = self.findIndex
+            self.found = hits.compactMap { hit in
+                document.page(at: hit.page)?.selection(for: hit.range)
+            }
+            self.findCount = self.found.count
+            if reveal {
+                // The first hit at or after the page on screen, like the Linux preview.
+                let current = self.pageIndex
+                self.findIndex = hits.firstIndex { $0.page >= current } ?? (hits.isEmpty ? nil : 0)
+            } else {
+                self.findIndex = self.found.isEmpty ? nil : previous.map { min($0, self.found.count - 1) }
+            }
+            self.showHits(reveal: reveal)
+        }
+    }
+
+    /// Next/previous hit, wrapping around the document.
+    func findStep(forward: Bool) {
+        guard !found.isEmpty else { return }
+        let count = found.count
+        findIndex = findIndex.map { forward ? ($0 + 1) % count : ($0 + count - 1) % count } ?? 0
+        showHits(reveal: true)
+    }
+
+    private func showHits(reveal: Bool) {
+        guard let view = pdfView else { return }
+        for (index, hit) in found.enumerated() {
+            hit.color = (index == findIndex ? Self.currentHitColor : Self.hitColor).onPaper(inverted: inverted)
+        }
+        view.highlightedSelections = found.isEmpty ? nil : found
+        guard reveal, let index = findIndex, found.indices.contains(index) else { return }
+        view.go(to: found[index])
+    }
+
+    func go(to entry: PDFOutlineEntry) {
+        guard let view = pdfView else { return }
+        if let destination = entry.outline.destination ?? (entry.outline.action as? PDFActionGoTo)?.destination {
+            view.go(to: destination)
+        } else if let url = (entry.outline.action as? PDFActionURL)?.url,
+                  ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func refresh() {
+        guard let view = pdfView else { return }
+        let document = view.document
+        let index = view.currentPage.flatMap { document?.index(for: $0) }
+        pageCount = document?.pageCount ?? 0
+        pageIndex = index == nil || index == NSNotFound ? 0 : index!
+        scale = view.scaleFactor
+        autoScales = view.autoScales
+        // A pinch or any other scale leaves Fit Page.
+        if fitsPage, abs(view.scaleFactor - fitPageScale) > 0.001 { fitsPage = false }
+    }
+
+    /// 1-based, clamped to the document.
+    func goToPage(number: Int) {
+        guard let view = pdfView, let document = view.document, document.pageCount > 0,
+              let page = document.page(at: min(max(number, 1), document.pageCount) - 1) else { return }
+        view.go(to: page)
+    }
+
+    /// Zoom leaves fit-width, from the scale on screen; the range matches Linux.
+    func zoom(by factor: CGFloat) {
+        guard let view = pdfView else { return }
+        let scale = view.scaleFactor
+        fitsPage = false
+        view.autoScales = false
+        // The fit range, so Zoom Out from a small fitted scale never zooms in.
+        view.scaleFactor = min(max(scale * factor, 0.2), 6)
+        refresh()
+    }
+
+    /// PDFView `autoScales`: fit the page width to the pane again.
+    func zoomToFit() {
+        fitsPage = false
+        pdfView?.autoScales = true
+        refresh()
+    }
+
+    /// Fit Page: the whole page in the pane, never wider than Fit Width.
+    func zoomToFitPage() {
+        fitsPage = true
+        applyFitPage()
+    }
+
+    private func applyFitPage() {
+        guard fitsPage, let view = pdfView, let document = view.document else { return }
+        if tallestPage == 0 {
+            tallestPage = (0..<document.pageCount).reduce(0) { tallest, index in
+                guard let page = document.page(at: index) else { return tallest }
+                let box = page.bounds(for: view.displayBox).size
+                return max(tallest, page.rotation % 180 == 0 ? box.height : box.width)
+            }
+        }
+        let margins = view.displaysPageBreaks ? view.pageBreakMargins : NSEdgeInsets()
+        let room = view.bounds.height - margins.top - margins.bottom
+        guard tallestPage > 0, room > 0 else { return }
+        let fit = min(view.scaleFactorForSizeToFit, room / tallestPage)
+        // Before the scale changes: the change notification compares against it.
+        fitPageScale = min(max(fit, 0.2), 6)
+        view.autoScales = false
+        view.scaleFactor = fitPageScale
+        refresh()
+    }
+}
+
+extension NSColor {
+    /// The color Dark PDF's filter turns into this one (the filter is its own
+    /// inverse), so a mark drawn inside the PDF view keeps its color on dark
+    /// paper instead of being inverted with the page.
+    func onPaper(inverted: Bool) -> NSColor {
+        guard inverted, let color = usingColorSpace(.sRGB) else { return self }
+        let (r, g, b) = (color.redComponent, color.greenComponent, color.blueComponent)
+        let shift = 1 - 2 * (0.299 * r + 0.587 * g + 0.114 * b)
+        func channel(_ value: CGFloat) -> CGFloat { min(max(value + shift, 0), 1) }
+        return NSColor(srgbRed: channel(r), green: channel(g), blue: channel(b), alpha: color.alphaComponent)
+    }
+}
+
+/// One search hit: a page index and a character range on that page.
+private struct PDFTextHit: Sendable {
+    let page: Int
+    let range: NSRange
+}
+
+/// One outline (bookmark) entry with its depth, for the sidebar list.
+struct PDFOutlineEntry: Identifiable {
+    let id: Int
+    let title: String
+    let depth: Int
+    let outline: PDFOutline
+
+    /// Depth-first, the root itself excluded; a malformed outline that nests
+    /// without end stops at 32 levels and 10,000 entries, like Linux.
+    @MainActor static func flatten(_ root: PDFOutline) -> [PDFOutlineEntry] {
+        var entries: [PDFOutlineEntry] = []
+        func walk(_ node: PDFOutline, depth: Int) {
+            guard depth <= 32 else { return }
+            for index in 0..<node.numberOfChildren {
+                guard entries.count < 10_000, let child = node.child(at: index) else { return }
+                entries.append(PDFOutlineEntry(id: entries.count, title: child.label ?? "", depth: depth, outline: child))
+                walk(child, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return entries
+    }
+}
+
+/// PDFKit's own thumbnail strip, bound to the preview's PDF view.
+private struct PDFThumbnails: NSViewRepresentable {
+    weak var pdfView: PDFView?
+    var inverted = false
+
+    func makeNSView(context: Context) -> PDFThumbnailView {
+        let view = PDFThumbnailView()
+        view.thumbnailSize = NSSize(width: 110, height: 140)
+        view.maximumNumberOfColumns = 1
+        view.backgroundColor = .clear
+        view.pdfView = pdfView
+        view.wantsLayer = true
+        view.layerUsesCoreImageFilters = true
+        updateNSView(view, context: context)
+        return view
+    }
+
+    func updateNSView(_ view: PDFThumbnailView, context: Context) {
+        if view.pdfView !== pdfView { view.pdfView = pdfView }
+        // Dark PDF covers the thumbnails too, as on Linux.
+        let filters = inverted ? PDFDocumentView.darkPaper : []
+        if view.contentFilters.count != filters.count {
+            view.contentFilters = filters
+            view.appearance = inverted ? NSAppearance(named: .aqua) : nil
+        }
     }
 }
 

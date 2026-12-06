@@ -398,6 +398,13 @@ impl SettingsStore {
     pub fn set_switch_to_pdf_on_build(&mut self, v: bool) {
         self.prefs.set("pitex.pref.build.switchToPDFOnBuild", v);
     }
+    /// `pitex.pref.preview.invertPDF` — Dark PDF: the preview inverts page luma.
+    pub fn pdf_invert(&self) -> bool {
+        self.prefs.bool("pitex.pref.preview.invertPDF").unwrap_or(false)
+    }
+    pub fn set_pdf_invert(&mut self, v: bool) {
+        self.prefs.set("pitex.pref.preview.invertPDF", v);
+    }
     /// `pitex.pref.preview.separateWindow` — detach the preview when a project opens.
     pub fn preview_in_separate_window(&self) -> bool {
         self.prefs.bool("pitex.pref.preview.separateWindow").unwrap_or(false)

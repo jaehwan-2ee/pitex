@@ -117,7 +117,7 @@ fn native_edits_highlighting_and_pdf_worker() {
         }
         other => panic!("{other:?}"),
     }
-    renderer.render(1, 10, 0, 1.0);
+    renderer.render(1, 10, 0, 1.0, false);
     let pixels = match receiver.recv_timeout(Duration::from_secs(10)).unwrap() {
         WorkspaceMessage::PdfRendered { key: 10, raster } => {
             assert_eq!((raster.width, raster.height), (120, 80));
@@ -127,15 +127,15 @@ fn native_edits_highlighting_and_pdf_worker() {
         }
         other => panic!("{other:?}"),
     };
-    renderer.render(1, 10, 0, 1.0);
+    renderer.render(1, 10, 0, 1.0, false);
     match receiver.recv_timeout(Duration::from_secs(10)).unwrap() {
         WorkspaceMessage::PdfRendered { raster, .. } => assert!(Arc::ptr_eq(&pixels, &raster.pixels)),
         other => panic!("{other:?}"),
     }
     renderer.load(2, pdf);
     assert!(matches!(receiver.recv_timeout(Duration::from_secs(10)).unwrap(), WorkspaceMessage::PdfLoaded { hash: 2, .. }));
-    renderer.render(1, 11, 0, 2.0); // superseded document must never render
-    renderer.render(2, 12, 0, 2.0);
+    renderer.render(1, 11, 0, 2.0, false); // superseded document must never render
+    renderer.render(2, 12, 0, 2.0, false);
     match receiver.recv_timeout(Duration::from_secs(10)).unwrap() {
         WorkspaceMessage::PdfRendered { key: 12, raster } => assert_eq!((raster.width, raster.height), (240, 160)),
         other => panic!("{other:?}"),

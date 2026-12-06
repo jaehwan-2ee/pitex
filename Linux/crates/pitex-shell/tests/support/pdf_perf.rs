@@ -137,7 +137,7 @@ fn pdf_preview_idle_stops_frame_clock_and_scrolling_bounds_memory() {
 
     // 2. Resize parity: auto-fit rescales when the window widens.
     let before_scale = state.borrow().pdf_scale;
-    assert!(state.borrow().pdf_auto_fit);
+    assert!(state.borrow().pdf_auto_fit.is_some());
     window.set_default_size(1350, 900);
     pump(Duration::from_millis(400));
     while let Ok(msg) = rx.try_recv() {
