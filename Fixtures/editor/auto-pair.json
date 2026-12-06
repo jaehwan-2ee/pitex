@@ -1,0 +1,215 @@
+{
+ "comment": "Shared by Swift (TexAppTests/AutoPairTests) and Rust (editor-feature tests/auto_pair.rs). U+2038 '‸' marks the caret and «» the selection. 'input' is one typed character or 'backspace'. 'expected' is the text after the edit, or null when the editor's default handling applies.",
+ "cases": [
+  {
+   "name": "brace pairs at line end",
+   "before": "a‸",
+   "input": "{",
+   "expected": "a{‸}"
+  },
+  {
+   "name": "brace before a word stays single",
+   "before": "‸word",
+   "input": "{",
+   "expected": null
+  },
+  {
+   "name": "brace before a space pairs",
+   "before": "‸ x",
+   "input": "{",
+   "expected": "{‸} x"
+  },
+  {
+   "name": "brace inside a closer pairs",
+   "before": "(‸)",
+   "input": "{",
+   "expected": "({‸})"
+  },
+  {
+   "name": "bracket pairs",
+   "before": "‸",
+   "input": "[",
+   "expected": "[‸]"
+  },
+  {
+   "name": "parenthesis pairs",
+   "before": "‸",
+   "input": "(",
+   "expected": "(‸)"
+  },
+  {
+   "name": "escaped brace closes escaped",
+   "before": "\\‸",
+   "input": "{",
+   "expected": "\\{‸\\}"
+  },
+  {
+   "name": "inline math parenthesis",
+   "before": "\\‸",
+   "input": "(",
+   "expected": "\\(‸\\)"
+  },
+  {
+   "name": "display math bracket",
+   "before": "\\‸",
+   "input": "[",
+   "expected": "\\[‸\\]"
+  },
+  {
+   "name": "line break optional argument",
+   "before": "\\\\‸",
+   "input": "[",
+   "expected": "\\\\[‸]"
+  },
+  {
+   "name": "begin is left to environment completion",
+   "before": "\\begin‸",
+   "input": "{",
+   "expected": null
+  },
+  {
+   "name": "end pairs",
+   "before": "\\end‸",
+   "input": "{",
+   "expected": "\\end{‸}"
+  },
+  {
+   "name": "dollar opens inline math",
+   "before": "x = ‸",
+   "input": "$",
+   "expected": "x = $‸$"
+  },
+  {
+   "name": "dollar closes open inline math",
+   "before": "$a+b‸",
+   "input": "$",
+   "expected": null
+  },
+  {
+   "name": "dollar types over its closer",
+   "before": "$a‸$",
+   "input": "$",
+   "expected": "$a$‸"
+  },
+  {
+   "name": "escaped dollar stays single",
+   "before": "\\‸",
+   "input": "$",
+   "expected": null
+  },
+  {
+   "name": "escaped dollars do not count",
+   "before": "\\$5 and ‸",
+   "input": "$",
+   "expected": "\\$5 and $‸$"
+  },
+  {
+   "name": "dollar before a word stays single",
+   "before": "‸x",
+   "input": "$",
+   "expected": null
+  },
+  {
+   "name": "brace closer types over",
+   "before": "{a‸}",
+   "input": "}",
+   "expected": "{a}‸"
+  },
+  {
+   "name": "closer without a match is typed",
+   "before": "a‸b",
+   "input": "}",
+   "expected": null
+  },
+  {
+   "name": "parenthesis closer types over",
+   "before": "(a‸)",
+   "input": ")",
+   "expected": "(a)‸"
+  },
+  {
+   "name": "brace wraps the selection",
+   "before": "\\textbf«word»",
+   "input": "{",
+   "expected": "\\textbf{«word»}"
+  },
+  {
+   "name": "dollar wraps the selection",
+   "before": "«x^2»",
+   "input": "$",
+   "expected": "$«x^2»$"
+  },
+  {
+   "name": "parenthesis wraps the selection",
+   "before": "«a»",
+   "input": "(",
+   "expected": "(«a»)"
+  },
+  {
+   "name": "wrap keeps non-ASCII selection",
+   "before": "«한글»",
+   "input": "{",
+   "expected": "{«한글»}"
+  },
+  {
+   "name": "escaped selection is replaced",
+   "before": "\\«x»",
+   "input": "{",
+   "expected": null
+  },
+  {
+   "name": "closer replaces the selection",
+   "before": "«x»",
+   "input": "}",
+   "expected": null
+  },
+  {
+   "name": "backspace deletes an empty pair",
+   "before": "{‸}",
+   "input": "backspace",
+   "expected": "‸"
+  },
+  {
+   "name": "backspace deletes an empty dollar pair",
+   "before": "$‸$",
+   "input": "backspace",
+   "expected": "‸"
+  },
+  {
+   "name": "backspace deletes an empty math parenthesis",
+   "before": "\\(‸\\)",
+   "input": "backspace",
+   "expected": "\\‸"
+  },
+  {
+   "name": "backspace deletes an escaped brace pair",
+   "before": "\\{‸\\}",
+   "input": "backspace",
+   "expected": "\\‸"
+  },
+  {
+   "name": "backspace keeps a filled pair",
+   "before": "{a‸}",
+   "input": "backspace",
+   "expected": null
+  },
+  {
+   "name": "backspace keeps mismatched delimiters",
+   "before": "(‸]",
+   "input": "backspace",
+   "expected": null
+  },
+  {
+   "name": "backspace keeps an escaped opener with a plain closer",
+   "before": "\\{‸}",
+   "input": "backspace",
+   "expected": null
+  },
+  {
+   "name": "other characters are typed",
+   "before": "‸",
+   "input": "a",
+   "expected": null
+  }
+ ]
+}

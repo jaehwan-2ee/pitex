@@ -8,3 +8,6 @@ serde.workspace = true
 document-session-core = { path = "../document-session-core" }
 language-core = { path = "../language-core" }
 app-ports = { path = "../app-ports" }
+
+[dev-dependencies]
+serde_json.workspace = true

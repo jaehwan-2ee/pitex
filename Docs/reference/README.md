@@ -19,3 +19,11 @@
 | Right Sidebar | `⌘⌥P` | `Ctrl+Alt+P` |
 | Bottom panel | — | `Ctrl+Shift+Y` |
 | Exact equation preview | `⌥⌘E` | `Ctrl+Alt+E` |
+
+## Delimiters
+
+With **Settings → Editor → Auto completion** on, typing `{`, `[`, `(` or `$` inserts the closing delimiter, and `\(`, `\[` and `\{` insert `\)`, `\]` and `\}`.
+A pair opens only before whitespace, the line end or a closer.
+Typing the closer steps over it, and Backspace between an empty pair deletes both.
+With text selected, the opener wraps the selection.
+`\begin{` is left to environment completion, which adds the matching `\end{…}`.

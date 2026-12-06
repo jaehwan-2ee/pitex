@@ -1578,6 +1578,21 @@ impl AppState {
             });
         });
 
+        install_auto_pair_key(
+            editor.view(),
+            Rc::new({
+                let editor = Rc::downgrade(editor);
+                move || {
+                    editor.upgrade().is_some_and(|editor| !editor.has_marked_text())
+                        && STATE.with(|s| {
+                            s.borrow().as_ref().and_then(|state| {
+                                state.try_borrow().ok().map(|state| state.store.settings.editor.completes_delimiters)
+                            })
+                        }) == Some(true)
+                }
+            }),
+        );
+
         // ⇧↩ = `win.build` while the source editor has focus — an
         // EventControllerKey on the view so the composer, terminal, search
         // and settings keep their plain Shift+Return.
@@ -6799,6 +6814,77 @@ pub fn install_build_key(
     });
     view.add_controller(keys.clone().upcast::<gtk4::EventController>());
     keys
+}
+
+/// Auto-closing delimiters on typed openers, closers and Backspace. A key
+/// controller, like the build key, so paste and programmatic inserts never
+/// pair. `enabled` is false while an IM is composing or the setting is off.
+pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> bool>) -> gtk4::EventControllerKey {
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = view.downgrade();
+    keys.connect_key_pressed(move |_, key, _code, state| {
+        let commands = gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK
+            | gdk::ModifierType::HYPER_MASK
+            | gdk::ModifierType::META_MASK;
+        let typed = if key == gdk::Key::BackSpace { None } else { key.to_unicode() };
+        let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
+        if state.intersects(commands)
+            || (typed.is_none() && key != gdk::Key::BackSpace)
+            || !view.is_editable()
+            || !enabled()
+            || !auto_pair(&view.buffer(), typed)
+        {
+            return glib::Propagation::Proceed;
+        }
+        view.scroll_mark_onscreen(&view.buffer().get_insert());
+        glib::Propagation::Stop
+    });
+    view.add_controller(keys.clone().upcast::<gtk4::EventController>());
+    keys
+}
+
+/// Applies `editor_feature::auto_pair` for typing `typed` (Backspace when
+/// `None`) as one undo step. False leaves the key to the view.
+pub fn auto_pair(buffer: &gtk4::TextBuffer, typed: Option<char>) -> bool {
+    use editor_feature::auto_pair::{self, PairAction};
+    let (start, end) = buffer.selection_bounds().unwrap_or_else(|| {
+        let at = buffer.iter_at_mark(&buffer.get_insert());
+        (at, at)
+    });
+    let mut line_start = start;
+    line_start.set_line_offset(0);
+    let mut line_end = end;
+    if !line_end.ends_line() {
+        line_end.forward_to_line_end();
+    }
+    let before = buffer.text(&line_start, &start, true);
+    let selected = buffer.text(&start, &end, true);
+    let after = buffer.text(&end, &line_end, true);
+    let action = match typed {
+        Some(ch) => auto_pair::typed(&before, &selected, &after, ch),
+        None if selected.is_empty() => auto_pair::backspace(&before, &after),
+        None => None,
+    };
+    let Some(action) = action else { return false };
+    let (from, to) = (start.offset(), end.offset());
+    buffer.begin_user_action();
+    match action {
+        PairAction::Surround { open, close } => {
+            let inner = selected.chars().count() as i32;
+            buffer.insert(&mut buffer.iter_at_offset(to), close);
+            buffer.insert(&mut buffer.iter_at_offset(from), &open.to_string());
+            buffer.select_range(&buffer.iter_at_offset(from + 1), &buffer.iter_at_offset(from + 1 + inner));
+        }
+        PairAction::TypeOver => buffer.place_cursor(&buffer.iter_at_offset(to + 1)),
+        PairAction::DeletePair { after } => {
+            buffer.delete(&mut buffer.iter_at_offset(from - 1), &mut buffer.iter_at_offset(from + after as i32));
+        }
+    }
+    buffer.end_user_action();
+    true
 }
 
 fn token_kinds() -> Vec<language_core::LanguageTokenKind> {
@@ -12148,5 +12234,57 @@ mod project_search_tests {
         assert_eq!(shown, PROJECT_SEARCH_ROW_CAP);
         let status = widgets.status.text();
         assert!(status.contains("3000") && status.contains("2000"), "{status}");
+    }
+}
+
+#[cfg(test)]
+mod auto_pair_tests {
+    use super::*;
+
+    fn caret_text(buffer: &gtk4::TextBuffer) -> String {
+        let mut text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        let (start, end) = buffer.selection_bounds().map_or_else(
+            || { let at = buffer.iter_at_mark(&buffer.get_insert()).offset() as usize; (at, at) },
+            |(s, e)| (s.offset() as usize, e.offset() as usize),
+        );
+        let byte = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b);
+        if start == end {
+            text.insert(byte(start), '‸');
+        } else {
+            let (s, e) = (byte(start), byte(end));
+            text.insert(e, '»');
+            text.insert(s, '«');
+        }
+        text
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn auto_pair_edits_the_buffer_as_one_undo_step() {
+        gtk4::init().unwrap();
+        let buffer = sourceview5::Buffer::new(None);
+        let buffer: &gtk4::TextBuffer = buffer.upcast_ref();
+        buffer.set_text("x = \nnext");
+        buffer.place_cursor(&buffer.iter_at_offset(4));
+        assert!(auto_pair(buffer, Some('$')));
+        assert_eq!(caret_text(buffer), "x = $‸$\nnext");
+        assert!(auto_pair(buffer, None));
+        assert_eq!(caret_text(buffer), "x = ‸\nnext");
+
+        buffer.set_text("\\textbf 한글");
+        buffer.select_range(&buffer.iter_at_offset(8), &buffer.iter_at_offset(10));
+        assert!(auto_pair(buffer, Some('{')));
+        assert_eq!(caret_text(buffer), "\\textbf {«한글»}");
+        assert!(!auto_pair(buffer, Some('}')));
+        buffer.place_cursor(&buffer.iter_at_offset(11));
+        assert!(auto_pair(buffer, Some('}')));
+        assert_eq!(caret_text(buffer), "\\textbf {한글}‸");
+        buffer.undo();
+        assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), "\\textbf 한글");
+
+        buffer.set_text("word");
+        buffer.place_cursor(&buffer.start_iter());
+        assert!(!auto_pair(buffer, Some('{')));
+        assert!(!auto_pair(buffer, Some('a')));
     }
 }

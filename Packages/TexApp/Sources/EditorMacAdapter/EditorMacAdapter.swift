@@ -208,6 +208,60 @@ private final class SessionTextView: NSTextView {
         super.doCommand(by: selector)
     }
 
+    /// Auto-closes delimiters typed from the keyboard (`EditorText.pairAction`).
+    /// Paste, drops, completion and IME commits never reach this path.
+    var completesDelimiters = true
+
+    override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        guard let typed = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
+              typed.utf16.count == 1, let character = typed.first,
+              replacementRange.location == NSNotFound, applyPairAction(typed: character) else {
+            return super.insertText(insertString, replacementRange: replacementRange)
+        }
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        guard selectedRange().length == 0, applyPairAction(typed: nil) else { return super.deleteBackward(sender) }
+    }
+
+    /// Applies the pair action for typing `typed` (Backspace when nil).
+    /// False leaves the keystroke to NSTextView.
+    private func applyPairAction(typed: Character?) -> Bool {
+        guard completesDelimiters, isEditable, !hasMarkedText() else { return false }
+        let text = string as NSString
+        let selection = selectedRange()
+        guard NSMaxRange(selection) <= text.length else { return false }
+        var lineStart = 0, lineEnd = 0
+        text.getLineStart(&lineStart, end: nil, contentsEnd: nil, for: NSRange(location: selection.location, length: 0))
+        text.getLineStart(nil, end: nil, contentsEnd: &lineEnd, for: NSRange(location: NSMaxRange(selection), length: 0))
+        let before = text.substring(with: NSRange(location: lineStart, length: selection.location - lineStart))
+        let selected = text.substring(with: selection)
+        let after = text.substring(with: NSRange(location: NSMaxRange(selection), length: max(lineEnd - NSMaxRange(selection), 0)))
+        let action = if let typed {
+            EditorText.pairAction(before: before, selected: selected, after: after, typed: typed)
+        } else {
+            EditorText.backspacePairAction(before: before, after: after)
+        }
+        let edit: (range: NSRange, text: String, selection: NSRange)
+        switch action {
+        case nil:
+            return false
+        case .typeOver:
+            setSelectedRange(NSRange(location: NSMaxRange(selection) + 1, length: 0))
+            return true
+        case let .surround(open, close):
+            let opened = (open as NSString).length
+            edit = (selection, open + selected + close, NSRange(location: selection.location + opened, length: selection.length))
+        case let .deletePair(after):
+            edit = (NSRange(location: selection.location - 1, length: 1 + after), "", NSRange(location: selection.location - 1, length: 0))
+        }
+        guard shouldChangeText(in: edit.range, replacementString: edit.text) else { return true }
+        replaceCharacters(in: edit.range, with: edit.text)
+        didChangeText()
+        setSelectedRange(edit.selection)
+        return true
+    }
+
     /// Tab indents every line of a multi-line selection; otherwise it types a tab.
     override func insertTab(_ sender: Any?) {
         let text = string as NSString
@@ -864,6 +918,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         return true
     }
 
+    /// Auto-closing of typed delimiters — the Autocomplete setting.
+    public func setCompletesDelimiters(_ enabled: Bool) {
+        sessionTextView.completesDelimiters = enabled
+    }
+
     /// Turns continuous spell checking on or off. AppKit marks nothing on
     /// enable until the next edit, so enabling checks the whole text now.
     public func setSpellChecking(_ enabled: Bool) {
@@ -1224,6 +1283,15 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
         EditorText.clampedCharacterRange(start: start, end: end, limit: limit)
     }
+
+    /// Auto-closing delimiters; see `EditorText.pairAction`.
+    public nonisolated static func pairAction(before: String, selected: String, after: String, typed: Character) -> PairAction? {
+        EditorText.pairAction(before: before, selected: selected, after: after, typed: typed)
+    }
+
+    public nonisolated static func backspacePairAction(before: String, after: String) -> PairAction? {
+        EditorText.backspacePairAction(before: before, after: after)
+    }
 }
 
 #else
@@ -1247,6 +1315,15 @@ public final class EditorMacAdapter {
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
         EditorText.clampedCharacterRange(start: start, end: end, limit: limit)
+    }
+
+    /// Auto-closing delimiters; see `EditorText.pairAction`.
+    public nonisolated static func pairAction(before: String, selected: String, after: String, typed: Character) -> PairAction? {
+        EditorText.pairAction(before: before, selected: selected, after: after, typed: typed)
+    }
+
+    public nonisolated static func backspacePairAction(before: String, after: String) -> PairAction? {
+        EditorText.backspacePairAction(before: before, after: after)
     }
 }
 #endif
