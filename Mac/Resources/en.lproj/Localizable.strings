@@ -387,7 +387,6 @@
 "settings.compile.preview_window" = "Open the preview in a separate window when a project opens";
 "settings.compile.jump_cursor" = "Sync PDF to the cursor position after a build";
 "settings.compile.stop_error" = "Stop after the first error";
-"settings.compile.max_passes" = "Maximum passes: %u";
 "settings.compile.shell" = "Shell";
 "settings.compile.shell_path" = "Shell";
 "settings.compile.shell_ack" = "I approve running custom commands through a login shell";

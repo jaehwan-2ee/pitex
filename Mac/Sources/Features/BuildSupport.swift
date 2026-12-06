@@ -894,6 +894,7 @@ extension WorkspaceModel {
         }
 
         let buildPreferences = settings.settings.build
+        let engineOptions = EngineOptions(haltOnError: buildPreferences.stopsAfterFirstError)
         let pipeline: BuildPipeline
         // The console's build-command field (or, when it is blank, the
         // Settings fallback command) drives the build: known presets map onto
@@ -902,7 +903,7 @@ extension WorkspaceModel {
         let commandText = buildPreferences.buildCommand(field: buildCommandText)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let stage = Self.engineStage(forCommandPreset: commandText) {
-            pipeline = .singlePass(stage)
+            pipeline = .singlePass(stage, options: engineOptions)
         } else if !commandText.isEmpty {
             guard buildPreferences.customShellAcknowledged else {
                 if runStillCurrent(token, context: context, root: root) {
@@ -974,7 +975,7 @@ extension WorkspaceModel {
             case .xeLaTeX: .latexmkXeLaTeX
             case .luaLaTeX: .latexmkLuaLaTeX
             }
-            pipeline = .singlePass(stage)
+            pipeline = .singlePass(stage, options: engineOptions)
         }
 
         do {

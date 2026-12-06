@@ -5774,10 +5774,11 @@ impl WorkspaceModel {
         };
 
         let build_prefs = &store.settings.build;
+        let engine_options = build_core::EngineOptions { halt_on_error: build_prefs.stops_after_first_error };
         // A blank build-command field falls back to the Settings fallback command.
         let command_text = build_prefs.build_command(&self.build_command_text).trim().to_string();
         let pipeline = if let Some(stage) = Self::engine_stage_for_preset(&command_text) {
-            BuildPipeline::single_pass(stage)
+            BuildPipeline::single_pass(stage, engine_options.clone())
         } else if !command_text.is_empty() {
             if !build_prefs.custom_shell_acknowledged {
                 bail!(self.build_state = WorkspaceBuildState::Failed(
@@ -5849,7 +5850,7 @@ impl WorkspaceModel {
                 TeXEnginePreference::XeLaTeX => BuildToolStage::LatexmkXeLaTeX,
                 TeXEnginePreference::LuaLaTeX => BuildToolStage::LatexmkLuaLaTeX,
             };
-            BuildPipeline::single_pass(stage)
+            BuildPipeline::single_pass(stage, engine_options.clone())
         };
 
         if let Err(e) = self.build_orchestrator.select(target, pipeline) {

@@ -387,7 +387,6 @@
 "settings.compile.preview_window" = "Abrir la vista previa en una ventana aparte al abrir un proyecto";
 "settings.compile.jump_cursor" = "Sincronizar el PDF con la posición del cursor tras compilar";
 "settings.compile.stop_error" = "Detener tras el primer error";
-"settings.compile.max_passes" = "Pasadas máximas: %u";
 "settings.compile.shell" = "Shell";
 "settings.compile.shell_path" = "Shell";
 "settings.compile.shell_ack" = "Apruebo ejecutar comandos personalizados a través de un shell de inicio de sesión";

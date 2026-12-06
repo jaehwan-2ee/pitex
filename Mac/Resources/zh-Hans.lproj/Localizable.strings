@@ -387,7 +387,6 @@
 "settings.compile.preview_window" = "打开项目时在单独窗口中打开预览";
 "settings.compile.jump_cursor" = "构建后将 PDF 同步到光标位置";
 "settings.compile.stop_error" = "遇到第一个错误后停止";
-"settings.compile.max_passes" = "最大遍数：%u";
 "settings.compile.shell" = "Shell";
 "settings.compile.shell_path" = "Shell";
 "settings.compile.shell_ack" = "我同意通过登录 Shell 运行自定义命令";

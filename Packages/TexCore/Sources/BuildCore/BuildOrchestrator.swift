@@ -11,11 +11,25 @@ public enum BuildToolStage: String, CaseIterable, Codable, Sendable {
     case makeindex
 }
 
+/// Settings → Compile switches a preset passes to its TeX run. Ported to
+/// `EngineOptions` in `Linux/crates/build-core/src/lib.rs`.
+public struct EngineOptions: Hashable, Codable, Sendable {
+    /// Stop on first error: `-halt-on-error` instead of running on in
+    /// nonstop mode.
+    public var haltOnError: Bool
+
+    public init(haltOnError: Bool = false) {
+        self.haltOnError = haltOnError
+    }
+}
+
 public struct BuildStagePlan: Hashable, Codable, Sendable {
     public let tool: BuildToolStage
+    public let options: EngineOptions
 
-    public init(_ tool: BuildToolStage) {
+    public init(_ tool: BuildToolStage, options: EngineOptions = EngineOptions()) {
         self.tool = tool
+        self.options = options
     }
 }
 
@@ -23,8 +37,8 @@ public enum BuildPipeline: Hashable, Codable, Sendable {
     case stages([BuildStagePlan])
     case custom(LoginShellCommandPlan)
 
-    public static func singlePass(_ tool: BuildToolStage) -> Self {
-        .stages([BuildStagePlan(tool)])
+    public static func singlePass(_ tool: BuildToolStage, options: EngineOptions = EngineOptions()) -> Self {
+        .stages([BuildStagePlan(tool, options: options)])
     }
 }
 
@@ -386,7 +400,7 @@ public actor BuildOrchestrator {
                     await eventHandler(.stageStarted(index: index, tool: stage.tool))
                     // The callback itself may cancel; never launch after it.
                     try ensureNotCancelled(id: id)
-                    let plan = try commandPlan(for: stage.tool, target: target)
+                    let plan = try commandPlan(for: stage.tool, options: stage.options, target: target)
                     let request = BuildProcessRequest(
                         buildID: id,
                         stageIndex: index,
@@ -593,20 +607,23 @@ public actor BuildOrchestrator {
         }
     }
 
-    private func commandPlan(for tool: BuildToolStage, target: BuildTarget) throws -> DirectCommandPlan {
+    private func commandPlan(for tool: BuildToolStage, options: EngineOptions, target: BuildTarget) throws -> DirectCommandPlan {
+        let halt = options.haltOnError ? ["-halt-on-error"] : []
         switch tool {
         case .xelatex:
-            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + halt + outputDirectoryArguments(for: target) + [target.sourcePath])
         case .pdflatex:
-            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + halt + outputDirectoryArguments(for: target) + [target.sourcePath])
         case .lualatex:
-            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + halt + outputDirectoryArguments(for: target) + [target.sourcePath])
         case .latexmk, .latexmkXeLaTeX, .latexmkLuaLaTeX:
             let engine = tool == .latexmkXeLaTeX ? "-pdfxe" : (tool == .latexmkLuaLaTeX ? "-pdflua" : "-pdf")
+            // latexmk passes -latexoption to every *latex run.
+            let latexHalt = options.haltOnError ? ["-latexoption=-halt-on-error"] : []
             // latexmk owns bibliography/index dependencies and reruns. -cd
             // keeps relative inputs and output files beside the main source,
             // even when the workspace contains a nested manuscript directory.
-            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + outdirArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexHalt + outdirArguments(for: target) + [target.sourcePath])
         case .bibtex:
             return try DirectCommandPlan(executable: "bibtex", arguments: [jobName(for: target)])
         case .makeindex:

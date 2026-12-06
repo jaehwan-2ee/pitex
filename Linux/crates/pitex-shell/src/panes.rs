@@ -2139,16 +2139,6 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     behavior.add(&stop_err_row);
-    let (passes_row, passes) = compat::spin_row(&tr1(lang, "settings.compile.max_passes", &store_settings.build.maximum_passes.to_string()), 1.0, 10.0, 1.0);
-    passes.set_value(store_settings.build.maximum_passes as f64);
-    {
-        let state = state.clone();
-        passes.connect_value_notify(move |r| {
-            let v = r.value().clamp(1.0, 10.0) as u8;
-            with_state_mut(&state, move |s| s.update_build_prefs(|b| b.maximum_passes = v));
-        });
-    }
-    behavior.add(&passes_row);
     compile.add(&behavior);
 
     // Live compile — rebuilds on edits after an idle delay. The switch

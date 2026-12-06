@@ -641,11 +641,6 @@ struct SettingsView: View {
                 Toggle("settings.compile.preview_window", isOn: $store.previewInSeparateWindow)
                 Toggle("settings.compile.jump_cursor", isOn: $store.jumpToCursorAfterBuild)
                 Toggle("settings.compile.stop_error", isOn: stopOnErrorBinding)
-                Stepper(
-                    String(format: String(localized: "settings.compile.max_passes"), store.settings.build.maximumPasses),
-                    value: passesBinding,
-                    in: 1...10
-                )
             }
             Section("settings.compile.live") {
                 Toggle("settings.compile.live_auto", isOn: $store.liveCompileEnabled)
@@ -1457,15 +1452,6 @@ struct SettingsView: View {
             get: { store.settings.editor.completesDelimiters },
             set: { newValue in
                 store.updateEditor { try $0.editor.with(completesDelimiters: newValue) }
-            }
-        )
-    }
-
-    private var passesBinding: Binding<Int> {
-        Binding(
-            get: { Int(store.settings.build.maximumPasses) },
-            set: { newValue in
-                store.updateBuild { try $0.build.with(maximumPasses: UInt8(clamping: newValue)) }
             }
         )
     }
