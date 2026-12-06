@@ -3878,6 +3878,9 @@ impl WorkspaceModel {
         if !ProjectLanguageIndex::is_valid_label(new) {
             return Err(RenameError::Invalid);
         }
+        if new == old {
+            return Ok(ProjectReplace::default());
+        }
         if self.project_label_keys.contains(new) {
             return Err(RenameError::Exists(new.to_string()));
         }
@@ -3942,7 +3945,8 @@ impl WorkspaceModel {
     /// Go to Line's `N` or `N:C` (1-based) as a 1-based line clamped to
     /// `line_count` and a 0-based char column. None for anything else.
     pub fn go_to_line_target(input: &str, line_count: usize) -> Option<(usize, usize)> {
-        let positive = |text: &str| text.trim().parse::<usize>().ok().filter(|&n| n > 0);
+        let positive = |text: &str| text.parse::<usize>().ok().filter(|&n| n > 0);
+        let input = input.trim_matches([' ', '\t']);
         let (line, column) = match input.split_once(':') {
             Some((line, column)) => (positive(line)?, positive(column)?),
             None => (positive(input)?, 1),

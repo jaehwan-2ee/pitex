@@ -2275,19 +2275,12 @@ impl AppState {
         show_picker(
             "navigation.quick_open_placeholder",
             move |query| {
-                project_core::QuickOpen::filter(query, &candidates)
-                    .into_iter()
-                    .map(|path| {
-                        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-                        let row = ListRow { detail: folder.to_string(), ..ListRow::text(name) };
-                        (row, path)
-                    })
-                    .collect()
+                project_core::QuickOpen::filter(query, &candidates).into_iter().map(|path| (ListRow::text(&path), path)).collect()
             },
             move |_, path| {
-                if let Some(url) = path.and_then(|path| files.get(&path).cloned()) {
-                    with_app_state_mut(move |st| st.activate_document(url));
-                }
+                let Some(url) = path.and_then(|path| files.get(&path).cloned()) else { return false };
+                with_app_state_mut(move |st| st.activate_document(url));
+                true
             },
         );
     }
@@ -2298,6 +2291,9 @@ impl AppState {
             return;
         }
         show_picker("navigation.go_to_line_placeholder", |_| Vec::<(ListRow, ())>::new(), |query, _| {
+            if WorkspaceModel::go_to_line_target(query, usize::MAX).is_none() {
+                return false;
+            }
             let query = query.to_string();
             with_app_state_mut(move |st| {
                 let lines = st.editor.as_ref().map_or(1, |editor| editor.buffer().line_count().max(1) as usize);
@@ -2305,6 +2301,7 @@ impl AppState {
                     st.jump_to(line, column, false);
                 }
             });
+            true
         });
     }
 
@@ -2313,11 +2310,12 @@ impl AppState {
         let detail = |file: &Path, line: usize| {
             format!("{}:{line}", file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
         };
+        let top = self.model.outline_items.iter().map(|i| i.level).min().unwrap_or(0);
         let symbols: Vec<(String, i32, String, PathBuf, usize)> = self
             .model
             .outline_items
             .iter()
-            .map(|i| (i.title.clone(), 8 + i.level as i32 * 10, detail(&i.file, i.line), i.file.clone(), i.line))
+            .map(|i| (i.title.clone(), 8 + (i.level - top) as i32 * 12, detail(&i.file, i.line), i.file.clone(), i.line))
             .chain(self.model.label_items.iter().map(|i| (i.name.clone(), 8, detail(&i.file, i.line), i.file.clone(), i.line)))
             .collect();
         show_picker(
@@ -2333,9 +2331,9 @@ impl AppState {
                     .collect()
             },
             |_, target| {
-                if let Some((file, line)) = target {
-                    with_app_state_mut(move |st| st.open_at(file, line, 0));
-                }
+                let Some((file, line)) = target else { return false };
+                with_app_state_mut(move |st| st.open_at(file, line, 0));
+                true
             },
         );
     }
@@ -2374,7 +2372,13 @@ impl AppState {
         entry.set_text(&token.key);
         entry.set_activates_default(true);
         entry.select_region(0, -1);
-        dialog.message_area().downcast::<gtk4::Box>().unwrap().append(&entry);
+        let problem = gtk4::Label::new(None);
+        problem.add_css_class("error");
+        problem.set_wrap(true);
+        problem.set_visible(false);
+        let area = dialog.message_area().downcast::<gtk4::Box>().unwrap();
+        area.append(&entry);
+        area.append(&problem);
         dialog.add_button(&tr(lang, "navigation.cancel"), gtk4::ResponseType::Cancel);
         dialog
             .add_button(&tr(lang, "navigation.rename_button"), gtk4::ResponseType::Accept)
@@ -2382,28 +2386,38 @@ impl AppState {
         dialog.set_default_response(gtk4::ResponseType::Accept);
         let old = token.key;
         dialog.connect_response(move |d, response| {
-            if response == gtk4::ResponseType::Accept {
-                let (old, new) = (old.clone(), entry.text().to_string());
-                with_app_state_mut(move |st| st.apply_rename_label(&old, &new));
+            if response != gtk4::ResponseType::Accept {
+                d.close();
+                return;
             }
-            d.close();
+            let (old, new, dialog, problem) = (old.clone(), entry.text().to_string(), d.clone(), problem.clone());
+            with_app_state_mut(move |st| match st.apply_rename_label(&old, &new) {
+                Some(message) => {
+                    problem.set_text(&message);
+                    problem.set_visible(true);
+                }
+                None => dialog.close(),
+            });
         });
         dialog.present();
     }
 
-    fn apply_rename_label(&mut self, old: &str, new: &str) {
+    /// Renames label `old` to `new` and reports the count; the problem to
+    /// show in the prompt when nothing changed.
+    fn apply_rename_label(&mut self, old: &str, new: &str) -> Option<String> {
         let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
-        let note = match self.model.rename_label(old, new, editor_text) {
-            Err(RenameError::Invalid) => tr(lang, "navigation.rename_invalid"),
-            Err(RenameError::Exists(name)) => tr1(lang, "navigation.rename_exists", &name),
+        match self.model.rename_label(old, new, editor_text) {
+            Err(RenameError::Invalid) => Some(tr(lang, "navigation.rename_invalid")),
+            Err(RenameError::Exists(name)) => Some(tr1(lang, "navigation.rename_exists", &name)),
             Err(RenameError::Dirty(file)) => {
                 let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                tr1(lang, "navigation.rename_dirty", &name)
+                Some(tr1(lang, "navigation.rename_dirty", &name))
             }
+            Ok(_) if new == old => None,
             Ok(done) => {
                 if let (Some((range, text)), Some(editor)) = (done.active_edit.clone(), self.editor.clone()) {
                     crate::search::apply_utf16_edit(editor.buffer(), range, &text);
@@ -2411,10 +2425,10 @@ impl AppState {
                 }
                 self.model.refresh_structure();
                 self.refresh_sidebar();
-                trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()])
+                self.toast(&trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]));
+                None
             }
-        };
-        self.toast(&note);
+        }
     }
 
     pub fn filtered_issues(&self) -> Vec<build_core::BuildIssueRecord> {
@@ -6336,11 +6350,11 @@ pub(crate) fn set_rows(store: &gio::ListStore, rows: Vec<ListRow>) {
 /// `row_list` in a popover at the top of the editor. Up and Down move the
 /// selection, Enter or a click accepts, Escape closes. `rows` lists a
 /// query's rows with the value each accepts; `accept` gets the query and
-/// the selected value (None without rows).
+/// the selected value (None without rows) and says whether to close.
 fn show_picker<T: Clone + 'static>(
     placeholder_key: &str,
     rows: impl Fn(&str) -> Vec<(ListRow, T)> + 'static,
-    accept: impl Fn(&str, Option<T>) + 'static,
+    accept: impl Fn(&str, Option<T>) -> bool + 'static,
 ) {
     let Some(anchor) = UI.with(|ui| ui.editor_stack.borrow().clone()) else { return };
     let focus = anchor.root().and_then(|root| root.focus()).map(|widget| widget.downgrade());
@@ -6349,7 +6363,7 @@ fn show_picker<T: Clone + 'static>(
     popover.set_position(gtk4::PositionType::Bottom);
     popover.set_pointing_to(Some(&gdk::Rectangle::new(anchor.width() / 2, 0, 1, 1)));
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    column.set_width_request(480);
+    column.set_width_request(560);
     column.set_margin_top(6);
     column.set_margin_bottom(6);
     column.set_margin_start(6);
@@ -6364,9 +6378,9 @@ fn show_picker<T: Clone + 'static>(
         Rc::new(move |position: u32| {
             let (Some(popover), Some(search)) = (popover.upgrade(), search.upgrade()) else { return };
             let value = values.borrow().get(position as usize).cloned();
-            let query = search.text().to_string();
-            popover.popdown();
-            accept(&query, value);
+            if accept(&search.text(), value) {
+                popover.popdown();
+            }
         })
     };
     let list = row_list(&store, {
@@ -12360,6 +12374,12 @@ mod navigation_tests {
         drive_until("F12 reaches the label", || caret() == at("main.tex", 2, 15));
 
         run("win.gotoline");
+        drive_until("Go to Line opens", || picker().is_some());
+        let popover = picker().unwrap();
+        let search = descendant::<gtk4::SearchEntry>(popover.upcast_ref()).unwrap();
+        search.set_text("x");
+        search.emit_by_name::<()>("activate", &[]);
+        assert!(popover.is_visible(), "invalid input keeps Go to Line open");
         pick("4:3", 0);
         drive_until("Go to Line reaches 4:3", || caret() == at("main.tex", 3, 2));
 
@@ -12383,6 +12403,19 @@ mod navigation_tests {
         let dialog = dialog().unwrap();
         let entry = descendant::<gtk4::Entry>(dialog.upcast_ref()).unwrap();
         assert_eq!(entry.text(), "sec:intro");
+        entry.set_text("sec start");
+        dialog.response(gtk4::ResponseType::Accept);
+        drive_until("an invalid name is reported in the prompt", || {
+            let mut child = dialog.message_area().first_child();
+            while let Some(widget) = child {
+                if widget.downcast_ref::<gtk4::Label>().is_some_and(|l| l.is_visible() && l.has_css_class("error")) {
+                    return true;
+                }
+                child = widget.next_sibling();
+            }
+            false
+        });
+        assert!(dialog.is_visible(), "the prompt stays open on an invalid name");
         entry.set_text("sec:start");
         dialog.response(gtk4::ResponseType::Accept);
         drive_until("the rename reaches the chapter buffer and main.tex on disk", || {

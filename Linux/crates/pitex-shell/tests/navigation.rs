@@ -78,7 +78,7 @@ fn go_to_definition_follows_labels_citations_includes_and_graphics() {
 #[test]
 fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file() {
     let dir = temp_dir("rename");
-    let main_text = "\\section{A}\\label{a}\nSee \\ref{a}.\n";
+    let main_text = "\\section{A}\\label{a}\\label{b}\nSee \\ref{a}.\n";
     let main = write(&dir.0.join("main.tex"), main_text);
     let other = write(&dir.0.join("other.tex"), "\\ref{a} and \\ref{ab}\n");
     let dirty = write(&dir.0.join("dirty.tex"), "nothing\n");
@@ -91,7 +91,8 @@ fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file()
     activate(&mut model, &main);
 
     assert_eq!(model.rename_label("a", "b c", None), Err(RenameError::Invalid));
-    assert_eq!(model.rename_label("a", "a", None), Err(RenameError::Exists("a".into())));
+    assert_eq!(model.rename_label("a", "a", None), Ok(Default::default()));
+    assert_eq!(model.rename_label("a", "b", None), Err(RenameError::Exists("b".into())));
     assert_eq!(model.rename_label("a", "sec:new", None), Err(RenameError::Dirty(dirty.clone())));
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "\\ref{a} and \\ref{ab}\n", "a refused rename wrote a file");
 
@@ -102,7 +103,7 @@ fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file()
     assert_eq!(std::fs::read_to_string(&main).unwrap(), main_text, "the active file goes through the editor");
     let (range, replacement) = done.active_edit.expect("an edit for the active document");
     let edited = format!("{}{}{}", &main_text[..range.start], replacement, &main_text[range.end..]);
-    assert_eq!(edited, "\\section{A}\\label{sec:new}\nSee \\ref{sec:new}.\n");
+    assert_eq!(edited, "\\section{A}\\label{sec:new}\\label{b}\nSee \\ref{sec:new}.\n");
     assert_eq!((done.files, done.matches), (2, 3));
 }
 
@@ -129,9 +130,9 @@ fn go_to_line_takes_a_line_or_line_and_column_and_clamps_the_line() {
     let target = |input: &str| WorkspaceModel::go_to_line_target(input, 100);
     assert_eq!(target("12"), Some((12, 0)));
     assert_eq!(target("12:5"), Some((12, 4)));
-    assert_eq!(target(" 7 : 3 "), Some((7, 2)));
+    assert_eq!(target(" 7:3\t"), Some((7, 2)));
     assert_eq!(target("500"), Some((100, 0)));
-    for invalid in ["", "0", "x", "3:", ":4", "3:0", "-1", "1:2:3"] {
+    for invalid in ["", "0", "x", "3:", ":4", "3:0", "-1", "1:2:3", "7 : 3"] {
         assert_eq!(target(invalid), None, "{invalid:?}");
     }
 }
