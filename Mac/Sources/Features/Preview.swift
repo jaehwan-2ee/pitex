@@ -645,15 +645,20 @@ private struct PDFDocumentView: NSViewRepresentable {
     /// black, black text white, and figures keep their hue — the same matrix
     /// the Linux preview applies to its rasters. A view filter only: the
     /// document bytes, and so Download and Open External, are untouched.
-    static let darkPaper: CIFilter? = {
+    static let darkPaper: [CIFilter] = {
         let (r, g, b) = (0.299 * 2, 0.587 * 2, 0.114 * 2)
-        return CIFilter(name: "CIColorMatrix", parameters: [
+        let matrix = CIFilter(name: "CIColorMatrix", parameters: [
             "inputRVector": CIVector(x: 1 - r, y: -g, z: -b, w: 0),
             "inputGVector": CIVector(x: -r, y: 1 - g, z: -b, w: 0),
             "inputBVector": CIVector(x: -r, y: -g, z: 1 - b, w: 0),
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
             "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 0),
         ])
+        // Layer filters see linear light. The matrix is for encoded sRGB, as
+        // on Linux: in linear light a light-gray box would come out mid-gray.
+        guard let matrix, let encode = CIFilter(name: "CILinearToSRGBToneCurve"),
+              let decode = CIFilter(name: "CISRGBToneCurveToLinear") else { return [] }
+        return [encode, matrix, decode]
     }()
 
     private func applyAppearance(to view: PDFView, _ coordinator: Coordinator) {
@@ -666,7 +671,8 @@ private struct PDFDocumentView: NSViewRepresentable {
             coordinator.appliedInverted = inverted
             view.wantsLayer = true
             view.layerUsesCoreImageFilters = true
-            view.contentFilters = inverted ? Self.darkPaper.map { [$0] } ?? [] : []
+            view.contentFilters = inverted ? Self.darkPaper : []
+            controls.inverted = inverted
         }
     }
 
@@ -909,7 +915,7 @@ private struct PDFDocumentView: NSViewRepresentable {
             view.go(to: bounds.insetBy(dx: -8, dy: -8), on: page)
             guard highlightSync else { return }
             let marker = PDFAnnotation(bounds: bounds, forType: .highlight, withProperties: nil)
-            marker.color = NSColor.systemYellow.withAlphaComponent(0.35)
+            marker.color = NSColor.systemYellow.withAlphaComponent(0.35).onPaper(inverted: appliedInverted == true)
             marker.shouldPrint = false
             page.addAnnotation(marker)
             syncHighlight = marker
@@ -1463,6 +1469,15 @@ final class PDFViewControls: ObservableObject {
     var documentData: Data?
     /// A search stops collecting here, like the Linux preview.
     private static let findLimit = 5_000
+    private static let hitColor = NSColor.systemYellow.withAlphaComponent(0.5)
+    /// Dark PDF is on: hits are colored so its filter does not turn them dark.
+    var inverted = false {
+        didSet {
+            guard inverted != oldValue else { return }
+            found.forEach { $0.color = Self.hitColor.onPaper(inverted: inverted) }
+            showHits(reveal: false)
+        }
+    }
 
     func attach(_ view: PDFView) {
         guard view !== pdfView else { return }
@@ -1533,7 +1548,7 @@ final class PDFViewControls: ObservableObject {
             let previous = self.findIndex
             self.found = hits.compactMap { hit in
                 let selection = document.page(at: hit.page)?.selection(for: hit.range)
-                selection?.color = NSColor.systemYellow.withAlphaComponent(0.5)
+                selection?.color = Self.hitColor.onPaper(inverted: self.inverted)
                 return selection
             }
             self.findCount = self.found.count
@@ -1608,6 +1623,19 @@ final class PDFViewControls: ObservableObject {
     }
 }
 
+extension NSColor {
+    /// The color Dark PDF's filter turns into this one (the filter is its own
+    /// inverse), so a mark drawn inside the PDF view keeps its color on dark
+    /// paper instead of being inverted with the page.
+    func onPaper(inverted: Bool) -> NSColor {
+        guard inverted, let color = usingColorSpace(.sRGB) else { return self }
+        let (r, g, b) = (color.redComponent, color.greenComponent, color.blueComponent)
+        let shift = 1 - 2 * (0.299 * r + 0.587 * g + 0.114 * b)
+        func channel(_ value: CGFloat) -> CGFloat { min(max(value + shift, 0), 1) }
+        return NSColor(srgbRed: channel(r), green: channel(g), blue: channel(b), alpha: color.alphaComponent)
+    }
+}
+
 /// One search hit: a page index and a character range on that page.
 private struct PDFTextHit: Sendable {
     let page: Int
@@ -1658,7 +1686,7 @@ private struct PDFThumbnails: NSViewRepresentable {
     func updateNSView(_ view: PDFThumbnailView, context: Context) {
         if view.pdfView !== pdfView { view.pdfView = pdfView }
         // Dark PDF covers the thumbnails too, as on Linux.
-        let filters = inverted ? PDFDocumentView.darkPaper.map { [$0] } ?? [] : []
+        let filters = inverted ? PDFDocumentView.darkPaper : []
         if view.contentFilters.count != filters.count { view.contentFilters = filters }
     }
 }
