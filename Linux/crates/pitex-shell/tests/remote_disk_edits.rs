@@ -124,3 +124,13 @@ fn todo_edits_upload_to_the_device() {
     fx.wait_for_upload();
     assert_eq!(fx.device("main.tex"), "body\n% TODO: \n");
 }
+
+#[test]
+fn rename_label_uploads_the_rewritten_files_to_the_device() {
+    let mut fx = Fixture::new("rename", &[("chapter.tex", "\\label{sec:a}\n"), ("main.tex", "See \\ref{sec:a}.\n")]);
+    let done = fx.model.rename_label("sec:a", "sec:b", None).unwrap();
+    assert_eq!(done.files, 2);
+    fx.wait_for_upload();
+    assert_eq!(fx.device("chapter.tex"), "\\label{sec:b}\n");
+    assert_eq!(fx.device("main.tex"), "See \\ref{sec:b}.\n");
+}

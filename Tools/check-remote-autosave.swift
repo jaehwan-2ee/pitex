@@ -367,6 +367,8 @@ import RemoteCore
             _ = try await client.runChecked("cat > \"$1/main.tex\"", arguments: [root], input: Data(tex("InitialMarker").utf8))
             _ = try await client.runChecked("cat > \"$1/chapter.tex\"", arguments: [root],
                                             input: Data("ReplaceOld\n% TODO: remote task\n".utf8))
+            _ = try await client.runChecked("cat > \"$1/labels.tex\"", arguments: [root],
+                                            input: Data("\\label{sec:remote}\n".utf8))
             _ = try await client.runChecked("git -C \"$1\" init -q", arguments: [root])
             let pdfData = NSMutableData()
             var bounds = CGRect(x: 0, y: 0, width: 200, height: 200)
@@ -488,8 +490,13 @@ import RemoteCore
                 try require(.now < todoDeadline, "TODO edit left the closed file stale on the device")
                 try await Task.sleep(for: .milliseconds(25))
             }
+            // Rename Label rewrites closed files on disk the same way.
+            let renameProblem = await workspace.renameLabel("sec:remote", to: "sec:renamed")
+            try require(renameProblem == nil, "Rename Label failed: \(renameProblem ?? "")")
+            try require(try await remote("labels.tex") == "\\label{sec:renamed}\n",
+                        "Rename Label left the closed file stale on the device")
             try require(try await remote() == tex("CompilerSavedMarker"), "A disk edit uploaded the locally persisted draft")
-            print("PASS Replace All and TODO edits upload closed files; the open draft stays local")
+            print("PASS Replace All, TODO edits and Rename Label upload closed files; the open draft stays local")
 
             try await edit(tex("CloseMarker"))
             let closed = await workspace.close()

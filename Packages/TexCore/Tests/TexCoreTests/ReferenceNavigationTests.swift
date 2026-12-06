@@ -1,0 +1,329 @@
+import LanguageCore
+import XCTest
+
+/// Ported to `Linux/crates/language-core/tests/navigation.rs` — keep both
+/// suites aligned for parity.
+final class ReferenceNavigationTests: XCTestCase {
+    /// The token at the `|` caret of `marked` (the `|` is removed).
+    private func token(_ marked: String) -> ReferenceToken? {
+        let caret = marked.range(of: "|")!
+        let offset = marked.utf8.distance(from: marked.startIndex, to: caret.lowerBound)
+        return ReferenceToken.at(source: marked.replacingOccurrences(of: "|", with: ""), utf8Offset: offset)
+    }
+
+    private func range(_ offset: Int, _ length: Int) -> SourceRange {
+        try! SourceRange(utf8Offset: offset, utf8Length: length)
+    }
+
+    private func describe(_ spans: [(key: String, range: SourceRange)]) -> [String] {
+        spans.map { "\($0.key)@\($0.range.utf8Offset)+\($0.range.utf8Length)" }
+    }
+
+    func testTokenInsideReferenceArgumentCarriesKeySpanAndCommand() {
+        let found = token("see \\eqref{eq:o|ne} now")
+        XCTAssertEqual(found?.kind, .reference)
+        XCTAssertEqual(found?.key, "eq:one")
+        XCTAssertEqual(found?.command, "eqref")
+        XCTAssertEqual(found?.range, range(11, 6))
+    }
+
+    func testCaretOnCommandNameSelectsFirstKey() {
+        XCTAssertEqual(token("\\eq|ref{x}")?.key, "x")
+        XCTAssertEqual(token("\\eq|ref{x}")?.range, range(7, 1))
+        XCTAssertEqual(token("\\ci|te{a,b}")?.key, "a")
+        XCTAssertEqual(token("|\\ref{a}")?.key, "a")
+        XCTAssertEqual(token("\\cite[p.~5]{k}".replacingOccurrences(of: "ci", with: "c|i"))?.key, "k")
+    }
+
+    func testListKindsPickTheKeyUnderTheCaretAndNothingOnSeparators() {
+        XCTAssertEqual(token("\\cite{alpha, be|ta}")?.key, "beta")
+        XCTAssertEqual(token("\\cite{alpha, be|ta}")?.range, range(13, 4))
+        XCTAssertEqual(token("\\cite{alpha|, beta}")?.key, "alpha")
+        XCTAssertEqual(token("\\cite{alpha, |beta}")?.key, "beta")
+        XCTAssertNil(token("\\cite{alpha,| beta}"))
+        XCTAssertNil(token("\\cite{a,|}"))
+        XCTAssertNil(token("\\ref{| a }"))
+    }
+
+    func testBracesAreBoundariesButOptionalArgumentsAreNot() {
+        XCTAssertEqual(token("\\ref|{a}")?.key, "a")
+        XCTAssertEqual(token("\\ref{|a}")?.key, "a")
+        XCTAssertEqual(token("\\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\ref{a}|")?.key, "a")
+        XCTAssertNil(token("\\ref{a} |x"))
+        XCTAssertEqual(token("\\cite[p.~5]|{k}")?.key, "k")
+        XCTAssertEqual(token("\\cref*{a|}")?.key, "a")
+        XCTAssertNil(token("\\cite[p|.~5]{k}"))
+        XCTAssertEqual(token("\\ref{a}|\\textbf{x}")?.key, "a")
+    }
+
+    func testCommandsMapToKinds() {
+        XCTAssertEqual(token("\\label{sec:a|}")?.kind, .label)
+        XCTAssertEqual(token("\\citep{k|}")?.kind, .citation)
+        XCTAssertEqual(token("\\autocite{k|}")?.command, "autocite")
+        XCTAssertEqual(token("\\input{chapters/intro|}")?.kind, .include)
+        XCTAssertEqual(token("\\input{chapters/intro|}")?.key, "chapters/intro")
+        XCTAssertEqual(token("\\include{c|}")?.kind, .include)
+        XCTAssertEqual(token("\\subfile{c|}")?.kind, .include)
+        XCTAssertEqual(token("\\bibliography{refs,ot|her}")?.kind, .bibliography)
+        XCTAssertEqual(token("\\bibliography{refs,ot|her}")?.key, "other")
+        XCTAssertEqual(token("\\addbibresource{refs.bib|}")?.key, "refs.bib")
+        XCTAssertEqual(token("\\addbibresource{refs.bib|}")?.kind, .bibliography)
+        let graphic = token("\\includegraphics[width=\\linewidth]{fig/plot|}")
+        XCTAssertEqual(graphic?.kind, .graphic)
+        XCTAssertEqual(graphic?.key, "fig/plot")
+        XCTAssertNil(token("\\textbf{x|}"))
+        XCTAssertNil(token("\\InputIfFileExists{x|}"))
+        XCTAssertNil(token("plain |text"))
+    }
+
+    func testCommentsEscapesAndEmptyKeysGiveNothing() {
+        XCTAssertNil(token("% \\ref{a|}"))
+        XCTAssertNil(token("x % \\ref{a|}"))
+        XCTAssertEqual(token("50\\% \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\ref{a|} % note")?.key, "a")
+        XCTAssertNil(token("\\ref{|}"))
+        XCTAssertNil(token("\\ref|{}"))
+        XCTAssertNil(token("\\\\ref{a|}"))
+    }
+
+    func testScanWindowStopsAtBlankLinesAndAfter1024Bytes() {
+        XCTAssertNil(token("\\cite{a,\n\nb|}"))
+        XCTAssertNil(token("\\cite{a,\n  \nb|}"))
+        XCTAssertEqual(token("\\cite{a,\nb|}")?.key, "b")
+        XCTAssertNil(token("\\cite{" + String(repeating: "a,", count: 600) + "zz|}"))
+        XCTAssertEqual(token("\\cite{" + String(repeating: "a,", count: 400) + "zz|}")?.key, "zz")
+    }
+
+    func testALoneCarriageReturnBreaksLinesInTheScanWindow() {
+        XCTAssertNil(token("\\cite{a,\r\rb|}"))
+        XCTAssertNil(token("\\cite{a,\r \rb|}"))
+        XCTAssertNil(token("\\cite{a|,\r\rb}"))
+        XCTAssertNil(token("\\cite{a,\r\n\r\nb|}"))
+        XCTAssertEqual(token("\\cite{a,\rb|}")?.key, "b")
+        XCTAssertEqual(token("\\cite{a,\r\nb|}")?.key, "b")
+    }
+
+    func testHyperrefNamesItsLabelInTheOptionalArgumentAndCrefrangeInBothArguments() {
+        let hyperref = token("see \\hyperref[sec:i|ntro]{the intro}")
+        XCTAssertEqual(hyperref?.kind, .reference)
+        XCTAssertEqual(hyperref?.key, "sec:intro")
+        XCTAssertEqual(hyperref?.command, "hyperref")
+        XCTAssertEqual(hyperref?.range, range(14, 9))
+        XCTAssertEqual(token("\\hyper|ref[a]{text}")?.key, "a")
+        XCTAssertEqual(token("\\hyperref|[a]{text}")?.key, "a")
+        XCTAssertNil(token("\\hyperref[a]{te|xt}"))
+        XCTAssertEqual(token("\\hyperref[a]{see \\ref{b|}}")?.key, "b")
+        XCTAssertNil(token("\\hyperref{http://x.org|}{c}{n}{text}"))
+        XCTAssertEqual(token("\\crefrange{a}{b|}")?.key, "b")
+        XCTAssertEqual(token("\\crefrange{a}{b|}")?.range, range(14, 1))
+        XCTAssertEqual(token("\\Crefrange{a|}{b}")?.key, "a")
+        XCTAssertEqual(token("\\cref|range{a}{b}")?.key, "a")
+        XCTAssertEqual(token("\\crefrange{a}{b|}")?.kind, .reference)
+    }
+
+    func testParserRecordsHyperrefAndCrefrangeKeysAsReferences() throws {
+        let source = "\\crefrange{a}{b} \\hyperref[c]{text \\ref{d}}"
+        let snapshot = try LanguageFileSnapshot(sourceID: "a.tex", revision: 0, source: source, includeTokens: false)
+        let references = snapshot.references.filter { $0.kind == .reference }
+        XCTAssertEqual(references.map(\.key), ["a", "b", "c", "d"])
+        guard references.count == 4 else { return }
+        XCTAssertEqual(describe(ReferenceToken.keySpans(source: source, commandRange: references[0].range)), ["a@11+1", "b@14+1"])
+        XCTAssertEqual(describe(ReferenceToken.keySpans(source: source, commandRange: references[2].range)), ["c@27+1"])
+    }
+
+    func testOffsetsAndSpansAreUTF8() {
+        let found = token("\\section{소개}\\ref{sec:소개|}")
+        XCTAssertEqual(found?.key, "sec:소개")
+        XCTAssertEqual(found?.range, range(21, 10))
+    }
+
+    func testTheNearestCommandWinsAndArgumentsKeepNestedBracesButNotComments() {
+        XCTAssertEqual(token("\\ref{a}|\\ref{b}")?.key, "b")
+        XCTAssertEqual(token("\\includegraphics{fig/{a}.p|ng}")?.key, "fig/{a}.png")
+        XCTAssertEqual(token("\\cite{k1,% note\n  k|2}")?.key, "k2")
+        let renamed = ProjectLanguageIndex.renameLabel(in: "\\cref{a,% note\n a}", from: "a", to: "b")
+        XCTAssertEqual(renamed.text, "\\cref{b,% note\n b}")
+        XCTAssertEqual(renamed.count, 2)
+    }
+
+    func testLabelContextBorrowsTheNextLineOnlyAfterExactlyABeginAndOneOption() throws {
+        let source = "\\begin{figure} [h]\\label{spaced}\nNext\n\\begin{table}[h][t]\\label{two}\nNext\r\\label{cr}\rAfter\r"
+        let index = try ProjectLanguageIndex(snapshots: [LanguageFileSnapshot(sourceID: "x.tex", revision: 0, source: source)])
+        XCTAssertEqual(index.labelContext(key: "spaced")?.context, "\\begin{figure} [h]")
+        XCTAssertEqual(index.labelContext(key: "two")?.context, "\\begin{table}[h][t]")
+        XCTAssertEqual(index.labelContext(key: "cr")?.context, "After")
+    }
+
+    func testKeySpansOfAParsedCommandRange() throws {
+        let source = "x \\cref[s]{ a ,b,a} y\n\\label{ k }"
+        let snapshot = try LanguageFileSnapshot(sourceID: "a.tex", revision: 0, source: source, includeTokens: false)
+        let cref = try XCTUnwrap(snapshot.references.first { $0.kind == .reference })
+        XCTAssertEqual(cref.range, range(2, 17))
+        XCTAssertEqual(describe(ReferenceToken.keySpans(source: source, commandRange: cref.range)), ["a@12+1", "b@15+1", "a@17+1"])
+        let label = try XCTUnwrap(snapshot.references.first { $0.kind == .label })
+        XCTAssertEqual(describe(ReferenceToken.keySpans(source: source, commandRange: label.range)), ["k@30+1"])
+    }
+
+    // MARK: - Definitions
+
+    private let main = "\\input{chapters/a}\n\\bibliography{refs}\n\\ref{sec:a} \\cite{kim} \\cite{old} \\input{missing} \\ref{nope}\n"
+    private let chapter = "\\section{A}\\label{sec:a}\n\\input{b}\\includegraphics{fig}\n"
+
+    private func definitionIndex() throws -> ProjectLanguageIndex {
+        try ProjectLanguageIndex(snapshots: [
+            LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: main),
+            LanguageFileSnapshot(sourceID: "chapters/a.tex", revision: 1, source: chapter),
+            LanguageFileSnapshot(sourceID: "chapters/b.tex", revision: 1, source: "B\n"),
+            LanguageFileSnapshot(sourceID: "z.tex", revision: 1, source: "\\label{sec:a}\n"),
+            LanguageFileSnapshot(sourceID: "thebib.tex", revision: 1, source: "\\bibitem{old} Old.\n\\bibitem{kim} Kim.\n"),
+            LanguageFileSnapshot(sourceID: "refs.bib", revision: 1, source: "@article{kim, title={T}}\n", dialect: .bibtex),
+        ])
+    }
+
+    /// The token just after the first occurrence of `needle` in `source`.
+    private func token(in source: String, after needle: String) throws -> ReferenceToken {
+        let end = try XCTUnwrap(source.range(of: needle)).upperBound
+        return try XCTUnwrap(ReferenceToken.at(source: source, utf8Offset: source.utf8.distance(from: source.startIndex, to: end)))
+    }
+
+    func testDefinitionsOfReferencesCitationsIncludesAndBibliographies() throws {
+        let index = try definitionIndex()
+        func definition(_ needle: String, in source: String? = nil, from sourceID: String = "main.tex") throws -> SourceLocation? {
+            index.definition(of: try token(in: source ?? main, after: needle), from: sourceID, root: "main.tex")
+        }
+        XCTAssertEqual(try definition("\\ref{sec"), SourceLocation(sourceID: "chapters/a.tex", range: range(11, 13)))
+        XCTAssertEqual(try definition("\\cite{ki"), SourceLocation(sourceID: "refs.bib", range: range(0, 24)))
+        XCTAssertEqual(try definition("\\cite{ol"), SourceLocation(sourceID: "thebib.tex", range: range(0, 13)))
+        XCTAssertEqual(try definition("\\input{chap"), SourceLocation(sourceID: "chapters/a.tex", range: range(0, 0)))
+        XCTAssertEqual(try definition("\\input{miss"), SourceLocation(sourceID: "missing.tex", range: range(0, 0)))
+        XCTAssertEqual(try definition("\\bibliography{re"), SourceLocation(sourceID: "refs.bib", range: range(0, 0)))
+        XCTAssertEqual(
+            try definition("\\input{", in: chapter, from: "chapters/a.tex"),
+            SourceLocation(sourceID: "chapters/b.tex", range: range(0, 0))
+        )
+        XCTAssertNil(try definition("\\ref{no"))
+        XCTAssertNil(try definition("\\label{sec", in: chapter, from: "chapters/a.tex"))
+        XCTAssertNil(try definition("\\includegraphics{f", in: chapter, from: "chapters/a.tex"))
+    }
+
+    func testDefinitionsOfHyperrefAndCrefrangeKeys() throws {
+        let index = try definitionIndex()
+        let source = "\\hyperref[sec:a]{A} \\crefrange{nope}{sec:a}"
+        let label = SourceLocation(sourceID: "chapters/a.tex", range: range(11, 13))
+        XCTAssertEqual(index.definition(of: try token(in: source, after: "\\hyperref[se"), from: "main.tex", root: "main.tex"), label)
+        XCTAssertEqual(index.definition(of: try token(in: source, after: "{nope}{se"), from: "main.tex", root: "main.tex"), label)
+    }
+
+    /// A name with an extension is read as written when it has no `.tex` file.
+    func testIncludeTargetsThatHaveAnExtensionKeepIt() throws {
+        let index = try definitionIndex()
+        let source = "\\input{figs/plot.tikz} \\include{body.ltx} \\input{chap}"
+        func definition(_ needle: String) throws -> String? {
+            index.definition(of: try token(in: source, after: needle), from: "main.tex", root: "main.tex")?.sourceID
+        }
+        XCTAssertEqual(try definition("\\input{fi"), "figs/plot.tikz")
+        XCTAssertEqual(try definition("\\include{bo"), "body.ltx")
+        XCTAssertEqual(try definition("\\input{ch"), "chap.tex")
+    }
+
+    /// TeX reads `name.tex` before `name`, and BibTeX always adds `.bib`.
+    func testDottedIncludeNamesGetTexWhenThatFileIsInTheProject() throws {
+        let index = try ProjectLanguageIndex(snapshots: [
+            LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\input{sections/3.1}\n"),
+            LanguageFileSnapshot(sourceID: "sections/3.1.tex", revision: 1, source: "\\section{Three One}\n"),
+        ])
+        let source = "\\input{sections/3.1} \\input{figs/plot.tikz} \\bibliography{refs.2024}"
+        func definition(_ needle: String) throws -> String? {
+            index.definition(of: try token(in: source, after: needle), from: "main.tex", root: "main.tex")?.sourceID
+        }
+        XCTAssertEqual(try definition("\\input{se"), "sections/3.1.tex")
+        XCTAssertEqual(try definition("\\input{fi"), "figs/plot.tikz")
+        XCTAssertEqual(try definition("\\bibliography{re"), "refs.2024.bib")
+        XCTAssertEqual(index.recursiveOutline(from: "main.tex").map(\.record.title), ["Three One"])
+    }
+
+    func testLabelContextIsTheDefiningLineWithoutTheLabel() throws {
+        let long = String(repeating: "abcdefghij", count: 10)
+        let source = """
+        \\begin{equation}
+          E = mc^2 \\label{eq:e}
+        \\end{equation}
+        \\begin{equation}\\label{eq:x}
+
+          a  =   b
+        \\end{equation}
+        \\begin{figure}[htbp] \\label{fig:x}
+          \\centering
+        \\end{figure}
+        \\label{solo}
+        Next line
+        \\section{Intro}\\label{sec:intro}
+        \(long)\\label{long}
+
+        """
+        let index = try ProjectLanguageIndex(snapshots: [LanguageFileSnapshot(sourceID: "ctx.tex", revision: 1, source: source)])
+        XCTAssertEqual(index.labelContext(key: "eq:e")?.context, "E = mc^2")
+        XCTAssertEqual(index.labelContext(key: "eq:x")?.context, "\\begin{equation} a = b")
+        XCTAssertEqual(index.labelContext(key: "fig:x")?.context, "\\begin{figure}[htbp] \\centering")
+        XCTAssertEqual(index.labelContext(key: "solo")?.context, "Next line")
+        XCTAssertEqual(index.labelContext(key: "sec:intro")?.context, "\\section{Intro}")
+        XCTAssertEqual(index.labelContext(key: "long")?.context, String(long.prefix(80)) + "…")
+        XCTAssertNil(index.labelContext(key: "missing"))
+        let labelOffset = source.utf8.distance(from: source.startIndex, to: source.range(of: "\\label{eq:e}")!.lowerBound)
+        XCTAssertEqual(index.labelContext(key: "eq:e")?.location, SourceLocation(sourceID: "ctx.tex", range: range(labelOffset, 12)))
+    }
+
+    // MARK: - Rename
+
+    func testRenameLabelRewritesDefinitionsAndReferencesOnly() {
+        let source = """
+        \\section{A}\\label{a}
+        See \\ref{a}, \\cref{a,b,a} and \\eqref{ab}.
+        \\cite{a} % \\ref{a}
+        \\begin{verbatim}
+        \\ref{a}
+        \\end{verbatim}
+        \\pageref{ a }
+        """
+        let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "a", to: "sec:new")
+        XCTAssertEqual(renamed.count, 5)
+        XCTAssertEqual(renamed.text, """
+        \\section{A}\\label{sec:new}
+        See \\ref{sec:new}, \\cref{sec:new,b,sec:new} and \\eqref{ab}.
+        \\cite{a} % \\ref{a}
+        \\begin{verbatim}
+        \\ref{a}
+        \\end{verbatim}
+        \\pageref{ sec:new }
+        """)
+        let untouched = ProjectLanguageIndex.renameLabel(in: source, from: "zzz", to: "y")
+        XCTAssertEqual(untouched.count, 0)
+        XCTAssertEqual(untouched.text, source)
+    }
+
+    func testRenameLabelCoversHyperrefAndBothCrefrangeArguments() {
+        let source = "\\label{a}\n\\hyperref[a]{see \\ref{a}} \\crefrange{a}{b} \\Crefrange{b}{ a }\n"
+            + "\\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}"
+        let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "a", to: "z")
+        XCTAssertEqual(renamed.text, "\\label{z}\n\\hyperref[z]{see \\ref{z}} \\crefrange{z}{b} \\Crefrange{b}{ z }\n"
+            + "\\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}")
+        XCTAssertEqual(renamed.count, 5)
+    }
+
+    /// One span per key, so an editor can replace each key on its own.
+    func testLabelKeyRangesAreTheKeysARenameReplaces() {
+        let source = "\\label{a} \\ref{b, a} \\cite{a} \\hyperref[a]{x}"
+        XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "a"), [range(7, 1), range(18, 1), range(40, 1)])
+        XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "zzz"), [])
+    }
+
+    func testValidLabelNames() {
+        for valid in ["sec:intro", "fig-1_a", "eq.2", "소개"] {
+            XCTAssertTrue(ProjectLanguageIndex.isValidLabel(valid), valid)
+        }
+        for invalid in ["", "a b", "a\tb", "a{", "a}", "a,b", "a%", "a\\b", "a#1"] {
+            XCTAssertFalse(ProjectLanguageIndex.isValidLabel(invalid), invalid)
+        }
+    }
+}

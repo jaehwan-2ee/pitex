@@ -6,7 +6,12 @@
 |---|---|---|
 | Build / cancel build | `⌘B` or `⇧↩` (in editor) / `⌘.` | `Ctrl+B` or `Shift+Enter` (in editor) / `Ctrl+.` |
 | Run custom command | `⌃⌘B` | `Ctrl+Alt+B` |
-| Pin build target | `⌘P` | `Ctrl+P` |
+| Pin build target | `⌘⇧P` | `Ctrl+Shift+P` |
+| Quick Open (project file) | `⌘P` | `Ctrl+P` |
+| Go to Line | `⌘L` | `Ctrl+G` (in editor) |
+| Go to Symbol | `⌘⇧O` | `Ctrl+Shift+O` |
+| Go to Definition | `F12` (in editor) | `F12` (in editor) |
+| Rename Label | `F2` (in editor) | `F2` (in editor) |
 | Send selection to assistant | `⌘⇧A` | `Ctrl+Shift+A` |
 | Send assistant message | `⌘⏎` | — |
 | Toggle line comment | `⌘/` | `Ctrl+/` |

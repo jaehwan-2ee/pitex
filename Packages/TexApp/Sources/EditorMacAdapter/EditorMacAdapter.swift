@@ -483,6 +483,19 @@ private final class SessionTextView: NSTextView {
         normalizeFrameOrigin()
         revealIfReady()
         restoreViewportIfReady()
+        takeFocusIfReady()
+    }
+
+    /// Set to take the keyboard once the view is in a window, without
+    /// moving the selection or the restored viewport.
+    var wantsFocus = false {
+        didSet { takeFocusIfReady() }
+    }
+
+    private func takeFocusIfReady() {
+        guard wantsFocus, let window else { return }
+        wantsFocus = false
+        window.makeFirstResponder(self)
     }
 
     /// Scrolls the clip view to the remembered offset — independently of
@@ -974,6 +987,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     }
 
     /// A newly activated document may not be mounted by SwiftUI yet.
+    /// Gives the text view the keyboard, now or once it is mounted.
+    public func focus() {
+        sessionTextView.wantsFocus = true
+    }
+
     public func revealSelection(_ range: NSRange, highlight: Bool = false) {
         let count = text.utf16.count
         let location = min(max(range.location, 0), count)
