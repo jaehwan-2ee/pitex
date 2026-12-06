@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -84,8 +84,26 @@ test("an unreadable session index is kept aside, not overwritten", () => {
     writeFileSync(index, '{"version":1,"sessions":{"/a.jsonl":{"threadId":"kept"', "utf8");
     rememberSession(dir, join(dir, "new.jsonl"), "thread-new");
     assert.equal(threadIdFor(dir, join(dir, "new.jsonl")), "thread-new");
-    assert.equal(existsSync(`${index}.bad`), true);
-    assert.match(readFileSync(`${index}.bad`, "utf8"), /kept/);
+    const kept = readdirSync(dir).filter((name) => /^codex-session-index\.json\.\d+\.bad$/.test(name));
+    assert.equal(kept.length, 1, String(readdirSync(dir)));
+    assert.match(readFileSync(join(dir, kept[0]), "utf8"), /kept/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lock left by a killed bridge, even one dated in the future, never stalls an update", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-stale-"));
+  try {
+    const lock = join(dir, "codex-session-index.json.lock");
+    writeFileSync(lock, "", "utf8");
+    const future = new Date(Date.now() + 3_600_000);
+    utimesSync(lock, future, future);
+    const started = Date.now();
+    rememberSession(dir, join(dir, "a.jsonl"), "thread-a");
+    assert.ok(Date.now() - started < 7_000, `took ${Date.now() - started} ms`);
+    assert.equal(threadIdFor(dir, join(dir, "a.jsonl")), "thread-a");
+    assert.equal(existsSync(lock), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

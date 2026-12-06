@@ -40,10 +40,18 @@ export function loadIndex(sessionDir: string): SessionIndex {
   return readIndex(indexPath(sessionDir)) ?? emptyIndex();
 }
 
-/** Null when the file is missing or does not parse as an index. */
+/** Null when the file is missing, unreadable or not an index. */
 function readIndex(path: string): SessionIndex | null {
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as SessionIndex;
+    return parseIndex(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function parseIndex(text: string): SessionIndex | null {
+  try {
+    const parsed = JSON.parse(text) as SessionIndex;
     return parsed && parsed.version === 1 && parsed.sessions && typeof parsed.sessions === "object" ? parsed : null;
   } catch {
     return null;
@@ -58,40 +66,58 @@ export function saveIndex(sessionDir: string, index: SessionIndex): void {
   renameSync(tmp, target);
 }
 
-/** Longer than any real update: a lock this old was left by a killed bridge. */
-const STALE_LOCK_MS = 10_000;
+/** Longer than any real update: a lock this old, or dated in the future, was left by a killed bridge. */
+const STALE_LOCK_MS = 3_000;
+/** What an exclusive create reports while another bridge holds the lock or Windows is still deleting it. */
+const LOCK_BUSY = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
 
 /**
  * Load, change and save the index while holding `<index>.lock`, so two bridges on one project
  * (two windows, or a restart overlapping the old process) never drop each other's entries.
- * An index that exists but does not parse is moved to `<index>.bad` instead of being overwritten.
+ * The wait is bounded: past it the update runs unlocked, as it did before the lock, so a turn
+ * never hangs. An index that does not parse is kept as `<index>.<time>.bad`, and one that cannot
+ * be read right now is left alone and this update skipped, so neither is overwritten.
  */
 function updateIndex(sessionDir: string, change: (index: SessionIndex) => boolean): void {
   mkdirSync(sessionDir, { recursive: true });
   const target = indexPath(sessionDir);
   const lock = `${target}.lock`;
   const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
+  const deadline = Date.now() + 2 * STALE_LOCK_MS;
+  let locked = false;
+  while (!locked && Date.now() < deadline) {
     try {
       closeSync(openSync(lock, "wx"));
-      break;
+      locked = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (!LOCK_BUSY.has((error as NodeJS.ErrnoException).code ?? "")) break;
       try {
-        if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK_MS) rmSync(lock, { force: true });
+        if (Math.abs(Date.now() - statSync(lock).mtimeMs) > STALE_LOCK_MS) rmSync(lock, { force: true });
       } catch {
-        // Released between the open and the stat: retry at once.
+        // Released, or still being deleted: retry.
       }
       Atomics.wait(pause, 0, 0, 5);
     }
   }
   try {
-    const parsed = readIndex(target);
-    if (!parsed && existsSync(target)) renameSync(target, `${target}.bad`);
+    let text: string | null = null;
+    try {
+      text = readFileSync(target, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+    }
+    const parsed = text === null ? null : parseIndex(text);
+    if (text !== null && !parsed) renameSync(target, `${target}.${Date.now()}.bad`);
     const index = parsed ?? emptyIndex();
     if (change(index)) saveIndex(sessionDir, index);
   } finally {
-    rmSync(lock, { force: true });
+    if (locked) {
+      try {
+        rmSync(lock, { force: true });
+      } catch {
+        // Windows may still hold it for a moment; the next update treats it as stale.
+      }
+    }
   }
 }
 
