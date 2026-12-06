@@ -854,13 +854,15 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// File → Close / ⌘W. While the detached preview is key it only
-    /// reattaches the pane. Otherwise it closes the active tab (else a tab
-    /// whose file left the project); with no tab open it closes the project,
-    /// and an empty window closes itself.
+    /// reattaches the pane. Otherwise it closes the active tab (else, while
+    /// the tab bar is showing, a tab whose file left the project); with no
+    /// tab to close it closes the project, and an empty window closes itself.
     func performCloseCommand() {
+        // The error page hides the tab bar, so there the key leaves the project.
+        let leftoverTab: URL? = if case .ready = phase { openDocuments.first } else { nil }
         if let detached = detachedPreviewWindow, detached === NSApp.keyWindow {
             attachPreview()
-        } else if let url = activeDocumentURL ?? openDocuments.first {
+        } else if let url = activeDocumentURL ?? leftoverTab {
             Task { await closeDocument(url) }
         } else {
             performCloseProjectCommand()
