@@ -73,6 +73,11 @@ extension WorkspaceModel {
             workspaceOperationNotice = "This project was opened read-only."
             return false
         }
+        // One operation at a time: a later one could act on a folder the copy still writes into.
+        if let projectURL, externalCopyRoots.contains(projectURL) {
+            workspaceOperationNotice = "Wait for the current file operation to finish."
+            return false
+        }
         return true
     }
 
@@ -780,6 +785,8 @@ extension WorkspaceModel {
         var remoteOverwriteFiles: Set<String> = []
         var remoteEmptyDirs: [String] = []
 
+        externalCopyRoots.insert(root)
+        defer { externalCopyRoots.remove(root) }
         for item in plan.items {
             if item.replacesExisting {
                 guard await confirmAndCloseAffectedOpenDocuments(for: [item.destinationPath], root: root) else {
