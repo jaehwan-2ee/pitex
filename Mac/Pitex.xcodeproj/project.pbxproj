@@ -16,6 +16,7 @@
 		100000000000000000000006 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000001 /* Localizable.strings */; };
 		100000000000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000C /* Assets.xcassets */; };
 		100000000000000000000009 /* PitexAgent in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000030 /* PitexAgent */; };
+		100000000000000000000048 /* Templates in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000048 /* Templates */; };
 		100000000000000000000008 /* BuildSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000009 /* BuildSupport.swift */; };
 		10000000000000000000000B /* SyncTeXSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000D /* SyncTeXSupport.swift */; };
 		10000000000000000000000C /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000E /* SettingsView.swift */; };
@@ -80,6 +81,7 @@
 		20000000000000000000001E /* es */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = es; path = es.lproj/Localizable.strings; sourceTree = "<group>"; };
 		20000000000000000000000C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		200000000000000000000030 /* PitexAgent */ = {isa = PBXFileReference; lastKnownFileType = folder; path = PitexAgent; sourceTree = "<group>"; };
+		200000000000000000000048 /* Templates */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Templates; sourceTree = "<group>"; };
 		200000000000000000000009 /* BuildSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BuildSupport.swift; sourceTree = "<group>"; };
 		200000000000000000000013 /* AgentCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentCoordinator.swift; sourceTree = "<group>"; };
 		200000000000000000000050 /* AppleFMSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleFMSession.swift; sourceTree = "<group>"; };
@@ -223,6 +225,7 @@
 				20000000000000000000000C /* Assets.xcassets */,
 				200000000000000000000041 /* PitexIcon.icon */,
 				200000000000000000000030 /* PitexAgent */,
+				200000000000000000000048 /* Templates */,
 				200000000000000000000042 /* markdown-preview.html */,
 				200000000000000000000046 /* equation-preview */,
 
@@ -324,6 +327,7 @@
 				100000000000000000000007 /* Assets.xcassets in Resources */,
 				100000000000000000000041 /* PitexIcon.icon in Resources */,
 				100000000000000000000009 /* PitexAgent in Resources */,
+				100000000000000000000048 /* Templates in Resources */,
 				100000000000000000000042 /* markdown-preview.html in Resources */,
 				100000000000000000000047 /* equation-preview in Resources */,
 

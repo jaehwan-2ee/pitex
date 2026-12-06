@@ -259,6 +259,13 @@
 "command.new_latex" = "LaTeX 文档";
 "command.new_bibtex" = "BibTeX 文档";
 "command.new_markdown" = "Markdown 文档";
+"command.new_from_template" = "从模板";
+"command.new_project_from_template" = "从模板新建项目";
+"template.article" = "文章";
+"template.ieee" = "IEEE 会议论文";
+"template.acm" = "ACM 论文 (sigconf)";
+"template.beamer" = "Beamer 演示文稿";
+"template.thesis" = "学位论文";
 "command.open_recent" = "打开最近项目";
 "command.clear_recents" = "清除菜单";
 "command.pin_build_target" = "固定为构建目标";

@@ -240,6 +240,13 @@
 "command.new_latex" = "LaTeX 書類";
 "command.new_bibtex" = "BibTeX 書類";
 "command.new_markdown" = "Markdown 書類";
+"command.new_from_template" = "テンプレートから";
+"command.new_project_from_template" = "テンプレートから新規プロジェクト";
+"template.article" = "論文 (article)";
+"template.ieee" = "IEEE 会議論文";
+"template.acm" = "ACM 論文 (sigconf)";
+"template.beamer" = "Beamer プレゼンテーション";
+"template.thesis" = "学位論文";
 "command.open_recent" = "最近の項目を開く";
 "command.clear_recents" = "メニューを消去";
 "command.pin_build_target" = "ビルド対象に固定";

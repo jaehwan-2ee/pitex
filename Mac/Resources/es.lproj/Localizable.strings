@@ -259,6 +259,13 @@
 "command.new_latex" = "Documento LaTeX";
 "command.new_bibtex" = "Documento BibTeX";
 "command.new_markdown" = "Documento Markdown";
+"command.new_from_template" = "Desde plantilla";
+"command.new_project_from_template" = "Nuevo proyecto desde plantilla";
+"template.article" = "Artículo";
+"template.ieee" = "Artículo de congreso IEEE";
+"template.acm" = "Artículo ACM (sigconf)";
+"template.beamer" = "Presentación Beamer";
+"template.thesis" = "Tesis";
 "command.open_recent" = "Abrir reciente";
 "command.clear_recents" = "Borrar menú";
 "command.pin_build_target" = "Fijar como objetivo de compilación";
