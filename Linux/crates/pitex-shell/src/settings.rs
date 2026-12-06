@@ -83,9 +83,19 @@ impl Preferences {
         self.values.contains_key(key)
     }
     pub fn set(&mut self, key: &str, value: impl Into<serde_json::Value>) {
-        let value = value.into();
+        let before = self.values.get(key).cloned();
+        self.set_change(key, before, value.into());
+    }
+    /// Writes this window's change of `key` (`before` → `after`) onto the
+    /// stored value, so a field or list item another window changed since
+    /// survives (`merge_change`).
+    fn set_change(&mut self, key: &str, before: Option<serde_json::Value>, after: serde_json::Value) {
         self.update(|values| {
-            values.insert(key.to_string(), value);
+            let merged = match values.remove(key) {
+                Some(stored) => merge_change(stored, before.as_ref(), after),
+                None => after,
+            };
+            values.insert(key.to_string(), merged);
         });
     }
     pub fn remove(&mut self, key: &str) {
@@ -149,6 +159,54 @@ impl Preferences {
     }
 }
 
+/// `stored` with this window's change from `before` to `after` applied:
+/// changed object fields recurse, list items are added or removed, other
+/// values are replaced. When nobody else changed the value it is `after`.
+fn merge_change(
+    stored: serde_json::Value,
+    before: Option<&serde_json::Value>,
+    after: serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    // A key this window had not seen yet: its change adds to an empty list or object.
+    let (no_items, no_fields) = (Value::Array(Vec::new()), Value::Object(Default::default()));
+    let before = match (before, &stored, &after) {
+        (None, Value::Array(_), Value::Array(_)) => Some(&no_items),
+        (None, Value::Object(_), Value::Object(_)) => Some(&no_fields),
+        (before, ..) => before,
+    };
+    if before == Some(&stored) {
+        return after;
+    }
+    match (stored, before, after) {
+        (Value::Object(mut stored), Some(Value::Object(before)), Value::Object(after)) => {
+            for key in before.keys().filter(|key| !after.contains_key(*key)) {
+                stored.remove(key);
+            }
+            for (key, value) in after {
+                if before.get(&key) != Some(&value) {
+                    let merged = match stored.remove(&key) {
+                        Some(old) => merge_change(old, before.get(&key), value),
+                        None => value,
+                    };
+                    stored.insert(key, merged);
+                }
+            }
+            Value::Object(stored)
+        }
+        (Value::Array(mut stored), Some(Value::Array(before)), Value::Array(after)) => {
+            stored.retain(|item| !before.contains(item) || after.contains(item));
+            for item in after {
+                if !before.contains(&item) && !stored.contains(&item) {
+                    stored.push(item);
+                }
+            }
+            Value::Array(stored)
+        }
+        (_, _, after) => after,
+    }
+}
+
 /// The stored map. `Err(None)`: no file yet (or unreadable for a reason a
 /// retry may fix). `Err(Some(bad))`: it did not parse and was moved to `bad`,
 /// so the next write cannot overwrite the user's settings.
@@ -165,27 +223,34 @@ struct FileLock(Option<PathBuf>);
 
 impl FileLock {
     /// Longer than any real write: a lock this old was left by a killed process.
-    const STALE: std::time::Duration = std::time::Duration::from_secs(10);
+    const STALE: std::time::Duration = std::time::Duration::from_secs(3);
 
+    /// Bounded: past twice `STALE` the write goes ahead unlocked, as it did
+    /// before the lock, so the window never hangs.
     fn acquire(path: PathBuf) -> Self {
-        loop {
+        let deadline = std::time::Instant::now() + 2 * Self::STALE;
+        while std::time::Instant::now() < deadline {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(_) => return Self(Some(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::metadata(&path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .and_then(|modified| modified.elapsed().ok())
-                        .is_some_and(|age| age > Self::STALE);
+                // PermissionDenied: Windows is still deleting the previous lock.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied) =>
+                {
+                    let stale = std::fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|modified| {
+                        // A lock dated in the future (the clock moved back) is stale too.
+                        modified.elapsed().map_or(true, |age| age > Self::STALE)
+                    });
                     if stale {
                         let _ = std::fs::remove_file(&path);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 // An unwritable folder: the write below fails and says so.
-                Err(_) => return Self(None),
+                Err(_) => break,
             }
         }
+        Self(None)
     }
 }
 
@@ -286,10 +351,14 @@ impl SettingsStore {
         Self { prefs, settings }
     }
 
-    fn persist_settings(&mut self) {
-        if let Ok(v) = serde_json::to_value(&self.settings) {
-            self.prefs.set(Self::SETTINGS_KEY, v);
-        }
+    /// Writes the fields this window changed since `before` and adopts the
+    /// stored result, so another window's settings changes survive.
+    fn persist_settings(&mut self, before: &PersistedSettings) {
+        let (Ok(before), Ok(after)) = (serde_json::to_value(before), serde_json::to_value(&self.settings)) else {
+            return;
+        };
+        self.prefs.set_change(Self::SETTINGS_KEY, Some(before), after);
+        self.reload();
     }
 
     // Field accessors with the exact UserDefaults key + default.
@@ -612,8 +681,8 @@ impl SettingsStore {
     }
 
     pub fn update_settings(&mut self, next: PersistedSettings) {
-        self.settings = next;
-        self.persist_settings();
+        let before = std::mem::replace(&mut self.settings, next);
+        self.persist_settings(&before);
     }
     /// Re-read the `PersistedSettings` blob after a settings import wrote
     /// new values behind the store's back (flat keys read live already).
@@ -1147,6 +1216,45 @@ mod tests {
         }
         assert_eq!(stored(&path).len(), 100);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// The settings struct and the SSH host list are single keys: two windows
+    /// changing different fields or adding different hosts keep both.
+    #[test]
+    fn windows_changing_one_key_keep_each_others_fields_and_list_items() {
+        let path = temp_preferences_path("fields");
+        let store = |path: &PathBuf| SettingsStore::new(Preferences::load(path.clone()).0);
+        let (mut first, mut second) = (store(&path), store(&path));
+        let mut next = first.settings.clone();
+        next.editor.tab_width = 8;
+        first.update_settings(next);
+        let mut next = second.settings.clone();
+        next.editor.font_size = 20;
+        second.update_settings(next);
+        assert_eq!((second.settings.editor.tab_width, second.settings.editor.font_size), (8, 20));
+        let reread = store(&path);
+        assert_eq!((reread.settings.editor.tab_width, reread.settings.editor.font_size), (8, 20));
+
+        let host = |name: &str| remote_core::SshConnection::new(name, name, None, None, None);
+        let (mut first, mut second) = (store(&path), store(&path));
+        let mut hosts = first.ssh_connections();
+        hosts.push(host("alpha"));
+        first.set_ssh_connections(&hosts);
+        let mut hosts = second.ssh_connections();
+        hosts.push(host("beta"));
+        second.set_ssh_connections(&hosts);
+        let names: Vec<String> = store(&path).ssh_connections().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn merging_a_change_keeps_order_when_nobody_else_wrote() {
+        let before = serde_json::json!(["a", "b", "c"]);
+        let after = serde_json::json!(["c", "a", "b"]);
+        assert_eq!(merge_change(before.clone(), Some(&before), after.clone()), after);
+        let stored = serde_json::json!(["a", "b", "c", "d"]);
+        assert_eq!(merge_change(stored, Some(&before), serde_json::json!(["a", "c"])), serde_json::json!(["a", "c", "d"]));
     }
 
     /// A file that does not parse is kept aside, not replaced by one key.
