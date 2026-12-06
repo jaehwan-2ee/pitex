@@ -353,8 +353,8 @@ pub struct AppState {
     /// rebound per session in `attach_session`.
     #[cfg(feature = "equation-preview")]
     pub equation_preview: Rc<crate::equation_preview::EquationPreviewHost>,
-    /// Quick Open's pick takes the keyboard once its editor is in place.
-    focus_next_editor: bool,
+    /// Quick Open's pick, which takes the keyboard once its editor is in place.
+    focus_next_editor: Option<PathBuf>,
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
@@ -564,7 +564,7 @@ impl AppState {
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
             equation_preview: crate::equation_preview::EquationPreviewHost::new(),
-            focus_next_editor: false,
+            focus_next_editor: None,
             fold_chip: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
@@ -1449,7 +1449,9 @@ impl AppState {
         self.rehighlight();
         self.install_editor_controllers();
         self.sync_equation_preview();
-        if std::mem::take(&mut self.focus_next_editor) {
+        // Only for that document: a pick that failed to open must not pull
+        // the keyboard to whatever attaches next.
+        if self.focus_next_editor.take().is_some_and(|url| self.model.is_active_document(&url)) {
             if let Some(editor) = &self.editor {
                 editor.view().grab_focus();
             }
@@ -2298,7 +2300,7 @@ impl AppState {
             move |_, path| {
                 let Some(url) = path.and_then(|path| files.get(&path).cloned()) else { return false };
                 with_app_state_mut(move |st| {
-                    st.focus_next_editor = !st.model.is_active_document(&url);
+                    st.focus_next_editor = Some(url.clone());
                     st.activate_document(url);
                 });
                 true

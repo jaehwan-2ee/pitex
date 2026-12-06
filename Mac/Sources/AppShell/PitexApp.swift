@@ -3206,8 +3206,8 @@ final class WorkspaceModel: ObservableObject {
                 await reveal(file: item.file, line: line)
             } else if let file = item.file {
                 await activateDocument(file)
-                // The picked file takes the keyboard, at the selection it was left with.
-                if let editor = environment?.editor { editor.revealSelection(editor.textView.selectedRange(), highlight: false) }
+                // The picked file takes the keyboard and keeps the view it was left with.
+                if activeDocumentURL?.standardizedFileURL == file.standardizedFileURL { environment?.editor.focus() }
             }
         }
     }
@@ -3227,8 +3227,13 @@ final class WorkspaceModel: ObservableObject {
     func goToDefinition() async {
         guard let token = referenceTokenAtCaret(), let active = activeDocumentURL, let root = projectURL else { return }
         let missing = String(format: String(localized: "navigation.no_definition"), token.key)
-        // The default app of a script or an app bundle runs it, so only these leave the editor.
-        func isOpenable(_ url: URL) -> Bool { Self.projectFileExtensions.contains(url.pathExtension.lowercased()) }
+        // The default app of a script or an app bundle runs it, so only
+        // project file types and the other text files TeX inputs leave the editor.
+        func isOpenable(_ url: URL) -> Bool {
+            let type = url.pathExtension.lowercased()
+            return Self.projectFileExtensions.contains(type)
+                || ["ltx", "def", "cfg", "clo", "dtx", "ins", "pgf", "pdf_tex", "mps", "ps"].contains(type)
+        }
         if token.kind == .graphic {
             var resolver = TeXProjectResolver()
             resolver.diskCache = resolverDiskCache
@@ -3245,9 +3250,12 @@ final class WorkspaceModel: ObservableObject {
         else { return showNavigationNote(missing) }
         // Index IDs are canonical paths; open the project's own URL for the file.
         let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-        let url = location.sourceID.hasPrefix(prefix)
+        var url = location.sourceID.hasPrefix(prefix)
             ? root.appendingPathComponent(String(location.sourceID.dropFirst(prefix.count)))
             : URL(fileURLWithPath: location.sourceID)
+        // TeX reads `name.tex` first: `sections/3.1` is not indexed under that
+        // name, because the dependency walk takes `.1` for its extension.
+        if !FileManager.default.fileExists(atPath: url.path) { url = url.appendingPathExtension("tex") }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return showNavigationNote(missing)
