@@ -1568,8 +1568,8 @@ impl AppState {
                 applied_refs += update.replacements;
             }
         }
-        if let Some(remote) = &self.model.remote {
-            let _ = remote.sync.push();
+        if applied_files > 0 {
+            self.model.push_remote();
         }
         self.model.refresh_build_target();
         self.model.refresh_structure();

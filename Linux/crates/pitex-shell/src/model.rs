@@ -2528,9 +2528,10 @@ impl WorkspaceModel {
             })
     }
 
-    /// The sole source-upload entry point: an explicit Save, Save All,
-    /// manual Build, or the forced Save before close. Internal persistence
-    /// and background activity never call this method.
+    /// The source-upload entry point for an explicit Save, Save All, manual
+    /// Build, or the forced Save before close. Internal persistence and
+    /// background activity never call this method; disk-only edits upload
+    /// through `push_remote`.
     pub fn save_remote_sources(&mut self) -> Result<(), String> {
         if self.remote.is_none() {
             return Ok(());
@@ -2605,6 +2606,21 @@ impl WorkspaceModel {
                 });
             });
         }
+    }
+
+    /// Uploads the mirror on a worker thread after disk-only edits (Replace
+    /// all, TODO edits, reference updates): they leave no unsaved session
+    /// for a Save to pick up. A failure shows in the remote status.
+    pub fn push_remote(&mut self) {
+        let Some(sink) = self.sink() else { return };
+        let Some(remote) = self.remote.as_mut() else { return };
+        remote.status = crate::remote::RemoteStatus::Syncing;
+        let sync = remote.sync.clone();
+        let root = sync.mirror.directory.clone();
+        std::thread::spawn(move || {
+            let result = sync.push().map(|report| report.conflicts).map_err(|e| e.to_string());
+            let _ = sink.send(WorkspaceMessage::RemotePushFinished { root, result });
+        });
     }
 
     /// Window came forward: pull when the last pull is over a minute old
@@ -3679,10 +3695,13 @@ impl WorkspaceModel {
     }
 
     fn edit_todo_on_disk(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
-        self.transform_file_on_disk(&item.url, |disk| {
+        let outcome = self.transform_file_on_disk(&item.url, |disk| {
             let (range, replacement) = Self::todo_transform_for(disk, item, &edit)?;
             Some(format!("{}{}{}", &disk[..range.start], replacement, &disk[range.end..]))
         });
+        if matches!(outcome, DiskTransform::Saved) {
+            self.push_remote();
+        }
     }
 
     fn is_active_document(&self, url: &Path) -> bool {
@@ -3759,6 +3778,7 @@ impl WorkspaceModel {
     ) -> Result<ProjectReplace, InvalidPattern> {
         let compiled = CompiledSearch::compile(options)?;
         let mut done = ProjectReplace::default();
+        let mut wrote_disk = false;
         for url in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
@@ -3779,10 +3799,14 @@ impl WorkspaceModel {
                 DiskTransform::Saved => {
                     done.files += 1;
                     done.matches += count;
+                    wrote_disk = true;
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
                 DiskTransform::NotWritten => {}
             }
+        }
+        if wrote_disk {
+            self.push_remote();
         }
         Ok(done)
     }
@@ -3899,7 +3923,7 @@ impl WorkspaceModel {
 
     pub fn append_todo_to_target(&mut self) {
         let Some(target) = self.todo_append_target() else { return };
-        self.transform_file_on_disk(&target, |disk| {
+        let outcome = self.transform_file_on_disk(&target, |disk| {
             let mut new_text = disk.to_string();
             if !new_text.is_empty() && !new_text.ends_with('\n') {
                 new_text.push('\n');
@@ -3907,6 +3931,9 @@ impl WorkspaceModel {
             new_text.push_str("% TODO: \n");
             Some(new_text)
         });
+        if matches!(outcome, DiskTransform::Saved) {
+            self.push_remote();
+        }
     }
 
     /// Rebuild the `\label` set and vocabulary the completion provider

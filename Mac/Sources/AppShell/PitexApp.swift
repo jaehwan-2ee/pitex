@@ -3119,7 +3119,7 @@ final class WorkspaceModel: ObservableObject {
                   let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator) else { return nil }
             return nsText.replacingCharacters(in: bounds.range, with: replacement)
         }
-        if result == .saved { await refreshTodosFromDisk() }
+        if result == .saved { await pushRemote(); await refreshTodosFromDisk() }
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
@@ -3129,7 +3129,7 @@ final class WorkspaceModel: ObservableObject {
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
             return diskText + separator + "% TODO: \n"
         }
-        if result == .saved { await refreshTodosFromDisk() }
+        if result == .saved { await pushRemote(); await refreshTodosFromDisk() }
     }
 
     // MARK: - Project search
@@ -3295,7 +3295,7 @@ final class WorkspaceModel: ObservableObject {
     func confirmProjectReplace() async {
         guard let replacement = projectReplacePreview, let options = projectSearchOptions else { return }
         projectReplacePreview = nil
-        var files = 0, matches = 0, skipped = 0
+        var files = 0, matches = 0, skipped = 0, wroteDisk = false
         for file in projectSearchResults {
             if isActiveDocument(file.url) {
                 guard let textView = environment?.editor.textView,
@@ -3320,6 +3320,7 @@ final class WorkspaceModel: ObservableObject {
             case .saved:
                 files += 1
                 matches += count
+                wroteDisk = true
             case .dirty:
                 skipped += 1
             case .notWritten:
@@ -3330,6 +3331,7 @@ final class WorkspaceModel: ObservableObject {
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
+        if wroteDisk { await pushRemote() }
         await refreshTodosFromDisk()
         // A query typed during the writes owns the list now; don't overwrite it.
         guard projectSearchRequest == options else { projectSearchNote = note; return }

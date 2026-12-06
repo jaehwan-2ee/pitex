@@ -181,8 +181,9 @@ extension WorkspaceModel {
         return true
     }
 
-    /// Uploads the mirror only from an explicit manual save or forced close.
-    /// Returns why the upload failed, if it did.
+    /// Uploads the mirror: from an explicit manual save or forced close, and
+    /// after disk-only edits (Replace All, TODO edits) that leave no unsaved
+    /// session behind. Returns why the upload failed, if it did.
     @discardableResult
     func pushRemote() async -> String? {
         guard let current = remote else { return nil }
