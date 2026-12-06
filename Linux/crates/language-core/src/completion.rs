@@ -460,8 +460,16 @@ impl BibTeXEntry {
             let first = names.next()?;
             let family = match first.split_once(',') {
                 Some((family, _)) => family,
-                // `D.~E.~Knuth`: a tie joins words the way a space does.
-                None => first.split(|c: char| c.is_whitespace() || c == '~').filter(|word| !word.is_empty()).last().unwrap_or(""),
+                // `D.~E.~Knuth`: a tie joins words the way a space does; `\~n` is an accent.
+                None => {
+                    let mut previous = ' ';
+                    let boundary = |c: char| {
+                        let tie = c == '~' && previous != '\\';
+                        previous = c;
+                        c.is_whitespace() || tie
+                    };
+                    first.split(boundary).filter(|word| !word.is_empty()).last().unwrap_or("")
+                }
             }
             .trim();
             (!family.is_empty()).then(|| if names.next().is_some() { format!("{family} et al.") } else { family.to_string() })
