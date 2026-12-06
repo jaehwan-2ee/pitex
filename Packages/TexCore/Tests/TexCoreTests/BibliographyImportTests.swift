@@ -314,9 +314,9 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertEqual(inserted("\\cite{a, |}", ["b", "c"]), "\\cite{a, b,c}")
         XCTAssertEqual(inserted("\\cite{| , a}", ["b"]), "\\cite{b , a}")
         XCTAssertEqual(inserted("\\citep[p.~5]{a,|", ["b"]), "\\citep[p.~5]{a,b")
-        XCTAssertEqual(inserted("\\cite{vas|}", ["vaswani2017attention"]), "\\cite{vaswani2017attention}")
-        XCTAssertEqual(inserted("\\cite{a,vas|}", ["vaswani2017attention"]), "\\cite{a,vaswani2017attention}")
-        XCTAssertEqual(inserted("\\textcite{a|}", ["b"]), "\\textcite{b}")
+        XCTAssertEqual(inserted("\\cite{vas|}", ["vaswani2017attention"]), "\\cite{vas,vaswani2017attention}")
+        XCTAssertEqual(inserted("\\cite{a,vas|}", ["vaswani2017attention"]), "\\cite{a,vas,vaswani2017attention}")
+        XCTAssertEqual(inserted("\\textcite{a|}", ["b"]), "\\textcite{a,b}")
         XCTAssertEqual(inserted("é𝔸 \\cite{a,|}", ["b"]), "é𝔸 \\cite{a,b}")
         XCTAssertEqual(inserted("é𝔸 |", ["b"]), "é𝔸 \\cite{b}")
     }
@@ -334,7 +334,8 @@ final class BibliographyImportTests: XCTestCase {
     }
 
     func testCitationInsideAnOpenCiteGroupNeverNests() {
-        XCTAssertEqual(cite("\\cite{a}", 7), "\\cite{b}")
+        XCTAssertEqual(cite("\\cite{a}", 7), "\\cite{a,b}")
+        XCTAssertEqual(cite("\\cite{knu}", 9), "\\cite{knu,b}")
         XCTAssertEqual(cite("\\cite{a,}", 8), "\\cite{a,b}")
         XCTAssertEqual(cite("\\cite{a,}", 8, packages: ["biblatex"]), "\\cite{a,b}")
     }

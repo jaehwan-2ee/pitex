@@ -126,8 +126,8 @@ public enum BibliographyImport {
     }
 
     /// The edit that cites `keys` at the caret: inside a `\cite{…}`-style
-    /// group the keys replace the typed key fragment (commas added as
-    /// needed), so a citation never nests; elsewhere a new `\autocite`
+    /// group the keys go in at the caret, never deleting typed text (commas
+    /// added as needed), so a citation never nests; elsewhere a new `\autocite`
     /// (biblatex), `\citep` (natbib) or `\cite` is inserted.
     public static func citationInsertion(
         source: String, caretUTF16Offset: Int, keys: [String], packages: Set<String>
@@ -141,13 +141,13 @@ public enum BibliographyImport {
             return (NSRange(location: caret, length: 0), "\\\(command){\(joined)}")
         }
         func isSpace(_ unit: unichar) -> Bool { unit == 32 || unit == 9 || unit == 10 || unit == 13 }
-        var before = context.prefixUTF16Offset
+        var before = caret
         while before > 0, isSpace(units.character(at: before - 1)) { before -= 1 }
         var after = caret
         while after < units.length, isSpace(units.character(at: after)) { after += 1 }
         let lead = before > 0 && ![123, 44].contains(units.character(at: before - 1)) ? "," : ""
         let trail = after < units.length && ![125, 44].contains(units.character(at: after)) ? "," : ""
-        return (NSRange(location: context.prefixUTF16Offset, length: caret - context.prefixUTF16Offset), lead + joined + trail)
+        return (NSRange(location: caret, length: 0), lead + joined + trail)
     }
 
     // MARK: - Parsing
