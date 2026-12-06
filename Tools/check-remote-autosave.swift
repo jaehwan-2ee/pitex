@@ -274,6 +274,7 @@ import Combine
 import CoreGraphics
 import EditorMacAdapter
 import PDFKit
+import ProjectCore
 import RemoteCore
 
 @main struct Check {
@@ -364,6 +365,8 @@ import RemoteCore
             try require(nativeWindow.delegate === nativeDelegate,
                         "Local windows must retain their native delegate before SSH opens")
             _ = try await client.runChecked("cat > \"$1/main.tex\"", arguments: [root], input: Data(tex("InitialMarker").utf8))
+            _ = try await client.runChecked("cat > \"$1/chapter.tex\"", arguments: [root],
+                                            input: Data("ReplaceOld\n% TODO: remote task\n".utf8))
             _ = try await client.runChecked("git -C \"$1\" init -q", arguments: [root])
             let pdfData = NSMutableData()
             var bounds = CGRect(x: 0, y: 0, width: 200, height: 200)
@@ -468,6 +471,22 @@ import RemoteCore
                         "Resumed local compiler preview uploaded the later draft")
             print("PASS explicit SSH build uses its saved revision; later compiler preview resumes locally")
             workspace.settings.liveCompileEnabled = false
+
+            // Replace All and TODO edits rewrite a closed file on disk only;
+            // nothing is left unsaved, so they upload without a Save.
+            await workspace.previewProjectReplace(SearchOptions(query: "ReplaceOld"), with: "ReplaceNew")
+            await workspace.confirmProjectReplace()
+            try require(try await remote("chapter.tex") == "ReplaceNew\n% TODO: remote task\n",
+                        "Replace All left the closed file stale on the device")
+            workspace.toggleTodo(DocumentTodoItem(file: "chapter.tex", url: mirror.root.appendingPathComponent("chapter.tex"),
+                                                  line: 2, text: "remote task", done: false))
+            let todoDeadline = ContinuousClock.now + .seconds(60)
+            while try await remote("chapter.tex") != "ReplaceNew\n% DONE: remote task\n" {
+                try require(.now < todoDeadline, "TODO edit left the closed file stale on the device")
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try require(try await remote() == tex("CompilerSavedMarker"), "A disk edit uploaded the unsaved draft")
+            print("PASS Replace All and TODO edits upload closed files; the open draft stays local")
 
             try await edit(tex("CloseMarker"))
             let closed = await workspace.close()
