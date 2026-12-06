@@ -1536,6 +1536,17 @@ impl AppState {
             }
         });
         editor.view().add_controller(click);
+        crate::spell::install_context_menu(editor.view(), self.language, |choice| {
+            with_app_state_mut(move |st| match choice {
+                crate::spell::MenuChoice::Replaced => st.refresh_after_document_change(),
+                crate::spell::MenuChoice::Accepted => {
+                    if let Some(highlight) = st.highlight.borrow_mut().as_mut() {
+                        highlight.forget_spelling();
+                    }
+                    st.rehighlight();
+                }
+            });
+        });
         crate::workspace_tree::install_editor_drop_target(editor.view());
 
         // Track selection → editor_selection + agent attachment chip.

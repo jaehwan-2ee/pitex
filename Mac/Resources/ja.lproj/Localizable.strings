@@ -432,6 +432,9 @@
 "settings.editor.spellcheck_language" = "スペルチェックの言語";
 "settings.editor.spellcheck_automatic" = "自動";
 "settings.editor.spellcheck_unavailable" = "利用できません：この言語の Enchant 辞書が見つかりません";
+"spell.learn" = "スペルを学習";
+"spell.ignore" = "スペルを無視";
+"spell.no_guesses" = "推測候補なし";
 "settings.editor.minimap" = "ミニマップ";
 "settings.editor.session" = "セッション";
 "settings.editor.restore" = "起動時に前回のプロジェクトを開く";

@@ -432,6 +432,9 @@
 "settings.editor.spellcheck_language" = "Idioma de ortografía";
 "settings.editor.spellcheck_automatic" = "Automático";
 "settings.editor.spellcheck_unavailable" = "No disponible: no se encontró un diccionario de Enchant para este idioma";
+"spell.learn" = "Aprender ortografía";
+"spell.ignore" = "Ignorar ortografía";
+"spell.no_guesses" = "No se han encontrado sugerencias";
 "settings.editor.minimap" = "Minimapa";
 "settings.editor.session" = "Sesión";
 "settings.editor.restore" = "Reabrir el último proyecto al iniciar";
