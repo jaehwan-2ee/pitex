@@ -308,6 +308,12 @@ fn previews_during_running_build() {
         fx.model.build_state,
         pitex_shell::model::WorkspaceBuildState::Succeeded { .. }
     ));
+    // Download saves the bytes on screen (the preview), and Open External has
+    // no file to hand over: the preview's session artifact is released as
+    // newer ones arrive, so the toolbar exports a copy instead.
+    let shown = fx.model.retained_pdf.as_ref().unwrap().pdf.clone();
+    assert_eq!(fx.model.pdf_download_bytes().as_deref(), Some(&shown[..]));
+    assert_eq!(fx.model.pdf_file_url(), None);
 }
 
 /// The user saves after an update was sent but before its publication

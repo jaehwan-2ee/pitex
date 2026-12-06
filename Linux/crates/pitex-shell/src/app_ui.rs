@@ -857,6 +857,47 @@ impl AppState {
             .unwrap_or_else(|| "document.pdf".into())
     }
 
+    /// Saved/opened copies of an editing preview keep its label in the file
+    /// name so they are never mistaken for the final PDF.
+    pub fn pdf_export_name(&self) -> String {
+        let name = self.pdf_display_name();
+        if !self.model.displaying_editing_preview() {
+            return name;
+        }
+        let stem = std::path::Path::new(&name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or(name);
+        format!("{stem} ({}).pdf", tr(self.language, "preview.embedded_label"))
+    }
+
+    /// Open External: the built PDF in the system viewer; an editing preview
+    /// opens as a labeled copy of the bytes on screen (Pitex never deletes
+    /// it, the viewer may still have it open).
+    pub fn open_pdf_externally(&self) {
+        let path = match self.model.pdf_file_url() {
+            Some(path) => path,
+            None => {
+                let Some(bytes) = self.model.pdf_download_bytes() else { return };
+                let dir = std::env::temp_dir()
+                    .join(format!("{} Editing Previews", crate::identity::current().display_name))
+                    .join(crate::model::uuid_v4());
+                let path = dir.join(self.pdf_export_name());
+                if let Err(error) = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(&path, &bytes))
+                {
+                    self.toast(&error.to_string());
+                    return;
+                }
+                path
+            }
+        };
+        // `workspace.openDocument` — xdg-open; a raw "file://{path}" URI breaks on spaces/%s.
+        if let Err(error) = app_ports::WorkspaceOpening::open_document(&self.env.workspace, &path) {
+            self.toast(&error.to_string());
+        }
+    }
+
     pub fn toast(&self, message: &str) {
         if let Some(overlay) = UI.with(|ui| ui.toast_overlay.borrow().clone()) {
             let toast = adw::Toast::new(message);
