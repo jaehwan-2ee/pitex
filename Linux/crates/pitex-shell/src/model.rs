@@ -3832,7 +3832,7 @@ impl WorkspaceModel {
         // BIBINPUTS: a new file beside main would hide it from BibTeX.
         let declared = self.project_resolver.first_declared_bibliography(&main).map(|path| {
             let elsewhere = || tex_search(main.parent()?, path.strip_prefix(main.parent()?).ok()?.to_str()?);
-            (!path.exists()).then(elsewhere).flatten().unwrap_or(path)
+            (linked.is_empty() && !path.exists()).then(elsewhere).flatten().unwrap_or(path)
         });
         Some(BibliographyImport::import_target(&main, &linked, declared))
     }

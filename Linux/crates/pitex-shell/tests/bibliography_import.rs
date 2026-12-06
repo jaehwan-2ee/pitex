@@ -138,6 +138,10 @@ fn a_declared_bib_outside_the_project_is_never_created_beside_main() {
     let (mut model, dir) = project("found", "\\bibliography{refs}", &[("refs.bib", "")]);
     let target = model.bibliography_import_target(|_, _| panic!("a .bib in the project needs no search"));
     assert_eq!(target, Some((dir.0.join("refs.bib"), true)));
+
+    let (mut model, dir) = project("lazy", "\\bibliography{absent,refs}", &[("refs.bib", "")]);
+    let target = model.bibliography_import_target(|_, _| panic!("a linked .bib wins without a search"));
+    assert_eq!(target, Some((dir.0.join("refs.bib"), true)));
 }
 
 /// The link resolves to `lib/library.bib`; its open tab with unsaved edits

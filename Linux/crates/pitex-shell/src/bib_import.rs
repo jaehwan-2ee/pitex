@@ -36,28 +36,57 @@ pub fn fetch(url: &str, accept: Option<&str>, timeout_secs: u64, version: &str) 
         arguments.extend(["-H", accept]);
     }
     arguments.push(url);
-    let body = crate::update::curl(&arguments, timeout_secs)
-        .map_err(|error| error.trim_start_matches("Download failed: ").to_string())?;
-    // curl before 8.4 (Ubuntu 22.04) ignores --max-filesize for a body of undeclared length.
+    crate::update::curl(&arguments, timeout_secs)
+        .map_err(|error| error.trim_start_matches("Download failed: ").to_string())
+        .and_then(capped)
+}
+
+/// `body` as text. curl before 8.4 (Ubuntu 22.04) ignores --max-filesize
+/// for a body of undeclared length, so the size is checked here too.
+fn capped(body: Vec<u8>) -> Result<String, String> {
     if body.len() > BibliographyImport::MAX_RESPONSE_BYTES {
         return Err("the response is too large".into());
     }
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
-/// trees). None without a TeX installation or a match.
+/// The user's own copy of `name` that TeX finds from `directory` (on
+/// BIBINPUTS or in TEXMFHOME). None without a TeX installation, a match or
+/// an answer within two seconds.
 pub fn kpsewhich(directory: &Path, name: &str) -> Option<PathBuf> {
+    use std::process::Stdio;
     let mut command = std::process::Command::new("kpsewhich");
-    command.arg(name).current_dir(directory).stdin(std::process::Stdio::null());
+    command.arg(name).current_dir(directory).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let output = command.output().ok()?;
-    let path = directory.join(String::from_utf8(output.stdout).ok()?.lines().next()?.trim());
-    path.is_file().then_some(path)
+    let mut child = command.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while child.try_wait().ok()?.is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let mut found = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut found).ok()?;
+    user_library(&directory.join(found.lines().next()?.trim()))
+}
+
+/// `path` with its symlinks resolved, so a write never replaces a link by a
+/// copy. None for a file of the TeX distribution: TeX Live ships
+/// `sample.bib`, `report.bib` and more, which are not the user's library.
+fn user_library(path: &Path) -> Option<PathBuf> {
+    let path = crate::model::standardize(path.to_path_buf());
+    let shipped = path.components().any(|part| {
+        let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+        part == "texmf-dist" || part.contains("miktex")
+    });
+    (path.is_file() && !shipped).then_some(path)
 }
 
 /// What asking Better BibTeX for a pick came back with.
@@ -171,18 +200,33 @@ mod tests {
     }
 
     #[test]
-    fn fetch_refuses_an_oversized_body_that_declares_no_length() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0u8; 1024]);
-            // The client may hang up once it has seen too much.
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
-            let _ = stream.write_all(&vec![b'a'; BibliographyImport::MAX_RESPONSE_BYTES + 1]);
-        });
-        assert!(fetch(&url, None, 5, "9.9.9").is_err());
-        server.join().unwrap();
+    fn a_body_over_the_cap_is_refused_whatever_curl_let_through() {
+        assert_eq!(capped(b"ready".to_vec()), Ok("ready".into()));
+        assert!(capped(vec![b'a'; BibliographyImport::MAX_RESPONSE_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn a_kpsewhich_hit_counts_only_outside_the_tex_distribution() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-kpsewhich-{}-{nanos}", std::process::id()));
+        let shipped = root.join("texlive/texmf-dist/bibtex/bib/gloss/sample.bib");
+        let own = root.join("home/texmf/bibtex/bib/library.bib");
+        for file in [&shipped, &own] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "@book{a, title = {A}}\n").unwrap();
+        }
+        let own = crate::model::standardize(own);
+        assert_eq!(user_library(&shipped), None);
+        assert_eq!(user_library(&own), Some(own.clone()));
+        assert_eq!(user_library(&root.join("home/texmf/bibtex/bib/absent.bib")), None);
+        // A write must reach the file a link points at, not replace the link.
+        #[cfg(unix)]
+        {
+            let link = root.join("home/texmf/bibtex/bib/link.bib");
+            std::os::unix::fs::symlink(&own, &link).unwrap();
+            assert_eq!(user_library(&link), Some(own));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// GTK binds to the first thread that initialises it, so the cases run

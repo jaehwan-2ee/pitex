@@ -3075,15 +3075,22 @@ final class WorkspaceModel: ObservableObject {
                 citeImported([key], note: nil, created: nil)
                 return
             }
+            let request = id.request()
+            let response: Result<String, Error>
             do {
-                let request = id.request()
-                let response = try await Self.fetchReferenceText(request.url, accept: request.accept, timeout: 20)
-                // Another import may have added this reference while the request ran.
+                response = .success(try await Self.fetchReferenceText(request.url, accept: request.accept, timeout: 20))
+            } catch {
+                response = .failure(error)
+            }
+            do {
+                // Another import may have added this reference while the
+                // request ran, whatever this request answered.
                 let bib = await bibliographyText(target.url)
                 if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
                     citeImported([key], note: nil, created: nil)
                     return
                 }
+                let response = try response.get()
                 let existing = citationKeys.union(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
                 guard let entry = BibliographyImport.importedEntry(response: response, for: id, existingKeys: existing) else {
                     throw URLError(.cannotParseResponse)
@@ -3183,17 +3190,16 @@ final class WorkspaceModel: ObservableObject {
             resolver.diskCache = diskCache
             if let active { resolver.activeText = active }
             resolver.bufferTexts = buffers
+            let linked = resolver.linkedBibliographyFiles(of: main)
             var declared = resolver.firstDeclaredBibliography(of: main)
             // A declared file the project lacks may be one TeX finds on
             // BIBINPUTS: a new file beside main would hide it from BibTeX.
             let directory = main.deletingLastPathComponent().standardizedFileURL
-            if let missing = declared, !FileManager.default.fileExists(atPath: missing.path),
+            if linked.isEmpty, let missing = declared, !FileManager.default.fileExists(atPath: missing.path),
                missing.path.hasPrefix(directory.path + "/") {
                 declared = TeXProjectResolver.kpsewhich(String(missing.path.dropFirst(directory.path.count + 1)), from: directory) ?? missing
             }
-            return BibliographyImport.importTarget(
-                main: main, linked: resolver.linkedBibliographyFiles(of: main), declared: declared
-            )
+            return BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
         }.value
     }
 

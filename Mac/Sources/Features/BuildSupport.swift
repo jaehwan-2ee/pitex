@@ -322,8 +322,7 @@ struct TeXProjectResolver {
             let path = (link.name as NSString).pathExtension.isEmpty ? link.name + "." + link.ext : link.name
             // TeX resolves nested \input paths from the main document's
             // working directory. subfiles can additionally use local paths.
-            // `relativeTo` keeps an absolute name (a Zotero export path) as it is.
-            let candidates = [URL(fileURLWithPath: path, relativeTo: base), URL(fileURLWithPath: path, relativeTo: fileDirectory)]
+            let candidates = [base.appendingPathComponent(path), fileDirectory.appendingPathComponent(path)]
             if let target = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) {
                 let target = canonical(target)
                 if seenTargets.insert(target).inserted { targets.append(target) }
@@ -403,13 +402,17 @@ struct TeXProjectResolver {
         dependencies(of: main).filter { $0.pathExtension.lowercased() == "bib" }.sorted { $0.path < $1.path }
     }
 
-    /// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
-    /// trees). nil without a TeX installation or a match.
+    /// The user's own copy of `name` that TeX finds from `directory` (on
+    /// BIBINPUTS or in TEXMFHOME), symlinks resolved so a write never
+    /// replaces a link by a copy. nil without a TeX installation, a match
+    /// or an answer within two seconds, and for a file of the TeX
+    /// distribution: TeX Live ships `sample.bib`, `report.bib` and more.
     static func kpsewhich(_ name: String, from directory: URL) -> URL? {
         let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
         guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
             .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
-        let process = Process()
+        // The timeout below ends it from another queue; Process allows that.
+        nonisolated(unsafe) let process = Process()
         process.executableURL = tool
         process.arguments = [name]
         process.currentDirectoryURL = directory
@@ -417,11 +420,13 @@ struct TeXProjectResolver {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { process.terminate() } }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first else { return nil }
-        let found = URL(fileURLWithPath: String(line), relativeTo: directory).standardizedFileURL
-        return FileManager.default.isReadableFile(atPath: found.path) ? found : nil
+        let found = URL(fileURLWithPath: String(line), relativeTo: directory).resolvingSymlinksInPath().standardizedFileURL
+        let shipped = found.pathComponents.contains { $0.lowercased() == "texmf-dist" || $0.lowercased().contains("miktex") }
+        return !shipped && FileManager.default.isReadableFile(atPath: found.path) ? found : nil
     }
 
     /// The first `\bibliography`/`\addbibresource` file `main` or its
