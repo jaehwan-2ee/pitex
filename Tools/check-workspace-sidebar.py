@@ -146,6 +146,67 @@ import SwiftUI
         require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Second undo must restore intro.tex")
         print("PASS rename + reference update + undo + redo")
 
+        // 3b. Renaming a file with unsaved edits carries the edits to the new name and never saves them.
+        func replaceEditorText(_ text: String) async {
+            let view = workspace.environment!.editor.textView
+            let all = NSRange(location: 0, length: view.string.utf16.count)
+            require(view.shouldChangeText(in: all, replacementString: text), "Editor refused the edit")
+            view.replaceCharacters(in: all, with: text)
+            view.didChangeText()
+            for _ in 0..<400 where workspace.documentSnapshot?.text != text {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            require(workspace.documentSnapshot?.text == text, "Editor did not publish the edit")
+        }
+        let methodsSaved = "\\section{Methods}\nDetails.\n"
+        let methodsDraft = "\\section{Methods}\nUnsaved draft.\n"
+        await workspace.activateDocument(projectDir.appendingPathComponent("chapters/methods.tex"))
+        await replaceEditorText(methodsDraft)
+        require(workspace.documentSnapshot?.saveState == .dirty, "The draft must make methods.tex dirty")
+        let renamedDirty = await workspace.renameWorkspaceItem(
+            at: "chapters/methods.tex", to: "approach.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedDirty, "Renaming the dirty methods.tex failed")
+        let approachOnDisk = try String(contentsOf: projectDir.appendingPathComponent("chapters/approach.tex"), encoding: .utf8)
+        require(approachOnDisk == methodsSaved, "Rename saved the unsaved draft to disk: \(approachOnDisk)")
+        require(workspace.activeDocumentURL?.lastPathComponent == "approach.tex", "Open tab must track the dirty rename")
+        require(workspace.documentSnapshot?.text == methodsDraft && workspace.documentSnapshot?.saveState == .dirty,
+                "Rename must keep the unsaved draft in the editor: \(String(describing: workspace.documentSnapshot?.saveState))")
+        // Back to the saved text and name for the later steps.
+        await replaceEditorText(methodsSaved)
+        require(workspace.documentSnapshot?.saveState == .clean, "Restoring the saved text must leave approach.tex clean")
+        let renamedBack = await workspace.renameWorkspaceItem(
+            at: "chapters/approach.tex", to: "methods.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedBack, "Renaming approach.tex back failed")
+        print("PASS rename of a dirty open file carries the draft and does not save it")
+
+        // 3c. Updating references edits a buffer with unsaved changes in memory only, as on Linux.
+        let mainURL = projectDir.appendingPathComponent("main.tex")
+        let mainSaved = try String(contentsOf: mainURL, encoding: .utf8)
+        await workspace.activateDocument(mainURL)
+        await replaceEditorText(mainSaved + "% unsaved note\n")
+        let renamedReferenced = await workspace.renameWorkspaceItem(
+            at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .update }
+        )
+        require(renamedReferenced, "Renaming intro.tex with a dirty main.tex failed")
+        let mainOnDisk = try String(contentsOf: mainURL, encoding: .utf8)
+        require(mainOnDisk == mainSaved, "A reference update saved the unsaved main.tex to disk: \(mainOnDisk)")
+        let mainBuffer = workspace.documentSnapshot?.text ?? ""
+        require(mainBuffer.contains("\\input{chapters/overview}") && mainBuffer.contains("% unsaved note")
+                    && workspace.documentSnapshot?.saveState == .dirty,
+                "The dirty main.tex must take the reference update in the editor and stay unsaved: \(mainBuffer)")
+        workspace.workspaceUndoManager.undo()
+        await workspace.waitForWorkspaceUndo()
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo must restore intro.tex")
+        await workspace.activateDocument(mainURL)
+        await replaceEditorText(mainSaved)
+        require(workspace.documentSnapshot?.saveState == .clean, "Restoring the saved text must leave main.tex clean")
+        print("PASS a reference update leaves a dirty buffer unsaved")
+
         // 4. Duplicate (multi-select) + Undo.
         let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
         require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
@@ -302,6 +363,43 @@ import SwiftUI
         host.cacheDisplay(in: host.bounds, to: bitmap)
         try bitmap.representation(using: .png, properties: [:])!
             .write(to: URL(fileURLWithPath: "/tmp/pitex-workspace-sidebar-proof.png"))
+
+        // 9b. A draft renamed to a name the editor cannot open is saved first, so no hidden session keeps it.
+        try "\\section{Notes}\n".write(to: projectDir.appendingPathComponent("notes.tex"), atomically: true, encoding: .utf8)
+        await workspace.rescanProjectNow()
+        await workspace.activateDocument(projectDir.appendingPathComponent("notes.tex"))
+        await replaceEditorText("\\section{Notes}\nDraft.\n")
+        let renamedOut = await workspace.renameWorkspaceItem(
+            at: "notes.tex", to: "notes.tex.bak", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedOut, "Renaming notes.tex to notes.tex.bak failed")
+        let backup = try String(contentsOf: projectDir.appendingPathComponent("notes.tex.bak"), encoding: .utf8)
+        require(backup == "\\section{Notes}\nDraft.\n", "A draft renamed to a non-source name must be saved: \(backup)")
+        require(!workspace.registeredSessions.contains { $0.path.rawValue.hasPrefix("notes.tex") },
+                "No hidden session may keep the renamed draft")
+        print("PASS dirty rename to a non-source name saves the draft instead of hiding it")
+
+        // 9c. The same for a name the sidebar does not list (hidden) and one no session can take (a backslash).
+        for unlisted in [".scratch.tex", "a\\b.tex"] {
+            try "\\section{Scratch}\n".write(to: projectDir.appendingPathComponent("scratch.tex"), atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            await workspace.activateDocument(projectDir.appendingPathComponent("scratch.tex"))
+            await replaceEditorText("\\section{Scratch}\nDraft.\n")
+            let renamedAway = await workspace.renameWorkspaceItem(
+                at: "scratch.tex", to: unlisted, isDirectory: false,
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(renamedAway, "Renaming scratch.tex to \(unlisted) failed")
+            let kept = try String(contentsOf: projectDir.appendingPathComponent(unlisted), encoding: .utf8)
+            require(kept == "\\section{Scratch}\nDraft.\n", "A draft renamed to \(unlisted) must be saved, not dropped or hidden: \(kept)")
+            require(!workspace.registeredSessions.contains { $0.path.rawValue.contains("scratch") },
+                    "No hidden session may keep the draft renamed to \(unlisted)")
+            guard case .ready = workspace.phase else { fatalError("Renaming to \(unlisted) left the workspace in \(workspace.phase)") }
+            try fm.removeItem(at: projectDir.appendingPathComponent(unlisted))
+            await workspace.rescanProjectNow()
+        }
+        print("PASS dirty rename to an unlisted name saves the draft instead of dropping or hiding it")
 
         // 10. Remote SSH unavailable guards + remote path copy.
         let fakeConn = SSHConnection(name: "lab", destination: "lab.example")

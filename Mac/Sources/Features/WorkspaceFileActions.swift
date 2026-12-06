@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import DocumentSessionCore
 import Foundation
+import ProjectCore
 import ProjectFeature
 import RemoteCore
 import TexDomain
@@ -903,32 +904,41 @@ extension WorkspaceModel {
     private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String, isDirectory: Bool) async -> OpenDocumentMigration? {
         guard let root = projectURL else { return nil }
         await environment?.editor.flushPendingChanges()
-        await waitForPendingWrites()
         let affected = affectedOpenDocuments(for: [oldPath], root: root)
-        let affectedRelPaths = Set(affected.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
-        if !affectedRelPaths.isEmpty {
-            if let problem = await persistDirtySessions(onlyPaths: affectedRelPaths) {
-                workspaceOperationNotice = problem
+        // A conflict is resolved first: a reopened session would drop it. A draft headed for a name
+        // the editor will not show (not a source file, hidden, pruned, or one it cannot address) is
+        // saved first, as every draft once was, so a save that fails refuses the move.
+        var saveFirst: Set<String> = []
+        for session in registeredSessions {
+            let snapshot = await session.snapshot()
+            let rel = snapshot.path.rawValue
+            guard rel == oldPath || (isDirectory && rel.hasPrefix(oldPath + "/")) else { continue }
+            if snapshot.saveState == .conflicted {
+                workspaceOperationNotice = "The file \(rel) has an unresolved external-change conflict. Resolve it before moving it."
                 return nil
             }
-            await waitForPendingWrites()
+            let newRel = newPath + String(rel.dropFirst(oldPath.count))
+            let shown = Self.isSourceFile(URL(fileURLWithPath: newRel))
+                && (try? NormalizedRelativePath(rawValue: newRel)) != nil
+                && !newRel.split(separator: "/").contains { $0.hasPrefix(".") || Self.prunedDirectoryNames.contains($0.lowercased()) }
+            if snapshot.saveState == .dirty, !shown { saveFirst.insert(rel) }
         }
+        if !saveFirst.isEmpty, let problem = await persistDirtySessions(onlyPaths: saveFirst) {
+            workspaceOperationNotice = problem
+            return nil
+        }
+        await waitForPendingWrites()
         let wasActive = activeDocumentURL.flatMap { active in
             affected.contains(where: { $0.standardizedFileURL == active.standardizedFileURL }) ? active : nil
         }
         if let active = wasActive, let editor = environment?.editor {
             editorViewStates[active.standardizedFileURL] = editor.viewState
         }
+        // The sessions stay registered through the move, so a quit, a close, the recovery timer and
+        // text typed during a slow (SSH) move still see every draft. restore moves them.
         for url in affected {
             stopWatcher(for: url)
             lastOwnWrite[url.standardizedFileURL] = nil
-            if let index = registeredSessions.firstIndex(where: { session in
-                guard let path = try? Self.relativePath(for: url, root: root) else { return false }
-                return session.path == path
-            }) {
-                let session = registeredSessions.remove(at: index)
-                _ = try? await registry.close(projectRoot: root, session: session)
-            }
         }
         let savedPinned: URL?
         if let pinned = pinnedBuildTarget?.standardizedFileURL,
@@ -977,11 +987,72 @@ extension WorkspaceModel {
                 pinnedBuildTarget = mappedPin.pathExtension.lowercased() == "tex" ? mappedPin : nil
             }
         }
+        // Each affected session moves to the new path now. A clean one closes and reopens from disk
+        // with its tab. A draft keeps its text and its disk baseline (the moved file kept its bytes)
+        // and moves unsaved with its tab. A draft the editor cannot show at the new path is saved
+        // there instead, as every draft once was: at once when no session can take the path (it is
+        // already open, or the editor cannot address the name), after the rescan when the sidebar
+        // does not list it.
+        await environment?.editor.flushPendingChanges()
+        var carried: [(url: URL, path: String)] = []
+        for oldURL in migration.affectedOldURLs {
+            guard let oldPath = try? Self.relativePath(for: oldURL, root: migration.root),
+                  let old = registeredSessions.first(where: { $0.path == oldPath }) else { continue }
+            guard moved else {
+                startWatcher(for: oldURL)
+                continue
+            }
+            let snapshot = await old.snapshot()
+            let url = mapURL(oldURL)
+            if snapshot.saveState != .clean {
+                if let path = try? Self.relativePath(for: url, root: migration.root),
+                   let documentID = try? StableDocumentID(rawValue: Self.documentID(for: path.rawValue)),
+                   let session = try? await registry.open(
+                       projectRoot: migration.root,
+                       file: ProjectFile(documentID: documentID, path: path),
+                       initialText: snapshot.text,
+                       diskBaselineHash: snapshot.diskBaselineHash
+                   ),
+                   await session.snapshot().text == snapshot.text {
+                    if !registeredSessions.contains(where: { $0 === session }) { registeredSessions.append(session) }
+                    startWatcher(for: url)
+                    carried.append((url, path.rawValue))
+                } else {
+                    await MirrorWrites.shared.enter()
+                    let written = FoundationAtomicDocumentStore().save(
+                        text: snapshot.text, to: url, expectedBaselineHash: snapshot.diskBaselineHash
+                    )
+                    MirrorWrites.shared.leave()
+                    guard case .saved = written else {
+                        // The draft stays in its session, so closing or quitting still asks about it.
+                        workspaceOperationNotice = "The unsaved changes in \(oldPath.rawValue) could not be saved to \(url.lastPathComponent)."
+                        continue
+                    }
+                }
+            }
+            registeredSessions.removeAll { $0 === old }
+            _ = try? await registry.close(projectRoot: migration.root, session: old)
+        }
+        // Before the rescan: a crash from here on must find each draft under its new path.
+        BufferRecovery.record()
         await rescanProjectNow()
-        if let oldActive = migration.wasActiveOldURL {
+        for (url, path) in carried where !(projectFiles.contains(url) && Self.isSourceFile(url)) {
+            if let problem = await persistDirtySessions(onlyPaths: [path]) {
+                workspaceOperationNotice = problem
+            } else {
+                await waitForPendingWrites()
+                await closeDocumentSilently(url, root: migration.root)
+            }
+        }
+        // A tab of a moving file that was opened during the move is rebound too.
+        let active = migration.wasActiveOldURL ?? activeDocumentURL.flatMap { active in
+            migration.affectedOldURLs.contains { $0.standardizedFileURL == active.standardizedFileURL } ? active : nil
+        }
+        if let oldActive = active {
             let target = mapURL(oldActive)
             activeDocumentURL = nil
-            if projectFiles.contains(target) && Self.isSourceFile(target) {
+            if projectFiles.contains(target), Self.isSourceFile(target),
+               (try? Self.relativePath(for: target, root: migration.root)) != nil {
                 await activateDocument(target)
             } else {
                 openDocuments.removeAll { $0.standardizedFileURL == target.standardizedFileURL }
@@ -1082,6 +1153,13 @@ extension WorkspaceModel {
         guard let root = projectURL, !updates.isEmpty else { return }
         var modifiedPaths: Set<String> = []
         var skippedConflicted: [String] = []
+        // A buffer with unsaved edits takes the update in memory only and stays unsaved, as on Linux.
+        await environment?.editor.flushPendingChanges()
+        var dirtyBefore: Set<String> = []
+        for session in registeredSessions {
+            let snapshot = await session.snapshot()
+            if snapshot.saveState != .clean { dirtyBefore.insert(snapshot.path.rawValue) }
+        }
 
         func currentPath(for originalRel: String) -> String {
             var rel = originalRel
@@ -1127,13 +1205,14 @@ extension WorkspaceModel {
 
         if !modifiedPaths.isEmpty {
             await environment?.editor.flushPendingChanges()
-            if let problem = await persistDirtySessions(onlyPaths: modifiedPaths) {
+            let saved = modifiedPaths.subtracting(dirtyBefore)
+            if let problem = await persistDirtySessions(onlyPaths: saved) {
                 workspaceOperationNotice = problem
             }
             await waitForPendingWrites()
-            if let remote {
+            if let remote, !saved.isEmpty {
                 do {
-                    try await remote.sync.uploadAddedFiles(Array(modifiedPaths).sorted(), overwritePaths: modifiedPaths)
+                    try await remote.sync.uploadAddedFiles(Array(saved).sorted(), overwritePaths: saved)
                 } catch {
                     workspaceOperationNotice = error.localizedDescription
                 }
