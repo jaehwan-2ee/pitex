@@ -37,6 +37,24 @@ enum EditorText {
         return LineCommentEdit(range: lineRange, replacement: transformed)
     }
 
+    /// What Tab types at a caret preceded by `lineBeforeCaret`: a tab, or
+    /// spaces up to the next multiple of `tabWidth` columns (a tab already
+    /// on the line counts to its stop), as GtkSourceView does.
+    static func tabInsertion(lineBeforeCaret: String, tabWidth: Int, insertsSpaces: Bool) -> String {
+        guard insertsSpaces else { return "\t" }
+        let width = max(tabWidth, 1)
+        let column = lineBeforeCaret.reduce(0) { column, character in
+            character == "\t" ? (column / width + 1) * width : column + 1
+        }
+        return String(repeating: " ", count: width - column % width)
+    }
+
+    /// What Return types: a newline plus the leading whitespace of the
+    /// caret's line up to the caret (auto-indent, as GtkSourceView does).
+    static func newlineInsertion(lineBeforeCaret: String) -> String {
+        "\n" + lineBeforeCaret.prefix { $0 == " " || $0 == "\t" }
+    }
+
     /// Indents (or outdents) every line touched by `selection` by one tab,
     /// or `tabWidth` spaces when `insertsSpaces`. Outdent removes one leading
     /// tab, else up to `tabWidth` leading spaces.
@@ -65,24 +83,6 @@ enum EditorText {
         let end = max(lineRange.location, NSMaxRange(clamped) + delta)
         return LineIndentEdit(range: lineRange, replacement: replacement,
                               selection: NSRange(location: start, length: end - start))
-    }
-
-    /// What Tab types at a caret preceded by `lineBeforeCaret`: a tab, or
-    /// spaces up to the next multiple of `tabWidth` columns (a tab already
-    /// on the line counts to its stop), as GtkSourceView does.
-    static func tabInsertion(lineBeforeCaret: String, tabWidth: Int, insertsSpaces: Bool) -> String {
-        guard insertsSpaces else { return "\t" }
-        let width = max(tabWidth, 1)
-        let column = lineBeforeCaret.reduce(0) { column, character in
-            character == "\t" ? (column / width + 1) * width : column + 1
-        }
-        return String(repeating: " ", count: width - column % width)
-    }
-
-    /// What Return types: a newline plus the leading whitespace of the
-    /// caret's line up to the caret (auto-indent, as GtkSourceView does).
-    static func newlineInsertion(lineBeforeCaret: String) -> String {
-        "\n" + lineBeforeCaret.prefix { $0 == " " || $0 == "\t" }
     }
 
     static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {

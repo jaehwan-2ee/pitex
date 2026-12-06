@@ -210,8 +210,8 @@ private final class SessionTextView: NSTextView {
         super.doCommand(by: selector)
     }
 
-    /// Tab indents every line of a multi-line selection; otherwise it types
-    /// a tab or spaces to the next tab stop.
+    /// Tab indents every line of a multi-line selection; otherwise it types a tab.
+    /// With `insertsSpaces` that is spaces to the next tab stop.
     override func insertTab(_ sender: Any?) {
         let text = string as NSString
         guard !hasMarkedText() else { return super.insertTab(sender) }

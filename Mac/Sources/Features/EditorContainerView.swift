@@ -25,9 +25,9 @@ struct EditorContainerView: NSViewRepresentable {
     var minimapVisible = true
     var foldingEnabled = true
     var tabWidth = 4
+    var insertsSpaces = true
     var wrapsLines = true
     var spellCheckEnabled = true
-    var insertsSpaces = true
     /// The workspace's ghost-text completion session — its overlay mounts
     /// here and its accept/dismiss keys are intercepted by the Coordinator.
     var completion: GhostCompletionCoordinator?
@@ -236,9 +236,9 @@ struct EditorContainerView: NSViewRepresentable {
         scrollSync?.scrollEditorToLine = { [weak adapter] line in
             adapter?.scrollToLine(line)
         }
+        adapter.setInsertsSpaces(insertsSpaces)
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
         adapter.setSpellChecking(spellCheckEnabled)
-        adapter.setInsertsSpaces(insertsSpaces)
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible
