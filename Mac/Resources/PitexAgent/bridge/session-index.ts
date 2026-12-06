@@ -5,6 +5,7 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { storedTodos, type TodoItem } from "./todos.ts";
 
@@ -68,8 +69,10 @@ export function saveIndex(sessionDir: string, index: SessionIndex): void {
 
 /** Longer than any real update: a lock this old, or dated in the future, was left by a killed bridge. */
 const STALE_LOCK_MS = 3_000;
-/** What an exclusive create reports while another bridge holds the lock or Windows is still deleting it. */
-const LOCK_BUSY = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
+/** What an exclusive create reports while Windows is still deleting the lock. A folder that cannot be written reports the same. */
+const LOCK_DENIED = new Set(["EPERM", "EACCES", "EBUSY"]);
+/** Tries (5 ms apart) before a denied create is taken for a folder that cannot be written. */
+const DENIED_TRIES = 40;
 
 /**
  * Load, change and save the index while holding `<index>.lock`, so two bridges on one project
@@ -77,20 +80,23 @@ const LOCK_BUSY = new Set(["EEXIST", "EPERM", "EACCES", "EBUSY"]);
  * The wait is bounded: past it the update runs unlocked, as it did before the lock, so a turn
  * never hangs. An index that does not parse is kept as `<index>.<time>.bad`, and one that cannot
  * be read right now is left alone and this update skipped, so neither is overwritten.
+ * A change that writes many files calls `stillWorking` between them, so its lock never looks stale.
  */
-function updateIndex(sessionDir: string, change: (index: SessionIndex) => boolean): void {
+function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWorking: () => void) => boolean): void {
   mkdirSync(sessionDir, { recursive: true });
   const target = indexPath(sessionDir);
   const lock = `${target}.lock`;
   const pause = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + 2 * STALE_LOCK_MS;
   let locked = false;
+  let denied = 0;
   while (!locked && Date.now() < deadline) {
     try {
       closeSync(openSync(lock, "wx"));
       locked = true;
     } catch (error) {
-      if (!LOCK_BUSY.has((error as NodeJS.ErrnoException).code ?? "")) break;
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (code !== "EEXIST" && (!LOCK_DENIED.has(code) || ++denied > DENIED_TRIES)) break;
       try {
         if (Math.abs(Date.now() - statSync(lock).mtimeMs) > STALE_LOCK_MS) rmSync(lock, { force: true });
       } catch {
@@ -109,7 +115,14 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex) => boolea
     const parsed = text === null ? null : parseIndex(text);
     if (text !== null && !parsed) renameSync(target, `${target}.${Date.now()}.bad`);
     const index = parsed ?? emptyIndex();
-    if (change(index)) saveIndex(sessionDir, index);
+    const stillWorking = () => {
+      try {
+        if (locked) utimesSync(lock, new Date(), new Date());
+      } catch {
+        // Taken over as stale: the update finishes unlocked, as before the lock.
+      }
+    };
+    if (change(index, stillWorking)) saveIndex(sessionDir, index);
   } finally {
     if (locked) {
       try {
@@ -134,15 +147,23 @@ export function rememberSession(
   todos?: TodoItem[] | null,
   resumeAt?: string | null
 ): void {
+  const key = sessionKey(sessionPath);
+  const record = {
+    threadId,
+    ...(model ? { model } : {}),
+    ...(mode && mode !== "default" ? { mode } : {}),
+    ...(todos && todos.length > 0 ? { todos } : {}),
+    ...(resumeAt ? { resumeAt } : {}),
+  };
+  // Adapters call this on every stream event: an unchanged record takes no lock and writes nothing.
+  const unchanged = (index: SessionIndex) => {
+    const { updatedAt: _, ...stored } = index.sessions[key] ?? { updatedAt: "" };
+    return isDeepStrictEqual(stored, record);
+  };
+  if (unchanged(loadIndex(sessionDir))) return;
   updateIndex(sessionDir, (index) => {
-    index.sessions[sessionKey(sessionPath)] = {
-      threadId,
-      ...(model ? { model } : {}),
-      ...(mode && mode !== "default" ? { mode } : {}),
-      ...(todos && todos.length > 0 ? { todos } : {}),
-      ...(resumeAt ? { resumeAt } : {}),
-      updatedAt: new Date().toISOString(),
-    };
+    if (unchanged(index)) return false;
+    index.sessions[key] = { ...record, updatedAt: new Date().toISOString() };
     return true;
   });
 }
@@ -237,7 +258,7 @@ function canonicalDir(path: string): string {
 export function importListedSessions(sessionDir: string, prefix: string, rows: unknown[], projectRoot: string): string[] {
   const root = canonicalDir(projectRoot);
   const written: string[] = [];
-  updateIndex(sessionDir, (index) => {
+  updateIndex(sessionDir, (index, stillWorking) => {
     const pathById = new Map(Object.entries(index.sessions).map(([path, record]) => [record.threadId, path]));
     let changed = false;
     for (const raw of rows) {
@@ -262,6 +283,7 @@ export function importListedSessions(sessionDir: string, prefix: string, rows: u
       writeSessionPrelude(path, title || "Untitled conversation", projectRoot);
       if (Number.isFinite(updated)) utimesSync(path, new Date(updated), new Date(updated));
       written.push(path);
+      stillWorking();
     }
     return changed;
   });
