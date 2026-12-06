@@ -26,6 +26,7 @@
 "build.failed" = "Error de compilación";
 "build.log" = "Registro de compilación";
 "build.log_empty" = "Aún no hay salida de compilación.";
+"build.log_filter" = "Filtrar registro";
 "build.target" = "Objetivo de compilación";
 
 "preview.title" = "Vista previa de PDF";
@@ -214,6 +215,7 @@
 "issues.filter.all" = "Todos";
 "issues.filter.errors" = "Errores";
 "issues.filter.warnings" = "Advertencias";
+"issues.filter.bad_boxes" = "Cajas defectuosas";
 "console.no_issues" = "Sin problemas";
 "console.no_issues_detail" = "La última compilación no informó de errores ni advertencias.";
 "command.next_issue" = "Siguiente problema";

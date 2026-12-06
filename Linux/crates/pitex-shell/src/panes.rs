@@ -182,11 +182,12 @@ fn build_terminal_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
 fn build_issues_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget {
     let lang = state.borrow().language;
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    // Severity filter chips: All | Errors | Warnings.
+    // Severity filter chips: All | Errors | Warnings | Bad Boxes.
     let filter_items = [
         tr(lang, "issues.filter.all"),
         tr(lang, "issues.filter.errors"),
         tr(lang, "issues.filter.warnings"),
+        tr(lang, "issues.filter.bad_boxes"),
     ];
     let filter_strs: Vec<&str> = filter_items.iter().map(String::as_str).collect();
     let filter = gtk4::DropDown::from_strings(&filter_strs);
@@ -927,6 +928,20 @@ fn attach_commit_menu(row: &gtk4::ListBoxRow, commit: &GitCommit, lang: &'static
 }
 
 fn build_log_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget {
+    let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let filter = gtk4::SearchEntry::new();
+    filter.set_placeholder_text(Some(&tr(state.borrow().language, "build.log_filter")));
+    filter.set_halign(gtk4::Align::End);
+    filter.set_margin_top(6);
+    filter.set_margin_bottom(6);
+    filter.set_margin_end(8);
+    a11y(&filter, "pitex.buildLog.filter", "build.log_filter");
+    {
+        let state = state.clone();
+        filter.connect_search_changed(move |_| with_state_mut(&state, |s| s.refresh_build_ui()));
+    }
+    ui.build_log_filter.replace(Some(filter.clone()));
+    root.append(&filter);
     let scroll = gtk4::ScrolledWindow::new();
     scroll.set_vexpand(true);
     let view = gtk4::TextView::new();
@@ -938,7 +953,8 @@ fn build_log_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     scroll.set_child(Some(&view));
     ui.build_log_view.replace(Some(view.clone()));
     view.buffer().set_text(&tr(state.borrow().language, "build.log_empty"));
-    scroll.upcast()
+    root.append(&scroll);
+    root.upcast()
 }
 
 // ─── Assistant pane ─────────────────────────────────────────────────────────

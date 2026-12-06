@@ -6949,6 +6949,17 @@ mod open_bounds {
     }
 }
 
+/// The Build Log's filter field: the lines of `log` holding `query`,
+/// ignoring case, or the whole log for an empty query. Port of
+/// `BuildLogParser.lines(of:matching:)`.
+pub fn filter_build_log(log: &str, query: &str) -> String {
+    if query.is_empty() {
+        return log.to_string();
+    }
+    let query = query.to_lowercase();
+    log.split('\n').filter(|line| line.to_lowercase().contains(&query)).collect::<Vec<_>>().join("\n")
+}
+
 const MAX_BUILD_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 fn append_build_log(log: &mut String, text: &str) {
@@ -6990,6 +7001,16 @@ mod build_log_cap {
         append_build_log_capped(&mut log, "more", 12);
         assert_eq!(log, stopped);
         assert!(log.is_char_boundary(log.len()));
+    }
+
+    /// GAP-15: the Build Log filter keeps the matching lines, ignoring case.
+    #[test]
+    fn the_build_log_filter_keeps_matching_lines_ignoring_case() {
+        let log = "This is pdfTeX\n! Undefined control sequence.\nl.4 First \\undefinedone\nOverfull \\hbox (1pt too wide)\n";
+        assert_eq!(super::filter_build_log(log, ""), log);
+        assert_eq!(super::filter_build_log(log, "undefined"), "! Undefined control sequence.\nl.4 First \\undefinedone");
+        assert_eq!(super::filter_build_log(log, "HBOX"), "Overfull \\hbox (1pt too wide)");
+        assert_eq!(super::filter_build_log(log, "absent"), "");
     }
 
     #[test]

@@ -26,6 +26,7 @@
 "build.failed" = "ビルドに失敗しました";
 "build.log" = "ビルドログ";
 "build.log_empty" = "ビルド出力はまだありません。";
+"build.log_filter" = "ログを絞り込む";
 "build.target" = "ビルド対象";
 
 "preview.title" = "PDFプレビュー";
@@ -194,6 +195,7 @@
 "issues.filter.all" = "すべて";
 "issues.filter.errors" = "エラー";
 "issues.filter.warnings" = "警告";
+"issues.filter.bad_boxes" = "不良ボックス";
 "console.terminal" = "ターミナル";
 "console.no_issues" = "問題なし";
 "console.no_issues_detail" = "前回のビルドでエラーや警告はありませんでした。";

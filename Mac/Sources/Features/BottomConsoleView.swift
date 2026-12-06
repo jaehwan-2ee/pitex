@@ -14,18 +14,21 @@ extension ConsoleSection {
     }
 }
 
-/// Severity filter for the Issues tab, mirroring the reference editor's
-/// All (n) | Errors (n) | Warnings (n) chips.
+/// Severity filter for the Issues tab: All (n) | Errors (n) | Warnings (n)
+/// | Bad Boxes (n). Overfull/Underfull boxes have their own chip so a long
+/// paper's dozens of them do not bury the warnings about mistakes.
 private enum IssueFilter: String, CaseIterable {
     case all
     case errors
     case warnings
+    case badBoxes
 
     var titleKey: LocalizedStringKey {
         switch self {
         case .all: "issues.filter.all"
         case .errors: "issues.filter.errors"
         case .warnings: "issues.filter.warnings"
+        case .badBoxes: "issues.filter.bad_boxes"
         }
     }
 
@@ -33,7 +36,8 @@ private enum IssueFilter: String, CaseIterable {
         switch self {
         case .all: true
         case .errors: issue.severity == .error
-        case .warnings: issue.severity == .warning
+        case .warnings: issue.severity == .warning && !issue.isBadBox
+        case .badBoxes: issue.isBadBox
         }
     }
 
@@ -52,6 +56,7 @@ struct BottomConsoleView: View {
     // representable's updateNSView applies them to the live terminal.
     @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var issueFilter: IssueFilter = .all
+    @State private var logFilter = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -246,6 +251,11 @@ struct BottomConsoleView: View {
                     .controlSize(.small)
                     .accessibilityIdentifier("pitex.build.cancel")
                 Spacer()
+                TextField("build.log_filter", text: $logFilter)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .frame(maxWidth: 220)
+                    .accessibilityIdentifier("pitex.buildLog.filter")
             }
             .accessibilityIdentifier("pitex.buildStatus")
             Group {
@@ -278,7 +288,7 @@ struct BottomConsoleView: View {
 
     private func logText(_ log: String) -> some View {
         ScrollView {
-            Text(verbatim: log)
+            Text(verbatim: BuildLogParser.lines(of: log, matching: logFilter))
                 .font(.system(.caption, design: .monospaced))
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)

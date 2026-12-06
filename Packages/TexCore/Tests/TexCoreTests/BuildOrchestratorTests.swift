@@ -357,6 +357,24 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(arguments[2], [".pitex-live/manuscript/main/main"])
     }
 
+    /// GAP-15: Overfull and Underfull boxes get their own Issues filter
+    /// chip, and the Build Log filter keeps the matching lines.
+    func testBadBoxesAndTheBuildLogFilter() {
+        func issue(_ message: String) -> BuildIssueRecord {
+            BuildIssueRecord(sequence: 0, severity: .warning, message: message)
+        }
+        XCTAssertTrue(issue("Overfull \\hbox (12.3pt too wide) in paragraph at lines 3--4").isBadBox)
+        XCTAssertTrue(issue("Underfull \\vbox (badness 10000) has occurred while \\output is active").isBadBox)
+        XCTAssertFalse(issue("Package natbib Warning: Citation `foo' undefined").isBadBox)
+        XCTAssertFalse(issue("LaTeX Warning: Reference `sec:x' on page 1 undefined").isBadBox)
+
+        let log = "This is pdfTeX\n! Undefined control sequence.\nl.4 First \\undefinedone\nOverfull \\hbox (1pt too wide)\n"
+        XCTAssertEqual(BuildLogParser.lines(of: log, matching: ""), log)
+        XCTAssertEqual(BuildLogParser.lines(of: log, matching: "undefined"), "! Undefined control sequence.\nl.4 First \\undefinedone")
+        XCTAssertEqual(BuildLogParser.lines(of: log, matching: "HBOX"), "Overfull \\hbox (1pt too wide)")
+        XCTAssertEqual(BuildLogParser.lines(of: log, matching: "absent"), "")
+    }
+
     func testUnsetBuildDirectoryKeepsExistingArguments() async throws {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [

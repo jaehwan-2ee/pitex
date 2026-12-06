@@ -1275,3 +1275,20 @@ fn a_failed_build_leaves_a_pdf_over_the_cap_on_disk() {
         MAX_BUILD_PDF_BYTES + 1
     );
 }
+
+/// GAP-15: Overfull and Underfull boxes get their own Issues filter chip.
+#[test]
+fn bad_boxes_are_told_apart_from_other_warnings() {
+    let issue = |message: &str| BuildIssueRecord {
+        sequence: 0,
+        severity: BuildIssueSeverity::Warning,
+        message: message.into(),
+        file: None,
+        line: None,
+        column: None,
+    };
+    assert!(issue("Overfull \\hbox (12.3pt too wide) in paragraph at lines 3--4").is_bad_box());
+    assert!(issue("Underfull \\vbox (badness 10000) has occurred while \\output is active").is_bad_box());
+    assert!(!issue("Package natbib Warning: Citation `foo' undefined").is_bad_box());
+    assert!(!issue("LaTeX Warning: Reference `sec:x' on page 1 undefined").is_bad_box());
+}

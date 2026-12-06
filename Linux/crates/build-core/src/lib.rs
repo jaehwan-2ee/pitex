@@ -524,6 +524,16 @@ impl BuildIssueRecord {
         self.file.is_some() && self.line.is_some()
     }
 
+    /// An Overfull or Underfull box: a layout warning the Issues tab files
+    /// apart from warnings about mistakes. Port of
+    /// `BuildIssueRecord.isBadBox`.
+    pub fn is_bad_box(&self) -> bool {
+        let lower = self.message.to_lowercase();
+        ["overfull \\hbox", "underfull \\hbox", "overfull \\vbox", "underfull \\vbox"]
+            .iter()
+            .any(|kind| lower.contains(kind))
+    }
+
     pub fn issue(&self) -> Result<BuildIssue, BuildCoreError> {
         BuildIssue::new(
             self.severity,
