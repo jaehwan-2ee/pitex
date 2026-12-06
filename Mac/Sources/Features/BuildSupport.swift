@@ -479,7 +479,10 @@ struct TeXProjectResolver {
         return mains.first { $0.lastPathComponent.lowercased() == "main.tex" }
             ?? mains.first
             ?? files.first { $0.pathExtension.lowercased() == "tex" }
-            ?? files.first { WorkspaceModel.isSourceFile($0) }
+            // A lone `.gitignore` does not make a folder a document.
+            ?? files.first {
+                WorkspaceModel.isSourceFile($0) && !WorkspaceModel.projectConfigFileNames.contains($0.lastPathComponent)
+            }
     }
 
     /// Opening a chapter directly still opens its owning project. Parent

@@ -1487,7 +1487,16 @@ impl TeXProjectResolver {
             // before, then .bib — now that figures share the project list
             // and can never open in the editor.
             .or_else(|| files.iter().find(|f| WorkspaceModel::is_tex(f)).cloned())
-            .or_else(|| files.iter().find(|f| WorkspaceModel::is_source_file(f)).cloned())
+            .or_else(|| {
+                // A lone `.gitignore` does not make a folder a document.
+                files
+                    .iter()
+                    .find(|f| {
+                        WorkspaceModel::is_source_file(f)
+                            && !f.file_name().is_some_and(is_project_config_name)
+                    })
+                    .cloned()
+            })
     }
 
     /// Opening a chapter directly still opens its owning project. Parent
@@ -3851,17 +3860,11 @@ impl WorkspaceModel {
         active_is_tex || self.todo_append_target().is_some()
     }
 
-    /// `isSourceFile` — .tex/.bib/.md/.markdown activate in the editor;
-    /// every other discovered extension is a figure that opens externally.
+    /// `isSourceFile` — TeX, BibTeX, Markdown, package/class/style/TikZ,
+    /// text and config files activate in the editor; every other discovered
+    /// file is a figure that opens externally.
     pub fn is_source_file(url: &Path) -> bool {
-        url.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| {
-                e.eq_ignore_ascii_case("tex")
-                    || e.eq_ignore_ascii_case("bib")
-                    || Self::is_markdown(url)
-            })
-            .unwrap_or(false)
+        classify_project_file(url) == Some(true)
     }
 
     /// `.md`/`.markdown` — the one Markdown predicate every feature branch
@@ -6286,7 +6289,7 @@ impl WorkspaceModel {
     // ── Static helpers (verbatim port) ──
 
     /// `discoverTexFiles` — recursive enumeration of sources (.tex/.bib/.md)
-    /// and figure files, hidden files skipped,
+    /// and figure files, hidden files skipped except config files,
     /// path-sorted. The resolver-chosen root is scanned so nested source
     /// trees appear alongside the opened file.
     ///
@@ -6342,7 +6345,8 @@ impl WorkspaceModel {
                     break;
                 }
                 let name = entry.file_name();
-                if name.as_encoded_bytes().first() == Some(&b'.') {
+                let hidden = name.as_encoded_bytes().first() == Some(&b'.');
+                if hidden && !is_project_config_name(&name) {
                     continue;
                 }
                 let Ok(kind) = entry.file_type() else { continue };
@@ -6368,7 +6372,7 @@ impl WorkspaceModel {
                 if kind.is_dir() {
                     // `d_type` can be missing. Never follow a link that a
                     // stat then reported as a directory.
-                    if path.is_symlink() || pruned_directory(&name) {
+                    if hidden || path.is_symlink() || pruned_directory(&name) {
                         continue;
                     }
                     let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
@@ -6521,14 +6525,35 @@ fn pruned_directory(name: &std::ffi::OsStr) -> bool {
         || name.eq_ignore_ascii_case(".venv")
 }
 
-/// `Some(true)` for a source, `Some(false)` for a figure, `None` otherwise.
-fn classify_extension(path: &Path) -> Option<bool> {
+/// Extensionless or dot-named build and editor config files. The tree lists
+/// them and the editor opens them; other dot entries stay hidden. macOS keeps
+/// the same list in `WorkspaceModel.projectConfigFileNames`.
+const PROJECT_CONFIG_FILE_NAMES: &[&str] =
+    &[".latexmkrc", "latexmkrc", ".gitignore", ".chktexrc", ".bibtoolrsc"];
+
+fn is_project_config_name(name: &std::ffi::OsStr) -> bool {
+    PROJECT_CONFIG_FILE_NAMES.iter().any(|n| name == *n)
+}
+
+/// `Some(true)` for a source, `Some(false)` for a figure or other file that
+/// opens externally, `None` for files the project tree leaves out. Mirrors
+/// macOS `projectFileExtensions` and `isSourceFile`.
+fn classify_project_file(path: &Path) -> Option<bool> {
+    if path.file_name().is_some_and(is_project_config_name) {
+        return Some(true);
+    }
     let ext = path.extension()?;
     const EXTS: &[(&str, bool)] = &[
         ("tex", true),
         ("bib", true),
         ("md", true),
         ("markdown", true),
+        ("sty", true),
+        ("cls", true),
+        ("bst", true),
+        ("tikz", true),
+        ("txt", true),
+        ("csv", false),
         ("png", false),
         ("jpg", false),
         ("jpeg", false),
@@ -6555,7 +6580,7 @@ fn consider_project_file(
     figures: &mut usize,
     limited: &mut bool,
 ) {
-    let Some(source) = classify_extension(&path) else { return };
+    let Some(source) = classify_project_file(&path) else { return };
     if source {
         if *sources >= MAX_LISTED_SOURCES {
             *limited = true;
@@ -6947,6 +6972,7 @@ mod open_bounds {
             .unwrap_err();
         assert!(matches!(err, WorkspaceOpenError::FolderTooLarge));
     }
+
     #[test]
     fn the_tree_lists_package_and_config_files_and_the_editor_opens_them() {
         let root = scratch("config-files");
