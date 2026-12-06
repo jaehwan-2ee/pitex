@@ -1624,6 +1624,8 @@ pub struct WorkspaceModel {
     pub remote: Option<crate::remote::RemoteWorkspace>,
     remote_saved_edit_revision: Option<u64>,
     remote_saved_build_source: Option<PathBuf>,
+    /// SSH mirror paths written by disk-only edits and not yet uploaded.
+    pending_disk_uploads: HashSet<PathBuf>,
     /// `buildCancelRequested` — Cancel pressed while a remote build was
     /// still in its upload/prep phase (nothing to cancel yet). Shared
     /// with the build thread so the flag lands mid-upload.
@@ -1839,6 +1841,7 @@ impl WorkspaceModel {
             remote: None,
             remote_saved_edit_revision: None,
             remote_saved_build_source: None,
+            pending_disk_uploads: HashSet::new(),
             build_cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             synctex_runner: Arc::new(SyncTeXRunner::new()),
             registered_sessions: Vec::new(),
@@ -2528,9 +2531,10 @@ impl WorkspaceModel {
             })
     }
 
-    /// The sole source-upload entry point: an explicit Save, Save All,
-    /// manual Build, or the forced Save before close. Internal persistence
-    /// and background activity never call this method.
+    /// The source-upload entry point for an explicit Save, Save All, manual
+    /// Build, or the forced Save before close. Internal persistence and
+    /// background activity never call this method; disk-only edits upload
+    /// through `push_remote`.
     pub fn save_remote_sources(&mut self) -> Result<(), String> {
         if self.remote.is_none() {
             return Ok(());
@@ -2605,6 +2609,34 @@ impl WorkspaceModel {
                 });
             });
         }
+    }
+
+    /// Uploads, on a worker thread, the files disk-only edits wrote (Replace
+    /// all, TODO edits, reference updates): nothing marks them unsaved, so no
+    /// Save would. Other pending mirror changes stay local, and a running
+    /// build finishes reading its sources first (the build's end calls this
+    /// again).
+    pub fn push_remote(&mut self) {
+        if self.pending_disk_uploads.is_empty() || self.is_building() {
+            return;
+        }
+        let written = std::mem::take(&mut self.pending_disk_uploads);
+        let Some(root) = self.project_url.clone() else { return };
+        // Absolute paths: anything left from an earlier project drops out here.
+        let paths: Vec<String> = written
+            .iter()
+            .filter_map(|url| Self::relative_path(url, &root).ok())
+            .map(|relative| relative.raw_value().to_string())
+            .collect();
+        let Some(sink) = self.sink() else { return };
+        let Some(remote) = self.remote.as_mut() else { return };
+        remote.status = crate::remote::RemoteStatus::Syncing;
+        let sync = remote.sync.clone();
+        let root = sync.mirror.directory.clone();
+        std::thread::spawn(move || {
+            let result = sync.push_paths(&paths).map(|report| report.conflicts).map_err(|e| e.to_string());
+            let _ = sink.send(WorkspaceMessage::RemotePushFinished { root, result });
+        });
     }
 
     /// Window came forward: pull when the last pull is over a minute old
@@ -3674,6 +3706,9 @@ impl WorkspaceModel {
         if !matches!(outcome, DocumentSaveOutcome::Saved(_)) {
             return DiskTransform::NotWritten;
         }
+        if self.remote.is_some() {
+            self.pending_disk_uploads.insert(url.to_path_buf());
+        }
         self.process_disk_change(url, true);
         DiskTransform::Saved
     }
@@ -3683,6 +3718,7 @@ impl WorkspaceModel {
             let (range, replacement) = Self::todo_transform_for(disk, item, &edit)?;
             Some(format!("{}{}{}", &disk[..range.start], replacement, &disk[range.end..]))
         });
+        self.push_remote();
     }
 
     fn is_active_document(&self, url: &Path) -> bool {
@@ -3791,6 +3827,7 @@ impl WorkspaceModel {
                 DiskTransform::NotWritten => {}
             }
         }
+        self.push_remote();
         Ok(done)
     }
 
@@ -3914,6 +3951,7 @@ impl WorkspaceModel {
             new_text.push_str("% TODO: \n");
             Some(new_text)
         });
+        self.push_remote();
     }
 
     /// Rebuild the `\label` set and vocabulary the completion provider

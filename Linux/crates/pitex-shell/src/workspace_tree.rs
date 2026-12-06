@@ -1568,9 +1568,7 @@ impl AppState {
                 applied_refs += update.replacements;
             }
         }
-        if let Some(remote) = &self.model.remote {
-            let _ = remote.sync.push();
-        }
+        self.model.push_remote();
         self.model.refresh_build_target();
         self.model.refresh_structure();
         self.refresh_after_document_change();
