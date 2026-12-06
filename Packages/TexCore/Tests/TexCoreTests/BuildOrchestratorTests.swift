@@ -562,6 +562,29 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
     }
 
+    /// A backup still next to the output is a restore that never finished:
+    /// the next build finishes it before it backs anything up.
+    func testABuildFinishesARestoreThatNeverFinished() async throws {
+        let fixture = try Fixture()
+        try Data("partial".utf8).write(to: fixture.outputURL)
+        let backup = fixture.outputURL.deletingLastPathComponent().appendingPathComponent(
+            ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)"
+        )
+        try writeOversizedPDF(at: backup, head: Data("ORIGINAL".utf8))
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .failure(exitCode: 1, chunks: [], partialPDF: Data("replaced".utf8))
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "unfinished")))
+
+        let restored = try FileHandle(forReadingFrom: fixture.outputURL)
+        defer { try? restored.close() }
+        XCTAssertEqual(try restored.read(upToCount: 8), Data("ORIGINAL".utf8))
+        XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
+    }
+
     func testTheBuildLogStopsAtTheCapAndDropsTheRest() {
         var log = ""
         BuildLogCap.append("hello", to: &log, limit: 32)
@@ -586,6 +609,19 @@ final class BuildOrchestratorTests: XCTestCase {
         BuildLogCap.append("y", to: &log, limit: limit)
         BuildLogCap.append(String(repeating: "z", count: 40), to: &log, limit: limit)
         XCTAssertEqual(log, "hello한" + mark)
+    }
+
+    /// A "\r" kept just before the mark joins its "\n" into one Character;
+    /// the log is full all the same.
+    func testATruncatedBuildLogEndingInACarriageReturnNeverGrowsAgain() {
+        let mark = "\n[build log truncated]\n"
+        let limit = 5 + mark.utf8.count + 5
+        var log = "hello"
+        BuildLogCap.append("ab\r" + String(repeating: "한", count: 20), to: &log, limit: limit)
+        XCTAssertEqual(Array(log.utf8), Array(("helloab\r" + mark).utf8))
+        BuildLogCap.append("y", to: &log, limit: limit)
+        BuildLogCap.append(String(repeating: "z", count: 40), to: &log, limit: limit)
+        XCTAssertEqual(Array(log.utf8), Array(("helloab\r" + mark).utf8))
     }
 }
 

@@ -1234,6 +1234,44 @@ fn a_failed_build_restores_a_pdf_over_the_cap() {
     assert!(restore_files(&fixture.output_url).is_empty());
 }
 
+/// A backup still next to the output is a restore that never finished: the
+/// next build finishes it before it backs anything up.
+#[test]
+fn a_build_finishes_a_restore_that_never_finished() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"partial").unwrap();
+    let mut name = std::ffi::OsString::from(".");
+    name.push(fixture.output_url.file_name().unwrap());
+    name.push(format!(".pitex-restore-{}", std::process::id()));
+    let mut file = std::fs::File::create(fixture.output_url.with_file_name(name)).unwrap();
+    std::io::Write::write_all(&mut file, b"ORIGINAL").unwrap();
+    file.set_len(MAX_BUILD_PDF_BYTES + 1).unwrap();
+    drop(file);
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
+        exit_code: 1,
+        chunks: vec![],
+        partial_pdf: Some(b"replaced".to_vec()),
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+            }]),
+        )
+        .unwrap();
+    assert!(orchestrator
+        .build(BuildID::new("unfinished").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    let mut restored = std::fs::File::open(&fixture.output_url).unwrap();
+    let mut head = [0u8; 8];
+    std::io::Read::read_exact(&mut restored, &mut head).unwrap();
+    assert_eq!(&head, b"ORIGINAL");
+    assert_eq!(restored.metadata().unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+    assert!(restore_files(&fixture.output_url).is_empty());
+}
+
 fn restore_files(output: &std::path::Path) -> Vec<std::path::PathBuf> {
     let parent = output.parent().unwrap();
     std::fs::read_dir(parent)
