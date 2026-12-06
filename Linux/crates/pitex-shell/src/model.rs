@@ -6975,6 +6975,33 @@ fn append_build_log_capped(log: &mut String, text: &str, limit: usize) {
 }
 
 #[cfg(test)]
+mod recents {
+    use super::*;
+
+    #[test]
+    fn windows_opening_files_share_one_recent_list_newest_first() {
+        let dir = std::env::temp_dir().join(format!("pitex-recents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = || SettingsStore::new(crate::settings::Preferences::load(dir.join("preferences.json")).0);
+        let (mut first_store, mut second_store) = (store(), store());
+        let (mut first, mut second) = (WorkspaceModel::new(), WorkspaceModel::new());
+        for i in 0..10 {
+            first.record_recent(&mut first_store, Path::new(&format!("/p/old{i}.tex")));
+        }
+        second.load_recents(&second_store);
+        second.record_recent(&mut second_store, Path::new("/p/b.tex"));
+        first.record_recent(&mut first_store, Path::new("/p/a.tex"));
+        let mut third = WorkspaceModel::new();
+        third.load_recents(&store());
+        let names: Vec<String> = third.recent_documents.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(names.len(), 10, "{names:?}");
+        assert_eq!(names[..3], ["/p/a.tex", "/p/b.tex", "/p/old9.tex"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod build_log_cap {
     use super::append_build_log_capped;
 

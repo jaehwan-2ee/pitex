@@ -28,7 +28,7 @@ impl Preferences {
         Self::load(dir.join("preferences.json"))
     }
 
-    fn load(path: PathBuf) -> (Self, Option<PathBuf>) {
+    pub(crate) fn load(path: PathBuf) -> (Self, Option<PathBuf>) {
         let (values, kept) = match read_values(&path) {
             Ok(values) => (values, None),
             Err(kept) => (BTreeMap::new(), kept),
@@ -1264,16 +1264,61 @@ mod tests {
         std::fs::write(&path, b"{\"pitex.pref.editor.spellCheck\": fal").unwrap();
         let mut prefs = Preferences { values: BTreeMap::new(), path: path.clone() };
         prefs.set("ai.defaultModel", "model-b");
-        let bad = path.with_extension("json.bad");
-        assert_eq!(std::fs::read(&bad).unwrap(), b"{\"pitex.pref.editor.spellCheck\": fal");
+        let kept_files = || {
+            let mut kept: Vec<Vec<u8>> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".bad"))
+                .map(|entry| std::fs::read(entry.path()).unwrap())
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept_files(), [b"{\"pitex.pref.editor.spellCheck\": fal".to_vec()]);
         assert_eq!(stored(&path)["ai.defaultModel"], serde_json::json!("model-b"));
 
+        // A second unreadable file never replaces the first kept copy.
+        std::thread::sleep(std::time::Duration::from_millis(2));
         std::fs::write(&path, b"not json").unwrap();
         let (loaded, kept) = Preferences::load(path.clone());
         assert!(loaded.values.is_empty());
-        assert_eq!(kept, Some(bad.clone()));
-        assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
+        assert_eq!(std::fs::read(kept.unwrap()).unwrap(), b"not json");
+        assert_eq!(kept_files().len(), 2);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_settings_blob_this_version_cannot_read_is_replaced_by_the_next_change() {
+        let path = temp_preferences_path("undecodable");
+        // The macOS app's field names: a backup imported from it does not decode here.
+        std::fs::write(&path, br#"{"dev.pitex.settings": {"editor": {"fontSize": 14, "tabWidth": 2}}}"#).unwrap();
+        let mut store = SettingsStore::new(Preferences::load(path.clone()).0);
+        let mut next = store.settings.clone();
+        next.editor.tab_width = 8;
+        store.update_settings(next);
+        let reread = SettingsStore::new(Preferences::load(path.clone()).0);
+        assert_eq!(reread.settings.editor.tab_width, 8);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_could_not_be_saved_is_written_with_the_next_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_preferences_path("unsaved");
+        let dir = path.parent().unwrap();
+        let mut prefs = Preferences::load(path.clone()).0;
+        prefs.set("ai.defaultModel", "model-a");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root = std::fs::write(dir.join("probe"), b"").is_ok();
+        prefs.set("pitex.pref.editor.spellCheck", false);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prefs.set("appearance.theme", "dark");
+        if !root {
+            assert_eq!(stored(&path)["pitex.pref.editor.spellCheck"], serde_json::json!(false));
+        }
+        assert_eq!(stored(&path).len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `NSColor.hexString` — opaque colors serialize as #RRGGBB, translucent
@@ -1319,10 +1364,7 @@ mod tests {
     /// An explicit stored value always wins.
     #[test]
     fn default_palette_follows_effective_mode() {
-        let prefs = Preferences {
-            values: BTreeMap::new(),
-            path: std::env::temp_dir().join("pitex-test-palette-defaults.json"),
-        };
+        let prefs = Preferences::load(temp_preferences_path("palette-defaults")).0;
         let mut a = AppearanceSettings::new(&prefs);
         assert_eq!(a.theme, Theme::System);
         // System starts resolved-dark until apply_theme observes the OS.
