@@ -846,6 +846,10 @@ impl AtomicDocumentStore {
             .unwrap_or_default();
         let temp_name = format!(".{file_name}.texspark-{}.tmp", uuid_v4());
         let temporary_url = parent.join(&temp_name);
+        // The rename below needs only the folder's write permission; never replace a file the user cannot write.
+        if url.exists() && !is_writable(url) {
+            return DocumentSaveOutcome::PermissionFailure { path: shown.to_string_lossy().into_owned() };
+        }
 
         let result = (|| -> Result<DocumentSaveOutcome, StoreError> {
             // O_EXCL create of the temporary file — write(withoutOverwriting).
@@ -937,6 +941,20 @@ fn adopt_permissions(temporary: &std::fs::File, destination: &Path) -> Result<()
         Ok(metadata) => temporary.set_permissions(metadata.permissions()).map_err(classify_io),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(classify_io(error)),
+    }
+}
+
+/// `FileManager.isWritableFile`: access(2) on Unix, the read-only attribute on Windows.
+fn is_writable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path).map_or(true, |meta| !meta.permissions().readonly())
     }
 }
 
