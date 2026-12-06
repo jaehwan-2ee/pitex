@@ -755,3 +755,4 @@
 "workspace.undo_duplicate" = "Duplicar";
 "workspace.undo_copy" = "Copiar elementos";
 "workspace.undo_trash" = "Mover a la Papelera";
+"settings.preferences_unreadable" = "No se pudo leer la configuración y se restableció. El archivo anterior se guardó en %@.";

@@ -755,3 +755,4 @@
 "workspace.undo_duplicate" = "Nhân bản";
 "workspace.undo_copy" = "Sao chép mục";
 "workspace.undo_trash" = "Chuyển vào Thùng rác";
+"settings.preferences_unreadable" = "Không đọc được cài đặt nên cài đặt đã được đặt lại. Tệp cũ được giữ tại %@.";

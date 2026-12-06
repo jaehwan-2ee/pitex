@@ -755,3 +755,4 @@
 "workspace.undo_duplicate" = "Дублирование";
 "workspace.undo_copy" = "Копирование объектов";
 "workspace.undo_trash" = "Перемещение в Корзину";
+"settings.preferences_unreadable" = "Не удалось прочитать настройки, они сброшены. Старый файл сохранён в %@.";

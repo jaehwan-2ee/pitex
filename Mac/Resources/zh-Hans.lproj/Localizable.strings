@@ -755,3 +755,4 @@
 "workspace.undo_duplicate" = "复制副本";
 "workspace.undo_copy" = "拷贝项目";
 "workspace.undo_trash" = "移到废纸篓";
+"settings.preferences_unreadable" = "无法读取设置，已重置设置。旧文件保存在 %@。";

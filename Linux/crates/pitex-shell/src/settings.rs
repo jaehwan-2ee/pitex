@@ -16,26 +16,43 @@ pub struct Preferences {
 }
 impl Preferences {
     pub fn standard() -> Self {
+        Self::standard_with_notice().0
+    }
+
+    /// The store, and the file an unreadable `preferences.json` was moved
+    /// to, so the window can say once why its settings were reset.
+    pub fn standard_with_notice() -> (Self, Option<PathBuf>) {
         let dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(crate::identity::current().xdg_dir_name);
-        let path = dir.join("preferences.json");
-        let values = std::fs::read(&path)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        Self { values, path }
+        Self::load(dir.join("preferences.json"))
     }
 
-    fn persist(&self) {
+    fn load(path: PathBuf) -> (Self, Option<PathBuf>) {
+        let (values, kept) = match read_values(&path) {
+            Ok(values) => (values, None),
+            Err(kept) => (BTreeMap::new(), kept),
+        };
+        (Self { values, path }, kept)
+    }
+
+    /// Every window is its own process: re-read the file under a lock and
+    /// apply only this change, so another window's keys survive.
+    fn update(&mut self, change: impl FnOnce(&mut BTreeMap<String, serde_json::Value>)) {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(data) = serde_json::to_vec_pretty(&self.values) {
-            let tmp = self.path.with_extension("tmp");
-            if std::fs::write(&tmp, &data).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-            }
+        let _lock = FileLock::acquire(self.path.with_extension("json.lock"));
+        if let Ok(values) = read_values(&self.path) {
+            self.values = values;
+        }
+        change(&mut self.values);
+        let Ok(data) = serde_json::to_vec_pretty(&self.values) else { return };
+        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = std::fs::write(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &self.path));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("pitex: could not save {}: {error}", self.path.display());
         }
     }
 
@@ -66,12 +83,15 @@ impl Preferences {
         self.values.contains_key(key)
     }
     pub fn set(&mut self, key: &str, value: impl Into<serde_json::Value>) {
-        self.values.insert(key.to_string(), value.into());
-        self.persist();
+        let value = value.into();
+        self.update(|values| {
+            values.insert(key.to_string(), value);
+        });
     }
     pub fn remove(&mut self, key: &str) {
-        self.values.remove(key);
-        self.persist();
+        self.update(|values| {
+            values.remove(key);
+        });
     }
 
     /// Settings backup — the same key filter the macOS `SettingsBackup`
@@ -118,15 +138,62 @@ impl Preferences {
             .get("preferences")
             .and_then(|v| v.as_object())
             .unwrap_or(root);
-        let mut applied = 0;
-        for (key, value) in prefs {
-            if Self::backup_key(key) {
-                self.values.insert(key.clone(), value.clone());
-                applied += 1;
+        let applied: Vec<(String, serde_json::Value)> = prefs
+            .iter()
+            .filter(|(key, _)| Self::backup_key(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let count = applied.len();
+        self.update(|values| values.extend(applied));
+        Ok(count)
+    }
+}
+
+/// The stored map. `Err(None)`: no file yet (or unreadable for a reason a
+/// retry may fix). `Err(Some(bad))`: it did not parse and was moved to `bad`,
+/// so the next write cannot overwrite the user's settings.
+fn read_values(path: &std::path::Path) -> Result<BTreeMap<String, serde_json::Value>, Option<PathBuf>> {
+    let data = std::fs::read(path).map_err(|_| None)?;
+    serde_json::from_slice(&data).map_err(|_| {
+        let bad = path.with_extension("json.bad");
+        std::fs::rename(path, &bad).ok().map(|()| bad)
+    })
+}
+
+/// A lock file shared by every window process, created exclusively.
+struct FileLock(Option<PathBuf>);
+
+impl FileLock {
+    /// Longer than any real write: a lock this old was left by a killed process.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn acquire(path: PathBuf) -> Self {
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Self(Some(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > Self::STALE);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // An unwritable folder: the write below fails and says so.
+                Err(_) => return Self(None),
             }
         }
-        self.persist();
-        Ok(applied)
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -1093,6 +1160,11 @@ mod tests {
         assert_eq!(std::fs::read(&bad).unwrap(), b"{\"pitex.pref.editor.spellCheck\": fal");
         assert_eq!(stored(&path)["ai.defaultModel"], serde_json::json!("model-b"));
 
+        std::fs::write(&path, b"not json").unwrap();
+        let (loaded, kept) = Preferences::load(path.clone());
+        assert!(loaded.values.is_empty());
+        assert_eq!(kept, Some(bad.clone()));
+        assert_eq!(std::fs::read(&bad).unwrap(), b"not json");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
