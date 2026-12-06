@@ -68,6 +68,12 @@ def latexmk(work, program, outdir):
     start = time.perf_counter()
     proc = run(["latexmk", flag, "-interaction=nonstopmode", "-f",
                 f"-outdir={outdir}", "main.tex"], cwd=work)
+    if proc.returncode:
+        # Name the failing tool (latexmk, biber, bibtex) instead of only `ref_ok: false`.
+        print(f"reference latexmk exited {proc.returncode} in {work}:", file=sys.stderr)
+        print(proc.stdout.decode(errors="replace")[-3000:], proc.stderr.decode(errors="replace")[-3000:], sep="\n", file=sys.stderr)
+        for blg in sorted(Path(outdir).glob("*.blg")):
+            print(f"--- {blg.name}", blg.read_text(errors="replace")[-3000:], sep="\n", file=sys.stderr)
     return time.perf_counter() - start, proc.returncode
 
 
