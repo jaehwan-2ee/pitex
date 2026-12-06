@@ -12641,6 +12641,11 @@ mod reference_hover_tests {
         }
     }
 
+    fn wait(milliseconds: u64) {
+        let until = std::time::Instant::now() + Duration::from_millis(milliseconds);
+        drive_until("the wait", || std::time::Instant::now() > until);
+    }
+
     /// A one-page PDF without an xref table, which poppler rebuilds.
     const PAGE_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
                             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
@@ -12695,6 +12700,15 @@ mod reference_hover_tests {
         });
         let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
         let hover = state.borrow().reference_hover.clone();
+        // Real key presses reach the focused editor.
+        let xdotool = |args: &[&str]| assert!(std::process::Command::new("xdotool").args(args).status().unwrap().success());
+        let windows = std::process::Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--pid", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let id = String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();
+        xdotool(&["windowfocus", "--sync", &id]);
+        state.borrow().editor.as_ref().unwrap().view().grab_focus();
         let at = |needle: &str| source[..source.find(needle).unwrap()].chars().count() + 1;
         let rest = |needle: &str, label: &str| {
             let started = std::time::Instant::now();
@@ -12733,7 +12747,27 @@ mod reference_hover_tests {
             hover.pointer_moved(Some(offset));
             assert_eq!(hover.shown(), Some(citation.clone()), "moving onto {place} keeps it");
         }
+
+        // With the real pointer resting on the key, a modifier alone (Ctrl
+        // before a click) keeps it, as on the Mac, where it sends no
+        // key-down; another key hides it.
         hover.pointer_moved(None);
+        let view = state.borrow().editor.as_ref().unwrap().view().clone();
+        let rect = crate::reference_hover::anchor_rect(&view, at("knuth") - 1, at("knuth") + 4).unwrap();
+        let (dx, dy) = window.surface_transform();
+        let point = view.compute_point(&window, &gtk4::graphene::Point::new(rect.x() as f32 + 3.0, rect.y() as f32 + rect.height() as f32 / 2.0)).unwrap();
+        let (x, y) = ((point.x() as f64 + dx) as i32, (point.y() as f64 + dy) as i32);
+        xdotool(&["mousemove", "--window", &id, &x.to_string(), &y.to_string()]);
+        drive_until("the pointer rests on the key", || hover.shown() == Some(citation.clone()));
+        for key in ["Control_L", "Shift_L", "Alt_L"] {
+            xdotool(&["key", key]);
+            wait(200);
+            assert_eq!(hover.shown(), Some(citation.clone()), "{key} alone keeps it");
+        }
+        xdotool(&["key", "Right"]);
+        drive_until("another key hides it", || hover.shown().is_none());
+        xdotool(&["mousemove", "--window", &id, "1", "1"]);
+        wait(200);
 
         assert_eq!(rest("sec:intro} and", "the label").0, "sec:intro\n\\section{Intro}\nmain.tex:3");
         let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
@@ -12744,14 +12778,12 @@ mod reference_hover_tests {
         assert_eq!(rest("figs/page", "the pdf thumbnail"), ("figs/page.pdf".to_string(), Some((240, 180))));
 
         hover.pointer_moved(Some(at("sec:intro}\n")));
-        let waited = std::time::Instant::now() + Duration::from_millis(600);
-        drive_until("the label's own key has no preview", || std::time::Instant::now() > waited);
-        assert_eq!(hover.shown(), None);
+        wait(600);
+        assert_eq!(hover.shown(), None, "the label's own key has no preview");
         state.borrow_mut().store.set_reference_hover_enabled(false);
         hover.pointer_moved(Some(at("knuth")));
-        let waited = std::time::Instant::now() + Duration::from_millis(600);
-        drive_until("the setting turns previews off", || std::time::Instant::now() > waited);
-        assert_eq!(hover.shown(), None);
+        wait(600);
+        assert_eq!(hover.shown(), None, "the setting turns previews off");
 
         state.borrow_mut().shutdown_agent();
         window.close();

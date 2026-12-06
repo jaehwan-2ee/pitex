@@ -1,8 +1,8 @@
 //! Reference previews on hover, the macOS EquationPreviewController's
 //! reference hover: the pointer resting about 400 ms on a `\cite`, `\ref`,
 //! `\input` or `\includegraphics` key shows what it names in a popover
-//! above the key. Leaving the key, a key press, a click, a scroll, an edit
-//! or focus loss hides it.
+//! above the key. Leaving the key, a key press other than a modifier alone,
+//! a click, a scroll, an edit or focus loss hides it.
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
@@ -115,8 +115,11 @@ impl ReferenceHover {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let hide = self.hider();
-        keys.connect_key_pressed(move |_, _, _, _| {
-            hide();
+        keys.connect_key_pressed(move |controller, _, _, _| {
+            // A modifier alone (Ctrl before a click) keeps it, as on macOS, where it sends no key-down.
+            if !controller.current_event().is_some_and(|e| e.downcast_ref::<gdk::KeyEvent>().is_some_and(|k| k.is_modifier())) {
+                hide();
+            }
             glib::Propagation::Proceed
         });
         view.add_controller(keys);
