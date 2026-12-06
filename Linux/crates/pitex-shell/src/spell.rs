@@ -69,7 +69,7 @@ pub(crate) fn check(text: &str, prose: &[SourceRange], language: &str) -> Option
 /// Marks the misspelled words of `prose`, ranges of `text`, which the
 /// buffer holds.
 pub fn underline_range(buffer: &gtk4::TextBuffer, text: &document_session_core::DocumentText, prose: &[SourceRange], language: &str) {
-    let Some(words) = with_speller(language, |speller| {
+    let Some(words) = with_underline_speller(language, |speller| {
         misspelled(text, prose, |word| {
             if speller.cache.len() > 50_000 {
                 speller.cache.clear();
@@ -115,29 +115,53 @@ struct Speller {
     cache: HashMap<String, bool>,
 }
 
-thread_local! {
-    // Keyed by the setting so a failed dictionary request is not retried
-    // on every highlight pass.
-    static SPELLER: RefCell<Option<(String, Option<Speller>)>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct Spellers {
+    /// One per setting; `None` when its dictionary did not load, so a failed
+    /// request is not retried on every highlight pass.
+    by_setting: HashMap<String, Option<Speller>>,
+    /// The setting whose dictionary drew the current underlines.
+    current: Option<String>,
 }
 
-fn with_speller<R>(setting: &str, f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
-    SPELLER.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        if cell.as_ref().map(|(s, _)| s.as_str()) != Some(setting) {
+thread_local! {
+    static SPELLERS: RefCell<Spellers> = RefCell::new(Spellers::default());
+}
+
+impl Spellers {
+    fn speller(&mut self, setting: &str) -> Option<&mut Speller> {
+        if !self.by_setting.contains_key(setting) {
             let tag = resolve_language(setting);
             let dict = enchant::Dict::request(&tag).or_else(|| {
                 tag.split_once('_').and_then(|(language, _)| enchant::Dict::request(language))
             });
-            *cell = Some((setting.to_string(), dict.map(|dict| Speller { dict, cache: HashMap::new() })));
+            self.by_setting.insert(setting.to_string(), dict.map(|dict| Speller { dict, cache: HashMap::new() }));
         }
-        cell.as_mut().and_then(|(_, speller)| speller.as_mut()).map(f)
+        self.by_setting.get_mut(setting)?.as_mut()
+    }
+}
+
+fn with_speller<R>(setting: &str, f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
+    SPELLERS.with(|cell| cell.borrow_mut().speller(setting).map(f))
+}
+
+/// `with_speller` for the underlines: the context menu then suggests, learns
+/// and ignores in this dictionary, whatever Settings looks up meanwhile.
+fn with_underline_speller<R>(setting: &str, f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
+    SPELLERS.with(|cell| {
+        let mut spellers = cell.borrow_mut();
+        spellers.current = Some(setting.to_string());
+        spellers.speller(setting).map(f)
     })
 }
 
 /// The dictionary that drew the current underlines, if one loaded.
 fn with_current_speller<R>(f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
-    SPELLER.with(|cell| cell.borrow_mut().as_mut().and_then(|(_, speller)| speller.as_mut()).map(f))
+    SPELLERS.with(|cell| {
+        let mut spellers = cell.borrow_mut();
+        let current = spellers.current.clone()?;
+        spellers.speller(&current).map(f)
+    })
 }
 
 /// At most this many replacements, so Learn and Ignore stay on screen.
@@ -358,7 +382,8 @@ mod enchant {
             LIBRARY.with(|library| {
                 let library = library.as_ref()?;
                 let dict = unsafe { (library.request_dict)(library.broker, tag.as_ptr()) };
-                (!dict.is_null()).then_some(Dict(dict))
+                // Lazily: an eager `Dict(null)` would be dropped and freed.
+                (!dict.is_null()).then(|| Dict(dict))
             })
         }
 
@@ -471,7 +496,8 @@ mod tests {
             eprintln!("skipped: no Enchant en_US dictionary");
             return;
         }
-        assert!(dictionary_available("en_US"));
+        // The underlines choose the dictionary behind the menu.
+        with_underline_speller("en_US", |_| ()).expect("en_US loads");
         let suggested = suggestions("sentense");
         assert!(suggested.iter().any(|w| w == "sentence"), "{suggested:?}");
         assert!(suggested.len() <= MAX_SUGGESTIONS);
@@ -480,6 +506,11 @@ mod tests {
             with_speller("en_US", |speller| misspelled(source, &prose(source), |word| speller.dict.check(word))).unwrap()
         };
         assert_eq!(flagged(source).len(), 1);
+        // Settings looking up other languages must not move the menu to them.
+        assert!(!dictionary_available("xx_NOPE"));
+        for other in available_languages().unwrap().iter().filter(|l| *l != "en_US") {
+            dictionary_available(other);
+        }
         ignore("Kullbackian");
         assert!(flagged(source).is_empty());
     }
