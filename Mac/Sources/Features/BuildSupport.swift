@@ -390,10 +390,16 @@ struct TeXProjectResolver {
     /// references reached through included chapters. Undeclared .bib files
     /// fall back to this manuscript's directory only.
     mutating func bibliographyFiles(main: URL?, files: [URL]) -> [URL] {
-        let linked = main.map { dependencies(of: $0).filter { $0.pathExtension.lowercased() == "bib" } } ?? []
-        if !linked.isEmpty { return linked.sorted { $0.path < $1.path } }
+        let linked = main.map { linkedBibliographyFiles(of: $0) } ?? []
+        if !linked.isEmpty { return linked }
         return files.filter { $0.pathExtension.lowercased() == "bib"
             && (main == nil || $0.deletingLastPathComponent() == main?.deletingLastPathComponent()) }
+    }
+
+    /// The existing .bib files that `main` and its includes name in
+    /// `\bibliography`/`\addbibresource`, by path.
+    mutating func linkedBibliographyFiles(of main: URL) -> [URL] {
+        dependencies(of: main).filter { $0.pathExtension.lowercased() == "bib" }.sorted { $0.path < $1.path }
     }
 
     /// The language index behind the outline, labels and static
