@@ -194,6 +194,55 @@ import SwiftUI
         require(fm.fileExists(atPath: projectDir.appendingPathComponent("refs.bib").path), "Same-inode Finder drop must never delete file")
         print("PASS Finder drag-in copy with conflict Keep Both + same-inode guard")
 
+        // 6b. A large folder copies off the main actor: a heartbeat keeps
+        // ticking while 10,000 files copy in.
+        @MainActor final class CopyFlag { var done = false }
+        let bulk = externalDir.appendingPathComponent("bulk_data", isDirectory: true)
+        try fm.createDirectory(at: bulk, withIntermediateDirectories: true)
+        for index in 0..<10_000 {
+            fm.createFile(atPath: bulk.appendingPathComponent("sample\(index).dat").path, contents: Data("x".utf8))
+        }
+        let flag = CopyFlag()
+        let copyStart = ContinuousClock.now
+        let bulkCopy = Task { @MainActor in
+            let copied = await workspace.copyExternalItems([bulk], intoDirectory: "", registerUndo: false)
+            flag.done = true
+            return copied
+        }
+        // The heartbeat must keep running while the folder fills: with the copy
+        // on the main actor it cannot tick between the first file and the last.
+        let bulkDest = projectDir.appendingPathComponent("bulk_data").path
+        var maxGap = Duration.zero
+        var gapAt = 0
+        var midCopyTicks = 0
+        var lastTick = ContinuousClock.now
+        var refusedDuringCopy = false
+        while !flag.done {
+            try await Task.sleep(for: .milliseconds(5))
+            let gap = ContinuousClock.now - lastTick
+            let copied = (try? fm.contentsOfDirectory(atPath: bulkDest).count) ?? 0
+            if gap > maxGap { (maxGap, gapAt) = (gap, copied) }
+            let writing = copied > 0 && copied < 10_000
+            if writing { midCopyTicks += 1 }
+            // One file operation at a time: the copy still writes into bulk_data.
+            if writing, !refusedDuringCopy {
+                let created = await workspace.createWorkspaceFolder(named: "during_copy", inDirectory: "", registerUndo: false)
+                require(!created, "A second file operation ran while the copy was still writing")
+                refusedDuringCopy = true
+            }
+            lastTick = ContinuousClock.now
+        }
+        let bulkCopied = await bulkCopy.value
+        let copyTime = ContinuousClock.now - copyStart
+        require(bulkCopied && fm.fileExists(atPath: projectDir.appendingPathComponent("bulk_data/sample9999.dat").path),
+                "Bulk folder copy missing")
+        print("INFO bulk copy took \(copyTime); \(midCopyTicks) main-actor ticks while it wrote; longest gap \(maxGap) with \(gapAt) of 10000 files copied")
+        require(midCopyTicks >= 5, "Copy-in held the main actor while it wrote (\(midCopyTicks) ticks, longest gap \(maxGap))")
+        require(refusedDuringCopy, "No file operation was tried during the bulk copy")
+        try fm.removeItem(at: projectDir.appendingPathComponent("bulk_data"))
+        await workspace.rescanProjectNow()
+        print("PASS Finder drag-in copy of a large folder leaves the main actor free")
+
         // 7. Drag file into editor inserts \input, \include (Option), \includegraphics, \bibliography + Undo.
         await workspace.activateDocument(projectDir.appendingPathComponent("main.tex"))
         try await settle(host)
@@ -275,6 +324,9 @@ import SwiftUI
         print("PASS SSH unavailable menu states and non-destructive guard")
 
         workspace.remote = nil
+        // Step 7 leaves main.tex unsaved, and nothing saves it as a side effect any more: save it, or close() asks.
+        let unsavedProblem = await workspace.persistDirtySessions()
+        require(unsavedProblem == nil, "Saving before close failed: \(unsavedProblem ?? "")")
         await workspace.close()
     }
 }
