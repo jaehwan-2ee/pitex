@@ -442,6 +442,30 @@ struct TeXProjectResolver {
         return (index, root.path, isProject)
     }
 
+    /// Prose words over `main` (else `active`) and the .tex files it reaches
+    /// without going through a file it inputs before `\begin{document}`,
+    /// or nil when fewer than two are reached or `active` is not one of
+    /// them. Open buffers stand in for their files. Mirrors Rust
+    /// `refresh_project_word_count`.
+    /// shortcut: recounts every file on each structure pass; cache the count per snapshot if large theses get slow.
+    mutating func projectWordCount(main: URL?, active: URL?) -> Int? {
+        guard let active = active.map({ canonical($0) }) else { return nil }
+        let main = main.map { canonical($0) } ?? active
+        let base = main.deletingLastPathComponent()
+        var seen = Set(ProseText.preambleInputs(snapshot(main)?.source ?? "").map { name in
+            canonical(base.appendingPathComponent((name as NSString).pathExtension.isEmpty ? name + ".tex" : name))
+        })
+        var counted: [URL] = []
+        var pending = [main]
+        while let file = pending.popLast() {
+            guard file.pathExtension.lowercased() == "tex", seen.insert(file).inserted else { continue }
+            counted.append(file)
+            pending.append(contentsOf: directLinks(of: file, base: base))
+        }
+        guard counted.count > 1, counted.contains(active) else { return nil }
+        return counted.reduce(0) { total, file in total + (snapshot(file).map { ProseText.wordCount($0.source) } ?? 0) }
+    }
+
     private mutating func dependencies(of main: URL) -> Set<URL> {
         let base = main.deletingLastPathComponent()
         var visited = Set<URL>()

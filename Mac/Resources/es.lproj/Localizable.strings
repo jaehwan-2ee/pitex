@@ -291,6 +291,9 @@
 "editor.disk_unchanged" = "No hay cambios en el disco";
 "editor.minimap" = "Minimapa no disponible";
 "editor.words_unit" = "palabras";
+"editor.line_column" = "Lín. %d, col. %d";
+"editor.selected_words" = "%d palabras seleccionadas";
+"editor.project_words" = "Proyecto: %d palabras";
 "editor.inline_completion_off" = "Autocompletado IA desactivado";
 "editor.inline_completion_missing" = "El autocompletado en línea con IA está desactivado: Pitex Agent no está instalado.";
 "editor.inline_completion_failed" = "El autocompletado en línea con IA está desactivado: no se pudo iniciar Pitex Agent (%@).";

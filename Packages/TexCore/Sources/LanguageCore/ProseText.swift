@@ -116,6 +116,45 @@ public enum ProseText {
     /// Words in `ranges`: runs split at `~` (a typeset space) that hold a
     /// letter or digit. Streams through `DeterministicTeXLexer.scan` directly
     /// so counting a multi-megabyte document allocates no `[LanguageToken]`.
+    /// `\input`/`\include` names before `\begin{document}`. Those files hold
+    /// macros, not prose, so the project word count leaves them out.
+    /// Mirrors Rust `ProseText::preamble_inputs`.
+    public static func preambleInputs(_ source: String) -> [String] {
+        var names: [String] = []
+        for line in source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let code = uncommented(line)
+            if code.contains("\\begin{document}") { break }
+            var rest = code
+            while let at = rest.firstIndex(of: "\\") {
+                rest = rest[rest.index(after: at)...]
+                let tail: Substring
+                if rest.hasPrefix("input") { tail = rest.dropFirst(5) }
+                else if rest.hasPrefix("include") { tail = rest.dropFirst(7) }
+                else { continue }
+                let group = tail.drop(while: \.isWhitespace)
+                guard group.first == "{", let close = group.firstIndex(of: "}") else { continue }
+                let arg = group[group.index(after: group.startIndex)..<close].trimmingCharacters(in: .whitespaces)
+                if !arg.isEmpty { names.append(arg) }
+            }
+        }
+        return names
+    }
+
+    /// `line` up to its first unescaped `%`.
+    private static func uncommented(_ line: Substring) -> Substring {
+        var index = line.startIndex
+        while index < line.endIndex {
+            switch line[index] {
+            case "\\":
+                index = line.index(after: index)
+                if index < line.endIndex { index = line.index(after: index) }
+            case "%": return line[..<index]
+            default: index = line.index(after: index)
+            }
+        }
+        return line
+    }
+
     public static func wordCount(_ source: String) -> Int {
         func run(_ bytes: UnsafeBufferPointer<UInt8>) -> Int {
             let count = bytes.count
