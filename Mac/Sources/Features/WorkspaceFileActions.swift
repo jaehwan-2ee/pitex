@@ -329,6 +329,21 @@ extension WorkspaceModel {
         confirmReferenceUpdates: (([TeXReferenceFileUpdate]) -> WorkspaceReferenceUpdateDecision)? = nil,
         registerUndo: Bool = true
     ) async -> Bool {
+        await withFileOperation {
+            await renameWorkspaceItemNow(
+                at: relativePath, to: newName, isDirectory: isDirectory,
+                confirmReferenceUpdates: confirmReferenceUpdates, registerUndo: registerUndo
+            )
+        }
+    }
+
+    private func renameWorkspaceItemNow(
+        at relativePath: String,
+        to newName: String,
+        isDirectory: Bool,
+        confirmReferenceUpdates: (([TeXReferenceFileUpdate]) -> WorkspaceReferenceUpdateDecision)?,
+        registerUndo: Bool
+    ) async -> Bool {
         guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
         workspaceOperationNotice = nil
         if let problem = WorkspacePathRules.validateItemName(newName) {
@@ -361,9 +376,10 @@ extension WorkspaceModel {
         }
 
         // Scan project TeX references before touching disk so Cancel leaves everything untouched.
-        let plannedUpdates = await planSequentialTeXReferenceUpdates(
+        let plannedReferences = await planSequentialTeXReferenceUpdates(
             moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)]
         )
+        let plannedUpdates = plannedReferences.updates
         var shouldUpdateReferences = false
         if !plannedUpdates.isEmpty {
             let decision = confirmReferenceUpdates?(plannedUpdates)
@@ -411,7 +427,7 @@ extension WorkspaceModel {
 
         if shouldUpdateReferences {
             await applyTeXReferenceUpdates(
-                plannedUpdates,
+                plannedReferences,
                 moves: [(oldPath: relativePath, newPath: newRelativePath, isDirectory: isDirectory)]
             )
         }
@@ -553,6 +569,21 @@ extension WorkspaceModel {
         confirmReferenceUpdates: (([TeXReferenceFileUpdate]) -> WorkspaceReferenceUpdateDecision)? = nil,
         registerUndo: Bool = true
     ) async -> Bool {
+        await withFileOperation {
+            await moveWorkspaceItemsNow(
+                sourceRelativePaths, intoDirectory: targetDirectory, resolveConflict: resolveConflict,
+                confirmReferenceUpdates: confirmReferenceUpdates, registerUndo: registerUndo
+            )
+        }
+    }
+
+    private func moveWorkspaceItemsNow(
+        _ sourceRelativePaths: [String],
+        intoDirectory targetDirectory: String,
+        resolveConflict: ((String, Bool) -> (choice: WorkspaceConflictChoice, applyToAll: Bool))?,
+        confirmReferenceUpdates: (([TeXReferenceFileUpdate]) -> WorkspaceReferenceUpdateDecision)?,
+        registerUndo: Bool
+    ) async -> Bool {
         guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
         workspaceOperationNotice = nil
         let topLevel = WorkspacePathRules.topLevelPaths(sourceRelativePaths)
@@ -582,7 +613,10 @@ extension WorkspaceModel {
             }
         }
 
-        let sourceByName = Dictionary(uniqueKeysWithValues: sources.map { ($0.name.lowercased(), $0) })
+        // Two sources may share a name (a/x.tex and b/x.tex): the first one answers for it, and
+        // Replace is not offered, since it would replace one dragged item with the other.
+        let sourceByName = Dictionary(sources.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.lowercased() }).filter { $0.value.count > 1 }.keys)
         var rememberedChoice: WorkspaceConflictChoice?
         let hasMultiple = sources.count > 1
         let plan = WorkspaceTransferPlanner.plan(
@@ -590,7 +624,7 @@ extension WorkspaceModel {
             destinationDirectory: targetDirectory,
             existingDestinationNames: existingNames
         ) { name in
-            let allowReplace = self.allowsReplaceForConflict(
+            let allowReplace = !repeatedNames.contains(name.lowercased()) && self.allowsReplaceForConflict(
                 name: name,
                 destDirURL: destDirURL,
                 sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
@@ -608,7 +642,8 @@ extension WorkspaceModel {
 
         // Fold reference updates sequentially across all moves so multi-file moves never clobber one another.
         let plannedMoves = plan.items.map { (oldPath: $0.sourcePath, newPath: $0.destinationPath, isDirectory: $0.isDirectory) }
-        let mergedRefUpdates = await planSequentialTeXReferenceUpdates(moves: plannedMoves)
+        let mergedReferences = await planSequentialTeXReferenceUpdates(moves: plannedMoves)
+        let mergedRefUpdates = mergedReferences.updates
         var shouldUpdateReferences = false
         if !mergedRefUpdates.isEmpty {
             let label = plan.items.count == 1
@@ -629,9 +664,9 @@ extension WorkspaceModel {
         for item in plan.items {
             if item.replacesExisting {
                 // Close/confirm any open documents at the destination before replacing them.
-                guard await confirmAndCloseAffectedOpenDocuments(for: [item.destinationPath], root: root) else {
-                    continue
-                }
+                guard await confirmAndCloseAffectedOpenDocuments(
+                    for: [item.destinationPath], root: root, insideFileOperation: true
+                ) else { continue }
             }
             guard let migration = await prepareOpenDocumentsForMove(
                 from: item.sourcePath,
@@ -683,7 +718,7 @@ extension WorkspaceModel {
 
         if shouldUpdateReferences && !completedMoves.isEmpty {
             let updatesToApply = completedMoves.count == plannedMoves.count
-                ? mergedRefUpdates
+                ? mergedReferences
                 : await planSequentialTeXReferenceUpdates(moves: completedMoves)
             await applyTeXReferenceUpdates(updatesToApply, moves: completedMoves)
         }
@@ -748,7 +783,10 @@ extension WorkspaceModel {
             }
         }
 
-        let sourceByName = Dictionary(uniqueKeysWithValues: sources.map { ($0.name.lowercased(), $0) })
+        // Two sources may share a name (a/x.tex and b/x.tex): the first one answers for it, and
+        // Replace is not offered, since it would replace one dragged item with the other.
+        let sourceByName = Dictionary(sources.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        let repeatedNames = Set(Dictionary(grouping: sources, by: { $0.name.lowercased() }).filter { $0.value.count > 1 }.keys)
         var rememberedChoice: WorkspaceConflictChoice?
         let hasMultiple = sources.count > 1
         let plan = WorkspaceTransferPlanner.plan(
@@ -756,7 +794,7 @@ extension WorkspaceModel {
             destinationDirectory: targetDirectory,
             existingDestinationNames: existingNames
         ) { name in
-            let allowReplace = self.allowsReplaceForConflict(
+            let allowReplace = !repeatedNames.contains(name.lowercased()) && self.allowsReplaceForConflict(
                 name: name,
                 destDirURL: destDirURL,
                 sourceIsDirectory: sourceByName[name.lowercased()]?.isDirectory ?? false
@@ -865,11 +903,26 @@ extension WorkspaceModel {
         return true
     }
 
-    private func confirmAndCloseAffectedOpenDocuments(for relativePaths: [String], root: URL) async -> Bool {
+    private func confirmAndCloseAffectedOpenDocuments(
+        for relativePaths: [String], root: URL, insideFileOperation: Bool = false
+    ) async -> Bool {
         let affected = affectedOpenDocuments(for: relativePaths, root: root)
+        if remote != nil {
+            // An SSH project has no Trash to take the replaced file, and its close prompt does not
+            // run here: an unsaved buffer is never closed for the user. They save or close it first.
+            await environment?.editor.flushPendingChanges()
+            for session in registeredSessions {
+                let snapshot = await session.snapshot()
+                let url = root.appendingPathComponent(snapshot.path.rawValue).standardizedFileURL
+                if snapshot.saveState != .clean, affected.contains(where: { $0.standardizedFileURL == url }) {
+                    workspaceOperationNotice = "The file \(snapshot.path.rawValue) has unsaved changes. Save or close it before replacing it."
+                    return false
+                }
+            }
+        }
         for url in affected {
-            guard await resolveConflictsBeforeClose(matching: url) else { return false }
-            guard await confirmLocalClose(matching: url) else { return false }
+            guard await resolveConflictsBeforeClose(matching: url, insideFileOperation: insideFileOperation) else { return false }
+            guard await confirmLocalClose(matching: url, insideFileOperation: insideFileOperation) else { return false }
         }
         guard projectURL == root, !isClosing else { return false }
         for url in affected {
@@ -910,7 +963,7 @@ extension WorkspaceModel {
                 && !newRel.split(separator: "/").contains { $0.hasPrefix(".") || Self.prunedDirectoryNames.contains($0.lowercased()) }
             if snapshot.saveState == .dirty, !shown { saveFirst.insert(rel) }
         }
-        if !saveFirst.isEmpty, let problem = await persistDirtySessions(onlyPaths: saveFirst) {
+        if !saveFirst.isEmpty, let problem = await persistDirtySessions(onlyPaths: saveFirst, insideFileOperation: true) {
             workspaceOperationNotice = problem
             return nil
         }
@@ -1025,7 +1078,7 @@ extension WorkspaceModel {
         BufferRecovery.record()
         await rescanProjectNow()
         for (url, path) in carried where !(projectFiles.contains(url) && Self.isSourceFile(url)) {
-            if let problem = await persistDirtySessions(onlyPaths: [path]) {
+            if let problem = await persistDirtySessions(onlyPaths: [path], insideFileOperation: true) {
                 workspaceOperationNotice = problem
             } else {
                 await waitForPendingWrites()
@@ -1085,10 +1138,11 @@ extension WorkspaceModel {
         }
     }
 
+    /// `originals`: the text each update was planned on, so a file that changed since is skipped.
     private func planSequentialTeXReferenceUpdates(
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
-    ) async -> [TeXReferenceFileUpdate] {
-        guard let root = projectURL, !moves.isEmpty else { return [] }
+    ) async -> (updates: [TeXReferenceFileUpdate], originals: [String: String]) {
+        guard let root = projectURL, !moves.isEmpty else { return ([], [:]) }
         let texURLs = projectFiles.filter { $0.pathExtension.lowercased() == "tex" }
         var workingTexts: [String: String] = [:]
         var originalTexts: [String: String] = [:]
@@ -1126,22 +1180,25 @@ extension WorkspaceModel {
             }
         }
 
-        return accumulatedEdits.keys.sorted().compactMap { filePath in
+        let updates: [TeXReferenceFileUpdate] = accumulatedEdits.keys.sorted().compactMap { filePath in
             guard let finalText = workingTexts[filePath],
                   let original = originalTexts[filePath],
                   finalText != original,
                   let edits = accumulatedEdits[filePath], !edits.isEmpty else { return nil }
             return TeXReferenceFileUpdate(fileRelativePath: filePath, edits: edits, updatedText: finalText)
         }
+        return (updates, originalTexts)
     }
 
     private func applyTeXReferenceUpdates(
-        _ updates: [TeXReferenceFileUpdate],
+        _ planned: (updates: [TeXReferenceFileUpdate], originals: [String: String]),
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
     ) async {
+        let updates = planned.updates
         guard let root = projectURL, !updates.isEmpty else { return }
         var modifiedPaths: Set<String> = []
         var skippedConflicted: [String] = []
+        var skippedChanged: [String] = []
         // A buffer with unsaved edits takes the update in memory only and stays unsaved, as on Linux.
         await environment?.editor.flushPendingChanges()
         var dirtyBefore: Set<String> = []
@@ -1165,9 +1222,27 @@ extension WorkspaceModel {
         for update in updates {
             let currentRel = currentPath(for: update.fileRelativePath)
             let url = root.appendingPathComponent(currentRel).standardizedFileURL
+            // The update replaces the whole text: a file an agent or another program changed since
+            // the plan (the prompt and an SSH move take time) keeps that change instead.
+            let current: String?
+            if url == activeDocumentURL?.standardizedFileURL, let live = environment?.editor.text {
+                current = live
+            } else if let openText = await openDocumentText(url) {
+                current = openText
+            } else {
+                current = try? Self.readExactUTF8(url)
+            }
+            guard current == planned.originals[update.fileRelativePath] else {
+                skippedChanged.append(currentRel)
+                continue
+            }
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
                 let original = textView.string
                 let fullRange = NSRange(location: 0, length: (original as NSString).length)
+                // The file operation froze typing; this edit is its own.
+                let editable = textView.isEditable
+                textView.isEditable = true
+                defer { textView.isEditable = editable }
                 if textView.shouldChangeText(in: fullRange, replacementString: update.updatedText) {
                     textView.replaceCharacters(in: fullRange, with: update.updatedText)
                     textView.didChangeText()
@@ -1195,7 +1270,7 @@ extension WorkspaceModel {
         if !modifiedPaths.isEmpty {
             await environment?.editor.flushPendingChanges()
             let saved = modifiedPaths.subtracting(dirtyBefore)
-            if let problem = await persistDirtySessions(onlyPaths: saved) {
+            if let problem = await persistDirtySessions(onlyPaths: saved, insideFileOperation: true) {
                 workspaceOperationNotice = problem
             }
             await waitForPendingWrites()
@@ -1211,6 +1286,9 @@ extension WorkspaceModel {
         }
         if !skippedConflicted.isEmpty {
             workspaceOperationNotice = "Skipped reference updates in conflicted file(s): \(skippedConflicted.joined(separator: ", "))."
+        }
+        if !skippedChanged.isEmpty {
+            workspaceOperationNotice = "Skipped reference updates in file(s) that changed meanwhile: \(skippedChanged.joined(separator: ", "))."
         }
     }
 
@@ -1272,6 +1350,9 @@ extension WorkspaceModel {
 
     private func performRedoCreatedItems(_ box: UndoCreatedItemsBox) async {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+        // As for a replacing move: Cancel on a replaced file's unsaved changes stops the redo.
+        let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
+        guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root) else { return }
         var restoredReplaced: [(original: URL, trashed: URL)] = []
         await MirrorWrites.shared.enter()
         for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
@@ -1378,6 +1459,10 @@ extension WorkspaceModel {
     }
 
     private func performReverseMove(_ box: UndoMovedItemsBox, forward: Bool) async {
+        await withFileOperation { await performReverseMoveNow(box, forward: forward) }
+    }
+
+    private func performReverseMoveNow(_ box: UndoMovedItemsBox, forward: Bool) async {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
         let steps: [(from: String, to: String, isDirectory: Bool)] = forward
             ? box.moves.map { ($0.oldPath, $0.newPath, $0.isDirectory) }
@@ -1387,11 +1472,9 @@ extension WorkspaceModel {
         var newlyTrashedReplaced: [(original: URL, trashed: URL)] = []
 
         if forward {
-            for pair in box.replacedPairs {
-                if let rel = try? Self.relativePath(for: pair.original, root: root).rawValue {
-                    _ = await confirmAndCloseAffectedOpenDocuments(for: [rel], root: root)
-                }
-            }
+            // Cancel on a replaced file's unsaved changes stops the redo before anything moves.
+            let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
+            guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root, insideFileOperation: true) else { return }
             await MirrorWrites.shared.enter()
             for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
                 var res: NSURL?
@@ -1405,13 +1488,13 @@ extension WorkspaceModel {
         }
 
         // Plan reverse TeX reference updates against current live buffers before moving so later edits survive.
-        let plannedRefUpdates: [TeXReferenceFileUpdate]
+        let plannedRefUpdates: (updates: [TeXReferenceFileUpdate], originals: [String: String])
         if box.updateReferences {
             plannedRefUpdates = await planSequentialTeXReferenceUpdates(
                 moves: steps.map { (oldPath: $0.from, newPath: $0.to, isDirectory: $0.isDirectory) }
             )
         } else {
-            plannedRefUpdates = []
+            plannedRefUpdates = ([], [:])
         }
 
         for step in steps {
@@ -1462,7 +1545,7 @@ extension WorkspaceModel {
 
         await rescanProjectNow()
 
-        if box.updateReferences && !executed.isEmpty && !plannedRefUpdates.isEmpty {
+        if box.updateReferences && !executed.isEmpty && !plannedRefUpdates.updates.isEmpty {
             await applyTeXReferenceUpdates(plannedRefUpdates, moves: executed)
         }
         if !executed.isEmpty {

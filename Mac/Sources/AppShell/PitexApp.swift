@@ -551,6 +551,10 @@ final class WorkspaceModel: ObservableObject {
     var capabilityBroker: (any FileCapabilityBroker)?
     var capabilityLease: FileAccessLease?
     var registeredSessions: [DocumentSessionCore.DocumentSession] = []
+    /// A rename, a move or its undo is under way. The editor takes no input and a save asked for
+    /// from outside waits, so nothing is typed into or written from a session that is about to move.
+    @Published private(set) var fileOperationsInFlight = 0
+    private var fileOperationWaiters: [CheckedContinuation<Void, Never>] = []
     /// Tools/check-workspace-sidebar.py answers the unsaved-changes prompt here; nil shows the alert.
     var saveChangesChoice: (([String]) -> LocalCloseChoice)?
     /// Tools/check-workspace-sidebar.py acts in the middle of a move: "moved" once the file is at its
@@ -1384,6 +1388,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func saveLocalDocument() async {
+        await waitForFileOperations()
         guard canSave,
               let url = activeDocumentURL,
               let snapshot = documentSnapshot,
@@ -1481,7 +1486,8 @@ final class WorkspaceModel: ObservableObject {
 
     /// Every save refuses a conflicted file, so close and quit ask which version wins first.
     /// Returns true when no conflict remains and the close may continue.
-    func resolveConflictsBeforeClose(matching url: URL?) async -> Bool {
+    func resolveConflictsBeforeClose(matching url: URL?, insideFileOperation: Bool = false) async -> Bool {
+        if !insideFileOperation { await waitForFileOperations() }
         guard let root = projectURL else { return true }
         let generation = documentLoadGeneration
         await environment?.editor.flushPendingChanges()
@@ -1536,7 +1542,9 @@ final class WorkspaceModel: ObservableObject {
 
     /// Save, Don't Save, or Cancel for unsaved local text.
     /// Remote projects keep their own forced save. Returns true when the close may continue.
-    func confirmLocalClose(matching url: URL?) async -> Bool {
+    func confirmLocalClose(matching url: URL?, insideFileOperation: Bool = false) async -> Bool {
+        // Before the unsaved paths are collected: a move would change them under the prompt.
+        if !insideFileOperation { await waitForFileOperations() }
         guard remote == nil, let root = projectURL else { return true }
         let generation = documentLoadGeneration
         await environment?.editor.flushPendingChanges()
@@ -1565,7 +1573,7 @@ final class WorkspaceModel: ObservableObject {
             defer { isClosing = false }
             await environment?.editor.flushPendingChanges()
             let paths = Set(unsaved.map(\.path))
-            if let problem = await persistDirtySessions(onlyPaths: paths) {
+            if let problem = await persistDirtySessions(onlyPaths: paths, insideFileOperation: insideFileOperation) {
                 if projectURL == root { showSaveFailure(problem) }
                 return false
             }
@@ -2358,7 +2366,31 @@ final class WorkspaceModel: ObservableObject {
     /// the same content the editor shows. Returns a user-facing problem when
     /// a document cannot be persisted (e.g. unresolved conflict).
     @discardableResult
-    func persistDirtySessions(onlyPaths: Set<String>? = nil) async -> String? {
+    /// Runs a rename, a move or its undo; see `fileOperationsInFlight`.
+    func withFileOperation<T: Sendable>(_ operation: () async -> T) async -> T {
+        fileOperationsInFlight += 1
+        // At once: SwiftUI applies `.disabled` only on its next pass.
+        environment?.editor.textView.isEditable = false
+        let result = await operation()
+        fileOperationsInFlight -= 1
+        if fileOperationsInFlight == 0 {
+            environment?.editor.textView.isEditable = !isClosing
+            fileOperationWaiters.forEach { $0.resume() }
+            fileOperationWaiters.removeAll()
+        }
+        return result
+    }
+
+    /// A save or a close from outside a running file operation starts after it, at the paths the
+    /// files then have. The operation's own calls pass `insideFileOperation`.
+    func waitForFileOperations() async {
+        while fileOperationsInFlight > 0 {
+            await withCheckedContinuation { fileOperationWaiters.append($0) }
+        }
+    }
+
+    func persistDirtySessions(onlyPaths: Set<String>? = nil, insideFileOperation: Bool = false) async -> String? {
+        if !insideFileOperation { await waitForFileOperations() }
         guard let root = projectURL else { return nil }
         let generation = documentLoadGeneration
         for session in registeredSessions {

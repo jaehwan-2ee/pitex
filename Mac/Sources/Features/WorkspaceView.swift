@@ -461,6 +461,7 @@ struct WorkspaceView: View {
                 }
             )
                 .id(ObjectIdentifier(environment.editor))
+                .disabled(workspace.fileOperationsInFlight > 0)
                 .accessibilityIdentifier("pitex.editor")
                 // Appearance edits (theme/font/colors) re-apply through
                 // updateNSView and a fresh highlight pass.
