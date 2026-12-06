@@ -361,6 +361,80 @@ struct TeXProjectResolver {
         return targets
     }
 
+    /// Collects every file reachable from `main` for a submission bundle:
+    /// included `.tex` files, `\includegraphics` figures (resolving
+    /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
+    /// referenced by the sources.
+    mutating func submissionInputs(for main: URL) -> (files: [URL], missingFigures: [String]) {
+        let main = canonical(main)
+        let base = main.deletingLastPathComponent()
+        var texQueue = [main]
+        var texSeen: Set<URL> = [main]
+        var texFiles: [URL] = []
+        var graphicsPaths: [String] = []
+
+        while let file = texQueue.popLast() {
+            texFiles.append(file)
+            guard let info = fileInfo(file) else { continue }
+            for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
+                graphicsPaths.append(gp)
+            }
+            for link in info.rawLinks where link.ext == "tex" {
+                if let target = linkTarget(of: link.name, ext: "tex", in: file, base: base),
+                   texSeen.insert(target).inserted {
+                    texQueue.append(target)
+                }
+            }
+        }
+
+        var files = texFiles
+        var fileSet = texSeen
+        var missing: [String] = []
+
+        func push(_ url: URL) {
+            if fileSet.insert(url).inserted { files.append(url) }
+        }
+
+        let styleRegexes: [(NSRegularExpression?, String)] = [
+            (try? NSRegularExpression(pattern: #"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "sty"),
+            (try? NSRegularExpression(pattern: #"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "cls"),
+            (try? NSRegularExpression(pattern: #"\\bibliographystyle\s*\{([^}]+)\}"#), "bst"),
+        ]
+
+        for file in texFiles {
+            guard let info = fileInfo(file) else { continue }
+            for link in info.rawLinks where link.ext != "tex" {
+                if let target = linkTarget(of: link.name, ext: link.ext, in: file, base: base) {
+                    push(target)
+                }
+            }
+            if let raw = try? String(contentsOf: file, encoding: .utf8) {
+                let stripped = SubmissionBundle.stripComments(raw)
+                let ns = stripped as NSString
+                let full = NSRange(location: 0, length: ns.length)
+                for (regex, ext) in styleRegexes {
+                    guard let regex else { continue }
+                    for match in regex.matches(in: stripped, range: full) where match.numberOfRanges > 1 {
+                        let group = ns.substring(with: match.range(at: 1))
+                        for name in group.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !name.isEmpty {
+                            if let target = linkTarget(of: name, ext: ext, in: file, base: base) {
+                                push(target)
+                            }
+                        }
+                    }
+                }
+            }
+            for name in info.graphicsNames {
+                if let target = graphic(name, in: file, base: base, mainGraphicsPaths: graphicsPaths) {
+                    push(target)
+                } else if !missing.contains(name) {
+                    missing.append(name)
+                }
+            }
+        }
+        return (files, missing)
+    }
+
     /// Where TeX finds `\includegraphics{name}` written in `file` (Go to
     /// Definition): the main document's and the file's directories, then
     /// both files' `\graphicspath` entries.

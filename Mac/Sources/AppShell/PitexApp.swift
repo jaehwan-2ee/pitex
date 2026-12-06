@@ -4419,6 +4419,61 @@ final class WorkspaceModel: ObservableObject {
     /// Chapters and bibliography files share their owning main document.
     func buildSourceURL() -> URL? { pinnedBuildTarget ?? automaticBuildTarget }
 
+    /// File → Export Submission Bundle…: flattens (when `latexpand` is installed),
+    /// strips comments, collects figures/styles/bbl, and writes a zip archive.
+    func exportSubmissionBundle() {
+        guard let root = projectURL, let main = buildSourceURL() else { return }
+        let panel = NSSavePanel()
+        panel.title = String(localized: "command.export_submission_bundle")
+        panel.allowedContentTypes = [.zip]
+        panel.nameFieldStringValue = main.deletingPathExtension().lastPathComponent + ".zip"
+        panel.directoryURL = root
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        Task { @MainActor in
+            let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:]))
+            let pathEnv: String
+            if case let .inherit(overrides) = env, let p = overrides["PATH"] {
+                pathEnv = p
+            } else {
+                pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+            }
+            do {
+                let report = try await Task.detached(priority: .userInitiated) {
+                    var resolver = TeXProjectResolver()
+                    let (files, missing) = resolver.submissionInputs(for: main)
+                    return try SubmissionBundle.export(
+                        root: root,
+                        main: main,
+                        files: files,
+                        missingFigures: missing,
+                        destination: destination,
+                        path: pathEnv
+                    )
+                }.value
+                let alert = NSAlert()
+                alert.alertStyle = report.missingFigures.isEmpty ? .informational : .warning
+                let key = report.latexpand ? "submission.exported_flattened" : "submission.exported"
+                alert.messageText = String(
+                    format: Bundle.main.localizedString(forKey: key, value: nil, table: nil),
+                    String(report.files),
+                    destination.lastPathComponent
+                )
+                if !report.missingFigures.isEmpty {
+                    alert.informativeText = String(
+                        format: String(localized: "submission.missing_figures"),
+                        report.missingFigures.joined(separator: ", ")
+                    )
+                }
+                alert.runModal()
+            } catch {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = String(format: String(localized: "submission.failed"), error.localizedDescription)
+                alert.runModal()
+            }
+        }
+    }
+
     func refreshBuildTarget() {
         let previousTarget = buildSourceURL()
         var resolver = TeXProjectResolver()
@@ -4841,6 +4896,9 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.save_all") { Task { await workspace.saveAll() } }
                 .keyboardShortcut("s", modifiers: [.command, .option])
                 .disabled(!workspace.hasProject)
+            Divider()
+            Button("command.export_submission_bundle") { workspace.exportSubmissionBundle() }
+                .disabled(!workspace.hasProject || workspace.buildSourceURL() == nil)
         }
         CommandGroup(after: .textEditing) {
             Divider()

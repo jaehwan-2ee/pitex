@@ -823,3 +823,8 @@
 "bibimport.zotero_waiting" = "Esperando tu selección en Zotero…";
 "bibimport.zotero_added" = "Se citaron %1$@ referencias de Zotero; las entradas nuevas se añadieron a %2$@.";
 "bibimport.no_tex" = "Abre un documento .tex para insertar la cita.";
+"command.export_submission_bundle" = "Exportar paquete de envío…";
+"submission.exported" = "Se exportaron %@ archivos a %@.";
+"submission.exported_flattened" = "Se exportaron %@ archivos a %@ (aplanado con latexpand).";
+"submission.missing_figures" = "Figuras faltantes: %@";
+"submission.failed" = "Error al exportar: %@";

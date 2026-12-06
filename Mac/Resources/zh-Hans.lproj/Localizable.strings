@@ -823,3 +823,8 @@
 "bibimport.zotero_waiting" = "正在等待你在 Zotero 中选择…";
 "bibimport.zotero_added" = "已从 Zotero 引用 %1$@ 条文献；新条目已添加到 %2$@。";
 "bibimport.no_tex" = "请打开 .tex 文档以插入引用。";
+"command.export_submission_bundle" = "导出投稿包…";
+"submission.exported" = "已将 %@ 个文件导出到 %@。";
+"submission.exported_flattened" = "已将 %@ 个文件导出到 %@（已用 latexpand 展开）。";
+"submission.missing_figures" = "缺少图片：%@";
+"submission.failed" = "导出失败：%@";

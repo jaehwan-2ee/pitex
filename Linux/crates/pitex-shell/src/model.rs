@@ -513,6 +513,11 @@ pub enum WorkspaceMessage {
         root: String,
         files: Vec<git_core::GitCommitFile>,
     },
+    /// File → Export Submission Bundle… finished.
+    SubmissionExportFinished {
+        destination: PathBuf,
+        result: Result<crate::submission::ExportReport, String>,
+    },
     /// Output of the embedded editing-preview helper for session
     /// `session` (stale sessions are ignored on apply).
     EmbeddedPreview {
@@ -763,6 +768,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
+            Self::SubmissionExportFinished { result, .. } => write!(f, "SubmissionExportFinished({result:?})"),
             Self::EmbeddedPreview { session, event } => write!(f, "EmbeddedPreview({session}, {event:?})"),
         }
     }
@@ -1371,6 +1377,93 @@ impl TeXProjectResolver {
             }
         }
         targets
+    }
+
+    /// Collects every file reachable from `main` for a submission bundle:
+    /// included `.tex` files, `\includegraphics` figures (resolving
+    /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
+    /// referenced by the sources. Returns `(files, missing_figures)`.
+    pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<String>) {
+        let main = Self::canonical(main);
+        let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let mut tex_queue = vec![main.clone()];
+        let mut tex_seen: HashSet<PathBuf> = HashSet::from([main.clone()]);
+        let mut tex_files: Vec<PathBuf> = Vec::new();
+        let mut graphics_paths: Vec<String> = Vec::new();
+
+        while let Some(file) = tex_queue.pop() {
+            tex_files.push(file.clone());
+            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
+            for gp in &scan.graphics_paths {
+                if !graphics_paths.contains(gp) {
+                    graphics_paths.push(gp.clone());
+                }
+            }
+            for inc in &parsed.includes {
+                if let Some(target) = Self::link_target(&file, &base, &inc.target, "tex") {
+                    if tex_seen.insert(target.clone()) {
+                        tex_queue.push(target);
+                    }
+                }
+            }
+            for (name, ext) in &scan.extra_links {
+                if ext.eq_ignore_ascii_case("tex") {
+                    if let Some(target) = Self::link_target(&file, &base, name, ext) {
+                        if tex_seen.insert(target.clone()) {
+                            tex_queue.push(target);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut files: Vec<PathBuf> = tex_files.clone();
+        let mut file_set: HashSet<PathBuf> = tex_seen;
+        let mut missing: Vec<String> = Vec::new();
+
+        for file in &tex_files {
+            let Some((_, _, scan)) = self.snapshot_entry(file) else { continue };
+            let source = std::fs::read_to_string(file).unwrap_or_default();
+            let mut push_file = |p: PathBuf| {
+                if file_set.insert(p.clone()) {
+                    files.push(p);
+                }
+            };
+            for (name, ext) in &scan.extra_links {
+                if !ext.eq_ignore_ascii_case("tex") {
+                    if let Some(target) = Self::link_target(file, &base, name, ext) {
+                        push_file(target);
+                    }
+                }
+            }
+            let stripped = crate::submission::strip_comments(&source);
+            for (pattern, ext) in [
+                (r"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
+                (r"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "cls"),
+                (r"\\bibliographystyle\s*\{([^}]+)\}", "bst"),
+            ] {
+                for group in Self::captures(pattern, &stripped) {
+                    for name in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(target) = Self::link_target(file, &base, name, ext) {
+                            push_file(target);
+                        }
+                    }
+                }
+            }
+            if !scan.graphics.is_empty() {
+                let mut dirs = vec![base.clone(), file.parent().unwrap_or(&base).to_path_buf()];
+                dirs.extend(graphics_paths.iter().map(|p| base.join(p)));
+                for name in &scan.graphics {
+                    if let Some(target) = Self::graphic_target(&dirs, name) {
+                        push_file(target);
+                    } else if !missing.contains(name) {
+                        missing.push(name.clone());
+                    }
+                }
+            }
+        }
+
+        (files, missing)
     }
 
     /// The first readable `name` in `directories`, canonical, trying the

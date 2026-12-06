@@ -824,3 +824,8 @@
 "bibimport.zotero_waiting" = "Zotero での選択を待っています…";
 "bibimport.zotero_added" = "Zotero から %1$@ 件の文献を引用し、新しい項目を %2$@ に追加しました。";
 "bibimport.no_tex" = "引用を挿入するには .tex 文書を開いてください。";
+"command.export_submission_bundle" = "提出用バンドルを書き出す…";
+"submission.exported" = "%@ 個のファイルを %@ に書き出しました。";
+"submission.exported_flattened" = "%@ 個のファイルを %@ に書き出しました（latexpand で展開済み）。";
+"submission.missing_figures" = "見つからない図: %@";
+"submission.failed" = "書き出しに失敗しました: %@";

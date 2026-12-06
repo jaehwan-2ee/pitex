@@ -823,3 +823,8 @@
 "bibimport.zotero_waiting" = "Ожидание выбора в Zotero…";
 "bibimport.zotero_added" = "Процитировано источников из Zotero: %1$@; новые записи добавлены в %2$@.";
 "bibimport.no_tex" = "Откройте документ .tex, чтобы вставить ссылку.";
+"command.export_submission_bundle" = "Экспортировать пакет для подачи…";
+"submission.exported" = "Экспортировано файлов: %@ в %@.";
+"submission.exported_flattened" = "Экспортировано файлов: %@ в %@ (объединено через latexpand).";
+"submission.missing_figures" = "Отсутствующие рисунки: %@";
+"submission.failed" = "Ошибка экспорта: %@";
