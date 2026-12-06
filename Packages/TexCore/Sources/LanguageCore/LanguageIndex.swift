@@ -431,13 +431,13 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
     /// TeX resolves `\\input` paths against the root document's directory;
     /// an include written relative to the including file is honoured when
     /// only that file exists in the index.
-    private func resolve(_ target: String, from sourceID: String, root: String) -> String {
+    func resolve(_ target: String, from sourceID: String, root: String) -> String {
         let fromRoot = Self.join(target, relativeTo: root)
         let fromIncluder = Self.join(target, relativeTo: sourceID)
         return snapshots[fromRoot] == nil && snapshots[fromIncluder] != nil ? fromIncluder : fromRoot
     }
 
-    private static func join(_ target: String, relativeTo sourceID: String, defaultExtension: String = "tex") -> String {
+    static func join(_ target: String, relativeTo sourceID: String, defaultExtension: String = "tex") -> String {
         var resolvedTarget = target
         if !resolvedTarget.hasSuffix("." + defaultExtension) { resolvedTarget += "." + defaultExtension }
         guard !resolvedTarget.hasPrefix("/") else { return resolvedTarget }
