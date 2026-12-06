@@ -1952,7 +1952,8 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
             if !controller.current_event_state().contains(gtk4::gdk::ModifierType::CONTROL_MASK) || dy == 0.0 {
                 return gtk4::glib::Propagation::Proceed;
             }
-            let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
+            // Proportional to the scroll, so a touchpad's many small deltas zoom smoothly.
+            let factor = 1.1_f64.powf(-dy.clamp(-3.0, 3.0));
             with_state_mut(&state, move |s| s.pdf_zoom(factor));
             gtk4::glib::Propagation::Stop
         });
@@ -2127,7 +2128,11 @@ fn build_pdf_sidebar(state: &Rc<RefCell<AppState>>, ui: &UiHandles, lang: &'stat
     }
     {
         let s = state.clone();
-        thumb_scroll.connect_map(move |_| with_state_mut(&s, |s| s.render_visible_pdf_thumbnails()));
+        // After the layout that follows the map, so the thumbnails have their positions.
+        thumb_scroll.connect_map(move |_| {
+            let s = s.clone();
+            gtk4::glib::idle_add_local_once(move || with_state_mut(&s, |s| s.render_visible_pdf_thumbnails()));
+        });
     }
     stack.add_titled(&thumb_scroll, Some("thumbnails"), &tr(lang, "preview.thumbnails"))
         .set_icon_name("view-grid-symbolic");
@@ -2198,9 +2203,8 @@ pub(crate) fn fill_pdf_thumbnails(count: usize) {
                 let state = Rc::downgrade(state);
                 button.connect_clicked(move |_| {
                     let Some(state) = state.upgrade() else { return };
-                    with_state_mut(&state, move |s| {
-                        s.pdf_follow_target(crate::pdf::PdfLinkTarget::Page { page, top: None });
-                    });
+                    // Like PDFThumbnailView on the Mac: no Back entry.
+                    with_state_mut(&state, move |s| s.scroll_pdf_to_page(page));
                 });
             }
             column.append(&button);

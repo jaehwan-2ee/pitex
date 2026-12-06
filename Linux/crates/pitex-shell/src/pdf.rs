@@ -687,7 +687,9 @@ pub struct RenderedPage {
 }
 enum RenderRequest {
     Load(u64, Arc<[u8]>),
-    Render { hash: u64, key: u64, page: usize, scale: f64, invert: bool },
+    /// `thumbnail` keeps sidebar renders from replacing (or evicting from the
+    /// cache) the main pages' renders of the same page.
+    Render { hash: u64, key: u64, page: usize, scale: f64, invert: bool, thumbnail: bool },
     Select { hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect },
     Find { hash: u64, id: u64, query: String },
 }
@@ -731,9 +733,10 @@ impl PdfRenderer {
                 let mut find = None;
                 for request in incoming {
                     match request {
-                        RenderRequest::Render { page, .. } => {
+                        RenderRequest::Render { page, thumbnail, .. } => {
                             if let Some(pos) = renders.iter().position(|queued| {
-                                matches!(queued, RenderRequest::Render { page: queued_page, .. } if *queued_page == page)
+                                matches!(queued, RenderRequest::Render { page: queued_page, thumbnail: queued_thumbnail, .. }
+                                    if *queued_page == page && *queued_thumbnail == thumbnail)
                             }) {
                                 renders[pos] = request;
                             } else {
@@ -747,7 +750,7 @@ impl PdfRenderer {
                     }
                 }
                 for request in renders {
-                    let RenderRequest::Render { hash, key, page, scale, invert } = request else { continue };
+                    let RenderRequest::Render { hash, key, page, scale, invert, thumbnail } = request else { continue };
                     let Some((current, pdf)) = &document else { continue };
                     if hash != *current { continue; }
                     let raster = cache.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())
@@ -758,7 +761,7 @@ impl PdfRenderer {
                             RenderedPage { pixels: pixels.into(), width, height, stride }
                         }));
                     if let Some(raster) = raster {
-                        if !cache.iter().any(|(k, _)| *k == key) && raster.pixels.len() <= 32 * 1024 * 1024 {
+                        if !thumbnail && !cache.iter().any(|(k, _)| *k == key) && raster.pixels.len() <= 32 * 1024 * 1024 {
                             cache.push_back((key, raster.clone()));
                             // A few neighbors stay warm while the viewport scrolls.
                             while cache.len() > 6 || cache.iter().map(|(_, p)| p.pixels.len()).sum::<usize>() > 32 * 1024 * 1024 {
@@ -789,7 +792,10 @@ impl PdfRenderer {
     pub fn load(&self, hash: u64, data: Arc<[u8]>) { let _ = self.sender.send(RenderRequest::Load(hash, data)); }
     /// `key` must differ between `invert` values: it also keys the raster cache.
     pub fn render(&self, hash: u64, key: u64, page: usize, scale: f64, invert: bool) {
-        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert });
+        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert, thumbnail: false });
+    }
+    pub fn render_thumbnail(&self, hash: u64, key: u64, page: usize, scale: f64, invert: bool) {
+        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert, thumbnail: true });
     }
     pub fn find(&self, hash: u64, id: u64, query: String) {
         let _ = self.sender.send(RenderRequest::Find { hash, id, query });

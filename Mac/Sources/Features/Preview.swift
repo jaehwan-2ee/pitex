@@ -22,6 +22,7 @@ struct Preview: View {
     @StateObject private var viewControls = PDFViewControls()
     /// The page-number field's text while the user edits it.
     @State private var pageText = ""
+    @FocusState private var pageFieldFocused: Bool
     @State private var findVisible = false
     @State private var findQuery = ""
     @State private var sidebarVisible = false
@@ -237,6 +238,7 @@ struct Preview: View {
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
                 .frame(width: 44)
+                .focused($pageFieldFocused)
                 .onSubmit {
                     if let number = Int(pageText.trimmingCharacters(in: .whitespaces)) {
                         viewControls.goToPage(number: number)
@@ -302,7 +304,10 @@ struct Preview: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .onChange(of: viewControls.pageIndex, initial: true) { _, index in pageText = "\(index + 1)" }
+        .onChange(of: viewControls.pageIndex, initial: true) { _, index in
+            // Leave a number the user is typing alone.
+            if !pageFieldFocused { pageText = "\(index + 1)" }
+        }
     }
 
     /// Find in PDF: Return steps forward, Shift-Return back, Escape closes.
@@ -364,7 +369,7 @@ struct Preview: View {
             .padding(6)
             Divider()
             if sidebarShowsThumbnails {
-                PDFThumbnails(pdfView: viewControls.pdfView)
+                PDFThumbnails(pdfView: viewControls.pdfView, inverted: settings.invertPDF)
                     .accessibilityIdentifier("pitex.pdf.thumbnails")
             } else if viewControls.outline.isEmpty {
                 Text("preview.no_outline")
@@ -666,6 +671,7 @@ private struct PDFDocumentView: NSViewRepresentable {
         view.autoScales = true
         applyAppearance(to: view, context.coordinator)
         view.displaysPageBreaks = true
+        controls.documentData = data
         view.document = PDFDocument(data: data)
 
         // Cmd-click on a PDF location triggers inverse SyncTeX — the
@@ -765,6 +771,7 @@ private struct PDFDocumentView: NSViewRepresentable {
             incoming?.delegate = context.coordinator.drawDelegate
             context.coordinator.awaitDraw(incoming)
         }
+        controls.documentData = data
         view.document = incoming
         guard sameTarget, let document = view.document, document.pageCount > 0 else { return }
         view.autoScales = autoScales
@@ -1446,7 +1453,10 @@ final class PDFViewControls: ObservableObject {
     private(set) weak var pdfView: PDFView?
     private var observers: [NSObjectProtocol] = []
     private var findQuery = ""
+    private var findGeneration = 0
     private var found: [PDFSelection] = []
+    /// The bytes of the document on screen; searches read their own copy.
+    var documentData: Data?
     /// A search stops collecting here, like the Linux preview.
     private static let findLimit = 5_000
 
@@ -1464,65 +1474,72 @@ final class PDFViewControls: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.documentChanged() }
         })
-        // PDFKit's background search reports each hit and the end of the search.
-        observers.append(NotificationCenter.default.addObserver(
-            forName: .PDFDocumentDidFindMatch, object: nil, queue: .main
-        ) { [weak self] note in
-            let delivered = MainQueueNotification(note: note)
-            MainActor.assumeIsolated { self?.record(delivered.note) }
-        })
-        observers.append(NotificationCenter.default.addObserver(
-            forName: .PDFDocumentDidEndFind, object: nil, queue: .main
-        ) { [weak self] note in
-            let delivered = MainQueueNotification(note: note)
-            MainActor.assumeIsolated { self?.findEnded(delivered.note) }
-        })
         // Called from a SwiftUI view update, where publishing is not allowed.
         DispatchQueue.main.async { MainActor.assumeIsolated { self.documentChanged() } }
     }
 
     /// A new document (a rebuild or a target change): fresh outline, and the
-    /// search runs again because the hits moved.
+    /// search runs again on the new bytes without moving the view.
     private func documentChanged() {
         refresh()
         outline = pdfView?.document?.outlineRoot.map(PDFOutlineEntry.flatten) ?? []
-        find(findQuery)
+        search(findQuery, reveal: false)
     }
 
-    /// Find in PDF: PDFKit searches on its own thread; an empty query clears.
-    func find(_ query: String) {
-        pdfView?.document?.cancelFindString()
+    /// Find in PDF: an empty query clears.
+    func find(_ query: String) { search(query, reveal: true) }
+
+    /// Searches a private copy of the bytes off the main thread (a PDFDocument
+    /// is confined to one thread), then maps each hit's page and character
+    /// range onto the document on screen. A newer search or document drops
+    /// an older result.
+    private func search(_ query: String, reveal: Bool) {
         findQuery = query
-        found = []
-        findCount = 0
-        findIndex = nil
-        showHits()
-        guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let document = pdfView?.document else {
+        findGeneration += 1
+        let generation = findGeneration
+        if reveal {
+            found = []
+            findCount = 0
+            findIndex = nil
+            showHits(reveal: false)
+        }
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let data = documentData else {
             searching = false
+            found = []
+            findCount = 0
+            findIndex = nil
+            showHits(reveal: false)
             return
         }
         searching = true
-        document.beginFindString(query, withOptions: [.caseInsensitive])
-    }
-
-    private func record(_ note: Notification) {
-        guard let selection = note.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection,
-              let document = note.object as? PDFDocument,
-              document === pdfView?.document, found.count < Self.findLimit else { return }
-        selection.color = NSColor.systemYellow.withAlphaComponent(0.5)
-        found.append(selection)
-        findCount = found.count
-    }
-
-    private func findEnded(_ note: Notification) {
-        guard let document = note.object as? PDFDocument, document === pdfView?.document, searching else { return }
-        searching = false
-        // The first hit at or after the page on screen, like the Linux preview.
-        let current = pageIndex
-        findIndex = found.firstIndex { hit in
-            hit.pages.first.map { document.index(for: $0) >= current } ?? false
-        } ?? (found.isEmpty ? nil : 0)
-        showHits()
+        let limit = Self.findLimit
+        Task { [weak self] in
+            let hits = await Task.detached(priority: .userInitiated) { () -> [PDFTextHit] in
+                guard let document = PDFDocument(data: data) else { return [] }
+                return document.findString(query, withOptions: [.caseInsensitive]).prefix(limit).compactMap { selection in
+                    guard let page = selection.pages.first else { return nil }
+                    let index = document.index(for: page)
+                    return index == NSNotFound ? nil : PDFTextHit(page: index, range: selection.range(at: 0, on: page))
+                }
+            }.value
+            guard let self, generation == self.findGeneration, let document = self.pdfView?.document else { return }
+            self.searching = false
+            let previous = self.findIndex
+            self.found = hits.compactMap { hit in
+                let selection = document.page(at: hit.page)?.selection(for: hit.range)
+                selection?.color = NSColor.systemYellow.withAlphaComponent(0.5)
+                return selection
+            }
+            self.findCount = self.found.count
+            if reveal {
+                // The first hit at or after the page on screen, like the Linux preview.
+                let current = self.pageIndex
+                self.findIndex = hits.firstIndex { $0.page >= current } ?? (hits.isEmpty ? nil : 0)
+            } else {
+                self.findIndex = self.found.isEmpty ? nil : previous.map { min($0, self.found.count - 1) }
+            }
+            self.showHits(reveal: reveal)
+        }
     }
 
     /// Next/previous hit, wrapping around the document.
@@ -1530,13 +1547,13 @@ final class PDFViewControls: ObservableObject {
         guard !found.isEmpty else { return }
         let count = found.count
         findIndex = findIndex.map { forward ? ($0 + 1) % count : ($0 + count - 1) % count } ?? 0
-        showHits()
+        showHits(reveal: true)
     }
 
-    private func showHits() {
+    private func showHits(reveal: Bool) {
         guard let view = pdfView else { return }
         view.highlightedSelections = found.isEmpty ? nil : found
-        guard let index = findIndex, found.indices.contains(index) else { return }
+        guard reveal, let index = findIndex, found.indices.contains(index) else { return }
         view.setCurrentSelection(found[index], animate: false)
         view.go(to: found[index])
     }
@@ -1573,7 +1590,8 @@ final class PDFViewControls: ObservableObject {
         guard let view = pdfView else { return }
         let scale = view.scaleFactor
         view.autoScales = false
-        view.scaleFactor = min(max(scale * factor, 0.4), 6)
+        // The fit range, so Zoom Out from a small fitted scale never zooms in.
+        view.scaleFactor = min(max(scale * factor, 0.2), 6)
         refresh()
     }
 
@@ -1584,9 +1602,10 @@ final class PDFViewControls: ObservableObject {
     }
 }
 
-/// A notification delivered on the main queue (`queue: .main`), read only there.
-private struct MainQueueNotification: @unchecked Sendable {
-    let note: Notification
+/// One search hit: a page index and a character range on that page.
+private struct PDFTextHit: Sendable {
+    let page: Int
+    let range: NSRange
 }
 
 /// One outline (bookmark) entry with its depth, for the sidebar list.
@@ -1616,6 +1635,7 @@ struct PDFOutlineEntry: Identifiable {
 /// PDFKit's own thumbnail strip, bound to the preview's PDF view.
 private struct PDFThumbnails: NSViewRepresentable {
     weak var pdfView: PDFView?
+    var inverted = false
 
     func makeNSView(context: Context) -> PDFThumbnailView {
         let view = PDFThumbnailView()
@@ -1623,11 +1643,17 @@ private struct PDFThumbnails: NSViewRepresentable {
         view.maximumNumberOfColumns = 1
         view.backgroundColor = .clear
         view.pdfView = pdfView
+        view.wantsLayer = true
+        view.layerUsesCoreImageFilters = true
+        updateNSView(view, context: context)
         return view
     }
 
     func updateNSView(_ view: PDFThumbnailView, context: Context) {
         if view.pdfView !== pdfView { view.pdfView = pdfView }
+        // Dark PDF covers the thumbnails too, as on Linux.
+        let filters = inverted ? PDFDocumentView.darkPaper.map { [$0] } ?? [] : []
+        if view.contentFilters.count != filters.count { view.contentFilters = filters }
     }
 }
 

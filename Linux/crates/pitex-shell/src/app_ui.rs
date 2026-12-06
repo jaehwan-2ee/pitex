@@ -461,6 +461,9 @@ pub struct AppState {
     /// selected hit. Hits are drawn on the pages' selection layers.
     pdf_find_id: u64,
     pdf_find_query: String,
+    /// A search is in flight; whether its result scrolls to a hit.
+    pdf_find_pending: bool,
+    pdf_find_reveal: bool,
     pub(crate) pdf_matches: Vec<crate::pdf::PdfMatch>,
     pub(crate) pdf_match: Option<usize>,
     /// Render keys of the sidebar thumbnails, by page (0: none requested).
@@ -650,6 +653,8 @@ impl AppState {
             pdf_history: Default::default(),
             pdf_find_id: 0,
             pdf_find_query: String::new(),
+            pdf_find_pending: false,
+            pdf_find_reveal: true,
             pdf_matches: Vec::new(),
             pdf_match: None,
             pdf_thumb_keys: RefCell::new(Vec::new()),
@@ -2622,17 +2627,18 @@ impl AppState {
         self.model.sync_forward_at(line, column);
     }
 
+    /// Previous/Next move by a row: one page, or two side by side.
     pub fn pdf_prev_page(&mut self) {
-        if self.pdf_page > 0 {
-            self.scroll_pdf_to_page(self.pdf_page - 1);
+        let row = self.pdf_page - self.pdf_page % self.pdf_columns();
+        if row > 0 {
+            self.scroll_pdf_to_page(row.saturating_sub(self.pdf_columns()));
         }
     }
 
     pub fn pdf_next_page(&mut self) {
-        if let Some(doc) = &self.pdf {
-            if self.pdf_page + 1 < doc.page_count() {
-                self.scroll_pdf_to_page(self.pdf_page + 1);
-            }
+        let next = self.pdf_page - self.pdf_page % self.pdf_columns() + self.pdf_columns();
+        if self.pdf.as_ref().is_some_and(|doc| next < doc.page_count()) {
+            self.scroll_pdf_to_page(next);
         }
     }
 
@@ -2642,7 +2648,8 @@ impl AppState {
             self.pdf_scale = self.pdf_fit_scale();
         }
         self.pdf_auto_fit = false;
-        self.pdf_scale = (self.pdf_scale * factor).clamp(0.4, 6.0);
+        // The fit range, so Zoom Out from a small fitted scale never zooms in.
+        self.pdf_scale = (self.pdf_scale * factor).clamp(0.2, 6.0);
         self.render_pdf_page();
     }
 
@@ -2696,7 +2703,10 @@ impl AppState {
         if self.pdf_single_page() {
             return self.pdf_page.min(spans.len().saturating_sub(1));
         }
-        crate::pdf::pdf_page_at_viewport(spans, y, viewport)
+        let first = crate::pdf::pdf_page_at_viewport(spans, y, viewport);
+        // In two-up rows a jump to the right-hand page keeps it current.
+        let same_row = spans.get(self.pdf_page).zip(spans.get(first)).is_some_and(|(a, b)| a.y == b.y);
+        if same_row { self.pdf_page } else { first }
     }
 
     /// Scale that fits the widest page inside the preview scroller.
@@ -2867,8 +2877,12 @@ impl AppState {
         let applied = UI.with(|ui| {
             let Some(scroll) = ui.pdf_scroll.borrow().clone() else { return true };
             let Some(pages) = ui.pdf_pages.borrow().clone() else { return true };
+            let single = self.pdf_single_page().then_some(self.pdf_page);
             let requested = self.pdf_spans()
-                .map(|spans| spans.iter().map(|s| s.y + s.height).fold(0.0, f64::max).round() as i32)
+                .map(|spans| match single {
+                    Some(page) => spans.get(page).map_or(0.0, |s| s.height),
+                    None => spans.iter().map(|s| s.y + s.height).fold(0.0, f64::max),
+                }.round() as i32)
                 .unwrap_or(0);
             if requested > 0 && pages.height() + 4 < requested {
                 let retries = self.pdf_scroll_anchor_retries.get();
@@ -3020,14 +3034,35 @@ impl AppState {
     /// Find in PDF: searches the whole document on the render worker; an
     /// empty query clears the hits.
     pub fn pdf_find(&mut self, query: String) {
+        self.pdf_find_reveal = true;
+        self.start_pdf_find(query);
+    }
+
+    /// A rebuild searches the new bytes but leaves the view and the selected
+    /// hit alone: the reader may be anywhere, typing.
+    fn refresh_pdf_find(&mut self) {
+        self.pdf_find_reveal = false;
+        let query = self.pdf_find_query.clone();
+        self.start_pdf_find(query);
+    }
+
+    fn start_pdf_find(&mut self, query: String) {
         self.pdf_find_id += 1;
-        self.pdf_matches.clear();
-        self.pdf_match = None;
-        self.pdf_find_query = query;
-        if !self.pdf_find_query.trim().is_empty() && self.pdf.is_some() {
-            self.pdf_renderer.find(self.pdf_hash, self.pdf_find_id, self.pdf_find_query.clone());
+        if self.pdf_find_reveal {
+            self.pdf_matches.clear();
+            self.pdf_match = None;
         }
-        self.show_pdf_match();
+        self.pdf_find_query = query;
+        self.pdf_find_pending = !self.pdf_find_query.trim().is_empty() && self.pdf.is_some();
+        if self.pdf_find_pending {
+            self.pdf_renderer.find(self.pdf_hash, self.pdf_find_id, self.pdf_find_query.clone());
+        } else {
+            self.pdf_matches.clear();
+            self.pdf_match = None;
+        }
+        if self.pdf_find_reveal {
+            self.show_pdf_match();
+        }
     }
 
     /// Next/previous hit, wrapping around the document.
@@ -3044,8 +3079,19 @@ impl AppState {
 
     /// Scrolls the selected hit into view, repaints the hits and the count.
     fn show_pdf_match(&mut self) {
+        self.update_pdf_find_status();
+        let Some(hit) = self.pdf_match.and_then(|i| self.pdf_matches.get(i)).copied() else { return };
+        if hit.page != self.pdf_page {
+            self.pdf_page = hit.page;
+            self.render_pdf_page();
+        }
+        self.scroll_pdf_highlight_into_view(hit.page, hit.rect.y1, hit.rect.y2 - hit.rect.y1);
+    }
+
+    /// The hit count and the hits drawn on the pages.
+    fn update_pdf_find_status(&self) {
         let label = match (self.pdf_match, self.pdf_matches.len()) {
-            (_, 0) if self.pdf_find_query.trim().is_empty() => String::new(),
+            (_, 0) if self.pdf_find_query.trim().is_empty() || self.pdf_find_pending => String::new(),
             (_, 0) => tr(self.language, "preview.find_none"),
             (Some(i), n) => format!("{} / {n}", i + 1),
             (None, n) => n.to_string(),
@@ -3058,12 +3104,6 @@ impl AppState {
                 area.queue_draw();
             }
         });
-        let Some(hit) = self.pdf_match.and_then(|i| self.pdf_matches.get(i)).copied() else { return };
-        if hit.page != self.pdf_page {
-            self.pdf_page = hit.page;
-            self.render_pdf_page();
-        }
-        self.scroll_pdf_highlight_into_view(hit.page, hit.rect.y1, hit.rect.y2 - hit.rect.y1);
     }
 
     /// Shows or hides the find bar; hiding clears the hits.
@@ -3110,6 +3150,10 @@ impl AppState {
         crate::panes::fill_pdf_thumbnails(info.page_count());
         *self.pdf_thumb_keys.borrow_mut() = vec![0; info.page_count()];
         self.render_visible_pdf_thumbnails();
+        // New thumbnail widgets have no position until the next layout.
+        if let Some(state) = STATE.with(|slot| slot.borrow().as_ref().cloned()) {
+            glib::idle_add_local_once(move || with_state_mut(&state, |s| s.render_visible_pdf_thumbnails()));
+        }
     }
 
     /// Thumbnails render on demand, only those scrolled into view, so a long
@@ -3124,6 +3168,8 @@ impl AppState {
             let (top, bottom) = (adj.value() - 200.0, adj.value() + adj.page_size() + 200.0);
             ui.pdf_thumb_pictures.borrow().iter().enumerate().filter_map(|(page, picture)| {
                 let bounds = picture.compute_bounds(&column)?;
+                // Not laid out yet: the idle pass after layout picks it up.
+                if bounds.height() <= 0.0 { return None; }
                 let (y0, y1) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
                 (y1 >= top && y0 <= bottom).then_some(page)
             }).collect()
@@ -3136,7 +3182,7 @@ impl AppState {
             let key = pdf_render_key(self.pdf_hash ^ 0x7468_756d_6273, page, scale, invert);
             if keys.get(page) == Some(&key) { continue; }
             if let Some(slot) = keys.get_mut(page) { *slot = key; }
-            self.pdf_renderer.render(self.pdf_hash, key, page, scale, invert);
+            self.pdf_renderer.render_thumbnail(self.pdf_hash, key, page, scale, invert);
         }
     }
 
@@ -3368,7 +3414,7 @@ impl AppState {
             }
             if let Some(entry) = ui.pdf_page_entry.borrow().as_ref() {
                 // Leave a number the user is typing alone.
-                if !entry.has_focus() {
+                if entry.focus_child().is_none() && !entry.has_focus() {
                     entry.set_text(&(self.pdf_page + 1).to_string());
                 }
             }
@@ -5753,17 +5799,23 @@ impl AppState {
                     self.rendered_pdf_key.set(0);
                     self.render_pdf_page();
                     // A rebuild moves the hits; search the new document again.
-                    let query = self.pdf_find_query.clone();
-                    self.pdf_find(query);
+                    self.refresh_pdf_find();
                     self.refresh_pdf_sidebar();
                 }
             }
             WorkspaceMessage::PdfFound { id, matches } => {
                 if id == self.pdf_find_id {
-                    let from = self.pdf_page;
-                    self.pdf_match = matches.iter().position(|m| m.page >= from).or((!matches.is_empty()).then_some(0));
-                    self.pdf_matches = matches;
-                    self.show_pdf_match();
+                    self.pdf_find_pending = false;
+                    if self.pdf_find_reveal {
+                        let from = self.pdf_page;
+                        self.pdf_match = matches.iter().position(|m| m.page >= from).or((!matches.is_empty()).then_some(0));
+                        self.pdf_matches = matches;
+                        self.show_pdf_match();
+                    } else {
+                        self.pdf_match = self.pdf_match.filter(|_| !matches.is_empty()).map(|i| i.min(matches.len() - 1));
+                        self.pdf_matches = matches;
+                        self.update_pdf_find_status();
+                    }
                 }
             }
             WorkspaceMessage::PdfRendered { key, raster } => {

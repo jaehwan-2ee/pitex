@@ -301,6 +301,21 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     pump_until("the link jumped in two-page layout", || position(state).page == 2);
     state.borrow_mut().pdf_zoom_to_fit();
 
+    // Previous/Next move by rows; a jump to a right-hand page keeps it current.
+    state.borrow_mut().pdf_go_to_page_number(1);
+    pump_until("row 1", || state.borrow().pdf_page == 0);
+    state.borrow_mut().pdf_next_page();
+    pump_until("Next goes to the next row", || state.borrow().pdf_page == 2);
+    state.borrow_mut().pdf_next_page();
+    pump_until("and the one after", || state.borrow().pdf_page == 4);
+    state.borrow_mut().pdf_prev_page();
+    pump_until("Previous goes back a row", || state.borrow().pdf_page == 2);
+    state.borrow_mut().pdf_go_to_page_number(4);
+    settle();
+    assert_eq!(state.borrow().pdf_page, 3, "the right-hand page stays current");
+    state.borrow_mut().pdf_go_to_page_number(3);
+    pump_until("page 3, the left of its row", || state.borrow().pdf_page == 2);
+
     state.borrow_mut().set_pdf_page_layout(PDFPageLayout::SinglePage);
     pump_until("only page 3 is on screen", || {
         UI.with(|ui| ui.pdf_page_overlays.borrow().iter().enumerate().all(|(i, o)| o.is_visible() == (i == 2)))
@@ -343,6 +358,26 @@ fn find_outline_and_thumbnails(state: &Rc<RefCell<AppState>>, window: &adw::Appl
     }
     assert_eq!(label(), "8 / 8", "stepping back wraps around");
     pump_until("the last hit's page is on screen", || position(state).page >= 6);
+    // A rebuild re-searches the new bytes without moving the reader or the selected hit.
+    state.borrow_mut().pdf_go_to_page_number(1);
+    pump_until("back on page 1", || position(state).page == 0);
+    let old_hash = state.borrow().pdf_hash;
+    {
+        let mut s = state.borrow_mut();
+        let mut retained = s.model.retained_pdf.clone().unwrap();
+        let mut bytes = retained.pdf.to_vec();
+        bytes.extend_from_slice(b"% rebuilt\n");
+        retained.hash ^= 1;
+        retained.pdf = bytes.into();
+        s.model.retained_pdf = Some(retained);
+        s.refresh_pdf_ui();
+    }
+    pump_until("the rebuilt document was searched", || {
+        let s = state.borrow();
+        s.pdf_hash != old_hash && s.pdf.is_some() && s.pdf_matches.len() == 8 && label() == "8 / 8"
+    });
+    settle();
+    assert_eq!(position(state).page, 0, "the rebuild left the reader on page 1");
     entry.set_text("no such words");
     pump_until("no matches", || label() == tr("en", "preview.find_none"));
     find.set_active(false);
@@ -378,6 +413,12 @@ fn find_outline_and_thumbnails(state: &Rc<RefCell<AppState>>, window: &adw::Appl
     button.emit_clicked();
     pump_until("the thumbnail went to page 2", || position(state).page == 1);
     snap(window, "pdf-thumbnails");
+    // Thumbnail renders never displace the main pages' renders of the same page.
+    let invert = UI.with(|ui| ui.pdf_invert_button.borrow().clone().unwrap());
+    invert.set_active(true);
+    pump_until("main page 2 re-rendered dark beside the thumbnails", || shown(state, 1) && corner_pixel(1)[..3] == [0, 0, 0]);
+    invert.set_active(false);
+    pump_until("light again", || shown(state, 1) && corner_pixel(1)[..3] == [255, 255, 255]);
     sidebar.set_active(false);
     settle();
 }
