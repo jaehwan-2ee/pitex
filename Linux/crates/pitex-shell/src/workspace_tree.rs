@@ -797,6 +797,41 @@ pub(crate) fn install_editor_drop_target(view: &sourceview5::View) {
     view.add_controller(drop);
 }
 
+/// The staging folder of a pasted image, removed however the paste ends.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Ctrl+V with only an image on the clipboard (a screenshot) saves it into
+/// the project and inserts its reference; text and copied files paste as usual.
+pub(crate) fn install_editor_image_paste(view: &sourceview5::View) {
+    view.connect_paste_clipboard(|view| {
+        let clipboard = view.clipboard();
+        let formats = clipboard.formats();
+        if !formats.contains_type(gdk::Texture::static_type())
+            || formats.contain_mime_type("text/plain")
+            || formats.contains_type(glib::Type::STRING)
+            || formats.contains_type(gdk::FileList::static_type())
+            || !view.is_editable()
+        {
+            return;
+        }
+        view.stop_signal_emission_by_name("paste-clipboard");
+        clipboard.read_texture_async(gio::Cancellable::NONE, |result| {
+            if let Ok(Some(texture)) = result {
+                let png = texture.save_to_png_bytes();
+                crate::app_ui::with_app_state_mut(move |s| {
+                    s.paste_image_into_editor(&png);
+                });
+            }
+        });
+    });
+}
+
 // ─── AppState workspace methods ─────────────────────────────────────────────
 
 impl AppState {
@@ -2136,6 +2171,16 @@ impl AppState {
     /// Copies external items in on a worker thread, local or remote: a large
     /// folder must not freeze the window.
     pub fn apply_workspace_copy_in(&mut self, ops: &[TransferOp], policy: ConflictChoice) -> Result<(), String> {
+        self.copy_in_then(ops, policy, |_, _| {})
+    }
+
+    /// `then` runs on the GTK thread with what the copy created.
+    fn copy_in_then(
+        &mut self,
+        ops: &[TransferOp],
+        policy: ConflictChoice,
+        then: impl FnOnce(&mut AppState, &[PathBuf]) + 'static,
+    ) -> Result<(), String> {
         let root = self
             .model
             .project_url
@@ -2237,6 +2282,7 @@ impl AppState {
                     st.refresh_after_document_change();
                     st.install_watchers();
                 }
+                then(st, &created);
                 error.map_or(Ok(()), Err)
             },
         )
@@ -2334,6 +2380,91 @@ impl AppState {
         )
     }
 
+    /// Saves a pasted image as `figures/pasted-N.png` beside the snippet base
+    /// and inserts its reference at the caret, through the same copy and drop
+    /// paths as dragging a file in. Mirrors Swift `pasteImageForEditor`.
+    pub fn paste_image_into_editor(&mut self, png: &[u8]) -> bool {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return false;
+        }
+        let (Some(editor), Some(active), Some(root)) =
+            (self.editor.clone(), self.model.active_document_url.clone(), self.model.project_url.clone())
+        else {
+            return false;
+        };
+        let build_root_dir = self
+            .model
+            .build_source_url()
+            .and_then(|u| u.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| root.clone());
+        let figures = workspace_ops::drop_base_dir(&active, &build_root_dir, &editor.text()).join("figures");
+        let existing: HashSet<String> = std::fs::read_dir(&figures)
+            .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let name = workspace_ops::pasted_image_name(&existing);
+        let staging = RemoveDirOnDrop(
+            std::env::temp_dir().join(format!("pitex-paste-{}-{}", std::process::id(), glib::monotonic_time())),
+        );
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let png = png.to_vec();
+        let text_at_paste = editor.text();
+        let buffer = editor.buffer();
+        let caret = buffer.iter_at_mark(&buffer.get_insert()).offset();
+        let selection = buffer.selection_bounds().map_or((caret, caret), |(start, end)| (start.offset(), end.offset()));
+        // On a worker like every copy-in: making figures/ on an SSH project is a remote call.
+        let started = self.run_file_op(
+            true,
+            move || {
+                std::fs::create_dir_all(&staging.0).map_err(|e| e.to_string())?;
+                let staged = staging.0.join(&name);
+                std::fs::write(&staged, &png).map_err(|e| e.to_string())?;
+                if !figures.is_dir() {
+                    match (&remote, workspace_ops::relative_posix_path(&figures, &root)) {
+                        // create_directory mirrors the folder itself and takes the mirror write gate.
+                        (Some(sync), Some(rel)) => match sync.create_directory(&rel) {
+                            Err(remote_core::SshError::Remote { status: 17, .. }) => {
+                                let _write_gate = remote_core::MirrorWrites::shared().ticket();
+                                std::fs::create_dir_all(&figures).map_err(|e| e.to_string())?;
+                            }
+                            other => other.map_err(|e| e.to_string())?,
+                        },
+                        _ => std::fs::create_dir_all(&figures).map_err(|e| e.to_string())?,
+                    }
+                }
+                let ops = workspace_ops::plan_copy_in(&[staged], &figures, &root).map_err(|e| e.to_string())?;
+                Ok((ops, staging))
+            },
+            move |st, (ops, staging)| {
+                st.copy_in_then(&ops, ConflictChoice::KeepBoth, move |st, created| {
+                    drop(staging);
+                    let Some(saved) = created.first() else { return };
+                    // The copy took a while: edits made meanwhile move the target to the caret,
+                    // and another tab gets no insert, as on the Mac.
+                    let editor = st.editor.clone().filter(|_| st.model.active_document_url.as_ref() == Some(&active));
+                    let inserted = editor.is_some_and(|editor| {
+                        let buffer = editor.buffer();
+                        if editor.text() == text_at_paste {
+                            buffer.select_range(&buffer.iter_at_offset(selection.0), &buffer.iter_at_offset(selection.1));
+                        } else {
+                            let caret = buffer.iter_at_mark(&buffer.get_insert());
+                            buffer.place_cursor(&caret);
+                        }
+                        st.handle_editor_file_drop(created, None)
+                    });
+                    if !inserted {
+                        let name = saved.file_name().unwrap_or_default().to_string_lossy();
+                        st.toast(&crate::l10n::tr1(st.language, "workspace.pasted_image_not_inserted", &name));
+                    }
+                })
+            },
+        );
+        if let Err(error) = &started {
+            self.toast(error);
+        }
+        started.is_ok()
+    }
+
     // ── Drag-and-drop: Workspace file into Editor ───────────────────────────
 
     pub fn handle_editor_file_drop(
@@ -2386,6 +2517,10 @@ impl AppState {
             .unwrap_or_else(|| buffer.iter_at_mark(&buffer.get_insert()));
 
         buffer.begin_user_action();
+        if coords.is_none() && buffer.delete_selection(true, true) {
+            // A keyboard insert (image paste) replaces the selection.
+            iter = buffer.iter_at_mark(&buffer.get_insert());
+        }
         buffer.place_cursor(&iter);
         buffer.insert(&mut iter, &snippet);
         buffer.end_user_action();
@@ -2706,6 +2841,30 @@ mod gtk_tests {
         }
         assert_eq!(state.borrow().editor.as_ref().unwrap().text(), main_tex);
 
+        // 5b. A pasted image lands in figures/ and replaces the selection.
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            let selected = "% \\input{chapters/intro}";
+            let start = main_tex.find(selected).unwrap() as i32;
+            buf.select_range(&buf.iter_at_offset(start), &buf.iter_at_offset(start + selected.len() as i32));
+        }
+        assert!(state.borrow_mut().paste_image_into_editor(b"png"));
+        {
+            // Selected while the copy runs: not what the reference replaces.
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.select_range(&buf.iter_at_offset(0), &buf.iter_at_offset(10));
+        }
+        drive("pasted image inserted", Duration::from_secs(5), &|| {
+            !file_op_running()
+                && state.borrow().editor.as_ref().unwrap().text().contains("\\includegraphics{figures/pasted-1.png}")
+        });
+        assert_eq!(std::fs::read(project.join("figures/pasted-1.png")).unwrap(), b"png");
+        let editor_text = state.borrow().editor.as_ref().unwrap().text();
+        assert!(editor_text.contains("\\includegraphics{figures/pasted-1.png}"), "{editor_text}");
+        assert!(!editor_text.contains("% \\input"), "{editor_text}");
+        state.borrow().editor.as_ref().unwrap().buffer().undo();
+        assert_eq!(state.borrow().editor.as_ref().unwrap().text(), main_tex);
+
         // 6. External OS drag-and-drop copy-in with conflict prompt -> Keep Both preserves original.
         state
             .borrow_mut()
@@ -3017,6 +3176,13 @@ mod gtk_tests {
         });
         landed("folder created", &|| {
             remote_root.join("sections").is_dir() && visible_ws_row_names().contains(&"sections".to_string())
+        });
+        // Pasting an image creates figures/ on the device and uploads into it.
+        quick("paste image", &|| {
+            assert!(state.borrow_mut().paste_image_into_editor(b"png"));
+        });
+        landed("image pasted", &|| {
+            std::fs::read(remote_root.join("figures/pasted-1.png")).is_ok_and(|bytes| bytes == b"png")
         });
         quick("create file", &|| {
             state.borrow_mut().workspace_create_file("sections", "part1.tex").unwrap();

@@ -22,6 +22,16 @@ public enum WorkspacePathRules {
         return String(relativePath[relativePath.index(after: slash)...])
     }
 
+    /// Name for an image pasted into the editor: the first `pasted-N.png`
+    /// not in `existingNames` (compared case-insensitively, as on APFS).
+    /// Mirrors Rust `workspace_ops::pasted_image_name`.
+    public static func pastedImageName(existingNames: Set<String>) -> String {
+        let taken = Set(existingNames.map { $0.lowercased() })
+        var index = 1
+        while taken.contains("pasted-\(index).png") { index += 1 }
+        return "pasted-\(index).png"
+    }
+
     public static func join(directory: String, name: String) -> String {
         directory.isEmpty ? name : "\(directory)/\(name)"
     }

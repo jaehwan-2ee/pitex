@@ -760,6 +760,7 @@
 "workspace.unset_main_file" = "取消固定主文件";
 "workspace.ssh_unavailable_suffix" = "（SSH 不可用）";
 "workspace.ssh_trash_unavailable" = "SSH 项目不支持移到废纸篓。Pitex 不会永久删除远程文件。";
+"workspace.pasted_image_not_inserted" = "图像已存储为 %@，但未插入其引用。";
 "workspace.ssh_finder_unavailable" = "SSH 项目不支持在访达中显示。";
 "workspace.ssh_default_app_unavailable" = "SSH 项目不支持使用默认应用打开。";
 "workspace.prompt_new_file_title" = "新建文件";

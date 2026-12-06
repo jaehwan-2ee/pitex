@@ -98,9 +98,7 @@ extension WorkspaceModel {
         }
         guard !projectRelativePaths.isEmpty else { return nil }
         let activeRel = try? Self.relativePath(for: activeURL, root: root).rawValue
-        let baseURL = activeDocumentIsMarkdown ? activeURL : (buildSourceURL() ?? activeURL)
-        let baseRel = (try? Self.relativePath(for: baseURL, root: root).rawValue) ?? ""
-        let baseDir = WorkspacePathRules.parentDirectory(of: baseRel)
+        let baseDir = editorSnippetBaseDirectory(root: root, active: activeURL)
         let activeText = environment?.editor.text ?? documentSnapshot?.text ?? ""
         return WorkspaceDropSnippet.snippet(
             for: projectRelativePaths,
@@ -110,6 +108,54 @@ extension WorkspaceModel {
             activeDocumentIsMarkdown: activeDocumentIsMarkdown,
             preferInclude: optionPressed
         )
+    }
+
+    /// The project directory editor snippets are relative to: the
+    /// Markdown file's own folder, else the build target's.
+    private func editorSnippetBaseDirectory(root: URL, active: URL) -> String {
+        let baseURL = activeDocumentIsMarkdown ? active : (buildSourceURL() ?? active)
+        return WorkspacePathRules.parentDirectory(of: (try? Self.relativePath(for: baseURL, root: root).rawValue) ?? "")
+    }
+
+    /// ⌘V with an image on the clipboard: saves it as `figures/pasted-N.png`
+    /// beside the snippet base and inserts its `\includegraphics` (or
+    /// Markdown image) in place of `selection`, through the same copy and
+    /// drop paths as dragging a file in from Finder.
+    func pasteImageForEditor(_ png: Data, replacing selection: NSRange) -> Bool {
+        guard let root = projectURL, let active = activeDocumentURL, let editor = environment?.editor,
+              ensureWritableProject() else { return false }
+        let directory = WorkspacePathRules.join(directory: editorSnippetBaseDirectory(root: root, active: active), name: "figures")
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(directory).path)) ?? []
+        let name = WorkspacePathRules.pastedImageName(existingNames: Set(existing))
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-paste-\(UUID().uuidString)")
+        let staged = staging.appendingPathComponent(name)
+        do {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            try png.write(to: staged)
+        } catch {
+            workspaceOperationNotice = error.localizedDescription
+            return false
+        }
+        let textAtPaste = editor.text
+        Task { @MainActor [weak self] in
+            defer { try? FileManager.default.removeItem(at: staging) }
+            var copied: [URL] = []
+            guard let self,
+                  await copyExternalItems([staged], intoDirectory: directory,
+                                          resolveConflict: { _, _ in (.keepBoth, false) },
+                                          onCopied: { copied = $0 }),
+                  let saved = copied.first else { return }
+            // Edits made while copying move the paste target; fall back to the caret.
+            let inserted = environment?.editor === editor && (editor.text == textAtPaste
+                ? editor.performFileDrop(copied, at: selection.location, replacing: selection.length)
+                : editor.performFileDrop(copied))
+            // Another tab or an input method took the editor meanwhile: say where the image went.
+            if !inserted {
+                workspaceOperationNotice = String(format: String(localized: "workspace.pasted_image_not_inserted"),
+                                                  saved.lastPathComponent)
+            }
+        }
+        return true
     }
 
     // MARK: - Context / system actions
@@ -750,7 +796,8 @@ extension WorkspaceModel {
         _ externalURLs: [URL],
         intoDirectory targetDirectory: String,
         resolveConflict: ((String, Bool) -> (choice: WorkspaceConflictChoice, applyToAll: Bool))? = nil,
-        registerUndo: Bool = true
+        registerUndo: Bool = true,
+        onCopied: (([URL]) -> Void)? = nil
     ) async -> Bool {
         guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
         // The copy leaves the main actor, so the project can change meanwhile.
@@ -900,6 +947,7 @@ extension WorkspaceModel {
         await rescanProjectNow()
         if !copiedPaths.isEmpty { workspaceSelectRequest = copiedPaths }
         refreshGit()
+        onCopied?(copiedURLs)
         return !copiedPaths.isEmpty
     }
 

@@ -760,6 +760,7 @@
 "workspace.unset_main_file" = "Открепить главный файл";
 "workspace.ssh_unavailable_suffix" = " (недоступно для SSH)";
 "workspace.ssh_trash_unavailable" = "Перемещение в Корзину недоступно для SSH-проектов. Pitex никогда не удаляет удалённые файлы безвозвратно.";
+"workspace.pasted_image_not_inserted" = "Изображение сохранено как %@, но ссылка на него не вставлена.";
 "workspace.ssh_finder_unavailable" = "Показ в Finder недоступен для SSH-проектов.";
 "workspace.ssh_default_app_unavailable" = "Открытие в приложении по умолчанию недоступно для SSH-проектов.";
 "workspace.prompt_new_file_title" = "Новый файл";
