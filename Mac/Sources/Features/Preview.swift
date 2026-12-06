@@ -1469,6 +1469,10 @@ final class PDFViewControls: ObservableObject {
     /// again when the pane resizes or the layout changes.
     @Published private(set) var fitsPage = false
     private var fitPageScale: CGFloat = 0
+    /// Height of the document's tallest page in points (0: not measured).
+    /// Fit Page fits that one, like Linux, so every page fits and scrolling
+    /// never refits.
+    private var tallestPage: CGFloat = 0
     /// The document's outline, flattened depth-first.
     @Published private(set) var outline: [PDFOutlineEntry] = []
     @Published private(set) var findCount = 0
@@ -1534,7 +1538,9 @@ final class PDFViewControls: ObservableObject {
     /// search runs again on the new bytes without moving the view.
     private func documentChanged() {
         refresh()
-        applyFitPage()
+        tallestPage = 0
+        // After the swap has put the reader's scale and place back.
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.applyFitPage() } }
         outline = pdfView?.document?.outlineRoot.map(PDFOutlineEntry.flatten) ?? []
         search(findQuery, reveal: false)
     }
@@ -1665,13 +1671,18 @@ final class PDFViewControls: ObservableObject {
     }
 
     private func applyFitPage() {
-        guard fitsPage, let view = pdfView, let page = view.currentPage ?? view.document?.page(at: 0) else { return }
-        let box = page.bounds(for: view.displayBox).size
-        let pageHeight = page.rotation % 180 == 0 ? box.height : box.width
+        guard fitsPage, let view = pdfView, let document = view.document else { return }
+        if tallestPage == 0 {
+            tallestPage = (0..<document.pageCount).reduce(0) { tallest, index in
+                guard let page = document.page(at: index) else { return tallest }
+                let box = page.bounds(for: view.displayBox).size
+                return max(tallest, page.rotation % 180 == 0 ? box.height : box.width)
+            }
+        }
         let margins = view.displaysPageBreaks ? view.pageBreakMargins : NSEdgeInsets()
         let room = view.bounds.height - margins.top - margins.bottom
-        guard pageHeight > 0, room > 0 else { return }
-        let fit = min(view.scaleFactorForSizeToFit, room / pageHeight)
+        guard tallestPage > 0, room > 0 else { return }
+        let fit = min(view.scaleFactorForSizeToFit, room / tallestPage)
         // Before the scale changes: the change notification compares against it.
         fitPageScale = min(max(fit, 0.2), 6)
         view.autoScales = false
