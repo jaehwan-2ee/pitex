@@ -3722,7 +3722,16 @@ final class WorkspaceModel: ObservableObject {
     func cleanBuildArtifacts() {
         guard let root = projectURL, let relative = buildSourceRelativePath() else { return }
         let stem = (relative as NSString).deletingPathExtension
-        BuildOutputCleaner.clean(stem: stem, extensions: Self.generatedOutputExtensions, in: root)
+        let sources = projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
+        let targets = BuildOutputCleaner.targets(stem: stem, extensions: Self.generatedOutputExtensions, sources: sources)
+        BuildOutputCleaner.clean(targets, in: root)
+        if let sync = remote?.sync {
+            Task {
+                do { try await sync.removeBuildOutputs(targets) } catch {
+                    terminalSession.feed("\u{001B}[33mcould not clean on the device: \(error.localizedDescription)\u{001B}[0m\r\n")
+                }
+            }
+        }
         latestBuiltPDFName = nil
         // The binding's PDF and .synctex are gone; an editing preview's live in its session.
         if retainedPDF?.isEmbeddedPreview != true {
