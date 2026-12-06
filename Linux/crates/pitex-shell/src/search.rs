@@ -158,16 +158,28 @@ impl EditorSearch {
     }
 }
 
-/// Replaces a UTF-16 range of `buffer` as one user action, so it undoes in
-/// one step.
-pub fn apply_utf16_edit(buffer: &sourceview5::Buffer, range: std::ops::Range<usize>, replacement: &str) {
+/// Applies ascending, non-overlapping UTF-16 `edits` back to front as one
+/// user action (one undo step), so the caret, marks and folds between them
+/// stay put.
+pub fn apply_utf16_edits(buffer: &sourceview5::Buffer, edits: &[(std::ops::Range<usize>, String)]) {
     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-    let start_char = gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.start) as i32;
-    let end_char = gtk_editor_adapter::utf16_offset_to_char_offset(&text, range.end) as i32;
+    let (mut chars, mut units, mut offset) = (text.chars(), 0, 0);
+    let mut char_offset = |target: usize| {
+        while units < target {
+            let Some(c) = chars.next() else { break };
+            units += c.len_utf16();
+            offset += 1;
+        }
+        offset
+    };
+    let spans: Vec<(i32, i32, &str)> =
+        edits.iter().map(|(range, text)| (char_offset(range.start), char_offset(range.end), text.as_str())).collect();
     buffer.begin_user_action();
-    buffer.delete(&mut buffer.iter_at_offset(start_char), &mut buffer.iter_at_offset(end_char));
-    if !replacement.is_empty() {
-        buffer.insert(&mut buffer.iter_at_offset(start_char), replacement);
+    for (start, end, replacement) in spans.into_iter().rev() {
+        buffer.delete(&mut buffer.iter_at_offset(start), &mut buffer.iter_at_offset(end));
+        if !replacement.is_empty() {
+            buffer.insert(&mut buffer.iter_at_offset(start), replacement);
+        }
     }
     buffer.end_user_action();
 }

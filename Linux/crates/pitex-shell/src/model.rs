@@ -290,9 +290,9 @@ enum DiskTransform {
 /// Outcome of a project-wide Replace all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectReplace {
-    /// UTF-16 range of the active document and its replacement, applied
-    /// through the editor as one undoable edit.
-    pub active_edit: Option<(std::ops::Range<usize>, String)>,
+    /// UTF-16 ranges of the active document (ascending) and their
+    /// replacements, applied through the editor as one undoable edit.
+    pub active_edits: Vec<(std::ops::Range<usize>, String)>,
     pub files: usize,
     pub matches: usize,
     /// Open files with unsaved changes that are not the active editor.
@@ -3802,7 +3802,7 @@ impl WorkspaceModel {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
                 let (new_text, count) = compiled.replace_all(&text, replacement);
                 if count > 0 {
-                    done.active_edit = Some(project_core::search::changed_span(&text, &new_text));
+                    done.active_edits = vec![project_core::search::changed_span(&text, &new_text)];
                     done.files += 1;
                     done.matches += count;
                 }
@@ -3847,6 +3847,10 @@ impl WorkspaceModel {
         if !file.is_file() {
             return Some(missing);
         }
+        // Project sources open in the editor, anything else in its default app.
+        if !self.is_active_document(&file) && !(self.project_files.contains(&file) && Self::is_source_file(&file)) {
+            return Some(Definition::External(file));
+        }
         let (line, column) = retained.index.snapshots.get(&location.source_id).map_or((1, 0), |snapshot| {
             let before = &snapshot.source[..location.range.utf8_offset as usize];
             let line_start = before.rfind('\n').map_or(0, |i| i + 1);
@@ -3870,10 +3874,10 @@ impl WorkspaceModel {
     }
 
     /// Rename Label in every project .tex file that uses `old`: the active
-    /// document's change comes back as one editor edit (`editor_text` is
-    /// its buffer), the others are rewritten on disk. Nothing changes when
-    /// an open file other than the active one uses `old` and has unsaved
-    /// edits.
+    /// document's keys come back as editor edits, one per key, applied as one
+    /// undo step (`editor_text` is its buffer), the others are rewritten on
+    /// disk. Nothing changes when an open file other than the active one
+    /// uses `old` and has unsaved edits.
     pub fn rename_label(&mut self, old: &str, new: &str, editor_text: Option<String>) -> Result<ProjectReplace, RenameError> {
         if !ProjectLanguageIndex::is_valid_label(new) {
             return Err(RenameError::Invalid);
@@ -3884,9 +3888,8 @@ impl WorkspaceModel {
         if self.project_label_keys.contains(new) {
             return Err(RenameError::Exists(new.to_string()));
         }
-        let is_tex = |url: &Path| url.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"));
-        let mut files: Vec<PathBuf> = self.project_files.iter().filter(|url| is_tex(url)).cloned().collect();
-        if let Some(active) = self.active_document_url.clone().filter(|url| is_tex(url) && !files.contains(url)) {
+        let mut files: Vec<PathBuf> = self.project_files.iter().filter(|url| Self::is_tex(url)).cloned().collect();
+        if let Some(active) = self.active_document_url.clone().filter(|url| Self::is_tex(url) && !files.contains(url)) {
             files.push(active);
         }
         let mut changes = Vec::new();
@@ -3898,19 +3901,34 @@ impl WorkspaceModel {
                 self.live_text(&url).or_else(|| read_text_capped(&url))
             };
             let Some(text) = text else { continue };
-            let (new_text, count) = ProjectLanguageIndex::rename_label(&text, old, new);
-            if count == 0 {
+            let ranges = ProjectLanguageIndex::label_key_ranges(&text, old);
+            if ranges.is_empty() {
                 continue;
             }
             if !active && self.unsaved_in_background(&url) {
                 return Err(RenameError::Dirty(url));
             }
-            changes.push((url, active.then(|| project_core::search::changed_span(&text, &new_text)), count));
+            let edits = active.then(|| {
+                // UTF-16 offsets, counted once from the start for all keys.
+                let (mut units, mut at) = (0, 0);
+                ranges
+                    .iter()
+                    .map(|range| {
+                        let start = range.utf8_offset as usize;
+                        units += utf16_len(&text[at..start]);
+                        at = start + range.utf8_length as usize;
+                        let key_start = units;
+                        units += utf16_len(&text[start..at]);
+                        (key_start..units, new.to_string())
+                    })
+                    .collect()
+            });
+            changes.push((url, edits, ranges.len()));
         }
         let mut done = ProjectReplace::default();
-        for (url, active_edit, mut count) in changes {
-            if active_edit.is_some() {
-                done.active_edit = active_edit;
+        for (url, active_edits, mut count) in changes {
+            if let Some(edits) = active_edits {
+                done.active_edits = edits;
             } else {
                 match self.transform_file_on_disk(&url, |disk| {
                     let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);

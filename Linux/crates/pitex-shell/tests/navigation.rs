@@ -75,6 +75,34 @@ fn go_to_definition_follows_labels_citations_includes_and_graphics() {
     assert_eq!(at("See"), None);
 }
 
+/// A target that is not one of the project's source files opens in its
+/// default app, like a click on it in the Workspace tree.
+#[test]
+fn go_to_definition_opens_only_project_sources_in_the_editor() {
+    let dir = temp_dir("external");
+    let text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/plot.tikz}\n\\input{extra}\n\\input{chapters/intro}\n\\end{document}\n";
+    let main = write(&dir.0.join("main.tex"), text);
+    let intro = write(&dir.0.join("chapters/intro.tex"), "Intro\n");
+    let tikz = write(&dir.0.join("figs/plot.tikz"), "\\begin{tikzpicture}\\end{tikzpicture}\n");
+    let extra = write(&dir.0.join("extra.tex"), "Not listed\n");
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), intro.clone(), tikz.clone()];
+    model.automatic_build_target = Some(main.clone());
+    model.active_document_url = Some(main.clone());
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("main").unwrap(),
+        path: NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
+    model.refresh_structure();
+
+    let mut at = |needle: &str| model.definition_at(text, text.find(needle).unwrap() + 2);
+    assert_eq!(at("figs/plot.tikz"), Some(Definition::External(tikz)));
+    assert_eq!(at("extra"), Some(Definition::External(extra)));
+    assert_eq!(at("chapters/intro"), Some(Definition::Source(intro, 1, 0)));
+}
+
 #[test]
 fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file() {
     let dir = temp_dir("rename");
@@ -101,9 +129,10 @@ fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file()
     let done = model.rename_label("a", "sec:new", None).unwrap();
     assert_eq!(std::fs::read_to_string(&other).unwrap(), "\\ref{sec:new} and \\ref{ab}\n");
     assert_eq!(std::fs::read_to_string(&main).unwrap(), main_text, "the active file goes through the editor");
-    let (range, replacement) = done.active_edit.expect("an edit for the active document");
-    let edited = format!("{}{}{}", &main_text[..range.start], replacement, &main_text[range.end..]);
-    assert_eq!(edited, "\\section{A}\\label{sec:new}\\label{b}\nSee \\ref{sec:new}.\n");
+    // One edit per key, so text between the keys (and the caret, folds
+    // and marks there) is never replaced.
+    let key = "sec:new".to_string();
+    assert_eq!(done.active_edits, [(18..19, key.clone()), (39..40, key)]);
     assert_eq!((done.files, done.matches), (2, 3));
 }
 

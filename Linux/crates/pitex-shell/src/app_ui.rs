@@ -1500,9 +1500,19 @@ impl AppState {
         });
     }
 
-    /// Ctrl+click → forward SyncTeX; mark-set → selection attachment.
+    /// Ctrl+click → forward SyncTeX; mark-set → selection attachment;
+    /// `EDITOR_SHORTCUTS`.
     fn install_editor_controllers(&self) {
         let Some(editor) = &self.editor else { return };
+        let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        for (trigger, action) in EDITOR_SHORTCUTS {
+            shortcuts.add_shortcut(gtk4::Shortcut::new(
+                gtk4::ShortcutTrigger::parse_string(trigger),
+                Some(gtk4::NamedAction::new(action)),
+            ));
+        }
+        editor.view().add_controller(shortcuts);
         let click = gtk4::GestureClick::new();
         click.set_button(1);
         // Weak: the view owns this controller — a strong capture kept every
@@ -2419,8 +2429,8 @@ impl AppState {
             }
             Ok(_) if new == old => None,
             Ok(done) => {
-                if let (Some((range, text)), Some(editor)) = (done.active_edit.clone(), self.editor.clone()) {
-                    crate::search::apply_utf16_edit(editor.buffer(), range, &text);
+                if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
+                    crate::search::apply_utf16_edits(editor.buffer(), &done.active_edits);
                     self.refresh_after_document_change();
                 }
                 self.model.refresh_structure();
@@ -2571,7 +2581,7 @@ impl AppState {
     pub fn todo_edit_action(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
         if let Some((range, replacement)) = self.model.edit_todo(item, edit) {
             if let Some(editor) = self.editor.clone() {
-                crate::search::apply_utf16_edit(editor.buffer(), range, &replacement);
+                crate::search::apply_utf16_edits(editor.buffer(), &[(range, replacement)]);
             }
             self.refresh_after_document_change();
         } else {
@@ -7194,6 +7204,12 @@ fn utf16_to_line_col(text: &str, utf16_offset: usize) -> (usize, usize) {
     (line, utf16_offset.saturating_sub(line_start_units))
 }
 
+/// Go to Line, Go to Definition and Rename Label act on the editor only
+/// (Ctrl+G is cancel in nano and emacs, F2 renames in the Workspace tree),
+/// so they are shortcuts of the source view, not window accelerators.
+const EDITOR_SHORTCUTS: [(&str, &str); 3] =
+    [("<Control>g", "win.gotoline"), ("F12", "win.gotodefinition"), ("F2", "win.renamelabel")];
+
 /// (0-based line, 0-based column in characters) → UTF-16 offset.
 fn line_col_to_utf16(text: &str, line: usize, column: usize) -> usize {
     let mut units = 0usize;
@@ -8797,7 +8813,12 @@ fn build_chrome(
         ("command.go_to_definition", "win.gotodefinition"),
         ("command.rename_label", "win.renamelabel"),
     ] {
-        navigation_section.append(Some(&tr(lang, key)), Some(action));
+        let item = gio::MenuItem::new(Some(&tr(lang, key)), Some(action));
+        // Editor keys are no window accelerator, so the item names its key itself.
+        if let Some((accel, _)) = EDITOR_SHORTCUTS.iter().find(|(_, name)| *name == action) {
+            item.set_attribute_value("accel", Some(&accel.to_variant()));
+        }
+        navigation_section.append_item(&item);
     }
     primary.append_section(None, &navigation_section);
     let build_section = gio::Menu::new();
@@ -8945,19 +8966,16 @@ fn build_chrome(
     }
 
     // ── keyboard shortcuts — the macOS `AppCommands` accelerator surface:
-    // ⌘N new, ⌘O open, ⌘P quick open, ⌘⇧P pin, ⌘L go to line (Ctrl+G
-    // here), ⌘⇧O go to symbol, F12 definition, F2 rename label, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
+    // ⌘N new, ⌘O open, ⌘P quick open, ⌘⇧P pin, ⌘⇧O go to symbol, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
     // ⌘/ comment, ⌘⇧A send-selection, ⌘B build, ⌘. cancel, ⌘⌃B custom,
     // ⌘⇧J sync, ⌘T left sidebar, ⌘⌥P inspector, ⌘⇧Y bottom panel. (⌘ maps to
-    // Ctrl; macOS Control+Command pairs map to Ctrl+Alt here.)
+    // Ctrl; macOS Control+Command pairs map to Ctrl+Alt here.) ⌘L go to line
+    // (Ctrl+G here), F12 definition and F2 rename label are EDITOR_SHORTCUTS.
     app.set_accels_for_action("win.newdoc", &["<Control>n"]);
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.quickopen", &["<Control>p"]);
     app.set_accels_for_action("win.pintarget", &["<Control><Shift>p"]);
-    app.set_accels_for_action("win.gotoline", &["<Control>g"]);
     app.set_accels_for_action("win.gotosymbol", &["<Control><Shift>o"]);
-    app.set_accels_for_action("win.gotodefinition", &["F12"]);
-    app.set_accels_for_action("win.renamelabel", &["F2"]);
     app.set_accels_for_action("win.close", &["<Control>w"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
@@ -10538,8 +10556,8 @@ impl AppState {
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
         if let Ok(done) = self.model.replace_in_project(&files, &options, &replacement, editor_text) {
-            if let (Some((range, text)), Some(editor)) = (done.active_edit.clone(), self.editor.clone()) {
-                crate::search::apply_utf16_edit(editor.buffer(), range, &text);
+            if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
+                crate::search::apply_utf16_edits(editor.buffer(), &done.active_edits);
                 self.refresh_after_document_change();
             }
             let mut note = trn(
@@ -12317,10 +12335,31 @@ mod navigation_tests {
         drive_until("the picker closes", || picker().is_none());
     }
 
+    /// Runs xdotool while the main loop keeps turning.
+    fn xdotool(arguments: &[&str]) {
+        let context = glib::MainContext::default();
+        let mut child = std::process::Command::new("xdotool").args(arguments).spawn().expect("xdotool");
+        while child.try_wait().unwrap().is_none() {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let settle = std::time::Instant::now() + Duration::from_millis(300);
+        drive_until(&format!("xdotool {arguments:?} settles"), || std::time::Instant::now() > settle);
+    }
+
+    /// A real key press on X window `window`, routed by GTK like a user's.
+    fn press(window: &str, key: &str) {
+        xdotool(&["windowfocus", "--sync", window]);
+        xdotool(&["key", "--clearmodifiers", key]);
+    }
+
     /// Go to Definition, Go to Line, Go to Symbol, Quick Open and Rename
-    /// Label through their window actions, as the keys and menu run them.
+    /// Label from their keys and window actions. F2, F12 and Ctrl+G belong
+    /// to the editor: in the Workspace tree F2 renames the file.
     #[test]
-    #[ignore = "requires a GTK display (use xvfb-run)"]
+    #[ignore = "requires a GTK display and xdotool (use xvfb-run)"]
     #[allow(deprecated)]
     fn navigation_commands_move_the_caret_open_files_and_rename_labels() {
         let root = std::env::temp_dir().join(format!("pitex-navigation-ui-{}", std::process::id()));
@@ -12342,7 +12381,11 @@ mod navigation_tests {
             "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\\label{sec:intro}\nSee \\ref{sec:intro}.\n\\input{chapters/a}\n\\end{document}\n",
         )
         .unwrap();
-        std::fs::write(project.join("chapters/a.tex"), "\\section{A}\nBack to \\ref{sec:intro}.\n").unwrap();
+        std::fs::write(
+            project.join("chapters/a.tex"),
+            "\\section{A}\nBack to \\ref{sec:intro}.\nAgain \\ref{sec:intro}.\n",
+        )
+        .unwrap();
 
         adw::init().unwrap();
         let app = adw::Application::builder().application_id("app.pitex.NavigationCommands").build();
@@ -12368,12 +12411,50 @@ mod navigation_tests {
             buffer.place_cursor(&buffer.iter_at_line_offset(line, column).unwrap());
         };
         let at = |file: &str, line: i32, column: i32| (file.to_string(), line, column);
+        let dialog = || {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::MessageDialog>().ok())
+                .find(|d| d.is_visible())
+        };
+        let entry_text = |d: &gtk4::MessageDialog| descendant::<gtk4::Entry>(d.upcast_ref()).unwrap().text().to_string();
+        window.set_title(Some("PitexNavigationKeys"));
+        let xid = std::cell::RefCell::new(String::new());
+        drive_until("X knows the window by its title", || {
+            let search = std::process::Command::new("xdotool").args(["search", "--name", "^PitexNavigationKeys$"]).output().unwrap();
+            *xid.borrow_mut() = String::from_utf8(search.stdout).unwrap().lines().next().unwrap_or_default().to_string();
+            !xid.borrow().is_empty()
+        });
+        let xid = xid.into_inner();
 
+        // In the Workspace tree F2 renames the selected file, and F12 and
+        // Ctrl+G do not move the editor, even with its caret on a reference.
         place(3, 12);
-        run("win.gotodefinition");
+        let tree = UI.with(|ui| ui.workspace_list.borrow().clone()).unwrap();
+        state.borrow_mut().workspace_selection.select_single("main.tex");
+        xdotool(&["windowfocus", "--sync", &xid]);
+        tree.grab_focus();
+        drive_until("the tree has the focus", || tree.has_focus());
+        press(&xid, "F2");
+        drive_until("F2 in the tree asks for a file name", || dialog().is_some());
+        assert_eq!(entry_text(&dialog().unwrap()), "main.tex", "F2 in the tree renames the file");
+        dialog().unwrap().response(gtk4::ResponseType::Cancel);
+        drive_until("the file prompt closes", || dialog().is_none());
+        xdotool(&["windowfocus", "--sync", &xid]);
+        tree.grab_focus();
+        drive_until("the tree has the focus again", || tree.has_focus());
+        press(&xid, "F12");
+        press(&xid, "ctrl+g");
+        assert_eq!(caret(), at("main.tex", 3, 12), "F12 in the tree left the editor caret alone");
+        assert!(picker().is_none(), "Ctrl+G in the tree opened nothing");
+
+        // In the editor the same keys navigate.
+        editor().view().grab_focus();
+        drive_until("the editor has the focus", || editor().view().has_focus());
+        press(&xid, "F12");
         drive_until("F12 reaches the label", || caret() == at("main.tex", 2, 15));
 
-        run("win.gotoline");
+        press(&xid, "ctrl+g");
         drive_until("Go to Line opens", || picker().is_some());
         let popover = picker().unwrap();
         let search = descendant::<gtk4::SearchEntry>(popover.upcast_ref()).unwrap();
@@ -12392,13 +12473,8 @@ mod navigation_tests {
         drive_until("Quick Open activates the chapter", || caret().0 == "chapters/a.tex");
 
         place(1, 15);
-        run("win.renamelabel");
-        let dialog = || {
-            gtk4::Window::list_toplevels()
-                .into_iter()
-                .filter_map(|w| w.downcast::<gtk4::MessageDialog>().ok())
-                .find(|d| d.is_visible())
-        };
+        editor().view().grab_focus();
+        press(&xid, "F2");
         drive_until("F2 asks for the new name", || dialog().is_some());
         let dialog = dialog().unwrap();
         let entry = descendant::<gtk4::Entry>(dialog.upcast_ref()).unwrap();
@@ -12416,12 +12492,16 @@ mod navigation_tests {
             false
         });
         assert!(dialog.is_visible(), "the prompt stays open on an invalid name");
-        entry.set_text("sec:start");
+        // Each key is its own edit: a caret between them only shifts by
+        // the longer first key.
+        place(1, 24);
+        entry.set_text("sec:start-here");
         dialog.response(gtk4::ResponseType::Accept);
         drive_until("the rename reaches the chapter buffer and main.tex on disk", || {
-            editor().text().contains("\\ref{sec:start}")
-                && std::fs::read_to_string(&main).unwrap().contains("\\label{sec:start}\nSee \\ref{sec:start}")
+            editor().text() == "\\section{A}\nBack to \\ref{sec:start-here}.\nAgain \\ref{sec:start-here}.\n"
+                && std::fs::read_to_string(&main).unwrap().contains("\\label{sec:start-here}\nSee \\ref{sec:start-here}")
         });
+        assert_eq!(caret(), at("chapters/a.tex", 1, 29), "the caret stays between the renamed keys");
 
         state.borrow_mut().shutdown_agent();
         window.close();

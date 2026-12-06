@@ -91,7 +91,7 @@ fn replace_all_writes_closed_files_skips_unsaved_ones_and_edits_the_active_one()
     // The active file is untouched on disk; its edit is the span between
     // the first and last change, in UTF-16 units.
     assert_eq!(std::fs::read_to_string(&active).unwrap(), "é cat\nkeep\ncat end\n");
-    assert_eq!(done.active_edit, Some((2..14, "dog\nkeep\ndog".to_string())));
+    assert_eq!(done.active_edits, [(2..14, "dog\nkeep\ndog".to_string())]);
     assert_eq!((done.files, done.matches), (2, 3));
 }
 
@@ -108,8 +108,7 @@ fn active_file_replacement_is_one_undoable_buffer_edit() {
     buffer.end_irreversible_action();
     assert!(!buffer.can_undo());
     let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();
-    let (range, replacement) = done.active_edit.unwrap();
-    pitex_shell::search::apply_utf16_edit(&buffer, range, &replacement);
+    pitex_shell::search::apply_utf16_edits(&buffer, &done.active_edits);
     let text = |b: &sourceview5::Buffer| b.text(&b.start_iter(), &b.end_iter(), true).to_string();
     assert_eq!(text(&buffer), "é dog\nkeep\ndog end\n");
     assert!(buffer.can_undo());
@@ -132,7 +131,7 @@ fn active_document_text_comes_from_its_session_not_the_lagging_snapshot() {
     let lines: Vec<_> = results[0].1.iter().map(|m| m.line).collect();
     assert_eq!((&results[0].0, lines), (&active, vec![1, 2]));
     let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();
-    assert_eq!(done.active_edit, Some((6..15, "dog\né dog".to_string())));
+    assert_eq!(done.active_edits, [(6..15, "dog\né dog".to_string())]);
 }
 
 /// A pending keystroke puts the buffer ahead of the session; the active
@@ -141,5 +140,5 @@ fn active_document_text_comes_from_its_session_not_the_lagging_snapshot() {
 fn active_document_edit_uses_the_editor_text_when_given() {
     let (mut model, _dir, active, _, _) = project("ahead");
     let done = model.replace_in_project(&[active], &cat(), "dog", Some("xx cat\n".into())).unwrap();
-    assert_eq!((done.active_edit, done.matches), (Some((3..6, "dog".to_string())), 1));
+    assert_eq!((done.active_edits, done.matches), (vec![(3..6, "dog".to_string())], 1));
 }
