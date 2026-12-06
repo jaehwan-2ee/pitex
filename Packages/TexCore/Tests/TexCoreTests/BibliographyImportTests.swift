@@ -154,12 +154,12 @@ final class BibliographyImportTests: XCTestCase {
         )
     }
 
-    func testImportedEntryKeepsAFieldWithAnEscapedBrace() {
+    /// BibTeX counts `\\{` as a brace, so this title would swallow the rest of the .bib.
+    func testImportedEntryDropsAFieldWithAnEscapedBrace() {
         let entry = BibliographyImport.importedEntry(
             response: "@article{x, title = {Using \\{ as an opener}, year = {2020}}", for: .doi("10.1/x1234"), existingKeys: []
         )
-        XCTAssertEqual(entry?.key, "2020using")
-        XCTAssertEqual(entry?.bibtex, "@article{2020using,\n  title = {Using \\{ as an opener},\n  year = {2020}\n}")
+        XCTAssertEqual(entry?.bibtex, "@article{2020,\n  year = {2020}\n}")
     }
 
     func testCitationInsertionJoinsBiblatexCiteCommands() {

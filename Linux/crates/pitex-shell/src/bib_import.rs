@@ -4,6 +4,7 @@
 //! `language_core::BibliographyImport`.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use gtk4::prelude::*;
 use language_core::BibliographyImport;
@@ -38,6 +39,21 @@ pub fn fetch(url: &str, accept: Option<&str>, timeout_secs: u64, version: &str) 
     crate::update::curl(&arguments, timeout_secs)
         .map(|body| String::from_utf8_lossy(&body).into_owned())
         .map_err(|error| error.trim_start_matches("Download failed: ").to_string())
+}
+
+/// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
+/// trees). None without a TeX installation or a match.
+pub fn kpsewhich(directory: &Path, name: &str) -> Option<PathBuf> {
+    let mut command = std::process::Command::new("kpsewhich");
+    command.arg(name).current_dir(directory).stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command.output().ok()?;
+    let path = directory.join(String::from_utf8(output.stdout).ok()?.lines().next()?.trim());
+    path.is_file().then_some(path)
 }
 
 /// What asking Better BibTeX for a pick came back with.

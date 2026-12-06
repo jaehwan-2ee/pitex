@@ -502,12 +502,12 @@ fn imported_entry_escapes_percent_and_hash_in_text_fields() {
     );
 }
 
+/// BibTeX counts `\\{` as a brace, so this title would swallow the rest of the .bib.
 #[test]
-fn imported_entry_keeps_a_field_with_an_escaped_brace() {
+fn imported_entry_drops_a_field_with_an_escaped_brace() {
     let response = "@article{x, title = {Using \\{ as an opener}, year = {2020}}";
-    let (key, bibtex) = BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
-    assert_eq!(key, "2020using");
-    assert_eq!(bibtex, "@article{2020using,\n  title = {Using \\{ as an opener},\n  year = {2020}\n}");
+    let (_, bibtex) = BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
+    assert_eq!(bibtex, "@article{2020,\n  year = {2020}\n}");
 }
 
 #[test]

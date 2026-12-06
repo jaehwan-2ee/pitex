@@ -277,11 +277,9 @@ public enum BibliographyImport {
 
     private static func hasBalancedBraces(_ value: String) -> Bool {
         var depth = 0
-        var escaped = false
         for scalar in value.unicodeScalars {
-            if scalar == "{", !escaped { depth += 1 }
-            if scalar == "}", !escaped { depth -= 1 }
-            escaped = scalar == "\\" && !escaped
+            if scalar == "{" { depth += 1 }
+            if scalar == "}" { depth -= 1 }
             if depth < 0 { return false }
         }
         return depth == 0

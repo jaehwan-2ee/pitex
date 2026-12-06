@@ -2495,7 +2495,7 @@ impl AppState {
         if !self.begin_reference_import() {
             return;
         }
-        let Some(target) = self.model.bibliography_import_target() else { return };
+        let Some(target) = self.model.bibliography_import_target(crate::bib_import::kpsewhich) else { return };
         let bib = self.import_target_text(&target.0);
         if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
             self.cite_imported(&[key], None, None);
@@ -2521,6 +2521,12 @@ impl AppState {
         response: Result<String, String>,
     ) {
         let lang = self.language;
+        // Another import may have added this reference while the request ran.
+        let bib = self.import_target_text(target);
+        if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
+            self.cite_imported(&[key], None, None);
+            return;
+        }
         let imported = response.and_then(|body| {
             let existing = self.import_existing_keys(target);
             let (key, entry) = BibliographyImport::imported_entry(&body, id, &existing)
@@ -2565,7 +2571,7 @@ impl AppState {
         if let Some(window) = UI.with(|ui| ui.window.borrow().clone()) {
             window.present();
         }
-        let Some((target, declared)) = self.model.bibliography_import_target() else { return };
+        let Some((target, declared)) = self.model.bibliography_import_target(crate::bib_import::kpsewhich) else { return };
         let (keys, new_entries) = BibliographyImport::zotero_entries(&picked, &self.import_existing_keys(&target));
         // An empty pick is Zotero's cancel.
         if keys.is_empty() {
@@ -11502,12 +11508,16 @@ mod reference_import_tests {
     fn a_fetched_reference_is_re_keyed_appended_and_cited() {
         let project = Project::new("fetched", "\\bibliography{refs}", Some("@book{knuth1984, title = {TAOCP}}"));
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
-        let target = project.state.borrow_mut().model.bibliography_import_target().unwrap();
+        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| None).unwrap();
         assert_eq!(target, (project.dir.join("refs.bib"), true));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
         assert!(project.file("refs.bib").starts_with("@book{knuth1984, title = {TAOCP}}\n\n@misc{vaswani2017attention,\n"));
         assert_eq!(note(), trn(project.lang(), "bibimport.added", &["vaswani2017attention", "refs.bib"]));
+        // The same lookup answered twice (two overlapping imports) adds one entry.
+        project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
+        assert_eq!(project.file("refs.bib").matches("@misc{").count(), 1);
+        assert_eq!(note(), "");
     }
 
     fn a_doi_already_in_the_bib_is_cited_without_a_request() {
@@ -11522,7 +11532,7 @@ mod reference_import_tests {
     fn without_a_linked_bib_references_bib_is_created_and_named() {
         let project = Project::new("created", "\\documentclass{article}", None);
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
-        let target = project.state.borrow_mut().model.bibliography_import_target().unwrap();
+        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| None).unwrap();
         assert_eq!(target, (project.dir.join("references.bib"), false));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("references.bib").starts_with("@misc{vaswani2017attention,\n"));
@@ -11540,7 +11550,7 @@ mod reference_import_tests {
     fn a_declared_bib_is_created_without_the_preamble_hint() {
         let project = Project::new("declared", "\\addbibresource{refs.bib}", None);
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
-        let target = project.state.borrow_mut().model.bibliography_import_target().unwrap();
+        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| None).unwrap();
         assert_eq!(target, (project.dir.join("refs.bib"), true));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("refs.bib").starts_with("@misc{vaswani2017attention,\n"));

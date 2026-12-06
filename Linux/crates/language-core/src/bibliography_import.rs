@@ -437,14 +437,13 @@ fn open_library_fields(response: &str, isbn: &str) -> Option<Vec<(String, String
 }
 
 fn balanced_braces(value: &str) -> bool {
-    let (mut depth, mut escaped) = (0i32, false);
+    let mut depth = 0i32;
     value.chars().all(|c| {
         depth += match c {
-            '{' if !escaped => 1,
-            '}' if !escaped => -1,
+            '{' => 1,
+            '}' => -1,
             _ => 0,
         };
-        escaped = c == '\\' && !escaped;
         depth >= 0
     }) && depth == 0
 }

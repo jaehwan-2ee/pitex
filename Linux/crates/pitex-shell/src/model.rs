@@ -1402,6 +1402,10 @@ impl TeXProjectResolver {
             }
             let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
             if let Some((name, _)) = scan.extra_links.iter().find(|(_, ext)| *ext == "bib") {
+                // `\jobname` and other macros name no file the app can create.
+                if name.contains(['\\', '#']) {
+                    return None;
+                }
                 let path = if Path::new(name).extension().is_none() { format!("{name}.bib") } else { name.clone() };
                 return Some(base.join(path));
             }
@@ -3811,8 +3815,12 @@ impl WorkspaceModel {
 
     /// Where imported references go and whether the build root declares
     /// that file (`BibliographyImport::import_target`): an existing linked
-    /// .bib, else the first declared one, else `references.bib` beside it.
-    pub fn bibliography_import_target(&mut self) -> Option<(PathBuf, bool)> {
+    /// .bib, else the first declared one (where `tex_search` finds it, when
+    /// the project does not have it), else `references.bib` beside it.
+    pub fn bibliography_import_target(
+        &mut self,
+        tex_search: impl Fn(&Path, &str) -> Option<PathBuf>,
+    ) -> Option<(PathBuf, bool)> {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize)?;
         let linked: Vec<_> = self
             .project_resolver
@@ -3820,7 +3828,12 @@ impl WorkspaceModel {
             .into_iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")))
             .collect();
-        let declared = self.project_resolver.first_declared_bibliography(&main);
+        // A declared file the project lacks may be one TeX finds on
+        // BIBINPUTS: a new file beside main would hide it from BibTeX.
+        let declared = self.project_resolver.first_declared_bibliography(&main).map(|path| {
+            let elsewhere = || tex_search(main.parent()?, path.strip_prefix(main.parent()?).ok()?.to_str()?);
+            (!path.exists()).then(elsewhere).flatten().unwrap_or(path)
+        });
         Some(BibliographyImport::import_target(&main, &linked, declared))
     }
 
