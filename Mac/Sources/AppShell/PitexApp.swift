@@ -277,6 +277,8 @@ final class WorkspaceModel: ObservableObject {
     /// Progress or result of a reference import, shown in the BibTeX pane.
     @Published var bibliographyNote: String?
     @Published var showingAddReference = false
+    /// A Better BibTeX pick waits up to 600 s for the user; one at a time.
+    private var zoteroPickPending = false
     /// Relative paths the Workspace outline should reveal and select after a file op.
     @Published var workspaceSelectRequest: [String]?
     /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
@@ -3068,7 +3070,7 @@ final class WorkspaceModel: ObservableObject {
         bibliographyNote = String(localized: "bibimport.fetching")
         Task { @MainActor in
             guard let target = await bibliographyImportTarget() else { return }
-            let bib = await bibliographyText(target)
+            let bib = await bibliographyText(target.url)
             if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
                 citeImported([key], note: nil, created: nil)
                 return
@@ -3080,10 +3082,10 @@ final class WorkspaceModel: ObservableObject {
                 guard let entry = BibliographyImport.importedEntry(response: response, for: id, existingKeys: existing) else {
                     throw URLError(.cannotParseResponse)
                 }
-                let created = try await appendBibliography([entry.bibtex], to: target)
+                let created = try await appendBibliography([entry.bibtex], to: target.url)
                 citeImported([entry.key], note: String(
-                    format: String(localized: "bibimport.added"), entry.key, target.lastPathComponent
-                ), created: created)
+                    format: String(localized: "bibimport.added"), entry.key, target.url.lastPathComponent
+                ), created: created.map { (url: $0, declared: target.declared) })
             } catch {
                 bibliographyNote = String(format: String(localized: "bibimport.failed"), error.localizedDescription)
             }
@@ -3093,9 +3095,11 @@ final class WorkspaceModel: ObservableObject {
     /// "Insert Citation from Zotero…": Better BibTeX's picker. Picked entries
     /// the project lacks are appended to its .bib, then every pick is cited.
     func insertCitationFromZotero() {
-        guard beginReferenceImport() else { return }
+        guard beginReferenceImport(), !zoteroPickPending else { return }
+        zoteroPickPending = true
         bibliographyNote = nil
         Task { @MainActor in
+            defer { zoteroPickPending = false }
             let probe = try? await Self.fetchReferenceText(BibliographyImport.zoteroProbeURL, accept: nil, timeout: 3)
             guard probe?.trimmingCharacters(in: .whitespacesAndNewlines) == "ready" else {
                 bibliographyNote = String(localized: "bibimport.zotero_not_running")
@@ -3105,15 +3109,15 @@ final class WorkspaceModel: ObservableObject {
                 let picked = try await Self.fetchReferenceText(BibliographyImport.zoteroPickURL, accept: nil, timeout: 600)
                 present()
                 guard let target = await bibliographyImportTarget() else { return }
-                let bib = await bibliographyText(target)
+                let bib = await bibliographyText(target.url)
                 let existing = citationKeys.union(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
                 let pick = BibliographyImport.zoteroEntries(bibtex: picked, existingKeys: existing)
                 // An empty pick is Zotero's cancel.
                 guard !pick.keys.isEmpty else { return }
-                let created = pick.newEntries.isEmpty ? nil : try await appendBibliography(pick.newEntries, to: target)
+                let created = pick.newEntries.isEmpty ? nil : try await appendBibliography(pick.newEntries, to: target.url)
                 citeImported(pick.keys, note: String(
-                    format: String(localized: "bibimport.zotero_added"), String(pick.keys.count), target.lastPathComponent
-                ), created: created)
+                    format: String(localized: "bibimport.zotero_added"), String(pick.keys.count), target.url.lastPathComponent
+                ), created: created.map { (url: $0, declared: target.declared) })
             } catch {
                 bibliographyNote = String(format: String(localized: "bibimport.failed"), error.localizedDescription)
             }
@@ -3132,12 +3136,15 @@ final class WorkspaceModel: ObservableObject {
         return true
     }
 
-    /// Cites `keys` and shows `note`, with the preamble hint for a .bib the
-    /// import just created.
-    private func citeImported(_ keys: [String], note: String?, created: URL?) {
+    /// Cites `keys` and shows `note`, naming a .bib the import just
+    /// `created`, with the preamble hint unless the document declares it.
+    private func citeImported(_ keys: [String], note: String?, created: (url: URL, declared: Bool)?) {
         var parts = [note]
-        if let name = created?.lastPathComponent {
-            parts.append(String(format: String(localized: "bibimport.created_bib"), name, name))
+        if let created {
+            let name = created.url.lastPathComponent
+            parts.append(created.declared
+                ? String(format: String(localized: "bibimport.created_declared_bib"), name)
+                : String(format: String(localized: "bibimport.created_bib"), name, name))
         }
         // The user may have switched documents while Zotero was picking.
         if !insertCitation(keys) { parts.append(String(localized: "bibimport.no_tex")) }
@@ -3145,27 +3152,38 @@ final class WorkspaceModel: ObservableObject {
         bibliographyNote = text.isEmpty ? nil : text
     }
 
-    /// The first existing .bib the root document links, else
-    /// `references.bib` beside it.
-    private func bibliographyImportTarget() async -> URL? {
+    /// Where imported references go and whether the root document declares
+    /// that file (`BibliographyImport.importTarget`): an existing linked
+    /// .bib, else the first declared one, else `references.bib` beside it.
+    private func bibliographyImportTarget() async -> (url: URL, declared: Bool)? {
         guard let main = buildSourceURL() ?? activeDocumentURL else { return nil }
-        let linked = await Task.detached(priority: .userInitiated) {
+        return await Task.detached(priority: .userInitiated) {
             var resolver = TeXProjectResolver()
-            return resolver.linkedBibliographyFiles(of: main).first
+            return BibliographyImport.importTarget(
+                main: main,
+                linked: resolver.linkedBibliographyFiles(of: main),
+                declared: resolver.firstDeclaredBibliography(of: main)
+            )
         }.value
-        return linked ?? main.deletingLastPathComponent().appendingPathComponent("references.bib")
     }
 
     /// `url`'s current text: the editor or open buffer, else disk ("" when missing).
     private func bibliographyText(_ url: URL) async -> String {
-        if url == activeDocumentURL, let textView = environment?.editor.textView { return textView.string }
+        if isActiveDocument(url), let textView = environment?.editor.textView { return textView.string }
         if let session = registeredSession(for: url) { return await session.snapshot().text }
         return (try? Self.readExactUTF8(url)) ?? ""
     }
 
+    /// The open session for `url`, by project path or by the file it
+    /// resolves to: the import target is canonical, while a symlinked .bib's
+    /// tab is registered under the link.
     private func registeredSession(for url: URL) -> DocumentSessionCore.DocumentSession? {
-        guard let root = projectURL, let relative = try? Self.relativePath(for: url, root: root) else { return nil }
-        return registeredSessions.first { $0.path == relative }
+        guard let root = projectURL else { return nil }
+        let relative = try? Self.relativePath(for: url, root: root)
+        let resolved = url.resolvingSymlinksInPath()
+        return registeredSessions.first {
+            $0.path == relative || root.appendingPathComponent($0.path.rawValue).resolvingSymlinksInPath() == resolved
+        }
     }
 
     /// Appends `entries` to `url` through the editor when it is active, into
@@ -3173,7 +3191,7 @@ final class WorkspaceModel: ObservableObject {
     /// when the file had to be created.
     private func appendBibliography(_ entries: [String], to url: URL) async throws -> URL? {
         let failure = CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
-        if url == activeDocumentURL, let textView = environment?.editor.textView {
+        if isActiveDocument(url), let textView = environment?.editor.textView {
             let text = textView.string as NSString
             let tail = (BibliographyImport.appending(entries, to: text as String) as NSString).substring(from: text.length)
             guard insertAtCaret(tail, replacing: NSRange(location: text.length, length: 0)) else { throw failure }
@@ -3205,7 +3223,10 @@ final class WorkspaceModel: ObservableObject {
         return exists ? nil : url
     }
 
-    /// GETs `address` for a reference import; any status but 200 throws.
+    /// GETs `address` for a reference import like the Linux `curl -f
+    /// --max-time --max-filesize` call: a status outside 2xx throws,
+    /// `timeout` caps the whole request, and so does a body over
+    /// `BibliographyImport.maxResponseBytes`.
     nonisolated private static func fetchReferenceText(
         _ address: String, accept: String?, timeout: TimeInterval
     ) async throws -> String {
@@ -3214,11 +3235,25 @@ final class WorkspaceModel: ObservableObject {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
         request.setValue("Pitex/" + version, forHTTPHeaderField: "User-Agent")
         request.setValue(accept, forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let status = (response as? HTTPURLResponse)?.statusCode, status != 200 {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let (bytes, response) = try await session.bytes(for: request)
+        if let status = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
             throw URLError(.badServerResponse, userInfo: [
                 NSLocalizedDescriptionKey: "HTTP \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))",
             ])
+        }
+        let limit = BibliographyImport.maxResponseBytes
+        let tooLarge = URLError(.dataLengthExceedsMaximum, userInfo: [
+            NSLocalizedDescriptionKey: "The response is larger than \(limit) bytes.",
+        ])
+        guard response.expectedContentLength <= Int64(limit) else { throw tooLarge }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw tooLarge }
+            data.append(byte)
         }
         return String(decoding: data, as: UTF8.self)
     }

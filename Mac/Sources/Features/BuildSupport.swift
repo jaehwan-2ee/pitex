@@ -402,6 +402,25 @@ struct TeXProjectResolver {
         dependencies(of: main).filter { $0.pathExtension.lowercased() == "bib" }.sorted { $0.path < $1.path }
     }
 
+    /// The first `\bibliography`/`\addbibresource` file `main` or its
+    /// includes name, where the build looks for it first (`.bib` added when
+    /// it has no extension), whether or not it exists yet.
+    mutating func firstDeclaredBibliography(of main: URL) -> URL? {
+        let main = canonical(main)
+        let base = main.deletingLastPathComponent()
+        var seen = Set<URL>()
+        var pending = [main]
+        while let file = pending.popLast() {
+            guard seen.insert(file).inserted, file.pathExtension.lowercased() == "tex",
+                  let info = fileInfo(file) else { continue }
+            if let link = info.rawLinks.first(where: { $0.ext == "bib" }) {
+                return base.appendingPathComponent((link.name as NSString).pathExtension.isEmpty ? link.name + ".bib" : link.name)
+            }
+            pending.append(contentsOf: directLinks(of: file, base: base).reversed())
+        }
+        return nil
+    }
+
     /// The language index behind the outline, labels and static
     /// diagnostics: `main` and every .tex file it includes, plus
     /// `bibliographies` parsed as BibTeX. When there is no main, or the
