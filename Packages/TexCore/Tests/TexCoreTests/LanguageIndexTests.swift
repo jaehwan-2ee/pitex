@@ -127,6 +127,37 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertNil(decoded.title)
     }
 
+    func testBibTeXCompletionDetailJoinsTitleFirstAuthorAndYear() throws {
+        let source = "@article{alpha, title = {A {Nested} Title}, author = \"Doe, Jane and {R\\\"o}ck, Bob\", year = 2024}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}"
+        XCTAssertEqual(
+            LanguageIndex.bibliographyEntries(in: source).map(\.completionDetail),
+            ["A Nested Title — Doe et al. (2024)", "Part Two — (1999)", nil]
+        )
+        // A brace group is one name: a corporate author is not split at its spaces or its "and".
+        let corporate = "@misc{who, title={Report}, author={{World Health Organization}}, year=2020}\n@book{bn, author = {{Barnes and Noble} and Doe, J.}}\n@book{nasa, author = \"{NASA} and Roe, A.\"}\n@book{cruz, author = {Cruz, {Mar{\\'\\i}a Jos{\\'e}} and others}}\n@book{cern, author = {{ European Organization for Nuclear\n    Research }}}"
+        XCTAssertEqual(
+            LanguageIndex.bibliographyEntries(in: corporate).map(\.completionDetail),
+            ["Report — World Health Organization (2020)", "Barnes and Noble et al.", "NASA et al.", "Cruz et al.", "European Organization for Nuclear Research"]
+        )
+        func detail(title: String? = nil, author: String? = nil, year: String? = nil) throws -> String? {
+            try BibTeXEntry(
+                type: "book", key: "k", range: SourceRange(utf8Offset: 0, utf8Length: 1),
+                title: title, author: author, year: year
+            ).completionDetail
+        }
+        XCTAssertEqual(try detail(title: "The {\\TeX}book", author: "Donald E. Knuth", year: "1984"), "The \\TeXbook — Knuth (1984)")
+        XCTAssertEqual(try detail(author: "Lamport, Leslie"), "Lamport")
+        XCTAssertEqual(try detail(author: "D.~E.~Knuth and A.~Other"), "Knuth et al.")
+        XCTAssertEqual(try detail(author: "Jos\\'e Mu\\~noz and A. Other"), "Mu\\~noz et al.")
+        XCTAssertEqual(try detail(author: "Ann Roe and Bo Poe", year: "2001"), "Roe et al. (2001)")
+        XCTAssertEqual(try detail(year: "1999"), "(1999)")
+        XCTAssertEqual(try detail(title: "Alone"), "Alone")
+        XCTAssertNil(try detail())
+        // Cut like a label context: 80 user-perceived characters, then "…".
+        let long = String(repeating: "e\u{301}", count: 90)
+        XCTAssertEqual(try detail(title: long), String(repeating: "e\u{301}", count: 80) + "…")
+    }
+
     func testCommentsVerbatimAndEscapedCommandsAreConservative() throws {
         let source = """
         % \\section{commented}

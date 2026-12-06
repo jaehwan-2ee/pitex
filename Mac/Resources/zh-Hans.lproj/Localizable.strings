@@ -804,3 +804,4 @@
 "navigation.renamed" = "已在 %2$@ 个文件中重命名 %1$@ 处。";
 "navigation.rename_button" = "重命名";
 "navigation.cancel" = "取消";
+"settings.reference_hover" = "悬停时显示引用预览";

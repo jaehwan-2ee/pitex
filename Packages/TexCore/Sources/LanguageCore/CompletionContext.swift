@@ -220,7 +220,9 @@ public enum CompletionContextDetector {
 extension LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
-    /// the supplied project key sets (every project .bib key / \label); file
+    /// the supplied project key sets (every project .bib key / \label), a
+    /// citation also by its `bibliography` entry's words after the key
+    /// matches, with `completionDetail` / `labelDetails` as details; file
     /// contexts filter `projectFiles`, '/'-separated paths relative to the
     /// build root's directory. Deterministically ordered like
     /// `ProjectLanguageIndex.completions`.
@@ -229,7 +231,9 @@ extension LanguageIndex {
         labels: Set<String>,
         citationKeys: Set<String>,
         vocabulary: CompletionVocabulary = CompletionVocabulary(),
-        projectFiles: [String] = []
+        projectFiles: [String] = [],
+        bibliography: [BibTeXEntry] = [],
+        labelDetails: [String: String] = [:]
     ) -> [LanguageCompletion] {
         switch context.kind {
         case .command:
@@ -240,15 +244,19 @@ extension LanguageIndex {
                 .sorted()
                 .map { LanguageCompletion(text: $0, kind: .environment) }
         case .citation:
-            return citationKeys
-                .filter { $0.hasPrefix(context.prefix) }
+            let entries = Dictionary(bibliography.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+            let byKey = citationKeys.filter { $0.hasPrefix(context.prefix) }.sorted()
+            let byEntry = context.prefix.isEmpty ? [] : citationKeys
+                .filter { !$0.hasPrefix(context.prefix) && entries[$0]?.matches(context.prefix) == true }
                 .sorted()
-                .map { LanguageCompletion(text: $0, kind: .citation) }
+            return (byKey + byEntry).map {
+                LanguageCompletion(text: $0, kind: .citation, detail: entries[$0]?.completionDetail)
+            }
         case .reference:
             return labels
                 .filter { $0.hasPrefix(context.prefix) }
                 .sorted()
-                .map { LanguageCompletion(text: $0, kind: .label) }
+                .map { LanguageCompletion(text: $0, kind: .label, detail: labelDetails[$0]) }
         case .input:
             return fileCompletions(prefix: context.prefix, files: projectFiles, extensions: ["tex"], stripExtension: true)
         case .graphic:
@@ -288,5 +296,65 @@ extension LanguageIndex {
 
     private static func nameCompletions(prefix: String, names: Set<String>) -> [LanguageCompletion] {
         names.filter { $0.hasPrefix(prefix) }.sorted().map { LanguageCompletion(text: $0, kind: .package) }
+    }
+}
+
+extension BibTeXEntry {
+    /// `Family` or `Family et al.` for a BibTeX author list: names are split
+    /// at ` and `, the family is what precedes a comma or else the last word,
+    /// a tie (`D.~E.~Knuth`) separates words like a space while `\~n` is an
+    /// accent, and a brace group is one word (`{World Health Organization}`).
+    static func authorShort(_ authors: String) -> String? {
+        // The first name's words, and where its comma fell.
+        var words: [String] = []
+        var word = ""
+        var comma: Int?
+        var depth = 0
+        var previous: Character = " "
+        var braced = false
+        var more = false
+        scan: for character in authors + " " {
+            let escaped = previous == "\\"
+            previous = character
+            switch character {
+            case "{" where !escaped:
+                depth += 1
+                braced = true
+            case "}" where !escaped:
+                depth = max(depth - 1, 0)
+            case "," where depth == 0:
+                if !word.isEmpty { words.append(word); word = "" }
+                if comma == nil { comma = words.count }
+                braced = false
+            case _ where depth == 0 && (character.isWhitespace || (character == "~" && !escaped)):
+                if word == "and", !braced {
+                    more = true
+                    break scan
+                }
+                if !word.isEmpty { words.append(word); word = "" }
+                braced = false
+            default:
+                word.append(character)
+            }
+        }
+        // A brace group may wrap across lines in the .bib file.
+        let family = (comma.map { words[..<$0].joined(separator: " ") } ?? words.last ?? "")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return family.isEmpty ? nil : family + (more ? " et al." : "")
+    }
+}
+
+extension BibTeXEntry {
+    /// `<title> — <authors> (<year>)` from the pieces present, where authors
+    /// is the first author's family name plus " et al." when there are more,
+    /// cut at 80 characters.
+    public var completionDetail: String? {
+        let authors = authorShort ?? author.flatMap(Self.authorShort)
+        let year = self.year.flatMap { $0.isEmpty ? nil : "(\($0))" }
+        let byline = [authors, year].compactMap { $0 }.joined(separator: " ")
+        let title = self.title?.filter { $0 != "{" && $0 != "}" } ?? ""
+        let detail = [title, byline].filter { !$0.isEmpty }.joined(separator: " — ")
+        guard !detail.isEmpty else { return nil }
+        return detail.count > 80 ? String(detail.prefix(80)) + "…" : detail
     }
 }

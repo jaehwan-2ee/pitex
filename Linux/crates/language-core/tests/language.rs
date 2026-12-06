@@ -203,6 +203,46 @@ fn bibtex_entries_expose_title_author_and_year() {
 }
 
 #[test]
+fn bibtex_completion_detail_joins_title_first_author_and_year() {
+    let source = "@article{alpha, title = {A {Nested} Title}, author = \"Doe, Jane and {R\\\"o}ck, Bob\", year = 2024}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}";
+    let details: Vec<Option<String>> =
+        LanguageIndex::bibliography_entries(source).iter().map(BibTeXEntry::completion_detail).collect();
+    assert_eq!(details, [Some("A Nested Title — Doe et al. (2024)".to_string()), Some("Part Two — (1999)".to_string()), None]);
+    // A brace group is one name: a corporate author is not split at its spaces or its "and".
+    let corporate = "@misc{who, title={Report}, author={{World Health Organization}}, year=2020}\n@book{bn, author = {{Barnes and Noble} and Doe, J.}}\n@book{nasa, author = \"{NASA} and Roe, A.\"}\n@book{cruz, author = {Cruz, {Mar{\\'\\i}a Jos{\\'e}} and others}}\n@book{cern, author = {{ European Organization for Nuclear\n    Research }}}";
+    let details: Vec<Option<String>> =
+        LanguageIndex::bibliography_entries(corporate).iter().map(BibTeXEntry::completion_detail).collect();
+    assert_eq!(
+        details,
+        ["Report — World Health Organization (2020)", "Barnes and Noble et al.", "NASA et al.", "Cruz et al.", "European Organization for Nuclear Research"]
+            .map(|d| Some(d.to_string()))
+    );
+    let detail = |title: Option<&str>, author: Option<&str>, year: Option<&str>| {
+        BibTeXEntry {
+            entry_type: "book".into(),
+            key: "k".into(),
+            range: SourceRange { utf8_offset: 0, utf8_length: 1 },
+            title: title.map(String::from),
+            author: author.map(String::from),
+            year: year.map(String::from),
+            author_short: None,
+        }
+        .completion_detail()
+    };
+    assert_eq!(detail(Some("The {\\TeX}book"), Some("Donald E. Knuth"), Some("1984")).as_deref(), Some("The \\TeXbook — Knuth (1984)"));
+    assert_eq!(detail(None, Some("Lamport, Leslie"), None).as_deref(), Some("Lamport"));
+    assert_eq!(detail(None, Some("D.~E.~Knuth and A.~Other"), None).as_deref(), Some("Knuth et al."));
+    assert_eq!(detail(None, Some("Jos\\'e Mu\\~noz and A. Other"), None).as_deref(), Some("Mu\\~noz et al."));
+    assert_eq!(detail(None, Some("Ann Roe and Bo Poe"), Some("2001")).as_deref(), Some("Roe et al. (2001)"));
+    assert_eq!(detail(None, None, Some("1999")).as_deref(), Some("(1999)"));
+    assert_eq!(detail(Some("Alone"), None, None).as_deref(), Some("Alone"));
+    assert_eq!(detail(None, None, None), None);
+    // Cut like a label context: 80 user-perceived characters, then "…".
+    let long = "e\u{301}".repeat(90);
+    assert_eq!(detail(Some(&long), None, None), Some(format!("{}…", "e\u{301}".repeat(80))));
+}
+
+#[test]
 fn comments_verbatim_and_escaped_commands_are_conservative() {
     let source = "% \\section{commented}\n\\begin{verbatim}\n\\section{verbatim}\n\\label{fake}\n\\end{verbatim}\n\\verb|\\ref{also-fake}|\n\\% \\section{real}";
     let snapshot =
@@ -670,6 +710,7 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
             title: Some("The TeXbook".into()),
             author: Some("Donald E. Knuth".into()),
             year: Some("1984".into()),
+            author_short: None,
         },
         BibTeXEntry {
             key: "istanbul2020".into(),
@@ -678,6 +719,7 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
             title: Some("Über \u{0130}stanbul Straße".into()),
             author: Some("Müller".into()),
             year: Some("2020".into()),
+            author_short: None,
         },
         BibTeXEntry {
             key: "bare".into(),
@@ -686,6 +728,7 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
             title: None,
             author: None,
             year: None,
+            author_short: None,
         },
     ];
     let queries = [

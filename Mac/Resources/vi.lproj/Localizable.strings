@@ -804,3 +804,4 @@
 "navigation.renamed" = "Đã đổi tên %1$@ chỗ trong %2$@ tệp.";
 "navigation.rename_button" = "Đổi tên";
 "navigation.cancel" = "Hủy";
+"settings.reference_hover" = "Hiện xem trước tham chiếu khi di chuột";

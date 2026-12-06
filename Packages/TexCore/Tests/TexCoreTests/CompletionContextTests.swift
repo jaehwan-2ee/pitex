@@ -131,6 +131,66 @@ final class CompletionContextTests: XCTestCase {
         XCTAssertTrue(commands.allSatisfy { $0.kind == .command })
     }
 
+    func testCitationCompletionsMatchKeyPrefixesThenEntryWordsWithDetails() throws {
+        let bibliography = LanguageIndex.bibliographyEntries(in: """
+            @misc{snow, title = {Winter is coming}}
+            @article{zeta, title = {Snow and ice}, author = {Roe, Ann and Poe, Bo}, year = 2020}
+            @book{alpha, title = {Snowfall}, author = {Donald E. Knuth}}
+            @misc{orphan, title = {Snowy}}
+            """)
+        let keys: Set = ["snow", "zeta", "alpha", "sn-bibitem"]
+        func complete(_ prefix: String) -> [LanguageCompletion] {
+            LanguageIndex.completions(
+                for: CompletionContext(kind: .citation, prefix: prefix, prefixUTF16Offset: 0),
+                labels: [], citationKeys: keys, bibliography: bibliography
+            )
+        }
+        let snow = LanguageCompletion(text: "snow", kind: .citation, detail: "Winter is coming")
+        let zeta = LanguageCompletion(text: "zeta", kind: .citation, detail: "Snow and ice — Roe et al. (2020)")
+        let alpha = LanguageCompletion(text: "alpha", kind: .citation, detail: "Snowfall — Knuth")
+        let bibitem = LanguageCompletion(text: "sn-bibitem", kind: .citation)
+
+        // Key-prefix matches first, then entries whose key, title, author or
+        // year contain the prefix; each group sorted by key. Only project
+        // keys are offered (`orphan` is not one).
+        XCTAssertEqual(complete("sn"), [bibitem, snow, alpha, zeta])
+        XCTAssertEqual(complete(""), [alpha, bibitem, snow, zeta])
+        XCTAssertEqual(complete("Win"), [snow], "keys match case-sensitively, entry words do not")
+        XCTAssertEqual(complete("knuth"), [alpha])
+        XCTAssertEqual(complete("2020"), [zeta])
+        XCTAssertEqual(complete("x"), [])
+
+        // A nil detail is left out of the JSON, as serde's skip_serializing_if does.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        XCTAssertEqual(
+            String(decoding: try encoder.encode([bibitem, snow]), as: UTF8.self),
+            #"[{"kind":"citation","text":"sn-bibitem"},{"detail":"Winter is coming","kind":"citation","text":"snow"}]"#
+        )
+        XCTAssertEqual(
+            try JSONDecoder().decode(LanguageCompletion.self, from: Data(#"{"text":"k","kind":"citation"}"#.utf8)),
+            LanguageCompletion(text: "k", kind: .citation)
+        )
+    }
+
+    func testReferenceCompletionsCarryLabelContextAsDetail() {
+        let labels: Set = ["fig:plot", "eq:energy", "sec:intro"]
+        let details = ["eq:energy": "\\begin{equation} E = mc^2", "sec:intro": "\\section{Introduction}"]
+        func complete(_ prefix: String) -> [LanguageCompletion] {
+            LanguageIndex.completions(
+                for: CompletionContext(kind: .reference, prefix: prefix, prefixUTF16Offset: 0),
+                labels: labels, citationKeys: [], labelDetails: details
+            )
+        }
+        XCTAssertEqual(complete(""), [
+            LanguageCompletion(text: "eq:energy", kind: .label, detail: "\\begin{equation} E = mc^2"),
+            LanguageCompletion(text: "fig:plot", kind: .label),
+            LanguageCompletion(text: "sec:intro", kind: .label, detail: "\\section{Introduction}"),
+        ])
+        XCTAssertEqual(complete("eq"), [LanguageCompletion(text: "eq:energy", kind: .label, detail: "\\begin{equation} E = mc^2")])
+        XCTAssertEqual(complete("Intro"), [], "references match the key prefix only")
+    }
+
     // ── file and package arguments ──
 
     private let projectFiles = [

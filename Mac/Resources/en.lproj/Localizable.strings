@@ -804,3 +804,4 @@
 "navigation.renamed" = "Renamed %1$@ occurrences in %2$@ files.";
 "navigation.rename_button" = "Rename";
 "navigation.cancel" = "Cancel";
+"settings.reference_hover" = "Show reference previews on hover";
