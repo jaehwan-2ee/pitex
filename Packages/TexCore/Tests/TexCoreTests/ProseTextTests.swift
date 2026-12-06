@@ -98,4 +98,12 @@ final class ProseTextTests: XCTestCase {
             XCTAssertEqual(ProseText.wordCount(sample), referenceWordCount(sample), "Mismatch on sample \(i)")
         }
     }
+
+    func testPreambleInputsStopAtBeginDocumentAndSkipComments() {
+        let source = "\\documentclass{article}\n\\input{macros}\\usepackage[utf8]{inputenc}\n"
+            + "% \\input{commented}\n\\include { defs/style.tex } 50\\% \\input{after-escaped}\n"
+            + "\\includegraphics{fig}\\includeonly{x}\n\\begin{document}\n\\input{chapter}\n"
+        XCTAssertEqual(ProseText.preambleInputs(source), ["macros", "defs/style.tex", "after-escaped"])
+        XCTAssertTrue(ProseText.preambleInputs("\\input{body}").contains("body"))
+    }
 }

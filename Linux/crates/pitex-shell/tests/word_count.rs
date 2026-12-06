@@ -48,15 +48,25 @@ fn project_word_count_sums_the_main_file_and_its_inputs() {
     let dir = std::env::temp_dir().join(format!("pitex-project-words-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(dir.join("sections")).unwrap();
     let main = dir.join("main.tex");
-    std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nOne two.\n\\input{sections/intro}\n\\end{document}\n").unwrap();
+    std::fs::write(
+        &main,
+        "\\documentclass{article}\n\\input{macros}\n\\begin{document}\nOne two.\n\\input{sections/intro}\n\\end{document}\n",
+    )
+    .unwrap();
+    // Preamble inputs hold macros, not prose.
+    let macros = dir.join("macros.tex");
+    std::fs::write(&macros, "\\newcommand{\\name}{Seven eight}\n").unwrap();
+    // Not reached from main: no project count while it is active.
+    let orphan = dir.join("orphan.tex");
+    std::fs::write(&orphan, "Nine.\n").unwrap();
     let intro = dir.join("sections/intro.tex");
     std::fs::write(&intro, "Three four five $x$.\n").unwrap();
     let alone = dir.join("alone.tex");
     std::fs::write(&alone, "\\documentclass{article}\n\\begin{document}\nSix.\n\\end{document}\n").unwrap();
     let mut model = WorkspaceModel::new();
     model.project_url = Some(dir.clone());
-    model.project_files = vec![alone.clone(), intro.clone(), main.clone()];
-    for (url, expected) in [(&intro, Some(5)), (&alone, None)] {
+    model.project_files = vec![alone.clone(), intro.clone(), macros.clone(), main.clone(), orphan.clone()];
+    for (url, expected) in [(&intro, Some(5)), (&alone, None), (&orphan, None)] {
         let (tx, rx) = std::sync::mpsc::channel();
         model.activate_document(url.clone(), tx);
         match rx.recv_timeout(Duration::from_secs(10)).expect("activation reported back") {

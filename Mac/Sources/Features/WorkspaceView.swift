@@ -507,14 +507,8 @@ struct WorkspaceView: View {
                     .accessibilityLabel(notice)
                     .accessibilityIdentifier("pitex.editor.inlineCompletionNotice")
             }
-            if let caret = workspace.caretStatus, workspace.documentSaveState != nil {
-                Text(verbatim: String(format: String(localized: "editor.line_column"), caret.line, caret.column))
-                    .monospacedDigit()
-                    .accessibilityIdentifier("pitex.editor.caret")
-                if caret.selectedWords > 0 {
-                    Text(verbatim: String(format: String(localized: "editor.selected_words"), caret.selectedWords))
-                        .accessibilityIdentifier("pitex.editor.selectedWords")
-                }
+            if workspace.documentSaveState != nil {
+                CaretStatusText(model: workspace.caret)
             }
             Text(verbatim: workspace.documentSaveState == nil
                  ? "— \(String(localized: "editor.words_unit"))"
@@ -1152,5 +1146,23 @@ private struct SymbolsPaletteView: View {
         .padding(10)
         .frame(width: 320, height: 320)
         .accessibilityIdentifier("pitex.symbols.palette")
+    }
+}
+
+/// The status bar's Ln/Col and selection words. Observes only the caret
+/// model, so caret moves skip the rest of the workspace view.
+private struct CaretStatusText: View {
+    @ObservedObject var model: WorkspaceModel.CaretStatusModel
+
+    var body: some View {
+        if let caret = model.status {
+            Text(verbatim: String(format: String(localized: "editor.line_column"), caret.line, caret.column))
+                .monospacedDigit()
+                .accessibilityIdentifier("pitex.editor.caret")
+            if caret.selectedWords > 0 {
+                Text(verbatim: String(format: String(localized: "editor.selected_words"), caret.selectedWords))
+                    .accessibilityIdentifier("pitex.editor.selectedWords")
+            }
+        }
     }
 }

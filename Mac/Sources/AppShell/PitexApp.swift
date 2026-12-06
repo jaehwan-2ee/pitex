@@ -351,8 +351,14 @@ final class WorkspaceModel: ObservableObject {
     /// Prose words in the active document's whole project (its main file and
     /// every `\input`/`\include` below it); nil for a single-file document.
     @Published private(set) var projectWordCount: Int?
-    /// The status bar's caret position and selection size.
-    @Published private(set) var caretStatus: CaretStatus?
+    /// The status bar's caret position and selection size. Its own object, so
+    /// a caret move redraws only the status bar, not the workspace views.
+    let caret = CaretStatusModel()
+    private var selectionWordsTask: Task<Void, Never>?
+
+    final class CaretStatusModel: ObservableObject {
+        @Published fileprivate(set) var status: CaretStatus?
+    }
 
     struct CaretStatus: Equatable {
         /// 1-based line and column; the column counts Unicode scalars.
@@ -1878,8 +1884,9 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func syncCaretStatus() {
+        selectionWordsTask?.cancel()
         guard let textView = environment?.editor.textView else {
-            caretStatus = nil
+            caret.status = nil
             return
         }
         let text = textView.string as NSString
@@ -1887,9 +1894,20 @@ final class WorkspaceModel: ObservableObject {
         guard NSMaxRange(range) <= text.length else { return }
         let (line, offset) = EditorContainerView.Coordinator.lineAndColumn(for: range.location, in: textView)
         let column = text.substring(with: NSRange(location: range.location - offset, length: offset)).unicodeScalars.count + 1
-        let selected = range.length == 0 ? 0 : Self.countWords(text.substring(with: range), markdown: activeDocumentIsMarkdown)
-        let status = CaretStatus(line: line, column: column, selectedWords: selected)
-        if caretStatus != status { caretStatus = status }
+        // The selection keeps its last count until the debounced recount lands.
+        let previousWords = range.length == 0 ? 0 : caret.status?.selectedWords ?? 0
+        let status = CaretStatus(line: line, column: column, selectedWords: previousWords)
+        if caret.status != status { caret.status = status }
+        guard range.length > 0 else { return }
+        let selected = text.substring(with: range)
+        let markdown = activeDocumentIsMarkdown
+        selectionWordsTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let words = await Task.detached(priority: .userInitiated) { Self.countWords(selected, markdown: markdown) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.caret.status?.selectedWords = words
+        }
     }
 
     nonisolated static func countWords(_ text: String, markdown: Bool) -> Int {
@@ -1897,21 +1915,27 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Prose words over the `.tex` files of `tree` (the main file's include
-    /// tree), or nil when it holds fewer than two. Open buffers stand in for
-    /// their files.
+    /// tree) except files the main file inputs in its preamble, or nil when
+    /// fewer than two remain or `activePath` is outside the tree. Open
+    /// buffers stand in for their files.
     /// shortcut: re-reads every included file on each structure pass; cache by mtime if large theses get slow.
-    nonisolated static func projectWordCount(tree: [ProjectFileNode], root: URL, texts: [URL: String]) -> Int? {
+    nonisolated static func projectWordCount(tree: [ProjectFileNode], root: URL, texts: [URL: String], activePath: String?) -> Int? {
+        func url(_ path: String) -> URL { root.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL }
+        func text(_ url: URL) -> String? { texts[url] ?? (try? readExactUTF8(url)) }
         var paths: [String] = []
         var pending = tree
         while let node = pending.popLast() {
             if (node.path as NSString).pathExtension.lowercased() == "tex", !paths.contains(node.path) { paths.append(node.path) }
             pending.append(contentsOf: node.children ?? [])
         }
-        guard paths.count > 1 else { return nil }
-        return paths.reduce(0) { total, path in
-            let url = root.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL
-            return total + ((texts[url] ?? (try? readExactUTF8(url))).map { ProseText.wordCount($0) } ?? 0)
-        }
+        guard let main = tree.first?.path, let activePath, paths.contains(activePath) else { return nil }
+        let mainDirectory = (main as NSString).deletingLastPathComponent
+        let preamble = Set(ProseText.preambleInputs(text(url(main)) ?? "").map { name in
+            url((mainDirectory as NSString).appendingPathComponent((name as NSString).pathExtension.isEmpty ? name + ".tex" : name))
+        })
+        let counted = paths.map(url).filter { !preamble.contains($0) }
+        guard counted.count > 1 else { return nil }
+        return counted.reduce(0) { total, url in total + (text(url).map { ProseText.wordCount($0) } ?? 0) }
     }
 
     private func syncSelectionAttachment() {
@@ -2544,8 +2568,9 @@ final class WorkspaceModel: ObservableObject {
                 )
                 var texts = buffers
                 if let active { texts[active.resolvingSymlinksInPath().standardizedFileURL] = text }
-                let projectCount = markdown ? nil : root.flatMap {
-                    Self.projectWordCount(tree: disk.project.tree, root: $0, texts: texts)
+                let projectCount = markdown ? nil : root.flatMap { root in
+                    Self.projectWordCount(tree: disk.project.tree, root: root, texts: texts,
+                                          activePath: active.flatMap { try? Self.relativePath(for: $0, root: root).rawValue })
                 }
                 return (wordCount, projectCount, disk)
             }.value

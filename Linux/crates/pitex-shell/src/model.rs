@@ -3257,7 +3257,7 @@ impl WorkspaceModel {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize);
         let dependencies = main.as_deref().map(|m| self.project_resolver.dependencies(m)).unwrap_or_default();
         self.refresh_language_index(&dependencies);
-        self.refresh_project_word_count(&dependencies);
+        self.refresh_project_word_count(main.as_deref(), &dependencies);
         match bib {
             BibliographyUpdate::Parsed(items, key) => {
                 self.bibliography_disk = items;
@@ -3283,12 +3283,29 @@ impl WorkspaceModel {
         }
     }
 
-    fn refresh_project_word_count(&mut self, dependencies: &HashSet<PathBuf>) {
+    /// Mirrors Swift `projectWordCount`: the main file's `.tex` dependencies
+    /// minus files it inputs in its preamble; None when fewer than two remain
+    /// or the active file is outside them.
+    fn refresh_project_word_count(&mut self, main: Option<&Path>, dependencies: &HashSet<PathBuf>) {
+        let active = self.active_document_url.as_deref().map(TeXProjectResolver::canonical);
+        let preamble: HashSet<PathBuf> = main
+            .and_then(|main| {
+                let base = main.parent()?.to_path_buf();
+                let (_, parsed, _) = self.project_resolver.snapshot_entry(main)?;
+                Some(
+                    language_core::ProseText::preamble_inputs(&parsed.source)
+                        .iter()
+                        .filter_map(|name| TeXProjectResolver::link_target(main, &base, name, "tex"))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         let tex: Vec<&PathBuf> = dependencies
             .iter()
-            .filter(|file| file.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")))
+            .filter(|file| file.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) && !preamble.contains(*file))
             .collect();
-        if self.active_is_markdown() || tex.len() < 2 {
+        let active_in_tree = active.as_ref().is_some_and(|a| dependencies.contains(a));
+        if self.active_is_markdown() || tex.len() < 2 || !active_in_tree {
             self.project_word_count = None;
             self.project_word_cache.clear();
             return;
@@ -3296,6 +3313,11 @@ impl WorkspaceModel {
         let mut cache = HashMap::new();
         let mut total = 0;
         for file in tex {
+            if active.as_ref() == Some(file) {
+                // The footer already counted the active buffer.
+                total += self.cached_word_count;
+                continue;
+            }
             let Some((_, snapshot, _)) = self.project_resolver.snapshot_entry(file) else { continue };
             let snapshot = snapshot.clone();
             let count = match self.project_word_cache.get(file) {

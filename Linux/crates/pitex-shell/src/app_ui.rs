@@ -3953,13 +3953,30 @@ impl AppState {
                     let (line, column) = ((caret.line() + 1).to_string(), (caret.line_offset() + 1).to_string());
                     parts.push(trn(self.language, "editor.line_column", &[&line, &column]));
                     if let Some((start, end)) = buffer.selection_bounds() {
-                        let selected = buffer.text(&start, &end, true);
-                        let count = if self.model.active_is_markdown() {
-                            selected.split([' ', '\n', '\t']).filter(|w| !w.is_empty()).count()
+                        let key = (start.offset(), end.offset());
+                        let cached = SELECTION_WORDS.with(|c| *c.borrow());
+                        if let Some((_, count)) = cached.filter(|(k, _)| *k == key) {
+                            parts.push(trn(self.language, "editor.selected_words", &[&count.to_string()]));
                         } else {
-                            language_core::ProseText::word_count(&selected)
-                        };
-                        parts.push(trn(self.language, "editor.selected_words", &[&count.to_string()]));
+                            if let Some((_, count)) = cached {
+                                parts.push(trn(self.language, "editor.selected_words", &[&count.to_string()]));
+                            }
+                            let markdown = self.model.active_is_markdown();
+                            let buffer = buffer.clone();
+                            restart_timer(&SELECTION_WORDS_SOURCE, Duration::from_millis(120), move || {
+                                let Some((start, end)) = buffer.selection_bounds() else { return };
+                                let selected = buffer.text(&start, &end, true);
+                                let count = if markdown {
+                                    selected.split([' ', '\n', '\t']).filter(|w| !w.is_empty()).count()
+                                } else {
+                                    language_core::ProseText::word_count(&selected)
+                                };
+                                SELECTION_WORDS.with(|c| *c.borrow_mut() = Some(((start.offset(), end.offset()), count)));
+                                with_app_state_mut(|st| st.refresh_footer());
+                            });
+                        }
+                    } else {
+                        SELECTION_WORDS.with(|c| c.borrow_mut().take());
                     }
                 }
                 parts.push(format!(
@@ -5735,6 +5752,10 @@ thread_local! {
     /// Pending post-edit re-highlight / structure-refresh sources.
     static HIGHLIGHT_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     static STRUCTURE_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+    /// The footer's selection word count, keyed by the selection's bounds and
+    /// recounted after the selection settles.
+    static SELECTION_WORDS: RefCell<Option<((i32, i32), usize)>> = const { RefCell::new(None) };
+    static SELECTION_WORDS_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     /// `apply_theme`'s single CSS provider, the last scheme XML it wrote,
     /// and whether the scheme directory is on the manager's search path.
     static THEME_PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
