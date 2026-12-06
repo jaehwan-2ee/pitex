@@ -134,12 +134,25 @@ public enum BibliographyImport {
     ) -> (range: NSRange, text: String) {
         let units = source as NSString
         let caret = min(max(caretUTF16Offset, 0), units.length)
-        let joined = keys.joined(separator: ",")
+        var seen = Set<String>()
+        let unique = keys.filter { seen.insert($0).inserted }
         guard let context = CompletionContextDetector.context(in: source, caretUTF16Offset: caret),
               context.kind == .citation else {
+            let joined = unique.joined(separator: ",")
             let command = packages.contains("biblatex") ? "autocite" : packages.contains("natbib") ? "citep" : "cite"
             return (NSRange(location: caret, length: 0), "\\\(command){\(joined)}")
         }
+        // Keys already in the group (from its `{` to its `}`) are not cited twice.
+        var open = caret
+        while open > 0, units.character(at: open - 1) != 123 { open -= 1 }
+        var close = caret
+        while close < units.length, units.character(at: close) != 125 { close += 1 }
+        let present = Set(units.substring(with: NSRange(location: open, length: close - open))
+            .split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+        let fresh = unique.filter { !present.contains($0) }
+        guard !fresh.isEmpty else { return (NSRange(location: caret, length: 0), "") }
+        let joined = fresh.joined(separator: ",")
         func isSpace(_ unit: unichar) -> Bool { unit == 32 || unit == 9 || unit == 10 || unit == 13 }
         var before = caret
         while before > 0, isSpace(units.character(at: before - 1)) { before -= 1 }

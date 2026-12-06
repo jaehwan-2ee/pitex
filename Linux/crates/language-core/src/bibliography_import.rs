@@ -121,11 +121,25 @@ impl BibliographyImport {
         keys: &[String],
         packages: &BTreeSet<String>,
     ) -> (Range<usize>, String) {
-        let joined = keys.join(",");
         let caret = caret_utf16_offset;
+        let mut fresh: Vec<&str> = Vec::new();
         match CompletionContextDetector::context(source, caret) {
             Some(context) if context.kind == CompletionContextKind::Citation => {
                 let units: Vec<u16> = source.encode_utf16().collect();
+                // Keys already in the group (from its `{` to its `}`) are not cited twice.
+                let open = units[..caret].iter().rposition(|&u| u == u16::from(b'{')).map_or(0, |i| i + 1);
+                let close = units[caret..].iter().position(|&u| u == u16::from(b'}')).map_or(units.len(), |i| caret + i);
+                let group = String::from_utf16_lossy(&units[open..close]);
+                let present: BTreeSet<&str> = group.split(',').map(str::trim).collect();
+                for key in keys {
+                    if !present.contains(key.as_str()) && !fresh.contains(&key.as_str()) {
+                        fresh.push(key);
+                    }
+                }
+                if fresh.is_empty() {
+                    return (caret..caret, String::new());
+                }
+                let joined = fresh.join(",");
                 let is_space = |unit: &&u16| matches!(**unit, 0x20 | 0x09 | 0x0a | 0x0d);
                 let before = units[..caret].iter().rev().find(|u| !is_space(u));
                 let after = units[caret..].iter().find(|u| !is_space(u));
@@ -135,6 +149,12 @@ impl BibliographyImport {
                 (caret..caret, format!("{}{joined}{}", comma(lead), comma(trail)))
             }
             _ => {
+                for key in keys {
+                    if !fresh.contains(&key.as_str()) {
+                        fresh.push(key);
+                    }
+                }
+                let joined = fresh.join(",");
                 let command = if packages.contains("biblatex") {
                     "autocite"
                 } else if packages.contains("natbib") {

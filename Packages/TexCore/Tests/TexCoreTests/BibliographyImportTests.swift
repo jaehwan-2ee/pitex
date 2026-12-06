@@ -310,6 +310,13 @@ final class BibliographyImportTests: XCTestCase {
         return cite(marked.replacingOccurrences(of: "|", with: ""), caret, keys, packages: packages)
     }
 
+    func testCitationInsertionSkipsKeysAlreadyInTheGroup() {
+        XCTAssertEqual(inserted("\\cite{a,|}", ["a", "b"]), "\\cite{a,b}")
+        XCTAssertEqual(inserted("\\cite{ a |, c}", ["c", "a"]), "\\cite{ a , c}")
+        XCTAssertEqual(inserted("\\cite{x|}", ["b", "b"]), "\\cite{x,b}")
+        XCTAssertEqual(inserted("See |.", ["b", "b"]), "See \\cite{b}.")
+    }
+
     func testCitationInsertionRustSuiteCases() {
         XCTAssertEqual(inserted("See |.", ["a", "b"]), "See \\cite{a,b}.")
         XCTAssertEqual(inserted("See |.", ["a"], ["natbib"]), "See \\citep{a}.")

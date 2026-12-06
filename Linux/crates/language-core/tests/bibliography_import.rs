@@ -312,6 +312,14 @@ fn citation_insertion_never_deletes_typed_text() {
 }
 
 #[test]
+fn citation_insertion_skips_keys_already_in_the_group() {
+    assert_eq!(inserted("\\cite{a,|}", &["a", "b"], &[]), "\\cite{a,b}");
+    assert_eq!(inserted("\\cite{ a |, c}", &["c", "a"], &[]), "\\cite{ a , c}");
+    assert_eq!(inserted("\\cite{x|}", &["b", "b"], &[]), "\\cite{x,b}");
+    assert_eq!(inserted("See |.", &["b", "b"], &[]), "See \\cite{b}.");
+}
+
+#[test]
 fn citation_insertion_counts_utf16_units() {
     assert_eq!(inserted("é𝔸 \\cite{a,|}", &["b"], &[]), "é𝔸 \\cite{a,b}");
     assert_eq!(inserted("é𝔸 |", &["b"], &[]), "é𝔸 \\cite{b}");
