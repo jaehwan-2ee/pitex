@@ -16,7 +16,9 @@ public enum ReferenceIdentifier: Hashable, Sendable {
     public static func parse(_ input: String) -> ReferenceIdentifier? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         if let doi = capture(#"^(?i:doi:\s*|(?:https?://)?(?:dx\.|www\.)?doi\.org/)?(10\.[0-9]{4,9}/\S+)$"#, in: text) {
-            return .doi(doi)
+            // A copied link is already percent-encoded; `request` encodes once.
+            let isURL = text.range(of: #"^(?:https?://)?(?:dx\.|www\.)?doi\.org/"#, options: [.regularExpression, .caseInsensitive]) != nil
+            return .doi(isURL ? doi.removingPercentEncoding ?? doi : doi)
         }
         var arxiv = text
         if let prefix = arxiv.range(
@@ -110,7 +112,7 @@ public enum BibliographyImport {
         } else {
             entry = bibTeXEntry(decodingEntities(response)).map { entry in
                 (entry.type, entry.fields.map { field in
-                    (field.name, verbatimFields.contains(field.name) ? field.value : escapingAmpersands(field.value))
+                    (field.name, verbatimFields.contains(field.name) ? field.value : escapingSpecials(field.value))
                 })
             }
         }
@@ -199,12 +201,12 @@ public enum BibliographyImport {
         return decoded
     }
 
-    /// Every bare `&` as TeX's `\&`.
-    private static func escapingAmpersands(_ value: String) -> String {
+    /// Every bare `&`, `%` and `#` with TeX's backslash before it.
+    private static func escapingSpecials(_ value: String) -> String {
         var result = ""
         var previous: Character?
         for character in value {
-            if character == "&", previous != "\\" { result.append("\\") }
+            if "&%#".contains(character), previous != "\\" { result.append("\\") }
             result.append(character)
             previous = character
         }
@@ -275,9 +277,11 @@ public enum BibliographyImport {
 
     private static func hasBalancedBraces(_ value: String) -> Bool {
         var depth = 0
+        var escaped = false
         for scalar in value.unicodeScalars {
-            if scalar == "{" { depth += 1 }
-            if scalar == "}" { depth -= 1 }
+            if scalar == "{", !escaped { depth += 1 }
+            if scalar == "}", !escaped { depth -= 1 }
+            escaped = scalar == "\\" && !escaped
             if depth < 0 { return false }
         }
         return depth == 0

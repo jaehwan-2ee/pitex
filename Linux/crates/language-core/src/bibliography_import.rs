@@ -89,7 +89,7 @@ impl BibliographyImport {
                 let fields = fields
                     .into_iter()
                     .map(|(name, value)| {
-                        let value = if VERBATIM_FIELDS.contains(&name.as_str()) { value } else { escape_ampersands(&value) };
+                        let value = if VERBATIM_FIELDS.contains(&name.as_str()) { value } else { escape_specials(&value) };
                         (name, value)
                     })
                     .collect();
@@ -218,17 +218,36 @@ fn url_path<'a>(input: &'a str, hosts: &[&str]) -> Option<&'a str> {
 }
 
 /// `10.\d{4,9}/\S+` after an optional `doi:` (any case, spaces allowed
-/// after it) or doi.org URL prefix (scheme and `www.`/`dx.` optional).
+/// after it) or doi.org URL prefix (scheme and `www.`/`dx.` optional); a URL's
+/// percent-escapes are decoded.
 fn parse_doi(input: &str) -> Option<String> {
-    let body = strip_prefix_ignoring_case(input, "doi:")
-        .map(str::trim_start)
-        .or_else(|| url_path(input, &["doi.org/", "www.doi.org/", "dx.doi.org/"]))
-        .unwrap_or(input);
+    let url = url_path(input, &["doi.org/", "www.doi.org/", "dx.doi.org/"]);
+    let body = strip_prefix_ignoring_case(input, "doi:").map(str::trim_start).or(url).unwrap_or(input);
     let registrant = body.strip_prefix("10.")?;
     let digits = registrant.bytes().take_while(u8::is_ascii_digit).count();
     let suffix = registrant[digits..].strip_prefix('/')?;
+    // A copied link is already percent-encoded; `request` encodes once.
     ((4..=9).contains(&digits) && !suffix.is_empty() && !suffix.contains(char::is_whitespace))
-        .then(|| body.to_string())
+        .then(|| url.and_then(percent_decoded).unwrap_or_else(|| body.to_string()))
+}
+
+/// `text` with its `%XX` escapes decoded. None when an escape is malformed
+/// or the bytes are not UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3).filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// New-style `\d{4}.\d{4,5}` or old-style `archive(.XX)/\d{7}` ids after an
@@ -310,11 +329,11 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
-/// Every bare `&` as TeX's `\&`.
-fn escape_ampersands(value: &str) -> String {
+/// Every bare `&`, `%` and `#` with TeX's backslash before it.
+fn escape_specials(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
-        if c == '&' && !out.ends_with('\\') {
+        if matches!(c, '&' | '%' | '#') && !out.ends_with('\\') {
             out.push('\\');
         }
         out.push(c);
@@ -418,13 +437,14 @@ fn open_library_fields(response: &str, isbn: &str) -> Option<Vec<(String, String
 }
 
 fn balanced_braces(value: &str) -> bool {
-    let mut depth = 0i32;
+    let (mut depth, mut escaped) = (0i32, false);
     value.chars().all(|c| {
         depth += match c {
-            '{' => 1,
-            '}' => -1,
+            '{' if !escaped => 1,
+            '}' if !escaped => -1,
             _ => 0,
         };
+        escaped = c == '\\' && !escaped;
         depth >= 0
     }) && depth == 0
 }

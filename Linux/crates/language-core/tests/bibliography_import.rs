@@ -481,6 +481,43 @@ fn imported_entry_braces_bare_words_bibtex_would_read_as_undefined_macros() {
 }
 
 #[test]
+fn parse_decodes_the_percent_escapes_of_a_doi_url_once() {
+    let parsed = ReferenceIdentifier::parse("https://doi.org/10.1002/(SICI)49:8%3C693::AID-ASI4%3E3.0.CO;2-%23");
+    assert_eq!(parsed, doi("10.1002/(SICI)49:8<693::AID-ASI4>3.0.CO;2-#"));
+    assert_eq!(parsed.unwrap().request().0, "https://doi.org/10.1002/%28SICI%2949%3A8%3C693%3A%3AAID-ASI4%3E3.0.CO%3B2-%23");
+    assert_eq!(ReferenceIdentifier::parse("doi.org/10.1000/caf%C3%A9"), doi("10.1000/café"));
+    // Not a URL, a broken escape or bytes that are not UTF-8: kept as typed.
+    assert_eq!(ReferenceIdentifier::parse("10.1000/a%3Cb"), doi("10.1000/a%3Cb"));
+    assert_eq!(ReferenceIdentifier::parse("https://doi.org/10.1000/100%"), doi("10.1000/100%"));
+    assert_eq!(ReferenceIdentifier::parse("https://doi.org/10.1000/a%FFb"), doi("10.1000/a%FFb"));
+}
+
+#[test]
+fn imported_entry_escapes_percent_and_hash_in_text_fields() {
+    let response = "@article{x, title = {Reaching 99% with #1 and 5\\% more}, url = {https://x.org/a%20b#c}, year = {2020}}";
+    let (_, bibtex) = BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
+    assert_eq!(
+        bibtex,
+        "@article{2020reaching,\n  title = {Reaching 99\\% with \\#1 and 5\\% more},\n  url = {https://x.org/a%20b#c},\n  year = {2020}\n}"
+    );
+}
+
+#[test]
+fn imported_entry_keeps_a_field_with_an_escaped_brace() {
+    let response = "@article{x, title = {Using \\{ as an opener}, year = {2020}}";
+    let (key, bibtex) = BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
+    assert_eq!(key, "2020using");
+    assert_eq!(bibtex, "@article{2020using,\n  title = {Using \\{ as an opener},\n  year = {2020}\n}");
+}
+
+#[test]
+fn citation_insertion_joins_biblatex_cite_commands() {
+    for command in ["Cite", "Autocite", "fullcite", "footfullcite", "citetitle", "citeurl", "citedate", "footcitetext", "Smartcite"] {
+        assert_eq!(inserted(&format!("\\{command}{{a|}}"), &["b"], &["biblatex"]), format!("\\{command}{{a,b}}"), "{command}");
+    }
+}
+
+#[test]
 fn imported_entry_keeps_ampersands_verbatim_in_link_fields() {
     let response = "@article{x, title = {R&amp;D}, url = {https://x.org/?a=1&amp;b=2}, doi = {10.1000/A&amp;B}, eprint = {x&amp;y}, file = {a&amp;b.pdf}, year = {2020}}";
     let (key, bibtex) =

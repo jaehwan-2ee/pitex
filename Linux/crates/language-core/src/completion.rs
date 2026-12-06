@@ -101,6 +101,20 @@ impl CompletionContextDetector {
         "autocite",
         "smartcite",
         "supercite",
+        "Cite",
+        "Autocite",
+        "Smartcite",
+        "fullcite",
+        "footfullcite",
+        "footcitetext",
+        "citetitle",
+        "citeurl",
+        "citedate",
+        "cites",
+        "parencites",
+        "textcites",
+        "autocites",
+        "footcites",
     ];
 
     /// Commands whose `{…}` argument holds a \label key.

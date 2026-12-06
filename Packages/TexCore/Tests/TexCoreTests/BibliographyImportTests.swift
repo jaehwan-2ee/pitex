@@ -132,6 +132,42 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertEqual(entry?.bibtex, "@article{2019t,\n  title = {T},\n  year = 2019,\n  month = JUL\n}")
     }
 
+    func testParseDecodesThePercentEscapesOfADoiURLOnce() {
+        let parsed = ReferenceIdentifier.parse("https://doi.org/10.1002/(SICI)49:8%3C693::AID-ASI4%3E3.0.CO;2-%23")
+        XCTAssertEqual(parsed, .doi("10.1002/(SICI)49:8<693::AID-ASI4>3.0.CO;2-#"))
+        XCTAssertEqual(parsed?.request().url, "https://doi.org/10.1002/%28SICI%2949%3A8%3C693%3A%3AAID-ASI4%3E3.0.CO%3B2-%23")
+        XCTAssertEqual(ReferenceIdentifier.parse("doi.org/10.1000/caf%C3%A9"), .doi("10.1000/café"))
+        // Not a URL, a broken escape or bytes that are not UTF-8: kept as typed.
+        XCTAssertEqual(ReferenceIdentifier.parse("10.1000/a%3Cb"), .doi("10.1000/a%3Cb"))
+        XCTAssertEqual(ReferenceIdentifier.parse("https://doi.org/10.1000/100%"), .doi("10.1000/100%"))
+        XCTAssertEqual(ReferenceIdentifier.parse("https://doi.org/10.1000/a%FFb"), .doi("10.1000/a%FFb"))
+    }
+
+    func testImportedEntryEscapesPercentAndHashInTextFields() {
+        let entry = BibliographyImport.importedEntry(
+            response: "@article{x, title = {Reaching 99% with #1 and 5\\% more}, url = {https://x.org/a%20b#c}, year = {2020}}",
+            for: .doi("10.1/x1234"), existingKeys: []
+        )
+        XCTAssertEqual(
+            entry?.bibtex,
+            "@article{2020reaching,\n  title = {Reaching 99\\% with \\#1 and 5\\% more},\n  url = {https://x.org/a%20b#c},\n  year = {2020}\n}"
+        )
+    }
+
+    func testImportedEntryKeepsAFieldWithAnEscapedBrace() {
+        let entry = BibliographyImport.importedEntry(
+            response: "@article{x, title = {Using \\{ as an opener}, year = {2020}}", for: .doi("10.1/x1234"), existingKeys: []
+        )
+        XCTAssertEqual(entry?.key, "2020using")
+        XCTAssertEqual(entry?.bibtex, "@article{2020using,\n  title = {Using \\{ as an opener},\n  year = {2020}\n}")
+    }
+
+    func testCitationInsertionJoinsBiblatexCiteCommands() {
+        for command in ["Cite", "Autocite", "fullcite", "footfullcite", "citetitle", "citeurl", "citedate", "footcitetext", "Smartcite"] {
+            XCTAssertEqual(inserted("\\\(command){a|}", ["b"], ["biblatex"]), "\\\(command){a,b}", command)
+        }
+    }
+
     func testOpenLibraryRecordBecomesBookEntry() {
         let entry = BibliographyImport.importedEntry(
             response: openLibraryResponse, for: .isbn("9780262033848"), existingKeys: []
