@@ -121,6 +121,8 @@ final class BufferRecoveryTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: copies[0].path))
 
         await store.close()
+        // Edited, so the record below does try to write its copy.
+        try await edit(main, "third draft")
         try? await store.record(await unsaved([main], in: root))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path), [])
     }
