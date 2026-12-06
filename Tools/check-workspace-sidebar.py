@@ -183,6 +183,30 @@ import SwiftUI
         require(renamedBack, "Renaming approach.tex back failed")
         print("PASS rename of a dirty open file carries the draft and does not save it")
 
+        // 3c. Updating references edits a buffer with unsaved changes in memory only, as on Linux.
+        let mainURL = projectDir.appendingPathComponent("main.tex")
+        let mainSaved = try String(contentsOf: mainURL, encoding: .utf8)
+        await workspace.activateDocument(mainURL)
+        await replaceEditorText(mainSaved + "% unsaved note\n")
+        let renamedReferenced = await workspace.renameWorkspaceItem(
+            at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .update }
+        )
+        require(renamedReferenced, "Renaming intro.tex with a dirty main.tex failed")
+        let mainOnDisk = try String(contentsOf: mainURL, encoding: .utf8)
+        require(mainOnDisk == mainSaved, "A reference update saved the unsaved main.tex to disk: \(mainOnDisk)")
+        let mainBuffer = workspace.documentSnapshot?.text ?? ""
+        require(mainBuffer.contains("\\input{chapters/overview}") && mainBuffer.contains("% unsaved note")
+                    && workspace.documentSnapshot?.saveState == .dirty,
+                "The dirty main.tex must take the reference update in the editor and stay unsaved: \(mainBuffer)")
+        workspace.workspaceUndoManager.undo()
+        await workspace.waitForWorkspaceUndo()
+        require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo must restore intro.tex")
+        await workspace.activateDocument(mainURL)
+        await replaceEditorText(mainSaved)
+        require(workspace.documentSnapshot?.saveState == .clean, "Restoring the saved text must leave main.tex clean")
+        print("PASS a reference update leaves a dirty buffer unsaved")
+
         // 4. Duplicate (multi-select) + Undo.
         let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
         require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
@@ -306,6 +330,27 @@ import SwiftUI
         require(!workspace.registeredSessions.contains { $0.path.rawValue.hasPrefix("notes.tex") },
                 "No hidden session may keep the renamed draft")
         print("PASS dirty rename to a non-source name saves the draft instead of hiding it")
+
+        // 9c. The same for a name the sidebar does not list (hidden) and one no session can take (a backslash).
+        for unlisted in [".scratch.tex", "a\\b.tex"] {
+            try "\\section{Scratch}\n".write(to: projectDir.appendingPathComponent("scratch.tex"), atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            await workspace.activateDocument(projectDir.appendingPathComponent("scratch.tex"))
+            await replaceEditorText("\\section{Scratch}\nDraft.\n")
+            let renamedAway = await workspace.renameWorkspaceItem(
+                at: "scratch.tex", to: unlisted, isDirectory: false,
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(renamedAway, "Renaming scratch.tex to \(unlisted) failed")
+            let kept = try String(contentsOf: projectDir.appendingPathComponent(unlisted), encoding: .utf8)
+            require(kept == "\\section{Scratch}\nDraft.\n", "A draft renamed to \(unlisted) must be saved, not dropped or hidden: \(kept)")
+            require(!workspace.registeredSessions.contains { $0.path.rawValue.contains("scratch") },
+                    "No hidden session may keep the draft renamed to \(unlisted)")
+            guard case .ready = workspace.phase else { fatalError("Renaming to \(unlisted) left the workspace in \(workspace.phase)") }
+            try fm.removeItem(at: projectDir.appendingPathComponent(unlisted))
+            await workspace.rescanProjectNow()
+        }
+        print("PASS dirty rename to an unlisted name saves the draft instead of dropping or hiding it")
 
         // 10. Remote SSH unavailable guards + remote path copy.
         let fakeConn = SSHConnection(name: "lab", destination: "lab.example")
