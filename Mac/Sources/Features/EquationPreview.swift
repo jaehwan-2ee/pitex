@@ -1045,6 +1045,8 @@ final class EquationPreviewController {
             popover.hide()
             return
         }
+        // A reference preview that appeared while this one rendered gives way.
+        hideReference()
         popover.present(body, label: label, source: sourceText(presentation), rect: rect, in: textView,
                         placement: presentation.placement, background: background)
     }

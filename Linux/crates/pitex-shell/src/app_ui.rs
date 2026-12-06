@@ -686,6 +686,8 @@ impl AppState {
         state.reference_hover.set_source(Box::new(|text, offset| {
             STATE.with(|s| s.borrow().as_ref()?.try_borrow_mut().ok()?.reference_preview(text, offset))
         }));
+        #[cfg(feature = "equation-preview")]
+        state.reference_hover.yield_to(state.equation_preview.popover());
         state
     }
 
@@ -2391,19 +2393,12 @@ impl AppState {
     }
 
     /// The hover preview of the key at `utf8_offset` of the editor's
-    /// `text`; none while previews are off, outside TeX sources, or while
-    /// the equation preview shows.
+    /// `text`; none while previews are off or outside TeX sources.
     fn reference_preview(&mut self, text: &str, utf8_offset: usize) -> Option<ReferencePreview> {
-        #[cfg(feature = "equation-preview")]
-        let equation = self.equation_preview.is_showing();
-        #[cfg(not(feature = "equation-preview"))]
-        let equation = false;
         let tex = self.model.active_document_url.as_deref().and_then(Path::extension).is_some_and(|e| {
             matches!(e.to_string_lossy().to_lowercase().as_str(), "tex" | "ltx" | "sty" | "cls")
         });
-        (self.store.reference_hover_enabled() && tex && !equation)
-            .then(|| self.model.reference_preview(text, utf8_offset))
-            .flatten()
+        (self.store.reference_hover_enabled() && tex).then(|| self.model.reference_preview(text, utf8_offset)).flatten()
     }
 
     /// Go to Definition (F12) for the reference at the caret.
@@ -12776,6 +12771,30 @@ mod reference_hover_tests {
 
         assert_eq!(rest("figs/plot", "the png thumbnail"), ("figs/plot.png".to_string(), Some((240, 180))));
         assert_eq!(rest("figs/page", "the pdf thumbnail"), ("figs/page.pdf".to_string(), Some((240, 180))));
+
+        // Never together with the equation preview (a stand-in here): its
+        // showing hides this one, which waits while it is up, even when a
+        // thumbnail finishes loading after it showed.
+        let equation = gtk4::Popover::new();
+        equation.set_autohide(false);
+        equation.set_parent(&view);
+        hover.yield_to(&equation);
+        rest("knuth", "the citation before the equation preview");
+        equation.popup();
+        assert_eq!(hover.shown(), None, "the equation preview hides it");
+        hover.pointer_moved(Some(at("sec:intro} and")));
+        wait(600);
+        assert_eq!(hover.shown(), None, "nothing while the equation preview shows");
+        equation.popdown();
+        hover.pointer_moved(Some(at("figs/plot")));
+        while hover.waiting() {
+            glib::MainContext::default().iteration(true);
+        }
+        equation.popup();
+        wait(600);
+        assert_eq!(hover.shown(), None, "a thumbnail loaded after the equation preview showed stays hidden");
+        equation.popdown();
+        equation.unparent();
 
         hover.pointer_moved(Some(at("sec:intro}\n")));
         wait(600);

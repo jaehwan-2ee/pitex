@@ -703,9 +703,9 @@ impl EquationPreviewHost {
         self.buffer.borrow().upgrade().as_ref() == Some(buffer)
     }
 
-    /// The preview popover is on screen.
-    pub fn is_showing(&self) -> bool {
-        self.popover.is_visible()
+    /// The preview's popover, which the reference hover yields to.
+    pub fn popover(&self) -> &gtk4::Popover {
+        &self.popover
     }
 
     // ── Renderer ────────────────────────────────────────────────────────

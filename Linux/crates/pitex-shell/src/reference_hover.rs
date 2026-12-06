@@ -36,6 +36,8 @@ pub struct ReferenceHover {
     timer: RefCell<Option<glib::SourceId>>,
     /// Bumped by `hide`, so a thumbnail that finishes later is dropped.
     generation: Cell<u64>,
+    /// The popover this preview yields to.
+    rival: RefCell<glib::WeakRef<gtk4::Popover>>,
 }
 
 impl ReferenceHover {
@@ -81,11 +83,20 @@ impl ReferenceHover {
             shown: Cell::new(None),
             timer: RefCell::default(),
             generation: Cell::new(0),
+            rival: RefCell::default(),
         })
     }
 
     pub fn set_source(&self, source: PreviewSource) {
         *self.source.borrow_mut() = Some(source);
+    }
+
+    /// Never shows together with `popover` (the equation preview): its
+    /// showing hides this preview, which does not appear while it is up.
+    pub fn yield_to(self: &Rc<Self>, popover: &gtk4::Popover) {
+        let hide = self.hider();
+        popover.connect_show(move |_| hide());
+        *self.rival.borrow_mut() = popover.downgrade();
     }
 
     pub fn attach(self: &Rc<Self>, view: &sourceview5::View, buffer: &sourceview5::Buffer) {
@@ -200,6 +211,12 @@ impl ReferenceHover {
         &self.popover
     }
 
+    /// The dwell is running.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> bool {
+        self.timer.borrow().is_some()
+    }
+
     fn show_at(self: &Rc<Self>, at: usize) {
         let Some(view) = self.view.borrow().upgrade() else { return };
         let buffer = view.buffer();
@@ -231,6 +248,9 @@ impl ReferenceHover {
     /// staying open while the pointer is within `from..range.1`.
     fn present(&self, range: (usize, usize), from: usize, text: &str, thumbnail: Option<(gdk::Texture, f64)>) {
         let Some(view) = self.view.borrow().upgrade() else { return };
+        if self.rival.borrow().upgrade().is_some_and(|rival| rival.is_visible()) {
+            return;
+        }
         let Some(rect) = anchor_rect(&view, range.0, range.1) else { return };
         match &thumbnail {
             Some((texture, scale)) => {
