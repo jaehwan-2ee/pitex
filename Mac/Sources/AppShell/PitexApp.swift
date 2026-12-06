@@ -3078,6 +3078,12 @@ final class WorkspaceModel: ObservableObject {
             do {
                 let request = id.request()
                 let response = try await Self.fetchReferenceText(request.url, accept: request.accept, timeout: 20)
+                // Another import may have added this reference while the request ran.
+                let bib = await bibliographyText(target.url)
+                if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
+                    citeImported([key], note: nil, created: nil)
+                    return
+                }
                 let existing = citationKeys.union(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
                 guard let entry = BibliographyImport.importedEntry(response: response, for: id, existingKeys: existing) else {
                     throw URLError(.cannotParseResponse)
@@ -3154,15 +3160,36 @@ final class WorkspaceModel: ObservableObject {
 
     /// Where imported references go and whether the root document declares
     /// that file (`BibliographyImport.importTarget`): an existing linked
-    /// .bib, else the first declared one, else `references.bib` beside it.
+    /// .bib, else the first declared one (where TeX finds it, when the
+    /// project does not have it), else `references.bib` beside it. Unsaved
+    /// text counts, as it does for the sidebar.
     private func bibliographyImportTarget() async -> (url: URL, declared: Bool)? {
         guard let main = buildSourceURL() ?? activeDocumentURL else { return nil }
+        let active = activeDocumentURL.flatMap { url in documentSnapshot.map { (url, $0.text) } }
+        var buffers: [URL: String] = [:]
+        if let root = projectURL {
+            for session in registeredSessions {
+                let open = await session.snapshot()
+                guard open.saveState != .clean, open.documentID != documentSnapshot?.documentID else { continue }
+                buffers[root.appendingPathComponent(open.path.rawValue).resolvingSymlinksInPath().standardizedFileURL] = open.text
+            }
+        }
+        let diskCache = resolverDiskCache
         return await Task.detached(priority: .userInitiated) {
             var resolver = TeXProjectResolver()
+            resolver.diskCache = diskCache
+            if let active { resolver.activeText = active }
+            resolver.bufferTexts = buffers
+            var declared = resolver.firstDeclaredBibliography(of: main)
+            // A declared file the project lacks may be one TeX finds on
+            // BIBINPUTS: a new file beside main would hide it from BibTeX.
+            let directory = main.deletingLastPathComponent().standardizedFileURL
+            if let missing = declared, !FileManager.default.fileExists(atPath: missing.path),
+               missing.path.hasPrefix(directory.path + "/") {
+                declared = TeXProjectResolver.kpsewhich(String(missing.path.dropFirst(directory.path.count + 1)), from: directory) ?? missing
+            }
             return BibliographyImport.importTarget(
-                main: main,
-                linked: resolver.linkedBibliographyFiles(of: main),
-                declared: resolver.firstDeclaredBibliography(of: main)
+                main: main, linked: resolver.linkedBibliographyFiles(of: main), declared: declared
             )
         }.value
     }

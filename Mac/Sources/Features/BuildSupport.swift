@@ -322,7 +322,8 @@ struct TeXProjectResolver {
             let path = (link.name as NSString).pathExtension.isEmpty ? link.name + "." + link.ext : link.name
             // TeX resolves nested \input paths from the main document's
             // working directory. subfiles can additionally use local paths.
-            let candidates = [base.appendingPathComponent(path), fileDirectory.appendingPathComponent(path)]
+            // `relativeTo` keeps an absolute name (a Zotero export path) as it is.
+            let candidates = [URL(fileURLWithPath: path, relativeTo: base), URL(fileURLWithPath: path, relativeTo: fileDirectory)]
             if let target = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) {
                 let target = canonical(target)
                 if seenTargets.insert(target).inserted { targets.append(target) }
@@ -402,6 +403,27 @@ struct TeXProjectResolver {
         dependencies(of: main).filter { $0.pathExtension.lowercased() == "bib" }.sorted { $0.path < $1.path }
     }
 
+    /// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
+    /// trees). nil without a TeX installation or a match.
+    static func kpsewhich(_ name: String, from directory: URL) -> URL? {
+        let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
+        guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = [name]
+        process.currentDirectoryURL = directory
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first else { return nil }
+        let found = URL(fileURLWithPath: String(line), relativeTo: directory).standardizedFileURL
+        return FileManager.default.isReadableFile(atPath: found.path) ? found : nil
+    }
+
     /// The first `\bibliography`/`\addbibresource` file `main` or its
     /// includes name, where the build looks for it first (`.bib` added when
     /// it has no extension), whether or not it exists yet.
@@ -414,7 +436,10 @@ struct TeXProjectResolver {
             guard seen.insert(file).inserted, file.pathExtension.lowercased() == "tex",
                   let info = fileInfo(file) else { continue }
             if let link = info.rawLinks.first(where: { $0.ext == "bib" }) {
-                return base.appendingPathComponent((link.name as NSString).pathExtension.isEmpty ? link.name + ".bib" : link.name)
+                // `\jobname` and other macros name no file the app can create.
+                guard !link.name.contains("\\"), !link.name.contains("#") else { return nil }
+                let name = (link.name as NSString).pathExtension.isEmpty ? link.name + ".bib" : link.name
+                return URL(fileURLWithPath: name, relativeTo: base).standardizedFileURL
             }
             pending.append(contentsOf: directLinks(of: file, base: base).reversed())
         }
