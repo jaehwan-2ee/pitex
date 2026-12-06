@@ -222,9 +222,10 @@ import SwiftUI
             let gap = ContinuousClock.now - lastTick
             let copied = (try? fm.contentsOfDirectory(atPath: bulkDest).count) ?? 0
             if gap > maxGap { (maxGap, gapAt) = (gap, copied) }
-            if copied > 0 && copied < 10_000 { midCopyTicks += 1 }
+            let writing = copied > 0 && copied < 10_000
+            if writing { midCopyTicks += 1 }
             // One file operation at a time: the copy still writes into bulk_data.
-            if !refusedDuringCopy, !flag.done, copied > 0 {
+            if writing, !refusedDuringCopy {
                 let created = await workspace.createWorkspaceFolder(named: "during_copy", inDirectory: "", registerUndo: false)
                 require(!created, "A second file operation ran while the copy was still writing")
                 refusedDuringCopy = true
