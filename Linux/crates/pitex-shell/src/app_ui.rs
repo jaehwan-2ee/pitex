@@ -4394,19 +4394,18 @@ impl AppState {
     /// does not rebuild the lists on every keystroke.
     pub(crate) fn refresh_git_commit_button(&self) {
         UI.with(|ui| {
-            let no_changes = self
+            let committable = self
                 .model
                 .git_status
                 .as_ref()
-                .map(|s| s.staged.is_empty() && s.unstaged.is_empty())
-                .unwrap_or(true);
+                .is_some_and(|s| s.has_committable_changes());
             if let Some(button) = ui.git_commit_button.borrow().as_ref() {
                 let empty_message = self.model.git_commit_message.trim().is_empty();
-                button.set_sensitive(!empty_message && !self.model.git_busy && !no_changes);
+                button.set_sensitive(!empty_message && !self.model.git_busy && committable);
             }
             if let Some(button) = ui.git_suggest_button.borrow().as_ref() {
                 button.set_sensitive(
-                    !self.model.git_busy && !self.model.git_suggest_busy && !no_changes,
+                    !self.model.git_busy && !self.model.git_suggest_busy && committable,
                 );
                 if self.model.git_suggest_busy {
                     let spinner = gtk4::Spinner::new();

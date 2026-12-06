@@ -183,6 +183,16 @@ public struct GitStatus: Sendable, Equatable {
     }
 }
 
+extension GitStatus {
+    /// Something the Commit button can commit: staged changes, or tracked
+    /// changes it commits with `commit -a` when nothing is staged. Not while
+    /// a file is unmerged: `commit -a` would commit its conflict markers.
+    public var hasCommittableChanges: Bool {
+        !staged.isEmpty
+            || (unstaged.contains { $0.kind != .untracked } && !unstaged.contains { $0.kind == .conflicted })
+    }
+}
+
 /// Pure parsing/argument builders — the Rust `git-core` crate ports this
 /// file verbatim; platform shells only run the produced argv.
 public enum GitSupport {
@@ -239,6 +249,15 @@ public enum GitSupport {
     /// explicit `add` first (same as VSCode's "Commit All").
     public static func commitArgs(_ message: String, all: Bool) -> [String] {
         all ? ["commit", "-am", message] : ["commit", "-m", message]
+    }
+    /// The Commit button: staged changes only; when nothing is staged, the
+    /// tracked changes (`commit -a`). Untracked files need an explicit stage,
+    /// so build output or stray files never slip into a commit. Nil when
+    /// there is nothing to commit or no message.
+    public static func commitSteps(status: GitStatus, message: String) -> [[String]]? {
+        let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty, status.hasCommittableChanges else { return nil }
+        return [commitArgs(message, all: status.staged.isEmpty)]
     }
     public static let fetchArgs = ["fetch", "--all", "--prune"]
     public static let pullArgs = ["pull"]

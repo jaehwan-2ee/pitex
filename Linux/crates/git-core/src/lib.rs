@@ -264,6 +264,28 @@ pub fn commit_args(message: &str, all: bool) -> Vec<String> {
         vec!["commit".into(), "-m".into(), message.into()]
     }
 }
+impl GitStatus {
+    /// Something the Commit button can commit: staged changes, or tracked
+    /// changes it commits with `commit -a` when nothing is staged. Not while
+    /// a file is unmerged: `commit -a` would commit its conflict markers.
+    pub fn has_committable_changes(&self) -> bool {
+        !self.staged.is_empty()
+            || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
+                && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
+    }
+}
+
+/// The Commit button: staged changes only; when nothing is staged, the
+/// tracked changes (`commit -a`). Untracked files need an explicit stage,
+/// so build output or stray files never slip into a commit. `None` when
+/// there is nothing to commit or no message.
+pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
+    let message = message.trim();
+    if message.is_empty() || !status.has_committable_changes() {
+        return None;
+    }
+    Some(vec![commit_args(message, status.staged.is_empty())])
+}
 pub fn fetch_args() -> [&'static str; 3] {
     ["fetch", "--all", "--prune"]
 }
@@ -1056,6 +1078,42 @@ pub fn parse_branches(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_with_nothing_staged_commits_tracked_changes_only() {
+        let change = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
+        let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
+            root: "/p".into(),
+            repo_name: "p".into(),
+            branch: "main".into(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged,
+            unstaged,
+        };
+        let edited = change("main.tex", GitChangeKind::Modified, false);
+        let output = change(".pitex-live/", GitChangeKind::Untracked, false);
+        assert_eq!(
+            commit_steps(&status(vec![], vec![edited, output.clone()]), " Fix "),
+            Some(vec![vec!["commit".to_string(), "-am".into(), "Fix".into()]])
+        );
+        assert_eq!(commit_steps(&status(vec![], vec![output.clone()]), "Fix"), None);
+        let staged = change("main.tex", GitChangeKind::Modified, true);
+        assert_eq!(
+            commit_steps(&status(vec![staged.clone()], vec![output]), "Fix"),
+            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+        );
+        assert_eq!(commit_steps(&status(vec![staged.clone()], vec![]), "  "), None);
+        // `commit -a` would commit an unmerged file with its conflict markers and call it resolved.
+        let unmerged = change("intro.tex", GitChangeKind::Conflicted, false);
+        let edited = change("main.tex", GitChangeKind::Modified, false);
+        assert_eq!(commit_steps(&status(vec![], vec![edited, unmerged.clone()]), "Fix"), None);
+        assert_eq!(
+            commit_steps(&status(vec![staged], vec![unmerged]), "Fix"),
+            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+        );
+    }
 
     #[test]
     fn nul_commit_files_preserve_control_paths_and_rename_destinations() {
