@@ -831,6 +831,12 @@ impl AtomicDocumentStore {
         url: &Path,
         expected_baseline_hash: Option<DiskContentHash>,
     ) -> DocumentSaveOutcome {
+        // Write through a symlinked file (refs.bib -> ~/bib/library.bib): the rename below would replace the link.
+        let resolved = std::fs::symlink_metadata(url)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+            .then(|| std::fs::canonicalize(url).ok())
+            .flatten();
+        let url = resolved.as_deref().unwrap_or(url);
         let local = PersistedDocument::new(text.to_string(), None);
         let parent = url.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
         let file_name = url

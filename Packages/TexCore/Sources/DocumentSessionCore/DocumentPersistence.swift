@@ -87,6 +87,9 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         to url: URL,
         expectedBaselineHash: DiskContentHash?
     ) -> DocumentSaveOutcome {
+        // Write through a symlinked file (refs.bib -> ~/bib/library.bib): the rename below would replace the link.
+        let isLink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        let url = isLink ? url.resolvingSymlinksInPath() : url
         let local = PersistedDocument(text: text)
         let parent = url.deletingLastPathComponent()
         let temporaryURL = parent.appendingPathComponent(
