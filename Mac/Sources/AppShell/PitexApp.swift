@@ -290,6 +290,11 @@ final class WorkspaceModel: ObservableObject {
     /// The folder walk stopped early. The sidebar says the listing is incomplete.
     @Published internal(set) var projectScanLimited = false
     @Published internal(set) var openDocuments: [URL] = []
+    /// Project-relative paths of open documents whose text is not saved
+    /// (dirty or conflicted) — the tab bar's unsaved dots.
+    @Published private(set) var unsavedPaths: Set<String> = []
+    /// Tabs closed with ⌘W or ×, newest last, for Reopen Closed Tab.
+    @Published private var closedDocuments: [URL] = []
     /// Per-document caret + scroll position restored on re-activation —
     /// each activation rebuilds the editor adapter, so positions are
     /// snapshotted here. Keyed by the standardized URL like pendingWrites.
@@ -310,6 +315,7 @@ final class WorkspaceModel: ObservableObject {
     internal(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
+            if let documentSnapshot { noteSaveState(documentSnapshot) }
             if activeDocumentIsMarkdown {
                 liveText.text = documentSnapshot?.text ?? ""
             } else if !liveText.text.isEmpty {
@@ -859,16 +865,70 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// File → Close / ⌘W. While the detached preview is key it only
-    /// reattaches the pane; elsewhere keeps the old semantics (close the
-    /// project, or the window itself when it is empty).
+    /// reattaches the pane. Otherwise it closes the active tab (else, while
+    /// the tab bar is showing, a tab whose file left the project); with no
+    /// tab to close it closes the project, and an empty window closes itself.
     func performCloseCommand() {
+        // The error page hides the tab bar, so there the key leaves the project.
+        let leftoverTab: URL? = if case .ready = phase { openDocuments.first } else { nil }
         if let detached = detachedPreviewWindow, detached === NSApp.keyWindow {
             attachPreview()
-        } else if hasProject {
+        } else if let url = activeDocumentURL ?? leftoverTab {
+            Task { await closeDocument(url) }
+        } else {
+            performCloseProjectCommand()
+        }
+    }
+
+    /// File → Close Project / ⇧⌘W.
+    func performCloseProjectCommand() {
+        if hasProject {
             Task { await close() }
         } else {
             window?.performClose(nil)
         }
+    }
+
+    /// ⇧⌘] / ⇧⌘[ — the next or previous tab, wrapping around.
+    func activateAdjacentDocument(offset: Int) {
+        let tabs = openDocuments.filter { $0 == activeDocumentURL || projectFiles.contains($0) }
+        guard let url = Self.adjacentDocument(in: tabs, from: activeDocumentURL, offset: offset) else { return }
+        Task { await activateDocument(url) }
+    }
+
+    nonisolated static func adjacentDocument(in open: [URL], from active: URL?, offset: Int) -> URL? {
+        guard let active, let index = open.firstIndex(of: active), open.count > 1 else { return nil }
+        return open[((index + offset) % open.count + open.count) % open.count]
+    }
+
+    /// ⇧⌘T — reopens the most recently closed tab that still exists.
+    func reopenClosedDocument() {
+        while let url = closedDocuments.popLast() {
+            guard projectFiles.contains(url), !openDocuments.contains(url) else { continue }
+            Task { await activateDocument(url) }
+            return
+        }
+    }
+
+    var canReopenClosedDocument: Bool { !closedDocuments.isEmpty }
+
+    func isUnsaved(_ url: URL) -> Bool {
+        guard let root = projectURL, let path = try? Self.relativePath(for: url, root: root) else { return false }
+        return unsavedPaths.contains(path.rawValue)
+    }
+
+    func noteSaveState(_ snapshot: DocumentSessionCore.DocumentSnapshot) {
+        let path = snapshot.path.rawValue
+        if snapshot.saveState == .clean {
+            if unsavedPaths.contains(path) { unsavedPaths.remove(path) }
+        } else if !unsavedPaths.contains(path) {
+            unsavedPaths.insert(path)
+        }
+    }
+
+    /// A moved file's session left `path`: its dot goes with it.
+    func forgetSaveState(ofPath path: String) {
+        if unsavedPaths.contains(path) { unsavedPaths.remove(path) }
     }
 
     // MARK: - Recents & file operations
@@ -1179,6 +1239,10 @@ final class WorkspaceModel: ObservableObject {
             if let outgoing = activeDocumentURL, let editor = environment?.editor {
                 editorViewStates[outgoing.standardizedFileURL] = editor.viewState
             }
+            // The tab commands replace the focused editor; typing continues in the new one.
+            if let outgoing = environment?.editor.textView, outgoing.window?.firstResponder === outgoing {
+                appEnvironment.editor.focusWhenMounted()
+            }
             environment = appEnvironment
             activeDocumentURL = url
             if !openDocuments.contains(url) { openDocuments.append(url) }
@@ -1332,6 +1396,12 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         pendingWrites[url] = task
+        // Save All and close write background tabs too; their dots follow.
+        // Re-read: edits typed while the write ran keep the tab unsaved.
+        Task { @MainActor [weak self] in
+            _ = await task.value
+            self?.noteSaveState(await session.snapshot())
+        }
         return task
     }
 
@@ -1452,6 +1522,7 @@ final class WorkspaceModel: ObservableObject {
                 // The adopted disk content is the baseline now; the
                 // own-write record no longer describes the file.
                 lastOwnWrite[url.standardizedFileURL] = nil
+                noteSaveState(updated)
                 guard documentLoadGeneration == generation,
                       updated.path == documentSnapshot?.path,
                       updated.revision >= documentSnapshot?.revision ?? 0 else { return }
@@ -1643,12 +1714,15 @@ final class WorkspaceModel: ObservableObject {
             BufferRecovery.record()
         }
         openDocuments.removeAll { $0 == url }
+        closedDocuments.removeAll { $0 == url }
+        closedDocuments.append(url)
+        if let path = try? Self.relativePath(for: url, root: root) { unsavedPaths.remove(path.rawValue) }
         // Its unsaved override (if any) ends; TeX reads the disk again.
         requestEmbeddedPreviewFlush()
         editorViewStates.removeValue(forKey: url.standardizedFileURL)
         paneLayout.remove(url)
         if activeDocumentURL == url {
-            if let next = openDocuments.first {
+            if let next = openDocuments.first(where: { projectFiles.contains($0) }) {
                 activeDocumentURL = nil
                 await activateDocument(next)
             } else {
@@ -1773,6 +1847,8 @@ final class WorkspaceModel: ObservableObject {
         workspaceSelectRequest = nil
         workspaceUndoManager.removeAllActions()
         openDocuments = []
+        unsavedPaths = []
+        closedDocuments = []
         editorViewStates.removeAll()
         activeDocumentURL = nil
         paneLayout.reset()
@@ -2324,8 +2400,9 @@ final class WorkspaceModel: ObservableObject {
             if snapshot.saveState != .clean, snapshot.conflict == nil,
                let updated = try? await session.applyTextNeutral(
                    .recordExternalChange(observedDiskHash: observed)
-               ), snapshot.path == documentSnapshot?.path {
-                documentSnapshot = updated
+               ) {
+                noteSaveState(updated)
+                if snapshot.path == documentSnapshot?.path { documentSnapshot = updated }
             }
             return
         }
@@ -2344,14 +2421,19 @@ final class WorkspaceModel: ObservableObject {
             if let updated = try? await session.apply(
                 .resolveConflict(text: diskText, diskBaselineHash: observedHash),
                 expectedRevision: snapshot.revision
-            ), updated.path == documentSnapshot?.path {
-                documentSnapshot = updated
-                await environment?.editor.refreshFromSession()
+            ) {
+                // Background tabs have no documentSnapshot; their dot follows here.
+                noteSaveState(updated)
+                if updated.path == documentSnapshot?.path {
+                    documentSnapshot = updated
+                    await environment?.editor.refreshFromSession()
+                }
             }
         } else if let updated = try? await session.applyTextNeutral(
             .recordExternalChange(observedDiskHash: observedHash)
-        ), snapshot.path == documentSnapshot?.path {
-            documentSnapshot = updated
+        ) {
+            noteSaveState(updated)
+            if snapshot.path == documentSnapshot?.path { documentSnapshot = updated }
         }
         // The flush requested at entry may have run before the adoption above
         // changed this session's hash (a non-active source raises no edit): ask
@@ -4099,13 +4181,26 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut("p", modifiers: [.command])
                 .disabled(workspace.activeDocumentURL == nil)
             Divider()
-            // Closes the project; an empty window closes itself, like VS
-            // Code. While the detached preview is key it reattaches only.
+            // Closes the active tab, else the project; an empty window
+            // closes itself. While the detached preview is key it reattaches only.
             Button("command.close") { workspace.performCloseCommand() }
                 .keyboardShortcut("w")
                 .disabled(workspace.window == nil && workspace.detachedPreviewWindow == nil)
+            Button("command.close_project") { workspace.performCloseProjectCommand() }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+                .disabled(!workspace.hasProject)
             Button("command.clear_session") { Task { await workspace.close() } }
                 .disabled(!workspace.hasProject)
+            Divider()
+            Button("command.next_tab") { workspace.activateAdjacentDocument(offset: 1) }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .disabled(workspace.openDocuments.count < 2)
+            Button("command.previous_tab") { workspace.activateAdjacentDocument(offset: -1) }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(workspace.openDocuments.count < 2)
+            Button("command.reopen_closed_tab") { workspace.reopenClosedDocument() }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(!workspace.canReopenClosedDocument)
         }
         CommandGroup(replacing: .saveItem) {
             Button("editor.save") { Task { await workspace.save() } }

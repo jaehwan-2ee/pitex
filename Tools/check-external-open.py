@@ -273,17 +273,20 @@ enum LaunchFlag {
                     "\(modality): the detached preview must be key — \(diagnostics())")
             require(NSApp.mainWindow !== detached!,
                     "\(modality): the detached preview must be key but never main")
+            let tabsBefore = workspaceA.openDocuments
             await dispatch(modality, key: "w", code: 13,
                            mods: [.command], window: detached!)
             let close = !workspaceA.previewDetached
+            // ⌘W on the detached preview reattaches it; it must not close a tab.
             let healthy = workspaceA.hasProject && workspaceB.hasProject
                 && WorkspaceWindows.live.count == 3
+                && workspaceA.openDocuments == tabsBefore
             rows.append((modality, control, close, healthy))
             print("[matrix] \(modality): control=\(control) close=\(close) healthy=\(healthy)")
             fflush(nil)
         }
         require(rows.allSatisfy { $0.healthy },
-                "A dispatched shortcut must not close a project — \(rows)")
+                "A dispatched shortcut must not close a project or a tab — \(rows)")
         require(rows.contains { $0.control },
                 "No modality delivered ⇧⌘Y to the key scene window — \(diagnostics())")
         require(rows.contains { $0.close },
