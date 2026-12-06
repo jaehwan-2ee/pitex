@@ -5,11 +5,15 @@
 use crate::app_ui::{AppState, STATE, UI};
 use crate::l10n::{tr, trn};
 use crate::model::WorkspacePhase;
-use document_session_core::{DocumentMutation, Orphans, RecoveredBuffer, RecoveryStore};
+use document_session_core::{
+    DocumentMutation, DocumentSnapshot, Orphans, RecoveredBuffer, RecoveryStore,
+};
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 /// Machine-local app data, never next to the user's files (a mirror's sync
@@ -23,6 +27,84 @@ pub fn recovery_base() -> PathBuf {
 
 const RECORD_INTERVAL: Duration = Duration::from_secs(5);
 
+/// This window's `RecoveryStore`, on a thread of its own: a changed copy is
+/// hashed, encoded and written with an fsync, which must not hold the GTK
+/// thread every 5 s while the user types. One thread, so copies land in the
+/// order they were sent.
+pub(crate) struct RecoveryWriter {
+    dir: PathBuf,
+    jobs: mpsc::Sender<Job>,
+    /// A queued copy could not be written: the next record sends all again.
+    failed: Arc<AtomicBool>,
+}
+
+enum Job {
+    /// The project root and its unsaved snapshots to make the folder hold
+    /// (`None` writes nothing), and the caller waiting for the result.
+    Record(Option<(PathBuf, Vec<DocumentSnapshot>)>, Option<mpsc::Sender<bool>>),
+    Close(mpsc::Sender<()>),
+}
+
+impl RecoveryWriter {
+    pub(crate) fn new(mut store: RecoveryStore) -> Self {
+        let dir = store.dir().to_path_buf();
+        let (jobs, queue) = mpsc::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        std::thread::spawn(move || {
+            for job in queue {
+                match job {
+                    Job::Record(unsaved, done) => {
+                        let buffers: Option<Vec<RecoveredBuffer>> = unsaved.map(|(root, dirty)| {
+                            dirty.iter().filter_map(|snap| RecoveredBuffer::of(&root, snap)).collect()
+                        });
+                        let written = match buffers.map(|buffers| store.record(&buffers)) {
+                            Some(Err(error)) => {
+                                flag.store(true, Ordering::Relaxed);
+                                eprintln!("pitex: could not keep a recovery copy: {error}");
+                                false
+                            }
+                            _ => true,
+                        };
+                        if let Some(done) = done {
+                            let _ = done.send(written);
+                        }
+                    }
+                    Job::Close(done) => {
+                        store.close();
+                        let _ = done.send(());
+                        return;
+                    }
+                }
+            }
+        });
+        Self { dir, jobs, failed }
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Queues `unsaved`. With `wait`, returns once every copy queued so far
+    /// is on disk, and false when one of them could not be written.
+    pub(crate) fn record(&self, unsaved: Option<(PathBuf, Vec<DocumentSnapshot>)>, wait: bool) -> bool {
+        let (done, result) = mpsc::channel();
+        if self.jobs.send(Job::Record(unsaved, wait.then_some(done))).is_err() {
+            return false;
+        }
+        !wait || (result.recv().unwrap_or(false) && !self.failed.swap(false, Ordering::Relaxed))
+    }
+
+    /// Every buffer was saved or discarded: removes the folder, after the
+    /// copies already queued.
+    pub(crate) fn close(self) {
+        let (done, closed) = mpsc::channel();
+        if self.jobs.send(Job::Close(done)).is_ok() {
+            let _ = closed.recv();
+        }
+    }
+}
+
 /// Opens this window's recovery folder, starts the periodic copy, and
 /// offers what a crashed window left.
 pub(crate) fn start(state: &std::rc::Rc<RefCell<AppState>>) {
@@ -30,7 +112,7 @@ pub(crate) fn start(state: &std::rc::Rc<RefCell<AppState>>) {
     let own = match RecoveryStore::open(&base) {
         Ok(store) => {
             let own = store.dir().to_path_buf();
-            state.borrow_mut().recovery = Some(store);
+            state.borrow_mut().recovery = Some(RecoveryWriter::new(store));
             Some(own)
         }
         Err(error) => {
@@ -42,7 +124,7 @@ pub(crate) fn start(state: &std::rc::Rc<RefCell<AppState>>) {
     glib::timeout_add_local(RECORD_INTERVAL, move || {
         let Some(state) = weak.upgrade() else { return glib::ControlFlow::Break };
         if let Ok(mut st) = state.try_borrow_mut() {
-            st.record_recovery();
+            st.record_recovery_later();
         }
         glib::ControlFlow::Continue
     });
@@ -66,9 +148,20 @@ impl AppState {
     /// Makes this window's recovery folder hold exactly its unsaved buffers;
     /// false when it has no folder or a copy could not be written.
     pub(crate) fn record_recovery(&mut self) -> bool {
-        let Some(store_dir) = self.recovery.as_ref().map(|store| store.dir().to_path_buf()) else {
-            return false;
-        };
+        self.send_recovery(true)
+    }
+
+    /// The 5 s timer's record: queued, so the GTK thread never waits for the disk.
+    pub(crate) fn record_recovery_later(&mut self) {
+        self.send_recovery(false);
+    }
+
+    fn send_recovery(&mut self, wait: bool) -> bool {
+        let Some(writer) = self.recovery.as_ref() else { return false };
+        if writer.failed.swap(false, Ordering::Relaxed) {
+            self.recovery_signature = None;
+        }
+        let store_dir = writer.dir().to_path_buf();
         let dirty: Vec<document_session_core::DocumentSnapshot> = match &self.model.project_url {
             Some(_) => self
                 .model
@@ -95,31 +188,23 @@ impl AppState {
                 })
                 .collect(),
         );
-        if self.recovery_signature.as_ref() == Some(&signature) {
+        // Unchanged: nothing to send, but a waiting caller still needs the
+        // copies the timer queued to be on disk.
+        let unsaved = (self.recovery_signature.as_ref() != Some(&signature))
+            .then(|| (self.model.project_url.clone().unwrap_or_default(), dirty));
+        if unsaved.is_none() && !wait {
             return true;
         }
-        let Some(store) = self.recovery.as_mut() else { return false };
-        let buffers: Vec<RecoveredBuffer> = match &self.model.project_url {
-            Some(root) => dirty
-                .iter()
-                .filter_map(|snap| RecoveredBuffer::of(root, snap))
-                .collect(),
-            None => Vec::new(),
-        };
-        if let Err(error) = store.record(&buffers) {
-            self.recovery_signature = None;
-            eprintln!("pitex: could not keep a recovery copy: {error}");
-            return false;
-        }
-        self.recovery_signature = Some(signature);
-        true
+        let written = writer.record(unsaved, wait);
+        self.recovery_signature = written.then_some(signature);
+        written
     }
 
     /// Every buffer was saved or discarded: nothing is left to recover.
     pub(crate) fn close_recovery(&mut self) {
         self.recovery_signature = None;
-        if let Some(store) = self.recovery.take() {
-            store.close();
+        if let Some(writer) = self.recovery.take() {
+            writer.close();
         }
     }
 
