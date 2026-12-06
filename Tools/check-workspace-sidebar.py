@@ -242,7 +242,8 @@ import SwiftUI
             await workspace.activateDocument(mainURL)
             await replaceEditorText(mainSaved)
             let savedBack = await workspace.persistDirtySessions()
-            require(savedBack == nil && (try String(contentsOf: mainURL, encoding: .utf8)) == mainSaved, "main.tex must be back to its saved text")
+            let mainBack = try String(contentsOf: mainURL, encoding: .utf8)
+            require(savedBack == nil && mainBack == mainSaved, "main.tex must be back to its saved text")
             print("PASS text typed during a reference update is not overwritten")
         }
 
@@ -401,14 +402,16 @@ import SwiftUI
             workspace.workspaceUndoManager.undo()
             await workspace.waitForWorkspaceUndo()
             let destination = projectDir.appendingPathComponent("redo/b/note.tex")
-            require((try String(contentsOf: destination, encoding: .utf8)) == "B\n", "Undo must restore the replaced file")
+            let restored = try String(contentsOf: destination, encoding: .utf8)
+            require(restored == "B\n", "Undo must restore the replaced file")
             await workspace.activateDocument(destination)
             await replaceEditorText("B draft\n")
             workspace.saveChangesChoice = { _ in .cancel }
             workspace.workspaceUndoManager.redo()
             await workspace.waitForWorkspaceUndo()
             workspace.saveChangesChoice = nil
-            require((try String(contentsOf: destination, encoding: .utf8)) == "B\n"
+            let afterRedo = try String(contentsOf: destination, encoding: .utf8)
+            require(afterRedo == "B\n"
                         && fm.fileExists(atPath: projectDir.appendingPathComponent("redo/a/note.tex").path),
                     "Redo went ahead after Cancel and replaced \(destination.lastPathComponent)")
             require(workspace.documentSnapshot?.text == "B draft\n" && workspace.documentSnapshot?.saveState == .dirty,
