@@ -25,7 +25,7 @@ use windows_platform::{
 use crate::app_ui::{a11y, with_app_state_mut, with_state_mut, AppState, UiHandles, STATE, UI};
 use crate::compat;
 use crate::l10n::tr;
-use crate::model::{ConsoleSection, WorkspaceBuildState};
+use crate::model::ConsoleSection;
 use git_core::{GitChange, GitChangeKind, GitCommit};
 use settings_feature::ShellExecutionPreference;
 
@@ -1696,16 +1696,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     a11y(&external, "pitex.pdf.openExternal", "preview.open_external");
     {
         let state = state.clone();
-        external.connect_clicked(move |_| with_state_mut(&state, |s| {
-            if let Some(binding) = &s.model.synctex_binding {
-                // `workspace.openDocument` — the Linux port opens through
-                // xdg-open; a raw "file://{path}" URI breaks on spaces/%s.
-                let _ = app_ports::WorkspaceOpening::open_document(
-                    &s.env.workspace,
-                    &binding.pdf_url,
-                );
-            }
-        }));
+        external.connect_clicked(move |_| with_state_mut(&state, |s| s.open_pdf_externally()));
     }
     toolbar.append(&external);
     let download = gtk4::Button::from_icon_name("document-save-symbolic");
@@ -1717,9 +1708,8 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
             let window = b.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
             let state2 = state.clone();
             with_state_mut(&state, move |s| {
-                let WorkspaceBuildState::Succeeded { pdf: data, .. } = &s.model.build_state else { return };
-                let data = data.clone();
-                compat::save_file(window.as_ref(), "Save PDF", Some(s.pdf_display_name().as_str()), move |path| {
+                let Some(data) = s.model.pdf_download_bytes() else { return };
+                compat::save_file(window.as_ref(), "Save PDF", Some(s.pdf_export_name().as_str()), move |path| {
                     if let Err(error) = document_session_core::AtomicDocumentStore::replace_bytes(&data, &path) {
                         with_state_mut(&state2, move |st| st.toast(&error));
                     }

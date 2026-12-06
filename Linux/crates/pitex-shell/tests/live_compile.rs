@@ -509,6 +509,13 @@ fn pending_edit_failure_keeps_last_good() {
     let retained = fx.model.retained_pdf.clone().expect("retained pdf");
     assert_eq!(&retained.pdf[..], &good_pdf[..]);
     assert_eq!(fx.model.latest_built_pdf_name, good_name);
+    // The failed run leaves the last good PDF on screen, and the toolbar
+    // still saves and opens it.
+    assert_eq!(fx.model.pdf_download_bytes().as_deref(), Some(&good_pdf[..]));
+    assert_eq!(
+        fx.model.pdf_file_url(),
+        Some(fx._dir.join(good_name.as_deref().expect("artifact name"))),
+    );
     // Its own debounced run still fires on time — drain it.
     fx.fire();
     let _ = fx.finish_next();

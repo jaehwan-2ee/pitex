@@ -4298,8 +4298,8 @@ impl WorkspaceModel {
     }
 
     /// Record the artifact the viewer retains. `latest_built_pdf_name`
-    /// mirrors `retained.artifact` for compiler output — the fetch/download
-    /// handle paired with `build_state` bytes. An editing preview leaves it
+    /// mirrors `retained.artifact` for compiler output — the fetch handle
+    /// paired with `build_state` bytes. An editing preview leaves it
     /// (and `build_state`) on the last compiler artifact.
     fn set_retained_pdf(&mut self, artifact: String, source: String, bytes: impl Into<Arc<[u8]>>) {
         let pdf: Arc<[u8]> = bytes.into();
@@ -4326,6 +4326,22 @@ impl WorkspaceModel {
             .as_ref()
             .map(|r| crate::embedded_preview::is_preview_artifact(&r.artifact))
             .unwrap_or(false)
+    }
+
+    /// Bytes the PDF toolbar's Download saves: the PDF on screen, which is
+    /// also there after a failed build and during an editing preview.
+    pub fn pdf_download_bytes(&self) -> Option<Arc<[u8]>> {
+        self.retained_pdf.as_ref().map(|r| r.pdf.clone())
+    }
+
+    /// File the PDF toolbar's Open External hands to the system viewer. An
+    /// editing preview has none: its session artifact is released as newer
+    /// ones arrive, so the caller exports a copy of the bytes instead.
+    pub fn pdf_file_url(&self) -> Option<PathBuf> {
+        if self.retained_pdf.is_none() || self.displaying_editing_preview() {
+            return None;
+        }
+        self.published_pdf_url()
     }
 
     /// Relative artifact paths the preview may restore, freshest first:

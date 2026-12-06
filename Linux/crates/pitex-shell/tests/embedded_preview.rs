@@ -301,13 +301,21 @@ fn previews_during_running_build() {
         fx.model.displaying_editing_preview(),
         "an edit made during the build keeps the editing preview after it succeeds"
     );
-    // The final build's name/bytes stay paired for download and the
+    // The final build's name/bytes stay paired for fetching and the
     // assistant context while the preview is on screen.
     assert_eq!(fx.model.latest_built_pdf_name.as_deref(), Some("main.pdf"));
     assert!(matches!(
         fx.model.build_state,
         pitex_shell::model::WorkspaceBuildState::Succeeded { .. }
     ));
+    // Download saves the bytes on screen (the preview), and Open External has
+    // no file to hand over: the preview's session artifact is released as
+    // newer ones arrive, so the toolbar exports a copy instead.
+    let shown = fx.model.retained_pdf.as_ref().unwrap().pdf.clone();
+    let pitex_shell::model::WorkspaceBuildState::Succeeded { pdf: built, .. } = &fx.model.build_state else { unreachable!() };
+    assert_ne!(&shown[..], &built[..], "the preview on screen is not the final build");
+    assert_eq!(fx.model.pdf_download_bytes().as_deref(), Some(&shown[..]));
+    assert_eq!(fx.model.pdf_file_url(), None);
 }
 
 /// The user saves after an update was sent but before its publication
