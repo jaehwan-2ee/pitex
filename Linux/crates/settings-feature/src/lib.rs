@@ -7,7 +7,6 @@ use std::fmt;
 pub enum SettingsValidationError {
     EditorFontSizeOutOfRange,
     EditorTabWidthOutOfRange,
-    BuildPassLimitOutOfRange,
     EmptyCustomShell,
     InvalidCustomShell,
 }
@@ -73,7 +72,6 @@ pub enum ShellExecutionPreference {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildPreferences {
     pub engine: TeXEnginePreference,
-    pub maximum_passes: u8,
     pub stops_after_first_error: bool,
     pub shell_execution: ShellExecutionPreference,
     pub custom_shell_acknowledged: bool,
@@ -81,14 +79,10 @@ pub struct BuildPreferences {
 impl BuildPreferences {
     pub fn new(
         engine: TeXEnginePreference,
-        maximum_passes: u8,
         stops_after_first_error: bool,
         shell_execution: ShellExecutionPreference,
         custom_shell_acknowledged: bool,
     ) -> Result<Self, SettingsValidationError> {
-        if !(1..=10).contains(&maximum_passes) {
-            return Err(SettingsValidationError::BuildPassLimitOutOfRange);
-        }
         if let ShellExecutionPreference::Custom { command } = &shell_execution {
             if command.is_empty() {
                 return Err(SettingsValidationError::EmptyCustomShell);
@@ -99,7 +93,6 @@ impl BuildPreferences {
         }
         Ok(Self {
             engine,
-            maximum_passes,
             stops_after_first_error,
             shell_execution,
             custom_shell_acknowledged,
@@ -108,7 +101,6 @@ impl BuildPreferences {
     pub fn safe_defaults() -> Self {
         Self::new(
             TeXEnginePreference::PdfLaTeX,
-            3,
             false,
             ShellExecutionPreference::Disabled,
             false,
@@ -121,7 +113,6 @@ impl BuildPreferences {
     ) -> Result<Self, SettingsValidationError> {
         Self::new(
             self.engine,
-            self.maximum_passes,
             self.stops_after_first_error,
             selection,
             false,
@@ -138,7 +129,6 @@ impl BuildPreferences {
     pub fn acknowledging_custom_shell(&self) -> Result<Self, SettingsValidationError> {
         Self::new(
             self.engine,
-            self.maximum_passes,
             self.stops_after_first_error,
             self.shell_execution.clone(),
             true,

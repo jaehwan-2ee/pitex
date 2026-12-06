@@ -1,7 +1,6 @@
 public enum SettingsValidationError: Error, Equatable, Sendable {
     case editorFontSizeOutOfRange
     case editorTabWidthOutOfRange
-    case buildPassLimitOutOfRange
     case emptyCustomShell
     case invalidCustomShell
 }
@@ -80,27 +79,21 @@ public enum ShellExecutionPreference: Codable, Equatable, Sendable {
 
 public struct BuildPreferences: Codable, Equatable, Sendable {
     public let engine: TeXEnginePreference
-    public let maximumPasses: UInt8
     public let stopsAfterFirstError: Bool
     public let shellExecution: ShellExecutionPreference
     public let customShellAcknowledged: Bool
 
     public init(
         engine: TeXEnginePreference = .pdfLaTeX,
-        maximumPasses: UInt8 = 3,
         stopsAfterFirstError: Bool = false,
         shellExecution: ShellExecutionPreference = .disabled,
         customShellAcknowledged: Bool = false
     ) throws {
-        guard (1...10).contains(maximumPasses) else {
-            throw SettingsValidationError.buildPassLimitOutOfRange
-        }
         if case let .custom(command) = shellExecution {
             guard !command.isEmpty else { throw SettingsValidationError.emptyCustomShell }
             guard !command.contains("\0") else { throw SettingsValidationError.invalidCustomShell }
         }
         self.engine = engine
-        self.maximumPasses = maximumPasses
         self.stopsAfterFirstError = stopsAfterFirstError
         self.shellExecution = shellExecution
         self.customShellAcknowledged = customShellAcknowledged
@@ -108,8 +101,9 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
 
     public static var safeDefaults: Self { try! Self() }
 
-    /// Clamps the pass limit and turns an unusable custom shell off (and
-    /// unapproved) rather than rejecting the whole stored blob.
+    /// Turns an unusable custom shell off (and unapproved) rather than
+    /// rejecting the whole stored blob. A stored `maximumPasses` from older
+    /// versions is ignored: latexmk decides the passes.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         var shell = try c.decode(ShellExecutionPreference.self, forKey: .shellExecution)
@@ -120,7 +114,6 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
         }
         try self.init(
             engine: try c.decode(TeXEnginePreference.self, forKey: .engine),
-            maximumPasses: min(max(try c.decode(UInt8.self, forKey: .maximumPasses), 1), 10),
             stopsAfterFirstError: try c.decode(Bool.self, forKey: .stopsAfterFirstError),
             shellExecution: shell,
             customShellAcknowledged: acknowledged
@@ -129,13 +122,11 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
 
     public func with(
         engine: TeXEnginePreference? = nil,
-        maximumPasses: UInt8? = nil,
         stopsAfterFirstError: Bool? = nil,
         customShellAcknowledged: Bool? = nil
     ) throws -> Self {
         try Self(
             engine: engine ?? self.engine,
-            maximumPasses: maximumPasses ?? self.maximumPasses,
             stopsAfterFirstError: stopsAfterFirstError ?? self.stopsAfterFirstError,
             shellExecution: shellExecution,
             customShellAcknowledged: customShellAcknowledged ?? self.customShellAcknowledged
@@ -145,7 +136,6 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
     public func selectingShellExecution(_ selection: ShellExecutionPreference) throws -> Self {
         try Self(
             engine: engine,
-            maximumPasses: maximumPasses,
             stopsAfterFirstError: stopsAfterFirstError,
             shellExecution: selection,
             customShellAcknowledged: false
@@ -158,7 +148,6 @@ public struct BuildPreferences: Codable, Equatable, Sendable {
         let execution: ShellExecutionPreference = command.isEmpty ? .disabled : .custom(command: command)
         return try? Self(
             engine: engine,
-            maximumPasses: maximumPasses,
             stopsAfterFirstError: stopsAfterFirstError,
             shellExecution: execution,
             customShellAcknowledged: customShellAcknowledged

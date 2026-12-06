@@ -44,3 +44,14 @@ fn persisted_settings_keys_exclude_secret_updater_and_distribution_semantics() {
         SettingsKey::Project,
     ];
 }
+
+/// Settings saved before Max passes was removed still load: the stored
+/// `maximum_passes` is ignored instead of resetting every setting.
+#[test]
+fn stored_build_preferences_with_maximum_passes_still_decode() {
+    let mut stored = serde_json::to_value(settings_feature::PersistedSettings::safe_defaults()).unwrap();
+    stored["build"]["maximum_passes"] = serde_json::json!(3);
+    stored["build"]["stops_after_first_error"] = serde_json::json!(true);
+    let settings: settings_feature::PersistedSettings = serde_json::from_value(stored).unwrap();
+    assert!(settings.build.stops_after_first_error);
+}

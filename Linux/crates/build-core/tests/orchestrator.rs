@@ -343,12 +343,15 @@ fn successful_multi_pass_build_runs_in_order_and_publishes_ordered_logs() {
             BuildPipeline::Stages(vec![
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Bibtex,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
             ]),
         )
@@ -388,7 +391,7 @@ fn log_text_survives_utf8_sequences_split_across_chunks() {
         orchestrator
             .select(
                 fixture.target.clone(),
-                BuildPipeline::Stages(vec![BuildStagePlan { tool: BuildToolStage::Pdflatex }]),
+                BuildPipeline::Stages(vec![BuildStagePlan { tool: BuildToolStage::Pdflatex, options: EngineOptions::default() }]),
             )
             .unwrap();
         let events = EventRecorder::new();
@@ -436,9 +439,11 @@ fn tool_missing_fails_closed_without_trying_another_stage() {
             BuildPipeline::Stages(vec![
                 BuildStagePlan {
                     tool: BuildToolStage::Xelatex,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
             ]),
         )
@@ -501,6 +506,35 @@ fn parser_tracks_nested_files_classic_errors_warnings_and_control_characters() {
     assert!(issues[2].message.contains("\\u{1B}"));
 }
 
+/// GAP-12: Stop on first error reaches the engines as an argv word:
+/// -halt-on-error for a direct engine, -latexoption for latexmk.
+#[test]
+fn halt_on_error_reaches_direct_engines_and_the_default_latexmk_preset() {
+    let fixture = Fixture::new(&[]);
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Success { chunks: vec![], pdf: None },
+        Behavior::Success { chunks: vec![], pdf: Some(b"pdf".to_vec()) },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
+    let options = EngineOptions { halt_on_error: true };
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![
+                BuildStagePlan { tool: BuildToolStage::Xelatex, options: options.clone() },
+                BuildStagePlan { tool: BuildToolStage::LatexmkXeLaTeX, options },
+            ]),
+        )
+        .unwrap();
+    orchestrator.build(BuildID::new("options").unwrap(), EventRecorder::new().handler()).unwrap();
+    let arguments = fake.direct_arguments();
+    assert_eq!(arguments[0], ["-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-halt-on-error", "main.tex"]);
+    assert_eq!(
+        arguments[1],
+        ["-pdfxe", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-latexoption=-halt-on-error", "main.tex"]
+    );
+}
+
 #[test]
 fn duplicate_issues_are_emitted_once() {
     let fixture = Fixture::new(&[]);
@@ -513,7 +547,7 @@ fn duplicate_issues_are_emitted_once() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
     let outcome = orchestrator
@@ -544,9 +578,11 @@ fn cancellation_wins_race_and_prohibits_remaining_passes() {
             BuildPipeline::Stages(vec![
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
             ]),
         )
@@ -588,7 +624,7 @@ fn partial_pdf_cannot_replace_last_successful_pdf() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
     orchestrator
@@ -674,7 +710,7 @@ fn cleanup_only_removes_declared_generated_children() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
 
@@ -750,7 +786,7 @@ fn latexmk_stages_pass_engine_flag_and_change_to_source_directory() {
         orchestrator
             .select(
                 fixture.target.clone(),
-                BuildPipeline::single_pass(stage),
+                BuildPipeline::single_pass(stage, EngineOptions::default()),
             )
             .unwrap();
         let events = EventRecorder::new();
@@ -803,12 +839,15 @@ fn live_target_passes_relative_output_paths_to_every_tool() {
             BuildPipeline::Stages(vec![
                 BuildStagePlan {
                     tool: BuildToolStage::Latexmk,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Bibtex,
+                    options: EngineOptions::default(),
                 },
             ]),
         )
@@ -873,12 +912,15 @@ fn unset_build_directory_keeps_existing_arguments() {
             BuildPipeline::Stages(vec![
                 BuildStagePlan {
                     tool: BuildToolStage::Pdflatex,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Latexmk,
+                    options: EngineOptions::default(),
                 },
                 BuildStagePlan {
                     tool: BuildToolStage::Bibtex,
+                    options: EngineOptions::default(),
                 },
             ]),
         )
@@ -941,7 +983,7 @@ fn live_build_isolates_outputs_and_mirrors_only_tex_subdirectories() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Latexmk),
+            BuildPipeline::single_pass(BuildToolStage::Latexmk, EngineOptions::default()),
         )
         .unwrap();
 
@@ -1004,7 +1046,7 @@ fn output_child_symlink_escape_is_rejected() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
 
@@ -1041,7 +1083,7 @@ fn output_root_symlink_redirect_is_rejected_and_manual_pdf_survives() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
 
@@ -1076,7 +1118,7 @@ fn build_directory_setup_failure_clears_active_for_retry() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
 
@@ -1118,7 +1160,7 @@ fn cancel_racing_build_start_does_not_panic_or_wedge() {
         orchestrator
             .select(
                 fixture.target.clone(),
-                BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+                BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
             )
             .unwrap();
         let worker = Arc::clone(&orchestrator);
@@ -1145,7 +1187,7 @@ fn stage_started_cancellation_prevents_executor() {
     orchestrator
         .select(
             fixture.target.clone(),
-            BuildPipeline::single_pass(BuildToolStage::Pdflatex),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
         )
         .unwrap();
 
@@ -1198,6 +1240,7 @@ fn a_pdf_over_the_cap_stays_on_disk_and_the_build_succeeds() {
             fixture.target.clone(),
             BuildPipeline::Stages(vec![BuildStagePlan {
                 tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
             }]),
         )
         .unwrap();
@@ -1231,6 +1274,7 @@ fn a_failed_build_restores_a_pdf_over_the_cap() {
             fixture.target.clone(),
             BuildPipeline::Stages(vec![BuildStagePlan {
                 tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
             }]),
         )
         .unwrap();
@@ -1278,6 +1322,7 @@ fn a_failed_build_leaves_a_pdf_over_the_cap_on_disk() {
             fixture.target.clone(),
             BuildPipeline::Stages(vec![BuildStagePlan {
                 tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
             }]),
         )
         .unwrap();

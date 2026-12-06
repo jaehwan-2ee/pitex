@@ -390,7 +390,6 @@
 "settings.compile.preview_window" = "Mở bản xem trước trong cửa sổ riêng khi mở dự án";
 "settings.compile.jump_cursor" = "Đồng bộ PDF tới vị trí con trỏ sau khi biên dịch";
 "settings.compile.stop_error" = "Dừng sau lỗi đầu tiên";
-"settings.compile.max_passes" = "Số lượt tối đa: %u";
 "settings.compile.shell" = "Shell";
 "settings.compile.shell_path" = "Shell";
 "settings.compile.shell_ack" = "Tôi đồng ý chạy lệnh tùy chỉnh qua shell đăng nhập";

@@ -390,7 +390,6 @@
 "settings.compile.preview_window" = "Открывать просмотр в отдельном окне при открытии проекта";
 "settings.compile.jump_cursor" = "Синхронизировать PDF с позицией курсора после сборки";
 "settings.compile.stop_error" = "Останавливаться после первой ошибки";
-"settings.compile.max_passes" = "Максимум проходов: %u";
 "settings.compile.shell" = "Оболочка";
 "settings.compile.shell_path" = "Оболочка";
 "settings.compile.shell_ack" = "Я разрешаю запуск пользовательских команд через оболочку входа";
