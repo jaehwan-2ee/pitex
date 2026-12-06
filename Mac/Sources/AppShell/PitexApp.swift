@@ -3741,9 +3741,17 @@ final class WorkspaceModel: ObservableObject {
         "png", "jpg", "jpeg", "pdf", "eps", "svg", "gif", "tif", "tiff", "bmp", "webp",
     ]
 
+    /// Extensionless or dot-named build and editor config files. The tree
+    /// lists them and the editor opens them; other dot entries stay hidden.
+    /// Linux and Windows keep the same list in `PROJECT_CONFIG_FILE_NAMES`.
+    nonisolated static let projectConfigFileNames: Set<String> = [
+        ".latexmkrc", "latexmkrc", ".gitignore", ".chktexrc", ".bibtoolrsc",
+    ]
+
     /// Text files the editor can activate — figure rows open externally.
     nonisolated static func isSourceFile(_ url: URL) -> Bool {
-        ["tex", "bib", "md", "markdown", "sty", "cls", "bst", "tikz", "txt"].contains(url.pathExtension.lowercased())
+        projectConfigFileNames.contains(url.lastPathComponent)
+            || ["tex", "bib", "md", "markdown", "sty", "cls", "bst", "tikz", "txt"].contains(url.pathExtension.lowercased())
     }
 
     /// `.md` / `.markdown` get the live preview instead of the PDF column.
@@ -3784,7 +3792,7 @@ final class WorkspaceModel: ObservableObject {
         guard let enumerator = FileManager.default.enumerator(
             at: scanRoot,
             includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey],
-            options: [.skipsHiddenFiles, .skipsPackageDescendants],
+            options: [.skipsPackageDescendants],
             errorHandler: { failedURL, _ in
                 rootListing.note(failedURL)
             }
@@ -3800,7 +3808,7 @@ final class WorkspaceModel: ObservableObject {
         var sources = 0
         var figures = 0
         var limited = false
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isHiddenKey]
         while let url = enumerator.nextObject() as? URL {
             if rootListing.failed {
                 throw PlatformPortError.accessDenied(scanRoot)
@@ -3811,6 +3819,14 @@ final class WorkspaceModel: ObservableObject {
                 break
             }
             let values = try? url.resourceValues(forKeys: keys)
+            // Hidden entries (a dot name or the Finder's hidden flag, such as
+            // ~/Library) stay hidden except the config files TeX tools read.
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") || values?.isHidden == true,
+               !(Self.projectConfigFileNames.contains(name) && values?.isDirectory == false) {
+                if values?.isDirectory != false { enumerator.skipDescendants() }
+                continue
+            }
             if values?.isSymbolicLink == true {
                 enumerator.skipDescendants()
                 var info = stat()
@@ -3872,7 +3888,7 @@ final class WorkspaceModel: ObservableObject {
         limited: inout Bool
     ) {
         let ext = url.pathExtension.lowercased()
-        guard projectFileExtensions.contains(ext) else { return }
+        guard projectFileExtensions.contains(ext) || projectConfigFileNames.contains(url.lastPathComponent) else { return }
         let source = isSourceFile(url)
         if source {
             if sources >= maxListedSources {

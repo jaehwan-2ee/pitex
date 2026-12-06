@@ -296,7 +296,7 @@ fn an_unreadable_project_directory_names_the_path() {
 #[test]
 fn a_readable_directory_without_tex_is_not_an_access_error() {
     let root = temp_dir("empty-readable");
-    std::fs::write(root.join("notes.txt"), "x").unwrap();
+    std::fs::write(root.join("notes.docx"), "x").unwrap();
     let scan = WorkspaceModel::discover_tex_files(&root, &root, true).unwrap();
     assert!(scan.files.is_empty());
     let _ = std::fs::remove_dir_all(&root);
