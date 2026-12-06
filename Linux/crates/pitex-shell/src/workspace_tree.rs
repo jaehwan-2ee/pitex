@@ -2874,8 +2874,23 @@ mod gtk_tests {
                 .borrow_mut()
                 .handle_workspace_drop(vec![external.join("fig.png")], mirror_root.join("sections"));
         });
+        // One file operation at a time: the copy still writes into sections/.
+        assert!(state.borrow_mut().workspace_create_folder("", "busy").is_err());
         landed("copied in", &|| {
             remote_root.join("sections/fig.png").is_file() && visible_ws_row_names().contains(&"sections/fig.png".to_string())
+        });
+        assert!(!remote_root.join("busy").exists());
+
+        // Replace trashes the existing remote copy, then copies over it.
+        std::fs::write(external.join("fig.png"), "png2").unwrap();
+        state
+            .borrow_mut()
+            .handle_workspace_drop(vec![external.join("fig.png")], mirror_root.join("sections"));
+        drive("replace prompt open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
+        landed("replaced", &|| {
+            std::fs::read_to_string(remote_root.join("sections/fig.png")).is_ok_and(|text| text == "png2")
         });
         quick("move", &|| {
             state
