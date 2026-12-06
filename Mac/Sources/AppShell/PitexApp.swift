@@ -3263,14 +3263,20 @@ final class WorkspaceModel: ObservableObject {
     /// anything else (the Workspace tree renames a file, the terminal reads
     /// the key) gets the key event that the menu shortcut took.
     func routeEditorKey(_ key: Int, to command: () -> Void) {
+        // A responder that does not take the key passes it up to the window,
+        // which offers it to the menu again: without this the app never returns.
+        guard !routingEditorKey else { return }
         if let event = NSApp.currentEvent, event.type == .keyDown,
            event.charactersIgnoringModifiers?.unicodeScalars.first?.value == UInt32(key),
            let responder = NSApp.keyWindow?.firstResponder, responder !== environment?.editor.textView {
+            routingEditorKey = true
+            defer { routingEditorKey = false }
             responder.keyDown(with: event)
         } else {
             command()
         }
     }
+    private var routingEditorKey = false
 
     /// F2: asks for a new name for the `\label` or reference at the caret.
     func beginRenameLabel() {
