@@ -891,9 +891,11 @@ extension WorkspaceModel {
     private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String, isDirectory: Bool) async -> OpenDocumentMigration? {
         guard let root = projectURL else { return nil }
         await environment?.editor.flushPendingChanges()
-        await waitForPendingWrites()
         let affected = affectedOpenDocuments(for: [oldPath], root: root)
-        // A conflict is resolved first: a reopened session would drop it.
+        // A conflict is resolved first: a reopened session would drop it. A draft headed for a name
+        // the editor will not show (not a source file, hidden, pruned, or one it cannot address) is
+        // saved first, as every draft once was, so a save that fails refuses the move.
+        var saveFirst: Set<String> = []
         for session in registeredSessions {
             let snapshot = await session.snapshot()
             let rel = snapshot.path.rawValue
@@ -902,7 +904,17 @@ extension WorkspaceModel {
                 workspaceOperationNotice = "The file \(rel) has an unresolved external-change conflict. Resolve it before moving it."
                 return nil
             }
+            let newRel = newPath + String(rel.dropFirst(oldPath.count))
+            let shown = Self.isSourceFile(URL(fileURLWithPath: newRel))
+                && (try? NormalizedRelativePath(rawValue: newRel)) != nil
+                && !newRel.split(separator: "/").contains { $0.hasPrefix(".") || Self.prunedDirectoryNames.contains($0.lowercased()) }
+            if snapshot.saveState == .dirty, !shown { saveFirst.insert(rel) }
         }
+        if !saveFirst.isEmpty, let problem = await persistDirtySessions(onlyPaths: saveFirst) {
+            workspaceOperationNotice = problem
+            return nil
+        }
+        await waitForPendingWrites()
         let wasActive = activeDocumentURL.flatMap { active in
             affected.contains(where: { $0.standardizedFileURL == active.standardizedFileURL }) ? active : nil
         }
@@ -990,17 +1002,15 @@ extension WorkspaceModel {
                    ),
                    await session.snapshot().text == snapshot.text {
                     if !registeredSessions.contains(where: { $0 === session }) { registeredSessions.append(session) }
+                    startWatcher(for: url)
                     carried.append((url, path.rawValue))
                 } else {
                     await MirrorWrites.shared.enter()
-                    let written = Result {
-                        guard DiskContentHash.hashing(try Self.readExactUTF8(url)) == snapshot.diskBaselineHash else {
-                            throw CocoaError(.fileWriteUnknown)
-                        }
-                        try snapshot.text.write(to: url, atomically: true, encoding: .utf8)
-                    }
+                    let written = FoundationAtomicDocumentStore().save(
+                        text: snapshot.text, to: url, expectedBaselineHash: snapshot.diskBaselineHash
+                    )
                     MirrorWrites.shared.leave()
-                    if case .failure = written {
+                    guard case .saved = written else {
                         // The draft stays in its session, so closing or quitting still asks about it.
                         workspaceOperationNotice = "The unsaved changes in \(oldPath.rawValue) could not be saved to \(url.lastPathComponent)."
                         continue
@@ -1010,6 +1020,8 @@ extension WorkspaceModel {
             registeredSessions.removeAll { $0 === old }
             _ = try? await registry.close(projectRoot: migration.root, session: old)
         }
+        // Before the rescan: a crash from here on must find each draft under its new path.
+        BufferRecovery.record()
         await rescanProjectNow()
         for (url, path) in carried where !(projectFiles.contains(url) && Self.isSourceFile(url)) {
             if let problem = await persistDirtySessions(onlyPaths: [path]) {
@@ -1019,8 +1031,11 @@ extension WorkspaceModel {
                 await closeDocumentSilently(url, root: migration.root)
             }
         }
-        BufferRecovery.record()
-        if let oldActive = migration.wasActiveOldURL {
+        // A tab of a moving file that was opened during the move is rebound too.
+        let active = migration.wasActiveOldURL ?? activeDocumentURL.flatMap { active in
+            migration.affectedOldURLs.contains { $0.standardizedFileURL == active.standardizedFileURL } ? active : nil
+        }
+        if let oldActive = active {
             let target = mapURL(oldActive)
             activeDocumentURL = nil
             if projectFiles.contains(target), Self.isSourceFile(target),
