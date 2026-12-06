@@ -285,6 +285,8 @@ final class WorkspaceModel: ObservableObject {
     }()
     /// Serializes async Workspace undo/redo steps so rapid Cmd+Z/Shift+Cmd+Z never race.
     var workspaceUndoQueue: Task<Void, Never>?
+    /// Projects a drag-in copy is still writing into off the main actor.
+    var externalCopyRoots: Set<URL> = []
     /// The folder walk stopped early. The sidebar says the listing is incomplete.
     @Published internal(set) var projectScanLimited = false
     @Published internal(set) var openDocuments: [URL] = []

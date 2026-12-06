@@ -298,6 +298,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
       - name: Sidebar UI checks (English and Korean)
         run: python3 Tools/check-sidebar-ui.py build/Build/Products/Release
+      - name: Workspace sidebar file operations
+        if: ${{ !cancelled() }}
+        run: python3 Tools/check-workspace-sidebar.py build/Build/Products/Release
       - name: Sidebar UI screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -512,8 +515,9 @@ jobs:
       - name: Symbols palette inserts at the caret
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib symbol_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
-      - name: Sidebar file operations end to end (local and SSH)
+      - name: Workspace sidebar file operations (local, and SSH off the GTK thread)
         run: |
+          # Each test owns its GTK application, so they run in separate processes.
           for test in workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu workspace_tree_remote_ssh_operations_and_unavailable_actions; do
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "workspace_tree::gtk_tests::$test" -- --ignored --exact --nocapture
           done

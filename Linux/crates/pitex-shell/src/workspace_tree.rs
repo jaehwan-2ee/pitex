@@ -25,6 +25,11 @@ use crate::workspace_ops::{
     self, ConflictChoice, FileReferenceUpdate, MenuTarget, TransferOp, WorkspaceMenuAction,
 };
 
+thread_local! {
+    /// Projects with a sidebar file operation running on a worker (`run_file_op`).
+    static FILE_OP_ROOTS: RefCell<HashSet<Option<PathBuf>>> = RefCell::default();
+}
+
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut out = root.to_path_buf();
     for part in rel.split('/').filter(|p| !p.is_empty()) {
@@ -1265,47 +1270,46 @@ impl AppState {
         dialog.present();
     }
 
-    pub fn workspace_create_file(&mut self, parent_rel: &str, name: &str) -> Result<PathBuf, String> {
-        let root = self
-            .model
-            .project_url
-            .clone()
-            .ok_or_else(|| "No project is open.".to_string())?;
-        let valid = workspace_ops::validate_entry_name(name).map_err(|e| e.to_string())?;
-        let rel = if parent_rel.is_empty() {
-            valid.clone()
-        } else {
-            format!("{parent_rel}/{valid}")
-        };
-        let created = if let Some(remote) = &self.model.remote {
-            remote.sync.create_file(&rel).map_err(|e| e.to_string())?;
-            join_rel(&root, &rel)
-        } else {
-            let parent = if parent_rel.is_empty() {
-                root.clone()
-            } else {
-                join_rel(&root, parent_rel)
-            };
-            workspace_ops::create_new_file(&parent, &valid, &root).map_err(|e| e.to_string())?
-        };
-        if !parent_rel.is_empty() {
-            self.model.collapsed_project_dirs.remove(parent_rel);
+    /// Runs file work that can stall on a worker thread when `background`
+    /// (SSH calls, which also queue behind a running pull; large copies),
+    /// then `finish` back on the GTK thread unless the project changed.
+    /// A batch hands `finish` what it completed along with its first error.
+    /// An error comes back when inline and shows as a toast otherwise.
+    /// One operation per project at a time: a later one could act on a
+    /// folder a copy still writes into.
+    fn run_file_op<T: Send + 'static>(
+        &mut self,
+        background: bool,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        finish: impl FnOnce(&mut AppState, T) -> Result<(), String> + 'static,
+    ) -> Result<(), String> {
+        let root = self.model.project_url.clone();
+        if FILE_OP_ROOTS.with_borrow(|roots| roots.contains(&root)) {
+            return Err("Wait for the current file operation to finish.".into());
         }
-        self.model.rescan_project();
-        self.workspace_selection.select_single(&rel);
-        self.refresh_sidebar();
-        self.install_watchers();
-        if WorkspaceModel::is_source_file(&created) {
-            self.activate_document(created.clone());
+        if !background {
+            let value = work()?;
+            return finish(self, value);
         }
-        Ok(created)
+        FILE_OP_ROOTS.with_borrow_mut(|roots| roots.insert(root.clone()));
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(work)
+                .await
+                .unwrap_or_else(|_| Err("The file operation stopped unexpectedly.".into()));
+            FILE_OP_ROOTS.with_borrow_mut(|roots| roots.remove(&root));
+            with_app_state_mut(move |st| {
+                if st.model.project_url != root {
+                    return;
+                }
+                if let Err(msg) = result.and_then(|value| finish(st, value)) {
+                    st.toast(&msg);
+                }
+            });
+        });
+        Ok(())
     }
 
-    pub fn workspace_create_folder(
-        &mut self,
-        parent_rel: &str,
-        name: &str,
-    ) -> Result<PathBuf, String> {
+    pub fn workspace_create_file(&mut self, parent_rel: &str, name: &str) -> Result<(), String> {
         let root = self
             .model
             .project_url
@@ -1317,27 +1321,75 @@ impl AppState {
         } else {
             format!("{parent_rel}/{valid}")
         };
-        let created = if let Some(remote) = &self.model.remote {
-            remote
-                .sync
-                .create_directory(&rel)
-                .map_err(|e| e.to_string())?;
-            join_rel(&root, &rel)
+        let parent = if parent_rel.is_empty() {
+            root.clone()
         } else {
-            let parent = if parent_rel.is_empty() {
-                root.clone()
-            } else {
-                join_rel(&root, parent_rel)
-            };
-            workspace_ops::create_new_folder(&parent, &valid, &root).map_err(|e| e.to_string())?
+            join_rel(&root, parent_rel)
         };
-        if !parent_rel.is_empty() {
-            self.model.collapsed_project_dirs.remove(parent_rel);
-        }
-        self.model.rescan_project();
-        self.workspace_selection.select_single(&rel);
-        self.refresh_sidebar();
-        Ok(created)
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let (parent_rel, work_rel) = (parent_rel.to_string(), rel.clone());
+        self.run_file_op(
+            remote.is_some(),
+            move || match remote {
+                Some(sync) => sync
+                    .create_file(&work_rel)
+                    .map(|_| join_rel(&root, &work_rel))
+                    .map_err(|e| e.to_string()),
+                None => workspace_ops::create_new_file(&parent, &valid, &root).map_err(|e| e.to_string()),
+            },
+            move |st, created| {
+                if !parent_rel.is_empty() {
+                    st.model.collapsed_project_dirs.remove(&parent_rel);
+                }
+                st.model.rescan_project();
+                st.workspace_selection.select_single(&rel);
+                st.refresh_sidebar();
+                st.install_watchers();
+                if WorkspaceModel::is_source_file(&created) {
+                    st.activate_document(created);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub fn workspace_create_folder(&mut self, parent_rel: &str, name: &str) -> Result<(), String> {
+        let root = self
+            .model
+            .project_url
+            .clone()
+            .ok_or_else(|| "No project is open.".to_string())?;
+        let valid = workspace_ops::validate_entry_name(name).map_err(|e| e.to_string())?;
+        let rel = if parent_rel.is_empty() {
+            valid.clone()
+        } else {
+            format!("{parent_rel}/{valid}")
+        };
+        let parent = if parent_rel.is_empty() {
+            root.clone()
+        } else {
+            join_rel(&root, parent_rel)
+        };
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let (parent_rel, work_rel) = (parent_rel.to_string(), rel.clone());
+        self.run_file_op(
+            remote.is_some(),
+            move || match remote {
+                Some(sync) => sync.create_directory(&work_rel).map_err(|e| e.to_string()),
+                None => workspace_ops::create_new_folder(&parent, &valid, &root)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+            },
+            move |st, ()| {
+                if !parent_rel.is_empty() {
+                    st.model.collapsed_project_dirs.remove(&parent_rel);
+                }
+                st.model.rescan_project();
+                st.workspace_selection.select_single(&rel);
+                st.refresh_sidebar();
+                Ok(())
+            },
+        )
     }
 
     // ── Rename (with reference update offer) ────────────────────────────────
@@ -1398,7 +1450,7 @@ impl AppState {
         old_rel: &str,
         new_name: &str,
         offer_ref_update: bool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<(), String> {
         let root = self
             .model
             .project_url
@@ -1410,22 +1462,27 @@ impl AppState {
             None => valid.clone(),
         };
         if new_rel == old_rel {
-            return Ok(root.join(old_rel));
+            return Ok(());
         }
         let old_abs = join_rel(&root, old_rel);
-        let new_abs = if let Some(remote) = &self.model.remote {
-            remote
-                .sync
-                .move_entry(old_rel, &new_rel, false)
-                .map_err(|e| e.to_string())?;
-            join_rel(&root, &new_rel)
-        } else {
-            workspace_ops::rename_entry(&old_abs, &valid, &root).map_err(|e| e.to_string())?
-        };
-        let moves = vec![(old_abs, new_abs.clone())];
-        self.workspace_selection.remap_prefix(old_rel, &new_rel);
-        self.finish_after_moves(&moves, offer_ref_update);
-        Ok(new_abs)
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let (old_rel, work_old, work_new, work_old_abs) =
+            (old_rel.to_string(), old_rel.to_string(), new_rel.clone(), old_abs.clone());
+        self.run_file_op(
+            remote.is_some(),
+            move || match remote {
+                Some(sync) => sync
+                    .move_entry(&work_old, &work_new, false)
+                    .map(|_| join_rel(&root, &work_new))
+                    .map_err(|e| e.to_string()),
+                None => workspace_ops::rename_entry(&work_old_abs, &valid, &root).map_err(|e| e.to_string()),
+            },
+            move |st, new_abs| {
+                st.workspace_selection.remap_prefix(&old_rel, &new_rel);
+                st.finish_after_moves(&[(old_abs, new_abs)], offer_ref_update);
+                Ok(())
+            },
+        )
     }
 
     fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
@@ -1592,45 +1649,52 @@ impl AppState {
             return;
         };
         let top = workspace_ops::top_level_targets(targets);
-        let mut created_rels = Vec::new();
-        for rel in top {
-            let src = join_rel(&root, &rel);
-            let is_dir = src.is_dir();
-            let result = if let Some(remote) = &self.model.remote {
-                let parent = src.parent().unwrap_or(&root);
-                let name = src
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let dest = workspace_ops::next_available_copy_name(parent, &name, is_dir);
-                let Some(dest_rel) = workspace_ops::relative_posix_path(&dest, &root) else {
-                    continue;
-                };
-                remote
-                    .sync
-                    .duplicate_entry(&rel, &dest_rel)
-                    .map(|_| dest)
-                    .map_err(|e| e.to_string())
-            } else {
-                workspace_ops::duplicate_entry(&src, &root).map_err(|e| e.to_string())
-            };
-            match result {
-                Ok(dest) => {
-                    if let Some(new_rel) = workspace_ops::relative_posix_path(&dest, &root) {
-                        created_rels.push(new_rel);
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let work_root = root.clone();
+        let started = self.run_file_op(
+            remote.is_some(),
+            move || {
+                let root = work_root;
+                Ok(top
+                    .into_iter()
+                    .filter_map(|rel| {
+                        let src = join_rel(&root, &rel);
+                        let Some(sync) = &remote else {
+                            return Some(workspace_ops::duplicate_entry(&src, &root).map_err(|e| e.to_string()));
+                        };
+                        let parent = src.parent().unwrap_or(&root);
+                        let name = src
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let dest = workspace_ops::next_available_copy_name(parent, &name, src.is_dir());
+                        let dest_rel = workspace_ops::relative_posix_path(&dest, &root)?;
+                        Some(sync.duplicate_entry(&rel, &dest_rel).map(|_| dest).map_err(|e| e.to_string()))
+                    })
+                    .collect::<Vec<_>>())
+            },
+            move |st, results| {
+                let mut created_rels = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(dest) => created_rels.extend(workspace_ops::relative_posix_path(&dest, &root)),
+                        Err(msg) => st.toast(&msg),
                     }
                 }
-                Err(msg) => self.toast(&msg),
-            }
-        }
-        if !created_rels.is_empty() {
-            self.model.rescan_project();
-            self.workspace_selection.clear();
-            for r in &created_rels {
-                self.workspace_selection.toggle(r);
-            }
-            self.refresh_sidebar();
-            self.install_watchers();
+                if !created_rels.is_empty() {
+                    st.model.rescan_project();
+                    st.workspace_selection.clear();
+                    for r in &created_rels {
+                        st.workspace_selection.toggle(r);
+                    }
+                    st.refresh_sidebar();
+                    st.install_watchers();
+                }
+                Ok(())
+            },
+        );
+        if let Err(msg) = started {
+            self.toast(&msg);
         }
     }
 
@@ -1718,33 +1782,40 @@ impl AppState {
                 .map_err(|e| e.to_string())?;
             abs_paths.push(abs);
         }
-
-        // One item at a time: a failed item must not hide the ones already trashed.
-        let mut trashed = Vec::new();
-        let mut error = None;
-        for (rel, abs) in top.iter().zip(abs_paths) {
-            let result = match &self.model.remote {
-                Some(remote) => remote.sync.trash_entry(rel).map_err(|e| e.to_string()),
-                None => PlatformWorkspaceOpener
-                    .trash_items(std::slice::from_ref(&abs))
-                    .map_err(|e| e.to_string()),
-            };
-            match result {
-                Ok(()) => trashed.push(abs),
-                Err(message) => {
-                    error.get_or_insert(message);
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        self.run_file_op(
+            remote.is_some(),
+            move || {
+                // One item at a time: a failed item must not hide the ones already trashed.
+                let mut trashed = Vec::new();
+                let mut error = None;
+                for (rel, abs) in top.iter().zip(abs_paths) {
+                    let result = match &remote {
+                        Some(sync) => sync.trash_entry(rel).map_err(|e| e.to_string()),
+                        None => PlatformWorkspaceOpener
+                            .trash_items(std::slice::from_ref(&abs))
+                            .map_err(|e| e.to_string()),
+                    };
+                    match result {
+                        Ok(()) => trashed.push(abs),
+                        Err(message) => {
+                            error.get_or_insert(message);
+                        }
+                    }
                 }
-            }
-        }
-
-        if !trashed.is_empty() {
-            self.model.close_documents_under(&trashed);
-            self.model.rescan_project();
-            self.restart_embedded_preview();
-            self.refresh_after_document_change();
-            self.install_watchers();
-        }
-        error.map_or(Ok(()), Err)
+                Ok((trashed, error))
+            },
+            move |st, (trashed, error)| {
+                if !trashed.is_empty() {
+                    st.model.close_documents_under(&trashed);
+                    st.model.rescan_project();
+                    st.restart_embedded_preview();
+                    st.refresh_after_document_change();
+                    st.install_watchers();
+                }
+                error.map_or(Ok(()), Err)
+            },
+        )
     }
 
     // ── Reveal, Open with Default App, Copy Path, Open in Terminal, Main ────
@@ -2027,9 +2098,9 @@ impl AppState {
                 let ops = ops.clone();
                 with_app_state_mut(move |st| {
                     let result = if is_move {
-                        st.apply_workspace_move(&ops, choice, true).map(|_| ())
+                        st.apply_workspace_move(&ops, choice, true)
                     } else {
-                        st.apply_workspace_copy_in(&ops, choice).map(|_| ())
+                        st.apply_workspace_copy_in(&ops, choice)
                     };
                     if let Err(msg) = result {
                         st.toast(&msg);
@@ -2041,11 +2112,9 @@ impl AppState {
         dialog.present();
     }
 
-    pub fn apply_workspace_copy_in(
-        &mut self,
-        ops: &[TransferOp],
-        policy: ConflictChoice,
-    ) -> Result<Vec<PathBuf>, String> {
+    /// Copies external items in on a worker thread, local or remote: a large
+    /// folder must not freeze the window.
+    pub fn apply_workspace_copy_in(&mut self, ops: &[TransferOp], policy: ConflictChoice) -> Result<(), String> {
         let root = self
             .model
             .project_url
@@ -2059,64 +2128,97 @@ impl AppState {
         } else {
             Vec::new()
         };
-        let (created, error) = if let Some(remote) = &self.model.remote {
-            let sync = remote.sync.clone();
-            let (created, error) = {
-                let _write_gate = remote_core::MirrorWrites::shared().ticket();
-                workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
-                    let rel = workspace_ops::relative_posix_path(existing, &root)
-                        .ok_or_else(|| "Conflicting path is outside the project.".to_string())?;
-                    sync.trash_entry(&rel).map_err(|e| e.to_string())
-                })
-            };
-            let mut error = error.map(|e| e.to_string());
-            let mut dirs = Vec::new();
-            for path in &created {
-                if path.is_dir() {
-                    collect_subdirectories_recursive(path, &mut dirs);
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let (ops, work_root) = (ops.to_vec(), root.clone());
+        self.run_file_op(
+            true,
+            move || {
+                let root = work_root;
+                let Some(sync) = remote else {
+                    let (created, error) = workspace_ops::execute_copy_in(&ops, policy, &mut |existing| {
+                        PlatformWorkspaceOpener
+                            .trash_items(&[existing.to_path_buf()])
+                            .map_err(|e| e.to_string())
+                    });
+                    return Ok((created, error.map(|e| e.to_string())));
+                };
+                // Trash replaced items first: `trash_entry` commits to the
+                // mirror, which waits for every write ticket, ours included.
+                let mut error = None;
+                let mut untrashed = HashSet::new();
+                if policy == ConflictChoice::Replace {
+                    for op in ops.iter().filter(|o| {
+                        std::fs::symlink_metadata(&o.dest).is_ok()
+                            && workspace_ops::lexical_normalize(&o.source) != workspace_ops::lexical_normalize(&o.dest)
+                    }) {
+                        let trashed = workspace_ops::relative_posix_path(&op.dest, &root)
+                            .ok_or_else(|| "Conflicting path is outside the project.".to_string())
+                            .and_then(|rel| sync.trash_entry(&rel).map_err(|e| e.to_string()));
+                        if let Err(message) = trashed {
+                            error.get_or_insert(message);
+                            untrashed.insert(op.dest.clone());
+                        }
+                    }
                 }
-            }
-            for dir in dirs {
-                if let Some(rel) = workspace_ops::relative_posix_path(&dir, &root) {
-                    let _ = sync.create_directory(&rel);
+                let (created, copy_error) = {
+                    let _write_gate = remote_core::MirrorWrites::shared().ticket();
+                    workspace_ops::execute_copy_in(&ops, policy, &mut |existing| {
+                        if untrashed.contains(existing) {
+                            return Err("The item to replace could not be moved to the trash.".to_string());
+                        }
+                        // An earlier item of this batch with the same name: not on
+                        // the device yet, so the later one takes its place here.
+                        if existing.is_dir() {
+                            std::fs::remove_dir_all(existing)
+                        } else {
+                            std::fs::remove_file(existing)
+                        }
+                        .map_err(|e| e.to_string())
+                    })
+                };
+                if let Some(copy_error) = copy_error {
+                    error.get_or_insert(copy_error.to_string());
                 }
-            }
-            if let Err(push) = sync.push() {
-                error.get_or_insert(push.to_string());
-            }
-            (created, error)
-        } else {
-            let (created, error) = workspace_ops::execute_copy_in(ops, policy, &mut |existing| {
-                PlatformWorkspaceOpener
-                    .trash_items(&[existing.to_path_buf()])
-                    .map_err(|e| e.to_string())
-            });
-            (created, error.map(|e| e.to_string()))
-        };
-        // Replaced by this batch, or trashed before its copy failed.
-        let replaced: Vec<PathBuf> = replaced_dests
-            .iter()
-            .filter(|dest| created.contains(dest) || std::fs::symlink_metadata(dest).is_err())
-            .cloned()
-            .collect();
-        if !replaced.is_empty() {
-            self.model.close_documents_under(&replaced);
-        }
-        if !created.is_empty() {
-            self.model.rescan_project();
-            self.workspace_selection.clear();
-            for path in &created {
-                if let Some(rel) = workspace_ops::relative_posix_path(path, &root) {
-                    self.workspace_selection.toggle(&rel);
+                let mut dirs = Vec::new();
+                for path in &created {
+                    if path.is_dir() {
+                        collect_subdirectories_recursive(path, &mut dirs);
+                    }
                 }
-            }
-            self.refresh_after_document_change();
-            self.install_watchers();
-        }
-        match error {
-            Some(message) => Err(message),
-            None => Ok(created),
-        }
+                for dir in dirs {
+                    if let Some(rel) = workspace_ops::relative_posix_path(&dir, &root) {
+                        let _ = sync.create_directory(&rel);
+                    }
+                }
+                if let Err(push) = sync.push() {
+                    error.get_or_insert(push.to_string());
+                }
+                Ok((created, error))
+            },
+            move |st, (created, error)| {
+                // Replaced by this batch, or trashed before its copy failed.
+                let replaced: Vec<PathBuf> = replaced_dests
+                    .iter()
+                    .filter(|dest| created.contains(dest) || std::fs::symlink_metadata(dest).is_err())
+                    .cloned()
+                    .collect();
+                if !replaced.is_empty() {
+                    st.model.close_documents_under(&replaced);
+                }
+                if !created.is_empty() {
+                    st.model.rescan_project();
+                    st.workspace_selection.clear();
+                    for path in &created {
+                        if let Some(rel) = workspace_ops::relative_posix_path(path, &root) {
+                            st.workspace_selection.toggle(&rel);
+                        }
+                    }
+                    st.refresh_after_document_change();
+                    st.install_watchers();
+                }
+                error.map_or(Ok(()), Err)
+            },
+        )
     }
 
     pub fn apply_workspace_move(
@@ -2124,7 +2226,7 @@ impl AppState {
         ops: &[TransferOp],
         policy: ConflictChoice,
         offer_ref_update: bool,
-    ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    ) -> Result<(), String> {
         let root = self
             .model
             .project_url
@@ -2138,72 +2240,75 @@ impl AppState {
         } else {
             Vec::new()
         };
-        let mut error: Option<String> = None;
-        let moved = if let Some(remote) = &self.model.remote {
-            let sync = remote.sync.clone();
-            let mut moved = Vec::new();
-            for op in ops {
-                let Some(from_rel) = workspace_ops::relative_posix_path(&op.source, &root) else {
-                    continue;
+        let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let (ops, work_root) = (ops.to_vec(), root.clone());
+        self.run_file_op(
+            remote.is_some(),
+            move || {
+                let root = work_root;
+                let Some(sync) = remote else {
+                    let (moved, error) = workspace_ops::execute_move(&ops, policy, &mut |existing| {
+                        PlatformWorkspaceOpener
+                            .trash_items(&[existing.to_path_buf()])
+                            .map_err(|e| e.to_string())
+                    });
+                    return Ok((moved, error.map(|e| e.to_string())));
                 };
-                let (dest_path, replace) =
-                    if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
+                let mut moved = Vec::new();
+                let mut error = None;
+                for op in &ops {
+                    let Some(from_rel) = workspace_ops::relative_posix_path(&op.source, &root) else {
+                        continue;
+                    };
+                    let (dest_path, replace) = if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
                         match policy {
                             ConflictChoice::Cancel => break,
                             ConflictChoice::Skip => continue,
-                            ConflictChoice::KeepBoth => (
-                                workspace_ops::next_available_conflict_name(&op.dest, op.is_dir),
-                                false,
-                            ),
+                            ConflictChoice::KeepBoth => {
+                                (workspace_ops::next_available_conflict_name(&op.dest, op.is_dir), false)
+                            }
                             ConflictChoice::Replace => (op.dest.clone(), true),
                         }
                     } else {
                         (op.dest.clone(), false)
                     };
-                let Some(to_rel) = workspace_ops::relative_posix_path(&dest_path, &root) else {
-                    continue;
-                };
-                if let Err(e) = sync.move_entry(&from_rel, &to_rel, replace) {
-                    error.get_or_insert(e.to_string());
-                    continue;
+                    let Some(to_rel) = workspace_ops::relative_posix_path(&dest_path, &root) else {
+                        continue;
+                    };
+                    if let Err(e) = sync.move_entry(&from_rel, &to_rel, replace) {
+                        error.get_or_insert(e.to_string());
+                        continue;
+                    }
+                    moved.push((op.source.clone(), dest_path));
                 }
-                self.workspace_selection.remap_prefix(&from_rel, &to_rel);
-                moved.push((op.source.clone(), dest_path));
-            }
-            moved
-        } else {
-            let (moved, failed) = workspace_ops::execute_move(ops, policy, &mut |existing| {
-                PlatformWorkspaceOpener
-                    .trash_items(&[existing.to_path_buf()])
-                    .map_err(|e| e.to_string())
-            });
-            error = failed.map(|e| e.to_string());
-            for (old, new) in &moved {
-                if let (Some(old_rel), Some(new_rel)) = (
-                    workspace_ops::relative_posix_path(old, &root),
-                    workspace_ops::relative_posix_path(new, &root),
-                ) {
-                    self.workspace_selection.remap_prefix(&old_rel, &new_rel);
+                Ok((moved, error))
+            },
+            move |st, (moved, error)| {
+                for (old, new) in &moved {
+                    if let (Some(old_rel), Some(new_rel)) = (
+                        workspace_ops::relative_posix_path(old, &root),
+                        workspace_ops::relative_posix_path(new, &root),
+                    ) {
+                        st.workspace_selection.remap_prefix(&old_rel, &new_rel);
+                    }
                 }
-            }
-            moved
-        };
-        // Replaced by this batch, or trashed before its move failed.
-        let replaced: Vec<PathBuf> = replaced_dests
-            .iter()
-            .filter(|dest| moved.iter().any(|(_, done)| done == *dest) || std::fs::symlink_metadata(dest).is_err())
-            .cloned()
-            .collect();
-        if !replaced.is_empty() {
-            self.model.close_documents_under(&replaced);
-        }
-        if !moved.is_empty() {
-            self.finish_after_moves(&moved, offer_ref_update);
-        }
-        match error {
-            Some(message) => Err(message),
-            None => Ok(moved),
-        }
+                // Replaced by this batch, or trashed before its move failed.
+                let replaced: Vec<PathBuf> = replaced_dests
+                    .iter()
+                    .filter(|dest| {
+                        moved.iter().any(|(_, done)| done == *dest) || std::fs::symlink_metadata(dest).is_err()
+                    })
+                    .cloned()
+                    .collect();
+                if !replaced.is_empty() {
+                    st.model.close_documents_under(&replaced);
+                }
+                if !moved.is_empty() {
+                    st.finish_after_moves(&moved, offer_ref_update);
+                }
+                error.map_or(Ok(()), Err)
+            },
+        )
     }
 
     // ── Drag-and-drop: Workspace file into Editor ───────────────────────────
@@ -2319,6 +2424,10 @@ mod gtk_tests {
         (0..list.n_items())
             .filter_map(|i| list.item(i)?.downcast::<gtk4::MessageDialog>().ok())
             .collect()
+    }
+
+    fn file_op_running() -> bool {
+        FILE_OP_ROOTS.with_borrow(|roots| !roots.is_empty())
     }
 
     fn drive(label: &str, timeout: Duration, condition: &dyn Fn() -> bool) {
@@ -2582,10 +2691,28 @@ mod gtk_tests {
         #[allow(deprecated)]
         dialogs()[0].response(gtk4::ResponseType::Other(1)); // Keep Both
         drive("keep-both copied", Duration::from_secs(5), &|| {
-            project.join("figures/plot (1).png").is_file()
+            project.join("figures/plot (1).png").is_file() && !file_op_running()
         });
         assert_eq!(std::fs::read_to_string(project.join("figures/plot.png")).unwrap(), "original-png");
         assert_eq!(std::fs::read_to_string(project.join("figures/plot (1).png")).unwrap(), "incoming-png");
+
+        // 6b. Copy-in runs off the GTK thread. Reading a FIFO blocks until a
+        // writer opens it, here 2 s later, like a copy of a large folder.
+        let fifo = external.join("stream.fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            })
+        };
+        let started = Instant::now();
+        state.borrow_mut().handle_workspace_drop(vec![fifo], project.join("figures"));
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "copy-in blocked the GTK thread for {took:?}");
+        drive("blocked copy settled", Duration::from_secs(10), &|| writer.is_finished() && !file_op_running());
+        writer.join().unwrap();
 
         // 7. In-tree drag-and-drop move: move appendix/proof.tex into chapters/.
         state
@@ -2661,16 +2788,23 @@ mod gtk_tests {
         assert!(!open.contains(&standardize(project.join("chapters/proof.tex"))), "{open:?}");
 
         std::fs::write(external.join("fresh.png"), "fresh-png").unwrap();
-        let copied = state.borrow_mut().apply_workspace_copy_in(
-            &[
-                op(external.join("vanished.png"), project.join("figures/vanished.png")),
-                op(external.join("fresh.png"), project.join("figures/fresh.png")),
-            ],
-            ConflictChoice::Skip,
-        );
-        assert!(copied.is_err(), "{copied:?}");
-        let files = state.borrow().model.project_files.clone();
-        assert!(files.contains(&standardize(project.join("figures/fresh.png"))), "{files:?}");
+        // Copy-in runs on a worker, so its error is a toast and the rescan lands later.
+        crate::app_ui::LAST_TOAST.take();
+        state
+            .borrow_mut()
+            .apply_workspace_copy_in(
+                &[
+                    op(external.join("vanished.png"), project.join("figures/vanished.png")),
+                    op(external.join("fresh.png"), project.join("figures/fresh.png")),
+                ],
+                ConflictChoice::Skip,
+            )
+            .unwrap();
+        drive("partly failed copy-in", Duration::from_secs(5), &|| {
+            state.borrow().model.project_files.contains(&standardize(project.join("figures/fresh.png")))
+        });
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(!toast.is_empty(), "the failed item must be reported");
 
         assert!(state
             .borrow_mut()
@@ -2679,6 +2813,29 @@ mod gtk_tests {
         assert!(!project.join("appendix/proof.tex").exists());
         let open = state.borrow().model.open_documents.clone();
         assert!(!open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
+
+        // 11. A copy still running for a project that was closed does not
+        // block file operations in the next project.
+        let late = external.join("late.fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&late).status().unwrap().success());
+        state.borrow_mut().handle_workspace_drop(vec![late.clone()], project.join("figures"));
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let other = other.canonicalize().unwrap();
+        state.borrow_mut().open_selected(other.join("main.tex"));
+        #[allow(deprecated)]
+        if let Some(unsaved) = dialogs().first() {
+            unsaved.response(gtk4::ResponseType::Accept); // Save
+        }
+        drive("second project ready", Duration::from_secs(15), &|| {
+            let state = state.borrow();
+            matches!(state.model.phase, WorkspacePhase::Ready) && state.model.project_url.as_ref() == Some(&other)
+        });
+        let created = state.borrow_mut().workspace_create_folder("", "notes");
+        assert!(created.is_ok() && other.join("notes").is_dir(), "{created:?}");
+        drop(std::fs::OpenOptions::new().write(true).open(&late));
+        drive("closed project's copy finished", Duration::from_secs(10), &|| !file_op_running());
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
@@ -2718,9 +2875,10 @@ mod gtk_tests {
         crate::write_test_executable(
             &fake_ssh,
             &format!(
-                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\n[ -e {} ] && sleep 1\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
                 SshClient::quote(base.to_str().unwrap()),
-                SshClient::quote(data_home.to_str().unwrap())
+                SshClient::quote(data_home.to_str().unwrap()),
+                SshClient::quote(base.join("slow").to_str().unwrap())
             ),
             0o700,
         );
@@ -2780,17 +2938,39 @@ mod gtk_tests {
             .unwrap();
         assert!(!open_def.1, "Open with Default App must be disabled on remote");
 
-        // Remote create folder, create file, copy remote path, rename, duplicate, trash.
-        state
-            .borrow_mut()
-            .workspace_create_folder("", "sections")
-            .unwrap();
-        assert!(remote_root.join("sections").is_dir());
-        state
-            .borrow_mut()
-            .workspace_create_file("sections", "part1.tex")
-            .unwrap();
-        assert!(remote_root.join("sections/part1.tex").is_file());
+        // Every remote operation now waits 1 s per SSH call, like a slow
+        // link or a pull holding the sync lock: each call must return to the
+        // GTK loop at once and land later.
+        std::fs::write(base.join("slow"), "").unwrap();
+        let quick = |label: &str, op: &dyn Fn()| {
+            let started = Instant::now();
+            op();
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(500), "{label} blocked the GTK thread for {took:?}");
+        };
+        let landed = |label: &str, condition: &dyn Fn() -> bool| {
+            drive(label, Duration::from_secs(30), &|| condition() && !file_op_running())
+        };
+        let mirror_root = mirror.root();
+
+        quick("create folder", &|| {
+            state.borrow_mut().workspace_create_folder("", "sections").unwrap();
+        });
+        landed("folder created", &|| {
+            remote_root.join("sections").is_dir() && visible_ws_row_names().contains(&"sections".to_string())
+        });
+        quick("create file", &|| {
+            state.borrow_mut().workspace_create_file("sections", "part1.tex").unwrap();
+        });
+        landed("file created and opened", &|| {
+            remote_root.join("sections/part1.tex").is_file()
+                && state
+                    .borrow()
+                    .model
+                    .active_document_url
+                    .as_ref()
+                    .is_some_and(|u| u.ends_with("sections/part1.tex"))
+        });
         let copied = state
             .borrow()
             .workspace_copy_paths(&["sections/part1.tex".to_string()], false)
@@ -2800,18 +2980,96 @@ mod gtk_tests {
             format!("{}/sections/part1.tex", remote_root.to_string_lossy())
         );
 
-        state
-            .borrow_mut()
-            .workspace_rename_entry("sections/part1.tex", "intro.tex", false)
-            .unwrap();
-        assert!(remote_root.join("sections/intro.tex").is_file());
-        assert!(!remote_root.join("sections/part1.tex").exists());
+        quick("rename", &|| {
+            state
+                .borrow_mut()
+                .workspace_rename_entry("sections/part1.tex", "intro.tex", false)
+                .unwrap();
+        });
+        landed("renamed", &|| {
+            remote_root.join("sections/intro.tex").is_file()
+                && !remote_root.join("sections/part1.tex").exists()
+                && state
+                    .borrow()
+                    .model
+                    .active_document_url
+                    .as_ref()
+                    .is_some_and(|u| u.ends_with("sections/intro.tex"))
+        });
 
+        quick("duplicate", &|| {
+            state.borrow_mut().workspace_duplicate_entries(&["sections/intro.tex".to_string()]);
+        });
+        landed("duplicated", &|| {
+            remote_root.join("sections/intro copy.tex").is_file()
+                && visible_ws_row_names().contains(&"sections/intro copy.tex".to_string())
+        });
+
+        let external = base.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("fig.png"), "png").unwrap();
+        quick("copy in", &|| {
+            state
+                .borrow_mut()
+                .handle_workspace_drop(vec![external.join("fig.png")], mirror_root.join("sections"));
+        });
+        // One file operation at a time: the copy still writes into sections/.
+        assert!(state.borrow_mut().workspace_create_folder("", "busy").is_err());
+        landed("copied in", &|| {
+            remote_root.join("sections/fig.png").is_file() && visible_ws_row_names().contains(&"sections/fig.png".to_string())
+        });
+        assert!(!remote_root.join("busy").exists());
+
+        // Replace trashes the existing remote copy, then copies over it.
+        std::fs::write(external.join("fig.png"), "png2").unwrap();
         state
             .borrow_mut()
-            .workspace_trash_entries(&["sections/intro.tex".to_string()])
-            .unwrap();
-        assert!(!remote_root.join("sections/intro.tex").exists());
+            .handle_workspace_drop(vec![external.join("fig.png")], mirror_root.join("sections"));
+        drive("replace prompt open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
+        landed("replaced", &|| {
+            std::fs::read_to_string(remote_root.join("sections/fig.png")).is_ok_and(|text| text == "png2")
+        });
+        // Two dropped items share a name: Replace keeps the later one, as on a local project.
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(external.join(dir)).unwrap();
+            std::fs::write(external.join(dir).join("twin.png"), dir).unwrap();
+        }
+        state.borrow_mut().handle_workspace_drop(
+            vec![external.join("a/twin.png"), external.join("b/twin.png")],
+            mirror_root.join("sections"),
+        );
+        drive("twin prompt open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
+        landed("later twin kept", &|| {
+            std::fs::read_to_string(remote_root.join("sections/twin.png")).is_ok_and(|text| text == "b")
+        });
+        quick("move", &|| {
+            state
+                .borrow_mut()
+                .handle_workspace_drop(vec![mirror_root.join("sections/fig.png")], mirror_root.clone());
+        });
+        landed("moved", &|| {
+            remote_root.join("fig.png").is_file() && !remote_root.join("sections/fig.png").exists()
+        });
+
+        quick("trash", &|| {
+            state
+                .borrow_mut()
+                .workspace_trash_entries(&["sections/intro.tex".to_string()])
+                .unwrap();
+        });
+        landed("trashed and closed", &|| {
+            !remote_root.join("sections/intro.tex").exists()
+                && !state
+                    .borrow()
+                    .model
+                    .open_documents
+                    .iter()
+                    .any(|u| u.ends_with("sections/intro.tex"))
+        });
         assert!(data_home.join("Trash/files").is_dir());
 
         state.borrow_mut().shutdown_agent();
