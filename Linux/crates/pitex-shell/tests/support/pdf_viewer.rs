@@ -269,10 +269,34 @@ fn view_controls_jump_zoom_fit_and_invert(state: &Rc<RefCell<AppState>>, window:
     let label = UI.with(|ui| ui.pdf_zoom_label.borrow().as_ref().unwrap().text());
     assert_eq!(label.as_str(), format!("{:.0}%", zoomed * 100.0));
     assert!(button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
-    state.borrow_mut().pdf_zoom_to_fit();
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
     settle();
     assert_eq!(f64::from_bits(state.borrow().pdf_layout_scale_bits.get()), fitted);
     assert!(!button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
+
+    // Fit Page shows a whole page: no taller than the pane, no wider than
+    // Fit Width. A short window makes the two differ.
+    let pane = UI.with(|ui| ui.pdf_scroll.borrow().clone().unwrap());
+    let scale = || f64::from_bits(state.borrow().pdf_layout_scale_bits.get());
+    let tall = pane.height();
+    window.set_default_size(1400, 600);
+    pump_until("the short window leaves the page taller than the pane", || {
+        pane.height() < tall && 600.0 * scale() > pane.height() as f64 + 20.0
+    });
+    assert!(button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()));
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Page);
+    let fits = || 600.0 * scale() <= pane.height() as f64 && 600.0 * scale() > pane.height() as f64 - 40.0;
+    pump_until("the whole page fits the pane", fits);
+    assert!(!button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()));
+    assert!(button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
+    snap(window, "pdf-fit-page");
+    window.set_default_size(1400, 900);
+    pump_until("Fit Page follows the pane's height", || pane.height() == tall && (scale() == fitted || fits()));
+    state.borrow_mut().pdf_zoom(1.15);
+    settle();
+    assert!(button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()), "a zoom leaves Fit Page");
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
+    pump_until("Fit Width again", || scale() == fitted);
 
     // Dark PDF re-renders the pages with inverted luma: white paper turns black.
     pump_until("page 1 rendered", || shown(state, 0));
@@ -299,7 +323,7 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     pump_until("page 1 rendered zoomed", || shown(state, 0));
     click(state, 0, 200.0, 100.0);
     pump_until("the link jumped in two-page layout", || position(state).page == 2);
-    state.borrow_mut().pdf_zoom_to_fit();
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
 
     // Previous/Next move by rows; a jump to a right-hand page keeps it current.
     state.borrow_mut().pdf_go_to_page_number(1);
@@ -357,7 +381,7 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     settle();
     assert_eq!(state.borrow().pdf_page, 0, "nothing before the first page");
     state.borrow_mut().pdf_go_to_page_number(4);
-    state.borrow_mut().pdf_zoom_to_fit();
+    state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
     pump_until("page 4 fits the pane again", || state.borrow().pdf_page == 3 && bottom(&vadj) < 1.0);
 
     // A page that fits is at both edges: one spin or swipe still turns one page.

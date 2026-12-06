@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "Actualizando la vista previa de edición…";
 "preview.page_number" = "Número de página";
 "preview.invert" = "PDF oscuro (invertir colores)";
+"preview.fit_width" = "Ajustar al ancho";
+"preview.fit_page" = "Ajustar a la página";
 "settings.pdf.page_layout" = "Diseño de página del PDF";
 "settings.pdf.layout.single_page" = "Una página";
 "settings.pdf.layout.continuous" = "Continuo";

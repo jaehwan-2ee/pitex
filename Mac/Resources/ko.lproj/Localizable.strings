@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "편집 미리보기 업데이트 중…";
 "preview.page_number" = "페이지 번호";
 "preview.invert" = "어두운 PDF(색 반전)";
+"preview.fit_width" = "너비에 맞춤";
+"preview.fit_page" = "페이지에 맞춤";
 "settings.pdf.page_layout" = "PDF 페이지 배치";
 "settings.pdf.layout.single_page" = "한 페이지";
 "settings.pdf.layout.continuous" = "연속";

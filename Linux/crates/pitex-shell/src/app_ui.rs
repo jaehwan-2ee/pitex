@@ -176,6 +176,7 @@ pub struct UiHandles {
     pub pdf_page_entry: RefCell<Option<gtk4::Entry>>,
     pub pdf_zoom_label: RefCell<Option<gtk4::Label>>,
     pub pdf_fit_button: RefCell<Option<gtk4::Button>>,
+    pub pdf_fit_page_button: RefCell<Option<gtk4::Button>>,
     pub pdf_invert_button: RefCell<Option<gtk4::ToggleButton>>,
     pub pdf_find_bar: RefCell<Option<gtk4::Box>>,
     pub pdf_find_entry: RefCell<Option<gtk4::SearchEntry>>,
@@ -452,8 +453,8 @@ pub struct AppState {
     pub agent_config_monitor: Option<gio::FileMonitor>,
     /// Debounce generation for the agent-config monitor (~500ms).
     pub agent_config_generation: Cell<u64>,
-    /// PDFView `autoScales` — fit page width to the pane until the user zooms.
-    pub pdf_auto_fit: bool,
+    /// What the preview fits to the pane; `None` once the user zooms.
+    pub pdf_auto_fit: Option<crate::pdf::PdfFit>,
     /// Wheel travel past the page's edge in single-page layout, in notches.
     pdf_wheel_overscroll: f64,
     pdf_wheel_flipped_at: Option<std::time::Instant>,
@@ -652,7 +653,7 @@ impl AppState {
             pdf_scale: 1.5,
             agent_config_monitor: None,
             agent_config_generation: Cell::new(0),
-            pdf_auto_fit: true,
+            pdf_auto_fit: Some(crate::pdf::PdfFit::Width),
             pdf_wheel_overscroll: 0.0,
             pdf_wheel_flipped_at: None,
             pdf_history: Default::default(),
@@ -2685,19 +2686,20 @@ impl AppState {
     }
 
     pub fn pdf_zoom(&mut self, factor: f64) {
-        if self.pdf_auto_fit {
+        if self.pdf_auto_fit.is_some() {
             // Zoom from the fitted scale the user is looking at.
             self.pdf_scale = self.pdf_fit_scale();
         }
-        self.pdf_auto_fit = false;
+        self.pdf_auto_fit = None;
         // The fit range, so Zoom Out from a small fitted scale never zooms in.
         self.pdf_scale = (self.pdf_scale * factor).clamp(0.2, 6.0);
         self.render_pdf_page();
     }
 
-    /// PDFView `autoScales`: fit the page width to the pane again after a zoom.
-    pub fn pdf_zoom_to_fit(&mut self) {
-        self.pdf_auto_fit = true;
+    /// Fit Width or Fit Page: fit the pane again after a zoom, and keep
+    /// fitting as it resizes.
+    pub fn pdf_zoom_to_fit(&mut self, fit: crate::pdf::PdfFit) {
+        self.pdf_auto_fit = Some(fit);
         self.render_pdf_page();
     }
 
@@ -2751,38 +2753,38 @@ impl AppState {
         if same_row { self.pdf_page } else { first }
     }
 
-    /// Scale that fits the widest page inside the preview scroller.
-    /// One scale for the whole column, like PDFView `autoScales`, so
-    /// scrolling does not re-fit on every page.
+    /// Scale that fits the widest page inside the preview scroller, and for
+    /// Fit Page the tallest one too. One scale for the whole column, like
+    /// PDFView `autoScales`, so scrolling does not re-fit on every page.
     fn pdf_fit_scale(&self) -> f64 {
         let Some(doc) = &self.pdf else { return self.pdf_scale };
-        let width_pt = (0..doc.page_count())
+        let (width_pt, height_pt) = (0..doc.page_count())
             .filter_map(|i| doc.page_size(i))
-            .map(|(w, _)| w)
-            .fold(0.0_f64, f64::max);
-        if width_pt <= 0.0 {
+            .fold((0.0_f64, 0.0_f64), |(w, h), (pw, ph)| (w.max(pw), h.max(ph)));
+        let (viewport, viewport_height) = UI.with(|ui| {
+            ui.pdf_scroll.borrow().as_ref().map(|s| (s.width(), s.height())).unwrap_or((0, 0))
+        });
+        if width_pt <= 0.0 || viewport <= 0 {
             return self.pdf_scale;
         }
-        let viewport = UI.with(|ui| {
-            ui.pdf_scroll.borrow().as_ref().map(|s| s.width()).unwrap_or(0)
-        });
         let columns = self.pdf_columns().min(doc.page_count()).max(1) as f64;
-        if viewport > 0 {
-            let room = viewport as f64 - 16.0 - crate::pdf::PDF_PAGE_GAP * (columns - 1.0);
-            (room / (width_pt * columns)).clamp(0.2, 6.0)
-        } else {
-            self.pdf_scale
+        let room = viewport as f64 - 16.0 - crate::pdf::PDF_PAGE_GAP * (columns - 1.0);
+        let mut fit = room / (width_pt * columns);
+        if self.pdf_auto_fit == Some(crate::pdf::PdfFit::Page) && height_pt > 0.0 && viewport_height > 0 {
+            fit = fit.min((viewport_height as f64 - 16.0) / height_pt);
         }
+        fit.clamp(0.2, 6.0)
     }
 
     /// Called when the preview scroller changes size — refits while
     /// `pdf_auto_fit` is on, like PDFView `autoScales`.
     pub fn pdf_viewport_resized(&mut self) {
-        if !self.pdf_auto_fit || self.pdf.is_none() {
+        if self.pdf_auto_fit.is_none() || self.pdf.is_none() {
             return;
         }
         let fit = self.pdf_fit_scale();
-        if (fit - self.pdf_scale).abs() > 0.01 {
+        // Against the scale on screen: `pdf_scale` is not updated by a fit.
+        if (fit - f64::from_bits(self.pdf_layout_scale_bits.get())).abs() > 0.01 {
             self.pdf_scale = fit;
             self.render_pdf_page();
         }
@@ -2969,7 +2971,7 @@ impl AppState {
         if self.pdf_page >= page_count {
             self.pdf_page = page_count - 1;
         }
-        let scale = if self.pdf_auto_fit { self.pdf_fit_scale() } else { self.pdf_scale };
+        let scale = if self.pdf_auto_fit.is_some() { self.pdf_fit_scale() } else { self.pdf_scale };
         let Some(spans) = self.pdf_spans_at(scale) else { return };
         let rebuilt = self.ensure_pdf_page_widgets(page_count);
         let hash_changed = self.pdf_layout_hash.get() != self.pdf_hash;
@@ -3466,7 +3468,10 @@ impl AppState {
                 label.set_text(&if scale > 0.0 { format!("{:.0}%", scale * 100.0) } else { String::new() });
             }
             if let Some(button) = ui.pdf_fit_button.borrow().as_ref() {
-                button.set_sensitive(!self.pdf_auto_fit);
+                button.set_sensitive(self.pdf_auto_fit != Some(crate::pdf::PdfFit::Width));
+            }
+            if let Some(button) = ui.pdf_fit_page_button.borrow().as_ref() {
+                button.set_sensitive(self.pdf_auto_fit != Some(crate::pdf::PdfFit::Page));
             }
             if let Some(b) = ui.pdf_prev_button.borrow().as_ref() {
                 b.set_sensitive(self.pdf_page > 0);
@@ -4989,7 +4994,7 @@ impl AppState {
             Some(retained) => {
                 if self.pdf_identity != identity {
                     self.pdf_page = 0;
-                    self.pdf_auto_fit = true;
+                    self.pdf_auto_fit = Some(crate::pdf::PdfFit::Width);
                     self.pdf_history = Default::default();
                     self.pdf = None;
                     self.pdf_hash = 0;
@@ -5057,7 +5062,7 @@ impl AppState {
                 // No artifact on screen — viewport and identity reset so a
                 // later document starts from page 1 fit-to-width.
                 self.pdf_page = 0;
-                self.pdf_auto_fit = true;
+                self.pdf_auto_fit = Some(crate::pdf::PdfFit::Width);
                 self.pdf_history = Default::default();
                 self.pdf_identity = None;
                 self.reset_pdf_layout();

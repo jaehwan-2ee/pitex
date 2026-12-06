@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "編集プレビューを更新しています…";
 "preview.page_number" = "ページ番号";
 "preview.invert" = "ダークPDF（色を反転）";
+"preview.fit_width" = "幅に合わせる";
+"preview.fit_page" = "ページに合わせる";
 "settings.pdf.page_layout" = "PDFのページレイアウト";
 "settings.pdf.layout.single_page" = "単一ページ";
 "settings.pdf.layout.continuous" = "連続";

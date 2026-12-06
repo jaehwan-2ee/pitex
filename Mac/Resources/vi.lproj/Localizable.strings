@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "Đang cập nhật xem trước khi sửa…";
 "preview.page_number" = "Số trang";
 "preview.invert" = "PDF tối (đảo màu)";
+"preview.fit_width" = "Vừa chiều rộng";
+"preview.fit_page" = "Vừa trang";
 "settings.pdf.page_layout" = "Bố cục trang PDF";
 "settings.pdf.layout.single_page" = "Một trang";
 "settings.pdf.layout.continuous" = "Liên tục";

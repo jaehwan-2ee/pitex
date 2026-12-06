@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "Updating editing preview…";
 "preview.page_number" = "Page Number";
 "preview.invert" = "Dark PDF (Invert Colors)";
+"preview.fit_width" = "Fit Width";
+"preview.fit_page" = "Fit Page";
 "settings.pdf.page_layout" = "PDF page layout";
 "settings.pdf.layout.single_page" = "Single page";
 "settings.pdf.layout.continuous" = "Continuous";

@@ -1817,12 +1817,20 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     let zoom_label = gtk4::Label::new(None);
     zoom_label.set_width_chars(5);
     zoom_label.add_css_class("caption");
-    let fit = gtk4::Button::from_icon_name("zoom-fit-best-symbolic");
-    compat::initial_tooltip(&fit, &tr(lang, "preview.zoom_auto"));
-    a11y(&fit, "pitex.pdf.zoomFit", "preview.zoom_auto");
+    // Sideways and up-down arrows, like the Mac bar's pair.
+    let fit = gtk4::Button::from_icon_name("object-flip-horizontal-symbolic");
+    compat::initial_tooltip(&fit, &tr(lang, "preview.fit_width"));
+    a11y(&fit, "pitex.pdf.zoomFit", "preview.fit_width");
     {
         let s = state.clone();
-        fit.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom_to_fit()));
+        fit.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom_to_fit(crate::pdf::PdfFit::Width)));
+    }
+    let fit_page = gtk4::Button::from_icon_name("object-flip-vertical-symbolic");
+    compat::initial_tooltip(&fit_page, &tr(lang, "preview.fit_page"));
+    a11y(&fit_page, "pitex.pdf.zoomFitPage", "preview.fit_page");
+    {
+        let s = state.clone();
+        fit_page.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom_to_fit(crate::pdf::PdfFit::Page)));
     }
     let invert = gtk4::ToggleButton::new();
     invert.set_icon_name("weather-clear-night-symbolic");
@@ -1867,7 +1875,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     nav.set_max_children_per_line(2);
     for row in [
         group(&[sidebar_toggle.upcast_ref(), prev.upcast_ref(), next.upcast_ref(), page_entry.upcast_ref(), page_label.upcast_ref()]),
-        group(&[zoom_out.upcast_ref(), zoom_label.upcast_ref(), zoom_in.upcast_ref(), fit.upcast_ref(), invert.upcast_ref(), find.upcast_ref()]),
+        group(&[zoom_out.upcast_ref(), zoom_label.upcast_ref(), zoom_in.upcast_ref(), fit.upcast_ref(), fit_page.upcast_ref(), invert.upcast_ref(), find.upcast_ref()]),
     ] {
         nav.insert(&row, -1);
         // Keyboard focus belongs to the buttons, not the flow box cells.
@@ -1880,6 +1888,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     ui.pdf_page_entry.replace(Some(page_entry));
     ui.pdf_zoom_label.replace(Some(zoom_label));
     ui.pdf_fit_button.replace(Some(fit));
+    ui.pdf_fit_page_button.replace(Some(fit_page));
     ui.pdf_invert_button.replace(Some(invert));
     ui.pdf_prev_button.replace(Some(prev.clone()));
     ui.pdf_next_button.replace(Some(next.clone()));
@@ -1905,12 +1914,12 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
         // idle, whereas `after-paint` fires only on frames GTK actually runs
         // (map, resize, paned drag, scroll anchor settling).
         let state = state.clone();
-        let last_w = Rc::new(std::cell::Cell::new(0));
+        let last_size = Rc::new(std::cell::Cell::new((0, 0)));
         let clock_handler: Rc<RefCell<Option<(gtk4::gdk::FrameClock, gtk4::glib::SignalHandlerId)>>> =
             Rc::new(RefCell::new(None));
         scroll.connect_map({
             let state = state.clone();
-            let last_w = last_w.clone();
+            let last_size = last_size.clone();
             let clock_handler = clock_handler.clone();
             move |widget| {
                 if let Some((old_clock, old_id)) = clock_handler.borrow_mut().take() {
@@ -1919,12 +1928,13 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
                 let Some(clock) = widget.frame_clock() else { return };
                 let weak = widget.downgrade();
                 let state = state.clone();
-                let last_w = last_w.clone();
+                let last_size = last_size.clone();
                 let id = clock.connect_after_paint(move |_| {
                     let Some(widget) = weak.upgrade() else { return };
-                    let w = widget.width();
+                    // Fit Page follows the height too.
+                    let size = (widget.width(), widget.height());
                     if let Ok(mut s) = state.try_borrow_mut() {
-                        if w != last_w.replace(w) && w > 0 {
+                        if size != last_size.replace(size) && size.0 > 0 {
                             s.pdf_viewport_resized();
                         }
                         s.apply_pdf_scroll_anchor();

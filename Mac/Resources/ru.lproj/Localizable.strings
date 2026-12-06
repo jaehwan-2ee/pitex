@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "Обновление предпросмотра правок…";
 "preview.page_number" = "Номер страницы";
 "preview.invert" = "Тёмный PDF (инверсия цветов)";
+"preview.fit_width" = "По ширине";
+"preview.fit_page" = "По размеру страницы";
 "settings.pdf.page_layout" = "Расположение страниц PDF";
 "settings.pdf.layout.single_page" = "Одна страница";
 "settings.pdf.layout.continuous" = "Непрерывно";

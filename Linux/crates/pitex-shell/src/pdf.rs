@@ -68,6 +68,15 @@ pub enum PdfLinkTarget {
     Uri(String),
 }
 
+/// What the preview fits to the pane while the user has not zoomed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfFit {
+    /// The widest page's width, like PDFView `autoScales`.
+    Width,
+    /// The whole page: its width and the tallest page's height.
+    Page,
+}
+
 /// A place in the document: page plus offset from its top edge in PDF points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PdfPosition { pub page: usize, pub top: f64 }

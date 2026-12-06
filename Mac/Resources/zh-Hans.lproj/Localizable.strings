@@ -57,6 +57,8 @@
 "preview.embedded_updating" = "正在更新编辑预览…";
 "preview.page_number" = "页码";
 "preview.invert" = "深色 PDF（反转颜色）";
+"preview.fit_width" = "适合宽度";
+"preview.fit_page" = "适合页面";
 "settings.pdf.page_layout" = "PDF 页面布局";
 "settings.pdf.layout.single_page" = "单页";
 "settings.pdf.layout.continuous" = "连续";
