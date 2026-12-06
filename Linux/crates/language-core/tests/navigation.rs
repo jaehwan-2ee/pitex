@@ -131,6 +131,16 @@ fn the_nearest_command_wins_and_arguments_keep_nested_braces_but_not_comments() 
 }
 
 #[test]
+fn label_context_borrows_the_next_line_only_after_exactly_a_begin_and_one_option() {
+    let source = "\\begin{figure} [h]\\label{spaced}\nNext\n\\begin{table}[h][t]\\label{two}\nNext\r\\label{cr}\rAfter\r";
+    let index = ProjectLanguageIndex::new(vec![snapshot("x.tex", source, TeXDialect::Latex)]).unwrap();
+    let context = |key: &str| index.label_context(key).map(|(_, context)| context);
+    assert_eq!(context("spaced").as_deref(), Some("\\begin{figure} [h]"));
+    assert_eq!(context("two").as_deref(), Some("\\begin{table}[h][t]"));
+    assert_eq!(context("cr").as_deref(), Some("After"));
+}
+
+#[test]
 fn key_spans_of_a_parsed_command_range() {
     let source = "x \\cref[s]{ a ,b,a} y\n\\label{ k }";
     let snapshot = LanguageFileSnapshot::parse_structure("a.tex", 0, source, TeXDialect::Latex).unwrap();

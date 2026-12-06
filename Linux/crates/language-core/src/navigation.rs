@@ -208,11 +208,11 @@ impl ProjectLanguageIndex {
         let source = &self.snapshots.get(&location.source_id)?.source;
         let start = location.range.utf8_offset as usize;
         let end = start + location.range.utf8_length as usize;
-        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = source[end..].find('\n').map_or(source.len(), |i| end + i);
+        let line_start = source[..start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+        let line_end = source[end..].find(['\n', '\r']).map_or(source.len(), |i| end + i);
         let mut context = format!("{}{}", &source[line_start..start], &source[end..line_end]).trim().to_string();
         if context.is_empty() || is_bare_begin(&context) {
-            if let Some(next) = source[line_end..].lines().map(str::trim).find(|l| !l.is_empty()) {
+            if let Some(next) = source[line_end..].split(['\n', '\r']).map(str::trim).find(|l| !l.is_empty()) {
                 context = format!("{context} {next}");
             }
         }
@@ -352,10 +352,10 @@ fn key_spans(w: &[u8], start: usize, end: usize, list: bool) -> Vec<(usize, usiz
     spans
 }
 
-/// `\begin{name}` alone, optionally with a `[…]` argument.
+/// `\begin{name}` alone, optionally followed by one `[…]`.
 fn is_bare_begin(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("\\begin{") else { return false };
     let Some(close) = rest.find('}') else { return false };
-    let rest = rest[close + 1..].trim_start();
-    rest.is_empty() || (rest.starts_with('[') && rest.ends_with(']'))
+    let rest = &rest[close + 1..];
+    rest.is_empty() || (rest.starts_with('[') && rest.ends_with(']') && !rest[1..rest.len() - 1].contains(']'))
 }
