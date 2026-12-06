@@ -182,6 +182,7 @@ impl Engine {
                         });
                         *inner.clock_handler.borrow_mut() = Some((clock, id));
                     }
+                    inner.follow_parent();
                     inner.ensure_controller();
                     inner.sync();
                 }
@@ -264,6 +265,10 @@ impl Engine {
         };
     }
 
+    pub(super) fn follow_parent(&self) {
+        self.inner.follow_parent();
+    }
+
     /// Toast cover hint — see the module docs on airspace.
     pub(super) fn set_covered(&self, covered: bool) {
         self.inner.covered.set(covered);
@@ -287,6 +292,18 @@ impl EngineInner {
             }
             let hwnd = gdk_win32_surface_get_handle(raw);
             (!hwnd.is_null()).then_some(HWND(hwnd))
+        }
+    }
+
+    /// The preview pane moves between toplevels (the detached preview
+    /// window), so a live child HWND follows the placeholder's new parent.
+    fn follow_parent(&self) {
+        let live = self.live.borrow();
+        let (Some(live), Some(parent)) = (live.as_ref(), self.parent_hwnd()) else { return };
+        let mut current = HWND::default();
+        if unsafe { live.controller.ParentWindow(&mut current) }.is_ok() && current != parent {
+            let _ = unsafe { live.controller.SetParentWindow(parent) };
+            self.last_sync.set(None);
         }
     }
 
