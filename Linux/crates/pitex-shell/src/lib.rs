@@ -50,6 +50,12 @@ pub mod workspace_tree;
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Multiplies the wall-clock perf budgets; CI sets it because hosted runners are slower than the machines the budgets were set on.
+#[cfg(test)]
+pub(crate) fn perf_budget_scale() -> f64 {
+    std::env::var("PITEX_PERF_BUDGET_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)
+}
+
 #[cfg(all(test, unix))]
 /// Writes an executable test fixture from a child process. A write descriptor held in
 /// this multithreaded test process can leak into another thread's fork and make

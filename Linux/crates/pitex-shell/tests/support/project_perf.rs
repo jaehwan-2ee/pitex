@@ -321,6 +321,9 @@ fn large_project_open_file_switch_and_sidebar_stay_in_budget() {
         } else {
             (600.0, 110.0, 85.0, 75.0, 60.0)
         };
+    let k = crate::perf_budget_scale();
+    let (open_budget, switch_total_budget, switch_main_budget, bib_budget, tree_budget) =
+        (open_budget * k, switch_total_budget * k, switch_main_budget * k, bib_budget * k, tree_budget * k);
     assert!(open_total_ms < open_budget, "project open took {open_total_ms:.1} ms (budget {open_budget} ms)");
     assert!(switch_total_med < switch_total_budget, "file switch total took {switch_total_med:.1} ms (budget {switch_total_budget} ms)");
     assert!(switch_main_med < switch_main_budget, "file switch main took {switch_main_med:.1} ms (budget {switch_main_budget} ms)");

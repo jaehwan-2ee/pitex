@@ -544,7 +544,10 @@ jobs:
         working-directory: Linux
       - name: PDF, project, typing-pause, search and Git performance budgets
         # Release builds, like the 8 MB document check above, so the budgets
-        # measure the shipped code rather than debug overhead.
+        # measure the shipped code rather than debug overhead. Hosted runners
+        # measured ~1.2-1.5x slower than the machines the budgets were set on.
+        env:
+          PITEX_PERF_BUDGET_SCALE: '1.5'
         run: |
           for test in pdf_perf_tests project_perf_tests typing_pause_perf_tests; do
             GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test --release -p pitex-shell --lib "app_ui::$test" -- --ignored --nocapture --test-threads=1
