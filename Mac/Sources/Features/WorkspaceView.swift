@@ -1187,8 +1187,8 @@ struct NavigationSheet: View {
             TextField(placeholder, text: $query)
                 .textFieldStyle(.roundedBorder)
                 .focused($fieldFocused)
-                // Rename's Return is its default button.
-                .onSubmit { if renaming == nil { accept(items) } }
+                // The field takes Return before the default button sees it.
+                .onSubmit { accept(items) }
                 .onKeyPress(.downArrow) { move(1, in: items) }
                 .onKeyPress(.upArrow) { move(-1, in: items) }
                 .onKeyPress(.escape) {
