@@ -410,6 +410,9 @@ pub enum WorkspaceMessage {
     /// drops a result a later selection or a workspace close superseded.
     ActivateFinished { generation: u64, root: PathBuf, result: Result<ActivatedDocument, String> },
     AgentActivityFinished,
+    /// The project walk after agent activity or a pull finished; `None`
+    /// when the folder could not be read.
+    AgentFilesScanned { root: PathBuf, scan: Option<ProjectFileScan> },
     /// Git Integration refresh — `Ok(None)` means the project is not a
     /// repository; `Err` means git itself could not run.
     GitRefreshed {
@@ -688,6 +691,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::RemoteBuildPrepFailed { .. } => write!(f, "RemoteBuildPrepFailed"),
             Self::ActivateFinished { .. } => write!(f, "ActivateFinished"),
             Self::AgentActivityFinished => write!(f, "AgentActivityFinished"),
+            Self::AgentFilesScanned { .. } => write!(f, "AgentFilesScanned"),
             Self::GitRefreshed { .. } => write!(f, "GitRefreshed"),
             Self::GitOpFinished { .. } => write!(f, "GitOpFinished"),
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
@@ -1761,6 +1765,8 @@ pub struct WorkspaceModel {
     /// Bumped when project files, selection, folders, or build-target badges
     /// change — the sidebar's file tree rebuilds only on a bump.
     pub files_revision: u64,
+    /// Disk stamp of each open file when the last agent refresh read it.
+    agent_refresh_stamps: HashMap<PathBuf, FileStamp>,
 
     /// Linux has no sandbox lease — true whenever the filesystem allows it.
     pub read_write: bool,
@@ -1906,6 +1912,7 @@ impl WorkspaceModel {
             structure_revision: 0,
             cached_word_count: 0,
             files_revision: 0,
+            agent_refresh_stamps: HashMap::new(),
             read_write: true,
             files: PlatformFileCapabilityBroker::new(),
             capability_lease: None,
@@ -3171,27 +3178,37 @@ impl WorkspaceModel {
     }
 
     /// `refreshAfterAgentActivity` — adopt agent edits and rescan the tree.
+    /// Runs on the GTK thread after every agent turn and pull, so it reads
+    /// only open files whose stamp moved and walks the tree on a worker.
     pub fn refresh_after_agent_activity(&mut self, confirm_overwrite: bool) {
         let Some(root) = self.project_url.clone() else { return };
-        for session in self.registered_sessions.clone() {
-            let url = root.join(session.path().raw_value());
+        let open: HashSet<PathBuf> =
+            self.registered_sessions.iter().map(|s| root.join(s.path().raw_value())).collect();
+        self.agent_refresh_stamps.retain(|url, _| open.contains(url));
+        for url in open {
+            let stamp = file_stamp(&url);
+            if stamp.is_some() && self.agent_refresh_stamps.get(&url) == stamp.as_ref() {
+                continue;
+            }
             self.process_disk_change(&url, confirm_overwrite);
+            // A stamp from the last second can repeat for a later write of
+            // the same size, so only older ones may skip the next read.
+            match stamp.filter(|(mtime, _)| mtime.elapsed().is_ok_and(|age| age > std::time::Duration::from_secs(1))) {
+                Some(stamp) => self.agent_refresh_stamps.insert(url, stamp),
+                None => self.agent_refresh_stamps.remove(&url),
+            };
         }
-        if let Ok(discovered) = Self::discover_tex_files(&root, &root, true) {
-            let known: HashSet<PathBuf> = self.project_files.iter().cloned().collect();
-            let limited = discovered.limited;
-            let additions: Vec<PathBuf> = discovered
-                .files
-                .into_iter()
-                .filter(|f| !known.contains(f))
-                .collect();
-            if !additions.is_empty() || self.project_scan_limited != limited {
-                if !additions.is_empty() {
-                    self.project_files.extend(additions);
-                    sort_files(&mut self.project_files);
+        match self.sink() {
+            Some(sink) => {
+                std::thread::spawn(move || {
+                    let scan = Self::discover_tex_files(&root, &root, true).ok();
+                    let _ = sink.send(WorkspaceMessage::AgentFilesScanned { root, scan });
+                });
+            }
+            None => {
+                if let Ok(scan) = Self::discover_tex_files(&root, &root, true) {
+                    self.apply_agent_files_scan(&root, scan);
                 }
-                self.project_scan_limited = limited;
-                self.files_revision += 1;
             }
         }
         self.refresh_structure();
@@ -3200,6 +3217,24 @@ impl WorkspaceModel {
         if self.embedded.is_running() {
             self.embedded.request_flush_forced(self.live_now_ms());
         }
+    }
+
+    /// Adds the files an agent or pull created (never removes any). True
+    /// when the list changed and the sidebar needs a refresh.
+    pub fn apply_agent_files_scan(&mut self, root: &Path, scan: ProjectFileScan) -> bool {
+        if self.project_url.as_deref() != Some(root) {
+            return false;
+        }
+        let known: HashSet<&PathBuf> = self.project_files.iter().collect();
+        let additions: Vec<PathBuf> = scan.files.into_iter().filter(|f| !known.contains(f)).collect();
+        if additions.is_empty() && self.project_scan_limited == scan.limited {
+            return false;
+        }
+        self.project_files.extend(additions);
+        sort_files(&mut self.project_files);
+        self.project_scan_limited = scan.limited;
+        self.files_revision += 1;
+        true
     }
 
     // ── Sidebar structure (verbatim port) ──
