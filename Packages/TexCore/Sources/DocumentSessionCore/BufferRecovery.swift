@@ -140,7 +140,9 @@ public final class RecoveryOrphans {
         let manager = FileManager.default
         guard let directories = try? manager.contentsOfDirectory(at: base, includingPropertiesForKeys: nil) else { return }
         for directory in directories where directory.standardizedFileURL != own?.standardizedFileURL {
-            guard let lock = recoveryLock(directory.appendingPathComponent("lock"), create: false) else { continue }
+            // `lock.pending` alone: the process died before renaming it, so the folder holds no copies.
+            guard let lock = recoveryLock(directory.appendingPathComponent("lock"), create: false)
+                ?? recoveryLock(directory.appendingPathComponent("lock.pending"), create: false) else { continue }
             for file in (try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
             where file.pathExtension == "json" {
                 guard let data = try? Data(contentsOf: file),

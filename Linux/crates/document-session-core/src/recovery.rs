@@ -157,7 +157,12 @@ impl Orphans {
             if own == Some(dir.as_path()) {
                 continue;
             }
-            let Ok(Some(lock)) = lock(&dir.join(LOCK), false) else { continue };
+            // `lock.pending` alone: the process died before renaming it, so the folder holds no copies.
+            let Ok(Some(lock)) = lock(&dir.join(LOCK), false)
+                .or_else(|_| lock(&dir.join(format!("{LOCK}.pending")), false))
+            else {
+                continue;
+            };
             let Ok(files) = std::fs::read_dir(&dir) else { continue };
             for file in files.flatten().map(|entry| entry.path()) {
                 if file.extension().is_some_and(|e| e == "json") {
