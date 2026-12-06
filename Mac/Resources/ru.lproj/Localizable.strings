@@ -755,3 +755,16 @@
 "workspace.undo_duplicate" = "Дублирование";
 "workspace.undo_copy" = "Копирование объектов";
 "workspace.undo_trash" = "Перемещение в Корзину";
+"command.zotero_cite" = "Вставить ссылку из Zotero…";
+"command.add_reference" = "Добавить источник по DOI, arXiv или ISBN…";
+"bibimport.title" = "Добавить источник";
+"bibimport.placeholder" = "DOI, идентификатор arXiv или ISBN";
+"bibimport.add" = "Добавить";
+"bibimport.invalid" = "Введите DOI (10.xxxx/…), идентификатор arXiv (2401.12345) или ISBN.";
+"bibimport.fetching" = "Поиск источника…";
+"bibimport.failed" = "Не удалось получить источник: %@";
+"bibimport.added" = "%1$@ добавлен в %2$@.";
+"bibimport.created_bib" = "Создан %@. Добавьте в преамбулу \\addbibresource{%@} (biblatex) или \\bibliography{…}.";
+"bibimport.zotero_not_running" = "Zotero с дополнением Better BibTeX не запущен. Запустите Zotero и повторите попытку.";
+"bibimport.zotero_added" = "Процитировано источников из Zotero: %1$@; новые записи добавлены в %2$@.";
+"bibimport.no_tex" = "Откройте документ .tex, чтобы вставить ссылку.";

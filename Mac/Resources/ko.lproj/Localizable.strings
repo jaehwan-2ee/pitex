@@ -756,3 +756,16 @@
 "workspace.undo_duplicate" = "복제";
 "workspace.undo_copy" = "항목 복사";
 "workspace.undo_trash" = "휴지통으로 이동";
+"command.zotero_cite" = "Zotero에서 인용 삽입…";
+"command.add_reference" = "DOI, arXiv, ISBN으로 참고문헌 추가…";
+"bibimport.title" = "참고문헌 추가";
+"bibimport.placeholder" = "DOI, arXiv ID 또는 ISBN";
+"bibimport.add" = "추가";
+"bibimport.invalid" = "DOI(10.xxxx/…), arXiv ID(2401.12345) 또는 ISBN을 입력하세요.";
+"bibimport.fetching" = "참고문헌을 찾는 중…";
+"bibimport.failed" = "참고문헌을 가져오지 못했습니다: %@";
+"bibimport.added" = "%1$@을(를) %2$@에 추가했습니다.";
+"bibimport.created_bib" = "%@을(를) 만들었습니다. 프리앰블에 \\addbibresource{%@}(biblatex) 또는 \\bibliography{…}를 추가하세요.";
+"bibimport.zotero_not_running" = "Better BibTeX 애드온이 있는 Zotero가 실행 중이 아닙니다. Zotero를 시작한 뒤 다시 시도하세요.";
+"bibimport.zotero_added" = "Zotero에서 참고문헌 %1$@개를 인용했고 새 항목을 %2$@에 추가했습니다.";
+"bibimport.no_tex" = "인용을 삽입하려면 .tex 문서를 여세요.";

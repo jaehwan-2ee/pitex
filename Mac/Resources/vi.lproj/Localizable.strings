@@ -755,3 +755,16 @@
 "workspace.undo_duplicate" = "Nhân bản";
 "workspace.undo_copy" = "Sao chép mục";
 "workspace.undo_trash" = "Chuyển vào Thùng rác";
+"command.zotero_cite" = "Chèn trích dẫn từ Zotero…";
+"command.add_reference" = "Thêm tài liệu từ DOI, arXiv hoặc ISBN…";
+"bibimport.title" = "Thêm tài liệu tham khảo";
+"bibimport.placeholder" = "DOI, mã arXiv hoặc ISBN";
+"bibimport.add" = "Thêm";
+"bibimport.invalid" = "Nhập DOI (10.xxxx/…), mã arXiv (2401.12345) hoặc ISBN.";
+"bibimport.fetching" = "Đang tra cứu tài liệu…";
+"bibimport.failed" = "Không lấy được tài liệu: %@";
+"bibimport.added" = "Đã thêm %1$@ vào %2$@.";
+"bibimport.created_bib" = "Đã tạo %@. Hãy thêm \\addbibresource{%@} (biblatex) hoặc \\bibliography{…} vào phần mở đầu.";
+"bibimport.zotero_not_running" = "Zotero với tiện ích Better BibTeX chưa chạy. Hãy mở Zotero rồi thử lại.";
+"bibimport.zotero_added" = "Đã trích dẫn %1$@ tài liệu từ Zotero; mục mới đã được thêm vào %2$@.";
+"bibimport.no_tex" = "Hãy mở một tài liệu .tex để chèn trích dẫn.";

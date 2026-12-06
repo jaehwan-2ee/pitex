@@ -755,3 +755,16 @@
 "workspace.undo_duplicate" = "Duplicar";
 "workspace.undo_copy" = "Copiar elementos";
 "workspace.undo_trash" = "Mover a la Papelera";
+"command.zotero_cite" = "Insertar cita desde Zotero…";
+"command.add_reference" = "Añadir referencia desde DOI, arXiv o ISBN…";
+"bibimport.title" = "Añadir referencia";
+"bibimport.placeholder" = "DOI, ID de arXiv o ISBN";
+"bibimport.add" = "Añadir";
+"bibimport.invalid" = "Introduce un DOI (10.xxxx/…), un ID de arXiv (2401.12345) o un ISBN.";
+"bibimport.fetching" = "Buscando la referencia…";
+"bibimport.failed" = "No se pudo obtener la referencia: %@";
+"bibimport.added" = "Se añadió %1$@ a %2$@.";
+"bibimport.created_bib" = "Se creó %@. Añade \\addbibresource{%@} (biblatex) o \\bibliography{…} al preámbulo.";
+"bibimport.zotero_not_running" = "Zotero con el complemento Better BibTeX no se está ejecutando. Inicia Zotero e inténtalo de nuevo.";
+"bibimport.zotero_added" = "Se citaron %1$@ referencias de Zotero; las entradas nuevas se añadieron a %2$@.";
+"bibimport.no_tex" = "Abre un documento .tex para insertar la cita.";
