@@ -110,6 +110,18 @@
    "expected": null
   },
   {
+   "name": "dollar before an opening dollar is typed",
+   "before": "see ‸$y$",
+   "input": "$",
+   "expected": null
+  },
+  {
+   "name": "dollar that closes a formula before another is typed",
+   "before": "see $z‸$y$",
+   "input": "$",
+   "expected": null
+  },
+  {
    "name": "brace closer types over",
    "before": "{a‸}",
    "input": "}",

@@ -91,6 +91,12 @@ final class CompletionVocabularyTests: XCTestCase {
         XCTAssertNil(CompletionContextDetector.environmentClosure(
             in: "\\begin{enumerate}\n  \\item a\n\\end{itemize}", caretUTF16Offset: 16))
 
+        // The closer of an auto-paired `\[‸\]` after the caret does not block it.
+        let paired = try XCTUnwrap(CompletionContextDetector.environmentClosure(in: "\\[\\begin{aligned\\]", caretUTF16Offset: 16))
+        XCTAssertEqual(paired.text, "}\n\n\\end{aligned}")
+        XCTAssertEqual(paired.caretUTF16Offset, 18)
+        XCTAssertNil(CompletionContextDetector.environmentClosure(in: "$\\begin{aligned $) x", caretUTF16Offset: 15))
+
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\begin{itemize} text", caretUTF16Offset: 14))
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\end{itemize", caretUTF16Offset: 12))
         XCTAssertNil(CompletionContextDetector.environmentClosure(in: "\\begin{", caretUTF16Offset: 7))

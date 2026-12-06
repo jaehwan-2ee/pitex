@@ -339,6 +339,11 @@ fn environment_closure_adds_end_at_the_line_indent() {
     let unicode = CompletionContextDetector::environment_closure("😀\\begin{proof", 14).unwrap();
     assert_eq!(unicode.caret_utf16, 16);
 
+    // The closer of an auto-paired `\[‸\]` after the caret does not block it.
+    let paired = CompletionContextDetector::environment_closure("\\[\\begin{aligned\\]", 16).unwrap();
+    assert_eq!((paired.text.as_str(), paired.caret_utf16), ("}\n\n\\end{aligned}", 18));
+    assert!(CompletionContextDetector::environment_closure("$\\begin{aligned $) x", 15).is_none());
+
     assert!(CompletionContextDetector::environment_closure("\\begin{itemize} text", 14).is_none());
     assert!(CompletionContextDetector::environment_closure("\\end{itemize", 12).is_none());
     assert!(CompletionContextDetector::environment_closure("\\begin{", 7).is_none());

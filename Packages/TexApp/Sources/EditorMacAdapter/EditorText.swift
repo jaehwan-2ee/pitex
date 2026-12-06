@@ -92,7 +92,12 @@ enum EditorText {
             guard !escaped, let close = closer(for: typed, escaped: false) else { return nil }
             return .surround(open: String(typed), close: close)
         }
-        if "}])$".contains(typed), !escaped, after.first == typed { return .typeOver }
+        if "}])".contains(typed), !escaped, after.first == typed { return .typeOver }
+        if typed == "$", !escaped, after.first == "$" {
+            // The next `$` closes this formula only when the line's `$` balance;
+            // otherwise it opens another one and this `$` is typed.
+            return unescapedDollars(before) % 2 == 1 && unescapedDollars(after) % 2 == 1 ? .typeOver : nil
+        }
         if "}])".contains(typed), escaped, after.hasPrefix("\\" + String(typed)) { return .typeOverEscaped }
         // `\begin{` is closed with its `\end{…}` by environment completion.
         if typed == "{", before.hasSuffix("\\begin") { return nil }

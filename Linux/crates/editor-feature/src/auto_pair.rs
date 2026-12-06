@@ -27,8 +27,14 @@ pub fn typed(before: &str, selected: &str, after: &str, ch: char) -> Option<Pair
     if !selected.is_empty() {
         return if escaped { None } else { closer(ch, false).map(|close| PairAction::Surround { open: ch, close }) };
     }
-    if matches!(ch, '}' | ']' | ')' | '$') && !escaped && after.starts_with(ch) {
+    if matches!(ch, '}' | ']' | ')') && !escaped && after.starts_with(ch) {
         return Some(PairAction::TypeOver);
+    }
+    if ch == '$' && !escaped && after.starts_with('$') {
+        // The next `$` closes this formula only when the line's `$` balance;
+        // otherwise it opens another one and this `$` is typed.
+        let closes = unescaped_dollars(before) % 2 == 1 && unescaped_dollars(after) % 2 == 1;
+        return closes.then_some(PairAction::TypeOver);
     }
     if matches!(ch, '}' | ']' | ')') && escaped && after.strip_prefix('\\').is_some_and(|rest| rest.starts_with(ch)) {
         return Some(PairAction::TypeOverEscaped);

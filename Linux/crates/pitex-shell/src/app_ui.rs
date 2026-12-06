@@ -6818,13 +6818,13 @@ pub fn install_build_key(
 
 /// Auto-closing delimiters (`editor_feature::auto_pair`). Backspace, a
 /// delimiter typed over a selection, and a closer stepping over its twin
-/// are handled on the key press. An opener typed at a caret pairs after the
-/// view inserts it, so the input method still sees the key (a fullwidth
-/// `（` never pairs) and the completion trigger still sees `{`. Paste and programmatic inserts never
-/// pair. `enabled` is false while an IM is composing or the setting is off.
+/// are handled on the key press. An opener typed at a caret pairs when the
+/// view inserts it, so the input method still sees the key and a fullwidth
+/// `（` never pairs. Paste and programmatic inserts never pair. `enabled` is
+/// false while an IM is composing or the setting is off.
 pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> bool>) -> gtk4::EventControllerKey {
     let typed = Rc::new(Cell::new(None));
-    connect_auto_pair_insert(view.buffer().upcast_ref(), typed.clone(), Some(view.completion()));
+    connect_auto_pair_insert(view.buffer().upcast_ref(), typed.clone());
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let weak = view.downgrade();
@@ -6862,58 +6862,34 @@ pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> b
     keys
 }
 
-/// Pairs or steps over a delimiter right after the view inserted it at the
-/// caret, when it is the character the key press announced in `typed`.
-/// `completion` reopens after a paired `{`.
-pub fn connect_auto_pair_insert(
-    buffer: &gtk4::TextBuffer,
-    typed: Rc<Cell<Option<char>>>,
-    completion: Option<sourceview5::Completion>,
-) {
+/// Pairs an opener as the view inserts it at the caret, when it is the
+/// character the key press announced in `typed`.
+pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option<char>>>) {
     use editor_feature::auto_pair::{self, PairAction};
-    buffer.connect_closure(
-        "insert-text",
-        true,
-        glib::closure_local!(move |buffer: gtk4::TextBuffer, end: gtk4::TextIter, text: &str, _len: i32| {
-            let Some(ch) = typed.get() else { return };
-            let mut chars = text.chars();
-            if chars.next() != Some(ch) || chars.next().is_some() || buffer.iter_at_mark(&buffer.get_insert()) != end {
-                return;
-            }
-            typed.set(None);
-            let mut start = end;
-            start.backward_char();
-            let mut line_start = start;
-            line_start.set_line_offset(0);
-            let mut line_end = end;
-            if !line_end.ends_line() {
-                line_end.forward_to_line_end();
-            }
-            let caret = end.offset();
-            let before = buffer.text(&line_start, &start, true);
-            let after = buffer.text(&end, &line_end, true);
-            let Some(PairAction::Surround { close, .. }) = auto_pair::typed(&before, "", &after, ch) else { return };
-            // Later insert-text handlers (the completion trigger) still read
-            // this iter, so the closer goes in before the next key event.
-            let completion = completion.clone();
-            glib::idle_add_local_full(glib::Priority::HIGH, move || {
-                let mut opener = buffer.iter_at_offset(caret);
-                opener.backward_char();
-                if buffer.iter_at_mark(&buffer.get_insert()).offset() == caret && opener.char() == ch {
-                    buffer.begin_user_action();
-                    buffer.insert(&mut buffer.iter_at_offset(caret), close);
-                    buffer.place_cursor(&buffer.iter_at_offset(caret));
-                    buffer.end_user_action();
-                    // The closer's insert cancels the popup `{` triggered
-                    // (`\cite{`); reopen it.
-                    if let (Some(completion), '{') = (&completion, ch) {
-                        completion.show();
-                    }
-                }
-                glib::ControlFlow::Break
-            });
-        }),
-    );
+    buffer.connect_insert_text(move |buffer, at, text| {
+        let Some(ch) = typed.get() else { return };
+        let mut chars = text.chars();
+        if chars.next() != Some(ch) || chars.next().is_some() || buffer.iter_at_mark(&buffer.get_insert()) != *at {
+            return;
+        }
+        typed.set(None);
+        let mut line_start = *at;
+        line_start.set_line_offset(0);
+        let mut line_end = *at;
+        if !line_end.ends_line() {
+            line_end.forward_to_line_end();
+        }
+        let before = buffer.text(&line_start, at, true);
+        let after = buffer.text(at, &line_end, true);
+        let Some(PairAction::Surround { close, .. }) = auto_pair::typed(&before, "", &after, ch) else { return };
+        // This insert is replaced by closer-then-opener, so the opener is the
+        // last text in and opens completion (`\cite{`) as an unpaired one does.
+        buffer.stop_signal_emission_by_name("insert-text");
+        let caret = at.offset();
+        buffer.insert(&mut buffer.iter_at_offset(caret), close);
+        buffer.place_cursor(&buffer.iter_at_offset(caret));
+        buffer.insert_at_cursor(text);
+    });
 }
 
 /// Backspace (`typed` is None), a delimiter typed over a selection, or a
@@ -6941,7 +6917,7 @@ pub fn auto_pair(buffer: &gtk4::TextBuffer, typed: Option<char>) -> bool {
     };
     let (from, to) = (start.offset(), end.offset());
     match action {
-        // A pair at a caret goes in after the view inserts the opener.
+        // A pair at a caret goes in when the view inserts the opener.
         Some(PairAction::Surround { .. }) if selected.is_empty() => false,
         Some(PairAction::Surround { open, close }) => {
             let inner = selected.chars().count() as i32;
@@ -7010,12 +6986,12 @@ mod auto_pair_tests {
 
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run)"]
-    fn typed_delimiters_pair_after_the_insert_and_undo_in_one_step() {
+    fn typed_delimiters_pair_with_the_insert_and_undo_in_one_step() {
         gtk4::init().unwrap();
         let source = sourceview5::Buffer::new(None);
         let buffer: &gtk4::TextBuffer = source.upcast_ref();
         let typed = Rc::new(Cell::new(None));
-        connect_auto_pair_insert(buffer, typed.clone(), None);
+        connect_auto_pair_insert(buffer, typed.clone());
 
         buffer.set_text("x = \nnext");
         buffer.place_cursor(&buffer.iter_at_offset(4));
