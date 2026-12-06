@@ -91,6 +91,8 @@ fn go_to_definition_opens_only_project_sources_in_the_editor() {
     std::fs::create_dir_all(dir.0.join("sections/3.1")).unwrap();
     write(&dir.0.join("data.v1"), "1 2 3\n");
     let data = write(&dir.0.join("data.v1.tex"), "Data\n");
+    // TeX reads a name with one of its own suffixes as written.
+    write(&dir.0.join("macros.def.tex"), "Not read\n");
     write(&dir.0.join("setup.sh"), "#!/bin/sh\n");
     write(&dir.0.join("run.command"), "#!/bin/sh\n");
     let mut model = WorkspaceModel::new();

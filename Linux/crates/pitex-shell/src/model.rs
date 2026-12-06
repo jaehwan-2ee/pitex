@@ -229,6 +229,9 @@ pub struct BibliographyItem {
     pub line: usize,
 }
 
+/// The suffixes kpathsea reads as written for the `tex` format.
+const TEX_SUFFIXES: [&str; 10] = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf", "box"];
+
 /// What Go to Definition hands to the system's default app: the Mac
 /// app's `projectFileExtensions` and the other text files TeX inputs.
 const OPENABLE_EXTENSIONS: [&str; 30] = [
@@ -3855,10 +3858,12 @@ impl WorkspaceModel {
             let id = location.source_id.as_str();
             PathBuf::from(id.strip_prefix('/').filter(|rest| rest.get(1..2) == Some(":")).unwrap_or(id))
         });
-        // TeX reads `name.tex` first: `sections/3.1` is not indexed under that
-        // name, because the dependency walk takes `.1` for its extension.
+        // TeX reads `name.tex` first unless the name ends in one of its own
+        // suffixes: `sections/3.1` is not indexed under that name, because
+        // the dependency walk takes `.1` for its extension.
+        let as_written = file.extension().and_then(|e| e.to_str()).is_some_and(|e| TEX_SUFFIXES.contains(&e));
         let with_tex = PathBuf::from(format!("{}.tex", file.display()));
-        let file = if with_tex.is_file() { with_tex } else { file };
+        let file = if !as_written && with_tex.is_file() { with_tex } else { file };
         if !file.is_file() {
             return Some(missing);
         }

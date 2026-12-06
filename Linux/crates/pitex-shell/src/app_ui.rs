@@ -2303,6 +2303,7 @@ impl AppState {
                     if st.model.is_active_document(&url) {
                         // No editor is attached for the file already shown: take
                         // the keyboard once the picker has closed and refocused.
+                        st.focus_next_editor = None;
                         glib::idle_add_local_once(|| {
                             with_app_state_mut(|st| {
                                 if let Some(editor) = &st.editor {

@@ -3254,10 +3254,13 @@ final class WorkspaceModel: ObservableObject {
             ? root.appendingPathComponent(String(location.sourceID.dropFirst(prefix.count)))
             : URL(fileURLWithPath: location.sourceID)
         var isDirectory: ObjCBool = false
-        // TeX reads `name.tex` first: `sections/3.1` is not indexed under that
-        // name, because the dependency walk takes `.1` for its extension.
-        let withTeX = url.appendingPathExtension("tex")
-        if FileManager.default.fileExists(atPath: withTeX.path, isDirectory: &isDirectory), !isDirectory.boolValue { url = withTeX }
+        // TeX reads `name.tex` first unless the name ends in one of its own
+        // suffixes (kpathsea's list): `sections/3.1` is not indexed under that
+        // name, because the dependency walk takes `.1` for its extension. The
+        // name may also be a folder, whose URL ends in a slash.
+        let withTeX = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".tex", isDirectory: false)
+        let asWritten = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf", "box"].contains(url.pathExtension)
+        if !asWritten, FileManager.default.fileExists(atPath: withTeX.path, isDirectory: &isDirectory), !isDirectory.boolValue { url = withTeX }
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return showNavigationNote(missing)
         }
