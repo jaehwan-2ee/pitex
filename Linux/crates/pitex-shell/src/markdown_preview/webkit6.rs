@@ -126,4 +126,7 @@ impl Engine {
 
     /// GTK composites the WebView itself — overlays just draw over it.
     pub(super) fn set_covered(&self, _covered: bool) {}
+
+    /// A GTK widget follows its toplevel by itself.
+    pub(super) fn follow_parent(&self) {}
 }

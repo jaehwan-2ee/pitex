@@ -1,0 +1,260 @@
+//! PDF preview behavior in the real window under Xvfb, with PNG screenshots
+//! in `$PITEX_SHOT_DIR` (default `/tmp/pitex-shots`):
+//!   GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell \
+//!     --lib pdf_viewer_tests -- --ignored --nocapture --test-threads=1
+//! One test runs every scenario: GTK and the window state belong to one thread.
+
+use super::*;
+use std::time::Instant;
+
+/// A PDF from numbered object bodies (object `i + 1` is `objs[i]`).
+fn build_pdf(objs: &[String]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objs.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes(),
+    );
+    pdf
+}
+
+/// Eight 400x600 pages titled "Page N" with a body line. Page 1 holds a link
+/// (Rect 40 480 360 520) to page 3 at 200 pt from its top.
+fn linked_pdf() -> Vec<u8> {
+    const PAGES: usize = 8;
+    // 1 catalog, 2 pages, 3 font, then per page: page + content; then the link.
+    let page_id = |i: usize| 4 + 2 * i;
+    let link_id = 4 + 2 * PAGES;
+    let mut objs = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {PAGES} >>",
+            (0..PAGES).map(|i| format!("{} 0 R", page_id(i))).collect::<Vec<_>>().join(" ")
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    for i in 0..PAGES {
+        let annots = if i == 0 { format!(" /Annots [{link_id} 0 R]") } else { String::new() };
+        objs.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R{annots} >>",
+            page_id(i) + 1
+        ));
+        let mut text = format!("BT /F1 28 Tf 40 540 Td (Page {}) Tj ET BT /F1 14 Tf 40 380 Td (Body text on page {}.) Tj ET", i + 1, i + 1);
+        if i == 0 {
+            text.push_str(" 0 0 1 rg BT /F1 16 Tf 48 494 Td (Go to page 3) Tj ET 0 0 1 RG 40 480 320 40 re S");
+        }
+        objs.push(format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len()));
+    }
+    objs.push(format!(
+        "<< /Type /Annot /Subtype /Link /Rect [40 480 360 520] /Border [0 0 0] /Dest [{} 0 R /XYZ 0 400 null] >>",
+        page_id(2)
+    ));
+    build_pdf(&objs)
+}
+
+fn pump_until(label: &str, mut done: impl FnMut() -> bool) {
+    let context = glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        while context.pending() {
+            context.iteration(false);
+        }
+        if done() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out: {label}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn settle() {
+    let context = glib::MainContext::default();
+    for _ in 0..30 {
+        while context.pending() {
+            context.iteration(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn snap(widget: &impl IsA<gtk4::Widget>, name: &str) {
+    let dir = std::path::PathBuf::from(std::env::var("PITEX_SHOT_DIR").unwrap_or_else(|_| "/tmp/pitex-shots".into()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let widget = widget.upcast_ref::<gtk4::Widget>();
+    // The paintable can return an empty snapshot while a frame is pending.
+    let mut node = None;
+    for _ in 0..50 {
+        let paintable = gtk4::WidgetPaintable::new(Some(widget));
+        let snapshot = gtk4::Snapshot::new();
+        paintable.snapshot(&snapshot, widget.width() as f64, widget.height() as f64);
+        node = snapshot.to_node();
+        if node.is_some() {
+            break;
+        }
+        settle();
+    }
+    let node = node.expect("snapshot produced a node");
+    let texture = widget.native().unwrap().renderer().unwrap().render_texture(&node, None);
+    let out = dir.join(format!("{name}.png"));
+    texture.save_to_png(&out).unwrap();
+    eprintln!("wrote {}", out.display());
+}
+
+fn shown(state: &Rc<RefCell<AppState>>, page: usize) -> bool {
+    let s = state.borrow();
+    s.pdf.is_some() && s.pdf_page_is_shown(page)
+}
+
+/// Widget coordinates of a point given in top-left PDF points on `page`.
+fn widget_point(state: &Rc<RefCell<AppState>>, page: usize, x: f64, y: f64) -> (gtk4::Picture, f64, f64) {
+    let picture = UI.with(|ui| ui.pdf_page_pictures.borrow()[page].clone());
+    let (scale, ox, oy) = state.borrow().pdf_transform_for(page, picture.width(), picture.height()).unwrap();
+    (picture, ox + x * scale, oy + y * scale)
+}
+
+fn click(state: &Rc<RefCell<AppState>>, page: usize, x: f64, y: f64) {
+    let (picture, wx, wy) = widget_point(state, page, x, y);
+    let mut s = state.borrow_mut();
+    assert!(s.pdf_pointer_drag_begin(page, &picture, wx, wy));
+    s.pdf_pointer_drag_end(page, &picture, wx, wy, 0.0, 0.0);
+}
+
+fn position(state: &Rc<RefCell<AppState>>) -> crate::pdf::PdfPosition {
+    state.borrow().pdf_position().expect("a laid-out document")
+}
+
+fn button_sensitive(get: impl Fn(&UiHandles) -> Option<gtk4::Button>) -> bool {
+    UI.with(|ui| get(ui).expect("button").is_sensitive())
+}
+
+fn links_jump_and_history_retraces(state: &Rc<RefCell<AppState>>, window: &adw::ApplicationWindow) {
+    assert!(!button_sensitive(|ui| ui.pdf_back_button.borrow().clone()));
+    // A click outside the link is a plain click: no jump.
+    click(state, 0, 200.0, 300.0);
+    settle();
+    assert_eq!(position(state).page, 0);
+
+    // The link spans y 80–120 from the top of page 1 and goes to page 3, 200 pt down.
+    click(state, 0, 200.0, 100.0);
+    pump_until("the link jumped to page 3", || {
+        let p = position(state);
+        p.page == 2 && (p.top - 200.0).abs() < 2.0
+    });
+    assert!(button_sensitive(|ui| ui.pdf_back_button.borrow().clone()));
+    assert!(!button_sensitive(|ui| ui.pdf_forward_button.borrow().clone()));
+    pump_until("page 3 rendered", || shown(state, 2));
+    snap(window, "pdf-link-followed");
+
+    state.borrow_mut().pdf_go_back();
+    pump_until("Back returned to page 1", || {
+        let p = position(state);
+        p.page == 0 && p.top < 2.0
+    });
+    assert!(!button_sensitive(|ui| ui.pdf_back_button.borrow().clone()));
+    assert!(button_sensitive(|ui| ui.pdf_forward_button.borrow().clone()));
+
+    state.borrow_mut().pdf_go_forward();
+    pump_until("Forward returned to page 3", || position(state).page == 2);
+    assert!(button_sensitive(|ui| ui.pdf_back_button.borrow().clone()));
+}
+
+fn detach_moves_the_preview_into_its_own_window(state: &Rc<RefCell<AppState>>, window: &adw::ApplicationWindow) {
+    let paned = UI.with(|ui| ui.inner_paned.borrow().clone().unwrap());
+    let column = paned.end_child().expect("the preview sits in the inspector");
+    crate::panes::detach_preview("en");
+    settle();
+    let detached = UI.with(|ui| ui.pdf_window.borrow().clone()).expect("a preview window");
+    assert!(paned.end_child().is_none(), "the inspector column is empty while detached");
+    assert_eq!(detached.child().as_ref(), Some(&column));
+    pump_until("the detached column is laid out", || column.width() > 0 && shown(state, 0));
+    // The viewer keeps working in its new window: a link still jumps.
+    state.borrow_mut().scroll_pdf_to_page(0);
+    pump_until("page 1 at the top", || position(state).page == 0);
+    click(state, 0, 200.0, 100.0);
+    pump_until("the link jumped inside the detached window", || position(state).page == 2);
+    pump_until("page 3 rendered", || shown(state, 2));
+    snap(&detached, "pdf-detached-window");
+    snap(window, "pdf-detached-main-window");
+
+    // Closing the window puts the column back.
+    detached.close();
+    settle();
+    assert!(UI.with(|ui| ui.pdf_window.borrow().is_none()));
+    assert_eq!(paned.end_child().as_ref(), Some(&column));
+    assert!(column.is_visible());
+    pump_until("the reattached column renders", || column.is_mapped() && shown(state, 2));
+
+    // Flip Panels puts the preview at the start: detach and attach keep the
+    // editor where it is and return the preview to its own slot.
+    let editor_side = paned.start_child().unwrap();
+    paned.set_start_child(None::<&gtk4::Widget>);
+    paned.set_end_child(None::<&gtk4::Widget>);
+    paned.set_start_child(Some(&column));
+    paned.set_end_child(Some(&editor_side));
+    crate::panes::detach_preview("en");
+    settle();
+    assert_eq!(paned.end_child().as_ref(), Some(&editor_side), "the editor stays in the window");
+    assert!(paned.start_child().is_none());
+    // The inspector toggle brings a detached preview back, as on the Mac.
+    state.borrow_mut().toggle_inspector_action();
+    settle();
+    assert!(UI.with(|ui| ui.pdf_window.borrow().is_none()));
+    assert_eq!(paned.start_child().as_ref(), Some(&column));
+    assert_eq!(paned.end_child().as_ref(), Some(&editor_side));
+    paned.set_start_child(None::<&gtk4::Widget>);
+    paned.set_end_child(None::<&gtk4::Widget>);
+    paned.set_start_child(Some(&editor_side));
+    paned.set_end_child(Some(&column));
+    settle();
+}
+
+#[test]
+#[ignore = "requires a GTK display (use xvfb-run)"]
+fn pdf_viewer_scenarios() {
+    let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+    let root = std::env::temp_dir().join(format!("pitex-pdf-viewer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, dir) in [("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("PI_CODING_AGENT_DIR", "pi")] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::env::set_var(name, root.join(dir));
+    }
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let main = project.join("main.tex");
+    std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n").unwrap();
+    std::fs::write(project.join("main.pdf"), linked_pdf()).unwrap();
+
+    adw::init().unwrap();
+    let app = adw::Application::builder().application_id("app.pitex.PdfViewerTest").build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    build_window(&app, "pdf-viewer-test");
+    let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+    {
+        let mut s = state.borrow_mut();
+        s.store.set_live_compile_enabled(false);
+        s.store.set_auto_install_updates(false);
+        s.model.bottom_panel_visible = false;
+    }
+    window.set_default_size(1400, 900);
+    window.present();
+    state.borrow_mut().open_selected(main);
+    pump_until("project open with its PDF on screen", || {
+        matches!(state.borrow().model.phase, WorkspacePhase::Ready) && shown(&state, 0)
+    });
+    settle();
+
+    links_jump_and_history_retraces(&state, &window);
+    detach_moves_the_preview_into_its_own_window(&state, &window);
+
+    window.close();
+    let _ = std::fs::remove_dir_all(&root);
+}
