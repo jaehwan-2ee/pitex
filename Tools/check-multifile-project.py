@@ -107,7 +107,7 @@ import SyncTeXCore
         print("PASS LuaLaTeX/biblatex/Biber first build")
 
         let roots = root.appendingPathComponent("roots")
-        let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true)
+        let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true).files
         var resolver = TeXProjectResolver()
         let hinted = try resolver.resolve(active: roots.appendingPathComponent("chapters/hinted.tex"), files: files)
         require(hinted == roots.appendingPathComponent("second.tex"), "Explicit root directive must win")
