@@ -373,6 +373,9 @@ import SwiftUI
         print("PASS SSH unavailable menu states and non-destructive guard")
 
         workspace.remote = nil
+        // Step 7 leaves main.tex unsaved, and nothing saves it as a side effect any more: save it, or close() asks.
+        let unsavedProblem = await workspace.persistDirtySessions()
+        require(unsavedProblem == nil, "Saving before close failed: \(unsavedProblem ?? "")")
         await workspace.close()
     }
 }
