@@ -6947,6 +6947,53 @@ mod open_bounds {
             .unwrap_err();
         assert!(matches!(err, WorkspaceOpenError::FolderTooLarge));
     }
+    #[test]
+    fn the_tree_lists_package_and_config_files_and_the_editor_opens_them() {
+        let root = scratch("config-files");
+        for rel in [
+            "main.tex", "style.sty", "paper.cls", "refs.bst", "fig.tikz", "notes.txt", "data.csv",
+            ".latexmkrc", "latexmkrc", ".gitignore", "sub/.chktexrc", ".DS_Store", ".secret.tex",
+            ".git/config", ".git/HEAD.tex", ".pitex-live/main.tex", "main.aux",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+        }
+        let scan = WorkspaceModel::discover_tex_files(&root, &root, true).unwrap();
+        let mut listed: Vec<String> = scan
+            .files
+            .iter()
+            .map(|f| f.strip_prefix(standardize(root.clone())).unwrap().display().to_string())
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                ".gitignore", ".latexmkrc", "data.csv", "fig.tikz", "latexmkrc", "main.tex",
+                "notes.txt", "paper.cls", "refs.bst", "style.sty", "sub/.chktexrc",
+            ]
+        );
+        for rel in ["style.sty", "paper.cls", "refs.bst", "fig.tikz", "notes.txt", ".latexmkrc", "sub/.chktexrc"] {
+            assert!(WorkspaceModel::is_source_file(&root.join(rel)), "{rel} opens in the editor");
+        }
+        assert!(!WorkspaceModel::is_source_file(&root.join("data.csv")));
+        assert!(!WorkspaceModel::is_source_file(&root.join("fig.pdf")));
+
+        let only_config = ProjectFileScan {
+            files: vec![root.join(".gitignore"), root.join("latexmkrc")],
+            directories: Vec::new(),
+            limited: false,
+        };
+        let err = WorkspaceModel::initial_opened_document(
+            true,
+            &only_config,
+            &root,
+            &mut TeXProjectResolver::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, WorkspaceOpenError::NoTexSources));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 const MAX_BUILD_LOG_BYTES: usize = 4 * 1024 * 1024;
