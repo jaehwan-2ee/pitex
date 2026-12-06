@@ -1291,4 +1291,15 @@ fn bad_boxes_are_told_apart_from_other_warnings() {
     assert!(issue("Underfull \\vbox (badness 10000) has occurred while \\output is active").is_bad_box());
     assert!(!issue("Package natbib Warning: Citation `foo' undefined").is_bad_box());
     assert!(!issue("LaTeX Warning: Reference `sec:x' on page 1 undefined").is_bad_box());
+
+    // The log parser files a \vbox the same way it files a \hbox.
+    let mut parser = BuildLogParser::new(Path::new("/work/project"));
+    let mut parsed = parser.consume(
+        "(./main.tex\nUnderfull \\vbox (badness 10000) has occurred while \\output is active\n)\n",
+        BuildLogChannel::StandardOutput,
+    );
+    parsed.extend(parser.finish());
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].severity, BuildIssueSeverity::Warning);
+    assert!(parsed[0].is_bad_box());
 }

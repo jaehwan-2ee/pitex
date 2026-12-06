@@ -61,10 +61,11 @@ struct BottomConsoleView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                consoleTabs
+                // The tabs keep their width; the chips scroll when the console is narrow.
+                consoleTabs.fixedSize()
 
                 if workspace.consoleSection == .issues {
-                    issueFilterChips
+                    ScrollView(.horizontal, showsIndicators: false) { issueFilterChips }
                 }
                 Spacer()
             }
@@ -154,7 +155,7 @@ struct BottomConsoleView: View {
         .accessibilityIdentifier("pitex.console.section.\(item.rawValue)")
     }
 
-    /// All / Errors / Warnings capsule chips with live counts — only visible
+    /// All / Errors / Warnings / Bad Boxes capsule chips with live counts — only visible
     /// while the Issues tab is selected, as in the reference console.
     private var issueFilterChips: some View {
         HStack(spacing: 6) {
@@ -165,6 +166,7 @@ struct BottomConsoleView: View {
                 } label: {
                     (Text(filter.titleKey) + Text(" (\(count))"))
                         .font(.caption)
+                        .lineLimit(1)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3)
                 }

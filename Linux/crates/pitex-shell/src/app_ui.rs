@@ -6082,7 +6082,7 @@ const ISSUE_MARKS: [(&str, &str, i32); 2] = [
 ];
 const ISSUE_MARK_PREFIX: &str = "pitex-issue-";
 
-/// The Issues pane filter: 0 all, 1 errors, 2 warnings.
+/// The Issues pane filter: 0 all, 1 errors, 2 warnings, 3 bad boxes.
 fn issue_filter_mode() -> u32 {
     UI.with(|ui| ui.issue_filter.borrow().as_ref().map(|d| d.selected()).unwrap_or(0))
 }

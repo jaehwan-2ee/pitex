@@ -367,6 +367,12 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertTrue(issue("Underfull \\vbox (badness 10000) has occurred while \\output is active").isBadBox)
         XCTAssertFalse(issue("Package natbib Warning: Citation `foo' undefined").isBadBox)
         XCTAssertFalse(issue("LaTeX Warning: Reference `sec:x' on page 1 undefined").isBadBox)
+        // The log parser files a \vbox the same way it files a \hbox.
+        var parser = BuildLogParser(projectRoot: URL(fileURLWithPath: "/work/project"))
+        let parsed = parser.consume(Data("(./main.tex\nUnderfull \\vbox (badness 10000) has occurred while \\output is active\n)\n".utf8),
+                                    channel: .standardOutput) + parser.finish()
+        XCTAssertEqual(parsed.map(\.severity), [.warning])
+        XCTAssertEqual(parsed.map(\.isBadBox), [true])
 
         let log = "This is pdfTeX\n! Undefined control sequence.\nl.4 First \\undefinedone\nOverfull \\hbox (1pt too wide)\n"
         XCTAssertEqual(BuildLogParser.lines(of: log, matching: ""), log)

@@ -6957,7 +6957,16 @@ pub fn filter_build_log(log: &str, query: &str) -> String {
         return log.to_string();
     }
     let query = query.to_lowercase();
-    log.split('\n').filter(|line| line.to_lowercase().contains(&query)).collect::<Vec<_>>().join("\n")
+    // ASCII queries match without lowercasing each line: this runs per build-log tick.
+    let ascii = query.is_ascii();
+    let matches = |line: &&str| {
+        if ascii {
+            line.as_bytes().windows(query.len()).any(|w| w.eq_ignore_ascii_case(query.as_bytes()))
+        } else {
+            line.to_lowercase().contains(&query)
+        }
+    };
+    log.split('\n').filter(matches).collect::<Vec<_>>().join("\n")
 }
 
 const MAX_BUILD_LOG_BYTES: usize = 4 * 1024 * 1024;

@@ -10,6 +10,7 @@
   "pitex.assistantSend",
   "pitex.build",
   "pitex.buildLog",
+  "pitex.buildLog.filter",
   "pitex.buildStatus",
   "pitex.command.openViaSSH",
   "pitex.conflict",
