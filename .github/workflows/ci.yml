@@ -506,6 +506,9 @@ jobs:
       - name: Symbols palette inserts at the caret
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib symbol_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: PDF preview links, history and controls
+        run: GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test -p pitex-shell --lib pdf_viewer_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Native GTK editing and PDF worker checks
         run: xvfb-run -a cargo test -p pitex-shell --test native -- --ignored
         working-directory: Linux
