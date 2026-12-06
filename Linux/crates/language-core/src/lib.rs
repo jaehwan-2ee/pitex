@@ -594,6 +594,10 @@ pub struct BibTeXEntry {
     pub author: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<String>,
+    /// `Family` or `Family et al.`, read while the author value still had
+    /// its braces (`{World Health Organization}` is one name).
+    #[serde(default, rename = "authorShort", skip_serializing_if = "Option::is_none")]
+    pub author_short: Option<String>,
 }
 
 impl BibTeXEntry {
@@ -608,6 +612,7 @@ impl BibTeXEntry {
             title: None,
             author: None,
             year: None,
+            author_short: None,
         })
     }
 
@@ -1622,7 +1627,7 @@ mod language_parser {
             let stop = end.map_or_else(unclosed_end, |end| end - 1);
             let range = SourceRange::new(start as i64, (end.unwrap_or(stop) - start) as i64)?;
             let mut entry = BibTeXEntry::new(entry_type.clone(), key, range)?;
-            (entry.title, entry.author, entry.year) = bibtex_fields(bytes, index + 1, stop);
+            (entry.title, entry.author, entry.year, entry.author_short) = bibtex_fields(bytes, index + 1, stop);
             result.bibliography.push(entry);
             let Some(end) = end else {
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
@@ -1642,11 +1647,16 @@ mod language_parser {
         Ok(result)
     }
 
-    /// `(title, author, year)` from the `name = value` list of one entry
-    /// body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces are
-    /// dropped and whitespace collapsed for display. Macros stay unexpanded.
-    fn bibtex_fields(bytes: &[u8], mut index: usize, stop: usize) -> (Option<String>, Option<String>, Option<String>) {
-        let (mut title, mut author, mut year) = (None, None, None);
+    /// `(title, author, year, author_short)` from the `name = value` list of
+    /// one entry body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces
+    /// are dropped and whitespace collapsed for display. Macros stay unexpanded.
+    #[allow(clippy::type_complexity)]
+    fn bibtex_fields(
+        bytes: &[u8],
+        mut index: usize,
+        stop: usize,
+    ) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+        let (mut title, mut author, mut year, mut author_short) = (None, None, None, None);
         loop {
             while index < stop && (is_whitespace(bytes[index]) || bytes[index] == b',' || bytes[index] == b'%') {
                 if bytes[index] == b'%' {
@@ -1717,6 +1727,9 @@ mod language_parser {
                 }
                 break;
             }
+            if name == "author" && author.is_none() {
+                author_short = completion::author_short(&value);
+            }
             let slot = match name.as_str() {
                 "title" => &mut title,
                 "author" => &mut author,
@@ -1728,7 +1741,7 @@ mod language_parser {
                 *slot = Some(value);
             }
         }
-        (title, author, year)
+        (title, author, year, author_short)
     }
 
     /// (contentStart, contentEnd, end) of a `{…}` group after `start`.

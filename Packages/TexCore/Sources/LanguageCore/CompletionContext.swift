@@ -289,22 +289,54 @@ extension LanguageIndex {
 }
 
 extension BibTeXEntry {
+    /// `Family` or `Family et al.` for a BibTeX author list: names are split
+    /// at ` and `, the family is what precedes a comma or else the last word,
+    /// a tie (`D.~E.~Knuth`) separates words like a space while `\~n` is an
+    /// accent, and a brace group is one word (`{World Health Organization}`).
+    static func authorShort(_ authors: String) -> String? {
+        // The first name's words, and where its comma fell.
+        var words: [String] = []
+        var word = ""
+        var comma: Int?
+        var depth = 0
+        var previous: Character = " "
+        var braced = false
+        var more = false
+        scan: for character in authors + " " {
+            let escaped = previous == "\\"
+            previous = character
+            switch character {
+            case "{" where !escaped:
+                depth += 1
+                braced = true
+            case "}" where !escaped:
+                depth = max(depth - 1, 0)
+            case "," where depth == 0:
+                if !word.isEmpty { words.append(word); word = "" }
+                if comma == nil { comma = words.count }
+                braced = false
+            case _ where depth == 0 && (character.isWhitespace || (character == "~" && !escaped)):
+                if word == "and", !braced {
+                    more = true
+                    break scan
+                }
+                if !word.isEmpty { words.append(word); word = "" }
+                braced = false
+            default:
+                word.append(character)
+            }
+        }
+        let family = comma.map { words[..<$0].joined(separator: " ") } ?? words.last ?? ""
+        return family.isEmpty ? nil : family + (more ? " et al." : "")
+    }
+}
+
+extension BibTeXEntry {
     /// `<title> — <authors> (<year>)` from the pieces present, where authors
     /// is the first author's family name plus " et al." when there are more,
     /// cut at 80 characters.
     public var completionDetail: String? {
-        var authors: String?
-        if let names = author?.components(separatedBy: " and "), let first = names.first {
-            // `D.~E.~Knuth`: a tie joins words the way a space does; `\~n` is an accent.
-            var previous: Character = " "
-            let words = first.split { character in
-                defer { previous = character }
-                return character.isWhitespace || (character == "~" && previous != "\\")
-            }
-            let family = first.contains(",") ? first.prefix { $0 != "," } : words.last ?? ""
-            let name = family.trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty { authors = name + (names.count > 1 ? " et al." : "") }
-        }
+        let authors = authorShort ?? author.flatMap(Self.authorShort)
         let year = self.year.flatMap { $0.isEmpty ? nil : "(\($0))" }
         let byline = [authors, year].compactMap { $0 }.joined(separator: " ")
         let title = self.title?.filter { $0 != "{" && $0 != "}" } ?? ""

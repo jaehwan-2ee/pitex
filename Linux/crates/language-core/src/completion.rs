@@ -455,29 +455,52 @@ impl BibTeXEntry {
     /// is the first author's family name plus " et al." when there are more,
     /// cut at 80 characters.
     pub fn completion_detail(&self) -> Option<String> {
-        let authors = self.author.as_deref().and_then(|author| {
-            let mut names = author.split(" and ");
-            let first = names.next()?;
-            let family = match first.split_once(',') {
-                Some((family, _)) => family,
-                // `D.~E.~Knuth`: a tie joins words the way a space does; `\~n` is an accent.
-                None => {
-                    let mut previous = ' ';
-                    let boundary = |c: char| {
-                        let tie = c == '~' && previous != '\\';
-                        previous = c;
-                        c.is_whitespace() || tie
-                    };
-                    first.split(boundary).filter(|word| !word.is_empty()).last().unwrap_or("")
-                }
-            }
-            .trim();
-            (!family.is_empty()).then(|| if names.next().is_some() { format!("{family} et al.") } else { family.to_string() })
-        });
+        let authors = self.author_short.clone().or_else(|| self.author.as_deref().and_then(author_short));
         let year = self.year.as_deref().filter(|year| !year.is_empty()).map(|year| format!("({year})"));
         let byline = [authors, year].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let title: String = self.title.as_deref().unwrap_or("").chars().filter(|c| !matches!(c, '{' | '}')).collect();
         let detail = [title, byline].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" — ");
         (!detail.is_empty()).then(|| shortened(&detail, 80))
     }
+}
+
+/// `Family` or `Family et al.` for a BibTeX author list: names are split at
+/// ` and `, the family is what precedes a comma or else the last word, a tie
+/// (`D.~E.~Knuth`) separates words like a space while `\~n` is an accent,
+/// and a brace group is one word (`{World Health Organization}`).
+pub(crate) fn author_short(authors: &str) -> Option<String> {
+    // The first name's words, and where its comma fell.
+    let (mut words, mut word, mut comma) = (Vec::<String>::new(), String::new(), None);
+    let (mut depth, mut previous, mut more) = (0usize, ' ', false);
+    let mut braced = false;
+    for c in authors.chars().chain([' ']) {
+        let escaped = previous == '\\';
+        previous = c;
+        match c {
+            '{' if !escaped => {
+                depth += 1;
+                braced = true;
+            }
+            '}' if !escaped => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+                comma.get_or_insert(words.len());
+                braced = false;
+            }
+            _ if depth == 0 && (c.is_whitespace() || (c == '~' && !escaped)) => {
+                if word == "and" && !braced {
+                    more = true;
+                    break;
+                }
+                words.extend((!word.is_empty()).then(|| std::mem::take(&mut word)));
+                braced = false;
+            }
+            _ => word.push(c),
+        }
+    }
+    let family = match comma {
+        Some(end) => words[..end].join(" "),
+        None => words.pop().unwrap_or_default(),
+    };
+    (!family.is_empty()).then(|| if more { format!("{family} et al.") } else { family })
 }

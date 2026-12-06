@@ -208,6 +208,14 @@ fn bibtex_completion_detail_joins_title_first_author_and_year() {
     let details: Vec<Option<String>> =
         LanguageIndex::bibliography_entries(source).iter().map(BibTeXEntry::completion_detail).collect();
     assert_eq!(details, [Some("A Nested Title — Doe et al. (2024)".to_string()), Some("Part Two — (1999)".to_string()), None]);
+    // A brace group is one name: a corporate author is not split at its spaces or its "and".
+    let corporate = "@misc{who, title={Report}, author={{World Health Organization}}, year=2020}\n@book{bn, author = {{Barnes and Noble} and Doe, J.}}\n@book{nasa, author = \"{NASA} and Roe, A.\"}\n@book{cruz, author = {Cruz, {Mar{\\'\\i}a Jos{\\'e}} and others}}";
+    let details: Vec<Option<String>> =
+        LanguageIndex::bibliography_entries(corporate).iter().map(BibTeXEntry::completion_detail).collect();
+    assert_eq!(
+        details,
+        ["Report — World Health Organization (2020)", "Barnes and Noble et al.", "NASA et al.", "Cruz et al."].map(|d| Some(d.to_string()))
+    );
     let detail = |title: Option<&str>, author: Option<&str>, year: Option<&str>| {
         BibTeXEntry {
             entry_type: "book".into(),
@@ -216,6 +224,7 @@ fn bibtex_completion_detail_joins_title_first_author_and_year() {
             title: title.map(String::from),
             author: author.map(String::from),
             year: year.map(String::from),
+            author_short: None,
         }
         .completion_detail()
     };
@@ -700,6 +709,7 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
             title: Some("The TeXbook".into()),
             author: Some("Donald E. Knuth".into()),
             year: Some("1984".into()),
+            author_short: None,
         },
         BibTeXEntry {
             key: "istanbul2020".into(),
@@ -708,6 +718,7 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
             title: Some("Über \u{0130}stanbul Straße".into()),
             author: Some("Müller".into()),
             year: Some("2020".into()),
+            author_short: None,
         },
         BibTeXEntry {
             key: "bare".into(),
@@ -716,6 +727,7 @@ fn bibtex_matches_parity_across_ascii_and_unicode() {
             title: None,
             author: None,
             year: None,
+            author_short: None,
         },
     ];
     let queries = [

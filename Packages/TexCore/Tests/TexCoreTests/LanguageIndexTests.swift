@@ -133,6 +133,12 @@ final class LanguageIndexTests: XCTestCase {
             LanguageIndex.bibliographyEntries(in: source).map(\.completionDetail),
             ["A Nested Title — Doe et al. (2024)", "Part Two — (1999)", nil]
         )
+        // A brace group is one name: a corporate author is not split at its spaces or its "and".
+        let corporate = "@misc{who, title={Report}, author={{World Health Organization}}, year=2020}\n@book{bn, author = {{Barnes and Noble} and Doe, J.}}\n@book{nasa, author = \"{NASA} and Roe, A.\"}\n@book{cruz, author = {Cruz, {Mar{\\'\\i}a Jos{\\'e}} and others}}"
+        XCTAssertEqual(
+            LanguageIndex.bibliographyEntries(in: corporate).map(\.completionDetail),
+            ["Report — World Health Organization (2020)", "Barnes and Noble et al.", "NASA et al.", "Cruz et al."]
+        )
         func detail(title: String? = nil, author: String? = nil, year: String? = nil) throws -> String? {
             try BibTeXEntry(
                 type: "book", key: "k", range: SourceRange(utf8Offset: 0, utf8Length: 1),
