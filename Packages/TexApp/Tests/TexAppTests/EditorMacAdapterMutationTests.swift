@@ -79,7 +79,7 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         defer { window.orderOut(nil) }
         let view = adapter.textView
         let prefix = NSRange(location: 0, length: 4)
-        adapter.completionSource = { _, _ in (prefix, ["\\section", "\\sect"]) }
+        adapter.completionSource = { _, _ in (prefix, [.init(text: "\\section"), .init(text: "\\sect")]) }
         view.setSelectedRange(NSRange(location: 4, length: 0))
 
         var selected = -1
@@ -97,6 +97,30 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         assertNative(view, "\\section", caret: 8)
         try await finishSubmission(adapter, session)
         await assertSession(session, equals: "\\section")
+    }
+
+    /// A row with a detail reads `key — detail`; accepting it inserts the key.
+    @MainActor
+    func testCompletionRowShowsItsDetailButInsertsOnlyTheKey() async throws {
+        let original = "\\cite{kn"
+        let session = GatedEditorSession(text: original)
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        let prefix = NSRange(location: 6, length: 2)
+        adapter.completionSource = { _, _ in
+            (prefix, [.init(text: "knuth84", detail: "The TeXbook — Knuth (1984)"), .init(text: "knot")])
+        }
+        view.setSelectedRange(NSRange(location: 8, length: 0))
+
+        var selected = -1
+        let rows = adapter.textView(view, completions: [], forPartialWordRange: prefix, indexOfSelectedItem: &selected)
+        XCTAssertEqual(rows, ["knuth84 — The TeXbook — Knuth (1984)", "knot"])
+        view.insertCompletion(rows[0], forPartialWordRange: prefix, movement: NSTextMovement.return.rawValue, isFinal: true)
+        assertNative(view, "\\cite{knuth84", caret: 13)
+        try await finishSubmission(adapter, session)
+        await assertSession(session, equals: "\\cite{knuth84")
     }
 
     /// AppKit ends its popup loop on events it does not handle, such as the
@@ -191,7 +215,7 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         let view = adapter.textView
         let caret = opener.utf16.count
         let emptyPrefix = NSRange(location: caret, length: 0)
-        adapter.completionSource = { _, _ in (emptyPrefix, [candidate]) }
+        adapter.completionSource = { _, _ in (emptyPrefix, [.init(text: candidate)]) }
         view.setSelectedRange(emptyPrefix)
 
         // 1. Clicking outside the popup (e.g. selecting a label to copy or opening Edit -> Paste)

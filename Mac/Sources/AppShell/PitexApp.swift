@@ -550,9 +550,9 @@ final class WorkspaceModel: ObservableObject {
     private var indexedAsProject = false
     /// `\bibitem` keys from the last index.
     private var indexedBibitems: [String] = []
-    /// The last structure refresh's index and its root ID, kept for Go to
-    /// Definition and Rename Label.
-    private var languageIndex: (index: ProjectLanguageIndex, root: String)?
+    /// The last structure refresh's index, its root ID and each label's
+    /// context, kept for Go to Definition, Rename Label, completion and hover.
+    private var languageIndex: (index: ProjectLanguageIndex, root: String, labelDetails: [String: String])?
 
     /// Build issues followed by static ones — what the Issues pane, the
     /// gutter and Next/Previous Issue show.
@@ -2548,6 +2548,7 @@ final class WorkspaceModel: ObservableObject {
         var bibitems: [String]
         var outline: [DocumentOutlineItem]
         var labels: [DocumentLabelItem]
+        var labelDetails: [String: String]
         var issues: [BuildIssueRecord]
     }
 
@@ -2759,7 +2760,7 @@ final class WorkspaceModel: ObservableObject {
     func editorCompletions(
         in text: String,
         caretUTF16Offset: Int
-    ) -> (range: NSRange, candidates: [String])? {
+    ) -> (range: NSRange, candidates: [EditorMacAdapter.CompletionCandidate])? {
         guard let context = CompletionContextDetector.context(
             in: text,
             caretUTF16Offset: caretUTF16Offset
@@ -2778,14 +2779,16 @@ final class WorkspaceModel: ObservableObject {
             labels: projectLabels,
             citationKeys: citationKeys,
             vocabulary: projectVocabulary,
-            projectFiles: files
+            projectFiles: files,
+            bibliography: bibliographyItems.map(\.entry),
+            labelDetails: languageIndex?.labelDetails ?? [:]
         )
         return (
             NSRange(
                 location: context.prefixUTF16Offset,
                 length: max(0, caretUTF16Offset - context.prefixUTF16Offset)
             ),
-            items.map(\.text)
+            items.map { EditorMacAdapter.CompletionCandidate(text: $0.text, detail: $0.detail) }
         )
     }
 
@@ -2836,6 +2839,11 @@ final class WorkspaceModel: ObservableObject {
                 id: "\(item.sourceID)#\(item.record.range.utf8Offset)", name: item.record.key,
                 line: position(item.sourceID, item.record.range.utf8Offset).line, file: url(item.sourceID))
         }
+        // shortcut: labelContext rescans the project's references for each label; build the map in one pass if refreshes of huge projects get slow.
+        var labelDetails: [String: String] = [:]
+        for name in Set(labels.map(\.name)) {
+            if let context = index.labelContext(key: name)?.context, !context.isEmpty { labelDetails[name] = context }
+        }
         var issues: [BuildIssueRecord] = []
         func add(_ key: String, _ argument: String, sourceID: String, utf8Offset: Int?) {
             let place = utf8Offset.map { position(sourceID, $0) }
@@ -2877,13 +2885,14 @@ final class WorkspaceModel: ObservableObject {
             bibitems: bibitems,
             outline: outline,
             labels: labels,
+            labelDetails: labelDetails,
             issues: issues
         )
     }
 
     private func applyLanguageIndex(_ indexed: IndexedStructure?) {
         indexedAsProject = indexed?.isProject ?? false
-        languageIndex = indexed.map { ($0.index, $0.root) }
+        languageIndex = indexed.map { ($0.index, $0.root, $0.labelDetails) }
         indexedBibitems = indexed?.bibitems ?? []
         guard let indexed else {
             if !outlineItems.isEmpty { outlineItems = [] }

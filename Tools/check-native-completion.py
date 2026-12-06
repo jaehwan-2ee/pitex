@@ -228,7 +228,7 @@ struct StepDelay: ExpressibleByFloatLiteral {
             let result = innerSource?(text, caret)
             lastQueryText = text
             lastQueryCaret = caret
-            lastCandidates = result?.candidates
+            lastCandidates = result?.candidates.map(\.text)
             return result
         }
         // Record every popup engagement on the shared NSTextView class.
@@ -307,8 +307,8 @@ struct StepDelay: ExpressibleByFloatLiteral {
         // than racing the refresh cycle.
         let probeRef = "\\ref{se", probeCite = "\\cite{kn"
         require(await until {
-            innerSource?(probeRef, probeRef.utf16.count)?.candidates.contains("sec:intro") == true
-                && innerSource?(probeCite, probeCite.utf16.count)?.candidates.contains("knuth84") == true
+            innerSource?(probeRef, probeRef.utf16.count)?.candidates.contains { $0.text == "sec:intro" } == true
+                && innerSource?(probeCite, probeCite.utf16.count)?.candidates.contains { $0.text == "knuth84" } == true
         }, "provider must load project labels and .bib keys")
         stage("provider ready; checking window and caret readiness")
 
