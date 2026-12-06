@@ -1,3 +1,5 @@
+import Foundation
+
 /// The build log shown in the console keeps its first 4 MiB; a runaway
 /// `\message` loop must not grow one string (and its layout) without bound.
 /// Same rule as the Rust `append_build_log`.
@@ -14,7 +16,13 @@ public enum BuildLogCap {
     /// The chunk `log` adds after `shown`, or nil when `log` is another log
     /// (a new build, a filter) and must replace what a view shows.
     public static func appended(to shown: String, in log: String) -> String? {
-        guard log.utf8.count >= shown.utf8.count, log.utf8.starts(with: shown.utf8) else { return nil }
+        // memcmp: the generic prefix scan costs milliseconds on a 4 MiB log.
+        let grown = log.utf8.withContiguousStorageIfAvailable { new in
+            shown.utf8.withContiguousStorageIfAvailable { old in
+                new.count >= old.count && (old.isEmpty || memcmp(new.baseAddress!, old.baseAddress!, old.count) == 0)
+            }
+        } ?? nil
+        guard grown ?? (log.utf8.count >= shown.utf8.count && log.utf8.starts(with: shown.utf8)) else { return nil }
         return String(decoding: log.utf8.dropFirst(shown.utf8.count), as: UTF8.self)
     }
 

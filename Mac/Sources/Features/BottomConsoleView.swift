@@ -325,9 +325,11 @@ private struct BuildLogTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
-        guard let textView = scrollView.documentView as? NSTextView, let storage = textView.textStorage else { return }
+        // SwiftUI calls this for any change of the workspace; the same string compares at once.
+        guard log != context.coordinator.shown,
+              let textView = scrollView.documentView as? NSTextView, let storage = textView.textStorage
+        else { return }
         if let chunk = BuildLogCap.appended(to: context.coordinator.shown, in: log) {
-            guard !chunk.isEmpty else { return }
             storage.append(NSAttributedString(string: chunk, attributes: [
                 .font: textView.font ?? .monospacedSystemFont(ofSize: 10, weight: .regular),
                 .foregroundColor: NSColor.labelColor,
