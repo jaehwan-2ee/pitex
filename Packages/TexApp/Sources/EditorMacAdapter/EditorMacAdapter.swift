@@ -215,17 +215,19 @@ private final class SessionTextView: NSTextView {
     override func insertTab(_ sender: Any?) {
         let text = string as NSString
         guard !hasMarkedText() else { return super.insertTab(sender) }
-        guard text.rangeOfCharacter(from: .newlines, options: [], range: selectedRange()).location != NSNotFound else {
-            return insertText(EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret(), tabWidth: tabWidth,
-                                                      insertsSpaces: insertsSpaces),
-                              replacementRange: selectedRange())
+        guard text.rangeOfCharacter(from: .newlines, options: [], range: selectedRange()).location == NSNotFound else {
+            return shiftSelectedLines(outdent: false)
         }
-        shiftSelectedLines(outdent: false)
+        // Several carets keep AppKit's per-range insert.
+        guard selectedRanges.count == 1 else { return super.insertTab(sender) }
+        insertText(EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret(), tabWidth: tabWidth,
+                                           insertsSpaces: insertsSpaces),
+                   replacementRange: selectedRange())
     }
 
     /// Return keeps the line's indentation.
     override func insertNewline(_ sender: Any?) {
-        guard !hasMarkedText() else { return super.insertNewline(sender) }
+        guard !hasMarkedText(), selectedRanges.count == 1 else { return super.insertNewline(sender) }
         insertText(EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret()), replacementRange: selectedRange())
     }
 
