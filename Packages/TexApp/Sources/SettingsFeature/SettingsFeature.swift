@@ -18,12 +18,16 @@ public struct EditorPreferences: Codable, Equatable, Sendable {
     public let tabWidth: UInt8
     public let wrapsLines: Bool
     public let completesDelimiters: Bool
+    /// Tab and auto-indent insert spaces (to the next tab stop) instead of
+    /// a tab character. Mirrors Rust `inserts_spaces`.
+    public let insertsSpaces: Bool
 
     public init(
         fontSize: UInt8 = 14,
         tabWidth: UInt8 = 4,
         wrapsLines: Bool = true,
-        completesDelimiters: Bool = true
+        completesDelimiters: Bool = true,
+        insertsSpaces: Bool = true
     ) throws {
         guard (8...72).contains(fontSize) else {
             throw SettingsValidationError.editorFontSizeOutOfRange
@@ -35,6 +39,7 @@ public struct EditorPreferences: Codable, Equatable, Sendable {
         self.tabWidth = tabWidth
         self.wrapsLines = wrapsLines
         self.completesDelimiters = completesDelimiters
+        self.insertsSpaces = insertsSpaces
     }
 
     public static var safeDefaults: Self { try! Self() }
@@ -47,7 +52,8 @@ public struct EditorPreferences: Codable, Equatable, Sendable {
             fontSize: min(max(try c.decode(UInt8.self, forKey: .fontSize), 8), 72),
             tabWidth: min(max(try c.decode(UInt8.self, forKey: .tabWidth), 1), 16),
             wrapsLines: try c.decode(Bool.self, forKey: .wrapsLines),
-            completesDelimiters: try c.decode(Bool.self, forKey: .completesDelimiters)
+            completesDelimiters: try c.decode(Bool.self, forKey: .completesDelimiters),
+            insertsSpaces: try c.decodeIfPresent(Bool.self, forKey: .insertsSpaces) ?? true
         )
     }
 
@@ -55,13 +61,15 @@ public struct EditorPreferences: Codable, Equatable, Sendable {
         fontSize: UInt8? = nil,
         tabWidth: UInt8? = nil,
         wrapsLines: Bool? = nil,
-        completesDelimiters: Bool? = nil
+        completesDelimiters: Bool? = nil,
+        insertsSpaces: Bool? = nil
     ) throws -> Self {
         try Self(
             fontSize: fontSize ?? self.fontSize,
             tabWidth: tabWidth ?? self.tabWidth,
             wrapsLines: wrapsLines ?? self.wrapsLines,
-            completesDelimiters: completesDelimiters ?? self.completesDelimiters
+            completesDelimiters: completesDelimiters ?? self.completesDelimiters,
+            insertsSpaces: insertsSpaces ?? self.insertsSpaces
         )
     }
 }

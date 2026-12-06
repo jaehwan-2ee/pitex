@@ -9,6 +9,8 @@ import AppKit
 private final class SessionTextView: NSTextView {
     var findController: EditorFindController?
     var tabWidth = 4
+    /// Tab, indent and auto-indent use spaces; see `EditorText.tabInsertion`.
+    var insertsSpaces = true
     /// Applied when the find bar is created, which is lazy on the first find.
     private var findHighlightPalette: (@MainActor () -> (NSColor, NSColor))?
 
@@ -265,12 +267,33 @@ private final class SessionTextView: NSTextView {
     }
 
     /// Tab indents every line of a multi-line selection; otherwise it types a tab.
+    /// With `insertsSpaces` that is spaces to the next tab stop.
     override func insertTab(_ sender: Any?) {
         let text = string as NSString
-        guard !hasMarkedText(),
-              text.rangeOfCharacter(from: .newlines, options: [], range: selectedRange()).location != NSNotFound
-        else { return super.insertTab(sender) }
-        shiftSelectedLines(outdent: false)
+        guard !hasMarkedText() else { return super.insertTab(sender) }
+        guard text.rangeOfCharacter(from: .newlines, options: [], range: selectedRange()).location == NSNotFound else {
+            return shiftSelectedLines(outdent: false)
+        }
+        // Several carets keep AppKit's per-range insert.
+        guard selectedRanges.count == 1 else { return super.insertTab(sender) }
+        insertText(EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret(), tabWidth: tabWidth,
+                                           insertsSpaces: insertsSpaces),
+                   replacementRange: selectedRange())
+    }
+
+    /// Return keeps the line's indentation.
+    override func insertNewline(_ sender: Any?) {
+        guard !hasMarkedText(), selectedRanges.count == 1 else { return super.insertNewline(sender) }
+        insertText(EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret()), replacementRange: selectedRange())
+    }
+
+    /// The caret line's text before the selection start.
+    private func lineBeforeCaret() -> String {
+        let text = string as NSString
+        let location = min(selectedRange().location, text.length)
+        var lineStart = 0
+        text.getLineStart(&lineStart, end: nil, contentsEnd: nil, for: NSRange(location: location, length: 0))
+        return text.substring(with: NSRange(location: lineStart, length: location - lineStart))
     }
 
     /// Shift+Tab outdents the selected lines (or the caret's line) instead of moving focus.
@@ -280,7 +303,8 @@ private final class SessionTextView: NSTextView {
     }
 
     private func shiftSelectedLines(outdent: Bool) {
-        let edit = EditorText.lineIndentEdit(text: string, selection: selectedRange(), outdent: outdent, tabWidth: tabWidth)
+        let edit = EditorText.lineIndentEdit(text: string, selection: selectedRange(), outdent: outdent, tabWidth: tabWidth,
+                                             insertsSpaces: insertsSpaces)
         if edit.replacement != (string as NSString).substring(with: edit.range) {
             guard shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
             replaceCharacters(in: edit.range, with: edit.replacement)
@@ -549,6 +573,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Tab stops every `tabWidth` spaces of `font`, outdent by `tabWidth`
     /// spaces, and soft wrap at the view width or none with a horizontal
     /// scroller. Call after anything that resets `typingAttributes`.
+    /// Tab and auto-indent insert spaces instead of a tab character.
+    public func setInsertsSpaces(_ enabled: Bool) {
+        sessionTextView.insertsSpaces = enabled
+    }
+
     public func applyEditorLayout(tabWidth: Int, wrapsLines: Bool, font: NSFont) {
         let style = NSMutableParagraphStyle()
         style.tabStops = []
@@ -1295,8 +1324,19 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     }
 
     /// Tab / Shift+Tab on the lines touched by `selection`; see `EditorText.lineIndentEdit`.
-    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4) -> LineIndentEdit {
-        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent, tabWidth: tabWidth)
+    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4,
+                                                 insertsSpaces: Bool = false) -> LineIndentEdit {
+        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent, tabWidth: tabWidth,
+                                  insertsSpaces: insertsSpaces)
+    }
+
+    /// Tab and Return insertions; see `EditorText.tabInsertion` and `newlineInsertion`.
+    public nonisolated static func tabInsertion(lineBeforeCaret: String, tabWidth: Int, insertsSpaces: Bool) -> String {
+        EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret, tabWidth: tabWidth, insertsSpaces: insertsSpaces)
+    }
+
+    public nonisolated static func newlineInsertion(lineBeforeCaret: String) -> String {
+        EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret)
     }
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
@@ -1328,8 +1368,19 @@ public final class EditorMacAdapter {
     }
 
     /// Tab / Shift+Tab on the lines touched by `selection`; see `EditorText.lineIndentEdit`.
-    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4) -> LineIndentEdit {
-        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent, tabWidth: tabWidth)
+    public nonisolated static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4,
+                                                 insertsSpaces: Bool = false) -> LineIndentEdit {
+        EditorText.lineIndentEdit(text: text, selection: selection, outdent: outdent, tabWidth: tabWidth,
+                                  insertsSpaces: insertsSpaces)
+    }
+
+    /// Tab and Return insertions; see `EditorText.tabInsertion` and `newlineInsertion`.
+    public nonisolated static func tabInsertion(lineBeforeCaret: String, tabWidth: Int, insertsSpaces: Bool) -> String {
+        EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret, tabWidth: tabWidth, insertsSpaces: insertsSpaces)
+    }
+
+    public nonisolated static func newlineInsertion(lineBeforeCaret: String) -> String {
+        EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret)
     }
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {

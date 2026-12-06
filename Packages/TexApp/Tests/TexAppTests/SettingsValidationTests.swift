@@ -14,6 +14,17 @@ final class SettingsValidationTests: XCTestCase {
         XCTAssertEqual(high, try EditorPreferences(fontSize: 72, tabWidth: 16, completesDelimiters: false))
     }
 
+    /// Settings stored before `insertsSpaces` existed load with spaces, the
+    /// Linux behaviour both platforms now share.
+    func testInsertsSpacesDefaultsOnAndRoundTrips() throws {
+        let old = try decode(EditorPreferences.self,
+                             #"{"fontSize":14,"tabWidth":4,"wrapsLines":true,"completesDelimiters":true}"#)
+        XCTAssertTrue(old.insertsSpaces)
+        let tabs = try EditorPreferences().with(insertsSpaces: false)
+        XCTAssertEqual(try JSONDecoder().decode(EditorPreferences.self, from: JSONEncoder().encode(tabs)), tabs)
+        XCTAssertFalse(tabs.insertsSpaces)
+    }
+
     func testDecodingIgnoresStoredPassesAndDisablesAnInvalidCustomShell() throws {
         let empty = try decode(BuildPreferences.self, """
             {"engine":"xeLaTeX","maximumPasses":0,"stopsAfterFirstError":true,

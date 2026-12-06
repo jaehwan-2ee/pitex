@@ -452,6 +452,7 @@ struct WorkspaceView: View {
                 minimapVisible: settingsStore.minimap,
                 foldingEnabled: settingsStore.codeFolding,
                 tabWidth: Int(settingsStore.settings.editor.tabWidth),
+                insertsSpaces: settingsStore.settings.editor.insertsSpaces,
                 wrapsLines: settingsStore.settings.editor.wrapsLines,
                 spellCheckEnabled: settingsStore.spellCheck,
                 completesDelimiters: settingsStore.settings.editor.completesDelimiters,

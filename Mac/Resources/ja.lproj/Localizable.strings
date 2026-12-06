@@ -466,6 +466,7 @@
 "settings.editor.restore" = "起動時に前回のプロジェクトを開く";
 "settings.editor.tab_width" = "タブ幅: %u";
 "settings.editor.wrap" = "行を折り返す";
+"settings.editor.insert_spaces" = "Tab でスペースを挿入";
 "settings.synctex.inverse_highlight" = "Inverse Sync: エディタのソース位置を強調表示";
 "settings.synctex.forward_highlight" = "Forward Sync: PDF の移動先を強調表示";
 "settings.synctex.highlight_note" = "移動先を黄色で一時的に表示します。強調表示をオフにしても位置への移動は動作します。";

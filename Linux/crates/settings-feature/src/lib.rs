@@ -33,6 +33,13 @@ pub struct EditorPreferences {
     pub tab_width: u8,
     pub wraps_lines: bool,
     pub completes_delimiters: bool,
+    /// Tab and auto-indent insert spaces instead of a tab character; absent
+    /// in settings written before it existed. Mirrors Swift `insertsSpaces`.
+    #[serde(default = "inserts_spaces_default")]
+    pub inserts_spaces: bool,
+}
+fn inserts_spaces_default() -> bool {
+    true
 }
 impl EditorPreferences {
     pub fn new(
@@ -47,7 +54,7 @@ impl EditorPreferences {
         if !(1..=16).contains(&tab_width) {
             return Err(SettingsValidationError::EditorTabWidthOutOfRange);
         }
-        Ok(Self { font_size, tab_width, wraps_lines, completes_delimiters })
+        Ok(Self { font_size, tab_width, wraps_lines, completes_delimiters, inserts_spaces: true })
     }
     pub fn safe_defaults() -> Self {
         Self::new(14, 4, true, true).unwrap()
@@ -252,4 +259,22 @@ pub struct SettingsRuntimeStatus {
 pub struct SettingsState {
     pub preferences: PersistedSettings,
     pub runtime: SettingsRuntimeStatus,
+}
+
+#[cfg(test)]
+mod editor_preferences_tests {
+    use super::EditorPreferences;
+
+    /// Settings written before `inserts_spaces` existed load with spaces.
+    #[test]
+    fn inserts_spaces_defaults_on_for_older_settings() {
+        let old: EditorPreferences = serde_json::from_str(
+            r#"{"font_size":14,"tab_width":4,"wraps_lines":true,"completes_delimiters":true}"#,
+        )
+        .unwrap();
+        assert!(old.inserts_spaces);
+        let tabs = EditorPreferences { inserts_spaces: false, ..EditorPreferences::safe_defaults() };
+        let round: EditorPreferences = serde_json::from_str(&serde_json::to_string(&tabs).unwrap()).unwrap();
+        assert_eq!(round, tabs);
+    }
 }
