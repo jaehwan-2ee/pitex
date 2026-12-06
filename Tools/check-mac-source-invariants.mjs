@@ -110,10 +110,11 @@ function snapshotPublishingRule() {
   const app = 'Mac/Sources/AppShell/PitexApp.swift';
   const reason = 'every acknowledged keystroke replaces documentSnapshot; publishing it re-rendered every view observing the workspace (sidebar, console, tabs, menus) per keystroke (PR 110). Views read documentSaveState; only the Markdown preview observes the text, through liveText';
   const src = code(app);
-  if (/@Published\b[^\n]*\bvar\s+documentSnapshot\b/.test(src)) fail('snapshot-not-published', app, 'documentSnapshot is @Published', reason);
-  if (!/@Published\b[^\n]*\bvar\s+documentSaveState\b/.test(src)) fail('snapshot-not-published', app, 'documentSaveState is not @Published', reason);
-  const commands = src.search(/\bstruct\s+WorkspaceCommandContent\b/);
-  if (commands < 0 || /\bdocumentSnapshot\b/.test(src.slice(commands, blockEnd(src, commands)))) fail('snapshot-not-published', app, 'WorkspaceCommandContent is missing or reads documentSnapshot', reason);
+  const published = (name) => new RegExp(`@Published\\s+(?:(?:private|fileprivate|internal|public)(?:\\(set\\))?\\s+)*var\\s+${name}\\b`).test(src);
+  if (published('documentSnapshot')) fail('snapshot-not-published', app, 'documentSnapshot is @Published', reason);
+  if (!published('documentSaveState')) fail('snapshot-not-published', app, 'documentSaveState is not @Published', reason);
+  const commands = [...src.matchAll(/\b(?:struct|extension)\s+WorkspaceCommandContent\b/g)].map((m) => src.slice(m.index, blockEnd(src, m.index)));
+  if (!commands.length || commands.some((body) => /\bdocumentSnapshot\b/.test(body))) fail('snapshot-not-published', app, 'WorkspaceCommandContent is missing or reads documentSnapshot', reason);
   for (const view of ['Mac/Sources/Features/WorkspaceView.swift', 'Mac/Sources/Features/Preview.swift'])
     if (/\bdocumentSnapshot\b/.test(code(view))) fail('snapshot-not-published', view, 'reads documentSnapshot', reason);
   if (!/LiveTextObserver\s*\(\s*live\s*:\s*workspace\.liveText\s*\)/.test(code('Mac/Sources/Features/Preview.swift')))
@@ -125,8 +126,8 @@ function structureRefreshRule() {
   const reason = 'a typing pause refreshes the sidebar; stating every project .tex/.bib, walking the include graph and parsing .bib files cost ~30 ms per pause on main for a 2,000-file project, so the main-actor side only assigns results read by readProjectDisk in Task.detached (PR 162)';
   const src = code(app);
   const bodies = functionBodies(src);
-  // shortcut: follows calls to functions declared in this file only; calls into TexCore types are not traced.
-  const disk = /\bresourceValues\s*\(|\breadExactUTF8\s*\(|\bTeXProjectResolver\s*\(\s*\)|\bparseBibliography\s*\(|\bLanguageFileSnapshot\s*\(|\blineStarts\b|\breadProjectDisk\s*\(/;
+  // shortcut: follows funcs declared in this file only; computed properties and calls into TexCore types are not traced.
+  const disk = /\bresourceValues\s*\(|\breadExactUTF8\s*\(|\bTeXProjectResolver\s*\(\s*\)|\bparseBibliography\s*\(|\bLanguageFileSnapshot\s*\(|lineStarts|\breadProjectDisk\s*\(/;
   for (const root of ['refreshBibliography', 'refreshTodos', 'refreshCompletionKeys', 'cachedProjectLabels', 'applyLanguageIndex']) {
     if (!bodies.has(root)) { fail('structure-disk-off-main', app, `func ${root} not found`, reason); continue; }
     const reached = new Set([root]);
@@ -142,6 +143,9 @@ function structureRefreshRule() {
   const detached = refresh?.search(/Task\.detached\b[^{]*\{/) ?? -1;
   const inside = detached < 0 ? '' : refresh.slice(detached, blockEnd(refresh, detached));
   if (!/\breadProjectDisk\s*\(/.test(inside)) fail('structure-disk-off-main', app, 'refreshStructure does not call readProjectDisk inside Task.detached', reason);
+  const read = functionBody(src, 'readProjectDisk') ?? '';
+  for (const call of ['TeXProjectResolver()', 'parseBibliography(', 'modificationTime(', 'scanTodos(', 'scanProjectLabels(', 'buildIndexedStructure('])
+    if (!read.includes(call)) fail('structure-disk-off-main', app, `readProjectDisk no longer calls ${call}; move that disk work back off the main actor`, reason);
   if (!/\bresolverDiskCache\s*=/.test(functionBody(src, 'open') ?? '')) fail('structure-disk-off-main', app, 'open() does not keep resolverDiskCache from the detached scan', reason);
 }
 
@@ -155,8 +159,9 @@ function staleStructureReadRule() {
     fail('stale-structure-read', app, 'after the detached read, refreshStructure does not compare automaticBuildTarget == buildMain and projectFiles == files', reason);
   const bibliography = functionBody(src, 'refreshBibliography') ?? '';
   const guard = bibliography.search(/\bif\s+resolverInputsCurrent\s*\{/);
-  const assign = bibliography.search(/\bdocumentProject\s*=\s*disk\.project\b/);
-  if (guard < 0 || assign < 0 || assign > blockEnd(bibliography, guard))
+  const guardEnd = guard < 0 ? -1 : blockEnd(bibliography, guard);
+  const assigns = [...bibliography.matchAll(/\bdocumentProject\s*=\s*disk\.project\b/g)].map((m) => m.index);
+  if (guard < 0 || !assigns.length || assigns.some((at) => at < guard || at > guardEnd))
     fail('stale-structure-read', app, 'refreshBibliography assigns documentProject = disk.project outside `if resolverInputsCurrent { }`', reason);
 }
 
@@ -168,6 +173,7 @@ function symbolInsertRule() {
   if (!/showingSymbols\s*=\s*false/.test(pick) || !/if\s*!\s*workspace\.insertAtCaret\s*\(\s*symbol\.command\s*\)\s*\{/.test(pick))
     fail('symbol-inserts-at-caret', view, 'insertSymbol does not close the palette and fall back to the clipboard only when insertAtCaret fails', reason);
   if (!/SymbolsPaletteView\s*\(\s*onPick\s*:\s*insertSymbol\s*\)/.test(code(view))) fail('symbol-inserts-at-caret', view, 'SymbolsPaletteView is not wired to insertSymbol', reason);
+  if (/\bcopySymbol\b/.test(code(view))) fail('symbol-inserts-at-caret', view, 'a copySymbol path is back; a click must insert at the caret', reason);
   const insert = functionBody(code(app), 'insertAtCaret') ?? '';
   for (const [what, re] of [
     ['gitDiff == nil', /gitDiff\s*==\s*nil/], ['!isClosing', /!\s*isClosing\b/], ['activeDocumentURL != nil', /activeDocumentURL\s*!=\s*nil/],
