@@ -189,7 +189,7 @@ struct Preview: View {
                         highlightSync: settings.forwardSyncHighlight,
                         linkHistory: linkHistory,
                         controls: viewControls,
-                        layout: settings.settings.pdf.pageLayout,
+                        displayMode: Self.displayMode(for: settings.settings.pdf.pageLayout),
                         inverted: settings.invertPDF,
                         onInverseSync: { page, point in
                             Task { await workspace.syncInverse(page: page, point: point) }
@@ -222,6 +222,16 @@ struct Preview: View {
         }
         .frame(maxHeight: .infinity)
         .accessibilityIdentifier("pitex.preview")
+    }
+
+    /// `PDFPreferences.pageLayout` in PDFKit terms. Here, not in the PDF view:
+    /// the SyncTeX check compiles that view without SettingsFeature.
+    private static func displayMode(for layout: PDFPageLayout) -> PDFDisplayMode {
+        switch layout {
+        case .singlePage: .singlePage
+        case .continuous: .singlePageContinuous
+        case .twoUp: .twoUpContinuous
+        }
     }
 
     /// Page number, zoom level, Fit Width and Dark PDF. Below the PDF, so the
@@ -628,18 +638,9 @@ private struct PDFDocumentView: NSViewRepresentable {
     var highlightSync = false
     let linkHistory: PDFLinkHistory
     let controls: PDFViewControls
-    var layout: PDFPageLayout = .continuous
+    var displayMode: PDFDisplayMode = .singlePageContinuous
     var inverted = false
     var onInverseSync: (Int, SyncTeXCore.PDFPoint) -> Void = { _, _ in }
-
-    /// `PDFPreferences.pageLayout` in PDFKit terms.
-    static func displayMode(for layout: PDFPageLayout) -> PDFDisplayMode {
-        switch layout {
-        case .singlePage: .singlePage
-        case .continuous: .singlePageContinuous
-        case .twoUp: .twoUpContinuous
-        }
-    }
 
     /// Dark PDF: inverts luma and keeps chroma (YIQ), so white paper turns
     /// black, black text white, and figures keep their hue — the same matrix
@@ -662,9 +663,9 @@ private struct PDFDocumentView: NSViewRepresentable {
     }()
 
     private func applyAppearance(to view: PDFView, _ coordinator: Coordinator) {
-        if coordinator.appliedLayout != layout {
-            coordinator.appliedLayout = layout
-            view.displayMode = Self.displayMode(for: layout)
+        if coordinator.appliedDisplayMode != displayMode {
+            coordinator.appliedDisplayMode = displayMode
+            view.displayMode = displayMode
             view.displaysAsBook = false
         }
         if coordinator.appliedInverted != inverted {
@@ -826,7 +827,7 @@ private struct PDFDocumentView: NSViewRepresentable {
         /// position) from a target or workspace switch (reset).
         var renderedTarget = ""
         /// Layout and Dark PDF last applied to the view (nil: not yet).
-        var appliedLayout: PDFPageLayout?
+        var appliedDisplayMode: PDFDisplayMode?
         var appliedInverted: Bool?
         var syncMonitor: Any?
         weak var linkHistory: PDFLinkHistory?
