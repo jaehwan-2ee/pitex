@@ -132,10 +132,16 @@ final class SettingsStore: ObservableObject {
 
     /// NSSpellChecker's language is app-wide, so it follows the setting here
     /// rather than per text view.
+    /// The language last given to the app-wide checker, shared by Settings
+    /// and every editor so none of them holds a stale copy.
+    private static var appliedSpellCheckLanguage: String?
+
     static func applySpellCheckLanguage(_ language: String) {
+        guard language != appliedSpellCheckLanguage else { return }
+        appliedSpellCheckLanguage = language
         let checker = NSSpellChecker.shared
-        checker.automaticallyIdentifiesLanguages = language.isEmpty
-        if !language.isEmpty { _ = checker.setLanguage(language) }
+        // A tag with no installed dictionary falls back to automatic detection.
+        checker.automaticallyIdentifiesLanguages = language.isEmpty || !checker.setLanguage(language)
     }
     @Published var inverseSyncHighlight: Bool {
         didSet { UserDefaults.standard.set(inverseSyncHighlight, forKey: "pitex.pref.synctex.inverseHighlight") }

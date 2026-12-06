@@ -27,6 +27,7 @@
 "build.log" = "Журнал сборки";
 "build.log_empty" = "Вывод сборки пока отсутствует.";
 "build.log_filter" = "Фильтр журнала";
+"build.shell_escape_needs_approval" = "Документ запрашивает --shell-escape (% !TEX options). Сборка идёт без этого параметра, пока вы не разрешите запуск пользовательских команд в Настройки → Компиляция TeX.";
 "build.target" = "Цель сборки";
 
 "preview.title" = "Просмотр PDF";

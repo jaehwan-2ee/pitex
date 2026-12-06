@@ -27,6 +27,7 @@
 "build.log" = "Registro de compilación";
 "build.log_empty" = "Aún no hay salida de compilación.";
 "build.log_filter" = "Filtrar registro";
+"build.shell_escape_needs_approval" = "Este documento pide --shell-escape (% !TEX options). Se compila sin esa opción hasta que apruebe ejecutar comandos personalizados en Ajustes → Compilación TeX.";
 "build.target" = "Objetivo de compilación";
 
 "preview.title" = "Vista previa de PDF";

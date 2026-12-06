@@ -17,9 +17,96 @@ public struct EngineOptions: Hashable, Codable, Sendable {
     /// Stop on first error: `-halt-on-error` instead of running on in
     /// nonstop mode.
     public var haltOnError: Bool
+    /// `% !TEX options = --shell-escape`, once the user approved shell
+    /// commands: `-shell-escape` for minted, svg and externalized TikZ.
+    public var shellEscape: Bool
+    /// `% !BIB program`: the BibTeX latexmk runs (`bibtex8`, `upbibtex`…).
+    /// Only names from `TeXMagicComments.bibPrograms` reach the plan.
+    public var bibProgram: String?
 
-    public init(haltOnError: Bool = false) {
+    public init(haltOnError: Bool = false, shellEscape: Bool = false, bibProgram: String? = nil) {
         self.haltOnError = haltOnError
+        self.shellEscape = shellEscape
+        // latexmk already picks biber from the document's .bcf.
+        self.bibProgram = bibProgram.flatMap { TeXMagicComments.bibPrograms.contains($0) && $0 != "biber" ? $0 : nil }
+    }
+}
+
+/// TeXShop-style magic comments on their own line of the main document:
+/// `% !TEX program = xelatex` (also `TS-program`), `% !BIB program =
+/// upbibtex`, `% !TEX spellcheck = en_GB` and `% !TEX options =
+/// --shell-escape`. Keys ignore case. Values outside the known sets are
+/// dropped, so a cloned repository cannot name an arbitrary program.
+/// Ported to `TeXMagicComments` in `Linux/crates/build-core/src/lib.rs`.
+public struct TeXMagicComments: Equatable, Sendable {
+    public static let bibPrograms: Set<String> = ["bibtex", "bibtex8", "bibtexu", "pbibtex", "upbibtex", "biber"]
+
+    /// The engine latexmk runs for presets and the engine setting.
+    public var engine: BuildToolStage?
+    public var bibProgram: String?
+    /// A spelling dictionary tag such as `en_GB`.
+    public var spellcheck: String?
+    public var shellEscape = false
+
+    public init(engine: BuildToolStage? = nil, bibProgram: String? = nil, spellcheck: String? = nil, shellEscape: Bool = false) {
+        self.engine = engine
+        self.bibProgram = bibProgram
+        self.spellcheck = spellcheck
+        self.shellEscape = shellEscape
+    }
+
+    // Only a newline ends a line, as in the Rust port's `lines()`.
+    private static let line = try! NSRegularExpression(
+        pattern: #"(?im)^[ \t]*%[ \t]*![ \t]*(tex[ \t]+ts-program|tex[ \t]+program|bib[ \t]+program|tex[ \t]+spellcheck|tex[ \t]+options)[ \t]*=[ \t]*(.*?)[ \t\r]*$"#,
+        options: .useUnixLineSeparators
+    )
+
+    /// Magic comments in the first 20 lines, where the editor looks for
+    /// `% !TEX spellcheck` on every update without reading a whole book.
+    public static func parseHeader(_ text: String) -> TeXMagicComments {
+        // Counted in UTF-8: a CRLF is one Character and would never equal "\n".
+        var end = text.utf8.endIndex
+        var lines = 0
+        for index in text.utf8.indices where text.utf8[index] == 0x0A {
+            lines += 1
+            if lines == 20 { end = index; break }
+        }
+        return parse(String(text[..<end]))
+    }
+
+    /// The first value of each key wins, like `% !TEX root`.
+    public static func parse(_ text: String) -> TeXMagicComments {
+        var result = TeXMagicComments()
+        var seen: Set<String> = []
+        let source = text as NSString
+        for match in line.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let key = source.substring(with: match.range(at: 1)).lowercased()
+                .replacingOccurrences(of: "\t", with: " ").split(separator: " ").joined(separator: " ")
+            let value = source.substring(with: match.range(at: 2))
+            let name = key == "tex ts-program" ? "tex program" : key
+            guard seen.insert(name).inserted else { continue }
+            switch name {
+            case "tex program":
+                switch value.lowercased() {
+                case "pdflatex", "latexmk": result.engine = .latexmk
+                case "xelatex": result.engine = .latexmkXeLaTeX
+                case "lualatex": result.engine = .latexmkLuaLaTeX
+                default: break
+                }
+            case "bib program":
+                let program = value.lowercased()
+                if bibPrograms.contains(program) { result.bibProgram = program }
+            case "tex spellcheck":
+                if !value.isEmpty, value.count <= 32,
+                   value.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" }) {
+                    result.spellcheck = value
+                }
+            default:
+                result.shellEscape = value.split(whereSeparator: \.isWhitespace)
+                    .contains { $0 == "-shell-escape" || $0 == "--shell-escape" }
+            }
+        }
+        return result
     }
 }
 
@@ -626,22 +713,26 @@ public actor BuildOrchestrator {
     }
 
     private func commandPlan(for tool: BuildToolStage, options: EngineOptions, target: BuildTarget) throws -> DirectCommandPlan {
-        let halt = options.haltOnError ? ["-halt-on-error"] : []
+        let engineFlags = (options.haltOnError ? ["-halt-on-error"] : []) + (options.shellEscape ? ["-shell-escape"] : [])
         switch tool {
         case .xelatex:
-            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + halt + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
         case .pdflatex:
-            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + halt + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
         case .lualatex:
-            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + halt + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
         case .latexmk, .latexmkXeLaTeX, .latexmkLuaLaTeX:
             let engine = tool == .latexmkXeLaTeX ? "-pdfxe" : (tool == .latexmkLuaLaTeX ? "-pdflua" : "-pdf")
-            // latexmk passes -latexoption to every *latex run.
-            let latexHalt = options.haltOnError ? ["-latexoption=-halt-on-error"] : []
+            // latexmk passes -latexoption to every *latex run and reads
+            // $bibtex from -e; all stay argv words, never shell text.
+            let latexFlags = engineFlags.map { "-latexoption=\($0)" }
+                // Checked again here: a decoded EngineOptions skips init's check, and
+                // latexmk evaluates this as Perl.
+                + (options.bibProgram.flatMap { TeXMagicComments.bibPrograms.contains($0) && $0 != "biber" ? ["-e", "$bibtex=q/\($0) %O %S/"] : nil } ?? [])
             // latexmk owns bibliography/index dependencies and reruns. -cd
             // keeps relative inputs and output files beside the main source,
             // even when the workspace contains a nested manuscript directory.
-            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexHalt + outdirArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [target.sourcePath])
         case .bibtex:
             return try DirectCommandPlan(executable: "bibtex", arguments: [jobName(for: target)])
         case .makeindex:

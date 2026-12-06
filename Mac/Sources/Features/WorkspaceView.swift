@@ -456,6 +456,8 @@ struct WorkspaceView: View {
                 wrapsLines: settingsStore.settings.editor.wrapsLines,
                 spellCheckEnabled: settingsStore.spellCheck,
                 completesDelimiters: settingsStore.settings.editor.completesDelimiters,
+                spellCheckLanguage: settingsStore.spellCheckLanguage,
+                applySpellCheckLanguage: SettingsStore.applySpellCheckLanguage,
                 completion: workspace.completion,
                 onSyncRequest: { line, column in
                     Task { await workspace.syncForward(line: line, column: column) }
