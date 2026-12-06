@@ -1035,7 +1035,7 @@ struct GitIntegrationView: View {
                 .disabled(
                     workspace.gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || workspace.gitBusy
-                        || (status.staged.isEmpty && status.unstaged.isEmpty)
+                        || !status.hasCommittableChanges
                 )
                 .accessibilityIdentifier("pitex.git.commit")
 
