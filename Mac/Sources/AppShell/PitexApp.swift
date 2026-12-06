@@ -1079,6 +1079,11 @@ final class WorkspaceModel: ObservableObject {
         textView.didChangeText()
     }
 
+    /// View → Fold All / Unfold All; a no-op while code folding is off.
+    func setAllFolded(_ folded: Bool) {
+        (environment?.editor.textView.layoutManager?.delegate as? FoldEngine)?.setAllFolded(folded)
+    }
+
     func open(_ selectedURL: URL) async {
         guard let generation = await close(), documentLoadGeneration == generation else { return }
         phase = .loading(selectedURL)
@@ -4916,6 +4921,13 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.find_in_project") { workspace.showProjectSearch() }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
                 .disabled(!workspace.hasProject)
+            Divider()
+            Button("command.fold_all") { workspace.setAllFolded(true) }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option, .shift])
+                .disabled(workspace.environment == nil)
+            Button("command.unfold_all") { workspace.setAllFolded(false) }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option, .shift])
+                .disabled(workspace.environment == nil)
         }
         CommandGroup(replacing: .appSettings) {
             Button("command.settings") { WorkspaceWindows.presentSettings(from: workspace) }

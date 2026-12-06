@@ -276,6 +276,8 @@
 "command.toggle_bottom" = "Переключить нижнюю панель";
 "command.toggle_sidebar" = "Переключить левую панель";
 "command.find_in_project" = "Найти в проекте…";
+"command.fold_all" = "Свернуть все";
+"command.unfold_all" = "Развернуть все";
 
 "editor.show_sidebar" = "Показать боковую панель";
 "editor.hide_sidebar" = "Скрыть боковую панель";

@@ -205,17 +205,41 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         return lineStarts[line]
     }
 
-    func toggle(atLine line: Int) {
-        // A click inside the recompute debounce: the signature read below
-        // needs regions and line starts that match the current text.
+    /// A fold command inside the recompute debounce: signature reads need
+    /// regions and line starts that match the current text.
+    private func recomputeIfStale() {
         if let storage = textView?.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
             recompute()
         }
+    }
+
+    func toggle(atLine line: Int) {
+        recomputeIfStale()
         guard let index = regionIndex(atLine: line) else { return }
         regions[index].folded.toggle()
         if regions[index].folded { regions[index].signature = signature(of: regions[index]) }
         applyFolds()
         onChange?()
+    }
+
+    /// Fold All / Unfold All, nested regions included. A caret that folding
+    /// hides moves to the nearest visible line above it, which is always a
+    /// folded header, so typing never lands in collapsed text.
+    func setAllFolded(_ folded: Bool) {
+        guard isEnabled, let textView else { return }
+        recomputeIfStale()
+        for index in regions.indices {
+            regions[index].folded = folded
+            if folded { regions[index].signature = signature(of: regions[index]) }
+        }
+        applyFolds()
+        onChange?()
+        let caret = textView.selectedRange().location
+        var line = lineStarts.partitioningIndex { $0 > caret } - 1
+        guard hiddenLines.contains(line) else { return }
+        while line > 0 && hiddenLines.contains(line) { line -= 1 }
+        textView.setSelectedRange(NSRange(location: lineStarts[line], length: 0))
+        textView.scrollRangeToVisible(textView.selectedRange())
     }
 
     /// Unfolds any folded region whose header line is `line` (chip click).
@@ -553,7 +577,8 @@ final class FoldChipOverlayView: NSView {
             : 0
         let maxVisibleChar = NSMaxRange(visibleChars)
 
-        for region in engine.regions where region.folded {
+        // A folded region inside another folded one has no visible header.
+        for region in engine.regions where region.folded && !engine.isLineHidden(region.headerLine) {
             let headerStart = engine.lineStart(for: region.headerLine)
             guard headerStart >= 0, headerStart < text.length else { continue }
             guard headerStart >= minVisibleChar, headerStart <= maxVisibleChar else { continue }

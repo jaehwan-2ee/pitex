@@ -257,6 +257,8 @@
 "command.toggle_bottom" = "하단 패널 토글";
 "command.toggle_sidebar" = "왼쪽 사이드바 토글";
 "command.find_in_project" = "프로젝트에서 찾기…";
+"command.fold_all" = "모두 접기";
+"command.unfold_all" = "모두 펼치기";
 
 "editor.show_sidebar" = "사이드바 보기";
 "editor.hide_sidebar" = "사이드바 숨기기";

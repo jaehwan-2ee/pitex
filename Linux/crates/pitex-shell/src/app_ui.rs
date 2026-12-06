@@ -10188,6 +10188,8 @@ fn build_chrome(
         Some(&tr(lang, "command.toggle_sidebar")),
         Some("win.sidebar"),
     );
+    view_section.append(Some(&tr(lang, "command.fold_all")), Some("win.foldall"));
+    view_section.append(Some(&tr(lang, "command.unfold_all")), Some("win.unfoldall"));
     primary.append_section(Some(&tr(lang, "command.view")), &view_section);
     let tail_section = gio::Menu::new();
     tail_section.append(
@@ -10299,9 +10301,10 @@ fn build_chrome(
     // ── keyboard shortcuts — the macOS `AppCommands` accelerator surface:
     // ⌘N new, ⌘O open, ⌘P quick open, ⌘⇧P pin, ⌘⇧O go to symbol, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
     // ⌘/ comment, ⌘⇧A send-selection, ⌘B build, ⌘. cancel, ⌘⌃B custom,
-    // ⌘⇧J sync, ⌘T left sidebar, ⌘⌥P inspector, ⌘⇧Y bottom panel. (⌘ maps to
-    // Ctrl; macOS Control+Command pairs map to Ctrl+Alt here.) ⌘L go to line
-    // (Ctrl+G here), F12 definition and F2 rename label are EDITOR_SHORTCUTS.
+    // ⌘⇧J sync, ⌘T left sidebar, ⌘⌥P inspector, ⌘⇧Y bottom panel, ⌘⌥⇧←/→
+    // fold/unfold all. (⌘ maps to Ctrl; macOS Control+Command pairs map to
+    // Ctrl+Alt here.) ⌘L go to line (Ctrl+G here), F12 definition and F2
+    // rename label are EDITOR_SHORTCUTS.
     app.set_accels_for_action("win.newdoc", &["<Control>n"]);
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.quickopen", &["<Control>p"]);
@@ -10330,6 +10333,8 @@ fn build_chrome(
     app.set_accels_for_action("win.sidebar", &["<Control>t"]);
     app.set_accels_for_action("win.inspector", &["<Control><Alt>p"]);
     app.set_accels_for_action("win.bottompanel", &["<Control><Shift>y"]);
+    app.set_accels_for_action("win.foldall", &["<Control><Alt><Shift>Left"]);
+    app.set_accels_for_action("win.unfoldall", &["<Control><Alt><Shift>Right"]);
     app.set_accels_for_action("win.find", &["<Control>f"]);
     app.set_accels_for_action("win.projectfind", &["<Control><Shift>f"]);
     app.set_accels_for_action("win.settings", &["<Control>comma"]);
@@ -10371,6 +10376,17 @@ fn build_chrome(
         comment_action.connect_activate(move |_, _| state.borrow_mut().toggle_comment_action());
     }
     window.add_action(&comment_action);
+    for (name, folded) in [("foldall", true), ("unfoldall", false)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| {
+            let fold = state.borrow().fold.clone();
+            if let Some(fold) = fold {
+                fold.set_all_folded(folded);
+            }
+        });
+        window.add_action(&action);
+    }
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();

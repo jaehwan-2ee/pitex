@@ -257,6 +257,8 @@
 "command.toggle_bottom" = "Toggle Bottom Panel";
 "command.toggle_sidebar" = "Toggle Left Sidebar";
 "command.find_in_project" = "Find in Project…";
+"command.fold_all" = "Fold All";
+"command.unfold_all" = "Unfold All";
 
 "editor.show_sidebar" = "Show Sidebar";
 "editor.hide_sidebar" = "Hide Sidebar";
