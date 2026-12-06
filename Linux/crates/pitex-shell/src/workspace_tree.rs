@@ -2622,6 +2622,31 @@ mod gtk_tests {
         assert!(updated_main.contains("% \\input{chapters/intro}\n"), "{updated_main}");
         assert!(updated_main.contains("\n\\input{chapters/background}\n"), "{updated_main}");
 
+        // 8b. Renaming a file with unsaved edits carries the draft and never saves it (as on the Mac).
+        let set_text = |text: &str| {
+            state.borrow().editor.as_ref().unwrap().buffer().set_text(text);
+            drive("editor text published", Duration::from_secs(5), &|| {
+                state.borrow().model.document_snapshot.as_ref().is_some_and(|s| s.text.to_string() == text)
+            });
+        };
+        state.borrow_mut().activate_document(project.join("chapters/background.tex"));
+        drive("background active", Duration::from_secs(10), &|| {
+            state.borrow().model.active_document_url.as_ref().is_some_and(|u| u.ends_with("chapters/background.tex"))
+        });
+        let draft = "\\section{Intro}\nUnsaved draft.\n";
+        set_text(draft);
+        state.borrow_mut().workspace_rename_entry("chapters/background.tex", "context.tex", false).unwrap();
+        assert_eq!(std::fs::read_to_string(project.join("chapters/context.tex")).unwrap(), "\\section{Intro}\n");
+        {
+            let s = state.borrow();
+            assert!(s.model.active_document_url.as_ref().is_some_and(|u| u.ends_with("chapters/context.tex")));
+            let snapshot = s.model.document_snapshot.as_ref().unwrap();
+            assert_eq!(snapshot.text.to_string(), draft);
+            assert_eq!(snapshot.save_state, document_session_core::DocumentSaveState::Dirty);
+        }
+        set_text("\\section{Intro}\n");
+        state.borrow_mut().workspace_rename_entry("chapters/context.tex", "background.tex", false).unwrap();
+
         // 9. Duplicate + Move to Trash -> lands in XDG Trash, never permanent delete.
         state
             .borrow_mut()
