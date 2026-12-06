@@ -12645,9 +12645,11 @@ mod reference_hover_tests {
     const PAGE_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
                             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
 
-    /// Resting on a key shows its preview after the dwell; moving within
-    /// the key keeps it; leaving it or an edit hides it; graphics show a
-    /// thumbnail captioned with their path; the setting turns it off.
+    /// Resting on a key or its command name shows its preview after the
+    /// dwell; moving within them or pressing a modifier alone keeps it;
+    /// leaving them, another key or an edit hides it; graphics show a
+    /// thumbnail, never enlarged, captioned with their path; it never shows
+    /// with the equation preview; the setting turns it off.
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run)"]
     fn reference_previews_show_after_a_dwell_and_hide_on_edit() {
@@ -12665,7 +12667,8 @@ mod reference_hover_tests {
         let project = root.join("project");
         std::fs::create_dir_all(project.join("figs")).unwrap();
         let source = "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\\label{sec:intro}\n\
-                      See \\ref{sec:intro} and \\cite{knuth}.\n\\includegraphics{figs/plot} \\includegraphics{figs/page}\n\
+                      See \\ref{sec:intro} and \\cite{knuth}.\n\\includegraphics{figs/plot} \\includegraphics{figs/page} \
+                      \\includegraphics{figs/small} \\includegraphics{figs/vector}\n\
                       \\bibliography{refs}\n\\end{document}\n";
         let main = project.join("main.tex");
         std::fs::write(&main, source).unwrap();
@@ -12675,12 +12678,19 @@ mod reference_hover_tests {
         )
         .unwrap();
         std::fs::write(project.join("figs/page.pdf"), PAGE_PDF).unwrap();
+        std::fs::write(
+            project.join("figs/vector.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\"><rect width=\"100\" height=\"50\" fill=\"#5a5\"/></svg>",
+        )
+        .unwrap();
 
         adw::init().unwrap();
-        let pixels = glib::Bytes::from_owned(vec![90u8; 400 * 300 * 3]);
-        gdk::MemoryTexture::new(400, 300, gdk::MemoryFormat::R8g8b8, &pixels, 400 * 3)
-            .save_to_png(project.join("figs/plot.png"))
-            .unwrap();
+        for (name, width, height) in [("plot", 400, 300), ("small", 100, 50)] {
+            let pixels = glib::Bytes::from_owned(vec![90u8; width * height * 3]);
+            gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::R8g8b8, &pixels, width * 3)
+                .save_to_png(project.join(format!("figs/{name}.png")))
+                .unwrap();
+        }
         let app = adw::Application::builder().application_id("app.pitex.ReferenceHover").build();
         app.register(None::<&gio::Cancellable>).unwrap();
         build_window(&app, "reference-hover-test");
@@ -12703,7 +12713,8 @@ mod reference_hover_tests {
             .unwrap();
         let id = String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();
         xdotool(&["windowfocus", "--sync", &id]);
-        state.borrow().editor.as_ref().unwrap().view().grab_focus();
+        let view = state.borrow().editor.as_ref().unwrap().view().clone();
+        view.grab_focus();
         let at = |needle: &str| source[..source.find(needle).unwrap()].chars().count() + 1;
         let rest = |needle: &str, label: &str| {
             let started = std::time::Instant::now();
@@ -12743,27 +12754,6 @@ mod reference_hover_tests {
             assert_eq!(hover.shown(), Some(citation.clone()), "moving onto {place} keeps it");
         }
 
-        // With the real pointer resting on the key, a modifier alone (Ctrl
-        // before a click) keeps it, as on the Mac, where it sends no
-        // key-down; another key hides it.
-        hover.pointer_moved(None);
-        let view = state.borrow().editor.as_ref().unwrap().view().clone();
-        let rect = crate::reference_hover::anchor_rect(&view, at("knuth") - 1, at("knuth") + 4).unwrap();
-        let (dx, dy) = window.surface_transform();
-        let point = view.compute_point(&window, &gtk4::graphene::Point::new(rect.x() as f32 + 3.0, rect.y() as f32 + rect.height() as f32 / 2.0)).unwrap();
-        let (x, y) = ((point.x() as f64 + dx) as i32, (point.y() as f64 + dy) as i32);
-        xdotool(&["mousemove", "--window", &id, &x.to_string(), &y.to_string()]);
-        drive_until("the pointer rests on the key", || hover.shown() == Some(citation.clone()));
-        for key in ["Control_L", "Shift_L", "Alt_L"] {
-            xdotool(&["key", key]);
-            wait(200);
-            assert_eq!(hover.shown(), Some(citation.clone()), "{key} alone keeps it");
-        }
-        xdotool(&["key", "Right"]);
-        drive_until("another key hides it", || hover.shown().is_none());
-        xdotool(&["mousemove", "--window", &id, "1", "1"]);
-        wait(200);
-
         assert_eq!(rest("sec:intro} and", "the label").0, "sec:intro\n\\section{Intro}\nmain.tex:3");
         let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
         buffer.insert(&mut buffer.end_iter(), " ");
@@ -12771,6 +12761,11 @@ mod reference_hover_tests {
 
         assert_eq!(rest("figs/plot", "the png thumbnail"), ("figs/plot.png".to_string(), Some((240, 180))));
         assert_eq!(rest("figs/page", "the pdf thumbnail"), ("figs/page.pdf".to_string(), Some((240, 180))));
+        // Small images keep their size, as QuickLook does; SVG is
+        // thumbnailed when gdk-pixbuf has its loader.
+        assert_eq!(rest("figs/small", "a small png"), ("figs/small.png".to_string(), Some((100, 50))));
+        let svg = gtk4::gdk_pixbuf::Pixbuf::formats().iter().any(|format| format.name().is_some_and(|name| name == "svg"));
+        assert_eq!(rest("figs/vector", "an svg"), ("figs/vector.svg".to_string(), svg.then_some((100, 50))));
 
         // Never together with the equation preview (a stand-in here): its
         // showing hides this one, which waits while it is up, even when a
@@ -12803,6 +12798,26 @@ mod reference_hover_tests {
         hover.pointer_moved(Some(at("knuth")));
         wait(600);
         assert_eq!(hover.shown(), None, "the setting turns previews off");
+
+        // Last, as the real pointer then stays on the text: with it resting
+        // on the key, a modifier alone (Ctrl before a click) keeps the
+        // preview, as on the Mac, where it sends no key-down; another key
+        // hides it.
+        state.borrow_mut().store.set_reference_hover_enabled(true);
+        hover.pointer_moved(None);
+        let rect = crate::reference_hover::anchor_rect(&view, at("knuth") - 1, at("knuth") + 4).unwrap();
+        let (dx, dy) = window.surface_transform();
+        let point = view.compute_point(&window, &gtk4::graphene::Point::new(rect.x() as f32 + 3.0, rect.y() as f32 + rect.height() as f32 / 2.0)).unwrap();
+        let (x, y) = ((point.x() as f64 + dx) as i32, (point.y() as f64 + dy) as i32);
+        xdotool(&["mousemove", "--window", &id, &x.to_string(), &y.to_string()]);
+        drive_until("the pointer rests on the key", || hover.shown() == Some(citation.clone()));
+        for key in ["Control_L", "Shift_L", "Alt_L"] {
+            xdotool(&["key", key]);
+            wait(200);
+            assert_eq!(hover.shown(), Some(citation.clone()), "{key} alone keeps it");
+        }
+        xdotool(&["key", "Right"]);
+        drive_until("another key hides it", || hover.shown().is_none());
 
         state.borrow_mut().shutdown_agent();
         window.close();

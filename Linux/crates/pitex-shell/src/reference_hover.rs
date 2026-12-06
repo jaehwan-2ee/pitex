@@ -275,13 +275,19 @@ impl ReferenceHover {
     }
 }
 
-/// A png/jpg/jpeg, or a PDF's first page, fitted into `THUMBNAIL` at the
-/// view's `scale`; runs off the UI thread.
+/// A png/jpg/jpeg/svg, or a PDF's first page, fitted into `THUMBNAIL` at
+/// the view's `scale`; runs off the UI thread.
 fn thumbnail(path: &Path, scale: f64) -> Option<gdk::Texture> {
     let (width, height) = (THUMBNAIL.0 * scale, THUMBNAIL.1 * scale);
-    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" | "jpg" | "jpeg" => {
-            let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, width as i32, height as i32, true).ok()?;
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        // SVG needs gdk-pixbuf's loader; without it, and for EPS, the preview is the path alone.
+        "png" | "jpg" | "jpeg" | "svg" => {
+            // Never enlarged, as QuickLook on the Mac: a bitmap past its pixels, an SVG past its own size.
+            let (_, w, h) = gtk4::gdk_pixbuf::Pixbuf::file_info(path)?;
+            let unit = if extension == "svg" { scale } else { 1.0 };
+            let (w, h) = (width.min(w as f64 * unit) as i32, height.min(h as f64 * unit) as i32);
+            let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, w, h, true).ok()?;
             Some(gdk::Texture::for_pixbuf(&pixbuf))
         }
         "pdf" => {
