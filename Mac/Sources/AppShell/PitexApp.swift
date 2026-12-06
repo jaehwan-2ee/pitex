@@ -2400,9 +2400,11 @@ final class WorkspaceModel: ObservableObject {
             let url = root.appendingPathComponent(session.path.rawValue)
             await processDiskChange(url)
         }
-        if let discovered = try? Self.discoverTexFiles(
-            root: root, selected: root, isDirectory: true
-        ) {
+        // The walk leaves the main actor: it runs after every agent turn and pull.
+        let discovered = await Task.detached(priority: .utility) {
+            try? Self.discoverTexFiles(root: root, selected: root, isDirectory: true)
+        }.value
+        if let discovered, projectURL == root {
             projectScanLimited = discovered.limited
             let known = Set(projectFiles)
             let additions = discovered.files.filter { !known.contains($0) }
