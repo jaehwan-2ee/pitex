@@ -310,19 +310,19 @@ struct EditorContainerView: NSViewRepresentable {
         var onBuildRequest: (() -> Void)?
         var lastAppearanceKey: AppearanceKey?
         private var underlinedIssues: [BuildIssueRecord] = []
-        private var underlinedLength = -1
+        private var underlineCount = 0
 
         /// Underlines each issue's word (or line) in its severity color, as
         /// layout-only attributes that never reach the document. Errors are
         /// applied last so they win where an error and a warning overlap.
         func underline(_ issues: [BuildIssueRecord]) {
-            // An edit can drop the attributes (a reload replaces every range), so
-            // a changed text re-applies them on the issue's line, like the gutter.
-            guard let textView, let layoutManager = textView.layoutManager, let storage = textView.textStorage,
-                  issues != underlinedIssues || storage.length != underlinedLength else { return }
-            underlinedIssues = issues
-            underlinedLength = storage.length
+            // An underline stays on its text through edits. Replacing the whole
+            // text drops them all, so they are applied again when none is left.
+            guard let textView, let layoutManager = textView.layoutManager, let storage = textView.textStorage else { return }
             let whole = NSRange(location: 0, length: storage.length)
+            guard issues != underlinedIssues || (underlineCount > 0 && !hasUnderline(layoutManager, in: whole)) else { return }
+            underlinedIssues = issues
+            underlineCount = 0
             layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: whole)
             layoutManager.removeTemporaryAttribute(.underlineColor, forCharacterRange: whole)
             let text = storage.string as NSString
@@ -337,7 +337,21 @@ struct EditorContainerView: NSViewRepresentable {
                     .underlineStyle: NSUnderlineStyle.thick.rawValue,
                     .underlineColor: issue.severity == .error ? NSColor.systemRed : NSColor.systemOrange,
                 ], forCharacterRange: NSRange(location: contents.location + range.lowerBound, length: range.count))
+                underlineCount += 1
             }
+        }
+
+        private func hasUnderline(_ layoutManager: NSLayoutManager, in whole: NSRange) -> Bool {
+            var index = 0
+            while index < whole.length {
+                var run = NSRange()
+                let limit = NSRange(location: index, length: whole.length - index)
+                if layoutManager.temporaryAttribute(.underlineStyle, atCharacterIndex: index, longestEffectiveRange: &run, in: limit) != nil {
+                    return true
+                }
+                index = max(NSMaxRange(run), index + 1)
+            }
+            return false
         }
 
         /// Tab/Esc while a ghost is showing — the Copilot-style accept and
@@ -519,6 +533,8 @@ final class LineNumberGutterView: NSView {
     private var triangleRects: [(rect: NSRect, line: Int)] = []
     /// Issue dot hover areas in view coordinates, rebuilt each draw.
     private var dotRects: [(rect: NSRect, line: Int)] = []
+    /// The dot areas that have a tooltip registered.
+    private var tooltipRects: [NSRect] = []
     /// nonisolated(unsafe): removed once in deinit; tokens are only touched
     /// on the main thread while the view is alive.
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -633,7 +649,6 @@ final class LineNumberGutterView: NSView {
 
         triangleRects = []
         dotRects = []
-        removeAllToolTips()
         var cursor = firstLine.location
         var lastLineStart = -1
         while cursor <= length {
@@ -677,7 +692,6 @@ final class LineNumberGutterView: NSView {
                     NSBezierPath(ovalIn: NSRect(x: 18, y: yPos + lineRect.height / 2 - 3, width: 6, height: 6)).fill()
                     let hover = NSRect(x: 14, y: yPos + lineRect.height / 2 - 7, width: 14, height: 14)
                     dotRects.append((hover, lineIndex))
-                    addToolTip(hover, owner: self, userData: nil)
                 }
                 if let region = foldEngine?.region(atLine: lineIndex) {
                     drawFoldTriangle(
@@ -692,6 +706,17 @@ final class LineNumberGutterView: NSView {
             let next = NSMaxRange(lineRange)
             if next <= cursor { break }
             cursor = next
+        }
+        // Registering a tooltip restarts AppKit's hover delay and rebuilds its
+        // tracking rects, so it happens after display and only when a dot moved.
+        let rects = dotRects.map(\.rect)
+        if rects != tooltipRects {
+            tooltipRects = rects
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.removeAllToolTips()
+                for rect in self.tooltipRects { self.addToolTip(rect, owner: self, userData: nil) }
+            }
         }
     }
 
