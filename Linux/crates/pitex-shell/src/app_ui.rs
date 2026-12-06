@@ -858,6 +858,8 @@ impl AppState {
     }
 
     pub fn toast(&self, message: &str) {
+        #[cfg(test)]
+        LAST_TOAST.set(message.to_string());
         if let Some(overlay) = UI.with(|ui| ui.toast_overlay.borrow().clone()) {
             let toast = adw::Toast::new(message);
             // Airspace: a WebView2 child HWND can't be overdrawn by the
@@ -5697,6 +5699,12 @@ impl AppState {
 }
 
 // ─── module-level shared handles ─────────────────────────────────────────────
+
+#[cfg(test)]
+thread_local! {
+    /// The last toast shown, so a test can tell an error reached the user.
+    pub(crate) static LAST_TOAST: RefCell<String> = const { RefCell::new(String::new()) };
+}
 
 thread_local! {
     pub(crate) static UI: UiHandles = UiHandles::default();

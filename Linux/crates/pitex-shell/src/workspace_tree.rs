@@ -2776,6 +2776,7 @@ mod gtk_tests {
 
         std::fs::write(external.join("fresh.png"), "fresh-png").unwrap();
         // Copy-in runs on a worker, so its error is a toast and the rescan lands later.
+        crate::app_ui::LAST_TOAST.take();
         state
             .borrow_mut()
             .apply_workspace_copy_in(
@@ -2789,6 +2790,8 @@ mod gtk_tests {
         drive("partly failed copy-in", Duration::from_secs(5), &|| {
             state.borrow().model.project_files.contains(&standardize(project.join("figures/fresh.png")))
         });
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(!toast.is_empty(), "the failed item must be reported");
 
         assert!(state
             .borrow_mut()
@@ -2797,6 +2800,28 @@ mod gtk_tests {
         assert!(!project.join("appendix/proof.tex").exists());
         let open = state.borrow().model.open_documents.clone();
         assert!(!open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
+
+        // 11. A copy still running for a project that was closed does not
+        // block file operations in the next project.
+        let late = external.join("late.fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&late).status().unwrap().success());
+        state.borrow_mut().handle_workspace_drop(vec![late.clone()], project.join("figures"));
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("main.tex"), "\\documentclass{article}\n").unwrap();
+        let other = other.canonicalize().unwrap();
+        state.borrow_mut().open_selected(other.join("main.tex"));
+        #[allow(deprecated)]
+        if let Some(unsaved) = dialogs().first() {
+            unsaved.response(gtk4::ResponseType::Accept); // Save
+        }
+        drive("second project ready", Duration::from_secs(15), &|| {
+            let state = state.borrow();
+            matches!(state.model.phase, WorkspacePhase::Ready) && state.model.project_url.as_ref() == Some(&other)
+        });
+        let created = state.borrow_mut().workspace_create_folder("", "notes");
+        assert!(created.is_ok() && other.join("notes").is_dir(), "{created:?}");
+        drop(std::fs::OpenOptions::new().write(true).open(&late));
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
@@ -2991,6 +3016,21 @@ mod gtk_tests {
         dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
         landed("replaced", &|| {
             std::fs::read_to_string(remote_root.join("sections/fig.png")).is_ok_and(|text| text == "png2")
+        });
+        // Two dropped items share a name: Replace keeps the later one, as on a local project.
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(external.join(dir)).unwrap();
+            std::fs::write(external.join(dir).join("twin.png"), dir).unwrap();
+        }
+        state.borrow_mut().handle_workspace_drop(
+            vec![external.join("a/twin.png"), external.join("b/twin.png")],
+            mirror_root.join("sections"),
+        );
+        drive("twin prompt open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
+        landed("later twin kept", &|| {
+            std::fs::read_to_string(remote_root.join("sections/twin.png")).is_ok_and(|text| text == "b")
         });
         quick("move", &|| {
             state
