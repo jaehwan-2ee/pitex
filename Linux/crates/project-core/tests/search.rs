@@ -187,4 +187,9 @@ fn file_fields_keep_included_globs_and_drop_excluded_ones() {
     assert_eq!(keeps(&filter("", "old, *.bib"), &paths), ["main.tex", "chapters/intro.tex", "style/My.STY"]);
     assert_eq!(keeps(&filter("*.sty , refs.???", ""), &paths), ["refs.bib", "style/My.STY"]);
     assert_eq!(keeps(&filter("?ain.tex", "old/**"), &paths), ["main.tex"]);
+    // Many `*` over a long name must not retry the same position.
+    let long = format!("{}.tex", "a".repeat(60));
+    assert!(!filter(&format!("{}b.tex", "*a".repeat(20)), "").matches(&long));
+    assert!(filter(&format!("{}.tex", "*a".repeat(20)), "").matches(&long));
+    assert!(filter(&format!("{}*.tex", "**/".repeat(20)), "").matches(&format!("{}x.tex", "d/".repeat(20))));
 }

@@ -356,20 +356,30 @@ fn path_matches(pattern: &[char], path: &[char]) -> bool {
 }
 
 fn glob(p: &[char], s: &[char]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some('*') if p.get(1) == Some(&'*') => {
-            // `**/` may also match no folder at all.
-            let (rest, folder) = match p[2..].split_first() {
-                Some(('/', rest)) => (rest, true),
-                _ => (&p[2..], false),
-            };
-            (0..=s.len()).any(|i| (!folder || i == 0 || s[i - 1] == '/') && glob(rest, &s[i..]))
-        }
-        Some('*') => (0..=s.len())
-            .take_while(|&i| i == 0 || s[i - 1] != '/')
-            .any(|i| glob(&p[1..], &s[i..])),
-        Some('?') => s.first().is_some_and(|&c| c != '/') && glob(&p[1..], &s[1..]),
-        Some(c) => s.first() == Some(c) && glob(&p[1..], &s[1..]),
+    glob_from(p, s, 0, 0, &mut vec![false; (p.len() + 1) * (s.len() + 1)])
+}
+
+/// `failed` remembers each (pattern, text) position that cannot match, so a
+/// pattern with many `*` does not retry the same position.
+fn glob_from(p: &[char], s: &[char], pi: usize, si: usize, failed: &mut [bool]) -> bool {
+    let key = pi * (s.len() + 1) + si;
+    if failed[key] {
+        return false;
     }
+    let matched = match p.get(pi) {
+        None => si == s.len(),
+        Some('*') if p.get(pi + 1) == Some(&'*') => {
+            // `**/` may also match no folder at all.
+            let folder = p.get(pi + 2) == Some(&'/');
+            let rest = pi + 2 + usize::from(folder);
+            (si..=s.len()).any(|i| (!folder || i == si || s[i - 1] == '/') && glob_from(p, s, rest, i, failed))
+        }
+        Some('*') => (si..=s.len())
+            .take_while(|&i| i == si || s[i - 1] != '/')
+            .any(|i| glob_from(p, s, pi + 1, i, failed)),
+        Some('?') => s.get(si).is_some_and(|&c| c != '/') && glob_from(p, s, pi + 1, si + 1, failed),
+        Some(c) => s.get(si) == Some(c) && glob_from(p, s, pi + 1, si + 1, failed),
+    };
+    failed[key] = !matched;
+    matched
 }

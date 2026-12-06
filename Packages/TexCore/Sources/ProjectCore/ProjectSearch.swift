@@ -91,8 +91,8 @@ public enum ProjectSearch {
             let folderPrefix = !last.contains("*") && !last.contains("?")
             var nameStart = 0
             for end in 0...path.count where end == path.count || path[end] == "/" {
-                let whole = (end == path.count || folderPrefix) && glob(pattern[...], path[..<end])
-                if whole || (anyName && glob(pattern[...], path[nameStart..<end])) {
+                let whole = (end == path.count || folderPrefix) && glob(pattern, path[..<end])
+                if whole || (anyName && glob(pattern, path[nameStart..<end])) {
                     return true
                 }
                 nameStart = end + 1
@@ -100,31 +100,38 @@ public enum ProjectSearch {
             return false
         }
 
-        private static func glob(_ p: ArraySlice<Character>, _ s: ArraySlice<Character>) -> Bool {
-            guard let first = p.first else { return s.isEmpty }
-            let rest = p.dropFirst()
-            switch first {
-            case "*" where rest.first == "*":
+        private static func glob(_ p: [Character], _ s: ArraySlice<Character>) -> Bool {
+            var failed = [Bool](repeating: false, count: (p.count + 1) * (s.count + 1))
+            return glob(p, s, 0, s.startIndex, &failed)
+        }
+
+        /// `failed` remembers each (pattern, text) position that cannot match, so a
+        /// pattern with many `*` does not retry the same position.
+        private static func glob(_ p: [Character], _ s: ArraySlice<Character>, _ pi: Int, _ si: Int, _ failed: inout [Bool]) -> Bool {
+            let key = pi * (s.count + 1) + si - s.startIndex
+            if failed[key] { return false }
+            var matched = false
+            if pi == p.count {
+                matched = si == s.endIndex
+            } else if p[pi] == "*", pi + 1 < p.count, p[pi + 1] == "*" {
                 // `**/` may also match no folder at all.
-                var tail = rest.dropFirst()
-                let folder = tail.first == "/"
-                if folder { tail = tail.dropFirst() }
-                for i in s.startIndex...s.endIndex where !folder || i == s.startIndex || s[i - 1] == "/" {
-                    if glob(tail, s[i...]) { return true }
+                let folder = pi + 2 < p.count && p[pi + 2] == "/"
+                var i = si
+                while !matched, i <= s.endIndex {
+                    if !folder || i == si || s[i - 1] == "/" { matched = glob(p, s, pi + (folder ? 3 : 2), i, &failed) }
+                    i += 1
                 }
-                return false
-            case "*":
-                for i in s.startIndex...s.endIndex {
-                    if i > s.startIndex, s[i - 1] == "/" { break }
-                    if glob(rest, s[i...]) { return true }
+            } else if p[pi] == "*" {
+                var i = si
+                while !matched, i <= s.endIndex, i == si || s[i - 1] != "/" {
+                    matched = glob(p, s, pi + 1, i, &failed)
+                    i += 1
                 }
-                return false
-            case "?":
-                guard let c = s.first, c != "/" else { return false }
-                return glob(rest, s.dropFirst())
-            default:
-                return s.first == first && glob(rest, s.dropFirst())
+            } else if si < s.endIndex, p[pi] == "?" ? s[si] != "/" : s[si] == p[pi] {
+                matched = glob(p, s, pi + 1, si + 1, &failed)
             }
+            failed[key] = !matched
+            return matched
         }
     }
 

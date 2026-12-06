@@ -278,5 +278,13 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(keeps("", "old, *.bib"), ["main.tex", "chapters/intro.tex", "style/My.STY"])
         XCTAssertEqual(keeps("*.sty , refs.???", ""), ["refs.bib", "style/My.STY"])
         XCTAssertEqual(keeps("?ain.tex", "old/**"), ["main.tex"])
+        // Many `*` over a long name must not retry the same position.
+        func matches(_ include: String, _ path: String) -> Bool {
+            ProjectSearch.PathFilter(SearchOptions(query: "x", include: include)).matches(path)
+        }
+        let long = String(repeating: "a", count: 60) + ".tex"
+        XCTAssertFalse(matches(String(repeating: "*a", count: 20) + "b.tex", long))
+        XCTAssertTrue(matches(String(repeating: "*a", count: 20) + ".tex", long))
+        XCTAssertTrue(matches(String(repeating: "**/", count: 20) + "*.tex", String(repeating: "d/", count: 20) + "x.tex"))
     }
 }
