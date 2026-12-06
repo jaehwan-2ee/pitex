@@ -162,6 +162,23 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertEqual(entry?.bibtex, "@article{2020,\n  year = {2020}\n}")
     }
 
+    func testCitationInsertionJoinsTheKeyGroupFromAnOptionalArgumentOrAfterAnyKey() {
+        // The caret in an optional argument: the keys go to the end of the key group.
+        XCTAssertEqual(inserted("\\cite[see|]{a}", ["b"]), "\\cite[see]{a,b}")
+        XCTAssertEqual(inserted("\\citep[see][p.~5|]{a, c}", ["b", "c"], ["natbib"]), "\\citep[see][p.~5]{a, c,b}")
+        XCTAssertEqual(inserted("\\cite[|]{}", ["b"]), "\\cite[]{b}")
+        // Keys are not only ASCII, and a comment may sit between them.
+        XCTAssertEqual(inserted("\\cite{müller2020|}", ["b"]), "\\cite{müller2020,b}")
+        XCTAssertEqual(inserted("😀 \\cite{o'brien|, z}", ["b"]), "😀 \\cite{o'brien,b, z}")
+        XCTAssertEqual(inserted("\\cite{a,% old\n  b|}", ["c"]), "\\cite{a,% old\n  b,c}")
+        // Other groups, a closed cite and a new paragraph are not a cite group.
+        XCTAssertEqual(inserted("\\textbf{x|}", ["b"]), "\\textbf{x\\cite{b}}")
+        XCTAssertEqual(inserted("a [note|] b", ["b"]), "a [note\\cite{b}] b")
+        XCTAssertEqual(inserted("\\cite{a} and|", ["b"]), "\\cite{a} and\\cite{b}")
+        XCTAssertEqual(inserted("\\cite{a\n\nNew|", ["b"]), "\\cite{a\n\nNew\\cite{b}")
+        XCTAssertEqual(inserted("\\[ x_{i|} \\]", ["b"]), "\\[ x_{i\\cite{b}} \\]")
+    }
+
     func testCitationInsertionJoinsBiblatexCiteCommands() {
         for command in ["Cite", "Autocite", "fullcite", "footfullcite", "citetitle", "citeurl", "citedate", "footcitetext", "Smartcite"] {
             XCTAssertEqual(inserted("\\\(command){a|}", ["b"], ["biblatex"]), "\\\(command){a,b}", command)

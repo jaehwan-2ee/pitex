@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::{BibTeXEntry, CompletionContextDetector, CompletionContextKind, LanguageIndex};
+use crate::{BibTeXEntry, CompletionContextDetector, LanguageIndex};
 
 const BIBTEX: &str = "application/x-bibtex";
 const ARXIV_DOI_PREFIX: &str = "10.48550/arXiv.";
@@ -141,7 +141,8 @@ impl BibliographyImport {
     }
 
     /// The UTF-16 range to replace, and its text, to cite `keys` at the
-    /// caret. Inside a cite group the keys join the list at the caret with
+    /// caret. Inside a cite command the keys join its list (at the caret in
+    /// the key group, at the group's end from an optional argument) with
     /// the commas it needs, keeping everything typed; elsewhere a new
     /// `\autocite` (biblatex), `\citep` (natbib) or `\cite` goes in.
     pub fn citation_insertion(
@@ -150,10 +151,9 @@ impl BibliographyImport {
         keys: &[String],
         packages: &BTreeSet<String>,
     ) -> (Range<usize>, String) {
-        let caret = caret_utf16_offset;
         let mut fresh: Vec<&str> = Vec::new();
-        match CompletionContextDetector::context(source, caret) {
-            Some(context) if context.kind == CompletionContextKind::Citation => {
+        match CompletionContextDetector::citation_group_caret(source, caret_utf16_offset) {
+            Some(caret) => {
                 let units: Vec<u16> = source.encode_utf16().collect();
                 // Keys already in the group (from its `{` to its `}`) are not cited twice.
                 let open = units[..caret].iter().rposition(|&u| u == u16::from(b'{')).map_or(0, |i| i + 1);
@@ -177,7 +177,8 @@ impl BibliographyImport {
                 let comma = |needed: bool| if needed { "," } else { "" };
                 (caret..caret, format!("{}{joined}{}", comma(lead), comma(trail)))
             }
-            _ => {
+            None => {
+                let caret = caret_utf16_offset;
                 for key in keys {
                     if !fresh.contains(&key.as_str()) {
                         fresh.push(key);

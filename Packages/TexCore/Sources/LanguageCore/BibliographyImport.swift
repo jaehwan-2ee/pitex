@@ -152,22 +152,21 @@ public enum BibliographyImport {
         return bib + tail
     }
 
-    /// The edit that cites `keys` at the caret: inside a `\cite{…}`-style
-    /// group the keys go in at the caret, never deleting typed text (commas
-    /// added as needed), so a citation never nests; elsewhere a new `\autocite`
+    /// The edit that cites `keys` at the caret: inside a cite command the
+    /// keys join its list (at the caret in the key group, at the group's end
+    /// from an optional argument), never deleting typed text (commas added
+    /// as needed), so a citation never nests; elsewhere a new `\autocite`
     /// (biblatex), `\citep` (natbib) or `\cite` is inserted.
     public static func citationInsertion(
         source: String, caretUTF16Offset: Int, keys: [String], packages: Set<String>
     ) -> (range: NSRange, text: String) {
         let units = source as NSString
-        let caret = min(max(caretUTF16Offset, 0), units.length)
         var seen = Set<String>()
         let unique = keys.filter { seen.insert($0).inserted }
-        guard let context = CompletionContextDetector.context(in: source, caretUTF16Offset: caret),
-              context.kind == .citation else {
+        guard let caret = CompletionContextDetector.citationGroupCaret(in: source, caretUTF16Offset: caretUTF16Offset) else {
             let joined = unique.joined(separator: ",")
             let command = packages.contains("biblatex") ? "autocite" : packages.contains("natbib") ? "citep" : "cite"
-            return (NSRange(location: caret, length: 0), "\\\(command){\(joined)}")
+            return (NSRange(location: min(max(caretUTF16Offset, 0), units.length), length: 0), "\\\(command){\(joined)}")
         }
         // Keys already in the group (from its `{` to its `}`) are not cited twice.
         var open = caret

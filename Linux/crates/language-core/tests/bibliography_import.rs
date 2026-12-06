@@ -511,6 +511,24 @@ fn imported_entry_drops_a_field_with_an_escaped_brace() {
 }
 
 #[test]
+fn citation_insertion_joins_the_key_group_from_an_optional_argument_or_after_any_key() {
+    // The caret in an optional argument: the keys go to the end of the key group.
+    assert_eq!(inserted("\\cite[see|]{a}", &["b"], &[]), "\\cite[see]{a,b}");
+    assert_eq!(inserted("\\citep[see][p.~5|]{a, c}", &["b", "c"], &["natbib"]), "\\citep[see][p.~5]{a, c,b}");
+    assert_eq!(inserted("\\cite[|]{}", &["b"], &[]), "\\cite[]{b}");
+    // Keys are not only ASCII, and a comment may sit between them.
+    assert_eq!(inserted("\\cite{müller2020|}", &["b"], &[]), "\\cite{müller2020,b}");
+    assert_eq!(inserted("😀 \\cite{o'brien|, z}", &["b"], &[]), "😀 \\cite{o'brien,b, z}");
+    assert_eq!(inserted("\\cite{a,% old\n  b|}", &["c"], &[]), "\\cite{a,% old\n  b,c}");
+    // Other groups, a closed cite and a new paragraph are not a cite group.
+    assert_eq!(inserted("\\textbf{x|}", &["b"], &[]), "\\textbf{x\\cite{b}}");
+    assert_eq!(inserted("a [note|] b", &["b"], &[]), "a [note\\cite{b}] b");
+    assert_eq!(inserted("\\cite{a} and|", &["b"], &[]), "\\cite{a} and\\cite{b}");
+    assert_eq!(inserted("\\cite{a\n\nNew|", &["b"], &[]), "\\cite{a\n\nNew\\cite{b}");
+    assert_eq!(inserted("\\[ x_{i|} \\]", &["b"], &[]), "\\[ x_{i\\cite{b}} \\]");
+}
+
+#[test]
 fn citation_insertion_joins_biblatex_cite_commands() {
     for command in ["Cite", "Autocite", "fullcite", "footfullcite", "citetitle", "citeurl", "citedate", "footcitetext", "Smartcite"] {
         assert_eq!(inserted(&format!("\\{command}{{a|}}"), &["b"], &["biblatex"]), format!("\\{command}{{a,b}}"), "{command}");
