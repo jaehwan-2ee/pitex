@@ -247,6 +247,26 @@ public enum GitSupport {
          "--pretty=tformat:%h%x1f%an%x1f%ar%x1f%D%x1f%s%x1f%H%x1f%B%x1e"]
     }
 
+    /// `latexdiff-vc` argv marking up `main` (a file name in the working
+    /// directory) against `rev`, with `\input`/`\include` files flattened
+    /// in. It writes `latexdiffOutput(main, rev:)` beside `main`.
+    public static func latexdiffArgs(_ rev: String, _ main: String) -> [String] {
+        ["--git", "--flatten", "--force", "-r", rev, main]
+    }
+
+    public static func latexdiffOutput(_ main: String, rev: String) -> String {
+        let stem = main.hasSuffix(".tex") ? String(main.dropLast(4)) : main
+        return "\(stem)-diff\(rev).tex"
+    }
+
+    /// `latexmk` argv typesetting the marked-up source into `outdir` with
+    /// the engine the build command uses.
+    public static func latexdiffCompileArgs(_ buildCommand: String, _ diffFile: String, _ outdir: String) -> [String] {
+        let engine = buildCommand.contains("xelatex") ? "-pdfxe"
+            : buildCommand.contains("lualatex") ? "-pdflua" : "-pdf"
+        return [engine, "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
+    }
+
     public static func stageArgs(_ path: String) -> [String] { ["add", "--", path] }
     /// `restore --staged` fails on repositories with no commits — callers
     /// retry with `reset HEAD --` (see `unstageFallbackArgs`).

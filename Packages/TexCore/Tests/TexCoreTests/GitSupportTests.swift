@@ -316,6 +316,16 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(p3 + s3, 3)
     }
 
+    func testLatexdiffPlanFlattensAndFollowsTheBuildEngine() {
+        XCTAssertEqual(GitSupport.latexdiffArgs("abc123", "main.tex"), ["--git", "--flatten", "--force", "-r", "abc123", "main.tex"])
+        XCTAssertEqual(GitSupport.latexdiffOutput("main.tex", rev: "abc123"), "main-diffabc123.tex")
+        XCTAssertEqual(
+            GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "m-diffa.tex", "/tmp/o"),
+            ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"])
+        XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua")
+        XCTAssertEqual(GitSupport.latexdiffCompileArgs("", "x.tex", "o")[0], "-pdf")
+    }
+
     func testDisplayItemsFoldLongContext() {
         // 20 unchanged context lines: VSCode folds the middle run,
         // keeping edgeContext lines at each end of the fold.

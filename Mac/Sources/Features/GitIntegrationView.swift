@@ -529,6 +529,76 @@ extension WorkspaceModel {
         }
     }
 
+    /// "Compare with latexdiff" — marks up the main document's saved
+    /// working tree against `commit`, typesets it, and opens the PDF.
+    /// Local projects only: the TeX tools and the old revision live here.
+    func latexdiffGit(_ commit: GitCommit) {
+        guard !gitBusy else { return }
+        guard remote == nil else { gitError = String(localized: "git.latexdiff_remote"); return }
+        guard let main = buildSourceURL() else { gitError = String(localized: "git.latexdiff_no_main"); return }
+        let generation = projectGeneration
+        let buildCommand = buildCommandText
+        gitBusy = true
+        gitError = nil
+        Task {
+            let result = await Self.runLatexdiff(
+                directory: main.deletingLastPathComponent(), main: main.lastPathComponent,
+                rev: commit.hash, buildCommand: buildCommand)
+            guard projectGeneration == generation else { return }
+            gitBusy = false
+            switch result {
+            case let .success(pdf): NSWorkspace.shared.open(pdf)
+            case let .failure(.missing(tool)): gitError = String(format: String(localized: "git.latexdiff_missing"), tool)
+            case let .failure(.failed(output)): gitError = output
+            }
+        }
+    }
+
+    enum LatexdiffFailure: Error, Equatable {
+        /// The named TeX tool is not on PATH.
+        case missing(String)
+        /// The tool ran and failed; the tail of its output.
+        case failed(String)
+    }
+
+    /// `latexdiff-vc` writes the marked-up source beside `main`; latexmk
+    /// typesets it into a fresh temp folder, and the source is removed from
+    /// the project either way. A PDF counts as success even when latexmk
+    /// reports errors, since latexdiff markup often trips harmless ones.
+    nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String) async -> Result<URL, LatexdiffFailure> {
+        let files = FileManager.default
+        let outdir = files.temporaryDirectory
+            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(rev)")
+        try? files.createDirectory(at: outdir, withIntermediateDirectories: true)
+        let diffFile = GitSupport.latexdiffOutput(main, rev: rev)
+        var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main))
+        if failure == nil {
+            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(buildCommand, diffFile, outdir.path))
+        }
+        try? files.removeItem(at: directory.appendingPathComponent(diffFile))
+        let pdf = outdir.appendingPathComponent((diffFile as NSString).deletingPathExtension + ".pdf")
+        if files.fileExists(atPath: pdf.path) { return .success(pdf) }
+        return .failure(failure ?? .failed("latexmk wrote no \(pdf.path)"))
+    }
+
+    nonisolated private static func runTeXTool(_ directory: URL, _ tool: String, _ arguments: [String]) async -> LatexdiffFailure? {
+        do {
+            let plan = try DirectCommandPlan(
+                executable: tool, arguments: arguments,
+                environment: await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:])))
+            // A runaway TeX run must not hold the Git pane busy forever.
+            let result = try await ProcessRunner().run(plan, projectRoot: directory, timeout: .seconds(300))
+            if result.termination == .exited(code: 0) { return nil }
+            let output = String(decoding: result.standardOutput + result.standardError, as: UTF8.self)
+            let lines = output.split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            return .failed("\(tool): " + lines.suffix(12).joined(separator: "\n"))
+        } catch ProcessRunnerError.spawnFailed {
+            return .missing(tool)
+        } catch {
+            return .failed("\(tool): \(error.localizedDescription)")
+        }
+    }
+
     /// "Copy Commit Hash" — the full 40-char id, not the display short one.
     func copyGitCommitHash(_ commit: GitCommit) {
         NSPasteboard.general.clearContents()
@@ -1156,6 +1226,9 @@ struct GitIntegrationView: View {
             .contextMenu {
                 Button("git.open_changes") { workspace.openGitDiff(commit) }
                     .accessibilityIdentifier("pitex.git.commit.openChanges")
+                Button("git.latexdiff") { workspace.latexdiffGit(commit) }
+                    .help(String(localized: "git.latexdiff_help"))
+                    .accessibilityIdentifier("pitex.git.commit.latexdiff")
                 Divider()
                 Button("git.copy_hash") { workspace.copyGitCommitHash(commit) }
                     .accessibilityIdentifier("pitex.git.commit.copyHash")

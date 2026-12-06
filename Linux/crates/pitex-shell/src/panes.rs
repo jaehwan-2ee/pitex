@@ -877,6 +877,21 @@ fn attach_commit_menu(row: &gtk4::ListBoxRow, commit: &GitCommit, lang: &'static
         }
         vbox.append(&open);
 
+        let latexdiff = gtk4::Button::with_label(&tr(lang, "git.latexdiff"));
+        latexdiff.set_widget_name("pitex.git.commit.latexdiff");
+        latexdiff.set_has_frame(false);
+        compat::initial_tooltip(&latexdiff, &tr(lang, "git.latexdiff_help"));
+        {
+            let commit = commit.clone();
+            let popover = popover.clone();
+            latexdiff.connect_clicked(move |_| {
+                popover.popdown();
+                let commit = commit.clone();
+                with_app_state_mut(move |st| st.git_latexdiff(&commit));
+            });
+        }
+        vbox.append(&latexdiff);
+
         let copy_hash = gtk4::Button::with_label(&tr(lang, "git.copy_hash"));
         copy_hash.set_widget_name("pitex.git.commit.copyHash");
         copy_hash.set_has_frame(false);

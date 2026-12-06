@@ -6905,6 +6905,18 @@ impl AppState {
                 self.refresh_git_panel();
                 self.refresh_git_commit_button();
             }
+            WorkspaceMessage::GitLatexdiffFinished { context, result } => {
+                if context != self.model.git_context() { return; }
+                self.model.git_busy = false;
+                match result {
+                    Ok(pdf) => self.open_external(&pdf),
+                    Err(crate::git::LatexdiffError::Missing(tool)) => {
+                        self.model.git_error = Some(crate::l10n::tr1(self.language, "git.latexdiff_missing", tool));
+                    }
+                    Err(crate::git::LatexdiffError::Failed(output)) => self.model.git_error = Some(output),
+                }
+                self.refresh_git_panel();
+            }
             WorkspaceMessage::GitDiffLoaded { context, id, root, result } => {
                 // Stale-result guards — a later click, close, or project
                 // switch replaced the session this payload belongs to.
