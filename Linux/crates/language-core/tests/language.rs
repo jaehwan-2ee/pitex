@@ -203,6 +203,31 @@ fn bibtex_entries_expose_title_author_and_year() {
 }
 
 #[test]
+fn bibtex_completion_detail_joins_title_first_author_and_year() {
+    let source = "@article{alpha, title = {A {Nested} Title}, author = \"Doe, Jane and {R\\\"o}ck, Bob\", year = 2024}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}";
+    let details: Vec<Option<String>> =
+        LanguageIndex::bibliography_entries(source).iter().map(BibTeXEntry::completion_detail).collect();
+    assert_eq!(details, [Some("A Nested Title — Doe et al. (2024)".to_string()), Some("Part Two — (1999)".to_string()), None]);
+    let detail = |title: Option<&str>, author: Option<&str>, year: Option<&str>| {
+        BibTeXEntry {
+            entry_type: "book".into(),
+            key: "k".into(),
+            range: SourceRange { utf8_offset: 0, utf8_length: 1 },
+            title: title.map(String::from),
+            author: author.map(String::from),
+            year: year.map(String::from),
+        }
+        .completion_detail()
+    };
+    assert_eq!(detail(Some("The {\\TeX}book"), Some("Donald E. Knuth"), Some("1984")).as_deref(), Some("The \\TeXbook — Knuth (1984)"));
+    assert_eq!(detail(None, Some("Lamport, Leslie"), None).as_deref(), Some("Lamport"));
+    assert_eq!(detail(None, Some("Ann Roe and Bo Poe"), Some("2001")).as_deref(), Some("Roe et al. (2001)"));
+    assert_eq!(detail(None, None, Some("1999")).as_deref(), Some("(1999)"));
+    assert_eq!(detail(Some("Alone"), None, None).as_deref(), Some("Alone"));
+    assert_eq!(detail(None, None, None), None);
+}
+
+#[test]
 fn comments_verbatim_and_escaped_commands_are_conservative() {
     let source = "% \\section{commented}\n\\begin{verbatim}\n\\section{verbatim}\n\\label{fake}\n\\end{verbatim}\n\\verb|\\ref{also-fake}|\n\\% \\section{real}";
     let snapshot =

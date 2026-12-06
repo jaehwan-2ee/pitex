@@ -4298,6 +4298,8 @@ impl WorkspaceModel {
             &self.citation_keys,
             &self.project_vocabulary,
             &files,
+            &[],
+            &Default::default(),
         )
     }
 

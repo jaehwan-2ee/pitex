@@ -3,10 +3,10 @@
 //! the project key-set merge feeding both platforms' completion UIs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::vocabulary::{CommandCatalogue, CompletionVocabulary};
-use crate::{CompletionKind, LanguageCompletion, LanguageIndex};
+use crate::{BibTeXEntry, CompletionKind, LanguageCompletion, LanguageIndex};
 
 const BACKSLASH: u8 = b'\\' as u8;
 const LBRACE: u8 = b'{' as u8;
@@ -352,7 +352,9 @@ fn is_whitespace(unit: u8) -> bool {
 impl LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
-    /// the supplied project key sets (every project .bib key / \label); file
+    /// the supplied project key sets (every project .bib key / \label), a
+    /// citation also by its `bibliography` entry's words after the key
+    /// matches, with `completion_detail` / `label_details` as details; file
     /// contexts filter `files`, '/'-separated paths relative to the build
     /// root's directory. Deterministically ordered like
     /// `ProjectLanguageIndex::completions`.
@@ -362,6 +364,8 @@ impl LanguageIndex {
         citation_keys: &BTreeSet<String>,
         vocabulary: &CompletionVocabulary,
         files: &[String],
+        bibliography: &[BibTeXEntry],
+        label_details: &BTreeMap<String, String>,
     ) -> Vec<LanguageCompletion> {
         match context.kind {
             CompletionContextKind::Command => Self::command_completions(&context.prefix, vocabulary),
@@ -371,22 +375,39 @@ impl LanguageIndex {
                 .map(|text| LanguageCompletion {
                     text,
                     kind: CompletionKind::Environment,
+                    detail: None,
                 })
                 .collect(),
-            CompletionContextKind::Citation => citation_keys
-                .iter()
-                .filter(|key| key.starts_with(&context.prefix))
-                .map(|key| LanguageCompletion {
-                    text: key.clone(),
-                    kind: CompletionKind::Citation,
-                })
-                .collect(),
+            CompletionContextKind::Citation => {
+                let mut entries: BTreeMap<&str, &BibTeXEntry> = BTreeMap::new();
+                for entry in bibliography {
+                    entries.entry(&entry.key).or_insert(entry);
+                }
+                let prefix = context.prefix.as_str();
+                let (by_key, by_entry): (Vec<&String>, Vec<&String>) = citation_keys
+                    .iter()
+                    .filter(|key| {
+                        key.starts_with(prefix)
+                            || (!prefix.is_empty() && entries.get(key.as_str()).is_some_and(|e| e.matches(prefix)))
+                    })
+                    .partition(|key| key.starts_with(prefix));
+                by_key
+                    .into_iter()
+                    .chain(by_entry)
+                    .map(|key| LanguageCompletion {
+                        text: key.clone(),
+                        kind: CompletionKind::Citation,
+                        detail: entries.get(key.as_str()).and_then(|e| e.completion_detail()),
+                    })
+                    .collect()
+            }
             CompletionContextKind::Reference => labels
                 .iter()
                 .filter(|key| key.starts_with(&context.prefix))
                 .map(|key| LanguageCompletion {
                     text: key.clone(),
                     kind: CompletionKind::Label,
+                    detail: label_details.get(key).cloned(),
                 })
                 .collect(),
             CompletionContextKind::Input => file_completions(&context.prefix, files, &["tex"], true),
@@ -417,7 +438,7 @@ fn file_completions(prefix: &str, files: &[String], extensions: &[&str], strip_e
         .map(String::from)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|text| LanguageCompletion { text, kind: CompletionKind::File })
+        .map(|text| LanguageCompletion { text, kind: CompletionKind::File, detail: None })
         .collect()
 }
 
@@ -425,6 +446,28 @@ fn name_completions(prefix: &str, names: BTreeSet<String>) -> Vec<LanguageComple
     names
         .into_iter()
         .filter(|name| name.starts_with(prefix))
-        .map(|text| LanguageCompletion { text, kind: CompletionKind::Package })
+        .map(|text| LanguageCompletion { text, kind: CompletionKind::Package, detail: None })
         .collect()
+}
+
+impl BibTeXEntry {
+    /// `<title> — <authors> (<year>)` from the pieces present, where authors
+    /// is the first author's family name plus " et al." when there are more.
+    pub fn completion_detail(&self) -> Option<String> {
+        let authors = self.author.as_deref().and_then(|author| {
+            let mut names = author.split(" and ");
+            let first = names.next()?;
+            let family = match first.split_once(',') {
+                Some((family, _)) => family,
+                None => first.split_whitespace().last().unwrap_or(""),
+            }
+            .trim();
+            (!family.is_empty()).then(|| if names.next().is_some() { format!("{family} et al.") } else { family.to_string() })
+        });
+        let year = self.year.as_deref().filter(|year| !year.is_empty()).map(|year| format!("({year})"));
+        let byline = [authors, year].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let title: String = self.title.as_deref().unwrap_or("").chars().filter(|c| !matches!(c, '{' | '}')).collect();
+        let detail = [title, byline].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" — ");
+        (!detail.is_empty()).then_some(detail)
+    }
 }

@@ -2,7 +2,7 @@
 //! `Packages/TexCore/Tests/TexCoreTests` — keep both suites aligned.
 
 use language_core::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn detect(source: &str, caret: Option<usize>) -> Option<CompletionContext> {
     CompletionContextDetector::context(
@@ -144,6 +144,8 @@ fn contextual_completions_filter_project_key_sets() {
         &keys(&["kim2026", "knuth1984", "other"]),
         &CompletionVocabulary::default(),
         &[],
+        &[],
+        &BTreeMap::new(),
     );
     let texts: Vec<&str> = citations.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(texts, ["kim2026", "knuth1984"]);
@@ -159,6 +161,8 @@ fn contextual_completions_filter_project_key_sets() {
         &keys(&["sec:cite"]),
         &CompletionVocabulary::default(),
         &[],
+        &[],
+        &BTreeMap::new(),
     );
     let texts: Vec<&str> = references.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(texts, ["sec:intro", "sec:methods"]);
@@ -174,6 +178,8 @@ fn contextual_completions_filter_project_key_sets() {
         &keys(&[]),
         &CompletionVocabulary::default(),
         &[],
+        &[],
+        &BTreeMap::new(),
     );
     let texts: Vec<&str> = commands.iter().map(|c| c.text.as_str()).collect();
     assert_eq!(
@@ -181,6 +187,95 @@ fn contextual_completions_filter_project_key_sets() {
         ["\\subparagraph", "\\subsection", "\\subset", "\\subseteq", "\\subsubsection"]
     );
     assert!(commands.iter().all(|c| c.kind == CompletionKind::Command));
+}
+
+#[test]
+fn citation_completions_match_key_prefixes_then_entry_words_with_details() {
+    let bibliography = LanguageIndex::bibliography_entries(
+        "@misc{snow, title = {Winter is coming}}\n\
+         @article{zeta, title = {Snow and ice}, author = {Roe, Ann and Poe, Bo}, year = 2020}\n\
+         @book{alpha, title = {Snowfall}, author = {Donald E. Knuth}}\n\
+         @misc{orphan, title = {Snowy}}",
+    );
+    let citation_keys = keys(&["snow", "zeta", "alpha", "sn-bibitem"]);
+    let complete = |prefix: &str| {
+        LanguageIndex::completions(
+            &CompletionContext { kind: CompletionContextKind::Citation, prefix: prefix.to_string(), prefix_utf16_offset: 0 },
+            &keys(&[]),
+            &citation_keys,
+            &CompletionVocabulary::default(),
+            &[],
+            &bibliography,
+            &BTreeMap::new(),
+        )
+    };
+    let citation = |text: &str, detail: Option<&str>| LanguageCompletion {
+        text: text.to_string(),
+        kind: CompletionKind::Citation,
+        detail: detail.map(String::from),
+    };
+    let snow = citation("snow", Some("Winter is coming"));
+    let zeta = citation("zeta", Some("Snow and ice — Roe et al. (2020)"));
+    let alpha = citation("alpha", Some("Snowfall — Knuth"));
+    let bibitem = citation("sn-bibitem", None);
+
+    // Key-prefix matches first, then entries whose key, title, author or
+    // year contain the prefix; each group sorted by key. Only project
+    // keys are offered (`orphan` is not one).
+    assert_eq!(complete("sn"), [bibitem.clone(), snow.clone(), alpha.clone(), zeta.clone()]);
+    assert_eq!(complete(""), [alpha.clone(), bibitem.clone(), snow.clone(), zeta.clone()]);
+    assert_eq!(complete("Win"), [snow.clone()], "keys match case-sensitively, entry words do not");
+    assert_eq!(complete("knuth"), [alpha]);
+    assert_eq!(complete("2020"), [zeta]);
+    assert!(complete("x").is_empty());
+
+    // A missing detail is left out of the JSON, as Swift's Codable does.
+    assert_eq!(
+        serde_json::to_value([&bibitem, &snow]).unwrap(),
+        serde_json::from_str::<serde_json::Value>(
+            r#"[{"kind":"citation","text":"sn-bibitem"},{"detail":"Winter is coming","kind":"citation","text":"snow"}]"#
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<LanguageCompletion>(r#"{"text":"k","kind":"citation"}"#).unwrap(),
+        citation("k", None)
+    );
+}
+
+#[test]
+fn reference_completions_carry_label_context_as_detail() {
+    let labels = keys(&["fig:plot", "eq:energy", "sec:intro"]);
+    let details = BTreeMap::from([
+        ("eq:energy".to_string(), "\\begin{equation} E = mc^2".to_string()),
+        ("sec:intro".to_string(), "\\section{Introduction}".to_string()),
+    ]);
+    let complete = |prefix: &str| {
+        LanguageIndex::completions(
+            &CompletionContext { kind: CompletionContextKind::Reference, prefix: prefix.to_string(), prefix_utf16_offset: 0 },
+            &labels,
+            &keys(&[]),
+            &CompletionVocabulary::default(),
+            &[],
+            &[],
+            &details,
+        )
+    };
+    let label = |text: &str, detail: Option<&str>| LanguageCompletion {
+        text: text.to_string(),
+        kind: CompletionKind::Label,
+        detail: detail.map(String::from),
+    };
+    assert_eq!(
+        complete(""),
+        [
+            label("eq:energy", Some("\\begin{equation} E = mc^2")),
+            label("fig:plot", None),
+            label("sec:intro", Some("\\section{Introduction}")),
+        ]
+    );
+    assert_eq!(complete("eq"), [label("eq:energy", Some("\\begin{equation} E = mc^2"))]);
+    assert!(complete("Intro").is_empty(), "references match the key prefix only");
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +337,7 @@ fn complete(prefix: &str, vocabulary: &CompletionVocabulary) -> Vec<String> {
         prefix: prefix.to_string(),
         prefix_utf16_offset: 0,
     };
-    LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), vocabulary, &[])
+    LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), vocabulary, &[], &[], &BTreeMap::new())
         .into_iter()
         .map(|c| c.text)
         .collect()
@@ -301,14 +396,14 @@ fn environment_context_and_completions() {
             prefix_utf16_offset: 7,
         }
     );
-    let names: Vec<String> = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &vocab(&[], &[], &["amsmath"]), &[])
+    let names: Vec<String> = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &vocab(&[], &[], &["amsmath"]), &[], &[], &BTreeMap::new())
         .into_iter()
         .map(|c| c.text)
         .collect();
     assert_eq!(names, ["align", "align*", "alignat", "alignat*", "aligned"]);
     let end = CompletionContextDetector::context("x\n\\end{ite", 10).unwrap();
     assert_eq!(end.kind, CompletionContextKind::Environment);
-    let names: Vec<String> = LanguageIndex::completions(&end, &keys(&[]), &keys(&[]), &vocab(&[], &["itemlist"], &[]), &[])
+    let names: Vec<String> = LanguageIndex::completions(&end, &keys(&[]), &keys(&[]), &vocab(&[], &["itemlist"], &[]), &[], &[], &BTreeMap::new())
         .into_iter()
         .map(|c| c.text)
         .collect();
@@ -371,6 +466,8 @@ fn argument(source: &str) -> (CompletionContextKind, String, usize, Vec<String>)
         &keys(&[]),
         &CompletionVocabulary::default(),
         &names(PROJECT_FILES),
+        &[],
+        &BTreeMap::new(),
     );
     (context.kind, context.prefix, context.prefix_utf16_offset, found.into_iter().map(|c| c.text).collect())
 }
@@ -394,8 +491,8 @@ fn file_arguments_complete_project_paths() {
     assert_eq!(argument("\\bibliography{refs,li"), (Bibliography, "li".into(), 19, names(&["lib/extra"])));
     assert_eq!(argument("\\addbibresource{"), (BibResource, "".into(), 16, names(&["lib/extra.bib", "refs.bib"])));
     let context = detect("\\input{ma", None).unwrap();
-    let items = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &CompletionVocabulary::default(), &names(&["main.tex"]));
-    assert_eq!(items, [LanguageCompletion { text: "main".into(), kind: CompletionKind::File }]);
+    let items = LanguageIndex::completions(&context, &keys(&[]), &keys(&[]), &CompletionVocabulary::default(), &names(&["main.tex"]), &[], &BTreeMap::new());
+    assert_eq!(items, [LanguageCompletion { text: "main".into(), kind: CompletionKind::File, detail: None }]);
 }
 
 #[test]

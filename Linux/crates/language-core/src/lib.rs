@@ -746,6 +746,9 @@ impl CompletionKind {
 pub struct LanguageCompletion {
     pub text: String,
     pub kind: CompletionKind,
+    /// A citation's `completion_detail` or a label's context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1050,6 +1053,7 @@ impl ProjectLanguageIndex {
                 values.push(LanguageCompletion {
                     text: label,
                     kind: CompletionKind::Label,
+                    detail: None,
                 });
             }
         }
@@ -1058,6 +1062,7 @@ impl ProjectLanguageIndex {
                 values.push(LanguageCompletion {
                     text: citation,
                     kind: CompletionKind::Citation,
+                    detail: None,
                 });
             }
         }
@@ -1276,6 +1281,7 @@ impl LanguageIndex {
             .map(|c| LanguageCompletion {
                 text: format!("\\{c}"),
                 kind: CompletionKind::Command,
+                detail: None,
             })
             .collect()
     }
