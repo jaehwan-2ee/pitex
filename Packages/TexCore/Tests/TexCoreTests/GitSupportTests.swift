@@ -21,6 +21,22 @@ final class GitSupportTests: XCTestCase {
         }
     }
 
+    func testCommitWithNothingStagedCommitsTrackedChangesOnly() {
+        func status(staged: [GitChange], unstaged: [GitChange]) -> GitStatus {
+            GitStatus(root: "/p", repoName: "p", branch: "main", upstream: nil, ahead: 0, behind: 0,
+                      staged: staged, unstaged: unstaged)
+        }
+        let edited = GitChange(path: "main.tex", originalPath: nil, kind: .modified, staged: false)
+        let output = GitChange(path: ".pitex-live/", originalPath: nil, kind: .untracked, staged: false)
+        XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [], unstaged: [edited, output]), message: " Fix "),
+                       [["commit", "-am", "Fix"]])
+        XCTAssertNil(GitSupport.commitSteps(status: status(staged: [], unstaged: [output]), message: "Fix"))
+        let staged = GitChange(path: "main.tex", originalPath: nil, kind: .modified, staged: true)
+        XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [staged], unstaged: [output]), message: "Fix"),
+                       [["commit", "-m", "Fix"]])
+        XCTAssertNil(GitSupport.commitSteps(status: status(staged: [staged], unstaged: []), message: "  "))
+    }
+
     func testCommitFilesPreserveNULDelimitedControlCharacters() {
         let renamed = "한글/새\tname\n.tex"
         XCTAssertEqual(GitSupport.parseCommitFiles("M\0a\tname.tex\0R100\0old.tex\0\(renamed)\0A\0 e\u{301}.tex\0"), [

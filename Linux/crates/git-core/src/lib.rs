@@ -1073,6 +1073,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_with_nothing_staged_commits_tracked_changes_only() {
+        let change = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
+        let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
+            root: "/p".into(),
+            repo_name: "p".into(),
+            branch: "main".into(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged,
+            unstaged,
+        };
+        let edited = change("main.tex", GitChangeKind::Modified, false);
+        let output = change(".pitex-live/", GitChangeKind::Untracked, false);
+        assert_eq!(
+            commit_steps(&status(vec![], vec![edited, output.clone()]), " Fix "),
+            Some(vec![vec!["commit".to_string(), "-am".into(), "Fix".into()]])
+        );
+        assert_eq!(commit_steps(&status(vec![], vec![output.clone()]), "Fix"), None);
+        let staged = change("main.tex", GitChangeKind::Modified, true);
+        assert_eq!(
+            commit_steps(&status(vec![staged.clone()], vec![output]), "Fix"),
+            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+        );
+        assert_eq!(commit_steps(&status(vec![staged], vec![]), "  "), None);
+    }
+
+    #[test]
     fn nul_commit_files_preserve_control_paths_and_rename_destinations() {
         let files = parse_commit_files("A\0한글\tname\n.tex\0R100\0old name.tex\0new\nname.tex\0D\0gone.tex\0");
         assert_eq!(files, [
