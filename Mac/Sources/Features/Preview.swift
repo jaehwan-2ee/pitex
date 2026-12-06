@@ -23,6 +23,7 @@ struct Preview: View {
     /// The page-number field's text while the user edits it.
     @State private var pageText = ""
     @FocusState private var pageFieldFocused: Bool
+    @FocusState private var findFieldFocused: Bool
     @State private var findVisible = false
     @State private var findQuery = ""
     @State private var sidebarVisible = false
@@ -296,6 +297,8 @@ struct Preview: View {
             .help(String(localized: "preview.find"))
             .accessibilityIdentifier("pitex.pdf.find")
             .onChange(of: findVisible) { _, visible in
+                // Opening the bar puts the caret in its field, as on Linux.
+                if visible { DispatchQueue.main.async { findFieldFocused = true } }
                 if !visible {
                     findQuery = ""
                     viewControls.find("")
@@ -318,6 +321,7 @@ struct Preview: View {
                 .onSubmit { viewControls.findStep(forward: !NSEvent.modifierFlags.contains(.shift)) }
                 .onChange(of: findQuery) { _, query in viewControls.find(query) }
                 .onExitCommand { findVisible = false }
+                .focused($findFieldFocused)
                 .accessibilityIdentifier("pitex.pdf.findField")
             Text(verbatim: findStatus)
                 .font(.caption.monospacedDigit())
@@ -1509,6 +1513,8 @@ final class PDFViewControls: ObservableObject {
             findCount = 0
             findIndex = nil
             showHits(reveal: false)
+            // The selected hit stays selected otherwise, still highlighted.
+            pdfView?.clearSelection()
             return
         }
         searching = true
