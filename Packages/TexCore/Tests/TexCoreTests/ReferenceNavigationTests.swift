@@ -215,7 +215,7 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(index.definition(of: try token(in: source, after: "{nope}{se"), from: "main.tex", root: "main.tex"), label)
     }
 
-    /// TeX and the build add `.tex` only to a name without an extension.
+    /// A name with an extension is read as written when it has no `.tex` file.
     func testIncludeTargetsThatHaveAnExtensionKeepIt() throws {
         let index = try definitionIndex()
         let source = "\\input{figs/plot.tikz} \\include{body.ltx} \\input{chap}"
@@ -225,6 +225,22 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(try definition("\\input{fi"), "figs/plot.tikz")
         XCTAssertEqual(try definition("\\include{bo"), "body.ltx")
         XCTAssertEqual(try definition("\\input{ch"), "chap.tex")
+    }
+
+    /// TeX reads `name.tex` before `name`, and BibTeX always adds `.bib`.
+    func testDottedIncludeNamesGetTexWhenThatFileIsInTheProject() throws {
+        let index = try ProjectLanguageIndex(snapshots: [
+            LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: "\\input{sections/3.1}\n"),
+            LanguageFileSnapshot(sourceID: "sections/3.1.tex", revision: 1, source: "\\section{Three One}\n"),
+        ])
+        let source = "\\input{sections/3.1} \\input{figs/plot.tikz} \\bibliography{refs.2024}"
+        func definition(_ needle: String) throws -> String? {
+            index.definition(of: try token(in: source, after: needle), from: "main.tex", root: "main.tex")?.sourceID
+        }
+        XCTAssertEqual(try definition("\\input{se"), "sections/3.1.tex")
+        XCTAssertEqual(try definition("\\input{fi"), "figs/plot.tikz")
+        XCTAssertEqual(try definition("\\bibliography{re"), "refs.2024.bib")
+        XCTAssertEqual(index.recursiveOutline(from: "main.tex").map(\.record.title), ["Three One"])
     }
 
     func testLabelContextIsTheDefiningLineWithoutTheLabel() throws {

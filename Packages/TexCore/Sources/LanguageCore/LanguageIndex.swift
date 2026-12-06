@@ -434,15 +434,16 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
     func resolve(_ target: String, from sourceID: String, root: String) -> String {
         let fromRoot = Self.join(target, relativeTo: root)
         let fromIncluder = Self.join(target, relativeTo: sourceID)
-        return snapshots[fromRoot] == nil && snapshots[fromIncluder] != nil ? fromIncluder : fromRoot
+        if snapshots[fromRoot] != nil { return fromRoot }
+        if snapshots[fromIncluder] != nil { return fromIncluder }
+        // TeX reads `name.tex` first and then `name` as written (`plot.tikz`).
+        let hasExtension = (target.split(separator: "/").last ?? "").dropFirst().contains(".")
+        return hasExtension ? Self.join(target, relativeTo: root, defaultExtension: nil) : fromRoot
     }
 
-    static func join(_ target: String, relativeTo sourceID: String, defaultExtension: String = "tex") -> String {
+    static func join(_ target: String, relativeTo sourceID: String, defaultExtension: String? = "tex") -> String {
         var resolvedTarget = target
-        // Like TeX and the build, only a file name without an extension gets one.
-        if !(resolvedTarget.split(separator: "/").last ?? "").dropFirst().contains(".") {
-            resolvedTarget += "." + defaultExtension
-        }
+        if let defaultExtension, !resolvedTarget.hasSuffix("." + defaultExtension) { resolvedTarget += "." + defaultExtension }
         guard !resolvedTarget.hasPrefix("/") else { return resolvedTarget }
         let directory: String
         if let slash = sourceID.lastIndex(of: "/") {

@@ -238,7 +238,7 @@ fn definitions_of_hyperref_and_crefrange_keys() {
     assert_eq!(index.definition(&token_after(source, "{nope}{se"), "main.tex", "main.tex"), label);
 }
 
-/// TeX and the build add `.tex` only to a name without an extension.
+/// A name with an extension is read as written when it has no `.tex` file.
 #[test]
 fn include_targets_that_have_an_extension_keep_it() {
     let index = definition_index();
@@ -247,6 +247,23 @@ fn include_targets_that_have_an_extension_keep_it() {
     assert_eq!(definition("\\input{fi").as_deref(), Some("figs/plot.tikz"));
     assert_eq!(definition("\\include{bo").as_deref(), Some("body.ltx"));
     assert_eq!(definition("\\input{ch").as_deref(), Some("chap.tex"));
+}
+
+/// TeX reads `name.tex` before `name`, and BibTeX always adds `.bib`.
+#[test]
+fn dotted_include_names_get_tex_when_that_file_is_in_the_project() {
+    let index = ProjectLanguageIndex::new(vec![
+        snapshot("main.tex", "\\input{sections/3.1}\n", TeXDialect::Latex),
+        snapshot("sections/3.1.tex", "\\section{Three One}\n", TeXDialect::Latex),
+    ])
+    .unwrap();
+    let source = "\\input{sections/3.1} \\input{figs/plot.tikz} \\bibliography{refs.2024}";
+    let definition = |needle: &str| index.definition(&token_after(source, needle), "main.tex", "main.tex").map(|l| l.source_id);
+    assert_eq!(definition("\\input{se").as_deref(), Some("sections/3.1.tex"));
+    assert_eq!(definition("\\input{fi").as_deref(), Some("figs/plot.tikz"));
+    assert_eq!(definition("\\bibliography{re").as_deref(), Some("refs.2024.bib"));
+    let titles: Vec<String> = index.recursive_outline("main.tex").into_iter().map(|item| item.record.title).collect();
+    assert_eq!(titles, ["Three One"]);
 }
 
 #[test]

@@ -1199,8 +1199,16 @@ impl ProjectLanguageIndex {
     fn resolve(&self, target: &str, source_id: &str, root: &str) -> String {
         let from_root = Self::join(target, root);
         let from_includer = Self::join(target, source_id);
-        if !self.snapshots.contains_key(&from_root) && self.snapshots.contains_key(&from_includer) {
-            from_includer
+        if self.snapshots.contains_key(&from_root) {
+            return from_root;
+        }
+        if self.snapshots.contains_key(&from_includer) {
+            return from_includer;
+        }
+        // TeX reads `name.tex` first and then `name` as written (`plot.tikz`).
+        let name = target.split('/').filter(|part| !part.is_empty()).next_back().unwrap_or("");
+        if name.chars().skip(1).any(|c| c == '.') {
+            Self::join_with_extension(target, root, "")
         } else {
             from_root
         }
@@ -1212,9 +1220,7 @@ impl ProjectLanguageIndex {
 
     fn join_with_extension(target: &str, source_id: &str, extension: &str) -> String {
         let mut resolved_target = target.to_string();
-        // Like TeX and the build, only a file name without an extension gets one.
-        let name = target.split('/').filter(|part| !part.is_empty()).next_back().unwrap_or("");
-        if !name.chars().skip(1).any(|c| c == '.') {
+        if !extension.is_empty() && !resolved_target.ends_with(&format!(".{extension}")) {
             resolved_target.push('.');
             resolved_target.push_str(extension);
         }
