@@ -3788,7 +3788,7 @@ final class WorkspaceModel: ObservableObject {
         var sources = 0
         var figures = 0
         var limited = false
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isPackageKey, .isHiddenKey]
         while let url = enumerator.nextObject() as? URL {
             if rootListing.failed {
                 throw PlatformPortError.accessDenied(scanRoot)
@@ -3799,9 +3799,12 @@ final class WorkspaceModel: ObservableObject {
                 break
             }
             let values = try? url.resourceValues(forKeys: keys)
-            // Dot entries stay hidden except the config files TeX tools read.
-            if url.lastPathComponent.hasPrefix("."), !Self.projectConfigFileNames.contains(url.lastPathComponent) {
-                if values?.isDirectory == true { enumerator.skipDescendants() }
+            // Hidden entries (a dot name or the Finder's hidden flag, such as
+            // ~/Library) stay hidden except the config files TeX tools read.
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") || values?.isHidden == true,
+               !(Self.projectConfigFileNames.contains(name) && values?.isDirectory == false) {
+                if values?.isDirectory != false { enumerator.skipDescendants() }
                 continue
             }
             if values?.isSymbolicLink == true {

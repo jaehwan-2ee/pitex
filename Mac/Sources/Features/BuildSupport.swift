@@ -474,8 +474,8 @@ struct TeXProjectResolver {
     mutating func initialDocument(in files: [URL]) -> URL? {
         let mains = files.filter { isMain($0) }
         // The last-ditch fallback stays textual — .tex first like before,
-        // then .bib — now that figures share the project list and can
-        // never be opened in the editor.
+        // then the first other source the editor opens; figures share the
+        // project list but never open in the editor.
         return mains.first { $0.lastPathComponent.lowercased() == "main.tex" }
             ?? mains.first
             ?? files.first { $0.pathExtension.lowercased() == "tex" }

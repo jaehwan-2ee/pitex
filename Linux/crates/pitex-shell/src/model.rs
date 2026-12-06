@@ -1484,8 +1484,8 @@ impl TeXProjectResolver {
             .cloned()
             .or_else(|| mains.into_iter().next())
             // The last-ditch fallback stays textual — .tex first like
-            // before, then .bib — now that figures share the project list
-            // and can never open in the editor.
+            // before, then the first other source the editor opens; figures
+            // share the project list but never open in the editor.
             .or_else(|| files.iter().find(|f| WorkspaceModel::is_tex(f)).cloned())
             .or_else(|| {
                 // A lone `.gitignore` does not make a folder a document.
