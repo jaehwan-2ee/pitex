@@ -144,6 +144,27 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fileURL), Data("saved π content".utf8))
     }
 
+    func testSaveThroughASymlinkWritesTheTargetAndKeepsTheLink() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let shared = root.appendingPathComponent("shared", isDirectory: true)
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+        let target = shared.appendingPathComponent("library.bib")
+        let link = root.appendingPathComponent("refs.bib")
+        try "baseline".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "shared/library.bib")
+
+        let save = FoundationAtomicDocumentStore().save(text: "edit", to: link, expectedBaselineHash: .hashing("baseline"))
+
+        XCTAssertEqual(save, .saved(PersistedDocument(text: "edit")))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), "shared/library.bib")
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "edit")
+        for folder in [root, shared] {
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            XCTAssertFalse(names.contains { $0.hasSuffix(".tmp") }, "\(names)")
+        }
+    }
+
     func testSaveKeepsTheOriginalFileMode() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

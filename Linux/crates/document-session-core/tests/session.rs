@@ -426,6 +426,27 @@ fn replace_bytes_renames_over_the_destination_and_leaves_a_symlink_target() {
 
 #[cfg(unix)]
 #[test]
+fn saving_through_a_symlink_writes_the_target_and_keeps_the_link() {
+    let root = temp_root();
+    let shared = root.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let target = shared.join("library.bib");
+    let link = root.join("refs.bib");
+    std::fs::write(&target, b"baseline").unwrap();
+    std::os::unix::fs::symlink("shared/library.bib", &link).unwrap();
+
+    let outcome = AtomicDocumentStore::new().save("edit", &link, Some(DiskContentHash::hashing("baseline")));
+
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&target).unwrap(), b"edit");
+    assert!(std::fs::read_dir(&root).unwrap().chain(std::fs::read_dir(&shared).unwrap()).all(|entry| {
+        !entry.unwrap().file_name().to_string_lossy().contains(".tmp")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
 fn saving_keeps_the_original_file_mode() {
     use std::os::unix::fs::PermissionsExt;
     let root = temp_root();
