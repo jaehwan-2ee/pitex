@@ -189,6 +189,27 @@ struct DocumentTodoItem: Identifiable, Hashable, Sendable {
     let done: Bool
 }
 
+/// The navigation sheet a workspace shows: Quick Open (⌘P), Go to Line
+/// (⌘L), Go to Symbol (⇧⌘O) or Rename Label (F2) for the key it holds.
+enum NavigationPrompt: Identifiable, Hashable {
+    case quickOpen
+    case goToLine
+    case goToSymbol
+    case renameLabel(String)
+    var id: Self { self }
+}
+
+/// One Quick Open file or Go to Symbol heading/label row. `file` nil is the
+/// active document; `line` nil opens the file where it was left.
+struct NavigationItem: Identifiable, Hashable {
+    let id: String
+    let title: String
+    var detail = ""
+    var indent = 0
+    let file: URL?
+    var line: Int?
+}
+
 actor NativeDocumentSessionPort: AppPorts.DocumentSessionPort {
     let session: DocumentSessionCore.DocumentSession
     private let didChange: @MainActor @Sendable (DocumentSessionCore.DocumentSnapshot) -> Void
@@ -367,6 +388,11 @@ final class WorkspaceModel: ObservableObject {
         }
     }
     @Published var showingOpenViaSSH = false
+    @Published var navigationPrompt: NavigationPrompt?
+    /// Go to Definition's and Rename Label's outcome, shown in the editor
+    /// footer for a few seconds.
+    @Published private(set) var navigationNote: String?
+    private var navigationNoteTask: Task<Void, Never>?
     /// Manual remote saves are serialized; local disk writes never upload.
     var manualRemoteSaveTask: Task<String?, Never>?
     /// Local compiler previews pause while an explicit SSH save commits sources.
@@ -524,6 +550,9 @@ final class WorkspaceModel: ObservableObject {
     private var indexedAsProject = false
     /// `\bibitem` keys from the last index.
     private var indexedBibitems: [String] = []
+    /// The last structure refresh's index and its root ID, kept for Go to
+    /// Definition and Rename Label.
+    private var languageIndex: (index: ProjectLanguageIndex, root: String)?
 
     /// Build issues followed by static ones — what the Issues pane, the
     /// gutter and Next/Previous Issue show.
@@ -1775,6 +1804,7 @@ final class WorkspaceModel: ObservableObject {
         consoleSection = .assistant
         outlineItems = []
         labelItems = []
+        languageIndex = nil
         staticIssues = []
         bibtexSnapshotCache = [:]
         structureGeneration &+= 1
@@ -2512,6 +2542,8 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private struct IndexedStructure: Sendable {
+        var index: ProjectLanguageIndex
+        var root: String
         var isProject: Bool
         var bibitems: [String]
         var outline: [DocumentOutlineItem]
@@ -2839,6 +2871,8 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         return IndexedStructure(
+            index: index,
+            root: indexed.root,
             isProject: indexed.isProject,
             bibitems: bibitems,
             outline: outline,
@@ -2849,6 +2883,7 @@ final class WorkspaceModel: ObservableObject {
 
     private func applyLanguageIndex(_ indexed: IndexedStructure?) {
         indexedAsProject = indexed?.isProject ?? false
+        languageIndex = indexed.map { ($0.index, $0.root) }
         indexedBibitems = indexed?.bibitems ?? []
         guard let indexed else {
             if !outlineItems.isEmpty { outlineItems = [] }
@@ -3130,6 +3165,169 @@ final class WorkspaceModel: ObservableObject {
             return diskText + separator + "% TODO: \n"
         }
         if result == .saved { await refreshTodosFromDisk() }
+    }
+
+    // MARK: - Navigation
+
+    /// Quick Open's project files, or Go to Symbol's headings then labels,
+    /// matching `query`.
+    func navigationItems(_ prompt: NavigationPrompt, query: String) -> [NavigationItem] {
+        switch prompt {
+        case .quickOpen:
+            guard let root = projectURL else { return [] }
+            var files: [String: URL] = [:]
+            for url in projectFiles where Self.isSourceFile(url) {
+                if let path = try? Self.relativePath(for: url, root: root).rawValue { files[path] = url }
+            }
+            return QuickOpen.filter(query: query, candidates: Array(files.keys)).map {
+                NavigationItem(id: $0, title: $0, file: files[$0])
+            }
+        case .goToSymbol:
+            let activeName = activeDocumentURL?.lastPathComponent ?? ""
+            let top = outlineItems.map(\.level).min() ?? 0
+            let rows = outlineItems.map {
+                NavigationItem(id: "outline:" + $0.id, title: $0.title, detail: "\($0.file?.lastPathComponent ?? activeName):\($0.line)",
+                               indent: $0.level - top, file: $0.file, line: $0.line)
+            } + labelItems.map {
+                NavigationItem(id: "label:" + $0.id, title: $0.name, detail: "\($0.file?.lastPathComponent ?? activeName):\($0.line)",
+                               file: $0.file, line: $0.line)
+            }
+            let needle = query.lowercased()
+            return needle.isEmpty ? rows : rows.filter { $0.title.lowercased().contains(needle) }
+        case .goToLine, .renameLabel:
+            return []
+        }
+    }
+
+    func acceptNavigationItem(_ item: NavigationItem) {
+        navigationPrompt = nil
+        Task {
+            if let line = item.line {
+                await reveal(file: item.file, line: line)
+            } else if let file = item.file {
+                await activateDocument(file)
+            }
+        }
+    }
+
+    /// Go to Line's `N` or `N:C`, both 1-based; false for anything else.
+    func goToLine(_ input: String) -> Bool {
+        let parts = input.trimmingCharacters(in: .whitespaces).split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count <= 2, let line = Int(parts[0]), line > 0,
+              let column = parts.count == 2 ? Int(parts[1]) : 1, column > 0 else { return false }
+        navigationPrompt = nil
+        jumpTo(line: line, column: column - 1)
+        return true
+    }
+
+    /// F12: the label, bibliography entry or file the token at the caret
+    /// names; a graphic opens in its default app.
+    func goToDefinition() async {
+        guard let token = referenceTokenAtCaret(), let active = activeDocumentURL, let root = projectURL else { return }
+        let missing = String(format: String(localized: "navigation.no_definition"), token.key)
+        if token.kind == .graphic {
+            var resolver = TeXProjectResolver()
+            resolver.diskCache = resolverDiskCache
+            if let text = environment?.editor.textView.string { resolver.activeText = (active, text) }
+            guard let url = resolver.graphic(token.key, in: active, main: buildSourceURL() ?? active) else {
+                return showNavigationNote(missing)
+            }
+            NSWorkspace.shared.open(url)
+            return
+        }
+        guard let indexed = languageIndex,
+              let location = indexed.index.definition(
+                of: token, from: active.resolvingSymlinksInPath().standardizedFileURL.path, root: indexed.root)
+        else { return showNavigationNote(missing) }
+        // Index IDs are canonical paths; open the project's own URL for the file.
+        let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let url = location.sourceID.hasPrefix(prefix)
+            ? root.appendingPathComponent(String(location.sourceID.dropFirst(prefix.count)))
+            : URL(fileURLWithPath: location.sourceID)
+        guard isActiveDocument(url) || projectFiles.contains(url) else { return showNavigationNote(missing) }
+        let source = indexed.index.snapshots[location.sourceID]?.source ?? ""
+        let lines = source.utf8.prefix(location.range.utf8Offset).split(separator: 10, omittingEmptySubsequences: false)
+        await reveal(file: isActiveDocument(url) ? nil : url, line: lines.count,
+                     column: lines.last.map { String(decoding: $0, as: UTF8.self).utf16.count } ?? 0)
+    }
+
+    /// F2: asks for a new name for the `\label` or reference at the caret.
+    func beginRenameLabel() {
+        guard let token = referenceTokenAtCaret(), token.kind == .label || token.kind == .reference else { return }
+        navigationPrompt = .renameLabel(token.key)
+    }
+
+    /// Renames label `old` in every project .tex file: the active document
+    /// as one undo step, the others on disk. Nothing changes while a file
+    /// that uses the label has unsaved edits in another tab. Returns the
+    /// problem to show in the prompt, nil once renamed.
+    func renameLabel(_ old: String, to new: String) async -> String? {
+        guard ProjectLanguageIndex.isValidLabel(new) else { return String(localized: "navigation.rename_invalid") }
+        guard new != old else { navigationPrompt = nil; return nil }
+        guard !projectLabels.contains(new) else { return String(format: String(localized: "navigation.rename_exists"), new) }
+        guard let root = projectURL else { return nil }
+        var unsaved: [String: String] = [:]
+        for session in registeredSessions {
+            let snapshot = await session.snapshot()
+            if snapshot.saveState != .clean { unsaved[session.path.rawValue] = snapshot.text }
+        }
+        let others = projectFiles.filter { $0.pathExtension.lowercased() == "tex" && !isActiveDocument($0) }
+        let unsavedTexts = unsaved
+        let affected = await Task.detached(priority: .userInitiated) {
+            others.compactMap { url -> (url: URL, dirty: Bool)? in
+                let dirtyText = (try? WorkspaceModel.relativePath(for: url, root: root).rawValue).flatMap { unsavedTexts[$0] }
+                guard let text = dirtyText ?? (try? WorkspaceModel.readExactUTF8(url)),
+                      ProjectLanguageIndex.renameLabel(in: text, from: old, to: new).count > 0 else { return nil }
+                return (url, dirtyText != nil)
+            }
+        }.value
+        if let blocked = affected.first(where: { $0.dirty }) {
+            return String(format: String(localized: "navigation.rename_dirty"), blocked.url.lastPathComponent)
+        }
+        navigationPrompt = nil
+        var count = 0, files = 0
+        if let textView = environment?.editor.textView,
+           case let renamed = ProjectLanguageIndex.renameLabel(in: textView.string, from: old, to: new), renamed.count > 0 {
+            let span = ProjectSearch.changedSpan(textView.string, renamed.text)
+            let range = NSRange(span.range)
+            if textView.shouldChangeText(in: range, replacementString: span.replacement) {
+                textView.replaceCharacters(in: range, with: span.replacement)
+                textView.didChangeText()
+                count += renamed.count
+                files += 1
+            }
+        }
+        for file in affected {
+            var replaced = 0
+            if case .saved = await transformFileOnDisk(file.url, { text in
+                let renamed = ProjectLanguageIndex.renameLabel(in: text, from: old, to: new)
+                replaced = renamed.count
+                return renamed.count > 0 ? renamed.text : nil
+            }) {
+                count += replaced
+                files += 1
+            }
+        }
+        showNavigationNote(String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)"))
+        return nil
+    }
+
+    /// The reference-like token at the caret of the live editor text.
+    private func referenceTokenAtCaret() -> ReferenceToken? {
+        guard let textView = environment?.editor.textView else { return nil }
+        let text = textView.string as NSString
+        let caret = min(textView.selectedRange().location, text.length)
+        return ReferenceToken.at(source: textView.string, utf8Offset: text.substring(to: caret).utf8.count)
+    }
+
+    private func showNavigationNote(_ note: String) {
+        navigationNote = note
+        navigationNoteTask?.cancel()
+        navigationNoteTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            self?.navigationNote = nil
+        }
     }
 
     // MARK: - Project search
@@ -4006,9 +4204,12 @@ private struct WorkspaceCommandContent: Commands {
             }
             Button("command.open_via_ssh") { workspace.presentOpenViaSSH() }
                 .accessibilityIdentifier("pitex.command.openViaSSH")
+            Button("command.quick_open") { workspace.navigationPrompt = .quickOpen }
+                .keyboardShortcut("p")
+                .disabled(!workspace.hasProject)
             Divider()
             Button("command.pin_build_target") { workspace.togglePinnedBuildTarget() }
-                .keyboardShortcut("p", modifiers: [.command])
+                .keyboardShortcut("p", modifiers: [.command, .shift])
                 .disabled(workspace.activeDocumentURL == nil)
             Divider()
             // Closes the project; an empty window closes itself, like VS
@@ -4035,6 +4236,19 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut("/", modifiers: [.command])
                 .disabled(workspace.documentSaveState == nil)
+            Divider()
+            Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
+                .keyboardShortcut("l")
+                .disabled(workspace.environment == nil)
+            Button("command.go_to_symbol") { workspace.navigationPrompt = .goToSymbol }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .disabled(!workspace.hasProject)
+            Button("command.go_to_definition") { Task { await workspace.goToDefinition() } }
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF12FunctionKey)!)), modifiers: [])
+                .disabled(workspace.environment == nil)
+            Button("command.rename_label") { workspace.beginRenameLabel() }
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
+                .disabled(workspace.environment == nil)
             Divider()
             Button("command.send_selection_ai") { workspace.sendSelectionToAssistant() }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
@@ -4355,6 +4569,9 @@ private struct WorkspaceWindow: View {
             }
             .sheet(isPresented: $workspace.showingOpenViaSSH) {
                 OpenViaSSHSheet(workspace: workspace, store: workspace.settings)
+            }
+            .sheet(item: $workspace.navigationPrompt) { prompt in
+                NavigationSheet(workspace: workspace, prompt: prompt)
             }
             // Coming back to a remote project's window picks up edits made
             // on the device meanwhile.
