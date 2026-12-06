@@ -18,7 +18,7 @@ public enum QuickOpen {
             for scalar in lower.unicodeScalars where matched < scalars.count && scalar == scalars[matched] { matched += 1 }
             return matched == scalars.count ? (2, path) : nil
         }
-        .sorted { ($0.tier, $0.path.utf8.count, $0.path) < ($1.tier, $1.path.utf8.count, $1.path) }
+        .sorted { ($0.tier, $0.path.unicodeScalars.count, $0.path) < ($1.tier, $1.path.unicodeScalars.count, $1.path) }
         .map(\.path)
     }
 }

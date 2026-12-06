@@ -241,7 +241,8 @@ extension ProjectLanguageIndex {
         while lineStart > 0, bytes[lineStart - 1] != 10, bytes[lineStart - 1] != 13 { lineStart -= 1 }
         var cursor = range.endUTF8Offset
         while cursor < bytes.count, bytes[cursor] != 10, bytes[cursor] != 13 { cursor += 1 }
-        var context = (text(lineStart..<range.utf8Offset) + " " + text(range.endUTF8Offset..<cursor)).trimmingWhitespace()
+        var context = String(decoding: bytes[lineStart..<range.utf8Offset] + bytes[range.endUTF8Offset..<cursor], as: UTF8.self)
+            .trimmingWhitespace()
         if context.isEmpty || context.isBareBegin {
             while cursor < bytes.count {
                 while cursor < bytes.count, bytes[cursor] == 10 || bytes[cursor] == 13 { cursor += 1 }
@@ -255,9 +256,7 @@ extension ProjectLanguageIndex {
             }
         }
         context = context.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        if context.unicodeScalars.count > 80 {
-            context = String(String.UnicodeScalarView(context.unicodeScalars.prefix(80))) + "…"
-        }
+        if context.count > 80 { context = String(context.prefix(80)) + "…" }
         return (SourceLocation(sourceID: label.sourceID, range: range), context)
     }
 
