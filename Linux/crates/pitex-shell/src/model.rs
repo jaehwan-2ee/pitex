@@ -1684,6 +1684,9 @@ pub struct WorkspaceModel {
     /// blanks the preview. `latest_built_pdf_name` mirrors
     /// `retained.artifact` and stays the fetch/display handle.
     pub retained_pdf: Option<RetainedPdf>,
+    /// The bytes of a just-built PDF over the orchestrator's in-memory cap,
+    /// read by the build worker for the run that publishes them.
+    built_pdf_over_cap: Arc<std::sync::Mutex<Option<(BuildID, Arc<[u8]>)>>>,
     pub latest_built_pdf_name: Option<String>,
     pub synctex_binding: Option<SyncTeXBinding>,
     /// Stamps issued `refreshBinding` calls — a build start or context
@@ -1874,6 +1877,7 @@ impl WorkspaceModel {
             }),
             low_power: std::rc::Rc::new(|| false),
             retained_pdf: None,
+            built_pdf_over_cap: Arc::default(),
             latest_built_pdf_name: None,
             synctex_binding: None,
             binding_refresh_seq: Cell::new(0),
@@ -5948,6 +5952,8 @@ impl WorkspaceModel {
         self.build_issues.clear();
 
         let orchestrator = self.build_orchestrator.clone();
+        let built_pdf_over_cap = self.built_pdf_over_cap.clone();
+        let built_pdf_url = self.project_url.as_ref().map(|root| root.join(&output_pdf));
         // The UI explicitly saved/uploaded sources before requesting a
         // remote final build. A build itself must not upload newer edits.
         let remote_build = self.remote.as_ref().map(|r| r.executor.clone());
@@ -5976,6 +5982,15 @@ impl WorkspaceModel {
                         });
                     }),
                 );
+                // The orchestrator keeps no bytes of a PDF over its cap: the
+                // one copy the preview shows is read here, off the UI thread.
+                if matches!(&outcome, Ok(o) if matches!(o.lifecycle, BuildLifecycle::Succeeded { .. })) {
+                    let bytes = built_pdf_url
+                        .filter(|url| file_len(url).is_some_and(|len| len > build_core::MAX_BUILD_PDF_BYTES))
+                        .and_then(|url| std::fs::read(url).ok())
+                        .map(Arc::from);
+                    *built_pdf_over_cap.lock().unwrap() = bytes.map(|bytes| (build_id.clone(), bytes));
+                }
                 let _ = sink.send(WorkspaceMessage::BuildFinished {
                     build: build_id.clone(),
                     outcome: outcome.map_err(|e| e.to_string()),
@@ -6040,6 +6055,7 @@ impl WorkspaceModel {
         } else {
             // Retired or unrecognized scheduler token: release busy state
             // without publishing an artifact, error, or SyncTeX binding.
+            self.built_pdf_over_cap.lock().unwrap().take();
             if self.is_building() {
                 self.restore_retained_state();
             }
@@ -6073,9 +6089,13 @@ impl WorkspaceModel {
                 self.build_issues = outcome.issues.clone();
                 match outcome.lifecycle {
                     BuildLifecycle::Succeeded { .. } => {
-                        let pdf = self
+                        let over_cap = self.built_pdf_over_cap.lock().unwrap().take();
+                        // One copy, shared by the viewer and the build state.
+                        let pdf: Arc<[u8]> = self
                             .build_orchestrator
                             .successful_pdf()
+                            .map(Arc::from)
+                            .or_else(|| over_cap.filter(|(build, _)| *build == run.build).map(|(_, bytes)| bytes))
                             .unwrap_or_default();
                         self.set_retained_pdf(
                             output_pdf.to_string(),
@@ -6085,7 +6105,7 @@ impl WorkspaceModel {
                         let hash = self.retained_pdf.as_ref().map(|r| r.hash).unwrap_or(0);
                         self.build_state = WorkspaceBuildState::Succeeded {
                             hash,
-                            pdf: pdf.into(),
+                            pdf,
                             log: self.build_log_text.clone(),
                         };
                         if let Some(root) = self.project_url.clone() {
@@ -7119,10 +7139,11 @@ fn append_build_log(log: &mut String, text: &str) {
 }
 
 fn append_build_log_capped(log: &mut String, text: &str, limit: usize) {
-    if log.len() >= limit {
+    let mark = "\n[build log truncated]\n";
+    // A char-boundary cut can stop a few bytes short of the cap: the mark ends it.
+    if log.len() >= limit || log.ends_with(mark) {
         return;
     }
-    let mark = "\n[build log truncated]\n";
     let room = limit - log.len();
     if text.len() <= room {
         log.push_str(text);
@@ -7278,6 +7299,19 @@ mod build_log_cap {
         append_build_log_capped(&mut log, "more", 12);
         assert_eq!(log, stopped);
         assert!(log.is_char_boundary(log.len()));
+    }
+
+    #[test]
+    fn a_truncated_build_log_never_grows_again() {
+        let mark = "\n[build log truncated]\n";
+        let limit = 5 + mark.len() + 5;
+        let mut log = String::new();
+        append_build_log_capped(&mut log, "hello", limit);
+        append_build_log_capped(&mut log, &"한".repeat(20), limit);
+        assert_eq!(log, format!("hello한{mark}"));
+        append_build_log_capped(&mut log, "y", limit);
+        append_build_log_capped(&mut log, &"z".repeat(40), limit);
+        assert_eq!(log, format!("hello한{mark}"));
     }
 
     #[test]
