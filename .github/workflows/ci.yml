@@ -463,7 +463,9 @@ jobs:
           for transport in 0 1; do
             echo "::group::PITEX_TEST_SSH_SESSION=$transport"
             PITEX_TEST_SSH_SESSION=$transport cargo test -p remote-core --test remote_core --test session_live -- --nocapture
-            PITEX_TEST_SSH_SESSION=$transport GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::remote_save_lifecycle_tests::ssh_save_and_close_wait_for_remote_sources -- --ignored --exact --nocapture
+            for test in ssh_save_and_close_wait_for_remote_sources ssh_save_refreshes_the_git_pane ssh_git_pane_idle_poll; do
+              PITEX_TEST_SSH_SESSION=$transport GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::remote_save_lifecycle_tests::$test" -- --ignored --exact --nocapture
+            done
             echo "::endgroup::"
           done
       - name: Agent update through the real Settings button (Bun and npm)
@@ -507,6 +509,21 @@ jobs:
       - name: Symbols palette inserts at the caret
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib symbol_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Sidebar file operations end to end (local and SSH)
+        run: |
+          for test in workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu workspace_tree_remote_ssh_operations_and_unavailable_actions; do
+            GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "workspace_tree::gtk_tests::$test" -- --ignored --exact --nocapture
+          done
+        working-directory: Linux
+      - name: Window, card and parity checks that each need their own GTK process
+        run: |
+          for test in app_ui::startup_tests::saved_workspace_starts_at_open_and_os_files_still_open app_ui::startup_tests::git_diff_surface_renders_to_png app_ui::tool_card_tests::untyped_card_shows_its_command_and_stays_open_across_updates app_ui::approval_card_tests::approval_cards_render_and_gate_submit app_ui::parity_shots::header_bar_visible_on_every_page app_ui::parity_shots::pickers_use_native_widgets app_ui::parity_shots::markdown_preview_renders_scrolls_and_exports chat_view::tests::nested_lists_with_long_items_measure_in_linear_time; do
+            echo "::group::$test"
+            GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "$test" -- --ignored --exact --nocapture
+            echo "::endgroup::"
+          done
+          GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --test project_replace -- --ignored --nocapture
+        working-directory: Linux
       - name: Native GTK editing and PDF worker checks
         run: xvfb-run -a cargo test -p pitex-shell --test native -- --ignored
         working-directory: Linux
@@ -524,6 +541,16 @@ jobs:
         working-directory: Linux
       - name: The incremental highlight pass matches a full one under random edits
         run: GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test -p pitex-shell --lib highlight_parity_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: PDF, project, typing-pause, search and Git performance budgets
+        # Release builds, like the 8 MB document check above, so the budgets
+        # measure the shipped code rather than debug overhead.
+        run: |
+          for test in pdf_perf_tests project_perf_tests typing_pause_perf_tests; do
+            GSK_RENDERER=cairo xvfb-run -a -s "-screen 0 1600x1000x24" dbus-run-session -- cargo test --release -p pitex-shell --lib "app_ui::$test" -- --ignored --nocapture --test-threads=1
+          done
+          cargo test --release -p project-core --test search_perf -- --ignored --nocapture
+          cargo test -p pitex-shell --lib git::tests::git_service_performance -- --ignored --exact --nocapture
         working-directory: Linux
       - name: Full window startup and small project check
         run: |
