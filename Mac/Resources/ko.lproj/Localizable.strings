@@ -256,6 +256,7 @@
 "command.toggle_inspector" = "오른쪽 사이드바 토글";
 "command.toggle_bottom" = "하단 패널 토글";
 "command.toggle_sidebar" = "왼쪽 사이드바 토글";
+"command.split_editor" = "편집기 분할";
 "command.find_in_project" = "프로젝트에서 찾기…";
 
 "editor.show_sidebar" = "사이드바 보기";

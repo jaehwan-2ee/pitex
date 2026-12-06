@@ -1,4 +1,5 @@
 import AppKit
+import EditorMacAdapter
 import LanguageCore
 import SwiftUI
 
@@ -446,38 +447,14 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private var editor: some View {
-        if let environment = workspace.environment {
-            EditorContainerView(
-                adapter: environment.editor,
-                minimapVisible: settingsStore.minimap,
-                foldingEnabled: settingsStore.codeFolding,
-                tabWidth: Int(settingsStore.settings.editor.tabWidth),
-                insertsSpaces: settingsStore.settings.editor.insertsSpaces,
-                wrapsLines: settingsStore.settings.editor.wrapsLines,
-                spellCheckEnabled: settingsStore.spellCheck,
-                completesDelimiters: settingsStore.settings.editor.completesDelimiters,
-                spellCheckLanguage: settingsStore.spellCheckLanguage,
-                applySpellCheckLanguage: SettingsStore.applySpellCheckLanguage,
-                completion: workspace.completion,
-                onSyncRequest: { line, column in
-                    Task { await workspace.syncForward(line: line, column: column) }
-                },
-                onBuildRequest: {
-                    Task { await workspace.startBuild() }
-                },
-                scrollSync: workspace.activeDocumentIsMarkdown ? workspace.markdownScrollSync : nil,
-                equationPreview: workspace.equationPreview,
-                issues: workspace.activeIssues,
-                onFileDrop: { [weak workspace] urls, option in
-                    workspace?.dropSnippetForEditor(urls: urls, optionPressed: option)
-                },
-                onImagePaste: { [weak workspace] png, selection in
-                    workspace?.pasteImageForEditor(png, replacing: selection) ?? false
-                }
-            )
-                .id(ObjectIdentifier(environment.editor))
+        if workspace.environment != nil {
+            // Keyed by editor, each pane keeps its NSView through focus swaps
+            // and when the split closes: folds, scroll and undo survive.
+            HStack(spacing: 1) {
+                ForEach(workspace.editorPanes, id: \.self) { editorPane($0) }
+            }
+                .background(Color(nsColor: .separatorColor))
                 .disabled(workspace.fileOperationsInFlight > 0)
-                .accessibilityIdentifier("pitex.editor")
                 // Appearance edits (theme/font/colors) re-apply through
                 // updateNSView and a fresh highlight pass.
                 .onChange(of: appearance.colorRevision) { workspace.rehighlight() }
@@ -486,6 +463,50 @@ struct WorkspaceView: View {
             ContentUnavailableView("editor.no_document", systemImage: "doc")
                 .accessibilityIdentifier("pitex.editor.empty")
         }
+    }
+
+    /// One editor pane. Only the focused one drives completion, the equation
+    /// preview and Markdown scroll sync.
+    private func editorPane(_ adapter: EditorMacAdapter) -> some View {
+        let focused = adapter === workspace.environment?.editor
+        return EditorContainerView(
+            adapter: adapter,
+            minimapVisible: settingsStore.minimap,
+            foldingEnabled: settingsStore.codeFolding,
+            tabWidth: Int(settingsStore.settings.editor.tabWidth),
+            insertsSpaces: settingsStore.settings.editor.insertsSpaces,
+            wrapsLines: settingsStore.settings.editor.wrapsLines,
+            spellCheckEnabled: settingsStore.spellCheck,
+            completesDelimiters: settingsStore.settings.editor.completesDelimiters,
+            spellCheckLanguage: settingsStore.spellCheckLanguage,
+            applySpellCheckLanguage: SettingsStore.applySpellCheckLanguage,
+            completion: focused ? workspace.completion : nil,
+            onSyncRequest: { line, column in
+                Task {
+                    // ⌘-click in the passive pane focuses it; SyncTeX reads the focused document.
+                    if adapter !== workspace.environment?.editor { await workspace.focusPassivePane() }
+                    await workspace.syncForward(line: line, column: column)
+                }
+            },
+            onBuildRequest: {
+                Task { await workspace.startBuild() }
+            },
+            scrollSync: focused && workspace.activeDocumentIsMarkdown ? workspace.markdownScrollSync : nil,
+            equationPreview: focused ? workspace.equationPreview : nil,
+            issues: workspace.issues(for: focused ? workspace.activeDocumentURL : workspace.splitPane?.split.other),
+            onFileDrop: { [weak workspace] urls, option in
+                workspace?.dropSnippetForEditor(urls: urls, optionPressed: option)
+            },
+            onImagePaste: { [weak workspace] png, selection in
+                workspace?.pasteImageForEditor(png, replacing: selection) ?? false
+            }
+        )
+            .accessibilityIdentifier(focused ? "pitex.editor" : "pitex.editor.secondary")
+            .overlay(alignment: .top) {
+                if focused, workspace.splitPane != nil {
+                    Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
+                }
+            }
     }
 
     /// Bottom icon row under the editor: panel toggles on the left, word

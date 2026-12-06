@@ -99,6 +99,11 @@ pub struct UiHandles {
     pub inner_paned: RefCell<Option<gtk4::Paned>>,
     pub console_paned: RefCell<Option<gtk4::Paned>>,
     pub editor_scroller: RefCell<Option<gtk4::ScrolledWindow>>,
+    pub editor_row: RefCell<Option<gtk4::Box>>,
+    pub split_paned: RefCell<Option<gtk4::Paned>>,
+    pub split_box: RefCell<Option<gtk4::Box>>,
+    pub split_header: RefCell<Option<gtk4::Label>>,
+    pub split_view: RefCell<Option<sourceview5::View>>,
     /// Overlay wrapping `editor_scroller`; hosts the fold chip layer and
     /// the ghost-completion label.
     pub editor_overlay: RefCell<Option<gtk4::Overlay>>,
@@ -369,6 +374,9 @@ pub struct AppState {
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
+    /// Passive side-by-side split pane state (focused pane always shows
+    /// `model.active_document_url`).
+    pub editor_split: Option<editor_feature::editor_split::EditorSplit>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -621,6 +629,7 @@ impl AppState {
             search: None,
             project_search: ProjectSearchState::default(),
             fold: None,
+            editor_split: None,
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -1176,6 +1185,15 @@ impl AppState {
         if let (Some(scheme), Some(editor)) = (manager.scheme("pitex-dynamic"), &self.editor) {
             editor.buffer().set_style_scheme(Some(&scheme));
         }
+        if let Some(scheme) = manager.scheme("pitex-dynamic") {
+            UI.with(|ui| {
+                if let Some(view) = ui.split_view.borrow().as_ref() {
+                    if let Ok(buf) = view.buffer().downcast::<sourceview5::Buffer>() {
+                        buf.set_style_scheme(Some(&scheme));
+                    }
+                }
+            });
+        }
     }
 
     /// GtkSourceView style schemes don't cover all eleven roles, so token
@@ -1234,6 +1252,103 @@ impl AppState {
         // document text share family and size.
         self.completion.refresh_font(&self.editor_font_desc());
         self.sync_equation_preview();
+        self.sync_split_pane();
+    }
+
+    pub fn toggle_split_editor(&mut self) {
+        self.editor_split = editor_feature::editor_split::EditorSplit::toggled(
+            self.editor_split.as_ref(),
+            self.model.active_document_url.as_deref(),
+        );
+        self.sync_split_pane();
+    }
+
+    pub fn focus_passive_pane(&mut self) {
+        let (Some(split), Some(active)) = (self.editor_split.clone(), self.model.active_document_url.clone()) else {
+            return;
+        };
+        let target = split.other.clone();
+        self.editor_split = Some(split.swapped(&active));
+        if target != active {
+            if let Some(tx) = self.tx.clone() {
+                self.model.activate_document(target, tx);
+            }
+            self.drain_side_effects();
+            self.refresh_after_document_change();
+        }
+        self.sync_split_pane();
+        if let Some(editor) = &self.editor {
+            editor.view().grab_focus();
+        }
+    }
+
+    /// Synchronizes the passive split pane's visibility, side placement, header
+    /// label, buffer text, and editor preferences.
+    pub fn sync_split_pane(&self) {
+        let settings = &self.store.settings.editor;
+        UI.with(|ui| {
+            let (Some(paned), Some(editor_row), Some(split_box), Some(header), Some(view)) = (
+                ui.split_paned.borrow().clone(),
+                ui.editor_row.borrow().clone(),
+                ui.split_box.borrow().clone(),
+                ui.split_header.borrow().clone(),
+                ui.split_view.borrow().clone(),
+            ) else {
+                return;
+            };
+            let Some(split) = &self.editor_split else {
+                if paned.start_child().as_ref() != Some(editor_row.upcast_ref()) {
+                    paned.set_start_child(None::<&gtk4::Widget>);
+                    paned.set_end_child(None::<&gtk4::Widget>);
+                    paned.set_start_child(Some(&editor_row));
+                } else if paned.end_child().is_some() {
+                    paned.set_end_child(None::<&gtk4::Widget>);
+                }
+                split_box.set_visible(false);
+                return;
+            };
+            let name = split
+                .other
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            header.set_text(&name);
+            let text = self
+                .open_document_text(&split.other)
+                .or_else(|| std::fs::read_to_string(&split.other).ok())
+                .unwrap_or_default();
+            let buf = view.buffer();
+            let current = buf.text(&buf.start_iter(), &buf.end_iter(), true);
+            if current.as_str() != text.as_str() {
+                buf.set_text(&text);
+            }
+            view.set_tab_width(settings.tab_width as u32);
+            view.set_wrap_mode(if settings.wraps_lines {
+                gtk4::WrapMode::Word
+            } else {
+                gtk4::WrapMode::None
+            });
+            view.set_show_line_numbers(true);
+            split_box.set_visible(true);
+            let want_start: gtk4::Widget = if split.focus_right {
+                split_box.clone().upcast()
+            } else {
+                editor_row.clone().upcast()
+            };
+            let want_end: gtk4::Widget = if split.focus_right {
+                editor_row.clone().upcast()
+            } else {
+                split_box.clone().upcast()
+            };
+            if paned.start_child().as_ref() != Some(&want_start)
+                || paned.end_child().as_ref() != Some(&want_end)
+            {
+                paned.set_start_child(None::<&gtk4::Widget>);
+                paned.set_end_child(None::<&gtk4::Widget>);
+                paned.set_start_child(Some(&want_start));
+                paned.set_end_child(Some(&want_end));
+            }
+        });
     }
 
     /// Unsaved text of an open document — the equation preview reads
@@ -1332,6 +1447,7 @@ impl AppState {
         editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
         drop(highlight);
         self.apply_tag_colors();
+        self.sync_split_pane();
     }
 
     /// Debounced variant — Swift's `scheduleHighlight` (`ANALYSIS_DEBOUNCE`),
@@ -2243,6 +2359,16 @@ impl AppState {
     }
 
     pub fn activate_document(&mut self, url: PathBuf) {
+        if editor_feature::editor_split::EditorSplit::activation(
+            &url,
+            self.model.active_document_url.as_deref(),
+            self.editor_split.as_ref(),
+        ) == editor_feature::editor_split::SplitActivation::Swap
+        {
+            self.focus_passive_pane();
+            self.refresh_git_diff();
+            return;
+        }
         if let Some(tx) = self.tx.clone() {
             self.model.activate_document(url, tx);
         }
@@ -2382,13 +2508,36 @@ impl AppState {
     }
 
     fn close_document_after_save(&mut self, url: PathBuf) {
+        let closing = editor_feature::editor_split::EditorSplit::closing(
+            &url,
+            self.model.active_document_url.as_deref(),
+            self.editor_split.as_ref(),
+        );
+        let promote = match closing {
+            editor_feature::editor_split::SplitClosing::Keep => None,
+            editor_feature::editor_split::SplitClosing::DropPassive => {
+                self.editor_split = None;
+                None
+            }
+            editor_feature::editor_split::SplitClosing::PromotePassive => {
+                self.editor_split.take().map(|s| s.other)
+            }
+        };
         self.model.close_document(&url);
         self.closed_documents.retain(|closed| closed != &url);
         self.closed_documents.push(url);
+        if let Some(other) = promote {
+            if self.model.active_document_url.as_deref() != Some(other.as_path()) {
+                if let Some(tx) = self.tx.clone() {
+                    self.model.activate_document(other, tx);
+                }
+            }
+        }
         // Closing the active tab selects the next session; bind the editor
         // to it now, or the closed file's text stays on screen.
         self.drain_side_effects();
         self.refresh_after_document_change();
+        self.sync_split_pane();
         // The open-source set changed: refresh so the helper drops the
         // override and SyncTeX can rebind (no edit-revision bump).
         self.model.request_embedded_refresh(&self.store);
@@ -10188,6 +10337,10 @@ fn build_chrome(
         Some(&tr(lang, "command.toggle_sidebar")),
         Some("win.sidebar"),
     );
+    view_section.append(
+        Some(&tr(lang, "command.split_editor")),
+        Some("win.spliteditor"),
+    );
     primary.append_section(Some(&tr(lang, "command.view")), &view_section);
     let tail_section = gio::Menu::new();
     tail_section.append(
@@ -10328,6 +10481,7 @@ fn build_chrome(
     #[cfg(feature = "equation-preview")]
     app.set_accels_for_action("win.exactequation", &["<Control><Alt>e"]);
     app.set_accels_for_action("win.sidebar", &["<Control>t"]);
+    app.set_accels_for_action("win.spliteditor", &["<Control>backslash"]);
     app.set_accels_for_action("win.inspector", &["<Control><Alt>p"]);
     app.set_accels_for_action("win.bottompanel", &["<Control><Shift>y"]);
     app.set_accels_for_action("win.find", &["<Control>f"]);
@@ -10456,6 +10610,12 @@ fn build_chrome(
         sidebar_action.connect_activate(move |_, _| state.borrow_mut().toggle_sidebar_action());
     }
     window.add_action(&sidebar_action);
+    let split_action = gio::SimpleAction::new("spliteditor", None);
+    {
+        let state = state.clone();
+        split_action.connect_activate(move |_, _| state.borrow_mut().toggle_split_editor());
+    }
+    window.add_action(&split_action);
     let settings_action = gio::SimpleAction::new("settings", None);
     {
         let state = state.clone();
@@ -11473,7 +11633,67 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     a11y(&minimap, "pitex.minimap", "editor.title");
     ui.minimap.replace(Some(minimap.clone()));
     editor_row.append(&minimap);
-    editor_stack.add_named(&editor_row, Some("editor"));
+    ui.editor_row.replace(Some(editor_row.clone()));
+
+    // Passive side-by-side split pane (`Ctrl+\`): clicking into it swaps focus
+    // so the clicked file becomes the active editable document.
+    let split_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    split_box.set_hexpand(true);
+    split_box.set_vexpand(true);
+    split_box.set_visible(false);
+    let split_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    split_bar.set_margin_start(8);
+    split_bar.set_margin_end(4);
+    split_bar.set_margin_top(2);
+    split_bar.set_margin_bottom(2);
+    let split_header = gtk4::Label::new(None);
+    split_header.set_xalign(0.0);
+    split_header.set_hexpand(true);
+    split_header.add_css_class("dim-label");
+    split_header.add_css_class("caption");
+    let split_close = gtk4::Button::from_icon_name("window-close-symbolic");
+    split_close.add_css_class("flat");
+    {
+        let state = state.clone();
+        split_close.connect_clicked(move |_| with_state_mut(&state, |s| s.toggle_split_editor()));
+    }
+    split_bar.append(&split_header);
+    split_bar.append(&split_close);
+    split_box.append(&split_bar);
+    let split_buffer = sourceview5::Buffer::new(None);
+    let split_view = sourceview5::View::with_buffer(&split_buffer);
+    split_view.set_editable(false);
+    split_view.set_monospace(true);
+    split_view.set_show_line_numbers(true);
+    split_view.add_css_class("pitex-editor");
+    let split_click = gtk4::GestureClick::new();
+    split_click.set_button(1);
+    {
+        let state = state.clone();
+        split_click.connect_pressed(move |_, _, _, _| {
+            with_state_mut(&state, |s| s.focus_passive_pane());
+        });
+    }
+    split_view.add_controller(split_click);
+    let split_scroller = gtk4::ScrolledWindow::new();
+    split_scroller.set_hexpand(true);
+    split_scroller.set_vexpand(true);
+    split_scroller.set_child(Some(&split_view));
+    split_box.append(&split_scroller);
+    ui.split_box.replace(Some(split_box));
+    ui.split_header.replace(Some(split_header));
+    ui.split_view.replace(Some(split_view));
+
+    let split_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+    split_paned.set_hexpand(true);
+    split_paned.set_vexpand(true);
+    split_paned.set_resize_start_child(true);
+    split_paned.set_resize_end_child(true);
+    split_paned.set_shrink_start_child(false);
+    split_paned.set_shrink_end_child(false);
+    split_paned.set_start_child(Some(&editor_row));
+    ui.split_paned.replace(Some(split_paned.clone()));
+    editor_stack.add_named(&split_paned, Some("editor"));
     // `CommitDiffView` — a `gitDiff` session covers the editor area.
     editor_stack.add_named(&crate::git_diff::build(&state, &ui, lang), Some("diff"));
     editor_stack.set_visible_child_name("empty");
@@ -14870,6 +15090,78 @@ mod git_commit_ui_tests {
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
+    }
+}
+
+#[cfg(test)]
+mod split_editor_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn toggle_split_shows_two_files_and_swaps_focus() {
+        let root = std::env::temp_dir().join(format!("pitex-split-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("main.tex");
+        let b = root.join("chapter.tex");
+        std::fs::write(&a, "\\section{Main}\n").unwrap();
+        std::fs::write(&b, "\\section{Chapter}\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.SplitEditorTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "split-editor-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(a.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Open split with main.tex in both panes, then open chapter.tex in focused pane.
+        state.borrow_mut().toggle_split_editor();
+        assert!(state.borrow().editor_split.is_some());
+        state.borrow_mut().activate_document(b.clone());
+        while state.borrow().model.active_document_url.as_deref() != Some(crate::model::standardize(b.clone()).as_path()) {
+            assert!(std::time::Instant::now() < deadline, "timed out activating chapter.tex");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            state.borrow().editor_split.as_ref().map(|s| s.other.clone()),
+            Some(crate::model::standardize(a.clone()))
+        );
+        // Focus passive pane -> swaps main.tex back to active and chapter.tex to passive.
+        state.borrow_mut().focus_passive_pane();
+        while state.borrow().model.active_document_url.as_deref() != Some(crate::model::standardize(a.clone()).as_path()) {
+            assert!(std::time::Instant::now() < deadline, "timed out swapping back to main.tex");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            state.borrow().editor_split.as_ref().map(|s| s.other.clone()),
+            Some(crate::model::standardize(b.clone()))
+        );
+        // Toggle off closes passive pane.
+        state.borrow_mut().toggle_split_editor();
+        assert!(state.borrow().editor_split.is_none());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

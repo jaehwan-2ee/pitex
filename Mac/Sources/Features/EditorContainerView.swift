@@ -258,18 +258,15 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.minimap?.isHidden = !minimapVisible
         context.coordinator.gutter?.issues = issues
         context.coordinator.underline(issues)
-        // `completion` is a value input — if it arrived after makeNSView
-        // ran (e.g. a body re-eval mid-open), bind it on the update pass
-        // rather than leaving the overlay orphaned for the session.
-        if let completion, context.coordinator.completion !== completion {
-            context.coordinator.completion = completion
+        // `completion` and `equationPreview` are value inputs: they can arrive
+        // after makeNSView ran (a body re-eval mid-open), and in a split editor
+        // they follow focus between panes that stay mounted. Bind on every pass.
+        context.coordinator.completion = completion
+        if let completion, completion.overlay !== context.coordinator.ghost {
             completion.overlay = context.coordinator.ghost
         }
-        // Same late-binding rule for the equation preview.
-        if let equationPreview, context.coordinator.equationPreview !== equationPreview {
-            context.coordinator.equationPreview = equationPreview
-            equationPreview.attach(textView: adapter.textView, scrollView: scrollView)
-        }
+        context.coordinator.equationPreview = equationPreview
+        equationPreview?.attach(textView: adapter.textView, scrollView: scrollView)
         // Re-applying fonts/colors and repainting every overlay on each
         // SwiftUI pass costs an O(document) minimap draw per keystroke; only
         // re-apply when an appearance input actually changed.

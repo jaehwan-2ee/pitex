@@ -275,6 +275,7 @@
 "command.toggle_inspector" = "Переключить правую панель";
 "command.toggle_bottom" = "Переключить нижнюю панель";
 "command.toggle_sidebar" = "Переключить левую панель";
+"command.split_editor" = "Разделить редактор";
 "command.find_in_project" = "Найти в проекте…";
 
 "editor.show_sidebar" = "Показать боковую панель";

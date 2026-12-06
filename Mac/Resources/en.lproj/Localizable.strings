@@ -256,6 +256,7 @@
 "command.toggle_inspector" = "Toggle Right Sidebar";
 "command.toggle_bottom" = "Toggle Bottom Panel";
 "command.toggle_sidebar" = "Toggle Left Sidebar";
+"command.split_editor" = "Split Editor";
 "command.find_in_project" = "Find in Project…";
 
 "editor.show_sidebar" = "Show Sidebar";

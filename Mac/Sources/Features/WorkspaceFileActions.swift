@@ -1011,7 +1011,7 @@ extension WorkspaceModel {
 
     private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String, isDirectory: Bool) async -> OpenDocumentMigration? {
         guard let root = projectURL else { return nil }
-        await environment?.editor.flushPendingChanges()
+        await flushEditors()
         let affected = affectedOpenDocuments(for: [oldPath], root: root)
         // A conflict is resolved first: a reopened session would drop it. A draft headed for a name
         // the editor will not show (not a source file, hidden, pruned, or one it cannot address) is
@@ -1044,6 +1044,7 @@ extension WorkspaceModel {
         }
         // The sessions stay registered through the move, so a quit, a close, the recovery timer and
         // text typed during a slow (SSH) move still see every draft. restore moves them.
+        if let other = splitPane?.split.other, affected.contains(other) { dropSplitPane() }
         for url in affected {
             stopWatcher(for: url)
             lastOwnWrite[url.standardizedFileURL] = nil
@@ -1187,6 +1188,7 @@ extension WorkspaceModel {
     }
 
     private func closeDocumentSilently(_ url: URL, root: URL) async {
+        await closePanes(showing: url)
         stopWatcher(for: url)
         await waitForPendingWrite(for: url)
         lastOwnWrite[url.standardizedFileURL] = nil
@@ -1335,6 +1337,7 @@ extension WorkspaceModel {
                 if let updated = try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision) {
                     noteSaveState(updated)
                     modifiedPaths.insert(currentRel)
+                    await refreshEditors(showing: url)
                 }
             } else {
                 await MirrorWrites.shared.enter()
@@ -1347,7 +1350,7 @@ extension WorkspaceModel {
         }
 
         if !modifiedPaths.isEmpty {
-            await environment?.editor.flushPendingChanges()
+            await flushEditors()
             let saved = modifiedPaths.subtracting(dirtyBefore)
             if let problem = await persistDirtySessions(onlyPaths: saved, insideFileOperation: true) {
                 workspaceOperationNotice = problem

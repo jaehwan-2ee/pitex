@@ -452,6 +452,14 @@ private final class SessionTextView: NSTextView {
         super.mouseDown(with: event)
     }
 
+    var onBecomeFirstResponder: (@MainActor () -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        onBecomeFirstResponder?()
+        return true
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         needsLayout = true
@@ -740,6 +748,12 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Saves a pasted clipboard image; see `SessionTextView.imagePasteHandler`.
     public var onImagePaste: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)? {
         didSet { sessionTextView.imagePasteHandler = onImagePaste }
+    }
+
+    /// Runs when the text view takes keyboard focus, e.g. a click into the
+    /// split editor's passive pane.
+    public var onBecomeFirstResponder: (@MainActor () -> Void)? {
+        didSet { sessionTextView.onBecomeFirstResponder = onBecomeFirstResponder }
     }
 
     /// Runs the file-drop insertion path at `utf16Offset` (or the current caret).
