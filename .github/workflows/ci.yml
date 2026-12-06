@@ -523,6 +523,9 @@ jobs:
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Vim mode attaches GtkSourceVimIMContext and detaches cleanly
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib vim_mode_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Issue gutter marks and Next/Previous Issue
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib issue_navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

@@ -457,6 +457,8 @@
 "settings.editor.confirm_overwrite" = "Подтверждать перед перезаписью внешних изменений";
 "settings.editor.autocomplete" = "Автодополнение";
 "settings.editor.folding" = "Сворачивание кода";
+"settings.editor.vim_mode" = "Режим Vim";
+"settings.editor.vim_mode_d" = "Модальное редактирование Normal, Insert и Visual в редакторе";
 "settings.editor.spellcheck" = "Проверка орфографии";
 "settings.editor.spellcheck_language" = "Язык проверки орфографии";
 "settings.editor.spellcheck_automatic" = "Автоматически";

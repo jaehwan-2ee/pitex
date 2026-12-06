@@ -38,7 +38,7 @@ dirs = "5"
 regex = "1"
 gtk4 = { version = "0.8" }
 libadwaita = { version = "0.6", package = "libadwaita" }
-sourceview5 = "0.8"
+sourceview5 = { version = "0.8", features = ["v5_4"] }
 vte4 = "0.7"
 webkit6 = "0.3"
 url = "=2.5.8"

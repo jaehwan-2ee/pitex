@@ -457,6 +457,8 @@
 "settings.editor.confirm_overwrite" = "Xác nhận trước khi ghi đè thay đổi bên ngoài";
 "settings.editor.autocomplete" = "Tự động hoàn thành";
 "settings.editor.folding" = "Thu gọn mã";
+"settings.editor.vim_mode" = "Chế độ Vim";
+"settings.editor.vim_mode_d" = "Chỉnh sửa theo chế độ Normal, Insert và Visual trong trình soạn thảo";
 "settings.editor.spellcheck" = "Kiểm tra chính tả";
 "settings.editor.spellcheck_language" = "Ngôn ngữ kiểm tra chính tả";
 "settings.editor.spellcheck_automatic" = "Tự động";

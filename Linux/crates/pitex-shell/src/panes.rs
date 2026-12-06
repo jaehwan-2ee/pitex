@@ -3014,6 +3014,21 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     editing.add(&folding_row);
+    let (vim_row, vim) = compat::switch_row(&tr(lang, "settings.editor.vim_mode"));
+    vim_row.set_subtitle(&tr(lang, "settings.editor.vim_mode_d"));
+    vim.set_active(state.borrow().store.vim_mode());
+    {
+        let state = state.clone();
+        vim.connect_active_notify(move |r| {
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.store.set_vim_mode(on);
+                s.apply_editor_preferences();
+                s.refresh_footer();
+            });
+        });
+    }
+    editing.add(&vim_row);
     // Enchant is loaded at runtime; without it or a dictionary the rows
     // stay visible but disabled with the reason.
     let languages = crate::spell::available_languages().unwrap_or_default();

@@ -457,6 +457,8 @@
 "settings.editor.confirm_overwrite" = "外部の変更を上書きする前に確認";
 "settings.editor.autocomplete" = "自動補完";
 "settings.editor.folding" = "コード折りたたみ";
+"settings.editor.vim_mode" = "Vim モード";
+"settings.editor.vim_mode_d" = "ソースエディタで Normal・Insert・Visual のモーダル編集を使う";
 "settings.editor.spellcheck" = "スペルチェック";
 "settings.editor.spellcheck_language" = "スペルチェックの言語";
 "settings.editor.spellcheck_automatic" = "自動";

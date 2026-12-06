@@ -457,6 +457,8 @@
 "settings.editor.confirm_overwrite" = "Confirm before overwriting external changes";
 "settings.editor.autocomplete" = "Auto completion";
 "settings.editor.folding" = "Code folding";
+"settings.editor.vim_mode" = "Vim Mode";
+"settings.editor.vim_mode_d" = "Modal Normal, Insert and Visual editing in the source editor";
 "settings.editor.spellcheck" = "Check spelling";
 "settings.editor.spellcheck_language" = "Spelling language";
 "settings.editor.spellcheck_automatic" = "Automatic";

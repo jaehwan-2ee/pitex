@@ -17,6 +17,7 @@
 | Toggle line comment | `⌘/` | `Ctrl+/` |
 | Indent / outdent selected lines | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` |
 | Type tab characters instead of spaces | **Settings → Editor → Insert spaces for Tab** off | same |
+| Vim mode (Normal/Insert/Visual/Visual Line, motions `hjkl`/`wbe`/`0^$`/`gg`/`G`, operators `d`/`c`/`y`, counts, `p`/`P`/`x`/`r`/`J`/`u`/`Ctrl+R`, `:w`/`:q`/`:wq`) | **Settings → Editor → Vim Mode** | same (GtkSourceView Vim) |
 | Save / Save As / Save All | `⌘S` / `⌘⇧S` / `⌘⌥S` | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` |
 | New / Open | `⌘N` / `⌘O` | `Ctrl+N` / `Ctrl+O` |
 | Close tab (the project when no tab is open) | `⌘W` | `Ctrl+W` |
