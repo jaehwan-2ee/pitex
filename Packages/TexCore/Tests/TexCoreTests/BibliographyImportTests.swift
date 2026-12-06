@@ -153,6 +153,11 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertNil(BibliographyImport.importedEntry(response: "not json", for: .isbn("9780262033848"), existingKeys: []))
     }
 
+    func testKeyFoldsVietnameseLettersLikeTheRustTable() {
+        let response = "@article{x, author = {Nguyễn, Văn Ánh}, title = {Ước lượng}, year = {2021}}"
+        XCTAssertEqual(BibliographyImport.importedEntry(response: response, for: .doi("10.1234/x"), existingKeys: [])?.key, "nguyen2021uoc")
+    }
+
     func testBibTeXFieldsDropEmptiesKeepQuotedCommasAndFoldDiacriticsInKey() {
         let response = #"@Article{X, author = {M{\"u}ller, Jörg and Doe, Jane}, title = {The Ölfeld & R\&D}, year = 2020, note = {}, abstract = "", journal = "J. A, B"}"#
         let entry = BibliographyImport.importedEntry(response: response, for: .doi("10.1000/x"), existingKeys: [])

@@ -226,6 +226,10 @@ fn imported_key_folds_diacritics_and_skips_leading_stop_words() {
     let (key, _) =
         BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
     assert_eq!(key, "simic1999elan");
+    let response = "@article{x, author = {Nguyễn, Văn Ánh}, title = {Ước lượng}, year = {2021}}";
+    let (key, _) =
+        BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
+    assert_eq!(key, "nguyen2021uoc");
     let response = "@misc{x, note = {nothing to name it by}}";
     let (key, _) =
         BibliographyImport::imported_entry(response, &doi("10.1/x1234").unwrap(), &set(&[])).unwrap();
