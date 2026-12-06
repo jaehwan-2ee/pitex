@@ -1182,7 +1182,7 @@ extension WorkspaceModel {
         switch event {
         case let .log(entry):
             // The flushed log may already end with the mark; pending is empty then.
-            let room = buildLogText.hasSuffix(BuildLogCap.mark) ? 0 : max(0, BuildLogCap.maxBytes - buildLogText.utf8.count)
+            let room = BuildLogCap.isTruncated(buildLogText) ? 0 : max(0, BuildLogCap.maxBytes - buildLogText.utf8.count)
             BuildLogCap.append(entry.text, to: &pendingLogText, limit: room)
             scheduleLogFlush()
         case let .issue(record):

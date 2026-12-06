@@ -350,6 +350,8 @@ public actor BuildOrchestrator {
             )
             throw error
         }
+        // A backup still here is a restore that never finished: finish it first.
+        _ = rename(keptPDFBackup(outputURL).path, outputURL.path)
         var preexistingPDF: PDFSnapshot
         do {
             if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
@@ -759,10 +761,14 @@ public actor BuildOrchestrator {
         return PDFSnapshot(bytes: data, size: size, modified: modified)
     }
 
+    private func keptPDFBackup(_ url: URL) -> URL {
+        url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)")
+    }
+
     private func preserveKeptPDF(_ url: URL, _ snapshot: inout PDFSnapshot) throws {
         guard snapshot.keptOnDisk else { return }
-        let backup = url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)")
+        let backup = keptPDFBackup(url)
         try? fileManager.removeItem(at: backup)
         do {
             try fileManager.copyItem(at: url, to: backup)

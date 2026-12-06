@@ -2306,6 +2306,8 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 return Err(error);
             }
         };
+        // A backup still here is a restore that never finished: finish it first.
+        let _ = std::fs::rename(kept_pdf_backup(&output_url), &output_url);
         let mut preexisting = match read_build_pdf(&output_url) {
             Ok(snapshot) => snapshot,
             Err(_) => {
@@ -2426,7 +2428,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         if cancelled {
             let disposition = self.restore_for_build(
                 &id,
-                &preexisting,
+                &mut preexisting,
                 &output_url,
                 partial,
             )?;
@@ -2438,7 +2440,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         if let Some(failure) = stage_failure.take() {
             let disposition = self.restore_for_build(
                 &id,
-                &preexisting,
+                &mut preexisting,
                 &output_url,
                 partial,
             )?;
@@ -2458,7 +2460,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             Ok(Some(data)) => Some(data),
             Ok(None) if output_url.exists() => None,
             Ok(None) | Err(()) => {
-                let disposition = self.restore_for_build(&id, &preexisting, &output_url, partial)?;
+                let disposition = self.restore_for_build(&id, &mut preexisting, &output_url, partial)?;
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),
@@ -2744,13 +2746,15 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
     fn restore_for_build(
         &self,
         id: &BuildID,
-        previous: &PdfSnapshot,
+        previous: &mut PdfSnapshot,
         output_url: &Path,
         partial: bool,
     ) -> Result<BuildArtifactDisposition, BuildOrchestratorError> {
         match self.restore(previous, output_url, partial) {
             Ok(disposition) => Ok(disposition),
             Err(error) => {
+                // The restore failed: the backup may be the only copy left, so it stays.
+                previous.backup = None;
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),
@@ -3113,15 +3117,18 @@ fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
     })
 }
 
+fn kept_pdf_backup(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".pitex-restore-{}", std::process::id()));
+    path.with_file_name(name)
+}
+
 fn preserve_kept_pdf(path: &Path, snapshot: &mut PdfSnapshot) -> std::io::Result<()> {
     if !snapshot.kept_on_disk {
         return Ok(());
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
-    name.push(format!(".pitex-restore-{}", std::process::id()));
-    let backup = parent.join(name);
+    let backup = kept_pdf_backup(path);
     if let Err(error) = std::fs::copy(path, &backup) {
         let _ = std::fs::remove_file(&backup);
         return Err(error);
