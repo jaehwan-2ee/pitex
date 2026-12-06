@@ -240,6 +240,17 @@ public enum GitSupport {
     public static func commitArgs(_ message: String, all: Bool) -> [String] {
         all ? ["commit", "-am", message] : ["commit", "-m", message]
     }
+    /// The Commit button: staged changes only; when nothing is staged it
+    /// commits everything (stage-all first, like the VSCode prompt). Nil
+    /// when there is nothing to commit or no message.
+    public static func commitSteps(status: GitStatus, message: String) -> [[String]]? {
+        let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty, !status.staged.isEmpty || !status.unstaged.isEmpty else { return nil }
+        var steps: [[String]] = []
+        if status.staged.isEmpty { steps.append(stageAllArgs()) }
+        steps.append(commitArgs(message, all: false))
+        return steps
+    }
     public static let fetchArgs = ["fetch", "--all", "--prune"]
     public static let pullArgs = ["pull"]
     public static let pushArgs = ["push"]

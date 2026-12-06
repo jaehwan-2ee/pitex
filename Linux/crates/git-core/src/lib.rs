@@ -264,6 +264,21 @@ pub fn commit_args(message: &str, all: bool) -> Vec<String> {
         vec!["commit".into(), "-m".into(), message.into()]
     }
 }
+/// The Commit button: staged changes only; when nothing is staged it
+/// commits everything (stage-all first, like the VSCode prompt). `None`
+/// when there is nothing to commit or no message.
+pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
+    let message = message.trim();
+    if message.is_empty() || (status.staged.is_empty() && status.unstaged.is_empty()) {
+        return None;
+    }
+    let mut steps = Vec::new();
+    if status.staged.is_empty() {
+        steps.push(stage_all_args().map(String::from).to_vec());
+    }
+    steps.push(commit_args(message, false));
+    Some(steps)
+}
 pub fn fetch_args() -> [&'static str; 3] {
     ["fetch", "--all", "--prune"]
 }

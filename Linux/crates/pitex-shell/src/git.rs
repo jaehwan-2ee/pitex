@@ -621,21 +621,14 @@ impl WorkspaceModel {
         ]);
     }
 
-    /// VSCode "Commit": staged changes only; when nothing is staged the
-    /// button commits everything (stage-all first, like the VSCode prompt).
     pub fn git_commit(&mut self) {
-        let Some(status) = self.git_status.as_ref() else {
+        let Some(steps) = self
+            .git_status
+            .as_ref()
+            .and_then(|status| git_core::commit_steps(status, &self.git_commit_message))
+        else {
             return;
         };
-        let message = self.git_commit_message.trim().to_string();
-        if message.is_empty() || (status.staged.is_empty() && status.unstaged.is_empty()) {
-            return;
-        }
-        let mut steps: Vec<Vec<String>> = Vec::new();
-        if status.staged.is_empty() {
-            steps.push(git_core::stage_all_args().map(String::from).to_vec());
-        }
-        steps.push(git_core::commit_args(&message, false));
         self.git_operation(steps, true);
     }
 

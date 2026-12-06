@@ -332,15 +332,9 @@ extension WorkspaceModel {
         gitOperationAny([GitSupport.unstageAllArgs(), GitSupport.unstageAllNoHeadArgs()])
     }
 
-    /// VSCode "Commit": staged changes only; when nothing is staged the
-    /// button commits everything (stage-all first, like the VSCode prompt).
     func commitGit() {
-        guard let status = gitStatus else { return }
-        let message = gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty, !status.staged.isEmpty || !status.unstaged.isEmpty else { return }
-        var steps: [[String]] = []
-        if status.staged.isEmpty { steps.append(GitSupport.stageAllArgs()) }
-        steps.append(GitSupport.commitArgs(message, all: false))
+        guard let status = gitStatus,
+              let steps = GitSupport.commitSteps(status: status, message: gitCommitMessage) else { return }
         gitOperation(steps)
         gitCommitMessage = ""
     }
