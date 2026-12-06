@@ -424,6 +424,31 @@ fn replace_bytes_renames_over_the_destination_and_leaves_a_symlink_target() {
     }));
 }
 
+/// As on the Mac: the rename needs only the folder's write permission, so a
+/// read-only file would otherwise be replaced without a word.
+#[cfg(unix)]
+#[test]
+fn saving_never_replaces_a_read_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root();
+    let target = root.join("library.bib");
+    let link = root.join("refs.bib");
+    std::fs::write(&target, b"baseline").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::os::unix::fs::symlink("library.bib", &link).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&target).is_ok() {
+        return; // root writes anything
+    }
+
+    for path in [&target, &link] {
+        let outcome = AtomicDocumentStore::new().save("edit", path, Some(DiskContentHash::hashing("baseline")));
+        let expected = DocumentSaveOutcome::PermissionFailure { path: path.to_string_lossy().into_owned() };
+        assert_eq!(format!("{outcome:?}"), format!("{expected:?}"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"baseline");
+    }
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+}
+
 #[cfg(unix)]
 #[test]
 fn saving_through_a_symlink_writes_the_target_and_keeps_the_link() {
