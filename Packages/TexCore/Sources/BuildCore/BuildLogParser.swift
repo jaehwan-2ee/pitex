@@ -26,6 +26,24 @@ public struct BuildIssueRecord: Hashable, Codable, Sendable {
 
     public var isClickable: Bool { file != nil && line != nil }
 
+    /// The part of its source line the editor underlines, in UTF-16 units
+    /// of `line` (the line's text without its terminator): from the column
+    /// to the end of that word, such as a `\ref` key, or the line's text
+    /// when no column is known. Nil for a blank line. Ported to
+    /// `BuildIssueRecord::underline_range` in build-core (char units).
+    public func underlineRange(in line: String) -> Range<Int>? {
+        let units = Array(line.utf16)
+        func isSpace(_ unit: UInt16) -> Bool { unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D }
+        if let column, column >= 0, column < units.count, !isSpace(units[column]) {
+            var end = column + 1
+            while end < units.count, !isSpace(units[end]), units[end] != 0x7D, units[end] != 0x2C { end += 1 }
+            return column..<end
+        }
+        guard let first = units.firstIndex(where: { !isSpace($0) }),
+              let last = units.lastIndex(where: { !isSpace($0) }) else { return nil }
+        return first..<(last + 1)
+    }
+
     public var issue: BuildIssue {
         get throws {
             try BuildIssue(severity: severity, message: message, file: file, line: line)

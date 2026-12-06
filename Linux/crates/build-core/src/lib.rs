@@ -524,6 +524,27 @@ impl BuildIssueRecord {
         self.file.is_some() && self.line.is_some()
     }
 
+    /// The part of its source line the editor underlines, in chars of
+    /// `line` (the line's text without its terminator): from the column to
+    /// the end of that word, such as a `\ref` key, or the line's text when
+    /// no column is known. None for a blank line. Port of
+    /// `BuildIssueRecord.underlineRange(in:)` (UTF-16 units on macOS).
+    pub fn underline_range(&self, line: &str) -> Option<std::ops::Range<usize>> {
+        let chars: Vec<char> = line.chars().collect();
+        let space = |c: &char| matches!(c, ' ' | '\t' | '\n' | '\r');
+        if let Some(column) = self.column.and_then(|c| usize::try_from(c).ok()) {
+            if chars.get(column).is_some_and(|c| !space(c)) {
+                let end = column
+                    + 1
+                    + chars[column + 1..].iter().take_while(|c| !space(c) && **c != '}' && **c != ',').count();
+                return Some(column..end);
+            }
+        }
+        let first = chars.iter().position(|c| !space(c))?;
+        let last = chars.iter().rposition(|c| !space(c))?;
+        Some(first..last + 1)
+    }
+
     pub fn issue(&self) -> Result<BuildIssue, BuildCoreError> {
         BuildIssue::new(
             self.severity,

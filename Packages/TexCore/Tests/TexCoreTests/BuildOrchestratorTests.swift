@@ -357,6 +357,25 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(arguments[2], [".pitex-live/manuscript/main/main"])
     }
 
+    /// GAP-15: an issue underlines its word from the column (a `\ref` key up
+    /// to the brace), or its line's text without the indentation when no
+    /// column is known; a blank line gets none. Same table as
+    /// `issues_underline_their_word_or_their_line` (Rust, char units).
+    func testIssuesUnderlineTheirWordOrTheirLine() {
+        func issue(_ column: Int?) -> BuildIssueRecord {
+            BuildIssueRecord(sequence: 0, severity: .warning, message: "m", file: "main.tex", line: 1, column: column)
+        }
+        let line = "  See \\ref{sec:intro, sec:b} here.  "
+        let key = line.distance(from: line.startIndex, to: line.range(of: "sec:intro")!.lowerBound)
+        let trimmed = line.trimmingCharacters(in: .whitespaces).utf16.count + 2
+        XCTAssertEqual(issue(key).underlineRange(in: line), key..<(key + "sec:intro".utf16.count))
+        XCTAssertEqual(issue(nil).underlineRange(in: line), 2..<trimmed)
+        XCTAssertEqual(issue(0).underlineRange(in: line), 2..<trimmed, "a column on a space falls back")
+        XCTAssertEqual(issue(999).underlineRange(in: line), 2..<trimmed)
+        XCTAssertNil(issue(nil).underlineRange(in: " \t "))
+        XCTAssertEqual(issue(1).underlineRange(in: "😀x}"), 1..<3, "columns count UTF-16 units")
+    }
+
     func testUnsetBuildDirectoryKeepsExistingArguments() async throws {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [

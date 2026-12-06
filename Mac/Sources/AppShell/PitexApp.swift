@@ -529,17 +529,12 @@ final class WorkspaceModel: ObservableObject {
     /// gutter and Next/Previous Issue show.
     var allIssues: [BuildIssueRecord] { buildIssues + staticIssues }
 
-    /// The active document's issues by 0-based line (errors win), for the
-    /// editor gutter.
-    var activeIssueLines: [Int: BuildIssueSeverity] {
+    /// The active document's issues that name a line, for the editor's
+    /// gutter dots and underlines.
+    var activeIssues: [BuildIssueRecord] {
         guard let url = activeDocumentURL, let root = projectURL,
-              let path = try? Self.relativePath(for: url, root: root).rawValue else { return [:] }
-        var lines: [Int: BuildIssueSeverity] = [:]
-        for issue in allIssues where issue.file == path {
-            guard let line = issue.line, line > 0 else { continue }
-            if lines[line - 1] != .error { lines[line - 1] = issue.severity }
-        }
-        return lines
+              let path = try? Self.relativePath(for: url, root: root).rawValue else { return [] }
+        return allIssues.filter { $0.file == path && ($0.line ?? 0) > 0 }
     }
     /// Why AI inline completion stopped for this document, shown in the
     /// editor footer; nil while it can run.
