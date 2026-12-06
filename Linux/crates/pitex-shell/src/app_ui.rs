@@ -6787,6 +6787,22 @@ fn adjacent_document(open: &[PathBuf], active: Option<&PathBuf>, offset: isize) 
     (open.len() > 1).then(|| open[(index as isize + offset).rem_euclid(open.len() as isize) as usize].clone())
 }
 
+#[cfg(test)]
+mod tab_navigation_tests {
+    use super::adjacent_document;
+    use std::path::PathBuf;
+
+    #[test]
+    fn adjacent_document_wraps_both_ways() {
+        let tabs: Vec<PathBuf> = ["a.tex", "b.tex", "c.tex"].map(PathBuf::from).to_vec();
+        assert_eq!(adjacent_document(&tabs, Some(&tabs[2]), 1), Some(tabs[0].clone()));
+        assert_eq!(adjacent_document(&tabs, Some(&tabs[0]), -1), Some(tabs[2].clone()));
+        assert_eq!(adjacent_document(&tabs, Some(&tabs[1]), 1), Some(tabs[2].clone()));
+        assert_eq!(adjacent_document(&tabs[..1], Some(&tabs[0]), 1), None);
+        assert_eq!(adjacent_document(&tabs, None, 1), None);
+    }
+}
+
 fn dialect_for(url: Option<&Path>) -> TeXDialect {
     match url.and_then(|u| u.extension()).and_then(|e| e.to_str()) {
         Some("bib") => TeXDialect::Bibtex,
@@ -12215,18 +12231,3 @@ mod project_search_tests {
     }
 }
 
-#[cfg(test)]
-mod tab_navigation_tests {
-    use super::adjacent_document;
-    use std::path::PathBuf;
-
-    #[test]
-    fn adjacent_document_wraps_both_ways() {
-        let tabs: Vec<PathBuf> = ["a.tex", "b.tex", "c.tex"].map(PathBuf::from).to_vec();
-        assert_eq!(adjacent_document(&tabs, Some(&tabs[2]), 1), Some(tabs[0].clone()));
-        assert_eq!(adjacent_document(&tabs, Some(&tabs[0]), -1), Some(tabs[2].clone()));
-        assert_eq!(adjacent_document(&tabs, Some(&tabs[1]), 1), Some(tabs[2].clone()));
-        assert_eq!(adjacent_document(&tabs[..1], Some(&tabs[0]), 1), None);
-        assert_eq!(adjacent_document(&tabs, None, 1), None);
-    }
-}
