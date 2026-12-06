@@ -752,6 +752,11 @@ jobs:
       - name: Embedded terminal core (emulator, ConPTY round trip)
         run: cargo test -p terminal-core
         working-directory: Linux
+      - name: Reference navigation and Quick Open filter
+        run: |
+          cargo test -p language-core --test navigation
+          cargo test -p project-core --test quick_open
+        working-directory: Linux
       - name: Remote sync core (OpenSSH/bsdtar path logic)
         run: cargo test -p remote-core
         working-directory: Windows

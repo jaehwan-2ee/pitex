@@ -1,7 +1,10 @@
 //! Port of `Packages/TexCore/Sources/ProjectCore` — project graph, workspace
 //! records, tabs, and restoration diagnostics.
 
+mod quick_open;
 pub mod search;
+
+pub use quick_open::QuickOpen;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};

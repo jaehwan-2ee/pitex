@@ -3,6 +3,7 @@
 //! UTF-8/UTF-16/line-column coordinate map.
 
 mod completion;
+mod navigation;
 mod prose;
 mod syntax_index;
 mod symbols;
@@ -12,6 +13,7 @@ pub mod equation_preview;
 pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };
+pub use navigation::{ReferenceToken, ReferenceTokenKind};
 pub use vocabulary::{CommandCatalogue, CompletionVocabulary};
 pub use prose::{ProseEvent, ProseScanner, ProseState, ProseText};
 pub use syntax_index::{marks_of, section_level, Mark, MarkAt, SyntaxIndex, Update};
