@@ -1624,6 +1624,8 @@ pub struct WorkspaceModel {
     pub remote: Option<crate::remote::RemoteWorkspace>,
     remote_saved_edit_revision: Option<u64>,
     remote_saved_build_source: Option<PathBuf>,
+    /// SSH mirror paths written by disk-only edits and not yet uploaded.
+    pending_disk_uploads: HashSet<PathBuf>,
     /// `buildCancelRequested` — Cancel pressed while a remote build was
     /// still in its upload/prep phase (nothing to cancel yet). Shared
     /// with the build thread so the flag lands mid-upload.
@@ -1761,8 +1763,6 @@ pub struct WorkspaceModel {
     /// Bumped when project files, selection, folders, or build-target badges
     /// change — the sidebar's file tree rebuilds only on a bump.
     pub files_revision: u64,
-    /// SSH mirror paths written by disk-only edits and not yet uploaded.
-    pending_disk_uploads: HashSet<PathBuf>,
 
     /// Linux has no sandbox lease — true whenever the filesystem allows it.
     pub read_write: bool,
@@ -1841,6 +1841,7 @@ impl WorkspaceModel {
             remote: None,
             remote_saved_edit_revision: None,
             remote_saved_build_source: None,
+            pending_disk_uploads: HashSet::new(),
             build_cancel_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             synctex_runner: Arc::new(SyncTeXRunner::new()),
             registered_sessions: Vec::new(),
@@ -1908,7 +1909,6 @@ impl WorkspaceModel {
             structure_revision: 0,
             cached_word_count: 0,
             files_revision: 0,
-            pending_disk_uploads: HashSet::new(),
             read_write: true,
             files: PlatformFileCapabilityBroker::new(),
             capability_lease: None,
