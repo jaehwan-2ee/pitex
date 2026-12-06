@@ -2887,6 +2887,46 @@ impl RemoteSync {
         })
     }
 
+    /// Build → Clean on the device: removes generated outputs under the
+    /// remote root. A path ending in `/` is a folder (minted's cache) and goes
+    /// with its contents; any other path must be a regular file. Links, and
+    /// paths behind a link or a missing folder, are left alone. The listed
+    /// paths leave the manifest, so the next sync does not treat them as
+    /// local deletions; one the device kept is downloaded again.
+    pub fn remove_build_outputs(&self, paths: &[String]) -> Result<(), SshError> {
+        let safe: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                let path = p.strip_suffix('/').unwrap_or(p);
+                RemoteSyncRules::is_safe_relative_path(path) && !RemoteSyncRules::is_excluded_path(path)
+            })
+            .collect();
+        if safe.is_empty() {
+            return Ok(());
+        }
+        let mut inner = lock(&self.inner);
+        let script = format!(
+            "cd -- \"$1\" || exit 3; {ancestry}; while IFS= read -r p; do case $p in \
+             /*|..|../*|*/..|*/../*) ;; \
+             */) d=${{p%/}}; a \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && rm -rf -- \"$d\" ;; \
+             *) a \"$p\" && [ -f \"$p\" ] && [ ! -L \"$p\" ] && rm -f -- \"$p\" ;; \
+             esac; done; exit 0",
+            ancestry = remote_scripts::ANCESTRY_FN
+        );
+        let input: String = safe.iter().map(|p| format!("{p}\n")).collect();
+        let result = self.client.run(&script, &[self.remote_root().to_string()], Some(input.as_bytes()), None)?;
+        self.check_workspace_status(&result, self.remote_root(), "clean build outputs in")?;
+        for path in safe {
+            let path = path.strip_suffix('/').unwrap_or(path);
+            remove_prefix_from_map(&mut inner.manifest, path);
+            remove_prefix_from_set(&mut inner.conflicts, path);
+            remove_prefix_from_map(&mut inner.remote_stats, path);
+            remove_prefix_from_map(&mut lock(&self.local_cache), path);
+        }
+        self.save_manifest(&mut inner)
+    }
+
     /// Interactive `ssh` command line opening a login shell in `relative_dir`
     /// under `remote_root` (or `remote_root` itself when `None`), quoted for
     /// the local terminal shell dialect.
@@ -4415,6 +4455,48 @@ mod git_tests {
         assert!(sync
             .interactive_shell_command(Some("bad\ninject"), LocalShell::Posix)
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_clean_removes_listed_outputs_but_not_links_or_sources() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("pitex-remote-clean-{}-{nonce}", std::process::id()));
+        let remote_root = base.join("remote");
+        let fake_ssh = base.join("fake-ssh");
+        std::fs::create_dir_all(remote_root.join("thesis/_minted-main")).unwrap();
+        std::fs::create_dir_all(remote_root.join("thesis/chapters")).unwrap();
+        for rel in ["thesis/main.pdf", "thesis/main.gls", "thesis/chapters/ch1.aux", "thesis/_minted-main/a.pygtex",
+                    "thesis/main.tex", "thesis/figure.pdf"] {
+            std::fs::write(remote_root.join(rel), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(remote_root.join("thesis/figure.pdf"), remote_root.join("thesis/main.log")).unwrap();
+        std::fs::write(&fake_ssh, "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let conn = SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror =
+            RemoteMirror::prepare(RemoteProject::new(conn.clone(), remote_root.to_str().unwrap()), &base.join("store"))
+                .unwrap();
+        let mut client = SshClient::new(conn);
+        client.ssh_executable = fake_ssh;
+        client.control_directory = None;
+        let sync = RemoteSync::new(mirror, client, None);
+
+        let targets: Vec<String> = ["thesis/main.pdf", "thesis/main.gls", "thesis/main.log", "thesis/chapters/ch1.aux",
+                                    "thesis/_minted-main/", "thesis/_minted/", "thesis/main.tex/", "../escape.aux"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        sync.remove_build_outputs(&targets).unwrap();
+
+        for gone in ["thesis/main.pdf", "thesis/main.gls", "thesis/chapters/ch1.aux", "thesis/_minted-main"] {
+            assert!(!remote_root.join(gone).exists(), "{gone} is removed");
+        }
+        assert!(remote_root.join("thesis/main.tex").is_file(), "a folder target never removes a file");
+        assert!(remote_root.join("thesis/main.log").is_symlink(), "a link is the user's");
+        assert!(remote_root.join("thesis/figure.pdf").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

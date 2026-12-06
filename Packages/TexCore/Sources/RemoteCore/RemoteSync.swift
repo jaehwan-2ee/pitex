@@ -480,6 +480,15 @@ enum RemoteScripts {
             + #"; s=$2; d=$3; a "$s" || { printf 'BAD\n'; exit 1; }; [ -e "$s" ] && [ ! -L "$s" ] || { printf 'MISSING\n'; exit 4; }; a "$d" || [ $? = 2 ] || { printf 'BAD\n'; exit 1; }; [ -e "$d" ] || [ -L "$d" ] && { printf 'EXISTS\n'; exit 2; }; case $d in */*) mkdir -p -- "${d%/*}" || exit 1 ;; esac; cp -Rp -- "$s" "$d" || exit 1; printf 'OK\n'"#
     }
 
+    /// Build → Clean on the device: `$1` is the remote root and stdin lists
+    /// relative paths. A path ending in `/` is a folder, removed with its
+    /// contents; any other path must be a regular file. Links, and paths
+    /// behind a link or a missing folder (`a`), are left alone.
+    static var removeBuildOutputs: String {
+        #"cd -- "$1" || exit 3; "# + ancestry
+            + #"; while IFS= read -r p; do case $p in /*|..|../*|*/..|*/../*) ;; */) d=${p%/}; a "$d" && [ -d "$d" ] && [ ! -L "$d" ] && rm -rf -- "$d" ;; *) a "$p" && [ -f "$p" ] && [ ! -L "$p" ] && rm -f -- "$p" ;; esac; done; exit 0"#
+    }
+
     static var entriesExist: String {
         #"cd -- "$1" || exit 3; while IFS= read -r p; do if [ -e "$p" ] || [ -L "$p" ]; then printf 'E/%s\n' "$p"; fi; done"#
     }
@@ -911,6 +920,30 @@ public actor RemoteSync {
         let input = Data(safe.map { $0 + "\n" }.joined().utf8)
         let result = try await client.runChecked(RemoteScripts.entriesExist, arguments: [remoteRoot], input: input)
         return RemoteScripts.parseEntriesExist(result.stdoutText)
+    }
+
+    /// Build → Clean on the device (`RemoteScripts.removeBuildOutputs`). The
+    /// listed paths leave the manifest, so the next sync does not treat
+    /// them as local deletions; one the device kept is downloaded again. Ported to `RemoteSync::remove_build_outputs`.
+    public func removeBuildOutputs(_ paths: [String]) async throws {
+        let safe = paths.filter { path in
+            let bare = path.hasSuffix("/") ? String(path.dropLast()) : path
+            return RemoteSyncRules.isSafeRelativePath(bare) && !RemoteSyncRules.isExcludedPath(bare)
+        }
+        guard !safe.isEmpty else { return }
+        await acquire()
+        defer { release() }
+        let input = Data(safe.map { $0 + "\n" }.joined().utf8)
+        _ = try await client.runChecked(RemoteScripts.removeBuildOutputs, arguments: [remoteRoot], input: input)
+        for path in safe {
+            let bare = path.hasSuffix("/") ? String(path.dropLast()) : path
+            let gone: (String) -> Bool = { $0 == bare || $0.hasPrefix(bare + "/") }
+            manifest = manifest.filter { !gone($0.key) }
+            localCache = localCache.filter { !gone($0.key) }
+            remoteStats = remoteStats.filter { !gone($0.key) }
+            conflicts = conflicts.filter { !gone($0) }
+        }
+        try saveManifest()
     }
 
     /// Creates a directory on the device and in the local mirror without overwriting anything.
