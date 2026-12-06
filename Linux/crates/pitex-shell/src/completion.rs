@@ -19,16 +19,19 @@ mod proposal_imp {
     use super::*;
 
     /// One popup row — the full candidate string (`\subsection`, `kim2026`)
-    /// the activation path inserts, replacing only the detected prefix.
+    /// the activation path inserts, replacing only the detected prefix, and
+    /// its detail, shown under the list while the row is selected.
     pub struct TexProposal {
         pub text: RefCell<String>,
         pub kind: Cell<CompletionKind>,
+        pub detail: RefCell<Option<String>>,
     }
     impl Default for TexProposal {
         fn default() -> Self {
             Self {
                 text: RefCell::new(String::new()),
                 kind: Cell::new(CompletionKind::Command),
+                detail: RefCell::new(None),
             }
         }
     }
@@ -49,10 +52,11 @@ glib::wrapper! {
 }
 
 impl TexProposal {
-    fn new(text: &str, kind: CompletionKind) -> Self {
+    fn new(item: &LanguageCompletion) -> Self {
         let obj: Self = glib::Object::new();
-        *obj.imp().text.borrow_mut() = text.to_string();
-        obj.imp().kind.set(kind);
+        *obj.imp().text.borrow_mut() = item.text.clone();
+        obj.imp().kind.set(item.kind);
+        *obj.imp().detail.borrow_mut() = item.detail.clone();
         obj
     }
 
@@ -111,8 +115,7 @@ mod provider_imp {
         fn fill(&self, store: &gio::ListStore, items: &[LanguageCompletion]) {
             for item in items {
                 store.append(
-                    TexProposal::new(&item.text, item.kind)
-                        .upcast_ref::<sourceview5::CompletionProposal>(),
+                    TexProposal::new(item).upcast_ref::<sourceview5::CompletionProposal>(),
                 );
             }
         }
@@ -178,11 +181,12 @@ mod provider_imp {
             proposal: &sourceview5::CompletionProposal,
             cell: &sourceview5::CompletionCell,
         ) {
-            if cell.column() != sourceview5::CompletionColumn::TypedText {
-                return;
-            }
-            if let Some(proposal) = proposal.downcast_ref::<TexProposal>() {
-                cell.set_text(Some(proposal.text().as_str()));
+            let Some(proposal) = proposal.downcast_ref::<TexProposal>() else { return };
+            match cell.column() {
+                sourceview5::CompletionColumn::TypedText => cell.set_text(Some(proposal.text().as_str())),
+                // One comment cell under the list follows the selection; clear it for rows without a detail.
+                sourceview5::CompletionColumn::Comment => cell.set_text(proposal.imp().detail.borrow().as_deref()),
+                _ => {}
             }
         }
 

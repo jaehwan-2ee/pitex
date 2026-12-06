@@ -4,7 +4,7 @@
 //! queries — runs on background threads and reports back through
 //! `WorkspaceMessage` on the channel installed with `set_event_sink`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -260,11 +260,13 @@ pub enum RenameError {
     Dirty(PathBuf),
 }
 
-/// The last project index with each source ID's file and the root's ID.
+/// The last project index with each source ID's file, the root's ID and
+/// each label's non-empty context.
 struct RetainedIndex {
     index: ProjectLanguageIndex,
     files: HashMap<String, PathBuf>,
     root: String,
+    label_details: BTreeMap<String, String>,
 }
 
 /// `DocumentTodoItem` — one `% TODO:`/`% DONE:` comment collected from the
@@ -3445,7 +3447,13 @@ impl WorkspaceModel {
                 LanguageDiagnostic::MalformedGroup { .. } => {}
             }
         }
-        self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root) });
+        let label_details = self
+            .label_items
+            .iter()
+            .filter_map(|label| Some((label.name.clone(), index.label_context(&label.name)?.1)))
+            .filter(|(_, context)| !context.is_empty())
+            .collect();
+        self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root), label_details });
     }
 
     /// The Issues pane list: build issues, then static diagnostics.
@@ -4292,14 +4300,21 @@ impl WorkspaceModel {
                     .collect()
             })
             .unwrap_or_default();
+        let bibliography: Vec<BibTeXEntry> = match context.kind {
+            language_core::CompletionContextKind::Citation => {
+                self.bibliography_items.iter().map(|item| item.entry.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let no_details = BTreeMap::new();
         language_core::LanguageIndex::completions(
             context,
             &self.project_label_keys,
             &self.citation_keys,
             &self.project_vocabulary,
             &files,
-            &[],
-            &Default::default(),
+            &bibliography,
+            self.language_index.as_ref().map_or(&no_details, |retained| &retained.label_details),
         )
     }
 
