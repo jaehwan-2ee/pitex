@@ -122,7 +122,9 @@ fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
     // 2. Idle crash recovery on an unchanged dirty 8 MB buffer.
     let rec_dir = root.join("recovery");
     std::fs::create_dir_all(&rec_dir).unwrap();
-    state.borrow_mut().recovery = Some(document_session_core::RecoveryStore::open(&rec_dir).unwrap());
+    state.borrow_mut().recovery = Some(crate::buffer_recovery::RecoveryWriter::new(
+        document_session_core::RecoveryStore::open(&rec_dir).unwrap(),
+    ));
     assert!(state.borrow_mut().record_recovery());
     let mut rec_ms = Vec::new();
     for _ in 0..7 {
@@ -150,6 +152,28 @@ fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
     assert_eq!(rec_files.len(), 1);
     let saved_json = std::fs::read_to_string(rec_files[0].path()).unwrap();
     assert!(saved_json.contains("% rec\\n"), "recovery must record edits after an idle skip");
+    // 3. The 5 s timer only queues a changed 8 MB buffer: the GTK thread never
+    // waits for the hash, the JSON or the fsync.
+    let mut tick_ms = Vec::new();
+    for i in 0..7 {
+        let rev = session.snapshot().revision;
+        session
+            .apply(
+                DocumentMutation::ReplaceRange { utf16_offset: 0, utf16_length: 0, text: format!("% tick {i}\n") },
+                rev,
+            )
+            .unwrap();
+        let started = Instant::now();
+        state.borrow_mut().record_recovery_later();
+        tick_ms.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+    let tick_med = median(tick_ms.clone());
+    println!("8 MB changed timer tick on the GTK thread: median={tick_med:.3} ms of {tick_ms:.3?}");
+    assert!(tick_med < 2.0, "a changed timer tick held the GTK thread for {tick_med:.3} ms");
+    // A record that waits finds the newest queued copy on disk.
+    assert!(state.borrow_mut().record_recovery());
+    let saved_json = std::fs::read_to_string(rec_files[0].path()).unwrap();
+    assert!(saved_json.contains("% tick 6\\n"), "the newest queued copy must be on disk");
     // Parity: a recreated session at the same revision/length/baseline still writes.
     let reopened = DocumentSession::new(&file, text.clone(), None);
     let rev = reopened.snapshot().revision;
