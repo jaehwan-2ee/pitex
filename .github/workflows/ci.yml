@@ -71,6 +71,7 @@ jobs:
       - run: node Tools/check-mac-source-invariants.mjs
       - run: node Tools/check-ignored-tests.mjs
       - run: node Tools/verify-rust-dag.mjs
+      - run: node Tools/check-engine-drift.mjs
       - run: node Tools/validate-xcodeproj.mjs
       - run: node Tools/check-markdown-preview.mjs
       - run: node Tools/check-bundled-skills.mjs
