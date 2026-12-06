@@ -87,7 +87,7 @@ fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
         "deferred attach + rehighlight must match full-token fold regions"
     );
     println!("8 MB attach_session: {attach_ms:.2} ms (folds={})", deferred_regions.len());
-    let attach_budget = if cfg!(debug_assertions) { 2_500.0 } else { 600.0 };
+    let attach_budget = if cfg!(debug_assertions) { 2_500.0 } else { 600.0 } * crate::perf_budget_scale();
     assert!(attach_ms < attach_budget, "attach_session took {attach_ms:.2} ms (budget {attach_budget} ms)");
 
     // 1. Typing-pause structure refresh after rehighlight.
@@ -116,7 +116,7 @@ fn typing_pause_structure_attach_and_recovery_stay_in_budget() {
     assert_eq!(state.borrow().model.word_count(), expected_wc, "incremental word count must match ProseText::word_count");
     assert!(state.borrow().model.outline_items.len() > 5_000, "outline must be populated");
     println!("8 MB typing-pause refresh_structure: median={struct_med:.2} ms of {struct_ms:.2?}");
-    let struct_budget = if cfg!(debug_assertions) { 180.0 } else { 55.0 };
+    let struct_budget = if cfg!(debug_assertions) { 180.0 } else { 55.0 } * crate::perf_budget_scale();
     assert!(struct_med < struct_budget, "refresh_structure took {struct_med:.2} ms (budget {struct_budget} ms)");
 
     // 2. Idle crash recovery on an unchanged dirty 8 MB buffer.

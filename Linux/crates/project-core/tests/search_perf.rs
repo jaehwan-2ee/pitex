@@ -241,9 +241,11 @@ fn project_search_and_replace_stay_in_budget() {
     println!("8 MB changed_span: median={span_med:.2} ms of {span_ms:.2?}");
 
     if !cfg!(debug_assertions) {
-        assert!(lit_med < 20.0, "literal CI search took {lit_med:.2} ms (budget 20 ms)");
-        assert!(re_med < 20.0, "regex search took {re_med:.2} ms (budget 20 ms)");
-        assert!(prev_med < 3.0, "500-row regex preview took {prev_med:.2} ms (budget 3 ms)");
-        assert!(span_med < 5.0, "8 MB changed_span took {span_med:.2} ms (budget 5 ms)");
+        // CI sets this because hosted runners are slower than the machines the budgets were set on.
+        let k: f64 = std::env::var("PITEX_PERF_BUDGET_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        assert!(lit_med < 20.0 * k, "literal CI search took {lit_med:.2} ms (budget {} ms)", 20.0 * k);
+        assert!(re_med < 20.0 * k, "regex search took {re_med:.2} ms (budget {} ms)", 20.0 * k);
+        assert!(prev_med < 3.0 * k, "500-row regex preview took {prev_med:.2} ms (budget {} ms)", 3.0 * k);
+        assert!(span_med < 5.0 * k, "8 MB changed_span took {span_med:.2} ms (budget {} ms)", 5.0 * k);
     }
 }
