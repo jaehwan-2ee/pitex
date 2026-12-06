@@ -170,24 +170,17 @@ pub fn ignore(word: &str) {
     });
 }
 
-/// What the user picked from the editor's spelling items.
-pub enum MenuChoice {
-    /// A suggestion replaced the word in the buffer.
-    Replaced,
-    /// Learn or Ignore accepted the word: its underlines must go.
-    Accepted,
-}
-
 /// Right-clicking an underlined word puts its suggestions, Learn Spelling
 /// and Ignore Spelling in the editor's context menu, as macOS does natively.
-/// A click anywhere else leaves the menu as it was.
-pub fn install_context_menu(view: &sourceview5::View, lang: &str, done: impl Fn(MenuChoice) + 'static) {
-    let done = std::rc::Rc::new(done);
+/// `accepted` runs after Learn or Ignore, whose word's underlines must go;
+/// a replacement is an ordinary edit.
+pub fn install_context_menu(view: &sourceview5::View, lang: &str, accepted: impl Fn() + 'static) {
+    let accepted = std::rc::Rc::new(accepted);
     let target: std::rc::Rc<RefCell<Option<(String, gtk4::TextMark, gtk4::TextMark)>>> = Default::default();
     let group = gtk4::gio::SimpleActionGroup::new();
     let replace = gtk4::gio::SimpleAction::new("replace", Some(gtk4::glib::VariantTy::STRING));
     replace.connect_activate({
-        let (view, target, done) = (view.downgrade(), target.clone(), done.clone());
+        let (view, target) = (view.downgrade(), target.clone());
         move |_, parameter| {
             let (Some(view), Some(word)) = (view.upgrade(), parameter.and_then(|p| p.str())) else { return };
             let Some((_, start, end)) = target.borrow().clone() else { return };
@@ -200,23 +193,25 @@ pub fn install_context_menu(view: &sourceview5::View, lang: &str, done: impl Fn(
             buffer.delete(&mut from, &mut to);
             buffer.insert(&mut from, word);
             buffer.end_user_action();
-            done(MenuChoice::Replaced);
+            // The word is gone: the Menu key must not offer its items again.
+            view.set_extra_menu(None::<&gtk4::gio::MenuModel>);
         }
     });
     group.add_action(&replace);
     for (name, accept) in [("learn", learn as fn(&str)), ("ignore", ignore)] {
         let action = gtk4::gio::SimpleAction::new(name, None);
-        let (target, done) = (target.clone(), done.clone());
+        let (target, accepted) = (target.clone(), accepted.clone());
         action.connect_activate(move |_, _| {
             let Some((word, _, _)) = target.borrow().clone() else { return };
             accept(&word);
-            done(MenuChoice::Accepted);
+            accepted();
         });
         group.add_action(&action);
     }
     view.insert_action_group("spell", Some(&group));
 
-    let labels = [crate::l10n::tr(lang, "spell.no_guesses"), crate::l10n::tr(lang, "spell.learn"), crate::l10n::tr(lang, "spell.ignore")];
+    let (no_guesses, learn_label, ignore_label) =
+        (crate::l10n::tr(lang, "spell.no_guesses"), crate::l10n::tr(lang, "spell.learn"), crate::l10n::tr(lang, "spell.ignore"));
     let click = gtk4::GestureClick::new();
     click.set_button(3);
     // Before the view's own handler builds and shows the menu.
@@ -235,7 +230,8 @@ pub fn install_context_menu(view: &sourceview5::View, lang: &str, done: impl Fn(
         };
         let menu = gtk4::gio::Menu::new();
         let guesses = gtk4::gio::Menu::new();
-        let suggested = suggestions(&word);
+        // A read-only view cannot take a replacement.
+        let suggested = if view.is_editable() { suggestions(&word) } else { Vec::new() };
         for guess in &suggested {
             let item = gtk4::gio::MenuItem::new(Some(guess), None);
             item.set_action_and_target_value(Some("spell.replace"), Some(&guess.to_variant()));
@@ -243,12 +239,12 @@ pub fn install_context_menu(view: &sourceview5::View, lang: &str, done: impl Fn(
         }
         if suggested.is_empty() {
             // No action: GTK shows the row greyed out.
-            guesses.append(Some(&labels[0]), Some("spell.none"));
+            guesses.append(Some(&no_guesses), Some("spell.none"));
         }
         menu.append_section(None, &guesses);
         let accept = gtk4::gio::Menu::new();
-        accept.append(Some(&labels[1]), Some("spell.learn"));
-        accept.append(Some(&labels[2]), Some("spell.ignore"));
+        accept.append(Some(&learn_label), Some("spell.learn"));
+        accept.append(Some(&ignore_label), Some("spell.ignore"));
         menu.append_section(None, &accept);
         *target.borrow_mut() = Some((word, buffer.create_mark(None, &from, true), buffer.create_mark(None, &to, false)));
         view.set_extra_menu(Some(&menu));
@@ -290,10 +286,11 @@ mod enchant {
         free_dict: unsafe extern "C" fn(*mut c_void, *mut c_void),
         dict_check: unsafe extern "C" fn(*mut c_void, *const c_char, isize) -> c_int,
         list_dicts: unsafe extern "C" fn(*mut c_void, DictDescribe, *mut c_void),
-        dict_suggest: unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut usize) -> *mut *mut c_char,
-        free_string_list: unsafe extern "C" fn(*mut c_void, *mut *mut c_char),
-        dict_add: unsafe extern "C" fn(*mut c_void, *const c_char, isize),
-        dict_add_to_session: unsafe extern "C" fn(*mut c_void, *const c_char, isize),
+        // Optional: an Enchant without them still checks, it just offers nothing.
+        dict_suggest: Option<unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut usize) -> *mut *mut c_char>,
+        free_string_list: Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_char)>,
+        dict_add: Option<unsafe extern "C" fn(*mut c_void, *const c_char, isize)>,
+        dict_add_to_session: Option<unsafe extern "C" fn(*mut c_void, *const c_char, isize)>,
     }
 
     thread_local! {
@@ -328,10 +325,10 @@ mod enchant {
             free_dict: std::mem::transmute(symbol(b"enchant_broker_free_dict\0")?),
             dict_check: std::mem::transmute(symbol(b"enchant_dict_check\0")?),
             list_dicts: std::mem::transmute(symbol(b"enchant_broker_list_dicts\0")?),
-            dict_suggest: std::mem::transmute(symbol(b"enchant_dict_suggest\0")?),
-            free_string_list: std::mem::transmute(symbol(b"enchant_dict_free_string_list\0")?),
-            dict_add: std::mem::transmute(symbol(b"enchant_dict_add\0")?),
-            dict_add_to_session: std::mem::transmute(symbol(b"enchant_dict_add_to_session\0")?),
+            dict_suggest: symbol(b"enchant_dict_suggest\0").map(|f| std::mem::transmute(f)),
+            free_string_list: symbol(b"enchant_dict_free_string_list\0").map(|f| std::mem::transmute(f)),
+            dict_add: symbol(b"enchant_dict_add\0").map(|f| std::mem::transmute(f)),
+            dict_add_to_session: symbol(b"enchant_dict_add_to_session\0").map(|f| std::mem::transmute(f)),
         };
         // The broker lives as long as the process.
         let broker = init();
@@ -376,10 +373,12 @@ mod enchant {
 
         pub fn suggest(&self, word: &str) -> Vec<String> {
             LIBRARY.with(|library| {
-                let Some(library) = library.as_ref() else { return Vec::new() };
+                let Some((suggest, free)) = library.as_ref().and_then(|l| l.dict_suggest.zip(l.free_string_list)) else {
+                    return Vec::new();
+                };
                 let mut count = 0usize;
                 unsafe {
-                    let list = (library.dict_suggest)(self.0, word.as_ptr().cast(), word.len() as isize, &mut count);
+                    let list = suggest(self.0, word.as_ptr().cast(), word.len() as isize, &mut count);
                     if list.is_null() {
                         return Vec::new();
                     }
@@ -388,7 +387,7 @@ mod enchant {
                         .filter(|w| !w.is_null())
                         .map(|w| CStr::from_ptr(w).to_string_lossy().into_owned())
                         .collect();
-                    (library.free_string_list)(self.0, list);
+                    free(self.0, list);
                     words
                 }
             })
@@ -396,16 +395,16 @@ mod enchant {
 
         pub fn add(&self, word: &str) {
             LIBRARY.with(|library| {
-                if let Some(library) = library {
-                    unsafe { (library.dict_add)(self.0, word.as_ptr().cast(), word.len() as isize) };
+                if let Some(add) = library.as_ref().and_then(|l| l.dict_add) {
+                    unsafe { add(self.0, word.as_ptr().cast(), word.len() as isize) };
                 }
             });
         }
 
         pub fn add_to_session(&self, word: &str) {
             LIBRARY.with(|library| {
-                if let Some(library) = library {
-                    unsafe { (library.dict_add_to_session)(self.0, word.as_ptr().cast(), word.len() as isize) };
+                if let Some(add) = library.as_ref().and_then(|l| l.dict_add_to_session) {
+                    unsafe { add(self.0, word.as_ptr().cast(), word.len() as isize) };
                 }
             });
         }
