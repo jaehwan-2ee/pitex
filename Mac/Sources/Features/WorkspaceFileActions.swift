@@ -92,9 +92,7 @@ extension WorkspaceModel {
         }
         guard !projectRelativePaths.isEmpty else { return nil }
         let activeRel = try? Self.relativePath(for: activeURL, root: root).rawValue
-        let baseURL = activeDocumentIsMarkdown ? activeURL : (buildSourceURL() ?? activeURL)
-        let baseRel = (try? Self.relativePath(for: baseURL, root: root).rawValue) ?? ""
-        let baseDir = WorkspacePathRules.parentDirectory(of: baseRel)
+        let baseDir = editorSnippetBaseDirectory(root: root, active: activeURL)
         let activeText = environment?.editor.text ?? documentSnapshot?.text ?? ""
         return WorkspaceDropSnippet.snippet(
             for: projectRelativePaths,
@@ -104,6 +102,41 @@ extension WorkspaceModel {
             activeDocumentIsMarkdown: activeDocumentIsMarkdown,
             preferInclude: optionPressed
         )
+    }
+
+    /// The project directory editor snippets are relative to: the
+    /// Markdown file's own folder, else the build target's.
+    private func editorSnippetBaseDirectory(root: URL, active: URL) -> String {
+        let baseURL = activeDocumentIsMarkdown ? active : (buildSourceURL() ?? active)
+        return WorkspacePathRules.parentDirectory(of: (try? Self.relativePath(for: baseURL, root: root).rawValue) ?? "")
+    }
+
+    /// ⌘V with an image on the clipboard: saves it as `figures/pasted-N.png`
+    /// beside the snippet base and inserts its `\includegraphics` (or
+    /// Markdown image) at `utf16Offset`, through the same copy and drop
+    /// paths as dragging a file in from Finder.
+    func pasteImageForEditor(_ png: Data, at utf16Offset: Int) -> Bool {
+        guard let root = projectURL, let active = activeDocumentURL, let editor = environment?.editor,
+              ensureWritableProject() else { return false }
+        let directory = WorkspacePathRules.join(directory: editorSnippetBaseDirectory(root: root, active: active), name: "figures")
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(directory).path)) ?? []
+        let name = WorkspacePathRules.pastedImageName(existingNames: Set(existing))
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-paste-\(UUID().uuidString)")
+        let staged = staging.appendingPathComponent(name)
+        do {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            try png.write(to: staged)
+        } catch {
+            workspaceOperationNotice = error.localizedDescription
+            return false
+        }
+        Task { @MainActor [weak self] in
+            defer { try? FileManager.default.removeItem(at: staging) }
+            guard let self, await copyExternalItems([staged], intoDirectory: directory),
+                  environment?.editor === editor else { return }
+            editor.performFileDrop([root.appendingPathComponent(directory).appendingPathComponent(name)], at: utf16Offset)
+        }
+        return true
     }
 
     // MARK: - Context / system actions

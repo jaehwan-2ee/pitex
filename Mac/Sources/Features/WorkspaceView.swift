@@ -458,6 +458,9 @@ struct WorkspaceView: View {
                 issueLines: workspace.activeIssueLines,
                 onFileDrop: { [weak workspace] urls, option in
                     workspace?.dropSnippetForEditor(urls: urls, optionPressed: option)
+                },
+                onImagePaste: { [weak workspace] png, offset in
+                    workspace?.pasteImageForEditor(png, at: offset) ?? false
                 }
             )
                 .id(ObjectIdentifier(environment.editor))

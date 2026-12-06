@@ -1060,6 +1060,24 @@ fn document_is_subfile(text: &str) -> bool {
 
 /// Computes the LaTeX (or Markdown) insertion text when dropping one or more
 /// workspace files into the active editor buffer.
+/// The directory editor snippets are relative to: a Markdown or subfile
+/// document's own folder, else the build target's.
+pub fn drop_base_dir(active_doc: &Path, build_root_dir: &Path, active_doc_text: &str) -> PathBuf {
+    let norm_active = lexical_normalize(&active_doc.canonicalize().unwrap_or_else(|_| active_doc.to_path_buf()));
+    match norm_active.parent() {
+        Some(parent) if is_markdown_path(&norm_active) || document_is_subfile(active_doc_text) => parent.to_path_buf(),
+        _ => build_root_dir.to_path_buf(),
+    }
+}
+
+/// Name for an image pasted into the editor: the first `pasted-N.png` not
+/// in `existing` (compared case-insensitively). Mirrors Swift
+/// `WorkspacePathRules.pastedImageName`.
+pub fn pasted_image_name(existing: &HashSet<String>) -> String {
+    let taken: HashSet<String> = existing.iter().map(|name| name.to_lowercase()).collect();
+    (1..).map(|n| format!("pasted-{n}.png")).find(|name| !taken.contains(name)).unwrap()
+}
+
 pub fn latex_insertion_for_drop(
     dropped_paths: &[PathBuf],
     active_doc: &Path,
@@ -1072,11 +1090,7 @@ pub fn latex_insertion_for_drop(
             .unwrap_or_else(|_| active_doc.to_path_buf()),
     );
     let active_is_md = is_markdown_path(&norm_active);
-    let base_dir = if active_is_md || document_is_subfile(active_doc_text) {
-        norm_active.parent().unwrap_or(build_root_dir)
-    } else {
-        build_root_dir
-    };
+    let base_dir = &drop_base_dir(active_doc, build_root_dir, active_doc_text);
     let use_biblatex = document_uses_biblatex(active_doc_text);
     let prefer_include = document_prefers_include(active_doc_text);
 
@@ -1458,6 +1472,14 @@ pub fn local_cd_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pasted_image_name_skips_taken_names_case_insensitively() {
+        use std::collections::HashSet;
+        assert_eq!(super::pasted_image_name(&HashSet::new()), "pasted-1.png");
+        let taken: HashSet<String> = ["pasted-1.png", "Pasted-2.PNG", "pasted-4.png"].map(String::from).into();
+        assert_eq!(super::pasted_image_name(&taken), "pasted-3.png");
+    }
+
     use super::*;
 
     struct TempDir(PathBuf);

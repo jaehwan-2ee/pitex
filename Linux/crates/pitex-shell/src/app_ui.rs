@@ -1537,6 +1537,7 @@ impl AppState {
         });
         editor.view().add_controller(click);
         crate::workspace_tree::install_editor_drop_target(editor.view());
+        crate::workspace_tree::install_editor_image_paste(editor.view());
 
         // Track selection → editor_selection + agent attachment chip.
         let buffer = editor.buffer().clone();

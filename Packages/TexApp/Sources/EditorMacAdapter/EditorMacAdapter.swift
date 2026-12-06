@@ -162,9 +162,28 @@ private final class SessionTextView: NSTextView {
         NSApp.postEvent(cancel, atStart: true)
     }
 
+    /// Takes a pasted clipboard image as PNG data and the paste offset;
+    /// true when the workspace saved it and will insert its reference.
+    var imagePasteHandler: (@MainActor (_ png: Data, _ utf16Offset: Int) -> Bool)?
+
     override func paste(_ sender: Any?) {
         dismissActiveCompletion()
+        if pasteClipboardImage() { return }
         super.paste(sender)
+    }
+
+    /// A clipboard holding only an image (a screenshot, say) goes to
+    /// `imagePasteHandler`. Text and copied files paste as before.
+    private func pasteClipboardImage() -> Bool {
+        let board = NSPasteboard.general
+        guard isEditable, !hasMarkedText(), let imagePasteHandler,
+              board.string(forType: .string) == nil,
+              board.availableType(from: [.fileURL]) == nil,
+              let png = board.data(forType: .png) ?? NSImage(pasteboard: board)
+                  .flatMap({ $0.tiffRepresentation })
+                  .flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })
+        else { return false }
+        return imagePasteHandler(png, selectedRange().location)
     }
 
     override func pasteAsPlainText(_ sender: Any?) {
@@ -577,6 +596,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Formats dropped file URLs into an undoable insertion snippet at the drop caret.
     public var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)? {
         didSet { sessionTextView.fileDropHandler = onFileDrop }
+    }
+
+    /// Saves a pasted clipboard image; see `SessionTextView.imagePasteHandler`.
+    public var onImagePaste: (@MainActor (_ png: Data, _ utf16Offset: Int) -> Bool)? {
+        didSet { sessionTextView.imagePasteHandler = onImagePaste }
     }
 
     /// Runs the file-drop insertion path at `utf16Offset` (or the current caret).

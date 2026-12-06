@@ -47,6 +47,8 @@ struct EditorContainerView: NSViewRepresentable {
     var issueLines: [Int: BuildIssueSeverity] = [:]
     /// Formats files dragged into the editor into a LaTeX/Markdown include snippet.
     var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
+    /// Saves a pasted clipboard image into the project and inserts its reference.
+    var onImagePaste: (@MainActor (_ png: Data, _ utf16Offset: Int) -> Bool)?
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = adapter.textView
@@ -193,6 +195,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.equationPreview = equationPreview
         equationPreview?.attach(textView: textView, scrollView: scrollView)
         adapter.onFileDrop = onFileDrop
+        adapter.onImagePaste = onImagePaste
 
         context.coordinator.lastAppearanceKey = appearanceKey
         applyAppearance(to: scrollView)
@@ -219,6 +222,7 @@ struct EditorContainerView: NSViewRepresentable {
         coordinator.foldEngine?.detach()
         coordinator.bracketMatcher?.detach()
         coordinator.adapter?.onFileDrop = nil
+        coordinator.adapter?.onImagePaste = nil
         if let textView = coordinator.textView {
             coordinator.equationPreview?.detach(from: textView)
         }
@@ -231,6 +235,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.onSyncRequest = onSyncRequest
         context.coordinator.onBuildRequest = onBuildRequest
         adapter.onFileDrop = onFileDrop
+        adapter.onImagePaste = onImagePaste
         context.coordinator.scrollSync = scrollSync
         scrollSync?.scrollEditorToLine = { [weak adapter] line in
             adapter?.scrollToLine(line)

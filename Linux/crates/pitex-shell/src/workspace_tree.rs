@@ -792,6 +792,31 @@ pub(crate) fn install_editor_drop_target(view: &sourceview5::View) {
     view.add_controller(drop);
 }
 
+/// Ctrl+V with only an image on the clipboard (a screenshot) saves it into
+/// the project and inserts its reference; text and copied files paste as usual.
+pub(crate) fn install_editor_image_paste(view: &sourceview5::View) {
+    view.connect_paste_clipboard(|view| {
+        let clipboard = view.clipboard();
+        let formats = clipboard.formats();
+        if !formats.contains_type(gdk::Texture::static_type())
+            || formats.contain_mime_type("text/plain")
+            || formats.contains_type(gdk::FileList::static_type())
+            || !view.is_editable()
+        {
+            return;
+        }
+        view.stop_signal_emission_by_name("paste-clipboard");
+        clipboard.read_texture_async(gio::Cancellable::NONE, |result| {
+            if let Ok(Some(texture)) = result {
+                let png = texture.save_to_png_bytes();
+                crate::app_ui::with_app_state_mut(move |s| {
+                    s.paste_image_into_editor(&png);
+                });
+            }
+        });
+    });
+}
+
 // ─── AppState workspace methods ─────────────────────────────────────────────
 
 impl AppState {
@@ -2205,6 +2230,55 @@ impl AppState {
         match error {
             Some(message) => Err(message),
             None => Ok(moved),
+        }
+    }
+
+    /// Saves a pasted image as `figures/pasted-N.png` beside the snippet base
+    /// and inserts its reference at the caret, through the same copy and drop
+    /// paths as dragging a file in. Mirrors Swift `pasteImageForEditor`.
+    pub fn paste_image_into_editor(&mut self, png: &[u8]) -> bool {
+        if !self.model.read_write {
+            self.toast("This project was opened read-only.");
+            return false;
+        }
+        let (Some(editor), Some(active), Some(root)) =
+            (self.editor.clone(), self.model.active_document_url.clone(), self.model.project_url.clone())
+        else {
+            return false;
+        };
+        let build_root_dir = self
+            .model
+            .build_source_url()
+            .and_then(|u| u.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| root.clone());
+        let figures = workspace_ops::drop_base_dir(&active, &build_root_dir, &editor.text()).join("figures");
+        let existing: HashSet<String> = std::fs::read_dir(&figures)
+            .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let name = workspace_ops::pasted_image_name(&existing);
+        let staging = std::env::temp_dir().join(format!("pitex-paste-{}-{}", std::process::id(), glib::monotonic_time()));
+        let result = (|| -> Result<Vec<PathBuf>, String> {
+            std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+            let staged = staging.join(&name);
+            std::fs::write(&staged, png).map_err(|e| e.to_string())?;
+            if !figures.is_dir() {
+                let _write_gate = self.model.remote.as_ref().map(|_| remote_core::MirrorWrites::shared().ticket());
+                std::fs::create_dir_all(&figures).map_err(|e| e.to_string())?;
+                if let (Some(remote), Some(rel)) = (&self.model.remote, workspace_ops::relative_posix_path(&figures, &root)) {
+                    remote.sync.create_directory(&rel).map_err(|e| e.to_string())?;
+                }
+            }
+            let ops = workspace_ops::plan_copy_in(&[staged], &figures, &root).map_err(|e| e.to_string())?;
+            self.apply_workspace_copy_in(&ops, ConflictChoice::KeepBoth)
+        })();
+        let _ = std::fs::remove_dir_all(&staging);
+        match result {
+            Ok(created) if !created.is_empty() => self.handle_editor_file_drop(&created, None),
+            Ok(_) => false,
+            Err(error) => {
+                self.toast(&error);
+                false
+            }
         }
     }
 
