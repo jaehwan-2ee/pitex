@@ -103,7 +103,13 @@ impl ReferenceHover {
             hover.pointer_moved(character_at(&view, controller, x, y));
         });
         let hide = self.hider();
-        motion.connect_leave(move |_| hide());
+        motion.connect_leave(move |controller| {
+            // Mapping the popover sends the view a crossing leave on X11
+            // while the pointer stays on the key.
+            if !pointer_inside(controller) {
+                hide();
+            }
+        });
         view.add_controller(motion);
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -274,6 +280,21 @@ pub(crate) fn character_at(view: &sourceview5::View, controller: &gtk4::EventCon
     let rect = view.iter_location(&iter);
     let inside = bx >= rect.x() && bx < rect.x() + rect.width().max(1) && by >= rect.y() && by < rect.y() + rect.height();
     inside.then(|| iter.offset().max(0) as usize)
+}
+
+/// Whether the pointer that `controller` last saw is still over its widget.
+fn pointer_inside(controller: &gtk4::EventControllerMotion) -> bool {
+    let widget = controller.widget();
+    let Some(native) = widget.native() else { return false };
+    // The synthetic leave has no event device; ask the seat's pointer.
+    let device = controller.current_event_device().or_else(|| widget.display().default_seat().and_then(|seat| seat.pointer()));
+    let (Some(surface), Some(device)) = (native.surface(), device) else { return false };
+    let Some((x, y, _)) = surface.device_position(&device) else { return false };
+    let (dx, dy) = native.surface_transform();
+    let at = gtk4::graphene::Point::new((x - dx) as f32, (y - dy) as f32);
+    native
+        .compute_point(&widget, &at)
+        .is_some_and(|point| widget.contains(point.x() as f64, point.y() as f64))
 }
 
 /// The visible part of chars `start..end` in widget coordinates, or None
