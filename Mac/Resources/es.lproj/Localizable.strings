@@ -267,6 +267,17 @@
 "command.save_all" = "Guardar todo";
 "command.toggle_comment" = "Alternar comentario de línea";
 "command.send_selection_ai" = "Enviar selección al asistente de AI";
+"command.format_menu" = "Formato";
+"command.format_bold" = "Negrita";
+"command.format_italic" = "Cursiva";
+"command.format_emphasis" = "Énfasis";
+"command.format_typewriter" = "Monoespaciado";
+"command.format_underline" = "Subrayado";
+"command.format_inline_math" = "Fórmula en línea";
+"command.format_display_math" = "Fórmula destacada";
+"command.format_environment" = "Envolver en entorno…";
+"command.format_environment_name" = "Nombre del entorno";
+"command.format_wrap" = "Envolver";
 "command.build_menu" = "Compilar";
 "command.clean" = "Limpiar archivos generados";
 "command.run_custom" = "Ejecutar comando personalizado";

@@ -1079,6 +1079,42 @@ final class WorkspaceModel: ObservableObject {
         textView.didChangeText()
     }
 
+    /// Format menu: wraps the selection in `prefix`/`suffix` (or unwraps it
+    /// when it is already wrapped) as one undo step.
+    func surroundSelection(prefix: String, suffix: String) {
+        guard let textView = environment?.editor.textView,
+              textView.isEditable,
+              !textView.hasMarkedText() else { return }
+        let edit = EditorMacAdapter.surroundEdit(
+            text: textView.string, selection: textView.selectedRange(), prefix: prefix, suffix: suffix
+        )
+        guard textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
+        textView.replaceCharacters(in: edit.range, with: edit.replacement)
+        textView.didChangeText()
+        textView.setSelectedRange(edit.selection)
+        textView.scrollRangeToVisible(edit.selection)
+    }
+
+    /// Format → Wrap in Environment…: asks for the name, then wraps the
+    /// selection in `\begin{name}` … `\end{name}`.
+    func wrapInEnvironment() {
+        guard let textView = environment?.editor.textView,
+              textView.isEditable,
+              !textView.hasMarkedText() else { return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "command.format_environment_name")
+        alert.addButton(withTitle: String(localized: "command.format_wrap"))
+        alert.addButton(withTitle: String(localized: "workspace.prompt_cancel"))
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = "itemize"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        surroundSelection(prefix: "\\begin{\(name)}\n", suffix: "\n\\end{\(name)}")
+    }
+
     func open(_ selectedURL: URL) async {
         guard let generation = await close(), documentLoadGeneration == generation else { return }
         phase = .loading(selectedURL)
@@ -4871,6 +4907,18 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.send_selection_ai") { workspace.sendSelectionToAssistant() }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(workspace.environment == nil || workspace.agent == nil)
+        }
+        CommandMenu("command.format_menu") {
+            ForEach(SurroundCommand.format, id: \.title) { command in
+                Button(LocalizedStringKey(command.title)) {
+                    workspace.surroundSelection(prefix: command.prefix, suffix: command.suffix)
+                }
+                .keyboardShortcut(command.key.map { KeyboardShortcut(KeyEquivalent($0), modifiers: [.command, .shift]) })
+                .disabled(workspace.documentSaveState == nil)
+            }
+            Divider()
+            Button("command.format_environment") { workspace.wrapInEnvironment() }
+                .disabled(workspace.documentSaveState == nil)
         }
         CommandMenu("command.build_menu") {
             Button("command.build") { Task { await workspace.startBuild() } }

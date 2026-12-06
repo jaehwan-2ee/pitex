@@ -248,6 +248,17 @@
 "command.save_all" = "Save All";
 "command.toggle_comment" = "Toggle Line Comment";
 "command.send_selection_ai" = "Send Selection to AI Assistant";
+"command.format_menu" = "Format";
+"command.format_bold" = "Bold";
+"command.format_italic" = "Italic";
+"command.format_emphasis" = "Emphasis";
+"command.format_typewriter" = "Typewriter";
+"command.format_underline" = "Underline";
+"command.format_inline_math" = "Inline Math";
+"command.format_display_math" = "Display Math";
+"command.format_environment" = "Wrap in Environment…";
+"command.format_environment_name" = "Environment name";
+"command.format_wrap" = "Wrap";
 "command.build_menu" = "Build";
 "command.clean" = "Clean Generated Files";
 "command.run_custom" = "Run Custom Command";

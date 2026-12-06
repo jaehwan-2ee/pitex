@@ -248,6 +248,17 @@
 "command.save_all" = "Lưu tất cả";
 "command.toggle_comment" = "Bật/tắt chú thích dòng";
 "command.send_selection_ai" = "Gửi vùng chọn tới trợ lý AI";
+"command.format_menu" = "Định dạng";
+"command.format_bold" = "Đậm";
+"command.format_italic" = "Nghiêng";
+"command.format_emphasis" = "Nhấn mạnh";
+"command.format_typewriter" = "Đơn cách";
+"command.format_underline" = "Gạch chân";
+"command.format_inline_math" = "Công thức trong dòng";
+"command.format_display_math" = "Công thức riêng dòng";
+"command.format_environment" = "Bọc trong môi trường…";
+"command.format_environment_name" = "Tên môi trường";
+"command.format_wrap" = "Bọc";
 "command.build_menu" = "Biên dịch";
 "command.clean" = "Xóa tệp đã tạo";
 "command.run_custom" = "Chạy lệnh tùy chỉnh";

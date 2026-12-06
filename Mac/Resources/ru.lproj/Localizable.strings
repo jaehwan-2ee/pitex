@@ -267,6 +267,17 @@
 "command.save_all" = "Сохранить все";
 "command.toggle_comment" = "Переключить комментарий строки";
 "command.send_selection_ai" = "Отправить выделение AI-ассистенту";
+"command.format_menu" = "Формат";
+"command.format_bold" = "Полужирный";
+"command.format_italic" = "Курсив";
+"command.format_emphasis" = "Выделение";
+"command.format_typewriter" = "Моноширинный";
+"command.format_underline" = "Подчёркнутый";
+"command.format_inline_math" = "Строчная формула";
+"command.format_display_math" = "Выключная формула";
+"command.format_environment" = "Обернуть в окружение…";
+"command.format_environment_name" = "Имя окружения";
+"command.format_wrap" = "Обернуть";
 "command.build_menu" = "Сборка";
 "command.clean" = "Очистить сгенерированные файлы";
 "command.run_custom" = "Запустить пользовательскую команду";

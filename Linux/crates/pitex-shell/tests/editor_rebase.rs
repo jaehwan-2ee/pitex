@@ -157,6 +157,44 @@ fn stale_base_rebase_and_caret_regressions() {
     assert!(!press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::SHIFT_MASK));
     assert_eq!(built.get(), 2);
 
+    // 5. Return on an `\item` line continues the list in one undo step; a
+    //    chord, an IME composition or a line without `\item` keeps the
+    //    plain newline.
+    let view = sourceview5::View::new();
+    let marked = Rc::new(std::cell::Cell::new(false));
+    let controller = pitex_shell::app_ui::install_list_item_key(
+        &view,
+        Rc::new({
+            let marked = marked.clone();
+            move || marked.get()
+        }),
+    );
+    let press = |key: gtk4::gdk::Key, state: gtk4::gdk::ModifierType| -> bool {
+        controller.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &state])
+    };
+    let buffer = view.buffer().downcast::<sourceview5::Buffer>().unwrap();
+    let text = || buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+    let original = "\\begin{itemize}\n\\item 한글 😀\n\\end{itemize}";
+    buffer.begin_irreversible_action();
+    buffer.set_text(original);
+    buffer.end_irreversible_action();
+    let item_end = "\\begin{itemize}\n\\item 한글 😀".chars().count() as i32;
+    let plain = gtk4::gdk::ModifierType::empty();
+    buffer.place_cursor(&buffer.iter_at_offset(item_end));
+    assert!(press(gtk4::gdk::Key::Return, plain));
+    assert_eq!(text(), "\\begin{itemize}\n\\item 한글 😀\n\\item \n\\end{itemize}");
+    assert_eq!(caret_offset(&buffer), item_end + "\n\\item ".len() as i32);
+    buffer.undo();
+    assert_eq!(text(), original);
+    buffer.place_cursor(&buffer.iter_at_offset(item_end));
+    assert!(!press(gtk4::gdk::Key::Return, gtk4::gdk::ModifierType::CONTROL_MASK));
+    marked.set(true);
+    assert!(!press(gtk4::gdk::Key::Return, plain));
+    marked.set(false);
+    buffer.place_cursor(&buffer.iter_at_offset(3));
+    assert!(!press(gtk4::gdk::Key::Return, plain));
+    assert_eq!(text(), original);
+
     // An external reload or agent write moves the session text while the
     // adapter still holds the old text: the next keystroke is rejected with
     // diverged text. Both the keystroke and the external change survive.

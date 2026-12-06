@@ -15,6 +15,7 @@
 | Send selection to assistant | `⌘⇧A` | `Ctrl+Shift+A` |
 | Send assistant message | `⌘⏎` | — |
 | Toggle line comment | `⌘/` | `Ctrl+/` |
+| Bold / italic / emphasis / inline math (Format menu) | `⌘⇧B` / `⌘⇧I` / `⌘⇧E` / `⌘⇧M` | `Ctrl+Shift+B` / `Ctrl+Shift+I` / `Ctrl+Shift+E` / `Ctrl+Shift+M` |
 | Indent / outdent selected lines | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` |
 | Type tab characters instead of spaces | **Settings → Editor → Insert spaces for Tab** off | same |
 | Save / Save As / Save All | `⌘S` / `⌘⇧S` / `⌘⌥S` | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` |

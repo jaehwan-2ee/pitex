@@ -267,6 +267,17 @@
 "command.save_all" = "全部保存";
 "command.toggle_comment" = "切换行注释";
 "command.send_selection_ai" = "发送所选内容给 AI 助手";
+"command.format_menu" = "格式";
+"command.format_bold" = "粗体";
+"command.format_italic" = "斜体";
+"command.format_emphasis" = "强调";
+"command.format_typewriter" = "等宽";
+"command.format_underline" = "下划线";
+"command.format_inline_math" = "行内公式";
+"command.format_display_math" = "行间公式";
+"command.format_environment" = "用环境包裹…";
+"command.format_environment_name" = "环境名称";
+"command.format_wrap" = "包裹";
 "command.build_menu" = "构建";
 "command.clean" = "清理生成的文件";
 "command.run_custom" = "运行自定义命令";
