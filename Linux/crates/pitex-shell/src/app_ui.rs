@@ -8360,8 +8360,9 @@ fn build_window(app: &adw::Application, app_version: &str) {
     // The Rc<RefCell<AppState>> remains main-thread-only.
     let (model_tx, model_rx) = std::sync::mpsc::channel::<WorkspaceMessage>();
 
+    let (preferences, unreadable_preferences) = Preferences::standard_with_notice();
     let state = Rc::new(RefCell::new(AppState::new(
-        SettingsStore::new(Preferences::standard()),
+        SettingsStore::new(preferences),
         model_tx,
         app_version.to_string(),
     )));
@@ -8373,6 +8374,10 @@ fn build_window(app: &adw::Application, app_version: &str) {
     state.borrow_mut().install_agent_config_watch();
 
     UI.with(|ui| build_chrome(app, &state, ui, model_rx));
+    if let Some(kept) = unreadable_preferences {
+        let st = state.borrow();
+        st.toast(&tr1(st.language, "settings.preferences_unreadable", &kept.display().to_string()));
+    }
     crate::buffer_recovery::start(&state);
 
     // Auto-update: check+download+install on a worker thread when the

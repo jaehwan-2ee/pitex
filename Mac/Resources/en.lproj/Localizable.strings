@@ -758,3 +758,4 @@
 "workspace.undo_duplicate" = "Duplicate";
 "workspace.undo_copy" = "Copy Items";
 "workspace.undo_trash" = "Move to Trash";
+"settings.preferences_unreadable" = "Settings could not be read and were reset. The old file was kept at %@.";
