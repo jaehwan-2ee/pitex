@@ -27,6 +27,12 @@ final class WorkspaceFileOperationsTests: XCTestCase {
 
     // MARK: - Path validation, duplicate naming, move validation
 
+    func testPastedImageNameSkipsTakenNamesCaseInsensitively() {
+        XCTAssertEqual(WorkspacePathRules.pastedImageName(existingNames: []), "pasted-1.png")
+        XCTAssertEqual(WorkspacePathRules.pastedImageName(existingNames: ["pasted-1.png", "Pasted-2.PNG", "pasted-4.png"]),
+                       "pasted-3.png")
+    }
+
     func testValidateItemNameRejectsIllegalNames() {
         XCTAssertNil(WorkspacePathRules.validateItemName("intro.tex"))
         XCTAssertNil(WorkspacePathRules.validateItemName("Figure 1 (final).png"))

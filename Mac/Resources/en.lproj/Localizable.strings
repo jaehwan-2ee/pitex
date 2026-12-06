@@ -760,6 +760,7 @@
 "workspace.unset_main_file" = "Unpin Main File";
 "workspace.ssh_unavailable_suffix" = " (Unavailable for SSH)";
 "workspace.ssh_trash_unavailable" = "Move to Trash is unavailable for SSH projects. Pitex never permanently deletes remote files.";
+"workspace.pasted_image_not_inserted" = "The image was saved as %@, but its reference was not inserted.";
 "workspace.ssh_finder_unavailable" = "Reveal in Finder is unavailable for SSH projects.";
 "workspace.ssh_default_app_unavailable" = "Open with Default App is unavailable for SSH projects.";
 "workspace.prompt_new_file_title" = "New File";
