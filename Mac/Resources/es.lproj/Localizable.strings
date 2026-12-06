@@ -730,6 +730,7 @@
 "workspace.unset_main_file" = "Desfijar archivo principal";
 "workspace.ssh_unavailable_suffix" = " (No disponible para SSH)";
 "workspace.ssh_trash_unavailable" = "Mover a la Papelera no está disponible para proyectos SSH. Pitex nunca elimina archivos remotos de forma permanente.";
+"workspace.pasted_image_not_inserted" = "La imagen se guardó como %@, pero no se insertó su referencia.";
 "workspace.ssh_finder_unavailable" = "Mostrar en el Finder no está disponible para proyectos SSH.";
 "workspace.ssh_default_app_unavailable" = "Abrir con la app predeterminada no está disponible para proyectos SSH.";
 "workspace.prompt_new_file_title" = "Nuevo archivo";

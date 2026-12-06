@@ -138,12 +138,15 @@ extension WorkspaceModel {
                   await copyExternalItems([staged], intoDirectory: directory,
                                           resolveConflict: { _, _ in (.keepBoth, false) },
                                           onCopied: { copied = $0 }),
-                  environment?.editor === editor, !copied.isEmpty else { return }
+                  let saved = copied.first else { return }
             // Edits made while copying move the paste target; fall back to the caret.
-            if editor.text == textAtPaste {
-                editor.performFileDrop(copied, at: selection.location, replacing: selection.length)
-            } else {
-                editor.performFileDrop(copied)
+            let inserted = environment?.editor === editor && (editor.text == textAtPaste
+                ? editor.performFileDrop(copied, at: selection.location, replacing: selection.length)
+                : editor.performFileDrop(copied))
+            // Another tab or an input method took the editor meanwhile: say where the image went.
+            if !inserted {
+                workspaceOperationNotice = String(format: String(localized: "workspace.pasted_image_not_inserted"),
+                                                  saved.lastPathComponent)
             }
         }
         return true

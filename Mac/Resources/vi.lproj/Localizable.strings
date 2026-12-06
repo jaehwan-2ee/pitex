@@ -730,6 +730,7 @@
 "workspace.unset_main_file" = "Bỏ ghim tệp chính";
 "workspace.ssh_unavailable_suffix" = " (Không khả dụng cho SSH)";
 "workspace.ssh_trash_unavailable" = "Không thể chuyển vào Thùng rác trong dự án SSH. Pitex không bao giờ xóa vĩnh viễn tệp từ xa.";
+"workspace.pasted_image_not_inserted" = "Đã lưu hình ảnh thành %@ nhưng chưa chèn tham chiếu.";
 "workspace.ssh_finder_unavailable" = "Hiển thị trong Finder không khả dụng cho dự án SSH.";
 "workspace.ssh_default_app_unavailable" = "Mở bằng ứng dụng mặc định không khả dụng cho dự án SSH.";
 "workspace.prompt_new_file_title" = "Tệp mới";

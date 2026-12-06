@@ -308,7 +308,9 @@ private final class SessionTextView: NSTextView {
         if let accepted = acceptedFileDrop(from: sender) {
             let point = convert(sender.draggingLocation, from: nil)
             let index = min(max(characterIndexForInsertion(at: point), 0), (string as NSString).length)
-            return insertFileDrop(accepted.urls, at: index, optionPressed: accepted.option)
+            let inserted = insertFileDrop(accepted.urls, at: index, optionPressed: accepted.option)
+            if inserted { window?.makeFirstResponder(self) }
+            return inserted
         }
         if !droppedFileURLs(from: sender).isEmpty {
             return false
@@ -329,7 +331,6 @@ private final class SessionTextView: NSTextView {
         replaceCharacters(in: range, with: snippet)
         didChangeText()
         setSelectedRange(NSRange(location: bounded + (snippet as NSString).length, length: 0))
-        window?.makeFirstResponder(self)
         return true
     }
 

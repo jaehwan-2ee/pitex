@@ -731,6 +731,7 @@
 "workspace.unset_main_file" = "メインファイルの固定を解除";
 "workspace.ssh_unavailable_suffix" = "（SSH では利用不可）";
 "workspace.ssh_trash_unavailable" = "SSH プロジェクトではゴミ箱への移動は利用できません。Pitex はリモートファイルを完全削除しません。";
+"workspace.pasted_image_not_inserted" = "画像を %@ として保存しましたが、参照は挿入されませんでした。";
 "workspace.ssh_finder_unavailable" = "SSH プロジェクトでは Finder で表示は利用できません。";
 "workspace.ssh_default_app_unavailable" = "SSH プロジェクトではデフォルトのアプリで開くは利用できません。";
 "workspace.prompt_new_file_title" = "新規ファイル";

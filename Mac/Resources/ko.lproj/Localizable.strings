@@ -731,6 +731,7 @@
 "workspace.unset_main_file" = "메인 파일 고정 해제";
 "workspace.ssh_unavailable_suffix" = " (SSH에서 사용 불가)";
 "workspace.ssh_trash_unavailable" = "SSH 프로젝트에서는 휴지통으로 이동을 사용할 수 없습니다. Pitex는 원격 파일을 영구 삭제하지 않습니다.";
+"workspace.pasted_image_not_inserted" = "이미지를 %@(으)로 저장했지만 참조는 삽입하지 못했습니다.";
 "workspace.ssh_finder_unavailable" = "SSH 프로젝트에서는 Finder에서 보기를 사용할 수 없습니다.";
 "workspace.ssh_default_app_unavailable" = "SSH 프로젝트에서는 기본 앱으로 열기를 사용할 수 없습니다.";
 "workspace.prompt_new_file_title" = "새 파일";
