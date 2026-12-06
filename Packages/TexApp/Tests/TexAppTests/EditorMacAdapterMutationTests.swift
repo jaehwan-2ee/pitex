@@ -671,13 +671,13 @@ final class EditorMacAdapterMutationTests: XCTestCase {
         let pasteItem = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
 
         // No handler (Markdown preview, say): AppKit's own rule applies.
-        XCTAssertFalse(view.validateUserInterfaceItem(pasteItem))
+        XCTAssertFalse(view.validateMenuItem(pasteItem))
         var received: (Data, NSRange)?
         adapter.onImagePaste = { data, selection in
             received = (data, selection)
             return true
         }
-        XCTAssertTrue(view.validateUserInterfaceItem(pasteItem), "Edit > Paste must be enabled for a screenshot")
+        XCTAssertTrue(view.validateMenuItem(pasteItem), "Edit > Paste must be enabled for a screenshot")
         view.setSelectedRange(NSRange(location: 4, length: 4))
         view.paste(nil)
         XCTAssertEqual(received?.0, png)
