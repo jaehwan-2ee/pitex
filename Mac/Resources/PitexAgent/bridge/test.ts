@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -22,6 +22,7 @@ import { createAdapter } from "./adapter.ts";
 import { parseRecord, redactSecrets } from "./jsonrpc.ts";
 import {
   appendUserMessage,
+  loadIndex,
   rememberSession,
   threadIdFor,
   writeSessionPrelude,
@@ -49,6 +50,42 @@ test("session index maps a Pitex file to a CLI session and stays out of the hist
     assert.equal(lines.length, 3);
     assert.equal(JSON.parse(lines[0]).type, "session");
     assert.match(JSON.parse(lines[1]).message.content[0].text, /한글 질문/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bridges writing one session index at once keep every entry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-race-"));
+  try {
+    const module = new URL("./session-index.ts", import.meta.url).href;
+    const writers = 6;
+    const perWriter = 40;
+    await Promise.all(
+      Array.from({ length: writers }, (_, writer) => {
+        const script = `import { rememberSession } from ${JSON.stringify(module)};
+for (let i = 0; i < ${perWriter}; i++) rememberSession(${JSON.stringify(dir)}, ${JSON.stringify(dir)} + "/w${writer}-" + i + ".jsonl", "t${writer}-" + i);`;
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
+        return new Promise<void>((resolve, reject) =>
+          child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${writer} exited ${code}`))))
+        );
+      })
+    );
+    assert.equal(Object.keys(loadIndex(dir).sessions).length, writers * perWriter);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an unreadable session index is kept aside, not overwritten", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-bad-"));
+  try {
+    const index = join(dir, "codex-session-index.json");
+    writeFileSync(index, '{"version":1,"sessions":{"/a.jsonl":{"threadId":"kept"', "utf8");
+    rememberSession(dir, join(dir, "new.jsonl"), "thread-new");
+    assert.equal(threadIdFor(dir, join(dir, "new.jsonl")), "thread-new");
+    assert.equal(existsSync(`${index}.bad`), true);
+    assert.match(readFileSync(`${index}.bad`, "utf8"), /kept/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
