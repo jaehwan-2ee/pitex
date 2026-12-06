@@ -352,9 +352,10 @@ public actor BuildOrchestrator {
         }
         var preexistingPDF: PDFSnapshot
         do {
-            preexistingPDF = try readBuildPDF(outputURL)
             if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
                 preexistingPDF = PDFSnapshot(bytes: lastSuccessfulPDF, size: UInt64(lastSuccessfulPDF.count))
+            } else {
+                preexistingPDF = try readBuildPDF(outputURL)
             }
             try preserveKeptPDF(outputURL, &preexistingPDF)
         } catch {
@@ -438,7 +439,7 @@ public actor BuildOrchestrator {
         if cancelled {
             let disposition = try await restoreForBuild(
                 id: id,
-                previous: preexistingPDF,
+                previous: &preexistingPDF,
                 outputURL: outputURL,
                 partial: partial,
                 eventHandler: eventHandler
@@ -449,7 +450,7 @@ public actor BuildOrchestrator {
         if stageFailure != nil {
             let disposition = try await restoreForBuild(
                 id: id,
-                previous: preexistingPDF,
+                previous: &preexistingPDF,
                 outputURL: outputURL,
                 partial: partial,
                 eventHandler: eventHandler
@@ -462,7 +463,7 @@ public actor BuildOrchestrator {
         guard let result = try? readBuildPDF(outputURL), result.bytes != nil || result.keptOnDisk else {
             let disposition = try await restoreForBuild(
                 id: id,
-                previous: preexistingPDF,
+                previous: &preexistingPDF,
                 outputURL: outputURL,
                 partial: partial,
                 eventHandler: eventHandler
@@ -815,7 +816,7 @@ public actor BuildOrchestrator {
 
     private func restoreForBuild(
         id: BuildID,
-        previous: PDFSnapshot,
+        previous: inout PDFSnapshot,
         outputURL: URL,
         partial: Bool,
         eventHandler: EventHandler
@@ -823,6 +824,8 @@ public actor BuildOrchestrator {
         do {
             return try restore(previous, at: outputURL, partial: partial)
         } catch {
+            // The restore failed: the backup may be the only copy left, so it stays.
+            previous.backup = nil
             let lifecycle = BuildLifecycle.failed(
                 exitCode: nil,
                 finishedAtMilliseconds: nowMilliseconds()

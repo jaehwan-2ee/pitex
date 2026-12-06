@@ -1181,8 +1181,9 @@ extension WorkspaceModel {
         guard activeBuildID == buildID, liveScheduler.acceptsActiveResult(token) else { return }
         switch event {
         case let .log(entry):
-            BuildLogCap.append(entry.text, to: &pendingLogText,
-                               limit: max(0, BuildLogCap.maxBytes - buildLogText.utf8.count))
+            // The flushed log may already end with the mark; pending is empty then.
+            let room = buildLogText.hasSuffix(BuildLogCap.mark) ? 0 : max(0, BuildLogCap.maxBytes - buildLogText.utf8.count)
+            BuildLogCap.append(entry.text, to: &pendingLogText, limit: room)
             scheduleLogFlush()
         case let .issue(record):
             pendingBuildIssues.append(record)

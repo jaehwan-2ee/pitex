@@ -6956,10 +6956,11 @@ fn append_build_log(log: &mut String, text: &str) {
 }
 
 fn append_build_log_capped(log: &mut String, text: &str, limit: usize) {
-    if log.len() >= limit {
+    let mark = "\n[build log truncated]\n";
+    // A char-boundary cut can stop a few bytes short of the cap: the mark ends it.
+    if log.len() >= limit || log.ends_with(mark) {
         return;
     }
-    let mark = "\n[build log truncated]\n";
     let room = limit - log.len();
     if text.len() <= room {
         log.push_str(text);
