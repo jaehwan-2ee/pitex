@@ -4488,6 +4488,7 @@ mod git_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn remote_workspace_ops_create_move_duplicate_and_trash_without_permanent_delete() {
         use std::os::unix::fs::PermissionsExt;

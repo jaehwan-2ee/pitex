@@ -18,7 +18,7 @@ public enum BuildOutputCleaner {
     /// cache folders beside the main document. A folder ends in `/`.
     public static func targets(stem: String, extensions: [String], sources: [String]) -> [String] {
         var paths = (extensions + auxiliaryExtensions).map { "\(stem).\($0)" }
-        for source in sources where source.count > 4 && source.lowercased().hasSuffix(".tex") {
+        for source in sources where source.lowercased().hasSuffix(".tex") && source.split(separator: "/").last.map({ $0.count > 4 }) == true {
             paths.append(String(source.dropLast(4)) + ".aux")
         }
         let slash = stem.lastIndex(of: "/")

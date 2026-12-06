@@ -7012,7 +7012,8 @@ fn clean_targets(stem: &str, sources: &[String]) -> Vec<String> {
         .collect();
     for source in sources {
         // `get` keeps a multi-byte name such as `메모.md` from splitting a char.
-        let Some(dot) = source.len().checked_sub(4).filter(|&i| i > 0) else { continue };
+        let name_start = source.rfind('/').map_or(0, |slash| slash + 1);
+        let Some(dot) = source.len().checked_sub(4).filter(|&i| i > name_start) else { continue };
         if source.get(dot..).is_some_and(|ext| ext.eq_ignore_ascii_case(".tex")) {
             paths.push(format!("{}.aux", &source[..dot]));
         }
@@ -7060,7 +7061,7 @@ mod clean_outputs {
         ];
         let kept = [
             "thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/notes.aux.txt",
-            "thesis/other.aux", "thesis/main.out/notes.txt", "thesis/main.ist", "thesis/메모.md",
+            "thesis/other.aux", "thesis/main.out/notes.txt", "thesis/main.ist", "thesis/메모.md", "thesis/.aux",
         ];
         for rel in generated.iter().chain(&kept) {
             let path = root.join(rel);
@@ -7071,7 +7072,7 @@ mod clean_outputs {
         std::os::unix::fs::symlink(root.join("thesis/figures/plot.pdf"), root.join("thesis/main.log")).unwrap();
         let mut model = WorkspaceModel::new();
         model.project_url = Some(root.clone());
-        model.project_files = ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/메모.md"]
+        model.project_files = ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/메모.md", "thesis/.tex"]
             .iter()
             .map(|rel| root.join(rel))
             .collect();
