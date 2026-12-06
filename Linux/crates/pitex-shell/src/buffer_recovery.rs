@@ -271,3 +271,46 @@ fn offer(mut orphans: Orphans) {
     });
     dialog.present();
 }
+
+#[cfg(test)]
+mod writer_tests {
+    use super::RecoveryWriter;
+    use document_session_core::{DocumentMutation, DocumentSession, RecoveryStore};
+    use std::path::PathBuf;
+
+    fn edit(session: &DocumentSession, text: &str) {
+        let revision = session.snapshot().revision;
+        session.apply(DocumentMutation::ReplaceText(text.to_string()), revision).unwrap();
+    }
+
+    /// The timer only queues its copies. A record that waits still finds
+    /// every queued copy on disk, newest last, and a close leaves nothing.
+    #[test]
+    fn queued_copies_land_in_order_and_a_close_leaves_nothing() {
+        let base = std::env::temp_dir().join(format!("pitex-recovery-writer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let writer = RecoveryWriter::new(RecoveryStore::open(&base).unwrap());
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&file, "saved".to_string(), None);
+        let root = PathBuf::from("/projects/paper");
+        let big = "lorem ipsum dolor sit amet\n".repeat(200_000);
+        for draft in ["first", "second", "third"] {
+            edit(&session, &format!("{big}{draft} draft"));
+            assert!(writer.record(Some((root.clone(), vec![session.snapshot()])), false));
+        }
+        assert!(writer.record(None, true));
+        let copies: Vec<PathBuf> = std::fs::read_dir(writer.dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert!(std::fs::read_to_string(&copies[0]).unwrap().contains("third draft"));
+        writer.close();
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
