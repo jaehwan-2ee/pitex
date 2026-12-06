@@ -32,6 +32,8 @@ struct ProjectSidebarView: View {
     @State private var searchCaseSensitive = false
     @State private var searchWholeWord = false
     @State private var searchRegex = false
+    @State private var searchInclude = ""
+    @State private var searchExclude = ""
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -378,7 +380,10 @@ struct ProjectSidebarView: View {
     // MARK: - Project search
 
     private var searchOptions: SearchOptions {
-        SearchOptions(query: searchQuery, caseSensitive: searchCaseSensitive, wholeWord: searchWholeWord, regex: searchRegex)
+        SearchOptions(
+            query: searchQuery, caseSensitive: searchCaseSensitive, wholeWord: searchWholeWord, regex: searchRegex,
+            include: searchInclude, exclude: searchExclude
+        )
     }
 
     private var searchPane: some View {
@@ -389,6 +394,14 @@ struct ProjectSidebarView: View {
                 .accessibilityIdentifier("pitex.sidebar.search.query")
             TextField("editor.replace", text: $searchReplacement)
                 .textFieldStyle(.roundedBorder)
+            HStack(spacing: 6) {
+                TextField("search.project.include", text: $searchInclude)
+                    .accessibilityIdentifier("pitex.sidebar.search.include")
+                TextField("search.project.exclude", text: $searchExclude)
+                    .accessibilityIdentifier("pitex.sidebar.search.exclude")
+            }
+            .textFieldStyle(.roundedBorder)
+            .help("search.project.files_hint")
             HStack(spacing: 2) {
                 searchToggle("Aa", "search.case_sensitive", isOn: $searchCaseSensitive)
                 searchToggle("ab", "search.whole_word", isOn: $searchWholeWord)

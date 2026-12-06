@@ -59,7 +59,7 @@ fn cat() -> SearchOptions {
 #[test]
 fn search_reads_live_text_of_open_documents() {
     let (model, _dir, active, dirty, closed) = project("search");
-    let results = WorkspaceModel::search_project_files(model.project_search_inputs(), &cat()).unwrap();
+    let results = WorkspaceModel::search_project_files(model.project_search_inputs(&cat()), &cat()).unwrap();
     let lines: Vec<_> = results
         .iter()
         .map(|(url, matches)| (url.clone(), matches.iter().map(|m| (m.line, m.preview.clone())).collect::<Vec<_>>()))
@@ -73,7 +73,23 @@ fn search_reads_live_text_of_open_documents() {
         ]
     );
     let invalid = SearchOptions { query: "(".into(), regex: true, ..Default::default() };
-    assert!(WorkspaceModel::search_project_files(model.project_search_inputs(), &invalid).is_err());
+    assert!(WorkspaceModel::search_project_files(model.project_search_inputs(&invalid), &invalid).is_err());
+}
+
+#[test]
+fn search_reads_only_the_files_the_include_and_exclude_fields_keep() {
+    let (model, _dir, active, _dirty, closed) = project("filter");
+    let found = |options: SearchOptions| {
+        let inputs = model.project_search_inputs(&options);
+        WorkspaceModel::search_project_files(inputs, &options)
+            .unwrap()
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found(SearchOptions { include: "a*.tex, c*".into(), exclude: "closed.tex".into(), ..cat() }), vec![active.clone()]);
+    assert_eq!(found(SearchOptions { exclude: "*ive.tex, dirty.*".into(), ..cat() }), vec![closed]);
+    assert!(found(SearchOptions { include: "chapters/**".into(), ..cat() }).is_empty());
 }
 
 #[test]
@@ -128,7 +144,7 @@ fn active_document_text_comes_from_its_session_not_the_lagging_snapshot() {
     session.apply(DocumentMutation::ReplaceText("typed cat\né cat\n".into()), revision).unwrap();
     assert_eq!(model.document_snapshot.as_ref().unwrap().text, "é cat\nkeep\ncat end\n");
 
-    let results = WorkspaceModel::search_project_files(model.project_search_inputs(), &cat()).unwrap();
+    let results = WorkspaceModel::search_project_files(model.project_search_inputs(&cat()), &cat()).unwrap();
     let lines: Vec<_> = results[0].1.iter().map(|m| m.line).collect();
     assert_eq!((&results[0].0, lines), (&active, vec![1, 2]));
     let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();

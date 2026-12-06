@@ -172,6 +172,9 @@
 "sidebar.no_todos_detail" = "% TODO: 주석을 추가하면 여기에 표시됩니다.";
 "sidebar.search" = "검색";
 "search.project.placeholder" = "프로젝트에서 검색";
+"search.project.include" = "포함할 파일";
+"search.project.exclude" = "제외할 파일";
+"search.project.files_hint" = "쉼표로 구분한 글로브 (예: chapters/**, *.tex)";
 "search.case_sensitive" = "대소문자 구분";
 "search.whole_word" = "단어 단위";
 "search.regex" = "정규 표현식";

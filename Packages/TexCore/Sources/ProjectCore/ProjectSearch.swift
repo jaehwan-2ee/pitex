@@ -14,12 +14,21 @@ public struct SearchOptions: Hashable, Sendable {
     public var caseSensitive: Bool
     public var wholeWord: Bool
     public var regex: Bool
+    /// "Files to include" / "Files to exclude": comma-separated globs over
+    /// the project-relative path, read through `ProjectSearch.PathFilter`.
+    public var include: String
+    public var exclude: String
 
-    public init(query: String, caseSensitive: Bool = false, wholeWord: Bool = false, regex: Bool = false) {
+    public init(
+        query: String, caseSensitive: Bool = false, wholeWord: Bool = false, regex: Bool = false,
+        include: String = "", exclude: String = ""
+    ) {
         self.query = query
         self.caseSensitive = caseSensitive
         self.wholeWord = wholeWord
         self.regex = regex
+        self.include = include
+        self.exclude = exclude
     }
 }
 
@@ -39,6 +48,93 @@ public enum ProjectSearchError: Error, Equatable, Sendable {
 }
 
 public enum ProjectSearch {
+    /// Project search's file fields, compiled once per search. Each field is
+    /// a comma-separated list of globs over the project-relative path,
+    /// compared case-insensitively: `*` and `?` stay inside one folder and
+    /// `**` crosses folders. A pattern matches a file when it matches the
+    /// file's path or one of its folders, and a pattern without `/` also
+    /// matches any single name, so `*.bib` and `old` apply at every depth.
+    /// An empty include keeps every file. Ported to `PathFilter` in
+    /// `Linux/crates/project-core/src/search.rs`.
+    public struct PathFilter: Sendable {
+        private let include: [[Character]]
+        private let exclude: [[Character]]
+
+        public init(_ options: SearchOptions) {
+            include = Self.patterns(options.include)
+            exclude = Self.patterns(options.exclude)
+        }
+
+        /// True when both fields are blank, so every file is kept.
+        public var isEmpty: Bool { include.isEmpty && exclude.isEmpty }
+
+        public func matches(_ relative: String) -> Bool {
+            let path = Array(relative.lowercased())
+            return (include.isEmpty || include.contains { Self.pathMatches($0, path) })
+                && !exclude.contains { Self.pathMatches($0, path) }
+        }
+
+        private static func patterns(_ field: String) -> [[Character]] {
+            field.split(separator: ",").compactMap { raw in
+                var p = Substring(raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/"))
+                while p.hasPrefix("./") { p = p.dropFirst(2) }
+                while p.hasPrefix("/") { p = p.dropFirst() }
+                while p.hasSuffix("/") { p = p.dropLast() }
+                return p.isEmpty ? nil : Array(p.lowercased())
+            }
+        }
+
+        private static func pathMatches(_ pattern: [Character], _ path: [Character]) -> Bool {
+            let anyName = !pattern.contains("/")
+            // Only a literal folder keeps what is under it: `chapters/*` stays in `chapters`.
+            let last = pattern.split(separator: "/", omittingEmptySubsequences: false).last ?? []
+            let folderPrefix = !last.contains("*") && !last.contains("?")
+            var nameStart = 0
+            for end in 0...path.count where end == path.count || path[end] == "/" {
+                let whole = (end == path.count || folderPrefix) && glob(pattern, path[..<end])
+                if whole || (anyName && glob(pattern, path[nameStart..<end])) {
+                    return true
+                }
+                nameStart = end + 1
+            }
+            return false
+        }
+
+        private static func glob(_ p: [Character], _ s: ArraySlice<Character>) -> Bool {
+            var failed = [Bool](repeating: false, count: (p.count + 1) * (s.count + 1))
+            return glob(p, s, 0, s.startIndex, &failed)
+        }
+
+        /// `failed` remembers each (pattern, text) position that cannot match, so a
+        /// pattern with many `*` does not retry the same position.
+        private static func glob(_ p: [Character], _ s: ArraySlice<Character>, _ pi: Int, _ si: Int, _ failed: inout [Bool]) -> Bool {
+            let key = pi * (s.count + 1) + si - s.startIndex
+            if failed[key] { return false }
+            var matched = false
+            if pi == p.count {
+                matched = si == s.endIndex
+            } else if p[pi] == "*", pi + 1 < p.count, p[pi + 1] == "*" {
+                // `**/` may also match no folder at all.
+                let folder = pi + 2 < p.count && p[pi + 2] == "/"
+                var i = si
+                while !matched, i <= s.endIndex {
+                    if !folder || i == si || s[i - 1] == "/" { matched = glob(p, s, pi + (folder ? 3 : 2), i, &failed) }
+                    i += 1
+                }
+            } else if p[pi] == "*" {
+                var i = si
+                while !matched, i <= s.endIndex, i == si || s[i - 1] != "/" {
+                    matched = glob(p, s, pi + 1, i, &failed)
+                    i += 1
+                }
+            } else if si < s.endIndex, p[pi] == "?" ? s[si] != "/" : s[si] == p[pi] {
+                matched = glob(p, s, pi + 1, si + 1, &failed)
+            }
+            failed[key] = !matched
+            return matched
+        }
+    }
+
     /// Pre-compiled query reusable across all files in a project search.
     public struct CompiledQuery: @unchecked Sendable {
         fileprivate let options: SearchOptions

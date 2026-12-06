@@ -258,4 +258,33 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertNil(try ProjectSearch.compile(opts("")))
         XCTAssertThrowsError(try ProjectSearch.compile(opts("(", regex: true)))
     }
+
+    func testFileFieldsKeepIncludedGlobsAndDropExcludedOnes() {
+        let paths = ["main.tex", "refs.bib", "chapters/intro.tex", "chapters/old/draft.tex", "old/main.tex", "style/My.STY"]
+        func keeps(_ include: String, _ exclude: String) -> [String] {
+            let filter = ProjectSearch.PathFilter(SearchOptions(query: "x", include: include, exclude: exclude))
+            return paths.filter(filter.matches)
+        }
+        XCTAssertEqual(keeps("", ""), paths)
+        // `*` stays in one folder; a name pattern applies at every depth.
+        XCTAssertEqual(keeps("*.tex", ""), ["main.tex", "chapters/intro.tex", "chapters/old/draft.tex", "old/main.tex"])
+        XCTAssertEqual(keeps("chapters/*.tex", ""), ["chapters/intro.tex"])
+        // `**` crosses folders, including none; a folder keeps what is under it.
+        XCTAssertEqual(keeps("chapters/**/*.tex", ""), ["chapters/intro.tex", "chapters/old/draft.tex"])
+        XCTAssertEqual(keeps("./chapters/", ""), ["chapters/intro.tex", "chapters/old/draft.tex"])
+        XCTAssertEqual(keeps("chapters\\old", ""), ["chapters/old/draft.tex"])
+        XCTAssertEqual(keeps("chapters/*", ""), ["chapters/intro.tex"])
+        // Excludes win, lists are comma-separated, and case is ignored.
+        XCTAssertEqual(keeps("", "old, *.bib"), ["main.tex", "chapters/intro.tex", "style/My.STY"])
+        XCTAssertEqual(keeps("*.sty , refs.???", ""), ["refs.bib", "style/My.STY"])
+        XCTAssertEqual(keeps("?ain.tex", "old/**"), ["main.tex"])
+        // Many `*` over a long name must not retry the same position.
+        func matches(_ include: String, _ path: String) -> Bool {
+            ProjectSearch.PathFilter(SearchOptions(query: "x", include: include)).matches(path)
+        }
+        let long = String(repeating: "a", count: 60) + ".tex"
+        XCTAssertFalse(matches(String(repeating: "*a", count: 20) + "b.tex", long))
+        XCTAssertTrue(matches(String(repeating: "*a", count: 20) + ".tex", long))
+        XCTAssertTrue(matches(String(repeating: "**/", count: 20) + "*.tex", String(repeating: "d/", count: 20) + "x.tex"))
+    }
 }

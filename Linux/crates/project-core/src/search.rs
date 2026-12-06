@@ -10,6 +10,10 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
+    /// "Files to include" / "Files to exclude": comma-separated globs over
+    /// the project-relative path, read through [`PathFilter`].
+    pub include: String,
+    pub exclude: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,4 +297,89 @@ pub fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
         start..start + utf16_len_fast(&old[prefix..old.len() - suffix]),
         new[prefix..new.len() - suffix].to_string(),
     )
+}
+
+/// Project search's file fields, compiled once per search. Each field is a
+/// comma-separated list of globs over the project-relative path, compared
+/// case-insensitively: `*` and `?` stay inside one folder and `**` crosses
+/// folders. A pattern matches a file when it matches the file's path or one
+/// of its folders, and a pattern without `/` also matches any single name,
+/// so `*.bib` and `old` apply at every depth. An empty include keeps every
+/// file. Ported to `ProjectSearch.PathFilter` on macOS.
+#[derive(Debug, Clone, Default)]
+pub struct PathFilter {
+    include: Vec<Vec<char>>,
+    exclude: Vec<Vec<char>>,
+}
+
+impl PathFilter {
+    pub fn new(options: &SearchOptions) -> Self {
+        Self { include: glob_patterns(&options.include), exclude: glob_patterns(&options.exclude) }
+    }
+
+    /// True when both fields are blank, so every file is kept.
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    pub fn matches(&self, relative: &str) -> bool {
+        let path: Vec<char> = relative.to_lowercase().chars().collect();
+        (self.include.is_empty() || self.include.iter().any(|p| path_matches(p, &path)))
+            && !self.exclude.iter().any(|p| path_matches(p, &path))
+    }
+}
+
+fn glob_patterns(field: &str) -> Vec<Vec<char>> {
+    field
+        .split(',')
+        .map(|p| p.trim().replace('\\', "/"))
+        .map(|p| p.trim_start_matches("./").trim_matches('/').to_lowercase())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.chars().collect())
+        .collect()
+}
+
+fn path_matches(pattern: &[char], path: &[char]) -> bool {
+    let any_name = !pattern.contains(&'/');
+    // Only a literal folder keeps what is under it: `chapters/*` stays in `chapters`.
+    let last = pattern.rsplit(|&c| c == '/').next().unwrap_or_default();
+    let folder_prefix = !last.contains(&'*') && !last.contains(&'?');
+    let mut name_start = 0;
+    for end in (0..=path.len()).filter(|&i| i == path.len() || path[i] == '/') {
+        let whole = (end == path.len() || folder_prefix) && glob(pattern, &path[..end]);
+        if whole || (any_name && glob(pattern, &path[name_start..end])) {
+            return true;
+        }
+        name_start = end + 1;
+    }
+    false
+}
+
+fn glob(p: &[char], s: &[char]) -> bool {
+    glob_from(p, s, 0, 0, &mut vec![false; (p.len() + 1) * (s.len() + 1)])
+}
+
+/// `failed` remembers each (pattern, text) position that cannot match, so a
+/// pattern with many `*` does not retry the same position.
+fn glob_from(p: &[char], s: &[char], pi: usize, si: usize, failed: &mut [bool]) -> bool {
+    let key = pi * (s.len() + 1) + si;
+    if failed[key] {
+        return false;
+    }
+    let matched = match p.get(pi) {
+        None => si == s.len(),
+        Some('*') if p.get(pi + 1) == Some(&'*') => {
+            // `**/` may also match no folder at all.
+            let folder = p.get(pi + 2) == Some(&'/');
+            let rest = pi + 2 + usize::from(folder);
+            (si..=s.len()).any(|i| (!folder || i == si || s[i - 1] == '/') && glob_from(p, s, rest, i, failed))
+        }
+        Some('*') => (si..=s.len())
+            .take_while(|&i| i == si || s[i - 1] != '/')
+            .any(|i| glob_from(p, s, pi + 1, i, failed)),
+        Some('?') => s.get(si).is_some_and(|&c| c != '/') && glob_from(p, s, pi + 1, si + 1, failed),
+        Some(c) => s.get(si) == Some(c) && glob_from(p, s, pi + 1, si + 1, failed),
+    };
+    failed[key] = !matched;
+    matched
 }

@@ -1,10 +1,10 @@
 //! Port of `Packages/TexCore/Tests/TexCoreTests/ProjectSearchTests.swift` —
 //! keep both suites aligned.
 
-use project_core::search::{changed_span, replace_all, search, SearchOptions};
+use project_core::search::{changed_span, replace_all, search, PathFilter, SearchOptions};
 
 fn opts(query: &str) -> SearchOptions {
-    SearchOptions { query: query.into(), case_sensitive: false, whole_word: false, regex: false }
+    SearchOptions { query: query.into(), ..Default::default() }
 }
 
 fn ranges(text: &str, options: &SearchOptions) -> Vec<(usize, usize, usize)> {
@@ -165,4 +165,31 @@ fn changed_span_is_the_smallest_utf16_edit() {
     assert_eq!(changed_span("aa", "aaa"), (2..2, "a".to_string()));
     assert_eq!(changed_span("😀a😀", "😀b😀"), (2..3, "b".to_string()));
     assert_eq!(changed_span("e\u{301}", "\u{e9}"), (0..2, "\u{e9}".to_string()));
+}
+
+#[test]
+fn file_fields_keep_included_globs_and_drop_excluded_ones() {
+    let filter = |include: &str, exclude: &str| {
+        PathFilter::new(&SearchOptions { include: include.into(), exclude: exclude.into(), ..opts("x") })
+    };
+    let keeps = |f: &PathFilter, paths: &[&str]| paths.iter().filter(|p| f.matches(p)).map(|p| p.to_string()).collect::<Vec<_>>();
+    let paths = ["main.tex", "refs.bib", "chapters/intro.tex", "chapters/old/draft.tex", "old/main.tex", "style/My.STY"];
+    assert_eq!(keeps(&filter("", ""), &paths), paths);
+    // `*` stays in one folder; a name pattern applies at every depth.
+    assert_eq!(keeps(&filter("*.tex", ""), &paths), ["main.tex", "chapters/intro.tex", "chapters/old/draft.tex", "old/main.tex"]);
+    assert_eq!(keeps(&filter("chapters/*.tex", ""), &paths), ["chapters/intro.tex"]);
+    // `**` crosses folders, including none; a folder keeps what is under it.
+    assert_eq!(keeps(&filter("chapters/**/*.tex", ""), &paths), ["chapters/intro.tex", "chapters/old/draft.tex"]);
+    assert_eq!(keeps(&filter("./chapters/", ""), &paths), ["chapters/intro.tex", "chapters/old/draft.tex"]);
+    assert_eq!(keeps(&filter("chapters\\old", ""), &paths), ["chapters/old/draft.tex"]);
+    assert_eq!(keeps(&filter("chapters/*", ""), &paths), ["chapters/intro.tex"]);
+    // Excludes win, lists are comma-separated, and case is ignored.
+    assert_eq!(keeps(&filter("", "old, *.bib"), &paths), ["main.tex", "chapters/intro.tex", "style/My.STY"]);
+    assert_eq!(keeps(&filter("*.sty , refs.???", ""), &paths), ["refs.bib", "style/My.STY"]);
+    assert_eq!(keeps(&filter("?ain.tex", "old/**"), &paths), ["main.tex"]);
+    // Many `*` over a long name must not retry the same position.
+    let long = format!("{}.tex", "a".repeat(60));
+    assert!(!filter(&format!("{}b.tex", "*a".repeat(20)), "").matches(&long));
+    assert!(filter(&format!("{}.tex", "*a".repeat(20)), "").matches(&long));
+    assert!(filter(&format!("{}*.tex", "**/".repeat(20)), "").matches(&format!("{}x.tex", "d/".repeat(20))));
 }

@@ -80,15 +80,15 @@ fn compiled_search_and_changed_span_match_reference_implementation() {
         "",
     ];
     let cases = [
-        (SearchOptions { query: "foo".into(), case_sensitive: false, whole_word: false, regex: false }, "BAR"),
-        (SearchOptions { query: "foo".into(), case_sensitive: true, whole_word: true, regex: false }, "$1\\"),
-        (SearchOptions { query: "\\section".into(), case_sensitive: true, whole_word: true, regex: false }, "\\chapter"),
-        (SearchOptions { query: "ärger".into(), case_sensitive: false, whole_word: false, regex: false }, "ruhig"),
-        (SearchOptions { query: r"\\emph\{([^}]*)\}".into(), case_sensitive: true, whole_word: false, regex: true }, r"\textit{$1}"),
-        (SearchOptions { query: r"\\emph\{([^}]*)\}".into(), case_sensitive: true, whole_word: false, regex: true }, "plain"),
-        (SearchOptions { query: "x*".into(), case_sensitive: false, whole_word: false, regex: true }, "-"),
-        (SearchOptions { query: "foo\\s+foo".into(), case_sensitive: false, whole_word: false, regex: true }, "PAIR"),
-        (SearchOptions { query: "".into(), case_sensitive: false, whole_word: false, regex: false }, "x"),
+        (SearchOptions { query: "foo".into(), case_sensitive: false, whole_word: false, regex: false, ..Default::default() }, "BAR"),
+        (SearchOptions { query: "foo".into(), case_sensitive: true, whole_word: true, regex: false, ..Default::default() }, "$1\\"),
+        (SearchOptions { query: "\\section".into(), case_sensitive: true, whole_word: true, regex: false, ..Default::default() }, "\\chapter"),
+        (SearchOptions { query: "ärger".into(), case_sensitive: false, whole_word: false, regex: false, ..Default::default() }, "ruhig"),
+        (SearchOptions { query: r"\\emph\{([^}]*)\}".into(), case_sensitive: true, whole_word: false, regex: true, ..Default::default() }, r"\textit{$1}"),
+        (SearchOptions { query: r"\\emph\{([^}]*)\}".into(), case_sensitive: true, whole_word: false, regex: true, ..Default::default() }, "plain"),
+        (SearchOptions { query: "x*".into(), case_sensitive: false, whole_word: false, regex: true, ..Default::default() }, "-"),
+        (SearchOptions { query: "foo\\s+foo".into(), case_sensitive: false, whole_word: false, regex: true, ..Default::default() }, "PAIR"),
+        (SearchOptions { query: "".into(), case_sensitive: false, whole_word: false, regex: false, ..Default::default() }, "x"),
     ];
 
     for text in texts {
@@ -161,12 +161,14 @@ fn project_search_and_replace_stay_in_budget() {
         case_sensitive: false,
         whole_word: false,
         regex: false,
+        ..Default::default()
     };
     let regex_opt = SearchOptions {
         query: r"\\(section|subsection)\{([^}]+)\}".into(),
         case_sensitive: false,
         whole_word: false,
         regex: true,
+        ..Default::default()
     };
 
     let mut lit_ms = Vec::new();
