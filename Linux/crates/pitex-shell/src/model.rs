@@ -6975,6 +6975,53 @@ fn append_build_log_capped(log: &mut String, text: &str, limit: usize) {
 }
 
 #[cfg(test)]
+mod clean_outputs {
+    use super::*;
+
+    /// GAP-12: Clean also removes the .aux of included chapters, glossary
+    /// files and minted's cache, and nothing a user wrote or linked.
+    #[test]
+    fn clean_removes_included_aux_glossaries_and_minted_but_keeps_sources() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-clean-{}-{nanos}", std::process::id()));
+        let generated = [
+            "thesis/main.pdf", "thesis/main.aux", "thesis/main.gls", "thesis/main.acn", "thesis/main.nlo",
+            "thesis/chapters/ch1.aux", "thesis/_minted-main/x.pygtex", "thesis/_minted/y.pygtex",
+        ];
+        let kept = [
+            "thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/notes.aux.txt",
+            "thesis/other.aux", "thesis/main.out/notes.txt",
+        ];
+        for rel in generated.iter().chain(&kept) {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+        }
+        // A link with an output's name points at the user's figure.
+        std::os::unix::fs::symlink(root.join("thesis/figures/plot.pdf"), root.join("thesis/main.log")).unwrap();
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.project_files = ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf"]
+            .iter()
+            .map(|rel| root.join(rel))
+            .collect();
+        model.pinned_build_target = Some(root.join("thesis/main.tex"));
+
+        model.clean_build_artifacts();
+
+        for rel in generated {
+            assert!(!root.join(rel).exists(), "{rel} is removed");
+        }
+        assert!(!root.join("thesis/_minted-main").exists());
+        for rel in kept {
+            assert!(root.join(rel).exists(), "{rel} is kept");
+        }
+        assert!(root.join("thesis/main.log").is_symlink(), "a link is the user's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
 mod build_log_cap {
     use super::append_build_log_capped;
 
