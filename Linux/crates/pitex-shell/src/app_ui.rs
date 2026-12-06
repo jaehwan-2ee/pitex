@@ -5385,6 +5385,9 @@ impl AppState {
 
     /// One gutter mark per issue in the active document, named after its
     /// index in `model.issues()` so the tooltip can read the message back.
+    /// Gutter marks (their tooltip is the message) and a solid underline
+    /// under each issue's word or line: red for errors, orange for warnings.
+    /// The error tag is created last, so it wins where both apply.
     fn refresh_issue_marks(&self) {
         let Some(editor) = &self.editor else { return };
         let buffer = editor.buffer();
@@ -5392,17 +5395,36 @@ impl AppState {
         for (category, ..) in ISSUE_MARKS {
             buffer.remove_source_marks(&start, &end, Some(category));
         }
+        let tags = [("pitex-issue-warning", (0.96, 0.55, 0.0)), ("pitex-issue-error", (0.86, 0.15, 0.15))].map(|(name, (r, g, b))| {
+            let tag = buffer.tag_table().lookup(name).unwrap_or_else(|| {
+                let tag = gtk4::TextTag::new(Some(name));
+                tag.set_underline(gtk4::pango::Underline::Single);
+                tag.set_underline_rgba(Some(&gdk::RGBA::new(r, g, b, 1.0)));
+                buffer.tag_table().add(&tag);
+                tag
+            });
+            buffer.remove_tag(&tag, &start, &end);
+            tag
+        });
         let active = self.model.document_snapshot.as_ref().map(|s| s.path.raw_value());
         for (index, issue) in self.model.issues().enumerate() {
             if issue.file.is_none() || issue.file.as_deref() != active {
                 continue;
             }
             let Some(at) = issue.line.and_then(|line| buffer.iter_at_line(line as i32 - 1)) else { continue };
-            let category = match issue.severity {
-                build_core::BuildIssueSeverity::Error => ISSUE_MARKS[0].0,
-                build_core::BuildIssueSeverity::Warning => ISSUE_MARKS[1].0,
+            let (category, tag) = match issue.severity {
+                build_core::BuildIssueSeverity::Error => (ISSUE_MARKS[0].0, &tags[1]),
+                build_core::BuildIssueSeverity::Warning => (ISSUE_MARKS[1].0, &tags[0]),
             };
             buffer.create_source_mark(Some(&format!("{ISSUE_MARK_PREFIX}{index}")), category, &at);
+            let mut line_end = at;
+            if !line_end.ends_line() {
+                line_end.forward_to_line_end();
+            }
+            if let Some(range) = issue.underline_range(buffer.text(&at, &line_end, true).as_str()) {
+                let from = at.offset() + range.start as i32;
+                buffer.apply_tag(tag, &buffer.iter_at_offset(from), &buffer.iter_at_offset(from + range.len() as i32));
+            }
         }
     }
 
@@ -13858,6 +13880,27 @@ mod issue_navigation_tests {
         assert_eq!((0..line_count).map(|line| marks(line, None).len()).sum::<usize>(), 2, "only main.tex issues are marked");
         let attributes = editor().view().mark_attributes("pitex.issue.warning", 0).unwrap();
         assert!(attributes.tooltip_text(&warning[0]).contains("alpha"));
+        // The underline covers the `\ref` key of a column issue and the whole
+        // line of one without a column.
+        let tagged = |name: &str| {
+            let buffer = editor().buffer().clone();
+            let tag = buffer.tag_table().lookup(name).unwrap();
+            let mut at = buffer.start_iter();
+            let mut ranges = Vec::new();
+            loop {
+                if at.starts_tag(Some(&tag)) {
+                    let mut end = at;
+                    end.forward_to_tag_toggle(Some(&tag));
+                    ranges.push(buffer.text(&at, &end, false).to_string());
+                    at = end;
+                } else if !at.forward_to_tag_toggle(Some(&tag)) {
+                    break;
+                }
+            }
+            ranges
+        };
+        assert_eq!(tagged("pitex-issue-warning"), ["\\ref{alpha}"]);
+        assert_eq!(tagged("pitex-issue-error"), ["\\documentclass{article}"]);
 
         let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
         let caret = || {

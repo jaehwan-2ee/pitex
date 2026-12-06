@@ -44,9 +44,9 @@ struct EditorContainerView: NSViewRepresentable {
     /// The workspace's equation hover/caret preview — bound to this text
     /// view while it is mounted.
     var equationPreview: EquationPreviewController?
-    /// Build and static issues of this document by 0-based line, marked in
-    /// the gutter.
-    var issueLines: [Int: BuildIssueSeverity] = [:]
+    /// Build and static issues of this document: a gutter dot with the
+    /// message as its tooltip, and an underline under the text.
+    var issues: [BuildIssueRecord] = []
     /// Formats files dragged into the editor into a LaTeX/Markdown include snippet.
     var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
     /// Saves a pasted clipboard image into the project and inserts its reference.
@@ -249,7 +249,8 @@ struct EditorContainerView: NSViewRepresentable {
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible
-        context.coordinator.gutter?.issueLines = issueLines
+        context.coordinator.gutter?.issues = issues
+        context.coordinator.underline(issues)
         // `completion` is a value input — if it arrived after makeNSView
         // ran (e.g. a body re-eval mid-open), bind it on the update pass
         // rather than leaving the overlay orphaned for the session.
@@ -317,6 +318,50 @@ struct EditorContainerView: NSViewRepresentable {
         var onSyncRequest: ((Int, Int) -> Void)?
         var onBuildRequest: (() -> Void)?
         var lastAppearanceKey: AppearanceKey?
+        private var underlinedIssues: [BuildIssueRecord] = []
+        private var underlineCount = 0
+
+        /// Underlines each issue's word (or line) in its severity color, as
+        /// layout-only attributes that never reach the document. Errors are
+        /// applied last so they win where an error and a warning overlap.
+        func underline(_ issues: [BuildIssueRecord]) {
+            // An underline stays on its text through edits. Replacing the whole
+            // text drops them all, so they are applied again when none is left.
+            guard let textView, let layoutManager = textView.layoutManager, let storage = textView.textStorage else { return }
+            let whole = NSRange(location: 0, length: storage.length)
+            guard issues != underlinedIssues || (underlineCount > 0 && !hasUnderline(layoutManager, in: whole)) else { return }
+            underlinedIssues = issues
+            underlineCount = 0
+            layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: whole)
+            layoutManager.removeTemporaryAttribute(.underlineColor, forCharacterRange: whole)
+            let text = storage.string as NSString
+            let starts = EditorAnalysis.shared(for: storage).lineStarts
+            for issue in issues.sorted(by: { $0.severity == .warning && $1.severity == .error }) {
+                guard let line = issue.line, line > 0, line - 1 < starts.count else { continue }
+                var contentsEnd = 0
+                text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: starts[line - 1], length: 0))
+                let contents = NSRange(location: starts[line - 1], length: contentsEnd - starts[line - 1])
+                guard let range = issue.underlineRange(in: text.substring(with: contents)) else { continue }
+                layoutManager.addTemporaryAttributes([
+                    .underlineStyle: NSUnderlineStyle.thick.rawValue,
+                    .underlineColor: issue.severity == .error ? NSColor.systemRed : NSColor.systemOrange,
+                ], forCharacterRange: NSRange(location: contents.location + range.lowerBound, length: range.count))
+                underlineCount += 1
+            }
+        }
+
+        private func hasUnderline(_ layoutManager: NSLayoutManager, in whole: NSRange) -> Bool {
+            var index = 0
+            while index < whole.length {
+                var run = NSRange()
+                let limit = NSRange(location: index, length: whole.length - index)
+                if layoutManager.temporaryAttribute(.underlineStyle, atCharacterIndex: index, longestEffectiveRange: &run, in: limit) != nil {
+                    return true
+                }
+                index = max(NSMaxRange(run), index + 1)
+            }
+            return false
+        }
 
         /// Tab/Esc while a ghost is showing — the Copilot-style accept and
         /// dismiss pair. A keyDown monitor sees the event before the text
@@ -475,13 +520,30 @@ final class LineNumberGutterView: NSView {
     private weak var scrollView: NSScrollView?
     /// Supplies foldable regions; triangles are drawn for their header lines.
     weak var foldEngine: FoldEngine?
-    /// 0-based lines carrying a build or static issue, drawn as a dot
-    /// between the fold triangle and the number.
-    var issueLines: [Int: BuildIssueSeverity] = [:] {
-        didSet { if issueLines != oldValue { needsDisplay = true } }
+    /// The document's build and static issues. Each line with one gets a
+    /// dot between the fold triangle and the number (red when any is an
+    /// error), and hovering the dot shows the line's messages.
+    var issues: [BuildIssueRecord] = [] {
+        didSet {
+            guard issues != oldValue else { return }
+            issueLines = [:]
+            for issue in issues {
+                guard let line = issue.line, line > 0 else { continue }
+                var entry = issueLines[line - 1] ?? (.warning, [])
+                if issue.severity == .error { entry.severity = .error }
+                entry.messages.append(issue.message)
+                issueLines[line - 1] = entry
+            }
+            needsDisplay = true
+        }
     }
+    private var issueLines: [Int: (severity: BuildIssueSeverity, messages: [String])] = [:]
     /// Triangle rects in view coordinates, rebuilt each draw for hit-testing.
     private var triangleRects: [(rect: NSRect, line: Int)] = []
+    /// Issue dot hover areas in view coordinates, rebuilt each draw.
+    private var dotRects: [(rect: NSRect, line: Int)] = []
+    /// The dot areas that have a tooltip registered.
+    private var tooltipRects: [NSRect] = []
     /// nonisolated(unsafe): removed once in deinit; tokens are only touched
     /// on the main thread while the view is alive.
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -539,12 +601,13 @@ final class LineNumberGutterView: NSView {
         needsDisplay = true
     }
 
-    /// Only fold triangles are interactive; other clicks fall through to the
-    /// text view underneath the inset area.
+    /// Only fold triangles and issue dots are interactive; other clicks fall
+    /// through to the text view underneath the inset area.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         guard bounds.contains(local) else { return nil }
         for triangle in triangleRects where triangle.rect.contains(local) { return self }
+        for dot in dotRects where dot.rect.contains(local) { return self }
         return nil
     }
 
@@ -594,6 +657,7 @@ final class LineNumberGutterView: NSView {
         let foldAccent = appearance.color(for: .foldAccent)
 
         triangleRects = []
+        dotRects = []
         var cursor = firstLine.location
         var lastLineStart = -1
         while cursor <= length {
@@ -632,9 +696,11 @@ final class LineNumberGutterView: NSView {
                     at: NSPoint(x: Self.width - size.width - 10, y: centredY),
                     withAttributes: attrs
                 )
-                if let severity = issueLines[lineIndex] {
-                    (severity == .error ? NSColor.systemRed : NSColor.systemOrange).setFill()
+                if let entry = issueLines[lineIndex] {
+                    (entry.severity == .error ? NSColor.systemRed : NSColor.systemOrange).setFill()
                     NSBezierPath(ovalIn: NSRect(x: 18, y: yPos + lineRect.height / 2 - 3, width: 6, height: 6)).fill()
+                    let hover = NSRect(x: 14, y: yPos + lineRect.height / 2 - 7, width: 14, height: 14)
+                    dotRects.append((hover, lineIndex))
                 }
                 if let region = foldEngine?.region(atLine: lineIndex) {
                     drawFoldTriangle(
@@ -649,6 +715,17 @@ final class LineNumberGutterView: NSView {
             let next = NSMaxRange(lineRange)
             if next <= cursor { break }
             cursor = next
+        }
+        // Registering a tooltip restarts AppKit's hover delay and rebuilds its
+        // tracking rects, so it happens after display and only when a dot moved.
+        let rects = dotRects.map(\.rect)
+        if rects != tooltipRects {
+            tooltipRects = rects
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.removeAllToolTips()
+                for rect in self.tooltipRects { self.addToolTip(rect, owner: self, userData: nil) }
+            }
         }
     }
 
@@ -1470,5 +1547,15 @@ final class GhostCompletionCoordinator {
             ---
             \(before)<CURSOR>\(after)
             """
+    }
+}
+
+extension LineNumberGutterView: NSViewToolTipOwner {
+    /// The hovered dot's messages, one per line.
+    func view(
+        _ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?
+    ) -> String {
+        guard let dot = dotRects.first(where: { $0.rect.contains(point) }) else { return "" }
+        return issueLines[dot.line]?.messages.joined(separator: "\n") ?? ""
     }
 }
