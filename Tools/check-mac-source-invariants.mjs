@@ -99,6 +99,83 @@ function catalogSwitchRule() {
   if (!/\brestart\s*\(/.test(functionBody(src, 'beginSwitch') ?? '')) fail('catalog-switch-restarts', file, 'beginSwitch does not restart()', reason);
 }
 
+// Every `func name` body in `text`, overloads concatenated.
+function functionBodies(text) {
+  const bodies = new Map();
+  for (const m of text.matchAll(/\bfunc\s+(\w+)\s*[(<]/g)) bodies.set(m[1], (bodies.get(m[1]) ?? '') + text.slice(m.index, blockEnd(text, m.index)));
+  return bodies;
+}
+
+function snapshotPublishingRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'every acknowledged keystroke replaces documentSnapshot; publishing it re-rendered every view observing the workspace (sidebar, console, tabs, menus) per keystroke (PR 110). Views read documentSaveState; only the Markdown preview observes the text, through liveText';
+  const src = code(app);
+  if (/@Published\b[^\n]*\bvar\s+documentSnapshot\b/.test(src)) fail('snapshot-not-published', app, 'documentSnapshot is @Published', reason);
+  if (!/@Published\b[^\n]*\bvar\s+documentSaveState\b/.test(src)) fail('snapshot-not-published', app, 'documentSaveState is not @Published', reason);
+  const commands = src.search(/\bstruct\s+WorkspaceCommandContent\b/);
+  if (commands < 0 || /\bdocumentSnapshot\b/.test(src.slice(commands, blockEnd(src, commands)))) fail('snapshot-not-published', app, 'WorkspaceCommandContent is missing or reads documentSnapshot', reason);
+  for (const view of ['Mac/Sources/Features/WorkspaceView.swift', 'Mac/Sources/Features/Preview.swift'])
+    if (/\bdocumentSnapshot\b/.test(code(view))) fail('snapshot-not-published', view, 'reads documentSnapshot', reason);
+  if (!/LiveTextObserver\s*\(\s*live\s*:\s*workspace\.liveText\s*\)/.test(code('Mac/Sources/Features/Preview.swift')))
+    fail('snapshot-not-published', 'Mac/Sources/Features/Preview.swift', 'the Markdown preview does not observe LiveTextObserver(live: workspace.liveText)', reason);
+}
+
+function structureRefreshRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'a typing pause refreshes the sidebar; stating every project .tex/.bib, walking the include graph and parsing .bib files cost ~30 ms per pause on main for a 2,000-file project, so the main-actor side only assigns results read by readProjectDisk in Task.detached (PR 162)';
+  const src = code(app);
+  const bodies = functionBodies(src);
+  // shortcut: follows calls to functions declared in this file only; calls into TexCore types are not traced.
+  const disk = /\bresourceValues\s*\(|\breadExactUTF8\s*\(|\bTeXProjectResolver\s*\(\s*\)|\bparseBibliography\s*\(|\bLanguageFileSnapshot\s*\(|\blineStarts\b|\breadProjectDisk\s*\(/;
+  for (const root of ['refreshBibliography', 'refreshTodos', 'refreshCompletionKeys', 'cachedProjectLabels', 'applyLanguageIndex']) {
+    if (!bodies.has(root)) { fail('structure-disk-off-main', app, `func ${root} not found`, reason); continue; }
+    const reached = new Set([root]);
+    for (const queue = [root]; queue.length;)
+      for (const call of bodies.get(queue.shift()).matchAll(/\b(\w+)\b/g)) // calls and function references
+        if (bodies.has(call[1]) && !reached.has(call[1])) { reached.add(call[1]); queue.push(call[1]); }
+    for (const name of reached) {
+      const hit = bodies.get(name).match(disk);
+      if (hit) { fail('structure-disk-off-main', app, `main-actor ${root} reaches ${hit[0].trim()} through func ${name}`, reason); break; }
+    }
+  }
+  const refresh = functionBody(src, 'refreshStructure');
+  const detached = refresh?.search(/Task\.detached\b[^{]*\{/) ?? -1;
+  const inside = detached < 0 ? '' : refresh.slice(detached, blockEnd(refresh, detached));
+  if (!/\breadProjectDisk\s*\(/.test(inside)) fail('structure-disk-off-main', app, 'refreshStructure does not call readProjectDisk inside Task.detached', reason);
+  if (!/\bresolverDiskCache\s*=/.test(functionBody(src, 'open') ?? '')) fail('structure-disk-off-main', app, 'open() does not keep resolverDiskCache from the detached scan', reason);
+}
+
+function staleStructureReadRule() {
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'refreshBuildTarget (a build, a remote save, a pin toggle) can set a newer documentProject while the detached read runs; the late result must not revert it to the tree of the build target captured at the pause (PR 162)';
+  const src = code(app);
+  const refresh = functionBody(src, 'refreshStructure') ?? '';
+  const apply = refresh.slice(refresh.lastIndexOf('}.value'));
+  if (!/automaticBuildTarget\s*==\s*buildMain/.test(apply) || !/projectFiles\s*==\s*files/.test(apply))
+    fail('stale-structure-read', app, 'after the detached read, refreshStructure does not compare automaticBuildTarget == buildMain and projectFiles == files', reason);
+  const bibliography = functionBody(src, 'refreshBibliography') ?? '';
+  const guard = bibliography.search(/\bif\s+resolverInputsCurrent\s*\{/);
+  const assign = bibliography.search(/\bdocumentProject\s*=\s*disk\.project\b/);
+  if (guard < 0 || assign < 0 || assign > blockEnd(bibliography, guard))
+    fail('stale-structure-read', app, 'refreshBibliography assigns documentProject = disk.project outside `if resolverInputsCurrent { }`', reason);
+}
+
+function symbolInsertRule() {
+  const view = 'Mac/Sources/Features/WorkspaceView.swift';
+  const app = 'Mac/Sources/AppShell/PitexApp.swift';
+  const reason = 'a Symbols palette click edits the visible, editable document at the caret through the undoable text-view path, and copies to the clipboard only when no such editor shows (PR 117)';
+  const pick = functionBody(code(view), 'insertSymbol') ?? '';
+  if (!/showingSymbols\s*=\s*false/.test(pick) || !/if\s*!\s*workspace\.insertAtCaret\s*\(\s*symbol\.command\s*\)\s*\{/.test(pick))
+    fail('symbol-inserts-at-caret', view, 'insertSymbol does not close the palette and fall back to the clipboard only when insertAtCaret fails', reason);
+  if (!/SymbolsPaletteView\s*\(\s*onPick\s*:\s*insertSymbol\s*\)/.test(code(view))) fail('symbol-inserts-at-caret', view, 'SymbolsPaletteView is not wired to insertSymbol', reason);
+  const insert = functionBody(code(app), 'insertAtCaret') ?? '';
+  for (const [what, re] of [
+    ['gitDiff == nil', /gitDiff\s*==\s*nil/], ['!isClosing', /!\s*isClosing\b/], ['activeDocumentURL != nil', /activeDocumentURL\s*!=\s*nil/],
+    ['textView.isEditable', /textView\.isEditable\b/], ['!textView.hasMarkedText()', /!\s*textView\.hasMarkedText\s*\(\s*\)/],
+    ['textView.shouldChangeText(in:replacementString:)', /textView\.shouldChangeText\s*\(\s*in\s*:/], ['textView.didChangeText()', /textView\.didChangeText\s*\(\s*\)/],
+  ]) if (!re.test(insert)) fail('symbol-inserts-at-caret', app, `insertAtCaret does not check or call ${what}`, reason);
+}
+
 function noTodoRule() {
   const reason = 'unfinished-work markers do not ship in product source; track the work in an issue';
   const walk = (dir) => readdirSync(join(ROOT, dir), { withFileTypes: true }).flatMap((entry) =>
@@ -108,8 +185,9 @@ function noTodoRule() {
     raw(file).split('\n').forEach((line, i) => { if (/\/\/\s*TODO:/.test(line)) fail('no-todo-comment', `${file}:${i + 1}`, 'has a // TODO: comment', reason); });
 }
 
-for (const rule of [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, noTodoRule]) {
+const rules = [popoverRule, consoleFrameRule, splitViewRule, saveWiringRule, catalogSwitchRule, snapshotPublishingRule, structureRefreshRule, staleStructureReadRule, symbolInsertRule, noTodoRule];
+for (const rule of rules) {
   try { rule(); } catch (error) { fail(rule.name, '', error.message, 'a guarded source file is missing or unreadable'); }
 }
 if (failures.length) { console.error(failures.join('\n')); process.exitCode = 1; }
-else console.log('check-mac-source-invariants: 6 rules pass');
+else console.log(`check-mac-source-invariants: ${rules.length} rules pass`);
