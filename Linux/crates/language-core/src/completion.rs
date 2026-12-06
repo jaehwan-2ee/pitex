@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::vocabulary::{CommandCatalogue, CompletionVocabulary};
-use crate::{BibTeXEntry, CompletionKind, LanguageCompletion, LanguageIndex};
+use crate::{shortened, BibTeXEntry, CompletionKind, LanguageCompletion, LanguageIndex};
 
 const BACKSLASH: u8 = b'\\' as u8;
 const LBRACE: u8 = b'{' as u8;
@@ -452,7 +452,8 @@ fn name_completions(prefix: &str, names: BTreeSet<String>) -> Vec<LanguageComple
 
 impl BibTeXEntry {
     /// `<title> — <authors> (<year>)` from the pieces present, where authors
-    /// is the first author's family name plus " et al." when there are more.
+    /// is the first author's family name plus " et al." when there are more,
+    /// cut at 80 characters.
     pub fn completion_detail(&self) -> Option<String> {
         let authors = self.author.as_deref().and_then(|author| {
             let mut names = author.split(" and ");
@@ -468,6 +469,6 @@ impl BibTeXEntry {
         let byline = [authors, year].into_iter().flatten().collect::<Vec<_>>().join(" ");
         let title: String = self.title.as_deref().unwrap_or("").chars().filter(|c| !matches!(c, '{' | '}')).collect();
         let detail = [title, byline].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" — ");
-        (!detail.is_empty()).then_some(detail)
+        (!detail.is_empty()).then(|| shortened(&detail, 80))
     }
 }

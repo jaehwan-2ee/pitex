@@ -296,9 +296,16 @@ fn label_line(source: &str, range: SourceRange) -> String {
             context = format!("{context} {next}");
         }
     }
-    let context = context.split_whitespace().collect::<Vec<_>>().join(" ");
-    let graphemes: Vec<&str> = context.graphemes(true).collect();
-    if graphemes.len() > 80 { format!("{}…", graphemes[..80].concat()) } else { context }
+    shortened(&context.split_whitespace().collect::<Vec<_>>().join(" "), 80)
+}
+
+/// `text` cut after `limit` user-perceived characters (Swift's `Character`),
+/// with "…" when anything was cut.
+pub fn shortened(text: &str, limit: usize) -> String {
+    match text.grapheme_indices(true).nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// At most `WINDOW` bytes on each side of `offset`, never across a blank

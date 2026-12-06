@@ -225,6 +225,9 @@ fn bibtex_completion_detail_joins_title_first_author_and_year() {
     assert_eq!(detail(None, None, Some("1999")).as_deref(), Some("(1999)"));
     assert_eq!(detail(Some("Alone"), None, None).as_deref(), Some("Alone"));
     assert_eq!(detail(None, None, None), None);
+    // Cut like a label context: 80 user-perceived characters, then "…".
+    let long = "e\u{301}".repeat(90);
+    assert_eq!(detail(Some(&long), None, None), Some(format!("{}…", "e\u{301}".repeat(80))));
 }
 
 #[test]

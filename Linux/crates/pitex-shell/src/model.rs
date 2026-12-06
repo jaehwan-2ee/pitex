@@ -3921,15 +3921,7 @@ impl WorkspaceModel {
         let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // The popover clips; a long title or author list is cut.
         let lines = |values: &[Option<&str>]| {
-            values
-                .iter()
-                .flatten()
-                .map(|line| match line.char_indices().nth(100) {
-                    Some((end, _)) => format!("{}…", &line[..end]),
-                    None => line.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            values.iter().flatten().map(|line| language_core::shortened(line, 100)).collect::<Vec<_>>().join("\n")
         };
         let text = match token.kind {
             ReferenceTokenKind::Citation => {

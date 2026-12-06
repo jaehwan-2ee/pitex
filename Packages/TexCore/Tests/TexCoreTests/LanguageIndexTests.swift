@@ -145,6 +145,9 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertEqual(try detail(year: "1999"), "(1999)")
         XCTAssertEqual(try detail(title: "Alone"), "Alone")
         XCTAssertNil(try detail())
+        // Cut like a label context: 80 user-perceived characters, then "…".
+        let long = String(repeating: "e\u{301}", count: 90)
+        XCTAssertEqual(try detail(title: long), String(repeating: "e\u{301}", count: 80) + "…")
     }
 
     func testCommentsVerbatimAndEscapedCommandsAreConservative() throws {

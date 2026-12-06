@@ -290,7 +290,8 @@ extension LanguageIndex {
 
 extension BibTeXEntry {
     /// `<title> — <authors> (<year>)` from the pieces present, where authors
-    /// is the first author's family name plus " et al." when there are more.
+    /// is the first author's family name plus " et al." when there are more,
+    /// cut at 80 characters.
     public var completionDetail: String? {
         var authors: String?
         if let names = author?.components(separatedBy: " and "), let first = names.first {
@@ -302,6 +303,7 @@ extension BibTeXEntry {
         let byline = [authors, year].compactMap { $0 }.joined(separator: " ")
         let title = self.title?.filter { $0 != "{" && $0 != "}" } ?? ""
         let detail = [title, byline].filter { !$0.isEmpty }.joined(separator: " — ")
-        return detail.isEmpty ? nil : detail
+        guard !detail.isEmpty else { return nil }
+        return detail.count > 80 ? String(detail.prefix(80)) + "…" : detail
     }
 }

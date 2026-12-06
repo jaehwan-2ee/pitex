@@ -128,7 +128,7 @@ fn preview_project(tag: &str) -> (TempDir, WorkspaceModel, PathBuf) {
     let dir = temp_dir(tag);
     let main = write(&dir.0.join("main.tex"), MAIN);
     let intro = write(&dir.0.join("chapters/intro.tex"), "\\section{Intro}\n\\begin{equation}\\label{sec:intro}\n  E = mc^2\n\\end{equation}\n");
-    let long = "x".repeat(120);
+    let long = "e\u{301}".repeat(120);
     let bib = write(
         &dir.0.join("refs.bib"),
         &format!("@book{{knuth, title={{The {{\\TeX}}book}}, author={{Knuth, Donald and Roe, Ann}}, year=1984}}\n@misc{{knuth, title={{Second}}}}\n@misc{{long, title={{{long}}}}}\n"),
@@ -194,7 +194,8 @@ fn hover_previews_describe_entries_labels_includes_and_graphics() {
         hover(MAIN, "plot"),
         Some(ReferencePreview { graphic: Some(plot), ..preview(MAIN, "plot", "figs/plot.png") })
     );
-    let cut = format!("long\n{}…\nrefs.bib", "x".repeat(100));
+    // 100 user-perceived characters, as on the Mac.
+    let cut = format!("long\n{}…\nrefs.bib", "e\u{301}".repeat(100));
     assert_eq!(hover("\\cite{long}", "long"), Some(preview("\\cite{long}", "long", &cut)));
     for (text, needle) in [(MAIN, "missing"), (MAIN, "refs}"), (MAIN, "See"), ("\\label{sec:intro}", "sec"), ("\\input{absent}", "absent")] {
         assert_eq!(hover(text, needle), None, "{text:?} at {needle:?}");
