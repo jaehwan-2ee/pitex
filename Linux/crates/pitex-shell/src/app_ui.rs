@@ -3955,12 +3955,11 @@ impl AppState {
                     if let Some((start, end)) = buffer.selection_bounds() {
                         let key = (start.offset(), end.offset());
                         let cached = SELECTION_WORDS.with(|c| *c.borrow());
-                        if let Some((_, count)) = cached.filter(|(k, _)| *k == key) {
+                        // A selection without prose words shows no count, as on Mac.
+                        if let Some((_, count)) = cached.filter(|(_, count)| *count > 0) {
                             parts.push(trn(self.language, "editor.selected_words", &[&count.to_string()]));
-                        } else {
-                            if let Some((_, count)) = cached {
-                                parts.push(trn(self.language, "editor.selected_words", &[&count.to_string()]));
-                            }
+                        }
+                        if cached.map(|(k, _)| k) != Some(key) {
                             let markdown = self.model.active_is_markdown();
                             let buffer = buffer.clone();
                             restart_timer(&SELECTION_WORDS_SOURCE, Duration::from_millis(120), move || {

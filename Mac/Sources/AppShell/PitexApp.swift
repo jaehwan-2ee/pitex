@@ -1914,30 +1914,6 @@ final class WorkspaceModel: ObservableObject {
         markdown ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count : ProseText.wordCount(text)
     }
 
-    /// Prose words over the `.tex` files of `tree` (the main file's include
-    /// tree) except files the main file inputs in its preamble, or nil when
-    /// fewer than two remain or `activePath` is outside the tree. Open
-    /// buffers stand in for their files.
-    /// shortcut: re-reads every included file on each structure pass; cache by mtime if large theses get slow.
-    nonisolated static func projectWordCount(tree: [ProjectFileNode], root: URL, texts: [URL: String], activePath: String?) -> Int? {
-        func url(_ path: String) -> URL { root.appendingPathComponent(path).resolvingSymlinksInPath().standardizedFileURL }
-        func text(_ url: URL) -> String? { texts[url] ?? (try? readExactUTF8(url)) }
-        var paths: [String] = []
-        var pending = tree
-        while let node = pending.popLast() {
-            if (node.path as NSString).pathExtension.lowercased() == "tex", !paths.contains(node.path) { paths.append(node.path) }
-            pending.append(contentsOf: node.children ?? [])
-        }
-        guard let main = tree.first?.path, let activePath, paths.contains(activePath) else { return nil }
-        let mainDirectory = (main as NSString).deletingLastPathComponent
-        let preamble = Set(ProseText.preambleInputs(text(url(main)) ?? "").map { name in
-            url((mainDirectory as NSString).appendingPathComponent((name as NSString).pathExtension.isEmpty ? name + ".tex" : name))
-        })
-        let counted = paths.map(url).filter { !preamble.contains($0) }
-        guard counted.count > 1 else { return nil }
-        return counted.reduce(0) { total, url in total + (text(url).map { ProseText.wordCount($0) } ?? 0) }
-    }
-
     private func syncSelectionAttachment() {
         guard let agent,
               let range = environment?.editor.selectedRange,
@@ -2566,13 +2542,7 @@ final class WorkspaceModel: ObservableObject {
                     bufferTexts: buffers, bibtexCache: bibtexCache, cachedBibliographyKey: cachedBibliographyKey,
                     todoCache: existingTodoCache, labelCache: existingLabelCache
                 )
-                var texts = buffers
-                if let active { texts[active.resolvingSymlinksInPath().standardizedFileURL] = text }
-                let projectCount = markdown ? nil : root.flatMap { root in
-                    Self.projectWordCount(tree: disk.project.tree, root: root, texts: texts,
-                                          activePath: active.flatMap { try? Self.relativePath(for: $0, root: root).rawValue })
-                }
-                return (wordCount, projectCount, disk)
+                return (wordCount, markdown ? nil : disk.projectWordCount, disk)
             }.value
             guard let self,
                   projectGeneration == myProjectGen,
@@ -2629,6 +2599,7 @@ final class WorkspaceModel: ObservableObject {
     /// stats, parses, TODO scans, and label scans all run off the main actor.
     private struct ProjectDisk: Sendable {
         var project: DocumentProject
+        var projectWordCount: Int?
         var diskCache: [URL: TeXProjectResolver.DiskEntry]
         var bibliographyKey: [String]
         /// nil when `bibliographyKey` matches the cached parse.
@@ -2672,8 +2643,9 @@ final class WorkspaceModel: ObservableObject {
             texFiles: tex, active: active, activeText: activeText, mtimes: mtimes,
             resolver: &resolver, existingCache: labelCache
         )
+        let projectWordCount = resolver.projectWordCount(main: indexMain, active: active)
         return ProjectDisk(
-            project: project, diskCache: resolver.diskCache, bibliographyKey: key,
+            project: project, projectWordCount: projectWordCount, diskCache: resolver.diskCache, bibliographyKey: key,
             bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
             mtimes: mtimes, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
             todos: todos, projectLabels: labels

@@ -57,7 +57,7 @@ import SyncTeXCore
         require(workspace.buildSourceURL() == main, "Child tab must build main")
         // Status bar: the project word count sums main and every \input/\include
         // below it (MainTarget. 1 + intro 3 + deep 3 + results 4) but not the
-        // preamble's \input{macros}, and the
+        // preamble's \input{macros} or the file that one inputs, and the
         // caret reads 1-based line/column with the selection's prose words.
         for _ in 0..<100 where workspace.projectWordCount != 11 { try await Task.sleep(for: .milliseconds(50)) }
         require(workspace.projectWordCount == 11,
@@ -123,6 +123,13 @@ import SyncTeXCore
         workspace.togglePinnedBuildTarget()
         await workspace.activateDocument(roots.appendingPathComponent("chapters/shared.tex"))
         require(workspace.buildSourceURL() == roots.appendingPathComponent("first.tex"), "Pin must override automatic selection")
+        // The project count follows the pinned target: first.tex has no prose, shared.tex has two words.
+        for _ in 0..<100 where workspace.projectWordCount != 2 { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.projectWordCount == 2,
+                "Project word count must follow the pinned target, got \(String(describing: workspace.projectWordCount))")
+        await workspace.activateDocument(roots.appendingPathComponent("chapters/hinted.tex"))
+        for _ in 0..<100 where workspace.projectWordCount != nil { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.projectWordCount == nil, "A file outside the pinned target's tree has no project word count")
 
         if CommandLine.arguments.count > 2 {
             let actual = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -169,7 +176,8 @@ MainTarget.
 \bibliography{refs/library}
 \end{document}
 ''')
-    write('project/paper/macros.tex', '% Preamble words are not prose.\n\\newcommand{\\pitexname}{Pitex editor}\n')
+    write('project/paper/macros.tex', '% Preamble words are not prose.\n\\newcommand{\\pitexname}{Pitex editor}\n\\input{moremacros}\n')
+    write('project/paper/moremacros.tex', '\\newcommand{\\pitexmore}{More macro words}\n')
     write('project/paper/sections/intro.tex', '\\section{Introduction}\nChildTarget cites \\cite{sample}.\n\\input{sections/deep}\n')
     write('project/paper/sections/deep.tex', 'NestedTarget appears here.\n')
     write('project/paper/sections/results.tex', '\\section{Results}\nResultTarget appears here.\n')
