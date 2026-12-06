@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -22,6 +22,7 @@ import { createAdapter } from "./adapter.ts";
 import { parseRecord, redactSecrets } from "./jsonrpc.ts";
 import {
   appendUserMessage,
+  loadIndex,
   rememberSession,
   threadIdFor,
   writeSessionPrelude,
@@ -49,6 +50,91 @@ test("session index maps a Pitex file to a CLI session and stays out of the hist
     assert.equal(lines.length, 3);
     assert.equal(JSON.parse(lines[0]).type, "session");
     assert.match(JSON.parse(lines[1]).message.content[0].text, /한글 질문/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bridges writing one session index at once keep every entry", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-race-"));
+  try {
+    const module = new URL("./session-index.ts", import.meta.url).href;
+    const writers = 6;
+    // Few enough that the last writer's wait stays far inside the lock's bound on a slow runner.
+    const perWriter = 15;
+    const start = Date.now() + 1_000;
+    await Promise.all(
+      Array.from({ length: writers }, (_, writer) => {
+        const script = `import { rememberSession } from ${JSON.stringify(module)};
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${start} - Date.now()));
+for (let i = 0; i < ${perWriter}; i++) rememberSession(${JSON.stringify(dir)}, ${JSON.stringify(dir)} + "/w${writer}-" + i + ".jsonl", "t${writer}-" + i);`;
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
+        return new Promise<void>((resolve, reject) =>
+          child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${writer} exited ${code}`))))
+        );
+      })
+    );
+    assert.equal(Object.keys(loadIndex(dir).sessions).length, writers * perWriter);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembering a session that has not changed writes nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-same-"));
+  try {
+    const session = join(dir, "chat.jsonl");
+    rememberSession(dir, session, "thread-1", "model-a", "plan");
+    const written = statSync(join(dir, "codex-session-index.json")).ino;
+    rememberSession(dir, session, "thread-1", "model-a", "plan");
+    assert.equal(statSync(join(dir, "codex-session-index.json")).ino, written);
+    rememberSession(dir, session, "thread-1", "model-b", "plan");
+    assert.equal(loadIndex(dir).sessions[session]?.model, "model-b");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session folder that cannot be written fails an update at once", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-locked-"));
+  try {
+    chmodSync(dir, 0o555);
+    const started = Date.now();
+    assert.throws(() => rememberSession(dir, join(dir, "a.jsonl"), "thread-a"));
+    assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started} ms`);
+  } finally {
+    chmodSync(dir, 0o755);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an unreadable session index is kept aside, not overwritten", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-bad-"));
+  try {
+    const index = join(dir, "codex-session-index.json");
+    writeFileSync(index, '{"version":1,"sessions":{"/a.jsonl":{"threadId":"kept"', "utf8");
+    rememberSession(dir, join(dir, "new.jsonl"), "thread-new");
+    assert.equal(threadIdFor(dir, join(dir, "new.jsonl")), "thread-new");
+    const kept = readdirSync(dir).filter((name) => /^codex-session-index\.json\.\d+\.bad$/.test(name));
+    assert.equal(kept.length, 1, String(readdirSync(dir)));
+    assert.match(readFileSync(join(dir, kept[0]), "utf8"), /kept/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a lock left by a killed bridge, even one dated in the future, never stalls an update", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-stale-"));
+  try {
+    const lock = join(dir, "codex-session-index.json.lock");
+    writeFileSync(lock, "", "utf8");
+    const future = new Date(Date.now() + 3_600_000);
+    utimesSync(lock, future, future);
+    const started = Date.now();
+    rememberSession(dir, join(dir, "a.jsonl"), "thread-a");
+    assert.ok(Date.now() - started < 7_000, `took ${Date.now() - started} ms`);
+    assert.equal(threadIdFor(dir, join(dir, "a.jsonl")), "thread-a");
+    assert.equal(existsSync(lock), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
