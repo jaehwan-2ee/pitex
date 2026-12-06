@@ -485,7 +485,7 @@ enum RemoteScripts {
     /// behind a link or a missing folder (`a`), are left alone.
     static var removeBuildOutputs: String {
         #"cd -- "$1" || exit 3; "# + ancestry
-            + #"; while IFS= read -r p; do case $p in */) d=${p%/}; a "$d" && [ -d "$d" ] && [ ! -L "$d" ] && rm -rf -- "$d" ;; *) a "$p" && [ -f "$p" ] && [ ! -L "$p" ] && rm -f -- "$p" ;; esac; done; exit 0"#
+            + #"; while IFS= read -r p; do case $p in /*|..|../*|*/..|*/../*) ;; */) d=${p%/}; a "$d" && [ -d "$d" ] && [ ! -L "$d" ] && rm -rf -- "$d" ;; *) a "$p" && [ -f "$p" ] && [ ! -L "$p" ] && rm -f -- "$p" ;; esac; done; exit 0"#
     }
 
     static var entriesExist: String {

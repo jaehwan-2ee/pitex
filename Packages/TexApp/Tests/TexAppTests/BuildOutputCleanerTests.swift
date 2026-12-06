@@ -34,7 +34,7 @@ final class BuildOutputCleanerTests: XCTestCase {
         let generated = ["thesis/main.pdf", "thesis/main.aux", "thesis/main.gls", "thesis/main.acn", "thesis/main.nlo",
                          "thesis/chapters/ch1.aux", "thesis/_minted-main/x.pygtex", "thesis/_minted/y.pygtex"]
         let kept = ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/figures/plot.pdf", "thesis/notes.aux.txt",
-                    "thesis/other.aux"]
+                    "thesis/other.aux", "thesis/main.ist", "thesis/메모.md"]
         for path in generated + kept {
             let url = root.appendingPathComponent(path)
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -42,10 +42,11 @@ final class BuildOutputCleanerTests: XCTestCase {
         }
         let targets = BuildOutputCleaner.targets(
             stem: "thesis/main", extensions: ["pdf", "aux", "log"],
-            sources: ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/refs.bib"]
+            sources: ["thesis/main.tex", "thesis/chapters/ch1.tex", "thesis/refs.bib", "thesis/메모.md", "thesis/.tex"]
         )
         XCTAssertTrue(targets.contains("thesis/_minted-main/"))
         XCTAssertEqual(targets.filter { $0 == "thesis/main.aux" }.count, 1)
+        XCTAssertFalse(targets.contains("thesis/.aux"))
 
         BuildOutputCleaner.clean(targets, in: root)
 

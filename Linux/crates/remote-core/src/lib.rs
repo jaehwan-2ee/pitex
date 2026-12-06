@@ -2897,6 +2897,7 @@ impl RemoteSync {
         let mut inner = lock(&self.inner);
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; while IFS= read -r p; do case $p in \
+             /*|..|../*|*/..|*/../*) ;; \
              */) d=${{p%/}}; a \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && rm -rf -- \"$d\" ;; \
              *) a \"$p\" && [ -f \"$p\" ] && [ ! -L \"$p\" ] && rm -f -- \"$p\" ;; \
              esac; done; exit 0",

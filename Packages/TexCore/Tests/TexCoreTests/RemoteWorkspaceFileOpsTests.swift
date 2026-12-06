@@ -53,7 +53,8 @@ final class RemoteWorkspaceFileOpsTests: XCTestCase {
         try fm.createSymbolicLink(at: root.appendingPathComponent("thesis/main.log"),
                                   withDestinationURL: root.appendingPathComponent("thesis/figure.pdf"))
         let input = ["thesis/main.pdf", "thesis/main.gls", "thesis/main.log", "thesis/chapters/ch1.aux",
-                     "thesis/_minted-main/", "thesis/_minted/", "thesis/main.tex/"].map { $0 + "\n" }.joined()
+                     "thesis/_minted-main/", "thesis/_minted/", "thesis/main.tex/",
+                     "thesis/../thesis/figure.pdf"].map { $0 + "\n" }.joined()
         let result = try runScript(RemoteScripts.removeBuildOutputs, arguments: [root.path], input: Data(input.utf8))
         XCTAssertEqual(result.status, 0)
         for gone in ["thesis/main.pdf", "thesis/main.gls", "thesis/chapters/ch1.aux", "thesis/_minted-main"] {

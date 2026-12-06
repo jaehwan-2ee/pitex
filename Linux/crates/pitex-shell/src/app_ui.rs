@@ -5556,6 +5556,11 @@ impl AppState {
                 self.model.apply_remote_push(&root, result);
                 self.refresh_remote_status();
             }
+            WorkspaceMessage::RemoteCleanFailed { root, problem } => {
+                if self.model.remote.as_ref().is_some_and(|r| r.sync.mirror.directory == root) {
+                    self.model.terminal_feed(format!("\u{1b}[33mcould not clean on the device: {problem}\u{1b}[0m\r\n"));
+                }
+            }
             WorkspaceMessage::RemotePullFinished { root, result } => {
                 if self.model.apply_remote_pull(&root, result) {
                     // `pullRemote` — adopt the downloaded bytes like a disk
