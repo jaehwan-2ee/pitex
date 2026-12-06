@@ -2178,6 +2178,8 @@ struct OrchestratorState {
     active: Option<ActiveBuild>,
     last_successful_pdf: Option<Vec<u8>>,
     last_successful_pdf_path: Option<PathBuf>,
+    /// Backups a failed restore left on disk.
+    kept_backups: HashSet<PathBuf>,
     most_recent_outcome: Option<BuildOutcome>,
     log_sequence: u64,
 }
@@ -2203,6 +2205,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 active: None,
                 last_successful_pdf: None,
                 last_successful_pdf_path: None,
+                kept_backups: HashSet::new(),
                 most_recent_outcome: None,
                 log_sequence: 0,
             }),
@@ -2306,9 +2309,10 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 return Err(error);
             }
         };
-        // A backup still here is a restore that never finished: finish it first.
-        let _ = std::fs::rename(kept_pdf_backup(&output_url), &output_url);
-        let mut preexisting = match read_build_pdf(&output_url) {
+        let mut preexisting = match self
+            .finish_kept_restore(&output_url)
+            .and_then(|()| read_build_pdf(&output_url))
+        {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 let lifecycle = BuildLifecycle::Failed {
@@ -2709,6 +2713,22 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         }
     }
 
+    /// A backup this orchestrator kept is a restore that never finished: the
+    /// next build moves it back first, and fails while it cannot.
+    fn finish_kept_restore(&self, output_url: &Path) -> std::io::Result<()> {
+        let backup = kept_pdf_backup(output_url);
+        let mut state = self.state.lock().unwrap();
+        if state.kept_backups.contains(&backup) {
+            if let Err(error) = std::fs::rename(&backup, output_url) {
+                if backup.exists() {
+                    return Err(error);
+                }
+            }
+            state.kept_backups.remove(&backup);
+        }
+        Ok(())
+    }
+
     fn restore(
         &self,
         previous: &PdfSnapshot,
@@ -2754,7 +2774,9 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             Ok(disposition) => Ok(disposition),
             Err(error) => {
                 // The restore failed: the backup may be the only copy left, so it stays.
-                previous.backup = None;
+                if let Some(backup) = previous.backup.take() {
+                    self.state.lock().unwrap().kept_backups.insert(backup);
+                }
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),

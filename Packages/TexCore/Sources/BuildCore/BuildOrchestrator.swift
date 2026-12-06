@@ -288,6 +288,8 @@ public actor BuildOrchestrator {
     private var active: ActiveBuild?
     private var lastSuccessfulPDF: Data?
     private var lastSuccessfulPDFPath: URL?
+    /// Outputs whose backup a failed restore left on disk.
+    private var unfinishedRestores: Set<URL> = []
     private var mostRecentOutcome: BuildOutcome?
     private var logSequence: UInt64 = 0
 
@@ -350,10 +352,9 @@ public actor BuildOrchestrator {
             )
             throw error
         }
-        // A backup still here is a restore that never finished: finish it first.
-        _ = rename(keptPDFBackup(outputURL).path, outputURL.path)
         var preexistingPDF: PDFSnapshot
         do {
+            try finishKeptPDFRestore(outputURL)
             if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
                 preexistingPDF = PDFSnapshot(bytes: lastSuccessfulPDF, size: UInt64(lastSuccessfulPDF.count))
             } else {
@@ -761,6 +762,17 @@ public actor BuildOrchestrator {
         return PDFSnapshot(bytes: data, size: size, modified: modified)
     }
 
+    /// A backup this orchestrator kept is a restore that never finished: the
+    /// next build moves it back first, and fails while it cannot.
+    private func finishKeptPDFRestore(_ url: URL) throws {
+        guard unfinishedRestores.contains(url) else { return }
+        let backup = keptPDFBackup(url)
+        if rename(backup.path, url.path) != 0, fileManager.fileExists(atPath: backup.path) {
+            throw BuildOrchestratorError.artifactRestorationFailed
+        }
+        unfinishedRestores.remove(url)
+    }
+
     private func keptPDFBackup(_ url: URL) -> URL {
         url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)")
@@ -831,6 +843,7 @@ public actor BuildOrchestrator {
             return try restore(previous, at: outputURL, partial: partial)
         } catch {
             // The restore failed: the backup may be the only copy left, so it stays.
+            if previous.backup != nil { unfinishedRestores.insert(outputURL) }
             previous.backup = nil
             let lifecycle = BuildLifecycle.failed(
                 exitCode: nil,
