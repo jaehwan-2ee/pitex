@@ -466,6 +466,7 @@
 "settings.editor.restore" = "启动时重新打开上次的项目";
 "settings.editor.tab_width" = "制表符宽度：%u";
 "settings.editor.wrap" = "自动换行";
+"settings.editor.insert_spaces" = "按 Tab 插入空格";
 "settings.synctex.inverse_highlight" = "反向同步：在编辑器中高亮源代码";
 "settings.synctex.forward_highlight" = "正向同步：在 PDF 中高亮目标位置";
 "settings.synctex.highlight_note" = "在目标位置短暂显示黄色高亮。关闭高亮后导航仍可使用。";

@@ -25,6 +25,7 @@ struct EditorContainerView: NSViewRepresentable {
     var minimapVisible = true
     var foldingEnabled = true
     var tabWidth = 4
+    var insertsSpaces = true
     var wrapsLines = true
     var spellCheckEnabled = true
     var completesDelimiters = true
@@ -236,6 +237,7 @@ struct EditorContainerView: NSViewRepresentable {
         scrollSync?.scrollEditorToLine = { [weak adapter] line in
             adapter?.scrollToLine(line)
         }
+        adapter.setInsertsSpaces(insertsSpaces)
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
         adapter.setSpellChecking(spellCheckEnabled)
         adapter.setCompletesDelimiters(completesDelimiters)

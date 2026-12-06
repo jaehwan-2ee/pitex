@@ -37,6 +37,30 @@ final class LineCommentAndFoldRangeTests: XCTestCase {
         XCTAssertEqual(restored.replacement, "alpha\nbeta")
     }
 
+    func testTabInsertsSpacesToTheNextStopOrATab() {
+        XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "", tabWidth: 4, insertsSpaces: true), "    ")
+        XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "ab", tabWidth: 4, insertsSpaces: true), "  ")
+        XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "\tx", tabWidth: 4, insertsSpaces: true), "   ")
+        XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "abcd", tabWidth: 2, insertsSpaces: true), "  ")
+        XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "ab", tabWidth: 4, insertsSpaces: false), "\t")
+    }
+
+    func testReturnKeepsTheLeadingWhitespaceBeforeTheCaret() {
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "    \\item one"), "\n    ")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "\t  x"), "\n\t  ")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "  "), "\n  ")
+        XCTAssertEqual(EditorMacAdapter.newlineInsertion(lineBeforeCaret: "text"), "\n")
+    }
+
+    func testIndentWithSpacesShiftsEachLineByTheTabWidth() {
+        let edit = EditorMacAdapter.lineIndentEdit(text: "a\nb", selection: NSRange(location: 0, length: 3),
+                                                   outdent: false, tabWidth: 2, insertsSpaces: true)
+        XCTAssertEqual(edit.replacement, "  a\n  b")
+        let back = EditorMacAdapter.lineIndentEdit(text: edit.replacement, selection: edit.selection,
+                                                   outdent: true, tabWidth: 2, insertsSpaces: true)
+        XCTAssertEqual(back.replacement, "a\nb")
+    }
+
     func testTabIndentsEverySelectedLineAndKeepsTheBlockSelected() {
         let text = "\\begin{itemize}\n\\item a\n  \\item b\n\n\\end{itemize}\nrest"
         // From inside line 2 to inside line 5.
