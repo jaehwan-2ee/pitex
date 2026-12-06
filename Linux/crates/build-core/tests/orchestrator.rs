@@ -1297,4 +1297,5 @@ fn issues_underline_their_word_or_their_line() {
     assert_eq!(issue(Some(999)).underline_range(line), Some(2..line.trim_end().len()));
     assert_eq!(issue(None).underline_range(" \t "), None);
     assert_eq!(issue(Some(1)).underline_range("éx}"), Some(1..2), "columns count chars");
+    assert_eq!(issue(Some(4)).underline_range("See \\ref{alpha}."), Some(4..15), "a command keeps its brace");
 }

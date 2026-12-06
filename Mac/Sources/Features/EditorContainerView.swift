@@ -310,21 +310,25 @@ struct EditorContainerView: NSViewRepresentable {
         var onBuildRequest: (() -> Void)?
         var lastAppearanceKey: AppearanceKey?
         private var underlinedIssues: [BuildIssueRecord] = []
+        private var underlinedLength = -1
 
         /// Underlines each issue's word (or line) in its severity color, as
         /// layout-only attributes that never reach the document. Errors are
         /// applied last so they win where an error and a warning overlap.
         func underline(_ issues: [BuildIssueRecord]) {
-            guard issues != underlinedIssues, let textView, let layoutManager = textView.layoutManager,
-                  let storage = textView.textStorage else { return }
+            // An edit can drop the attributes (a reload replaces every range), so
+            // a changed text re-applies them on the issue's line, like the gutter.
+            guard let textView, let layoutManager = textView.layoutManager, let storage = textView.textStorage,
+                  issues != underlinedIssues || storage.length != underlinedLength else { return }
             underlinedIssues = issues
+            underlinedLength = storage.length
             let whole = NSRange(location: 0, length: storage.length)
             layoutManager.removeTemporaryAttribute(.underlineStyle, forCharacterRange: whole)
             layoutManager.removeTemporaryAttribute(.underlineColor, forCharacterRange: whole)
             let text = storage.string as NSString
             let starts = EditorAnalysis.shared(for: storage).lineStarts
             for issue in issues.sorted(by: { $0.severity == .warning && $1.severity == .error }) {
-                guard let line = issue.line, line - 1 < starts.count, starts[line - 1] <= text.length else { continue }
+                guard let line = issue.line, line > 0, line - 1 < starts.count else { continue }
                 var contentsEnd = 0
                 text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: starts[line - 1], length: 0))
                 let contents = NSRange(location: starts[line - 1], length: contentsEnd - starts[line - 1])

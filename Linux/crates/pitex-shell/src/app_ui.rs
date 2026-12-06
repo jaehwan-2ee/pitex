@@ -11930,6 +11930,27 @@ mod issue_navigation_tests {
         assert_eq!((0..line_count).map(|line| marks(line, None).len()).sum::<usize>(), 2, "only main.tex issues are marked");
         let attributes = editor().view().mark_attributes("pitex.issue.warning", 0).unwrap();
         assert!(attributes.tooltip_text(&warning[0]).contains("alpha"));
+        // The underline covers the `\ref` key of a column issue and the whole
+        // line of one without a column.
+        let tagged = |name: &str| {
+            let buffer = editor().buffer().clone();
+            let tag = buffer.tag_table().lookup(name).unwrap();
+            let mut at = buffer.start_iter();
+            let mut ranges = Vec::new();
+            loop {
+                if at.starts_tag(Some(&tag)) {
+                    let mut end = at;
+                    end.forward_to_tag_toggle(Some(&tag));
+                    ranges.push(buffer.text(&at, &end, false).to_string());
+                    at = end;
+                } else if !at.forward_to_tag_toggle(Some(&tag)) {
+                    break;
+                }
+            }
+            ranges
+        };
+        assert_eq!(tagged("pitex-issue-warning"), ["\\ref{alpha}"]);
+        assert_eq!(tagged("pitex-issue-error"), ["\\documentclass{article}"]);
 
         let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
         let caret = || {

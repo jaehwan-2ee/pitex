@@ -526,7 +526,7 @@ impl BuildIssueRecord {
 
     /// The part of its source line the editor underlines, in chars of
     /// `line` (the line's text without its terminator): from the column to
-    /// the end of that word, such as a `\ref` key, or the line's text when
+    /// the end of that word, such as a `\ref` key or a whole `\ref{key}`, or the line's text when
     /// no column is known. None for a blank line. Port of
     /// `BuildIssueRecord.underlineRange(in:)` (UTF-16 units on macOS).
     pub fn underline_range(&self, line: &str) -> Option<std::ops::Range<usize>> {
@@ -534,9 +534,13 @@ impl BuildIssueRecord {
         let space = |c: &char| matches!(c, ' ' | '\t' | '\n' | '\r');
         if let Some(column) = self.column.and_then(|c| usize::try_from(c).ok()) {
             if chars.get(column).is_some_and(|c| !space(c)) {
-                let end = column
+                let mut end = column
                     + 1
                     + chars[column + 1..].iter().take_while(|c| !space(c) && **c != '}' && **c != ',').count();
+                // A command's own braces close it: `\ref{key}` keeps its `}`.
+                if chars.get(end) == Some(&'}') && chars[column..end].contains(&'{') {
+                    end += 1;
+                }
                 return Some(column..end);
             }
         }

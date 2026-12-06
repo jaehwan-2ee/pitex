@@ -373,7 +373,8 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(issue(0).underlineRange(in: line), 2..<trimmed, "a column on a space falls back")
         XCTAssertEqual(issue(999).underlineRange(in: line), 2..<trimmed)
         XCTAssertNil(issue(nil).underlineRange(in: " \t "))
-        XCTAssertEqual(issue(1).underlineRange(in: "😀x}"), 1..<3, "columns count UTF-16 units")
+        XCTAssertEqual(issue(2).underlineRange(in: "😀x}"), 2..<3, "columns count UTF-16 units")
+        XCTAssertEqual(issue(4).underlineRange(in: "See \\ref{alpha}."), 4..<15, "a command keeps its brace")
     }
 
     func testUnsetBuildDirectoryKeepsExistingArguments() async throws {

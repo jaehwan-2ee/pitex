@@ -28,7 +28,7 @@ public struct BuildIssueRecord: Hashable, Codable, Sendable {
 
     /// The part of its source line the editor underlines, in UTF-16 units
     /// of `line` (the line's text without its terminator): from the column
-    /// to the end of that word, such as a `\ref` key, or the line's text
+    /// to the end of that word, such as a `\ref` key or a whole `\ref{key}`, or the line's text
     /// when no column is known. Nil for a blank line. Ported to
     /// `BuildIssueRecord::underline_range` in build-core (char units).
     public func underlineRange(in line: String) -> Range<Int>? {
@@ -37,6 +37,8 @@ public struct BuildIssueRecord: Hashable, Codable, Sendable {
         if let column, column >= 0, column < units.count, !isSpace(units[column]) {
             var end = column + 1
             while end < units.count, !isSpace(units[end]), units[end] != 0x7D, units[end] != 0x2C { end += 1 }
+            // A command's own braces close it: `\ref{key}` keeps its `}`.
+            if end < units.count, units[end] == 0x7D, units[column..<end].contains(0x7B) { end += 1 }
             return column..<end
         }
         guard let first = units.firstIndex(where: { !isSpace($0) }),
