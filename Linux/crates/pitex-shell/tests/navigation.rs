@@ -80,11 +80,13 @@ fn go_to_definition_follows_labels_citations_includes_and_graphics() {
 #[test]
 fn go_to_definition_opens_only_project_sources_in_the_editor() {
     let dir = temp_dir("external");
-    let text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/plot.tikz}\n\\input{extra}\n\\input{chapters/intro}\n\\end{document}\n";
+    let text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/plot.tikz}\n\\input{extra}\n\\input{chapters/intro}\n\\input{setup.sh}\n\\includegraphics{run.command}\n\\end{document}\n";
     let main = write(&dir.0.join("main.tex"), text);
     let intro = write(&dir.0.join("chapters/intro.tex"), "Intro\n");
     let tikz = write(&dir.0.join("figs/plot.tikz"), "\\begin{tikzpicture}\\end{tikzpicture}\n");
     let extra = write(&dir.0.join("extra.tex"), "Not listed\n");
+    write(&dir.0.join("setup.sh"), "#!/bin/sh\n");
+    write(&dir.0.join("run.command"), "#!/bin/sh\n");
     let mut model = WorkspaceModel::new();
     model.project_url = Some(dir.0.clone());
     model.project_files = vec![main.clone(), intro.clone(), tikz.clone()];
@@ -101,6 +103,9 @@ fn go_to_definition_opens_only_project_sources_in_the_editor() {
     assert_eq!(at("figs/plot.tikz"), Some(Definition::External(tikz)));
     assert_eq!(at("extra"), Some(Definition::External(extra)));
     assert_eq!(at("chapters/intro"), Some(Definition::Source(intro, 1, 0)));
+    // The default app of a script runs it: F12 never hands one over.
+    assert_eq!(at("setup.sh"), Some(Definition::Missing("setup.sh".into())));
+    assert_eq!(at("run.command"), Some(Definition::Missing("run.command".into())));
 }
 
 #[test]

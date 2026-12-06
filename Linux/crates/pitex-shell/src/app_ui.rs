@@ -353,6 +353,8 @@ pub struct AppState {
     /// rebound per session in `attach_session`.
     #[cfg(feature = "equation-preview")]
     pub equation_preview: Rc<crate::equation_preview::EquationPreviewHost>,
+    /// Quick Open's pick takes the keyboard once its editor is in place.
+    focus_next_editor: bool,
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
@@ -562,6 +564,7 @@ impl AppState {
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
             equation_preview: crate::equation_preview::EquationPreviewHost::new(),
+            focus_next_editor: false,
             fold_chip: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
@@ -1446,6 +1449,11 @@ impl AppState {
         self.rehighlight();
         self.install_editor_controllers();
         self.sync_equation_preview();
+        if std::mem::take(&mut self.focus_next_editor) {
+            if let Some(editor) = &self.editor {
+                editor.view().grab_focus();
+            }
+        }
     }
 
     /// Swap the editor child inside the scroller and (re)wire the minimap.
@@ -2289,7 +2297,10 @@ impl AppState {
             },
             move |_, path| {
                 let Some(url) = path.and_then(|path| files.get(&path).cloned()) else { return false };
-                with_app_state_mut(move |st| st.activate_document(url));
+                with_app_state_mut(move |st| {
+                    st.focus_next_editor = !st.model.is_active_document(&url);
+                    st.activate_document(url);
+                });
                 true
             },
         );
@@ -6416,7 +6427,9 @@ fn show_picker<T: Clone + 'static>(
     };
     refill("");
     scroll.set_visible(store.n_items() > 0);
-    search.connect_search_changed(move |entry| refill(&entry.text()));
+    // `changed`, not the delayed `search-changed`: Enter right after the
+    // last key must accept a row of the list for that text.
+    search.connect_changed(move |entry| refill(&entry.text()));
     {
         let selection = selection.clone();
         search.connect_activate(move |_| choose(selection.selected()));
@@ -12309,17 +12322,15 @@ mod navigation_tests {
         None
     }
 
-    /// Types `query` into the open picker, waits for `rows` rows, and
-    /// presses Enter.
+    /// Types `query` into the open picker and presses Enter at once, as a
+    /// fast typist does; the list must already show its `rows` rows.
     fn pick(query: &str, rows: u32) {
         drive_until("the picker opens", || picker().is_some());
         let popover = picker().unwrap();
         let search = descendant::<gtk4::SearchEntry>(popover.upcast_ref()).unwrap();
         let list = descendant::<gtk4::ListView>(popover.upcast_ref()).unwrap();
         search.set_text(query);
-        drive_until(&format!("{query} lists {rows} rows"), || {
-            list.model().is_some_and(|m| m.n_items() == rows) && search.text() == query
-        });
+        assert_eq!(list.model().map(|m| m.n_items()), Some(rows), "{query} filters as it is typed");
         if let Ok(out) = std::env::var("PITEX_NAVIGATION_SHOT") {
             let resized = std::time::Instant::now() + Duration::from_millis(300);
             drive_until("the popover fits its rows", || std::time::Instant::now() > resized);
@@ -12471,9 +12482,9 @@ mod navigation_tests {
         run("win.quickopen");
         pick("chap", 1);
         drive_until("Quick Open activates the chapter", || caret().0 == "chapters/a.tex");
+        drive_until("Quick Open leaves the keyboard in the opened file", || editor().view().is_focus());
 
         place(1, 15);
-        editor().view().grab_focus();
         press(&xid, "F2");
         drive_until("F2 asks for the new name", || dialog().is_some());
         let dialog = dialog().unwrap();

@@ -3206,6 +3206,8 @@ final class WorkspaceModel: ObservableObject {
                 await reveal(file: item.file, line: line)
             } else if let file = item.file {
                 await activateDocument(file)
+                // The picked file takes the keyboard, at the selection it was left with.
+                if let editor = environment?.editor { editor.revealSelection(editor.textView.selectedRange(), highlight: false) }
             }
         }
     }
@@ -3225,11 +3227,13 @@ final class WorkspaceModel: ObservableObject {
     func goToDefinition() async {
         guard let token = referenceTokenAtCaret(), let active = activeDocumentURL, let root = projectURL else { return }
         let missing = String(format: String(localized: "navigation.no_definition"), token.key)
+        // The default app of a script or an app bundle runs it, so only these leave the editor.
+        func isOpenable(_ url: URL) -> Bool { Self.projectFileExtensions.contains(url.pathExtension.lowercased()) }
         if token.kind == .graphic {
             var resolver = TeXProjectResolver()
             resolver.diskCache = resolverDiskCache
             if let text = environment?.editor.textView.string { resolver.activeText = (active, text) }
-            guard let url = resolver.graphic(token.key, in: active, main: buildSourceURL() ?? active) else {
+            guard let url = resolver.graphic(token.key, in: active, main: buildSourceURL() ?? active), isOpenable(url) else {
                 return showNavigationNote(missing)
             }
             NSWorkspace.shared.open(url)
@@ -3248,9 +3252,9 @@ final class WorkspaceModel: ObservableObject {
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return showNavigationNote(missing)
         }
-        // Project sources open in the editor, anything else in its default app.
+        // Project sources open in the editor, other documents in their default app.
         guard isActiveDocument(url) || (projectFiles.contains(url) && Self.isSourceFile(url)) else {
-            NSWorkspace.shared.open(url)
+            if isOpenable(url) { NSWorkspace.shared.open(url) } else { showNavigationNote(missing) }
             return
         }
         let source = indexed.index.snapshots[location.sourceID]?.source ?? ""

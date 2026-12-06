@@ -229,6 +229,13 @@ pub struct BibliographyItem {
     pub line: usize,
 }
 
+/// What Go to Definition hands to the system's default app: the Mac
+/// app's `projectFileExtensions`.
+const OPENABLE_EXTENSIONS: [&str; 21] = [
+    "tex", "bib", "md", "markdown", "sty", "cls", "bst", "tikz", "txt", "csv", "png", "jpg", "jpeg", "pdf", "eps",
+    "svg", "gif", "tif", "tiff", "bmp", "webp",
+];
+
 /// Where Go to Definition leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Definition {
@@ -3723,7 +3730,7 @@ impl WorkspaceModel {
         });
     }
 
-    fn is_active_document(&self, url: &Path) -> bool {
+    pub(crate) fn is_active_document(&self, url: &Path) -> bool {
         self.active_document_url
             .as_ref()
             .is_some_and(|a| standardize(a.clone()) == standardize(url.to_path_buf()))
@@ -3832,8 +3839,12 @@ impl WorkspaceModel {
         let token = ReferenceToken::at(text, utf8_offset)?;
         let missing = Definition::Missing(token.key.clone());
         let Some(active) = self.active_document_url.clone().map(standardize) else { return Some(missing) };
+        // The default app of a script runs it, so only these leave the editor.
+        let openable = |file: &PathBuf| {
+            file.extension().and_then(|e| e.to_str()).is_some_and(|e| OPENABLE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        };
         if token.kind == ReferenceTokenKind::Graphic {
-            return Some(self.graphic_file(&token.key, &active).map_or(missing, Definition::External));
+            return Some(self.graphic_file(&token.key, &active).filter(openable).map_or(missing, Definition::External));
         }
         let Some(retained) = &self.language_index else { return Some(missing) };
         let Some(location) = retained.index.definition(&token, &index_source_id(&active), &retained.root) else {
@@ -3847,9 +3858,9 @@ impl WorkspaceModel {
         if !file.is_file() {
             return Some(missing);
         }
-        // Project sources open in the editor, anything else in its default app.
+        // Project sources open in the editor, other documents in their default app.
         if !self.is_active_document(&file) && !(self.project_files.contains(&file) && Self::is_source_file(&file)) {
-            return Some(Definition::External(file));
+            return Some(if openable(&file) { Definition::External(file) } else { missing });
         }
         let (line, column) = retained.index.snapshots.get(&location.source_id).map_or((1, 0), |snapshot| {
             let before = &snapshot.source[..location.range.utf8_offset as usize];
