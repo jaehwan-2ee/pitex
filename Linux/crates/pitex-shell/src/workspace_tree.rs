@@ -26,8 +26,8 @@ use crate::workspace_ops::{
 };
 
 thread_local! {
-    /// A sidebar file operation is running on a worker (`run_file_op`).
-    static FILE_OP_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Projects with a sidebar file operation running on a worker (`run_file_op`).
+    static FILE_OP_ROOTS: RefCell<HashSet<Option<PathBuf>>> = RefCell::default();
 }
 
 fn join_rel(root: &Path, rel: &str) -> PathBuf {
@@ -1275,28 +1275,28 @@ impl AppState {
     /// then `finish` back on the GTK thread unless the project changed.
     /// A batch hands `finish` what it completed along with its first error.
     /// An error comes back when inline and shows as a toast otherwise.
-    /// One operation at a time: a later one could act on a folder a copy
-    /// still writes into.
+    /// One operation per project at a time: a later one could act on a
+    /// folder a copy still writes into.
     fn run_file_op<T: Send + 'static>(
         &mut self,
         background: bool,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
         finish: impl FnOnce(&mut AppState, T) -> Result<(), String> + 'static,
     ) -> Result<(), String> {
-        if FILE_OP_RUNNING.get() {
+        let root = self.model.project_url.clone();
+        if FILE_OP_ROOTS.with_borrow(|roots| roots.contains(&root)) {
             return Err("Wait for the current file operation to finish.".into());
         }
         if !background {
             let value = work()?;
             return finish(self, value);
         }
-        FILE_OP_RUNNING.set(true);
-        let root = self.model.project_url.clone();
+        FILE_OP_ROOTS.with_borrow_mut(|roots| roots.insert(root.clone()));
         glib::spawn_future_local(async move {
             let result = gio::spawn_blocking(work)
                 .await
                 .unwrap_or_else(|_| Err("The file operation stopped unexpectedly.".into()));
-            FILE_OP_RUNNING.set(false);
+            FILE_OP_ROOTS.with_borrow_mut(|roots| roots.remove(&root));
             with_app_state_mut(move |st| {
                 if st.model.project_url != root {
                     return;
@@ -2147,6 +2147,7 @@ impl AppState {
                 // Trash replaced items first: `trash_entry` commits to the
                 // mirror, which waits for every write ticket, ours included.
                 let mut error = None;
+                let mut untrashed = HashSet::new();
                 if policy == ConflictChoice::Replace {
                     for op in ops.iter().filter(|o| {
                         std::fs::symlink_metadata(&o.dest).is_ok()
@@ -2157,14 +2158,24 @@ impl AppState {
                             .and_then(|rel| sync.trash_entry(&rel).map_err(|e| e.to_string()));
                         if let Err(message) = trashed {
                             error.get_or_insert(message);
+                            untrashed.insert(op.dest.clone());
                         }
                     }
                 }
                 let (created, copy_error) = {
                     let _write_gate = remote_core::MirrorWrites::shared().ticket();
-                    // Reached only for an item the loop above could not trash.
-                    workspace_ops::execute_copy_in(&ops, policy, &mut |_| {
-                        Err("The item to replace could not be moved to the trash.".to_string())
+                    workspace_ops::execute_copy_in(&ops, policy, &mut |existing| {
+                        if untrashed.contains(existing) {
+                            return Err("The item to replace could not be moved to the trash.".to_string());
+                        }
+                        // An earlier item of this batch with the same name: not on
+                        // the device yet, so the later one takes its place here.
+                        if existing.is_dir() {
+                            std::fs::remove_dir_all(existing)
+                        } else {
+                            std::fs::remove_file(existing)
+                        }
+                        .map_err(|e| e.to_string())
                     })
                 };
                 if let Some(copy_error) = copy_error {
@@ -2415,6 +2426,10 @@ mod gtk_tests {
         (0..list.n_items())
             .filter_map(|i| list.item(i)?.downcast::<gtk4::MessageDialog>().ok())
             .collect()
+    }
+
+    fn file_op_running() -> bool {
+        FILE_OP_ROOTS.with_borrow(|roots| !roots.is_empty())
     }
 
     fn drive(label: &str, timeout: Duration, condition: &dyn Fn() -> bool) {
@@ -2678,7 +2693,7 @@ mod gtk_tests {
         #[allow(deprecated)]
         dialogs()[0].response(gtk4::ResponseType::Other(1)); // Keep Both
         drive("keep-both copied", Duration::from_secs(5), &|| {
-            project.join("figures/plot (1).png").is_file()
+            project.join("figures/plot (1).png").is_file() && !file_op_running()
         });
         assert_eq!(std::fs::read_to_string(project.join("figures/plot.png")).unwrap(), "original-png");
         assert_eq!(std::fs::read_to_string(project.join("figures/plot (1).png")).unwrap(), "incoming-png");
@@ -2698,7 +2713,7 @@ mod gtk_tests {
         state.borrow_mut().handle_workspace_drop(vec![fifo], project.join("figures"));
         let took = started.elapsed();
         assert!(took < Duration::from_millis(500), "copy-in blocked the GTK thread for {took:?}");
-        drive("blocked copy settled", Duration::from_secs(10), &|| writer.is_finished());
+        drive("blocked copy settled", Duration::from_secs(10), &|| writer.is_finished() && !file_op_running());
         writer.join().unwrap();
 
         // 7. In-tree drag-and-drop move: move appendix/proof.tex into chapters/.
@@ -2822,6 +2837,7 @@ mod gtk_tests {
         let created = state.borrow_mut().workspace_create_folder("", "notes");
         assert!(created.is_ok() && other.join("notes").is_dir(), "{created:?}");
         drop(std::fs::OpenOptions::new().write(true).open(&late));
+        drive("closed project's copy finished", Duration::from_secs(10), &|| !file_op_running());
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
@@ -2935,7 +2951,7 @@ mod gtk_tests {
             assert!(took < Duration::from_millis(500), "{label} blocked the GTK thread for {took:?}");
         };
         let landed = |label: &str, condition: &dyn Fn() -> bool| {
-            drive(label, Duration::from_secs(30), &|| condition() && !FILE_OP_RUNNING.get())
+            drive(label, Duration::from_secs(30), &|| condition() && !file_op_running())
         };
         let mirror_root = mirror.root();
 
