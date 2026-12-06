@@ -141,7 +141,8 @@ impl CompletionContextDetector {
     /// the current indent, and `\end{name}`. None outside `\begin{…}`, when
     /// the group is already closed (renaming an existing environment keeps
     /// its own `\end`), or when the rest of the line holds anything but
-    /// whitespace. Mirrors Swift `environmentClosure(in:caretUTF16Offset:)`.
+    /// whitespace and pair closers (`\]`, `\)`, `$`, `)`, `]`). Mirrors Swift
+    /// `environmentClosure(in:caretUTF16Offset:)`.
     pub fn environment_closure(source: &str, caret_utf16_offset: usize) -> Option<EnvironmentClosure> {
         let context = Self::context(source, caret_utf16_offset)?;
         if context.kind != CompletionContextKind::Environment || context.prefix.is_empty() {
@@ -153,9 +154,14 @@ impl CompletionContextDetector {
         if Self::command_name(units, prefix_start - 1).as_deref() != Some("begin") {
             return None;
         }
+        // Blanks and the closers auto-pairing leaves after the caret (`\[‸\]`) may follow.
         let mut rest = caret;
-        while rest < units.len() && matches!(units[rest], b' ' | b'\t') {
-            rest += 1;
+        loop {
+            rest += match &units[rest..] {
+                [b'\\', b']' | b')', ..] => 2,
+                [b' ' | b'\t' | b'$' | b')' | b']', ..] => 1,
+                _ => break,
+            };
         }
         if rest < units.len() && !matches!(units[rest], b'\n' | b'\r') {
             return None;

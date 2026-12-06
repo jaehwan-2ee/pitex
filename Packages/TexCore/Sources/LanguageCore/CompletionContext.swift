@@ -85,7 +85,8 @@ public enum CompletionContextDetector {
     /// replace (empty, at the caret), the insertion and the caret's new
     /// offset. Nil outside `\begin{…}`, when the group is already closed
     /// (renaming an existing environment keeps its own `\end`), or when the
-    /// rest of the line holds anything but whitespace.
+    /// rest of the line holds anything but whitespace and pair closers
+    /// (`\]`, `\)`, `$`, `)`, `]`).
     public static func environmentClosure(
         in source: String,
         caretUTF16Offset: Int
@@ -95,8 +96,18 @@ public enum CompletionContextDetector {
         guard let context = context(in: source, caretUTF16Offset: caret),
               context.kind == .environment, !context.prefix.isEmpty,
               commandName(before: context.prefixUTF16Offset - 1, units: units) == "begin" else { return nil }
+        // Blanks and the closers auto-pairing leaves after the caret (`\[‸\]`) may follow.
         var rest = caret
-        while rest < units.length, units.character(at: rest) == 32 || units.character(at: rest) == 9 { rest += 1 }
+        while rest < units.length {
+            let unit = units.character(at: rest)
+            if unit == 92, rest + 1 < units.length, [93, 41].contains(units.character(at: rest + 1)) {
+                rest += 2
+            } else if [32, 9, 36, 41, 93].contains(unit) {
+                rest += 1
+            } else {
+                break
+            }
+        }
         guard rest == units.length || units.character(at: rest) == 10 || units.character(at: rest) == 13 else { return nil }
         var lineStart = context.prefixUTF16Offset
         while lineStart > 0, units.character(at: lineStart - 1) != 10, units.character(at: lineStart - 1) != 13 { lineStart -= 1 }
