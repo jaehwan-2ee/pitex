@@ -6887,6 +6887,58 @@ pub fn auto_pair(buffer: &gtk4::TextBuffer, typed: Option<char>) -> bool {
     true
 }
 
+#[cfg(test)]
+mod auto_pair_tests {
+    use super::*;
+
+    fn caret_text(buffer: &gtk4::TextBuffer) -> String {
+        let mut text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        let (start, end) = buffer.selection_bounds().map_or_else(
+            || { let at = buffer.iter_at_mark(&buffer.get_insert()).offset() as usize; (at, at) },
+            |(s, e)| (s.offset() as usize, e.offset() as usize),
+        );
+        let byte = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b);
+        if start == end {
+            text.insert(byte(start), '‸');
+        } else {
+            let (s, e) = (byte(start), byte(end));
+            text.insert(e, '»');
+            text.insert(s, '«');
+        }
+        text
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn auto_pair_edits_the_buffer_as_one_undo_step() {
+        gtk4::init().unwrap();
+        let buffer = sourceview5::Buffer::new(None);
+        let buffer: &gtk4::TextBuffer = buffer.upcast_ref();
+        buffer.set_text("x = \nnext");
+        buffer.place_cursor(&buffer.iter_at_offset(4));
+        assert!(auto_pair(buffer, Some('$')));
+        assert_eq!(caret_text(buffer), "x = $‸$\nnext");
+        assert!(auto_pair(buffer, None));
+        assert_eq!(caret_text(buffer), "x = ‸\nnext");
+
+        buffer.set_text("\\textbf 한글");
+        buffer.select_range(&buffer.iter_at_offset(8), &buffer.iter_at_offset(10));
+        assert!(auto_pair(buffer, Some('{')));
+        assert_eq!(caret_text(buffer), "\\textbf {«한글»}");
+        assert!(!auto_pair(buffer, Some('}')));
+        buffer.place_cursor(&buffer.iter_at_offset(11));
+        assert!(auto_pair(buffer, Some('}')));
+        assert_eq!(caret_text(buffer), "\\textbf {한글}‸");
+        buffer.undo();
+        assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), "\\textbf 한글");
+
+        buffer.set_text("word");
+        buffer.place_cursor(&buffer.start_iter());
+        assert!(!auto_pair(buffer, Some('{')));
+        assert!(!auto_pair(buffer, Some('a')));
+    }
+}
+
 fn token_kinds() -> Vec<language_core::LanguageTokenKind> {
     use language_core::LanguageTokenKind as K;
     vec![
@@ -12237,54 +12289,3 @@ mod project_search_tests {
     }
 }
 
-#[cfg(test)]
-mod auto_pair_tests {
-    use super::*;
-
-    fn caret_text(buffer: &gtk4::TextBuffer) -> String {
-        let mut text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
-        let (start, end) = buffer.selection_bounds().map_or_else(
-            || { let at = buffer.iter_at_mark(&buffer.get_insert()).offset() as usize; (at, at) },
-            |(s, e)| (s.offset() as usize, e.offset() as usize),
-        );
-        let byte = |chars: usize| text.char_indices().nth(chars).map_or(text.len(), |(b, _)| b);
-        if start == end {
-            text.insert(byte(start), '‸');
-        } else {
-            let (s, e) = (byte(start), byte(end));
-            text.insert(e, '»');
-            text.insert(s, '«');
-        }
-        text
-    }
-
-    #[test]
-    #[ignore = "requires a GTK display (use xvfb-run)"]
-    fn auto_pair_edits_the_buffer_as_one_undo_step() {
-        gtk4::init().unwrap();
-        let buffer = sourceview5::Buffer::new(None);
-        let buffer: &gtk4::TextBuffer = buffer.upcast_ref();
-        buffer.set_text("x = \nnext");
-        buffer.place_cursor(&buffer.iter_at_offset(4));
-        assert!(auto_pair(buffer, Some('$')));
-        assert_eq!(caret_text(buffer), "x = $‸$\nnext");
-        assert!(auto_pair(buffer, None));
-        assert_eq!(caret_text(buffer), "x = ‸\nnext");
-
-        buffer.set_text("\\textbf 한글");
-        buffer.select_range(&buffer.iter_at_offset(8), &buffer.iter_at_offset(10));
-        assert!(auto_pair(buffer, Some('{')));
-        assert_eq!(caret_text(buffer), "\\textbf {«한글»}");
-        assert!(!auto_pair(buffer, Some('}')));
-        buffer.place_cursor(&buffer.iter_at_offset(11));
-        assert!(auto_pair(buffer, Some('}')));
-        assert_eq!(caret_text(buffer), "\\textbf {한글}‸");
-        buffer.undo();
-        assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), "\\textbf 한글");
-
-        buffer.set_text("word");
-        buffer.place_cursor(&buffer.start_iter());
-        assert!(!auto_pair(buffer, Some('{')));
-        assert!(!auto_pair(buffer, Some('a')));
-    }
-}
