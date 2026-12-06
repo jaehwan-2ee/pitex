@@ -921,8 +921,8 @@ public actor RemoteSync {
     }
 
     /// Build → Clean on the device (`RemoteScripts.removeBuildOutputs`). The
-    /// removed paths leave the manifest, so the next sync does not treat
-    /// them as local deletions. Ported to `RemoteSync::remove_build_outputs`.
+    /// listed paths leave the manifest, so the next sync does not treat
+    /// them as local deletions; one the device kept is downloaded again. Ported to `RemoteSync::remove_build_outputs`.
     public func removeBuildOutputs(_ paths: [String]) async throws {
         let safe = paths.filter { path in
             let bare = path.hasSuffix("/") ? String(path.dropLast()) : path

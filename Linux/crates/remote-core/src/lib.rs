@@ -2879,9 +2879,9 @@ impl RemoteSync {
     /// Build → Clean on the device: removes generated outputs under the
     /// remote root. A path ending in `/` is a folder (minted's cache) and goes
     /// with its contents; any other path must be a regular file. Links, and
-    /// paths behind a link or a missing folder, are left alone. The removed
+    /// paths behind a link or a missing folder, are left alone. The listed
     /// paths leave the manifest, so the next sync does not treat them as
-    /// local deletions.
+    /// local deletions; one the device kept is downloaded again.
     pub fn remove_build_outputs(&self, paths: &[String]) -> Result<(), SshError> {
         let safe: Vec<&str> = paths
             .iter()
