@@ -673,9 +673,8 @@ public actor BuildOrchestrator {
             let ignore = target.projectRoot
                 .appendingPathComponent(BuildTarget.liveDirectoryName)
                 .appendingPathComponent(".gitignore")
-            if !fileManager.fileExists(atPath: ignore.path) {
-                try? Data("*\n".utf8).write(to: ignore)
-            }
+            // withoutOverwriting (O_EXCL): never replaces a file and never writes through a symlink.
+            try? Data("*\n".utf8).write(to: ignore, options: .withoutOverwriting)
         }
         try mirrorTeXSubdirectories(of: target.projectRoot, into: outputURL)
         let sourceURL = try sourceDirectory(for: target)

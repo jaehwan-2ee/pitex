@@ -577,7 +577,8 @@ extension WorkspaceModel {
                 return
             }
             let prompt = await Task.detached(priority: .utility) {
-                let changes = staged ? status.staged : status.unstaged
+                // What Commit would take: with nothing staged, tracked changes only.
+                let changes = staged ? status.staged : status.unstaged.filter { $0.kind != .untracked }
                 let files = changes.prefix(100).map { "\($0.kind.badge) \($0.path)" }
                 return Self.commitMessagePrompt(branch: status.branch, files: files, diff: diff.stdout, totalFiles: changes.count)
             }.value
@@ -1058,7 +1059,7 @@ struct GitIntegrationView: View {
                 .disabled(
                     workspace.gitBusy
                         || workspace.gitSuggestBusy
-                        || (status.staged.isEmpty && status.unstaged.isEmpty)
+                        || !status.hasCommittableChanges
                 )
                 .help(String(localized: "git.suggest_help"))
                 .accessibilityIdentifier("pitex.git.suggest")

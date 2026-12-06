@@ -1058,12 +1058,18 @@ fn suggest_commit_message(
     let Some(executable) = locate_pi_executable_in(&tools.environment) else {
         return Err("Pitex Agent is not installed yet — see Settings → AI.".into());
     };
-    let files: Vec<String> = (if staged { &status.staged } else { &status.unstaged })
+    // What Commit would take: with nothing staged, tracked changes only.
+    let changes: Vec<&GitChange> = if staged {
+        status.staged.iter().collect()
+    } else {
+        status.unstaged.iter().filter(|c| c.kind != GitChangeKind::Untracked).collect()
+    };
+    let files: Vec<String> = changes
         .iter()
         .take(100)
         .map(|c| format!("{} {}", c.kind.badge(), c.path))
         .collect();
-    let total = if staged { status.staged.len() } else { status.unstaged.len() };
+    let total = changes.len();
     let prompt = commit_message_prompt(&status.branch, &files, &diff, total);
     let arguments = vec![
         "--no-session".to_string(),
