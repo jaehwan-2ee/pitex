@@ -354,6 +354,7 @@ public actor BuildOrchestrator {
         }
         var preexistingPDF: PDFSnapshot
         do {
+            removeAbandonedKeptPDFBackups(outputURL)
             try finishKeptPDFRestore(outputURL)
             if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
                 preexistingPDF = PDFSnapshot(bytes: lastSuccessfulPDF, size: UInt64(lastSuccessfulPDF.count))
@@ -771,6 +772,20 @@ public actor BuildOrchestrator {
             throw BuildOrchestratorError.artifactRestorationFailed
         }
         unfinishedRestores.remove(url)
+    }
+
+    /// A build that died with its process left its backup behind: remove the
+    /// ones whose process is gone. A live process's backup is a build in progress.
+    private func removeAbandonedKeptPDFBackups(_ url: URL) {
+        let directory = url.deletingLastPathComponent()
+        let prefix = ".\(url.lastPathComponent).pitex-restore-"
+        for name in (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(prefix) {
+            guard let pid = pid_t(name.dropFirst(prefix.count)), pid > 0,
+                  pid != ProcessInfo.processInfo.processIdentifier,
+                  kill(pid, 0) == -1, errno == ESRCH
+            else { continue }
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     private func keptPDFBackup(_ url: URL) -> URL {

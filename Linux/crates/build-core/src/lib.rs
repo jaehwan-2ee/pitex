@@ -2309,6 +2309,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 return Err(error);
             }
         };
+        remove_abandoned_kept_pdf_backups(&output_url);
         let mut preexisting = match self
             .finish_kept_restore(&output_url)
             .and_then(|()| read_build_pdf(&output_url))
@@ -3137,6 +3138,55 @@ fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
         len,
         modified,
     })
+}
+
+/// A build that died with its process left its backup behind: remove the ones
+/// whose process is gone. A live process's backup is a build in progress.
+fn remove_abandoned_kept_pdf_backups(output: &Path) {
+    let Some(name) = output.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{name}.pitex-restore-");
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let owner = entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.strip_prefix(&prefix)?.parse::<u32>().ok());
+        if owner.is_some_and(|pid| pid != std::process::id() && process_is_gone(pid)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            // No process has this id; any other failure means one does.
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let mut code = STILL_ACTIVE;
+        let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE;
+        CloseHandle(process);
+        exited
+    }
 }
 
 fn kept_pdf_backup(path: &Path) -> PathBuf {

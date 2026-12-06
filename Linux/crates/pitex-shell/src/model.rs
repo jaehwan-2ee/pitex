@@ -1670,6 +1670,9 @@ pub struct WorkspaceModel {
     /// blanks the preview. `latest_built_pdf_name` mirrors
     /// `retained.artifact` and stays the fetch/display handle.
     pub retained_pdf: Option<RetainedPdf>,
+    /// The bytes of a just-built PDF over the orchestrator's in-memory cap,
+    /// read by the build worker for the run that publishes them.
+    built_pdf_over_cap: Arc<std::sync::Mutex<Option<(BuildID, Vec<u8>)>>>,
     pub latest_built_pdf_name: Option<String>,
     pub synctex_binding: Option<SyncTeXBinding>,
     /// Stamps issued `refreshBinding` calls — a build start or context
@@ -1856,6 +1859,7 @@ impl WorkspaceModel {
             }),
             low_power: std::rc::Rc::new(|| false),
             retained_pdf: None,
+            built_pdf_over_cap: Arc::default(),
             latest_built_pdf_name: None,
             synctex_binding: None,
             binding_refresh_seq: Cell::new(0),
@@ -5872,6 +5876,8 @@ impl WorkspaceModel {
         self.build_issues.clear();
 
         let orchestrator = self.build_orchestrator.clone();
+        let built_pdf_over_cap = self.built_pdf_over_cap.clone();
+        let built_pdf_url = self.project_url.as_ref().map(|root| root.join(&output_pdf));
         // The UI explicitly saved/uploaded sources before requesting a
         // remote final build. A build itself must not upload newer edits.
         let remote_build = self.remote.as_ref().map(|r| r.executor.clone());
@@ -5900,6 +5906,14 @@ impl WorkspaceModel {
                         });
                     }),
                 );
+                // The orchestrator keeps no bytes of a PDF over its cap: the
+                // one copy the preview shows is read here, off the UI thread.
+                if matches!(&outcome, Ok(o) if matches!(o.lifecycle, BuildLifecycle::Succeeded { .. })) {
+                    let bytes = built_pdf_url
+                        .filter(|url| file_len(url).is_some_and(|len| len > build_core::MAX_BUILD_PDF_BYTES))
+                        .and_then(|url| std::fs::read(url).ok());
+                    *built_pdf_over_cap.lock().unwrap() = bytes.map(|bytes| (build_id.clone(), bytes));
+                }
                 let _ = sink.send(WorkspaceMessage::BuildFinished {
                     build: build_id.clone(),
                     outcome: outcome.map_err(|e| e.to_string()),
@@ -5964,6 +5978,7 @@ impl WorkspaceModel {
         } else {
             // Retired or unrecognized scheduler token: release busy state
             // without publishing an artifact, error, or SyncTeX binding.
+            self.built_pdf_over_cap.lock().unwrap().take();
             if self.is_building() {
                 self.restore_retained_state();
             }
@@ -5997,9 +6012,11 @@ impl WorkspaceModel {
                 self.build_issues = outcome.issues.clone();
                 match outcome.lifecycle {
                     BuildLifecycle::Succeeded { .. } => {
+                        let over_cap = self.built_pdf_over_cap.lock().unwrap().take();
                         let pdf = self
                             .build_orchestrator
                             .successful_pdf()
+                            .or_else(|| over_cap.filter(|(build, _)| *build == run.build).map(|(_, bytes)| bytes))
                             .unwrap_or_default();
                         self.set_retained_pdf(
                             output_pdf.to_string(),
