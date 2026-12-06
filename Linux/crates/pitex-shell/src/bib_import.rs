@@ -8,23 +8,29 @@ use std::collections::BTreeSet;
 use gtk4::prelude::*;
 use language_core::BibliographyImport;
 
-/// Cites `keys` at `buffer`'s caret as one undoable edit: inside an open
-/// cite group the keys join its list, elsewhere a new cite command goes in.
+/// Cites `keys` at `buffer`'s caret (a selection's start, keeping the
+/// selection) as one undoable edit: inside an open cite group the keys join
+/// its list, elsewhere a new cite command goes in.
 pub fn insert_citation(buffer: &sourceview5::Buffer, keys: &[String], packages: &BTreeSet<String>) {
     let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-    let caret = buffer.iter_at_mark(&buffer.get_insert()).offset() as usize;
+    let caret = buffer
+        .selection_bounds()
+        .map_or_else(|| buffer.iter_at_mark(&buffer.get_insert()), |(start, _)| start)
+        .offset() as usize;
     let caret = gtk_editor_adapter::char_offset_to_utf16(&text, caret);
     let (range, insertion) = BibliographyImport::citation_insertion(&text, caret, keys, packages);
     crate::search::apply_utf16_edit(buffer, range, &insertion);
 }
 
 /// One GET through `curl`, following redirects (doi.org answers with one);
-/// HTTP errors fail. Blocking: call it off the GTK main loop.
+/// HTTP errors and bodies over `MAX_RESPONSE_BYTES` fail. Blocking: call it
+/// off the GTK main loop.
 pub fn fetch(url: &str, accept: Option<&str>, timeout_secs: u64, version: &str) -> Result<String, String> {
     let user_agent = format!("User-Agent: Pitex/{version}");
     let accept = accept.map(|accept| format!("Accept: {accept}"));
+    let max_size = BibliographyImport::MAX_RESPONSE_BYTES.to_string();
     // Better BibTeX listens on loopback; a configured HTTP proxy must not see it.
-    let mut arguments = vec!["-fsSL", "--noproxy", "127.0.0.1,localhost", "-H", &user_agent];
+    let mut arguments = vec!["-fsSL", "--globoff", "--max-filesize", &max_size, "--noproxy", "127.0.0.1,localhost", "-H", &user_agent];
     if let Some(accept) = &accept {
         arguments.extend(["-H", accept]);
     }
@@ -89,8 +95,14 @@ mod tests {
         assert_eq!(answers(Ok("ready"), Err("timed out")), ZoteroPick::Failed("timed out".into()));
     }
 
-    /// A loopback HTTP server answering each request with the next status.
+    /// A loopback HTTP server answering each request with the next status
+    /// and a 5-byte body.
     fn serve(statuses: &'static [&'static str]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        serve_declaring(statuses, 5)
+    }
+
+    /// `serve`, with `length` as the declared Content-Length.
+    fn serve_declaring(statuses: &'static [&'static str], length: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/better-bibtex/cayw?probe=true", listener.local_addr().unwrap().port());
         let server = std::thread::spawn(move || {
@@ -105,7 +117,8 @@ mod tests {
                         assert!(read > 0, "request ended early");
                         request.extend_from_slice(&chunk[..read]);
                     }
-                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready").unwrap();
+                    // The client may hang up after the headers (an oversized body).
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\nready");
                     String::from_utf8_lossy(&request).into_owned()
                 })
                 .collect()
@@ -123,6 +136,18 @@ mod tests {
         assert!(requests[0].contains("\r\nAccept: application/x-bibtex\r\n"), "{}", requests[0]);
         assert!(requests[0].contains("\r\nUser-Agent: Pitex/9.9.9\r\n"), "{}", requests[0]);
         assert!(!requests[1].contains("Accept: application/x-bibtex"));
+    }
+
+    #[test]
+    fn fetch_sends_brackets_and_braces_verbatim_and_refuses_oversized_bodies() {
+        let (url, server) = serve(&["200 OK"]);
+        assert_eq!(fetch(&format!("{url}&x={{a}}[b]"), None, 5, "9.9.9"), Ok("ready".into()));
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /better-bibtex/cayw?probe=true&x={a}[b] HTTP/1.1\r\n"), "{}", requests[0]);
+        let (url, server) = serve_declaring(&["200 OK"], BibliographyImport::MAX_RESPONSE_BYTES + 1);
+        let error = fetch(&url, None, 5, "9.9.9").unwrap_err();
+        assert!(error.contains("(63)"), "{error}");
+        server.join().unwrap();
     }
 
     /// GTK binds to the first thread that initialises it, so the cases run
@@ -144,5 +169,12 @@ mod tests {
             buffer.undo();
             assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), text);
         }
+        // A left-to-right drag leaves the caret at the selection's end; the
+        // citation goes in at its start and the selection stays.
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text("See ab.");
+        buffer.select_range(&buffer.iter_at_offset(6), &buffer.iter_at_offset(4));
+        insert_citation(&buffer, &["b".to_string()], &packages);
+        assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), "See \\citep{b}ab.");
     }
 }

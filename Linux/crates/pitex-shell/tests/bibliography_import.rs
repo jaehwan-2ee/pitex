@@ -38,6 +38,7 @@ fn project(tag: &str, preamble: &str, files: &[(&str, &str)]) -> (WorkspaceModel
     std::fs::write(&main, format!("\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n\\end{{document}}\n")).unwrap();
     let mut paths = vec![main.clone()];
     for (name, text) in files {
+        std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
         paths.push(dir.join(name));
     }
@@ -60,7 +61,7 @@ fn imports_go_to_the_first_linked_bib_on_disk() {
         &[("zotero.bib", "@book{z, title = {Z}}"), ("local.bib", ""), ("other.bib", "")],
     );
     let target = model.bibliography_import_target().unwrap();
-    assert_eq!(target, dir.0.join("local.bib"), "the first linked .bib by path that exists");
+    assert_eq!(target, (dir.0.join("local.bib"), true), "the first linked .bib by path that exists");
     assert_eq!(model.append_bibliography(&dir.0.join("zotero.bib"), &entries()), Ok(false));
     assert_eq!(
         std::fs::read_to_string(dir.0.join("zotero.bib")).unwrap(),
@@ -71,8 +72,8 @@ fn imports_go_to_the_first_linked_bib_on_disk() {
 #[test]
 fn without_a_linked_bib_references_bib_is_created_beside_the_root() {
     let (mut model, dir) = project("created", "", &[]);
-    let target = model.bibliography_import_target().unwrap();
-    assert_eq!(target, dir.0.join("references.bib"));
+    let (target, declared) = model.bibliography_import_target().unwrap();
+    assert_eq!((&target, declared), (&dir.0.join("references.bib"), false));
     assert_eq!(model.append_bibliography(&target, &entries()), Ok(true));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "@misc{new,\n  title = {New}\n}\n");
     assert!(model.project_files.contains(&target), "the new .bib joins the project");
@@ -90,9 +91,53 @@ fn an_open_bib_with_unsaved_edits_takes_the_entries_in_its_session() {
     session.apply(DocumentMutation::ReplaceText("@book{draft, title = {D}}\n".into()), revision).unwrap();
     activate(&mut model, &main);
 
-    assert_eq!(model.bibliography_import_target(), Some(bib.clone()));
+    assert_eq!(model.bibliography_import_target(), Some((bib.clone(), true)));
     assert_eq!(model.background_text(&bib), "@book{draft, title = {D}}\n");
     assert_eq!(model.append_bibliography(&bib, &entries()), Ok(false));
     assert_eq!(session.snapshot().text, "@book{draft, title = {D}}\n\n@misc{new,\n  title = {New}\n}\n");
     assert_eq!(std::fs::read_to_string(&bib).unwrap(), "@book{a, title = {A}}\n", "the unsaved file was written");
+}
+
+#[test]
+fn linked_bibs_are_ordered_by_path_string() {
+    let (mut model, dir) = project(
+        "order",
+        "\\addbibresource{a/x.bib}\n\\addbibresource{a.bib}",
+        &[("a/x.bib", ""), ("a.bib", "")],
+    );
+    assert_eq!(model.bibliography_import_target(), Some((dir.0.join("a.bib"), true)));
+}
+
+#[test]
+fn a_declared_bib_that_does_not_exist_yet_is_created_where_the_build_looks() {
+    let (mut model, dir) = project("declared", "\\bibliography{refs,more}", &[]);
+    let (target, declared) = model.bibliography_import_target().unwrap();
+    assert_eq!((&target, declared), (&dir.0.join("refs.bib"), true));
+    assert_eq!(model.append_bibliography(&target, &entries()), Ok(true));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "@misc{new,\n  title = {New}\n}\n");
+
+    let (mut model, dir) = project("declared-input", "\\input{preamble}", &[("preamble.tex", "\\addbibresource{zotero.bib}\n")]);
+    assert_eq!(model.bibliography_import_target(), Some((dir.0.join("zotero.bib"), true)));
+}
+
+/// The link resolves to `lib/library.bib`; its open tab with unsaved edits
+/// must take the entries, not the file on disk.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_bib_open_with_unsaved_edits_takes_the_entries_in_its_session() {
+    let (mut model, dir) = project("symlink", "\\bibliography{refs}", &[("lib/library.bib", "@book{a, title = {A}}\n")]);
+    let link = dir.0.join("refs.bib");
+    std::os::unix::fs::symlink("lib/library.bib", &link).unwrap();
+    model.project_files.push(link.clone());
+    let main = dir.0.join("main.tex");
+    activate(&mut model, &link);
+    let session = model.registered_sessions.iter().find(|s| s.path().raw_value() != "main.tex").unwrap().clone();
+    let revision = session.snapshot().revision;
+    session.apply(DocumentMutation::ReplaceText("@book{draft, title = {D}}\n".into()), revision).unwrap();
+    activate(&mut model, &main);
+
+    let (target, _) = model.bibliography_import_target().unwrap();
+    assert_eq!(model.append_bibliography(&target, &entries()), Ok(false));
+    assert_eq!(session.snapshot().text, "@book{draft, title = {D}}\n\n@misc{new,\n  title = {New}\n}\n");
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "@book{a, title = {A}}\n", "the unsaved file was written");
 }

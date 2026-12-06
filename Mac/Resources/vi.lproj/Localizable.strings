@@ -765,6 +765,7 @@
 "bibimport.failed" = "Không lấy được tài liệu: %@";
 "bibimport.added" = "Đã thêm %1$@ vào %2$@.";
 "bibimport.created_bib" = "Đã tạo %@. Hãy thêm \\addbibresource{%@} (biblatex) hoặc \\bibliography{…} vào phần mở đầu.";
+"bibimport.created_declared_bib" = "Đã tạo %@.";
 "bibimport.zotero_not_running" = "Zotero với tiện ích Better BibTeX chưa chạy. Hãy mở Zotero rồi thử lại.";
 "bibimport.zotero_added" = "Đã trích dẫn %1$@ tài liệu từ Zotero; mục mới đã được thêm vào %2$@.";
 "bibimport.no_tex" = "Hãy mở một tài liệu .tex để chèn trích dẫn.";

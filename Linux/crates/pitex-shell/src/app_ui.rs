@@ -389,6 +389,8 @@ pub struct AppState {
     /// `CFBundleShortVersionString` equivalent — compared against release
     /// tags by the updater.
     pub app_version: String,
+    /// A Better BibTeX pick waits up to 600 s for the user; one at a time.
+    zotero_pick_pending: bool,
     pub active_session: Option<DocumentSession>,
     /// Last `structure_revision`/`files_revision` rendered by
     /// `refresh_sidebar` — the list/tree rebuilds are skipped while they
@@ -582,6 +584,7 @@ impl AppState {
             assistant_was_visible: Cell::new(false),
             env: PlatformEnvironment::make(crate::identity::current().app_id),
             app_version,
+            zotero_pick_pending: false,
             active_session: None,
             rendered_structure_revision: Cell::new(0),
             rendered_pdf_key: Cell::new(0),
@@ -2493,7 +2496,7 @@ impl AppState {
             return;
         }
         let Some(target) = self.model.bibliography_import_target() else { return };
-        let bib = self.import_target_text(&target);
+        let bib = self.import_target_text(&target.0);
         if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
             self.cite_imported(&[key], None, None);
             return;
@@ -2510,7 +2513,13 @@ impl AppState {
         });
     }
 
-    fn finish_reference_import(&mut self, id: &ReferenceIdentifier, target: &Path, response: Result<String, String>) {
+    /// `target` is the .bib and whether the document declares it.
+    fn finish_reference_import(
+        &mut self,
+        id: &ReferenceIdentifier,
+        (target, declared): &(PathBuf, bool),
+        response: Result<String, String>,
+    ) {
         let lang = self.language;
         let imported = response.and_then(|body| {
             let existing = self.import_existing_keys(target);
@@ -2521,7 +2530,7 @@ impl AppState {
         match imported {
             Ok((key, created)) => {
                 let note = trn(lang, "bibimport.added", &[&key, &file_name(target)]);
-                self.cite_imported(&[key], Some(note), created.then_some(target));
+                self.cite_imported(&[key], Some(note), created.then_some((target.as_path(), *declared)));
             }
             Err(reason) => self.set_bibliography_note(Some(&tr1(lang, "bibimport.failed", &reason))),
         }
@@ -2531,9 +2540,10 @@ impl AppState {
     /// loop. Picked entries the project lacks are appended to its .bib,
     /// then every pick is cited.
     pub fn zotero_cite_action(&mut self) {
-        if !self.begin_reference_import() {
+        if !self.begin_reference_import() || self.zotero_pick_pending {
             return;
         }
+        self.zotero_pick_pending = true;
         self.set_bibliography_note(None);
         let version = self.app_version.clone();
         std::thread::spawn(move || {
@@ -2543,6 +2553,7 @@ impl AppState {
     }
 
     fn finish_zotero_pick(&mut self, pick: ZoteroPick) {
+        self.zotero_pick_pending = false;
         let lang = self.language;
         let picked = match pick {
             ZoteroPick::NotRunning => {
@@ -2554,7 +2565,7 @@ impl AppState {
         if let Some(window) = UI.with(|ui| ui.window.borrow().clone()) {
             window.present();
         }
-        let Some(target) = self.model.bibliography_import_target() else { return };
+        let Some((target, declared)) = self.model.bibliography_import_target() else { return };
         let (keys, new_entries) = BibliographyImport::zotero_entries(&picked, &self.import_existing_keys(&target));
         // An empty pick is Zotero's cancel.
         if keys.is_empty() {
@@ -2564,7 +2575,7 @@ impl AppState {
         match created {
             Ok(created) => {
                 let note = trn(lang, "bibimport.zotero_added", &[&keys.len().to_string(), &file_name(&target)]);
-                self.cite_imported(&keys, Some(note), created.then_some(target.as_path()));
+                self.cite_imported(&keys, Some(note), created.then_some((target.as_path(), declared)));
             }
             Err(reason) => self.set_bibliography_note(Some(&tr1(lang, "bibimport.failed", &reason))),
         }
@@ -2605,14 +2616,17 @@ impl AppState {
         Ok(created)
     }
 
-    /// Cites `keys` and shows `note`, with the preamble hint for a .bib the
-    /// import just `created`.
-    fn cite_imported(&mut self, keys: &[String], note: Option<String>, created: Option<&Path>) {
+    /// Cites `keys` and shows `note`, naming a .bib the import just
+    /// `created`, with the preamble hint unless the document declares it.
+    fn cite_imported(&mut self, keys: &[String], note: Option<String>, created: Option<(&Path, bool)>) {
         let lang = self.language;
         let mut parts: Vec<String> = note.into_iter().collect();
-        if let Some(created) = created {
+        if let Some((created, declared)) = created {
             let name = file_name(created);
-            parts.push(trn(lang, "bibimport.created_bib", &[&name, &name]));
+            parts.push(match declared {
+                true => tr1(lang, "bibimport.created_declared_bib", &name),
+                false => trn(lang, "bibimport.created_bib", &[&name, &name]),
+            });
         }
         // The user may have switched documents while Zotero was picking.
         if !self.insert_citation_action(keys) {
@@ -11395,7 +11409,7 @@ mod bibliography_insert_tests {
 
 #[cfg(test)]
 mod reference_import_tests {
-    use super::symbol_insert_tests::workspace;
+    use super::symbol_insert_tests::{drive_until, workspace};
     use super::*;
 
     /// doi.org (DataCite) for 10.48550/arXiv.1706.03762, verbatim.
@@ -11466,7 +11480,9 @@ mod reference_import_tests {
         a_fetched_reference_is_re_keyed_appended_and_cited();
         a_doi_already_in_the_bib_is_cited_without_a_request();
         without_a_linked_bib_references_bib_is_created_and_named();
+        a_declared_bib_is_created_without_the_preamble_hint();
         failures_and_a_missing_tex_document_are_reported();
+        a_second_zotero_command_waits_for_the_pending_pick();
     }
 
     fn a_zotero_pick_appends_new_entries_and_cites_every_key() {
@@ -11487,7 +11503,7 @@ mod reference_import_tests {
         let project = Project::new("fetched", "\\bibliography{refs}", Some("@book{knuth1984, title = {TAOCP}}"));
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
         let target = project.state.borrow_mut().model.bibliography_import_target().unwrap();
-        assert_eq!(target, project.dir.join("refs.bib"));
+        assert_eq!(target, (project.dir.join("refs.bib"), true));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
         assert!(project.file("refs.bib").starts_with("@book{knuth1984, title = {TAOCP}}\n\n@misc{vaswani2017attention,\n"));
@@ -11507,7 +11523,7 @@ mod reference_import_tests {
         let project = Project::new("created", "\\documentclass{article}", None);
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
         let target = project.state.borrow_mut().model.bibliography_import_target().unwrap();
-        assert_eq!(target, project.dir.join("references.bib"));
+        assert_eq!(target, (project.dir.join("references.bib"), false));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("references.bib").starts_with("@misc{vaswani2017attention,\n"));
         let lang = project.lang();
@@ -11521,19 +11537,51 @@ mod reference_import_tests {
         );
     }
 
+    fn a_declared_bib_is_created_without_the_preamble_hint() {
+        let project = Project::new("declared", "\\addbibresource{refs.bib}", None);
+        let id = ReferenceIdentifier::Arxiv("1706.03762".into());
+        let target = project.state.borrow_mut().model.bibliography_import_target().unwrap();
+        assert_eq!(target, (project.dir.join("refs.bib"), true));
+        project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
+        assert!(project.file("refs.bib").starts_with("@misc{vaswani2017attention,\n"));
+        let lang = project.lang();
+        assert_eq!(
+            note(),
+            format!(
+                "{} {}",
+                trn(lang, "bibimport.added", &["vaswani2017attention", "refs.bib"]),
+                tr1(lang, "bibimport.created_declared_bib", "refs.bib")
+            )
+        );
+    }
+
+    /// Better BibTeX is not running here, so each pick reports back at once.
+    fn a_second_zotero_command_waits_for_the_pending_pick() {
+        let project = Project::new("pending", "\\addbibresource{refs.bib}", Some(""));
+        let not_running = tr(project.lang(), "bibimport.zotero_not_running");
+        project.state.borrow_mut().zotero_cite_action();
+        project.state.borrow().set_bibliography_note(Some("picking"));
+        project.state.borrow_mut().zotero_cite_action();
+        assert_eq!(note(), "picking", "a second pick never starts while one waits");
+        drive_until("the pick reported back", || note() == not_running);
+        project.state.borrow_mut().zotero_cite_action();
+        assert_eq!(note(), "", "the next pick starts once the last one is done");
+        drive_until("the next pick reported back", || note() == not_running);
+    }
+
     fn failures_and_a_missing_tex_document_are_reported() {
         let project = Project::new("failures", "\\addbibresource{refs.bib}", Some(""));
         let lang = project.lang();
         project.state.borrow_mut().finish_zotero_pick(ZoteroPick::NotRunning);
         assert_eq!(note(), tr(lang, "bibimport.zotero_not_running"));
         let id = ReferenceIdentifier::Doi("10.1145/3292500.3330701".into());
-        let target = project.dir.join("refs.bib");
+        let target = (project.dir.join("refs.bib"), true);
         project.state.borrow_mut().finish_reference_import(&id, &target, Err("curl: (6) Could not resolve host".into()));
         assert_eq!(note(), tr1(lang, "bibimport.failed", "curl: (6) Could not resolve host"));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok("<html>DOI Not Found</html>".into()));
         assert_eq!(note(), tr1(lang, "bibimport.failed", "the response holds no reference"));
         assert_eq!((project.file("refs.bib"), project.editor_tail()), (String::new(), "See .".to_string()));
-        project.state.borrow_mut().model.active_document_url = Some(target);
+        project.state.borrow_mut().model.active_document_url = Some(target.0);
         project.state.borrow_mut().zotero_cite_action();
         assert_eq!(note(), tr(lang, "bibimport.no_tex"));
     }

@@ -765,6 +765,7 @@
 "bibimport.failed" = "Could not get the reference: %@";
 "bibimport.added" = "Added %1$@ to %2$@.";
 "bibimport.created_bib" = "Created %@. Add \\addbibresource{%@} (biblatex) or \\bibliography{…} to the preamble.";
+"bibimport.created_declared_bib" = "Created %@.";
 "bibimport.zotero_not_running" = "Zotero with the Better BibTeX add-on is not running. Start Zotero and try again.";
 "bibimport.zotero_added" = "Cited %1$@ references from Zotero; new entries were added to %2$@.";
 "bibimport.no_tex" = "Open a .tex document to insert the citation.";

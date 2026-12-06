@@ -1388,6 +1388,28 @@ impl TeXProjectResolver {
             && main.map(|m| m.parent() == p.parent()).unwrap_or(true)).cloned().collect()
     }
 
+    /// The first `\bibliography`/`\addbibresource` file `main` or its
+    /// includes name, where the build looks for it first (`.bib` added when
+    /// it has no extension), whether or not it exists yet.
+    fn first_declared_bibliography(&mut self, main: &Path) -> Option<PathBuf> {
+        let main = Self::canonical(main);
+        let base = main.parent()?.to_path_buf();
+        let mut seen = HashSet::new();
+        let mut pending = vec![main];
+        while let Some(file) = pending.pop() {
+            if !seen.insert(file.clone()) || !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+                continue;
+            }
+            let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
+            if let Some((name, _)) = scan.extra_links.iter().find(|(_, ext)| *ext == "bib") {
+                let path = if Path::new(name).extension().is_none() { format!("{name}.bib") } else { name.clone() };
+                return Some(base.join(path));
+            }
+            pending.extend(self.direct_links(&file, &base, None).into_iter().rev());
+        }
+        None
+    }
+
     fn dependencies(&mut self, main: &Path) -> HashSet<PathBuf> {
         let base = main.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut visited = HashSet::new();
@@ -3787,18 +3809,19 @@ impl WorkspaceModel {
         Ok(done)
     }
 
-    /// Where imported references go: the first .bib (by path) the build
-    /// root links, else `references.bib` beside the root — the same target
-    /// as macOS.
-    pub fn bibliography_import_target(&mut self) -> Option<PathBuf> {
+    /// Where imported references go and whether the build root declares
+    /// that file (`BibliographyImport::import_target`): an existing linked
+    /// .bib, else the first declared one, else `references.bib` beside it.
+    pub fn bibliography_import_target(&mut self) -> Option<(PathBuf, bool)> {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize)?;
-        let linked = self
+        let linked: Vec<_> = self
             .project_resolver
             .dependencies(&main)
             .into_iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")))
-            .min();
-        Some(linked.unwrap_or_else(|| main.with_file_name("references.bib")))
+            .collect();
+        let declared = self.project_resolver.first_declared_bibliography(&main);
+        Some(BibliographyImport::import_target(&main, &linked, declared))
     }
 
     /// A file the editor is not showing, as the app holds it: its open
