@@ -95,6 +95,43 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(token("\\cite{" + String(repeating: "a,", count: 400) + "zz|}")?.key, "zz")
     }
 
+    func testALoneCarriageReturnBreaksLinesInTheScanWindow() {
+        XCTAssertNil(token("\\cite{a,\r\rb|}"))
+        XCTAssertNil(token("\\cite{a,\r \rb|}"))
+        XCTAssertNil(token("\\cite{a|,\r\rb}"))
+        XCTAssertNil(token("\\cite{a,\r\n\r\nb|}"))
+        XCTAssertEqual(token("\\cite{a,\rb|}")?.key, "b")
+        XCTAssertEqual(token("\\cite{a,\r\nb|}")?.key, "b")
+    }
+
+    func testHyperrefNamesItsLabelInTheOptionalArgumentAndCrefrangeInBothArguments() {
+        let hyperref = token("see \\hyperref[sec:i|ntro]{the intro}")
+        XCTAssertEqual(hyperref?.kind, .reference)
+        XCTAssertEqual(hyperref?.key, "sec:intro")
+        XCTAssertEqual(hyperref?.command, "hyperref")
+        XCTAssertEqual(hyperref?.range, range(14, 9))
+        XCTAssertEqual(token("\\hyper|ref[a]{text}")?.key, "a")
+        XCTAssertEqual(token("\\hyperref|[a]{text}")?.key, "a")
+        XCTAssertNil(token("\\hyperref[a]{te|xt}"))
+        XCTAssertEqual(token("\\hyperref[a]{see \\ref{b|}}")?.key, "b")
+        XCTAssertNil(token("\\hyperref{http://x.org|}{c}{n}{text}"))
+        XCTAssertEqual(token("\\crefrange{a}{b|}")?.key, "b")
+        XCTAssertEqual(token("\\crefrange{a}{b|}")?.range, range(14, 1))
+        XCTAssertEqual(token("\\Crefrange{a|}{b}")?.key, "a")
+        XCTAssertEqual(token("\\cref|range{a}{b}")?.key, "a")
+        XCTAssertEqual(token("\\crefrange{a}{b|}")?.kind, .reference)
+    }
+
+    func testParserRecordsHyperrefAndCrefrangeKeysAsReferences() throws {
+        let source = "\\crefrange{a}{b} \\hyperref[c]{text \\ref{d}}"
+        let snapshot = try LanguageFileSnapshot(sourceID: "a.tex", revision: 0, source: source, includeTokens: false)
+        let references = snapshot.references.filter { $0.kind == .reference }
+        XCTAssertEqual(references.map(\.key), ["a", "b", "c", "d"])
+        guard references.count == 4 else { return }
+        XCTAssertEqual(describe(ReferenceToken.keySpans(source: source, commandRange: references[0].range)), ["a@11+1", "b@14+1"])
+        XCTAssertEqual(describe(ReferenceToken.keySpans(source: source, commandRange: references[2].range)), ["c@27+1"])
+    }
+
     func testOffsetsAndSpansAreUTF8() {
         let found = token("\\section{소개}\\ref{sec:소개|}")
         XCTAssertEqual(found?.key, "sec:소개")
@@ -170,6 +207,26 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertNil(try definition("\\includegraphics{f", in: chapter, from: "chapters/a.tex"))
     }
 
+    func testDefinitionsOfHyperrefAndCrefrangeKeys() throws {
+        let index = try definitionIndex()
+        let source = "\\hyperref[sec:a]{A} \\crefrange{nope}{sec:a}"
+        let label = SourceLocation(sourceID: "chapters/a.tex", range: range(11, 13))
+        XCTAssertEqual(index.definition(of: try token(in: source, after: "\\hyperref[se"), from: "main.tex", root: "main.tex"), label)
+        XCTAssertEqual(index.definition(of: try token(in: source, after: "{nope}{se"), from: "main.tex", root: "main.tex"), label)
+    }
+
+    /// TeX and the build add `.tex` only to a name without an extension.
+    func testIncludeTargetsThatHaveAnExtensionKeepIt() throws {
+        let index = try definitionIndex()
+        let source = "\\input{figs/plot.tikz} \\include{body.ltx} \\input{chap}"
+        func definition(_ needle: String) throws -> String? {
+            index.definition(of: try token(in: source, after: needle), from: "main.tex", root: "main.tex")?.sourceID
+        }
+        XCTAssertEqual(try definition("\\input{fi"), "figs/plot.tikz")
+        XCTAssertEqual(try definition("\\include{bo"), "body.ltx")
+        XCTAssertEqual(try definition("\\input{ch"), "chap.tex")
+    }
+
     func testLabelContextIsTheDefiningLineWithoutTheLabel() throws {
         let long = String(repeating: "abcdefghij", count: 10)
         let source = """
@@ -227,6 +284,22 @@ final class ReferenceNavigationTests: XCTestCase {
         let untouched = ProjectLanguageIndex.renameLabel(in: source, from: "zzz", to: "y")
         XCTAssertEqual(untouched.count, 0)
         XCTAssertEqual(untouched.text, source)
+    }
+
+    func testRenameLabelCoversHyperrefAndBothCrefrangeArguments() {
+        let source = "\\label{a}\n\\hyperref[a]{see \\ref{a}} \\crefrange{a}{b} \\Crefrange{b}{ a }\n"
+            + "\\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}"
+        let renamed = ProjectLanguageIndex.renameLabel(in: source, from: "a", to: "z")
+        XCTAssertEqual(renamed.text, "\\label{z}\n\\hyperref[z]{see \\ref{z}} \\crefrange{z}{b} \\Crefrange{b}{ z }\n"
+            + "\\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}")
+        XCTAssertEqual(renamed.count, 5)
+    }
+
+    /// One span per key, so an editor can replace each key on its own.
+    func testLabelKeyRangesAreTheKeysARenameReplaces() {
+        let source = "\\label{a} \\ref{b, a} \\cite{a} \\hyperref[a]{x}"
+        XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "a"), [range(7, 1), range(18, 1), range(40, 1)])
+        XCTAssertEqual(ProjectLanguageIndex.labelKeyRanges(in: source, key: "zzz"), [])
     }
 
     func testValidLabelNames() {

@@ -115,6 +115,45 @@ fn scan_window_stops_at_blank_lines_and_after_1024_bytes() {
 }
 
 #[test]
+fn a_lone_carriage_return_breaks_lines_in_the_scan_window() {
+    assert_eq!(key("\\cite{a,\r\rb|}"), None);
+    assert_eq!(key("\\cite{a,\r \rb|}"), None);
+    assert_eq!(key("\\cite{a|,\r\rb}"), None);
+    assert_eq!(key("\\cite{a,\r\n\r\nb|}"), None);
+    assert_eq!(key("\\cite{a,\rb|}").as_deref(), Some("b"));
+    assert_eq!(key("\\cite{a,\r\nb|}").as_deref(), Some("b"));
+}
+
+#[test]
+fn hyperref_names_its_label_in_the_optional_argument_and_crefrange_in_both_arguments() {
+    let hyperref = token("see \\hyperref[sec:i|ntro]{the intro}");
+    assert_eq!(hyperref.as_ref().map(|t| t.kind), Some(ReferenceTokenKind::Reference));
+    assert_eq!(hyperref.as_ref().map(|t| t.key.as_str()), Some("sec:intro"));
+    assert_eq!(hyperref.as_ref().map(|t| t.command.as_str()), Some("hyperref"));
+    assert_eq!(hyperref.map(|t| t.range), Some(range(14, 9)));
+    assert_eq!(key("\\hyper|ref[a]{text}").as_deref(), Some("a"));
+    assert_eq!(key("\\hyperref|[a]{text}").as_deref(), Some("a"));
+    assert_eq!(key("\\hyperref[a]{te|xt}"), None);
+    assert_eq!(key("\\hyperref[a]{see \\ref{b|}}").as_deref(), Some("b"));
+    assert_eq!(key("\\hyperref{http://x.org|}{c}{n}{text}"), None);
+    assert_eq!(key("\\crefrange{a}{b|}").as_deref(), Some("b"));
+    assert_eq!(token("\\crefrange{a}{b|}").map(|t| t.range), Some(range(14, 1)));
+    assert_eq!(key("\\Crefrange{a|}{b}").as_deref(), Some("a"));
+    assert_eq!(key("\\cref|range{a}{b}").as_deref(), Some("a"));
+    assert_eq!(token("\\crefrange{a}{b|}").map(|t| t.kind), Some(ReferenceTokenKind::Reference));
+}
+
+#[test]
+fn parser_records_hyperref_and_crefrange_keys_as_references() {
+    let source = "\\crefrange{a}{b} \\hyperref[c]{text \\ref{d}}";
+    let snapshot = LanguageFileSnapshot::parse_structure("a.tex", 0, source, TeXDialect::Latex).unwrap();
+    let references: Vec<_> = snapshot.references.iter().filter(|r| r.kind == ReferenceKind::Reference).collect();
+    assert_eq!(references.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+    assert_eq!(describe(&ReferenceToken::key_spans(source, references[0].range)), ["a@11+1", "b@14+1"]);
+    assert_eq!(describe(&ReferenceToken::key_spans(source, references[2].range)), ["c@27+1"]);
+}
+
+#[test]
 fn offsets_and_spans_are_utf8() {
     let found = token("\\section{소개}\\ref{sec:소개|}").unwrap();
     assert_eq!(found.key, "sec:소개");
@@ -191,6 +230,26 @@ fn definitions_of_references_citations_includes_and_bibliographies() {
 }
 
 #[test]
+fn definitions_of_hyperref_and_crefrange_keys() {
+    let index = definition_index();
+    let source = "\\hyperref[sec:a]{A} \\crefrange{nope}{sec:a}";
+    let label = Some(location("chapters/a.tex", range(11, 13)));
+    assert_eq!(index.definition(&token_after(source, "\\hyperref[se"), "main.tex", "main.tex"), label);
+    assert_eq!(index.definition(&token_after(source, "{nope}{se"), "main.tex", "main.tex"), label);
+}
+
+/// TeX and the build add `.tex` only to a name without an extension.
+#[test]
+fn include_targets_that_have_an_extension_keep_it() {
+    let index = definition_index();
+    let source = "\\input{figs/plot.tikz} \\include{body.ltx} \\input{chap}";
+    let definition = |needle: &str| index.definition(&token_after(source, needle), "main.tex", "main.tex").map(|l| l.source_id);
+    assert_eq!(definition("\\input{fi").as_deref(), Some("figs/plot.tikz"));
+    assert_eq!(definition("\\include{bo").as_deref(), Some("body.ltx"));
+    assert_eq!(definition("\\input{ch").as_deref(), Some("chap.tex"));
+}
+
+#[test]
 fn label_context_is_the_defining_line_without_the_label() {
     let long = "abcdefghij".repeat(10);
     let source = format!(
@@ -239,6 +298,30 @@ fn rename_label_rewrites_definitions_and_references_only() {
          \\pageref{ sec:new }"
     );
     assert_eq!(ProjectLanguageIndex::rename_label(source, "zzz", "y"), (source.to_string(), 0));
+}
+
+#[test]
+fn rename_label_covers_hyperref_and_both_crefrange_arguments() {
+    let source = "\\label{a}\n\\hyperref[a]{see \\ref{a}} \\crefrange{a}{b} \\Crefrange{b}{ a }\n\
+                  \\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}";
+    let renamed = ProjectLanguageIndex::rename_label(source, "a", "z");
+    assert_eq!(
+        renamed,
+        (
+            "\\label{z}\n\\hyperref[z]{see \\ref{z}} \\crefrange{z}{b} \\Crefrange{b}{ z }\n\
+             \\hyperref{http://a}{a}{a}{a} \\newcommand{\\x}{\\ref{a}}"
+                .to_string(),
+            5
+        )
+    );
+}
+
+/// One span per key, so an editor can replace each key on its own.
+#[test]
+fn label_key_ranges_are_the_keys_a_rename_replaces() {
+    let source = "\\label{a} \\ref{b, a} \\cite{a} \\hyperref[a]{x}";
+    assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "a"), [range(7, 1), range(18, 1), range(40, 1)]);
+    assert_eq!(ProjectLanguageIndex::label_key_ranges(source, "zzz"), []);
 }
 
 #[test]

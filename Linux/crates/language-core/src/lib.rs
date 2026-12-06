@@ -1212,7 +1212,9 @@ impl ProjectLanguageIndex {
 
     fn join_with_extension(target: &str, source_id: &str, extension: &str) -> String {
         let mut resolved_target = target.to_string();
-        if !resolved_target.ends_with(&format!(".{extension}")) {
+        // Like TeX and the build, only a file name without an extension gets one.
+        let name = target.split('/').filter(|part| !part.is_empty()).next_back().unwrap_or("");
+        if !name.chars().skip(1).any(|c| c == '.') {
             resolved_target.push('.');
             resolved_target.push_str(extension);
         }
@@ -1383,6 +1385,27 @@ mod language_parser {
                 index = skip_definition(index, bytes);
                 continue;
             }
+            if command == "hyperref" {
+                // `\hyperref[label]{text}` names its label in the optional
+                // argument; the text is document content and is scanned on.
+                let mut open = index;
+                while open < bytes.len() && is_whitespace(bytes[open]) {
+                    open += 1;
+                }
+                let end = skip_optional_arguments(index, bytes);
+                if end == index {
+                    continue;
+                }
+                let key = trimmed(&group_text(bytes, open + 1, end - 1)).to_string();
+                if !key.is_empty() && !key.contains('#') && !key.contains('\\') {
+                    let range = SourceRange::new(command_start as i64, (end - command_start) as i64)?;
+                    result.references.push(ReferenceRecord::new(ReferenceKind::Reference, key, range)?);
+                    result.minimap.push(MinimapRange { kind: MinimapRangeKind::Use, range });
+                }
+                index = end;
+                continue;
+            }
+            let range_command = matches!(command, "crefrange" | "Crefrange");
             let sectioning = match command {
                 "part" => Some((OutlineKind::Part, 0)),
                 "chapter" => Some((OutlineKind::Chapter, 1)),
@@ -1401,7 +1424,7 @@ mod language_parser {
             {
                 (false, false)
             } else {
-                let reference_command = CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
+                let reference_command = range_command || CompletionContextDetector::REFERENCE_COMMANDS.contains(&command);
                 let citation_command = !reference_command && CompletionContextDetector::CITATION_COMMANDS.contains(&command);
                 if !reference_command && !citation_command {
                     continue;
@@ -1421,10 +1444,14 @@ mod language_parser {
                 });
                 continue;
             };
-            let command_range =
-                SourceRange::new(command_start as i64, (group.2 - command_start) as i64)?;
-            let value = trimmed(&group_text(bytes, group.0, group.1)).to_string();
+            let mut value = trimmed(&group_text(bytes, group.0, group.1)).to_string();
             index = group.2;
+            // `\crefrange{a}{b}`: both labels are references.
+            if let Some(second) = range_command.then(|| group_after(index, bytes)).flatten() {
+                value = format!("{value},{}", group_text(bytes, second.0, second.1));
+                index = second.2;
+            }
+            let command_range = SourceRange::new(command_start as i64, (index - command_start) as i64)?;
             if value.is_empty() {
                 result.diagnostics.push(LanguageDiagnostic::MalformedGroup {
                     source_id: source_id.to_string(),

@@ -7,6 +7,8 @@ public enum ReferenceTokenKind: String, Hashable, Codable, Sendable {
     init?(command: String) {
         switch command {
         case "label": self = .label
+        // hyperref's label is its optional argument; cleveref's ranges take two labels.
+        case "hyperref", "crefrange", "Crefrange": self = .reference
         case "input", "include", "subfile": self = .include
         case "bibliography", "addbibresource": self = .bibliography
         case "includegraphics": self = .graphic
@@ -49,9 +51,9 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
             guard bytes[start] == 92, !isEscaped(bytes, start),
                   let command = Command(bytes, at: start, limit: window.upperBound) else { continue }
             if offset <= command.nameEnd { return command.token(command.spans.first) }
-            if offset >= command.open, offset <= command.close + 1 {
+            for (open, close) in command.groups where offset >= open && offset <= close + 1 {
                 // A caret on either brace reads as touching the key beside it.
-                let caret = min(max(offset, command.open + 1), command.close)
+                let caret = min(max(offset, open + 1), close)
                 return command.token(command.spans.first { $0.start <= caret && caret <= $0.end })
             }
         }
@@ -118,14 +120,14 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
 
     /// `\name*[…]{…}` of a navigable command, parsed like the outline
     /// parser does: `*` right after the name, then `[…]` and `{` after
-    /// optional whitespace.
+    /// optional whitespace. `\hyperref[key]` keeps its key in the `[…]`;
+    /// `\crefrange{a}{b}` has two key groups.
     private struct Command {
         let kind: ReferenceTokenKind
         let name: String
         let nameEnd: Int
-        /// Indices of the argument's `{` and matching `}`.
-        let open: Int
-        let close: Int
+        /// Indices of each key group's opening and closing bracket.
+        let groups: [(open: Int, close: Int)]
         /// Whitespace-trimmed keys, empty ones dropped.
         let spans: [(key: String, start: Int, end: Int)]
 
@@ -137,10 +139,12 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
             guard let kind = ReferenceTokenKind(command: name) else { return nil }
             nameEnd = index
             if index < limit, bytes[index] == 42 { index += 1 }
+            var groups: [(open: Int, close: Int)] = []
             while true {
                 var cursor = index
                 while cursor < limit, ReferenceToken.isWhitespace(bytes[cursor]) { cursor += 1 }
                 guard cursor < limit, bytes[cursor] == 91 else { break }
+                let open = cursor
                 var depth = 0
                 while cursor < limit {
                     if bytes[cursor] == 92 { cursor += 2; continue }
@@ -152,28 +156,34 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
                     cursor += 1
                 }
                 guard cursor < limit else { return nil }
+                if name == "hyperref", groups.isEmpty { groups.append((open, cursor)) }
                 index = cursor + 1
             }
-            while index < limit, ReferenceToken.isWhitespace(bytes[index]) { index += 1 }
-            guard index < limit, bytes[index] == 123 else { return nil }
-            open = index
-            var depth = 0
-            var close: Int?
-            while index < limit {
-                if bytes[index] == 92 { index += 2; continue }
-                if bytes[index] == 37 {
-                    while index < limit, !ReferenceToken.isNewline(bytes[index]) { index += 1 }
-                    continue
+            if name == "hyperref", groups.isEmpty { return nil }
+            for _ in 0..<(name == "hyperref" ? 0 : name == "crefrange" || name == "Crefrange" ? 2 : 1) {
+                while index < limit, ReferenceToken.isWhitespace(bytes[index]) { index += 1 }
+                guard index < limit, bytes[index] == 123 else { return nil }
+                let open = index
+                var depth = 0
+                var close: Int?
+                while index < limit {
+                    if bytes[index] == 92 { index += 2; continue }
+                    if bytes[index] == 37 {
+                        while index < limit, !ReferenceToken.isNewline(bytes[index]) { index += 1 }
+                        continue
+                    }
+                    if bytes[index] == 123 { depth += 1 }
+                    if bytes[index] == 125 {
+                        depth -= 1
+                        if depth == 0 { close = index; break }
+                    }
+                    index += 1
                 }
-                if bytes[index] == 123 { depth += 1 }
-                if bytes[index] == 125 {
-                    depth -= 1
-                    if depth == 0 { close = index; break }
-                }
-                index += 1
+                guard let close else { return nil }
+                groups.append((open, close))
+                index = close + 1
             }
-            guard let close else { return nil }
-            self.close = close
+            self.groups = groups
             // Comments count as whitespace, like the parser's keys.
             var found: [(key: String, start: Int, end: Int)] = []
             var current: (start: Int, end: Int)?
@@ -183,23 +193,25 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
                 }
                 current = nil
             }
-            var cursor = open + 1
-            while cursor < close {
-                let byte = bytes[cursor]
-                if byte == 44, kind.isList {
-                    flush()
-                    cursor += 1
-                } else if byte == 37 {
-                    while cursor < close, !ReferenceToken.isNewline(bytes[cursor]) { cursor += 1 }
-                } else if ReferenceToken.isWhitespace(byte) {
-                    cursor += 1
-                } else {
-                    let width = byte == 92 ? min(2, close - cursor) : 1
-                    current = (current?.start ?? cursor, cursor + width)
-                    cursor += width
+            for (open, close) in groups {
+                var cursor = open + 1
+                while cursor < close {
+                    let byte = bytes[cursor]
+                    if byte == 44, kind.isList {
+                        flush()
+                        cursor += 1
+                    } else if byte == 37 {
+                        while cursor < close, !ReferenceToken.isNewline(bytes[cursor]) { cursor += 1 }
+                    } else if ReferenceToken.isWhitespace(byte) {
+                        cursor += 1
+                    } else {
+                        let width = byte == 92 ? min(2, close - cursor) : 1
+                        current = (current?.start ?? cursor, cursor + width)
+                        cursor += width
+                    }
                 }
+                flush()
             }
-            flush()
             spans = found
             self.kind = kind
             self.name = name
@@ -278,25 +290,31 @@ extension ProjectLanguageIndex {
         return (SourceLocation(sourceID: label.sourceID, range: range), context)
     }
 
-    /// Renames every `\label{old}` and reference to it in one LaTeX file.
-    /// Citations, comments and verbatim keep `old`; `count` is the number
-    /// of keys replaced.
-    public static func renameLabel(in source: String, from old: String, to new: String) -> (text: String, count: Int) {
+    /// The UTF-8 spans of every `\label{key}` key and reference to it in one
+    /// LaTeX file, in order: what Rename Label replaces. Citations,
+    /// comments, verbatim and macro definitions keep `key`.
+    public static func labelKeyRanges(in source: String, key: String) -> [SourceRange] {
         guard let snapshot = try? LanguageFileSnapshot(sourceID: "rename", revision: 0, source: source, includeTokens: false) else {
-            return (source, 0)
+            return []
         }
         var starts = Set<Int>()
-        for record in snapshot.references where (record.kind == .label || record.kind == .reference) && record.key == old {
-            for span in ReferenceToken.keySpans(source: source, commandRange: record.range) where span.key == old {
+        for record in snapshot.references where (record.kind == .label || record.kind == .reference) && record.key == key {
+            for span in ReferenceToken.keySpans(source: source, commandRange: record.range) where span.key == key {
                 starts.insert(span.range.utf8Offset)
             }
         }
+        return starts.sorted().map { .lexerRange(offset: $0, length: key.utf8.count) }
+    }
+
+    /// Renames every `\label{old}` and reference to it in one LaTeX file;
+    /// `count` is the number of keys replaced.
+    public static func renameLabel(in source: String, from old: String, to new: String) -> (text: String, count: Int) {
+        let ranges = labelKeyRanges(in: source, key: old)
         var bytes = Array(source.utf8)
-        let length = old.utf8.count
-        for start in starts.sorted(by: >) {
-            bytes.replaceSubrange(start..<(start + length), with: new.utf8)
+        for range in ranges.reversed() {
+            bytes.replaceSubrange(range.utf8Offset..<range.endUTF8Offset, with: new.utf8)
         }
-        return (String(decoding: bytes, as: UTF8.self), starts.count)
+        return (String(decoding: bytes, as: UTF8.self), ranges.count)
     }
 
     /// Non-empty, without whitespace or any of `{ } , % \ #`.

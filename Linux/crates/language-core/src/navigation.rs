@@ -22,6 +22,8 @@ impl ReferenceTokenKind {
     fn of(command: &str) -> Option<Self> {
         Some(match command {
             "label" => Self::Label,
+            // hyperref's label is its optional argument; cleveref's ranges take two labels.
+            "hyperref" | "crefrange" | "Crefrange" => Self::Reference,
             "input" | "include" | "subfile" => Self::Include,
             "bibliography" | "addbibresource" => Self::Bibliography,
             "includegraphics" => Self::Graphic,
@@ -75,8 +77,8 @@ impl ReferenceToken {
             if utf8_offset <= command.name_end {
                 return command.token(source, command.spans.first());
             }
-            if (command.open..=command.close + 1).contains(&utf8_offset) {
-                let caret = utf8_offset.clamp(command.open + 1, command.close);
+            if let Some(&(open, close)) = command.groups.iter().find(|(open, close)| (*open..=close + 1).contains(&utf8_offset)) {
+                let caret = utf8_offset.clamp(open + 1, close);
                 return command.token(source, command.spans.iter().find(|(start, end)| (*start..=*end).contains(&caret)));
             }
         }
@@ -94,13 +96,14 @@ impl ReferenceToken {
 }
 
 /// A navigable `\name*[…]{…}`, shaped the way the outline parser reads it.
+/// `\hyperref[key]` keeps its key in the `[…]`; `\crefrange{a}{b}` has two
+/// key groups.
 struct Command {
     kind: ReferenceTokenKind,
     name: String,
     name_end: usize,
-    /// The argument's `{` and matching `}`.
-    open: usize,
-    close: usize,
+    /// Each key group's opening and closing bracket.
+    groups: Vec<(usize, usize)>,
     spans: Vec<(usize, usize)>,
 }
 
@@ -120,6 +123,7 @@ impl Command {
         if index < limit && bytes[index] == b'*' {
             index += 1;
         }
+        let mut groups = Vec::new();
         loop {
             let mut cursor = index;
             while cursor < limit && whitespace(bytes[cursor]) {
@@ -128,6 +132,7 @@ impl Command {
             if cursor >= limit || bytes[cursor] != b'[' {
                 break;
             }
+            let open = cursor;
             let mut depth = 0;
             while cursor < limit {
                 match bytes[cursor] {
@@ -146,23 +151,32 @@ impl Command {
             if cursor >= limit {
                 return None;
             }
+            if name == "hyperref" && groups.is_empty() {
+                groups.push((open, cursor));
+            }
             index = cursor + 1;
         }
-        while index < limit && whitespace(bytes[index]) {
-            index += 1;
-        }
-        if index >= limit || bytes[index] != b'{' {
+        if name == "hyperref" && groups.is_empty() {
             return None;
         }
-        let close = closing_brace(&bytes[..limit], index)?;
-        Some(Self {
-            kind,
-            name: name.to_string(),
-            name_end,
-            open: index,
-            close,
-            spans: key_spans(bytes, index + 1, close, kind.is_list()),
-        })
+        let required = match name {
+            "hyperref" => 0,
+            "crefrange" | "Crefrange" => 2,
+            _ => 1,
+        };
+        for _ in 0..required {
+            while index < limit && whitespace(bytes[index]) {
+                index += 1;
+            }
+            if index >= limit || bytes[index] != b'{' {
+                return None;
+            }
+            let close = closing_brace(&bytes[..limit], index)?;
+            groups.push((index, close));
+            index = close + 1;
+        }
+        let spans = groups.iter().flat_map(|&(open, close)| key_spans(bytes, open + 1, close, kind.is_list())).collect();
+        Some(Self { kind, name: name.to_string(), name_end, groups, spans })
     }
 
     fn token(&self, source: &str, span: Option<&(usize, usize)>) -> Option<ReferenceToken> {
@@ -226,25 +240,33 @@ impl ProjectLanguageIndex {
     /// `new`, and how many keys changed. Comments, verbatim and `\cite`
     /// keys stay as they are.
     pub fn rename_label(source: &str, old: &str, new: &str) -> (String, usize) {
-        let Ok(parsed) = language_parser::parse("rename", source, TeXDialect::Latex) else {
-            return (source.to_string(), 0);
-        };
-        let mut spans: Vec<SourceRange> = parsed
-            .references
-            .iter()
-            .filter(|r| matches!(r.kind, ReferenceKind::Label | ReferenceKind::Reference) && r.key == old)
-            .flat_map(|r| ReferenceToken::key_spans(source, r.range))
-            .filter(|(key, _)| key == old)
-            .map(|(_, range)| range)
-            .collect();
-        spans.sort_by_key(|r| r.utf8_offset);
-        spans.dedup();
+        let ranges = Self::label_key_ranges(source, old);
         let mut text = source.to_string();
-        for range in spans.iter().rev() {
+        for range in ranges.iter().rev() {
             let start = range.utf8_offset as usize;
             text.replace_range(start..start + range.utf8_length as usize, new);
         }
-        (text, spans.len())
+        (text, ranges.len())
+    }
+
+    /// The UTF-8 spans of every `\label{key}` key and reference to it in one
+    /// LaTeX file, in order: what Rename Label replaces. Citations,
+    /// comments, verbatim and macro definitions keep `key`.
+    pub fn label_key_ranges(source: &str, key: &str) -> Vec<SourceRange> {
+        let Ok(parsed) = language_parser::parse("rename", source, TeXDialect::Latex) else {
+            return Vec::new();
+        };
+        let mut ranges: Vec<SourceRange> = parsed
+            .references
+            .iter()
+            .filter(|r| matches!(r.kind, ReferenceKind::Label | ReferenceKind::Reference) && r.key == key)
+            .flat_map(|r| ReferenceToken::key_spans(source, r.range))
+            .filter(|(span_key, _)| span_key == key)
+            .map(|(_, range)| range)
+            .collect();
+        ranges.sort_by_key(|r| r.utf8_offset);
+        ranges.dedup();
+        ranges
     }
 
     pub fn is_valid_label(name: &str) -> bool {
@@ -260,33 +282,45 @@ impl ProjectLanguageIndex {
     }
 }
 
-/// At most `WINDOW` bytes on each side of `offset`, never across a blank line.
+/// At most `WINDOW` bytes on each side of `offset`, never across a blank
+/// line; `\n`, `\r` and `\r\n` each end a line.
 fn window(bytes: &[u8], offset: usize) -> (usize, usize) {
-    let blank = |c: u8| matches!(c, b' ' | b'\t' | b'\r');
-    let (mut lo, mut hi) = (offset.saturating_sub(WINDOW), (offset + WINDOW).min(bytes.len()));
-    for i in (lo..offset).rev() {
-        if bytes[i] == b'\n' {
-            let mut k = i;
-            while k > lo && blank(bytes[k - 1]) {
-                k -= 1;
-            }
-            if k > lo && bytes[k - 1] == b'\n' {
-                lo = i + 1;
+    let newline = |c: u8| matches!(c, b'\n' | b'\r');
+    let mut blank = false;
+    let mut lo = offset;
+    while lo > offset.saturating_sub(WINDOW) {
+        let byte = bytes[lo - 1];
+        if byte == b'\r' && bytes.get(lo) == Some(&b'\n') {
+            lo -= 1;
+            continue;
+        }
+        if newline(byte) {
+            if blank {
                 break;
             }
+            blank = true;
+        } else if !matches!(byte, b' ' | b'\t') {
+            blank = false;
         }
+        lo -= 1;
     }
-    for i in offset..hi {
-        if bytes[i] == b'\n' {
-            let mut k = i + 1;
-            while k < hi && blank(bytes[k]) {
-                k += 1;
-            }
-            if k < hi && bytes[k] == b'\n' {
-                hi = i;
+    let mut hi = offset;
+    blank = false;
+    while hi < (offset + WINDOW).min(bytes.len()) {
+        let byte = bytes[hi];
+        if byte == b'\r' && bytes.get(hi + 1) == Some(&b'\n') {
+            hi += 1;
+            continue;
+        }
+        if newline(byte) {
+            if blank {
                 break;
             }
+            blank = true;
+        } else if !matches!(byte, b' ' | b'\t') {
+            blank = false;
         }
+        hi += 1;
     }
     (lo, hi)
 }
