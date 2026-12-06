@@ -3819,7 +3819,7 @@ impl WorkspaceModel {
     /// the project does not have it), else `references.bib` beside it.
     pub fn bibliography_import_target(
         &mut self,
-        tex_search: impl Fn(&Path, &str) -> Option<PathBuf>,
+        tex_search: impl Fn(&Path, &str) -> TexLibrary,
     ) -> Option<(PathBuf, bool)> {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize)?;
         let linked: Vec<_> = self
@@ -3828,11 +3828,18 @@ impl WorkspaceModel {
             .into_iter()
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")))
             .collect();
-        // A declared file the project lacks may be one TeX finds on
-        // BIBINPUTS: a new file beside main would hide it from BibTeX.
-        let declared = self.project_resolver.first_declared_bibliography(&main).map(|path| {
-            let elsewhere = || tex_search(main.parent()?, path.strip_prefix(main.parent()?).ok()?.to_str()?);
-            (linked.is_empty() && !path.exists()).then(elsewhere).flatten().unwrap_or(path)
+        let declared = self.project_resolver.first_declared_bibliography(&main).and_then(|path| {
+            if !linked.is_empty() || path.exists() {
+                return Some(path);
+            }
+            // A declared file the project lacks may be one TeX finds on
+            // BIBINPUTS: a new file beside main would hide it from BibTeX.
+            let search = || Some(tex_search(main.parent()?, path.strip_prefix(main.parent()?).ok()?.to_str()?));
+            match search().unwrap_or(TexLibrary::Missing) {
+                TexLibrary::Missing => Some(path),
+                TexLibrary::Own(library) => Some(library),
+                TexLibrary::Shipped => None,
+            }
         });
         Some(BibliographyImport::import_target(&main, &linked, declared))
     }
@@ -6737,6 +6744,18 @@ fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
     let info = unsafe { info.assume_init() };
     let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
     Some((u64::from(info.volume_serial_number), index))
+}
+
+/// What TeX's own search says about a declared .bib the project lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TexLibrary {
+    /// TeX finds no file of that name: the import may create it beside main.
+    Missing,
+    /// The user's own file elsewhere (BIBINPUTS, TEXMFHOME), symlinks resolved.
+    Own(PathBuf),
+    /// A file of the TeX distribution, which is not the user's to write and
+    /// which a file of that name beside main would hide.
+    Shipped,
 }
 
 /// `standardizedFileURL` + `resolvingSymlinksInPath`: canonicalize when the

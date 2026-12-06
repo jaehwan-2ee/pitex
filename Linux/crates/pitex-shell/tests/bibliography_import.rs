@@ -3,7 +3,7 @@
 //! open .bib with unsaved edits takes them in its session, never on disk.
 
 use document_session_core::DocumentMutation;
-use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
+use pitex_shell::model::{TexLibrary, WorkspaceMessage, WorkspaceModel};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::time::Duration;
@@ -60,7 +60,7 @@ fn imports_go_to_the_first_linked_bib_on_disk() {
         "\\addbibresource{zotero.bib}\n\\addbibresource{local.bib}\n\\addbibresource{missing.bib}",
         &[("zotero.bib", "@book{z, title = {Z}}"), ("local.bib", ""), ("other.bib", "")],
     );
-    let target = model.bibliography_import_target(|_, _| None).unwrap();
+    let target = model.bibliography_import_target(|_, _| TexLibrary::Missing).unwrap();
     assert_eq!(target, (dir.0.join("local.bib"), true), "the first linked .bib by path that exists");
     assert_eq!(model.append_bibliography(&dir.0.join("zotero.bib"), &entries()), Ok(false));
     assert_eq!(
@@ -72,7 +72,7 @@ fn imports_go_to_the_first_linked_bib_on_disk() {
 #[test]
 fn without_a_linked_bib_references_bib_is_created_beside_the_root() {
     let (mut model, dir) = project("created", "", &[]);
-    let (target, declared) = model.bibliography_import_target(|_, _| None).unwrap();
+    let (target, declared) = model.bibliography_import_target(|_, _| TexLibrary::Missing).unwrap();
     assert_eq!((&target, declared), (&dir.0.join("references.bib"), false));
     assert_eq!(model.append_bibliography(&target, &entries()), Ok(true));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "@misc{new,\n  title = {New}\n}\n");
@@ -91,7 +91,7 @@ fn an_open_bib_with_unsaved_edits_takes_the_entries_in_its_session() {
     session.apply(DocumentMutation::ReplaceText("@book{draft, title = {D}}\n".into()), revision).unwrap();
     activate(&mut model, &main);
 
-    assert_eq!(model.bibliography_import_target(|_, _| None), Some((bib.clone(), true)));
+    assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Missing), Some((bib.clone(), true)));
     assert_eq!(model.background_text(&bib), "@book{draft, title = {D}}\n");
     assert_eq!(model.append_bibliography(&bib, &entries()), Ok(false));
     assert_eq!(session.snapshot().text, "@book{draft, title = {D}}\n\n@misc{new,\n  title = {New}\n}\n");
@@ -105,19 +105,19 @@ fn linked_bibs_are_ordered_by_path_string() {
         "\\addbibresource{a/x.bib}\n\\addbibresource{a.bib}",
         &[("a/x.bib", ""), ("a.bib", "")],
     );
-    assert_eq!(model.bibliography_import_target(|_, _| None), Some((dir.0.join("a.bib"), true)));
+    assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Missing), Some((dir.0.join("a.bib"), true)));
 }
 
 #[test]
 fn a_declared_bib_that_does_not_exist_yet_is_created_where_the_build_looks() {
     let (mut model, dir) = project("declared", "\\bibliography{refs,more}", &[]);
-    let (target, declared) = model.bibliography_import_target(|_, _| None).unwrap();
+    let (target, declared) = model.bibliography_import_target(|_, _| TexLibrary::Missing).unwrap();
     assert_eq!((&target, declared), (&dir.0.join("refs.bib"), true));
     assert_eq!(model.append_bibliography(&target, &entries()), Ok(true));
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "@misc{new,\n  title = {New}\n}\n");
 
     let (mut model, dir) = project("declared-input", "\\input{preamble}", &[("preamble.tex", "\\addbibresource{zotero.bib}\n")]);
-    assert_eq!(model.bibliography_import_target(|_, _| None), Some((dir.0.join("zotero.bib"), true)));
+    assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Missing), Some((dir.0.join("zotero.bib"), true)));
 }
 
 /// `\\jobname.bib` is a macro, and a library TeX finds on BIBINPUTS must not
@@ -125,19 +125,23 @@ fn a_declared_bib_that_does_not_exist_yet_is_created_where_the_build_looks() {
 #[test]
 fn a_declared_bib_outside_the_project_is_never_created_beside_main() {
     let (mut model, dir) = project("jobname", "\\bibliography{\\jobname}", &[]);
-    assert_eq!(model.bibliography_import_target(|_, _| None), Some((dir.0.join("references.bib"), false)));
+    assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Missing), Some((dir.0.join("references.bib"), false)));
 
     let (mut model, dir) = project("texmf", "\\bibliography{library}", &[("texmf/library.bib", "@book{a, title = {A}}\n")]);
     let shared = dir.0.join("texmf/library.bib");
     let target = model.bibliography_import_target(|from, name| {
         assert_eq!((from, name), (dir.0.as_path(), "library.bib"));
-        Some(shared.clone())
+        TexLibrary::Own(shared.clone())
     });
     assert_eq!(target, Some((shared.clone(), true)));
 
     let (mut model, dir) = project("found", "\\bibliography{refs}", &[("refs.bib", "")]);
     let target = model.bibliography_import_target(|_, _| panic!("a .bib in the project needs no search"));
     assert_eq!(target, Some((dir.0.join("refs.bib"), true)));
+
+    // TeX Live ships a sample.bib: a copy beside main would hide it, and it is not ours to write.
+    let (mut model, dir) = project("shipped", "\\bibliography{sample}", &[]);
+    assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Shipped), Some((dir.0.join("references.bib"), false)));
 
     let (mut model, dir) = project("lazy", "\\bibliography{absent,refs}", &[("refs.bib", "")]);
     let target = model.bibliography_import_target(|_, _| panic!("a linked .bib wins without a search"));
@@ -160,7 +164,7 @@ fn a_symlinked_bib_open_with_unsaved_edits_takes_the_entries_in_its_session() {
     session.apply(DocumentMutation::ReplaceText("@book{draft, title = {D}}\n".into()), revision).unwrap();
     activate(&mut model, &main);
 
-    let (target, _) = model.bibliography_import_target(|_, _| None).unwrap();
+    let (target, _) = model.bibliography_import_target(|_, _| TexLibrary::Missing).unwrap();
     assert_eq!(model.append_bibliography(&target, &entries()), Ok(false));
     assert_eq!(session.snapshot().text, "@book{draft, title = {D}}\n\n@misc{new,\n  title = {New}\n}\n");
     assert_eq!(std::fs::read_to_string(&link).unwrap(), "@book{a, title = {A}}\n", "the unsaved file was written");

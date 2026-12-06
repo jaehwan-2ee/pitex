@@ -402,15 +402,26 @@ struct TeXProjectResolver {
         dependencies(of: main).filter { $0.pathExtension.lowercased() == "bib" }.sorted { $0.path < $1.path }
     }
 
-    /// The user's own copy of `name` that TeX finds from `directory` (on
-    /// BIBINPUTS or in TEXMFHOME), symlinks resolved so a write never
-    /// replaces a link by a copy. nil without a TeX installation, a match
-    /// or an answer within two seconds, and for a file of the TeX
-    /// distribution: TeX Live ships `sample.bib`, `report.bib` and more.
-    static func kpsewhich(_ name: String, from directory: URL) -> URL? {
+    /// What TeX's own search says about a declared .bib the project lacks.
+    enum TeXLibrary {
+        /// TeX finds no file of that name: the import may create it beside main.
+        case missing
+        /// The user's own file elsewhere (BIBINPUTS, TEXMFHOME), symlinks
+        /// resolved so a write never replaces a link by a copy.
+        case own(URL)
+        /// A file of the TeX distribution (TeX Live ships `sample.bib`,
+        /// `report.bib` and more), which is not the user's to write and
+        /// which a file of that name beside main would hide.
+        case shipped
+    }
+
+    /// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
+    /// trees). `.missing` also without a TeX installation or an answer
+    /// within two seconds.
+    static func kpsewhich(_ name: String, from directory: URL) -> TeXLibrary {
         let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
         guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return .missing }
         // The timeout below ends it from another queue; Process allows that.
         nonisolated(unsafe) let process = Process()
         process.executableURL = tool
@@ -419,14 +430,15 @@ struct TeXProjectResolver {
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
+        guard (try? process.run()) != nil else { return .missing }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { process.terminate() } }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first else { return nil }
+        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first else { return .missing }
         let found = URL(fileURLWithPath: String(line), relativeTo: directory).resolvingSymlinksInPath().standardizedFileURL
-        let shipped = found.pathComponents.contains { $0.lowercased() == "texmf-dist" || $0.lowercased().contains("miktex") }
-        return !shipped && FileManager.default.isReadableFile(atPath: found.path) ? found : nil
+        guard FileManager.default.isReadableFile(atPath: found.path) else { return .missing }
+        let shipped = found.pathComponents.contains { ["texmf-dist", "miktex"].contains($0.lowercased()) }
+        return shipped ? .shipped : .own(found)
     }
 
     /// The first `\bibliography`/`\addbibresource` file `main` or its

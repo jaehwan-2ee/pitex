@@ -4,10 +4,12 @@
 //! `language_core::BibliographyImport`.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use gtk4::prelude::*;
 use language_core::BibliographyImport;
+
+use crate::model::TexLibrary;
 
 /// Cites `keys` at `buffer`'s caret (a selection's start, keeping the
 /// selection) as one undoable edit: inside an open cite group the keys join
@@ -50,10 +52,10 @@ fn capped(body: Vec<u8>) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// The user's own copy of `name` that TeX finds from `directory` (on
-/// BIBINPUTS or in TEXMFHOME). None without a TeX installation, a match or
-/// an answer within two seconds.
-pub fn kpsewhich(directory: &Path, name: &str) -> Option<PathBuf> {
+/// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
+/// trees). `Missing` also without a TeX installation or an answer within two
+/// seconds.
+pub fn kpsewhich(directory: &Path, name: &str) -> TexLibrary {
     use std::process::Stdio;
     let mut command = std::process::Command::new("kpsewhich");
     command.arg(name).current_dir(directory).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -62,31 +64,37 @@ pub fn kpsewhich(directory: &Path, name: &str) -> Option<PathBuf> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn().ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while child.try_wait().ok()?.is_none() {
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+    let mut found = || {
+        let mut child = command.spawn().ok()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while child.try_wait().ok()?.is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let mut found = String::new();
-    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut found).ok()?;
-    user_library(&directory.join(found.lines().next()?.trim()))
+        let mut found = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take()?, &mut found).ok()?;
+        Some(directory.join(found.lines().next()?.trim()))
+    };
+    found().map_or(TexLibrary::Missing, |path| tex_library(&path))
 }
 
 /// `path` with its symlinks resolved, so a write never replaces a link by a
-/// copy. None for a file of the TeX distribution: TeX Live ships
-/// `sample.bib`, `report.bib` and more, which are not the user's library.
-fn user_library(path: &Path) -> Option<PathBuf> {
+/// copy. `Shipped` inside the TeX distribution: TeX Live ships `sample.bib`,
+/// `report.bib` and more, which are not the user's library.
+fn tex_library(path: &Path) -> TexLibrary {
     let path = crate::model::standardize(path.to_path_buf());
+    if !path.is_file() {
+        return TexLibrary::Missing;
+    }
     let shipped = path.components().any(|part| {
         let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-        part == "texmf-dist" || part.contains("miktex")
+        part == "texmf-dist" || part == "miktex"
     });
-    (path.is_file() && !shipped).then_some(path)
+    if shipped { TexLibrary::Shipped } else { TexLibrary::Own(path) }
 }
 
 /// What asking Better BibTeX for a pick came back with.
@@ -200,31 +208,48 @@ mod tests {
     }
 
     #[test]
-    fn a_body_over_the_cap_is_refused_whatever_curl_let_through() {
+    fn capped_refuses_a_body_over_the_limit() {
         assert_eq!(capped(b"ready".to_vec()), Ok("ready".into()));
         assert!(capped(vec![b'a'; BibliographyImport::MAX_RESPONSE_BYTES + 1]).is_err());
     }
 
     #[test]
-    fn a_kpsewhich_hit_counts_only_outside_the_tex_distribution() {
+    fn fetch_refuses_an_oversized_body_that_declares_no_length() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            // The client may hang up once it has seen too much.
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&vec![b'a'; BibliographyImport::MAX_RESPONSE_BYTES + 1]);
+        });
+        assert!(fetch(&url, None, 5, "9.9.9").is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_kpsewhich_hit_is_the_users_library_only_outside_the_tex_distribution() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("pitex-kpsewhich-{}-{nanos}", std::process::id()));
         let shipped = root.join("texlive/texmf-dist/bibtex/bib/gloss/sample.bib");
-        let own = root.join("home/texmf/bibtex/bib/library.bib");
-        for file in [&shipped, &own] {
+        let miktex = root.join("MiKTeX/bibtex/bib/base/xampl.bib");
+        let own = root.join("home/miktex-local/bibtex/bib/library.bib");
+        for file in [&shipped, &miktex, &own] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, "@book{a, title = {A}}\n").unwrap();
         }
         let own = crate::model::standardize(own);
-        assert_eq!(user_library(&shipped), None);
-        assert_eq!(user_library(&own), Some(own.clone()));
-        assert_eq!(user_library(&root.join("home/texmf/bibtex/bib/absent.bib")), None);
+        assert_eq!(tex_library(&shipped), TexLibrary::Shipped);
+        assert_eq!(tex_library(&miktex), TexLibrary::Shipped);
+        assert_eq!(tex_library(&own), TexLibrary::Own(own.clone()));
+        assert_eq!(tex_library(&root.join("home/absent.bib")), TexLibrary::Missing);
         // A write must reach the file a link points at, not replace the link.
         #[cfg(unix)]
         {
-            let link = root.join("home/texmf/bibtex/bib/link.bib");
+            let link = root.join("home/link.bib");
             std::os::unix::fs::symlink(&own, &link).unwrap();
-            assert_eq!(user_library(&link), Some(own));
+            assert_eq!(tex_library(&link), TexLibrary::Own(own));
         }
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -11513,7 +11513,7 @@ mod reference_import_tests {
     fn a_fetched_reference_is_re_keyed_appended_and_cited() {
         let project = Project::new("fetched", "\\bibliography{refs}", Some("@book{knuth1984, title = {TAOCP}}"));
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
-        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| None).unwrap();
+        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap();
         assert_eq!(target, (project.dir.join("refs.bib"), true));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
@@ -11537,7 +11537,7 @@ mod reference_import_tests {
     fn without_a_linked_bib_references_bib_is_created_and_named() {
         let project = Project::new("created", "\\documentclass{article}", None);
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
-        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| None).unwrap();
+        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap();
         assert_eq!(target, (project.dir.join("references.bib"), false));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("references.bib").starts_with("@misc{vaswani2017attention,\n"));
@@ -11555,7 +11555,7 @@ mod reference_import_tests {
     fn a_declared_bib_is_created_without_the_preamble_hint() {
         let project = Project::new("declared", "\\addbibresource{refs.bib}", None);
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
-        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| None).unwrap();
+        let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap();
         assert_eq!(target, (project.dir.join("refs.bib"), true));
         project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("refs.bib").starts_with("@misc{vaswani2017attention,\n"));

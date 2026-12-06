@@ -3197,7 +3197,11 @@ final class WorkspaceModel: ObservableObject {
             let directory = main.deletingLastPathComponent().standardizedFileURL
             if linked.isEmpty, let missing = declared, !FileManager.default.fileExists(atPath: missing.path),
                missing.path.hasPrefix(directory.path + "/") {
-                declared = TeXProjectResolver.kpsewhich(String(missing.path.dropFirst(directory.path.count + 1)), from: directory) ?? missing
+                switch TeXProjectResolver.kpsewhich(String(missing.path.dropFirst(directory.path.count + 1)), from: directory) {
+                case .missing: break
+                case .own(let library): declared = library
+                case .shipped: declared = nil
+                }
             }
             return BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
         }.value
