@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import DocumentSessionCore
 import Foundation
+import ProjectCore
 import ProjectFeature
 import RemoteCore
 import TexDomain
@@ -885,6 +886,8 @@ extension WorkspaceModel {
         let wasActiveOldURL: URL?
         let affectedOldURLs: [URL]
         let savedPinnedOldURL: URL?
+        /// Unsaved buffers, reopened at the mapped path: a move never saves them.
+        let unsavedBuffers: [(oldURL: URL, text: String, diskBaselineHash: DiskContentHash)]
     }
 
     private func prepareOpenDocumentsForMove(from oldPath: String, to newPath: String, isDirectory: Bool) async -> OpenDocumentMigration? {
@@ -892,20 +895,13 @@ extension WorkspaceModel {
         await environment?.editor.flushPendingChanges()
         await waitForPendingWrites()
         let affected = affectedOpenDocuments(for: [oldPath], root: root)
-        let affectedRelPaths = Set(affected.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
-        if !affectedRelPaths.isEmpty {
-            if let problem = await persistDirtySessions(onlyPaths: affectedRelPaths) {
-                workspaceOperationNotice = problem
-                return nil
-            }
-            await waitForPendingWrites()
-        }
         let wasActive = activeDocumentURL.flatMap { active in
             affected.contains(where: { $0.standardizedFileURL == active.standardizedFileURL }) ? active : nil
         }
         if let active = wasActive, let editor = environment?.editor {
             editorViewStates[active.standardizedFileURL] = editor.viewState
         }
+        var unsavedBuffers: [(oldURL: URL, text: String, diskBaselineHash: DiskContentHash)] = []
         for url in affected {
             stopWatcher(for: url)
             lastOwnWrite[url.standardizedFileURL] = nil
@@ -914,6 +910,10 @@ extension WorkspaceModel {
                 return session.path == path
             }) {
                 let session = registeredSessions.remove(at: index)
+                let snapshot = await session.snapshot()
+                if snapshot.saveState != .clean {
+                    unsavedBuffers.append((url, snapshot.text, snapshot.diskBaselineHash))
+                }
                 _ = try? await registry.close(projectRoot: root, session: session)
             }
         }
@@ -931,7 +931,8 @@ extension WorkspaceModel {
             isDirectory: isDirectory,
             wasActiveOldURL: wasActive,
             affectedOldURLs: affected,
-            savedPinnedOldURL: savedPinned
+            savedPinnedOldURL: savedPinned,
+            unsavedBuffers: unsavedBuffers
         )
     }
 
@@ -964,6 +965,20 @@ extension WorkspaceModel {
                 pinnedBuildTarget = mappedPin.pathExtension.lowercased() == "tex" ? mappedPin : nil
             }
         }
+        // The moved file kept its bytes, so each draft keeps its disk baseline.
+        for buffer in migration.unsavedBuffers {
+            let url = mapURL(buffer.oldURL)
+            guard let path = try? Self.relativePath(for: url, root: migration.root),
+                  let documentID = try? StableDocumentID(rawValue: Self.documentID(for: path.rawValue)),
+                  let session = try? await registry.open(
+                      projectRoot: migration.root,
+                      file: ProjectFile(documentID: documentID, path: path),
+                      initialText: buffer.text,
+                      diskBaselineHash: buffer.diskBaselineHash
+                  ) else { continue }
+            if !registeredSessions.contains(where: { $0 === session }) { registeredSessions.append(session) }
+        }
+        if !migration.unsavedBuffers.isEmpty { BufferRecovery.record() }
         await rescanProjectNow()
         if let oldActive = migration.wasActiveOldURL {
             let target = mapURL(oldActive)
