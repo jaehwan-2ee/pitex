@@ -80,18 +80,22 @@ fn go_to_definition_follows_labels_citations_includes_and_graphics() {
 #[test]
 fn go_to_definition_opens_only_project_sources_in_the_editor() {
     let dir = temp_dir("external");
-    let text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/plot.tikz}\n\\input{extra}\n\\input{chapters/intro}\n\\input{setup.sh}\n\\includegraphics{run.command}\n\\input{sections/3.1}\n\\input{macros.def}\n\\end{document}\n";
+    let text = "\\documentclass{article}\n\\begin{document}\n\\input{figs/plot.tikz}\n\\input{extra}\n\\input{chapters/intro}\n\\input{setup.sh}\n\\includegraphics{run.command}\n\\input{sections/3.1}\n\\input{macros.def}\n\\input{data.v1}\n\\end{document}\n";
     let main = write(&dir.0.join("main.tex"), text);
     let intro = write(&dir.0.join("chapters/intro.tex"), "Intro\n");
     let tikz = write(&dir.0.join("figs/plot.tikz"), "\\begin{tikzpicture}\\end{tikzpicture}\n");
     let extra = write(&dir.0.join("extra.tex"), "Not listed\n");
     let dotted = write(&dir.0.join("sections/3.1.tex"), "\\section{Three One}\n");
     let macros = write(&dir.0.join("macros.def"), "\\def\\x{1}\n");
+    // A folder and a data file that share the dotted name: TeX still reads the .tex file.
+    std::fs::create_dir_all(dir.0.join("sections/3.1")).unwrap();
+    write(&dir.0.join("data.v1"), "1 2 3\n");
+    let data = write(&dir.0.join("data.v1.tex"), "Data\n");
     write(&dir.0.join("setup.sh"), "#!/bin/sh\n");
     write(&dir.0.join("run.command"), "#!/bin/sh\n");
     let mut model = WorkspaceModel::new();
     model.project_url = Some(dir.0.clone());
-    model.project_files = vec![main.clone(), intro.clone(), tikz.clone(), dotted.clone()];
+    model.project_files = vec![main.clone(), intro.clone(), tikz.clone(), dotted.clone(), data.clone()];
     model.automatic_build_target = Some(main.clone());
     model.active_document_url = Some(main.clone());
     let file = ProjectFile {
@@ -108,6 +112,7 @@ fn go_to_definition_opens_only_project_sources_in_the_editor() {
     // TeX reads `sections/3.1.tex` for a name the app takes for one with an extension.
     assert_eq!(at("sections/3.1"), Some(Definition::Source(dotted, 1, 0)));
     assert_eq!(at("macros.def"), Some(Definition::External(macros)));
+    assert_eq!(at("data.v1"), Some(Definition::Source(data, 1, 0)));
     // The default app of a script runs it: F12 never hands one over.
     assert_eq!(at("setup.sh"), Some(Definition::Missing("setup.sh".into())));
     assert_eq!(at("run.command"), Some(Definition::Missing("run.command".into())));

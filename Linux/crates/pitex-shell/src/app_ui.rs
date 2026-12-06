@@ -2300,7 +2300,19 @@ impl AppState {
             move |_, path| {
                 let Some(url) = path.and_then(|path| files.get(&path).cloned()) else { return false };
                 with_app_state_mut(move |st| {
-                    st.focus_next_editor = Some(url.clone());
+                    if st.model.is_active_document(&url) {
+                        // No editor is attached for the file already shown: take
+                        // the keyboard once the picker has closed and refocused.
+                        glib::idle_add_local_once(|| {
+                            with_app_state_mut(|st| {
+                                if let Some(editor) = &st.editor {
+                                    editor.view().grab_focus();
+                                }
+                            })
+                        });
+                    } else {
+                        st.focus_next_editor = Some(url.clone());
+                    }
                     st.activate_document(url);
                 });
                 true

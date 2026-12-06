@@ -3232,7 +3232,7 @@ final class WorkspaceModel: ObservableObject {
         func isOpenable(_ url: URL) -> Bool {
             let type = url.pathExtension.lowercased()
             return Self.projectFileExtensions.contains(type)
-                || ["ltx", "def", "cfg", "clo", "dtx", "ins", "pgf", "pdf_tex", "mps", "ps"].contains(type)
+                || ["ltx", "def", "cfg", "clo", "dtx", "pgf", "pdf_tex", "mps", "ps"].contains(type)
         }
         if token.kind == .graphic {
             var resolver = TeXProjectResolver()
@@ -3253,10 +3253,11 @@ final class WorkspaceModel: ObservableObject {
         var url = location.sourceID.hasPrefix(prefix)
             ? root.appendingPathComponent(String(location.sourceID.dropFirst(prefix.count)))
             : URL(fileURLWithPath: location.sourceID)
+        var isDirectory: ObjCBool = false
         // TeX reads `name.tex` first: `sections/3.1` is not indexed under that
         // name, because the dependency walk takes `.1` for its extension.
-        if !FileManager.default.fileExists(atPath: url.path) { url = url.appendingPathExtension("tex") }
-        var isDirectory: ObjCBool = false
+        let withTeX = url.appendingPathExtension("tex")
+        if FileManager.default.fileExists(atPath: withTeX.path, isDirectory: &isDirectory), !isDirectory.boolValue { url = withTeX }
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return showNavigationNote(missing)
         }

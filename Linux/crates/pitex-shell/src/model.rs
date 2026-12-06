@@ -231,10 +231,9 @@ pub struct BibliographyItem {
 
 /// What Go to Definition hands to the system's default app: the Mac
 /// app's `projectFileExtensions` and the other text files TeX inputs.
-const OPENABLE_EXTENSIONS: [&str; 31] = [
+const OPENABLE_EXTENSIONS: [&str; 30] = [
     "tex", "bib", "md", "markdown", "sty", "cls", "bst", "tikz", "txt", "csv", "png", "jpg", "jpeg", "pdf", "eps",
-    "svg", "gif", "tif", "tiff", "bmp", "webp", "ltx", "def", "cfg", "clo", "dtx", "ins", "pgf", "pdf_tex", "mps",
-    "ps",
+    "svg", "gif", "tif", "tiff", "bmp", "webp", "ltx", "def", "cfg", "clo", "dtx", "pgf", "pdf_tex", "mps", "ps",
 ];
 
 /// Where Go to Definition leads.
@@ -3858,7 +3857,8 @@ impl WorkspaceModel {
         });
         // TeX reads `name.tex` first: `sections/3.1` is not indexed under that
         // name, because the dependency walk takes `.1` for its extension.
-        let file = if file.is_file() { file } else { PathBuf::from(format!("{}.tex", file.display())) };
+        let with_tex = PathBuf::from(format!("{}.tex", file.display()));
+        let file = if with_tex.is_file() { with_tex } else { file };
         if !file.is_file() {
             return Some(missing);
         }
