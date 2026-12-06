@@ -2294,6 +2294,16 @@ impl RemoteSync {
     /// that is still what the manifest recorded, checked on the device at
     /// the moment of the move; otherwise it is a conflict.
     pub fn push(&self) -> Result<SyncReport, SshError> {
+        self.push_matching(|_| true)
+    }
+
+    /// `push` limited to `paths`: uploads what one edit wrote, while other
+    /// pending mirror changes wait for an explicit Save.
+    pub fn push_paths(&self, paths: &[String]) -> Result<SyncReport, SshError> {
+        self.push_matching(|path| paths.iter().any(|p| p == path))
+    }
+
+    fn push_matching(&self, wanted: impl Fn(&str) -> bool) -> Result<SyncReport, SshError> {
         let mut inner = lock(&self.inner);
         // See pull(): excluded subtrees never enter ordinary planning.
         inner
@@ -2306,7 +2316,7 @@ impl RemoteSync {
             let local = self.local_hashes();
             let mut changed: Vec<String> = local
                 .iter()
-                .filter(|(path, hash)| inner.manifest.get(*path) != Some(*hash))
+                .filter(|(path, hash)| wanted(path) && inner.manifest.get(*path) != Some(*hash))
                 .map(|(path, _)| path.clone())
                 .collect();
             changed.sort();

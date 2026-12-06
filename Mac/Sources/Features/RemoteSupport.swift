@@ -181,14 +181,15 @@ extension WorkspaceModel {
         return true
     }
 
-    /// Uploads the mirror only from an explicit manual save or forced close.
-    /// Returns why the upload failed, if it did.
+    /// Uploads the mirror from an explicit manual save or forced close;
+    /// `paths` limits it to what a disk-only edit wrote. Returns why the
+    /// upload failed, if it did.
     @discardableResult
-    func pushRemote() async -> String? {
+    func pushRemote(only paths: Set<String>? = nil) async -> String? {
         guard let current = remote else { return nil }
         if remote?.status != .syncing { remote?.status = .syncing }
         do {
-            let report = try await current.sync.push()
+            let report = try await current.sync.push(only: paths)
             guard remote?.project == current.project else { return nil }
             remote?.conflicts = report.conflicts
             remote?.status = .synced

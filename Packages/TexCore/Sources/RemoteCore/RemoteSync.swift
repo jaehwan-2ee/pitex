@@ -706,15 +706,16 @@ public actor RemoteSync {
 
     /// Local → remote. Each changed file replaces the remote copy only if
     /// that is still what the manifest recorded, checked on the device at
-    /// the moment of the move; otherwise it is a conflict.
+    /// the moment of the move; otherwise it is a conflict. `paths` limits
+    /// the upload to what one edit wrote; other pending changes stay local.
     @discardableResult
-    public func push() async throws -> SyncReport {
+    public func push(only paths: Set<String>? = nil) async throws -> SyncReport {
         await acquire()
         defer { release() }
         // See pull(): excluded subtrees never enter ordinary planning.
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0) }
-        let changed = localHashes().filter { manifest[$0.key] != $0.value }.keys.sorted()
+        let changed = localHashes().filter { (paths?.contains($0.key) ?? true) && manifest[$0.key] != $0.value }.keys.sorted()
         var report = SyncReport()
         report.conflicts = conflicts.sorted()
         guard !changed.isEmpty else { return report }
