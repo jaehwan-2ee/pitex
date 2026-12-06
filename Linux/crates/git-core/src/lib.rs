@@ -2,6 +2,8 @@
 //! porcelain/log parsing and argv builders for the Git Integration panel.
 //! Pure functions only; the shell runs the produced argv off-thread.
 
+use std::ops::Range;
+
 /// One entry of `git status --porcelain=v1`: what happened to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitChangeKind {
@@ -884,23 +886,119 @@ pub fn unquote_git_path(path: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Common leading/trailing character counts for a changed line pair —
-/// the intra-line highlight ranges in a side-by-side diff (VSCode's
-/// darker change regions inside a modified line). Counts are Unicode
-/// scalar values (Rust `chars`), close enough to grapheme clusters for
-/// the shading range.
-pub fn common_affixes(old: &str, new: &str) -> (usize, usize) {
-    let a: Vec<char> = old.chars().collect();
-    let b: Vec<char> = new.chars().collect();
-    let mut prefix = 0;
-    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
-        prefix += 1;
+/// Changed-word spans of a removed/added line pair, as Unicode scalar
+/// (`chars`) index ranges into each side: the darker intra-line
+/// highlight. Words, whitespace runs and single punctuation characters
+/// are diffed as tokens; changed spans separated only by whitespace merge.
+pub fn changed_word_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (a, b) = (word_tokens(old), word_tokens(new));
+    let ta: Vec<&str> = a.iter().map(|t| t.0).collect();
+    let tb: Vec<&str> = b.iter().map(|t| t.0).collect();
+    let matches = diff_matches(&ta, &tb, WORD_DIFF_MAX_EDITS).unwrap_or_default();
+    let (mut keep_a, mut keep_b) = (vec![false; a.len()], vec![false; b.len()]);
+    for &(i, j) in &matches {
+        keep_a[i] = true;
+        keep_b[j] = true;
     }
-    let mut suffix = 0;
-    while suffix < a.len() - prefix && suffix < b.len() - prefix && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
-        suffix += 1;
+    (unkept_spans(&a, &keep_a), unkept_spans(&b, &keep_b))
+}
+
+const WORD_DIFF_MAX_EDITS: usize = 512;
+
+/// `(text, char range)` per token.
+fn word_tokens(line: &str) -> Vec<(&str, Range<usize>)> {
+    fn class(c: char) -> u8 {
+        if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 }
     }
-    (prefix, suffix)
+    let mut tokens = Vec::new();
+    let mut chars = line.char_indices().enumerate().peekable();
+    while let Some((ci, (bi, c))) = chars.next() {
+        let (mut ce, mut be) = (ci + 1, bi + c.len_utf8());
+        if class(c) != 2 {
+            while let Some(&(cj, (bj, d))) = chars.peek() {
+                if class(d) != class(c) { break; }
+                (ce, be) = (cj + 1, bj + d.len_utf8());
+                chars.next();
+            }
+        }
+        tokens.push((&line[bi..be], ci..ce));
+    }
+    tokens
+}
+
+fn unkept_spans(tokens: &[(&str, Range<usize>)], keep: &[bool]) -> Vec<Range<usize>> {
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    let mut gap_is_space = false;
+    for ((text, range), &kept) in tokens.iter().zip(keep) {
+        if kept {
+            gap_is_space &= text.trim().is_empty();
+            continue;
+        }
+        match spans.last_mut() {
+            Some(last) if last.end == range.start || gap_is_space => last.end = range.end,
+            _ => spans.push(range.clone()),
+        }
+        gap_is_space = true;
+    }
+    spans
+}
+
+/// Myers O(ND) diff: index pairs of the items kept in common, in order.
+/// `None` once the shortest edit script needs more than `max_edits`
+/// insertions plus deletions, so callers can fall back on huge rewrites.
+pub fn diff_matches<T: PartialEq>(a: &[T], b: &[T], max_edits: usize) -> Option<Vec<(usize, usize)>> {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (am, bm) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let (n, m) = (am.len() as isize, bm.len() as isize);
+    let offset = n + m + 1;
+    let mut v = vec![0isize; 2 * offset as usize + 1];
+    // `trace[d]` keeps diagonals -d..=d of V as it stood before round d.
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut done = false;
+    for d in 0..=((n + m) as usize).min(max_edits) as isize {
+        trace.push(v[(offset - d) as usize..=(offset + d) as usize].to_vec());
+        for k in (-d..=d).step_by(2) {
+            let i = (k + offset) as usize;
+            let mut x = if k == -d || (k != d && v[i - 1] < v[i + 1]) { v[i + 1] } else { v[i - 1] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && am[x as usize] == bm[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[i] = x;
+            if x >= n && y >= m {
+                done = true;
+                break;
+            }
+        }
+        if done { break; }
+    }
+    if !done { return None; }
+    let mut middle = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (0..trace.len() as isize).rev() {
+        let (prev_x, prev_y) = if d == 0 {
+            (0, -1)
+        } else {
+            let v = &trace[d as usize];
+            let at = |k: isize| v[(k + d) as usize];
+            let k = x - y;
+            let prev_k = if k == -d || (k != d && at(k - 1) < at(k + 1)) { k + 1 } else { k - 1 };
+            (at(prev_k), at(prev_k) - prev_k)
+        };
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            middle.push((x as usize + prefix, y as usize + prefix));
+        }
+        (x, y) = (prev_x, prev_y);
+    }
+    middle.reverse();
+    let mut out: Vec<(usize, usize)> = (0..prefix).map(|i| (i, i)).collect();
+    out.extend(middle);
+    out.extend((0..suffix).map(|i| (a.len() - suffix + i, b.len() - suffix + i)));
+    Some(out)
 }
 
 /// `@@ -old[,n] +new[,n] @@` → the starting line number of each side.
@@ -1523,12 +1621,49 @@ mod tests {
     }
 
     #[test]
-    fn common_affixes_finds_change_region() {
-        assert_eq!(common_affixes("let x = old", "let x = new"), (8, 0));
-        assert_eq!(common_affixes("abc123xyz", "abc456xyz"), (3, 3));
-        // Full overlap must not double-count shared characters.
-        let (p, s) = common_affixes("aaa", "aaaa");
-        assert_eq!(p + s, 3);
+    fn changed_word_ranges_mark_each_edited_word() {
+        // Two separate edits in one long line stay two ranges per side;
+        // the old prefix/suffix trim shaded everything between them.
+        assert_eq!(
+            changed_word_ranges("the cat sat on the mat", "the dog sat on the rug"),
+            (vec![4..7, 19..22], vec![4..7, 19..22])
+        );
+        // Changed words separated only by whitespace merge into one span.
+        assert_eq!(changed_word_ranges("a b c d", "a x y d"), (vec![2..5], vec![2..5]));
+        // Insertions and deletions mark only their own side.
+        assert_eq!(changed_word_ranges("see \\cite{a}.", "see \\cite{a,b}."), (vec![], vec![11..13]));
+        // Ranges count Unicode scalars, not bytes.
+        assert_eq!(changed_word_ranges("café au lait", "café au thé"), (vec![8..12], vec![8..11]));
+        assert_eq!(changed_word_ranges("same", "same"), (vec![], vec![]));
+    }
+
+    #[test]
+    fn diff_matches_aligns_common_items_and_respects_the_edit_cap() {
+        let a = ["a", "b", "c", "d"];
+        let b = ["a", "x", "c", "d", "e"];
+        assert_eq!(diff_matches(&a, &b, 100), Some(vec![(0, 0), (2, 2), (3, 3)]));
+        assert_eq!(diff_matches(&a, &b, 1), None);
+        assert_eq!(diff_matches::<&str>(&[], &[], 0), Some(vec![]));
+    }
+
+    #[test]
+    fn diff_matches_finds_a_longest_common_subsequence() {
+        let mut seed = 7u32;
+        let mut next = move || { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) % 4 };
+        for _ in 0..300 {
+            let a: Vec<u32> = (0..next() * 3).map(|_| next()).collect();
+            let b: Vec<u32> = (0..next() * 3).map(|_| next()).collect();
+            let pairs = diff_matches(&a, &b, usize::MAX).unwrap();
+            assert!(pairs.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
+            assert!(pairs.iter().all(|&(i, j)| a[i] == b[j]));
+            let mut lcs = vec![vec![0; b.len() + 1]; a.len() + 1];
+            for i in (0..a.len()).rev() {
+                for j in (0..b.len()).rev() {
+                    lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+                }
+            }
+            assert_eq!(pairs.len(), lcs[0][0], "{a:?} {b:?}");
+        }
     }
 
     #[test]

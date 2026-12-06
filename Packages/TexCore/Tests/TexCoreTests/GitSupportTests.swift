@@ -304,16 +304,47 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(sections[0].path, "gone.tex")
     }
 
-    func testCommonAffixesFindsChangeRegion() {
-        let (prefix, suffix) = GitSupport.commonAffixes("let x = old", "let x = new")
-        XCTAssertEqual(prefix, 8)   // "let x = "
-        XCTAssertEqual(suffix, 0)
-        let (p2, s2) = GitSupport.commonAffixes("abc123xyz", "abc456xyz")
-        XCTAssertEqual(p2, 3)
-        XCTAssertEqual(s2, 3)
-        // Full overlap must not double-count shared characters.
-        let (p3, s3) = GitSupport.commonAffixes("aaa", "aaaa")
-        XCTAssertEqual(p3 + s3, 3)
+    func testChangedWordRangesMarkEachEditedWord() {
+        // Two separate edits in one long line stay two ranges per side;
+        // the old prefix/suffix trim shaded everything between them.
+        var r = GitSupport.changedWordRanges("the cat sat on the mat", "the dog sat on the rug")
+        XCTAssertEqual(r.old, [4 ..< 7, 19 ..< 22])
+        XCTAssertEqual(r.new, [4 ..< 7, 19 ..< 22])
+        r = GitSupport.changedWordRanges("a b c d", "a x y d")
+        XCTAssertEqual(r.old, [2 ..< 5])
+        XCTAssertEqual(r.new, [2 ..< 5])
+        r = GitSupport.changedWordRanges("see \\cite{a}.", "see \\cite{a,b}.")
+        XCTAssertEqual(r.old, [])
+        XCTAssertEqual(r.new, [11 ..< 13])
+        r = GitSupport.changedWordRanges("café au lait", "café au thé")
+        XCTAssertEqual(r.old, [8 ..< 12])
+        XCTAssertEqual(r.new, [8 ..< 11])
+        r = GitSupport.changedWordRanges("same", "same")
+        XCTAssertEqual(r.old, [])
+        XCTAssertEqual(r.new, [])
+    }
+
+    func testDiffMatchesFindsALongestCommonSubsequence() {
+        XCTAssertNil(GitSupport.diffMatches(["a", "b"], ["x", "y"], maxEdits: 1))
+        var seed: UInt32 = 7
+        func next() -> Int {
+            seed = seed &* 1_103_515_245 &+ 12_345
+            return Int((seed >> 16) % 4)
+        }
+        for _ in 0 ..< 300 {
+            let a = (0 ..< next() * 3).map { _ in next() }
+            let b = (0 ..< next() * 3).map { _ in next() }
+            let pairs = GitSupport.diffMatches(a, b, maxEdits: .max)!
+            XCTAssertTrue(zip(pairs, pairs.dropFirst()).allSatisfy { $0.0 < $1.0 && $0.1 < $1.1 })
+            XCTAssertTrue(pairs.allSatisfy { a[$0.0] == b[$0.1] })
+            var lcs = [[Int]](repeating: [Int](repeating: 0, count: b.count + 1), count: a.count + 1)
+            for i in stride(from: a.count - 1, through: 0, by: -1) {
+                for j in stride(from: b.count - 1, through: 0, by: -1) {
+                    lcs[i][j] = a[i] == b[j] ? lcs[i + 1][j + 1] + 1 : max(lcs[i + 1][j], lcs[i][j + 1])
+                }
+            }
+            XCTAssertEqual(pairs.count, lcs[0][0], "\(a) \(b)")
+        }
     }
 
     func testDisplayItemsFoldLongContext() {

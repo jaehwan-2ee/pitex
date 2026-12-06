@@ -526,8 +526,8 @@ fn fold_row(section: usize, id: u32, count: usize, model: &DiffList, lang: &'sta
 }
 
 /// `highlighted(_:other:)` — when a removed line is paired with an added
-/// one, `common_affixes` trims the shared head/tail and the middle gets
-/// the darker change-range shading. Returns Pango markup with the span
+/// one, `changed_word_ranges` finds the edited words and each gets the
+/// darker change-range shading. Returns Pango markup with the span
 /// background pre-blended against the theme colors.
 fn intra_line_markup(
     line: &GitDiffLine,
@@ -536,32 +536,30 @@ fn intra_line_markup(
     bg: (f64, f64, f64),
 ) -> Option<String> {
     let other = other?;
-    if !matches!(
-        (line.kind, other.kind),
-        (GitDiffLineKind::Removed, GitDiffLineKind::Added)
-            | (GitDiffLineKind::Added, GitDiffLineKind::Removed)
-    ) {
+    let removed = match (line.kind, other.kind) {
+        (GitDiffLineKind::Removed, GitDiffLineKind::Added) => true,
+        (GitDiffLineKind::Added, GitDiffLineKind::Removed) => false,
+        _ => return None,
+    };
+    let (old, new) = if removed { (&line.text, &other.text) } else { (&other.text, &line.text) };
+    let (old_ranges, new_ranges) = git_core::changed_word_ranges(old, new);
+    let ranges = if removed { old_ranges } else { new_ranges };
+    if ranges.is_empty() {
         return None;
     }
-    let (prefix, suffix) = git_core::common_affixes(&line.text, &other.text);
-    let offsets: Vec<usize> = line.text.char_indices().map(|(i, _)| i).collect();
-    if offsets.len() <= prefix + suffix {
-        return None;
-    }
-    let start = offsets[prefix];
-    let end = offsets
-        .get(offsets.len() - suffix)
-        .copied()
-        .unwrap_or(line.text.len());
-    let color = intra_line_hex(line.kind == GitDiffLineKind::Removed, dark, bg);
+    let offsets: Vec<usize> = line.text.char_indices().map(|(i, _)| i).chain([line.text.len()]).collect();
+    let color = intra_line_hex(removed, dark, bg);
     let esc = glib::markup_escape_text;
-    Some(format!(
-        "{}<span background=\"{}\">{}</span>{}",
-        esc(&line.text[..start]),
-        color,
-        esc(&line.text[start..end]),
-        esc(&line.text[end..]),
-    ))
+    let mut markup = String::new();
+    let mut at = 0;
+    for range in ranges {
+        let (start, end) = (offsets[range.start], offsets[range.end]);
+        markup.push_str(&esc(&line.text[at..start]));
+        markup.push_str(&format!("<span background=\"{color}\">{}</span>", esc(&line.text[start..end])));
+        at = end;
+    }
+    markup.push_str(&esc(&line.text[at..]));
+    Some(markup)
 }
 
 /// The intra-line span color: `NSColor.systemRed`/`systemGreen` at
@@ -601,6 +599,18 @@ fn to_hex((r, g, b): (f64, f64, f64)) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intra_line_markup_shades_each_changed_word() {
+        let line = |text: &str, kind| GitDiffLine { number: 1, text: text.into(), kind };
+        let old = line("the cat sat on the <mat>", GitDiffLineKind::Removed);
+        let new = line("the dog sat on the <rug>", GitDiffLineKind::Added);
+        let markup = intra_line_markup(&old, Some(&new), false, (1.0, 1.0, 1.0)).unwrap();
+        assert_eq!(markup.matches("<span").count(), 2, "{markup}");
+        assert!(markup.contains(">cat</span> sat on the &lt;<span"), "{markup}");
+        assert!(markup.ends_with(">mat</span>&gt;"), "{markup}");
+        assert!(intra_line_markup(&old, Some(&old.clone()), false, (1.0, 1.0, 1.0)).is_none());
+    }
 
     #[test]
     fn folded_diff_shares_worker_payload_and_materializes_only_visible_rows() {

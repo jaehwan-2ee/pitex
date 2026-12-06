@@ -1525,27 +1525,29 @@ struct CommitDiffView: View {
         .background(diffCellBackground(line))
     }
 
-    /// Line text with the changed character range shaded stronger —
-    /// `commonAffixes` trims the shared head/tail; the middle is what
-    /// actually changed. NSAttributedString because the range math rides
-    /// UTF-16, which `commonAffixes`' Character counts convert into here.
+    /// Line text with each changed word shaded stronger —
+    /// `changedWordRanges` diffs the pair word by word. NSAttributedString
+    /// because the range math rides UTF-16, which the Character ranges
+    /// convert into here.
     private func highlighted(_ line: GitDiffLine, other: GitDiffLine?) -> AttributedString {
         let text = NSMutableAttributedString(string: line.text)
         guard let other,
               (line.kind == .removed && other.kind == .added)
               || (line.kind == .added && other.kind == .removed)
         else { return AttributedString(text) }
-        let (prefix, suffix) = GitSupport.commonAffixes(line.text, other.text)
+        let removed = line.kind == .removed
+        let ranges = removed
+            ? GitSupport.changedWordRanges(line.text, other.text).old
+            : GitSupport.changedWordRanges(other.text, line.text).new
         let chars = Array(line.text)
-        guard chars.count - prefix - suffix > 0 else { return AttributedString(text) }
-        let headLen = String(chars[0 ..< prefix]).utf16.count
-        let midLen = String(chars[prefix ..< chars.count - suffix]).utf16.count
-        text.addAttribute(
-            .backgroundColor,
-            value: (line.kind == .removed
-                    ? NSColor.systemRed.withAlphaComponent(0.38)
-                    : NSColor.systemGreen.withAlphaComponent(0.34)),
-            range: NSRange(location: headLen, length: midLen))
+        let color = removed
+            ? NSColor.systemRed.withAlphaComponent(0.38)
+            : NSColor.systemGreen.withAlphaComponent(0.34)
+        for range in ranges {
+            let start = String(chars[0 ..< range.lowerBound]).utf16.count
+            let length = String(chars[range]).utf16.count
+            text.addAttribute(.backgroundColor, value: color, range: NSRange(location: start, length: length))
+        }
         return AttributedString(text)
     }
 
