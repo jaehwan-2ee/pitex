@@ -328,21 +328,32 @@ struct TeXProjectResolver {
                 if seenTargets.insert(target).inserted { targets.append(target) }
             }
         }
-        if let graphicsPaths, !info.graphicsNames.isEmpty {
-            let searchDirectories = [base, fileDirectory]
-                + graphicsPaths.map { base.appendingPathComponent($0) }
-                + info.graphicsPaths.map { base.appendingPathComponent($0) }
+        if let graphicsPaths {
             for name in info.graphicsNames {
-                let names = (name as NSString).pathExtension.isEmpty
-                    ? ["pdf", "png", "jpg", "jpeg", "eps", "svg"].map { name + "." + $0 } : [name]
-                let candidates = searchDirectories.flatMap { directory in names.map { directory.appendingPathComponent($0) } }
-                if let target = candidates.first(where: { FileManager.default.isReadableFile(atPath: $0.path) }) {
-                    let target = canonical(target)
-                    if seenTargets.insert(target).inserted { targets.append(target) }
-                }
+                if let target = graphic(name, in: file, base: base, mainGraphicsPaths: graphicsPaths),
+                   seenTargets.insert(target).inserted { targets.append(target) }
             }
         }
         return targets
+    }
+
+    /// Where TeX finds `\includegraphics{name}` written in `file` (Go to
+    /// Definition): the main document's and the file's directories, then
+    /// both files' `\graphicspath` entries.
+    mutating func graphic(_ name: String, in file: URL, main: URL) -> URL? {
+        let main = canonical(main)
+        return graphic(name, in: canonical(file), base: main.deletingLastPathComponent(),
+                       mainGraphicsPaths: fileInfo(main)?.graphicsPaths ?? [])
+    }
+
+    private mutating func graphic(_ name: String, in file: URL, base: URL, mainGraphicsPaths: [String]) -> URL? {
+        let searchDirectories = [base, file.deletingLastPathComponent()]
+            + mainGraphicsPaths.map { base.appendingPathComponent($0) }
+            + (fileInfo(file)?.graphicsPaths ?? []).map { base.appendingPathComponent($0) }
+        let names = (name as NSString).pathExtension.isEmpty
+            ? ["pdf", "png", "jpg", "jpeg", "eps", "svg"].map { name + "." + $0 } : [name]
+        let candidates = searchDirectories.flatMap { directory in names.map { directory.appendingPathComponent($0) } }
+        return candidates.first { FileManager.default.isReadableFile(atPath: $0.path) }.map { canonical($0) }
     }
 
     private static let includegraphicsRegex = try? NSRegularExpression(pattern: #"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#)

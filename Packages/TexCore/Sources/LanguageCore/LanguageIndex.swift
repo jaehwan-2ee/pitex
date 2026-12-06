@@ -431,15 +431,19 @@ public struct ProjectLanguageIndex: Hashable, Codable, Sendable {
     /// TeX resolves `\\input` paths against the root document's directory;
     /// an include written relative to the including file is honoured when
     /// only that file exists in the index.
-    private func resolve(_ target: String, from sourceID: String, root: String) -> String {
+    func resolve(_ target: String, from sourceID: String, root: String) -> String {
         let fromRoot = Self.join(target, relativeTo: root)
         let fromIncluder = Self.join(target, relativeTo: sourceID)
-        return snapshots[fromRoot] == nil && snapshots[fromIncluder] != nil ? fromIncluder : fromRoot
+        if snapshots[fromRoot] != nil { return fromRoot }
+        if snapshots[fromIncluder] != nil { return fromIncluder }
+        // TeX reads `name.tex` first and then `name` as written (`plot.tikz`).
+        let hasExtension = (target.split(separator: "/").last ?? "").dropFirst().contains(".")
+        return hasExtension ? Self.join(target, relativeTo: root, defaultExtension: nil) : fromRoot
     }
 
-    private static func join(_ target: String, relativeTo sourceID: String, defaultExtension: String = "tex") -> String {
+    static func join(_ target: String, relativeTo sourceID: String, defaultExtension: String? = "tex") -> String {
         var resolvedTarget = target
-        if !resolvedTarget.hasSuffix("." + defaultExtension) { resolvedTarget += "." + defaultExtension }
+        if let defaultExtension, !resolvedTarget.hasSuffix("." + defaultExtension) { resolvedTarget += "." + defaultExtension }
         guard !resolvedTarget.hasPrefix("/") else { return resolvedTarget }
         let directory: String
         if let slash = sourceID.lastIndex(of: "/") {
@@ -548,7 +552,24 @@ private enum LanguageParser {
                 index = skipDefinition(after: index, bytes: bytes)
                 continue
             }
-            let referenceCommand = CompletionContextDetector.referenceCommands.contains(command)
+            if command == "hyperref" {
+                // `\hyperref[label]{text}` names its label in the optional
+                // argument; the text is document content and is scanned on.
+                var open = index
+                while open < bytes.count, isWhitespace(bytes[open]) { open += 1 }
+                let end = skipOptionalArguments(after: index, bytes: bytes)
+                guard end > index else { continue }
+                let key = trimmed(groupText(bytes, open + 1, end - 1))
+                if !key.isEmpty, !key.contains("#"), !key.contains("\\") {
+                    let range = try SourceRange(utf8Offset: commandStart, utf8Length: end - commandStart)
+                    result.references.append(try ReferenceRecord(kind: .reference, key: key, range: range))
+                    result.minimap.append(MinimapRange(kind: .use, range: range))
+                }
+                index = end
+                continue
+            }
+            let rangeCommand = command == "crefrange" || command == "Crefrange"
+            let referenceCommand = rangeCommand || CompletionContextDetector.referenceCommands.contains(command)
             let citationCommand = CompletionContextDetector.citationCommands.contains(command)
             guard sectioning[command] != nil || referenceCommand || citationCommand
                     || ["include", "input", "subfile", "label", "bibitem", "begin", "bibliography", "addbibresource"]
@@ -560,9 +581,14 @@ private enum LanguageParser {
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: command, range: range))
                 continue
             }
-            let commandRange = try SourceRange(utf8Offset: commandStart, utf8Length: group.end - commandStart)
-            let value = trimmed(groupText(bytes, group.contentStart, group.contentEnd))
+            var value = trimmed(groupText(bytes, group.contentStart, group.contentEnd))
             index = group.end
+            // `\crefrange{a}{b}`: both labels are references.
+            if rangeCommand, let second = self.group(after: index, bytes: bytes) {
+                value += "," + groupText(bytes, second.contentStart, second.contentEnd)
+                index = second.end
+            }
+            let commandRange = try SourceRange(utf8Offset: commandStart, utf8Length: index - commandStart)
             if value.isEmpty {
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: command, range: commandRange))
                 continue

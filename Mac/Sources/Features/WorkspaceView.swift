@@ -514,6 +514,11 @@ struct WorkspaceView: View {
                     .truncationMode(.head)
             }
             Spacer()
+            if let note = workspace.navigationNote {
+                Text(verbatim: note)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("pitex.editor.navigationNote")
+            }
             if let notice = workspace.inlineCompletionNotice, settingsStore.aiAutocompletion {
                 Label(String(localized: "editor.inline_completion_off"), systemImage: "exclamationmark.triangle")
                     .lineLimit(1)
@@ -1176,6 +1181,130 @@ private struct CaretStatusText: View {
             if caret.selectedWords > 0 {
                 Text(verbatim: String(format: String(localized: "editor.selected_words"), caret.selectedWords))
                     .accessibilityIdentifier("pitex.editor.selectedWords")
+            }
+        }
+    }
+}
+
+/// Quick Open, Go to Line, Go to Symbol and Rename Label: a field over a
+/// list. ↑/↓ move the selection, Return or a click accepts, Escape closes.
+struct NavigationSheet: View {
+    @ObservedObject var workspace: WorkspaceModel
+    let prompt: NavigationPrompt
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var selection: String?
+    @State private var problem: String?
+    @FocusState private var fieldFocused: Bool
+
+    private var placeholder: String {
+        switch prompt {
+        case .quickOpen: String(localized: "navigation.quick_open_placeholder")
+        case .goToLine: String(localized: "navigation.go_to_line_placeholder")
+        case .goToSymbol: String(localized: "navigation.go_to_symbol_placeholder")
+        case .renameLabel: String(localized: "navigation.rename_title")
+        }
+    }
+
+    /// The label being renamed; nil for the pickers.
+    private var renaming: String? {
+        switch prompt {
+        case .renameLabel(let old): old
+        default: nil
+        }
+    }
+
+    var body: some View {
+        let items = workspace.navigationItems(prompt, query: query)
+        VStack(alignment: .leading, spacing: 10) {
+            if let old = renaming {
+                Text("navigation.rename_title")
+                    .font(.headline)
+                Text(verbatim: String(format: String(localized: "navigation.rename_message"), old))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            TextField(placeholder, text: $query)
+                .textFieldStyle(.roundedBorder)
+                .focused($fieldFocused)
+                // The field takes Return before the default button sees it.
+                .onSubmit { accept(items) }
+                .onKeyPress(.downArrow) { move(1, in: items) }
+                .onKeyPress(.upArrow) { move(-1, in: items) }
+                .onKeyPress(.escape) {
+                    dismiss()
+                    return .handled
+                }
+                .accessibilityIdentifier("pitex.navigation.field")
+            if let problem {
+                Text(verbatim: problem)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            if renaming != nil {
+                HStack {
+                    Spacer()
+                    Button("navigation.cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("navigation.rename_button") { accept(items) }
+                        .keyboardShortcut(.defaultAction)
+                }
+            } else if prompt != .goToLine {
+                ScrollViewReader { proxy in
+                    List(items, selection: $selection) { item in
+                        Button { workspace.acceptNavigationItem(item) } label: {
+                            HStack {
+                                Text(verbatim: item.title)
+                                    .lineLimit(1)
+                                    .padding(.leading, CGFloat(item.indent) * 12)
+                                Spacer()
+                                Text(verbatim: item.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .tag(item.id)
+                    }
+                    .onChange(of: selection) { _, id in
+                        if let id { proxy.scrollTo(id) }
+                    }
+                    .accessibilityIdentifier("pitex.navigation.list")
+                }
+                .frame(height: 320)
+            }
+        }
+        .padding(16)
+        .frame(width: 560)
+        .onAppear {
+            query = renaming ?? ""
+            selection = items.first?.id
+            fieldFocused = true
+        }
+        .onChange(of: query) {
+            problem = nil
+            selection = workspace.navigationItems(prompt, query: query).first?.id
+        }
+        .onExitCommand { dismiss() }
+    }
+
+    private func move(_ step: Int, in items: [NavigationItem]) -> KeyPress.Result {
+        guard !items.isEmpty else { return .ignored }
+        let current = items.firstIndex { $0.id == selection } ?? (step > 0 ? -1 : items.count)
+        selection = items[min(max(current + step, 0), items.count - 1)].id
+        return .handled
+    }
+
+    private func accept(_ items: [NavigationItem]) {
+        switch prompt {
+        case .goToLine:
+            _ = workspace.goToLine(query)
+        case .renameLabel(let old):
+            let name = query
+            Task { problem = await workspace.renameLabel(old, to: name) }
+        case .quickOpen, .goToSymbol:
+            if let item = items.first(where: { $0.id == selection }) ?? items.first {
+                workspace.acceptNavigationItem(item)
             }
         }
     }
