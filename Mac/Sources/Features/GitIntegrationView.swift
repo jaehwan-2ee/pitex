@@ -259,9 +259,9 @@ extension WorkspaceModel {
     }
 
     /// Sequential git steps inside the repository; first failure wins.
-    func gitOperation(_ steps: [[String]]) {
+    func gitOperation(_ steps: [[String]], onSuccess: (@MainActor () -> Void)? = nil) {
         let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree)) { root in
+        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree), onSuccess: onSuccess) { root in
             for args in steps {
                 guard !Task.isCancelled else { return "Git request cancelled" }
                 let result = await GitRunner.run(args, in: root, remote: remoteSync)
@@ -287,7 +287,11 @@ extension WorkspaceModel {
         }
     }
 
-    private func runGit(pullRemoteChanges: Bool, _ body: @Sendable @escaping (URL) async -> String?) {
+    private func runGit(
+        pullRemoteChanges: Bool,
+        onSuccess: (@MainActor () -> Void)? = nil,
+        _ body: @Sendable @escaping (URL) async -> String?
+    ) {
         guard let status = gitStatus, !gitBusy else { return }
         let root = URL(fileURLWithPath: status.root)
         let generation = projectGeneration
@@ -304,6 +308,7 @@ extension WorkspaceModel {
             let error = await body(root)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitError = error
+            if error == nil { onSuccess?() }
             if remoteSync != nil, pullRemoteChanges { await pullRemote() }
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitRuntime.operationTask = nil
@@ -332,17 +337,14 @@ extension WorkspaceModel {
         gitOperationAny([GitSupport.unstageAllArgs(), GitSupport.unstageAllNoHeadArgs()])
     }
 
-    /// VSCode "Commit": staged changes only; when nothing is staged the
-    /// button commits everything (stage-all first, like the VSCode prompt).
     func commitGit() {
-        guard let status = gitStatus else { return }
-        let message = gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty, !status.staged.isEmpty || !status.unstaged.isEmpty else { return }
-        var steps: [[String]] = []
-        if status.staged.isEmpty { steps.append(GitSupport.stageAllArgs()) }
-        steps.append(GitSupport.commitArgs(message, all: false))
-        gitOperation(steps)
-        gitCommitMessage = ""
+        guard let status = gitStatus,
+              let steps = GitSupport.commitSteps(status: status, message: gitCommitMessage) else { return }
+        // Cleared only once the commit went through, as on GTK: a busy or failed commit keeps the text.
+        let committed = gitCommitMessage
+        gitOperation(steps) { [weak self] in
+            if self?.gitCommitMessage == committed { self?.gitCommitMessage = "" }
+        }
     }
 
     func fetchGit() { gitOperation([GitSupport.fetchArgs]) }
@@ -583,7 +585,8 @@ extension WorkspaceModel {
                 return
             }
             let prompt = await Task.detached(priority: .utility) {
-                let changes = staged ? status.staged : status.unstaged
+                // What Commit would take: with nothing staged, tracked changes only.
+                let changes = staged ? status.staged : status.unstaged.filter { $0.kind != .untracked }
                 let files = changes.prefix(100).map { "\($0.kind.badge) \($0.path)" }
                 return Self.commitMessagePrompt(branch: status.branch, files: files, diff: diff.stdout, totalFiles: changes.count)
             }.value
@@ -1041,7 +1044,7 @@ struct GitIntegrationView: View {
                 .disabled(
                     workspace.gitCommitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || workspace.gitBusy
-                        || (status.staged.isEmpty && status.unstaged.isEmpty)
+                        || !status.hasCommittableChanges
                 )
                 .accessibilityIdentifier("pitex.git.commit")
 
@@ -1064,7 +1067,7 @@ struct GitIntegrationView: View {
                 .disabled(
                     workspace.gitBusy
                         || workspace.gitSuggestBusy
-                        || (status.staged.isEmpty && status.unstaged.isEmpty)
+                        || !status.hasCommittableChanges
                 )
                 .help(String(localized: "git.suggest_help"))
                 .accessibilityIdentifier("pitex.git.suggest")

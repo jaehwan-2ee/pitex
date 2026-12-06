@@ -426,6 +426,24 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertFalse(fileManager.fileExists(atPath: output.appendingPathComponent("manuscript/assets").path))
         XCTAssertFalse(fileManager.fileExists(atPath: output.appendingPathComponent("node_modules").path))
         XCTAssertEqual(try Data(contentsOf: manualPDF), Data("manual".utf8))
+        // Git never lists the live output, so a Commit that stages everything cannot sweep it in.
+        func git(_ arguments: [String]) throws -> String {
+            let process = Process()
+            let pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["git"] + arguments
+            process.currentDirectoryURL = fixture.target.projectRoot
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            return String(decoding: data, as: UTF8.self)
+        }
+        _ = try git(["init", "-q"])
+        let status = try git(["status", "--porcelain", "--untracked-files=all"])
+        XCTAssertFalse(status.contains(".pitex-live"), status)
+        XCTAssertTrue(status.contains("manuscript/main.tex"), status)
     }
 
     func testOutputChildSymlinkEscapeIsRejected() async throws {

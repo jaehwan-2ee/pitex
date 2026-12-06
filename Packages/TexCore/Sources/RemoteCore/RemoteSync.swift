@@ -276,10 +276,11 @@ enum RemoteScripts {
     /// symlink, even one pointing inside the project, refuses with
     /// `R/path` and exit 1 so the caller aborts before the compiler
     /// writes a byte. A missing ancestor (exit 2) is what `mkdir -p`
-    /// fills in.
+    /// fills in. A real `.pitex-live` gets a `.gitignore` of `*` (never
+    /// through a symlink), so the device's Git does not list live output.
     static let makeDirectories =
         #"cd -- "$1" || exit 3; shift; "# + ancestry
-        + #"; for p in "$@"; do case $p in ''|..|../*|*/../*|*/..|/*|./*|*/./*|*/.|.) printf 'R/%s\n' "$p"; exit 1 ;; esac; a "$p" || [ $? = 2 ] || { printf 'R/%s\n' "$p"; exit 1; }; [ -L "$p" ] && { printf 'R/%s\n' "$p"; exit 1; }; mkdir -p -- "$p" 2>/dev/null || { printf 'R/%s\n' "$p"; exit 1; }; printf 'D/%s\n' "$p"; done"#
+        + #"; for p in "$@"; do case $p in ''|..|../*|*/../*|*/..|/*|./*|*/./*|*/.|.) printf 'R/%s\n' "$p"; exit 1 ;; esac; a "$p" || [ $? = 2 ] || { printf 'R/%s\n' "$p"; exit 1; }; [ -L "$p" ] && { printf 'R/%s\n' "$p"; exit 1; }; mkdir -p -- "$p" 2>/dev/null || { printf 'R/%s\n' "$p"; exit 1; }; printf 'D/%s\n' "$p"; done; [ -d .pitex-live ] && [ ! -L .pitex-live ] && [ ! -e .pitex-live/.gitignore ] && [ ! -L .pitex-live/.gitignore ] && printf '*\n' > .pitex-live/.gitignore 2>/dev/null; :"#
 
     /// The device clock (`date +%s`), then `size mtime ctime inode ./path`
     /// for every mirrored file under $1 (GNU/busybox `stat -c`, else BSD

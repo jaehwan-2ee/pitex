@@ -377,6 +377,37 @@ fn remote_scripts_are_valid_single_line_sh() {
     }
 }
 
+/// A live build on the device keeps its output out of the device's Git,
+/// like the local `prepare_build_directory`, and never writes through a
+/// symlinked `.gitignore`.
+#[cfg(unix)]
+#[test]
+fn make_directories_ignores_live_output_in_git() {
+    let root = std::env::temp_dir().join(format!("pitex-mkdirs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let run = |root: &std::path::Path| {
+        let status = Command::new("/bin/sh")
+            .args(["-c", &remote_scripts::make_directories(), "sh"])
+            .arg(root)
+            .arg(".pitex-live/main")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+    };
+    run(&root);
+    assert!(root.join(".pitex-live/main").is_dir());
+    assert_eq!(std::fs::read_to_string(root.join(".pitex-live/.gitignore")).unwrap(), "*\n");
+
+    let other = root.join("elsewhere");
+    std::fs::write(&other, "keep").unwrap();
+    std::fs::remove_file(root.join(".pitex-live/.gitignore")).unwrap();
+    std::os::unix::fs::symlink(&other, root.join(".pitex-live/.gitignore")).unwrap();
+    run(&root);
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// The scripts Rust emits must be byte-identical to the ones Swift emits —
 /// the fixtures under Fixtures/expected/remote-scripts/ are written from
 /// `RemoteScripts` itself and checked on both platforms.

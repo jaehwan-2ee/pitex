@@ -668,6 +668,14 @@ public actor BuildOrchestrator {
         )
         let outputURL = try target.url(for: directory)
         try fileManager.createDirectory(at: outputURL, withIntermediateDirectories: true)
+        // Keep live outputs out of Git, so a Commit that stages everything cannot sweep them in.
+        if directory.hasPrefix(BuildTarget.liveDirectoryName + "/") {
+            let ignore = target.projectRoot
+                .appendingPathComponent(BuildTarget.liveDirectoryName)
+                .appendingPathComponent(".gitignore")
+            // withoutOverwriting (O_EXCL): never replaces a file and never writes through a symlink.
+            try? Data("*\n".utf8).write(to: ignore, options: .withoutOverwriting)
+        }
         try mirrorTeXSubdirectories(of: target.projectRoot, into: outputURL)
         let sourceURL = try sourceDirectory(for: target)
         if sourceURL.path != target.projectRoot.path {

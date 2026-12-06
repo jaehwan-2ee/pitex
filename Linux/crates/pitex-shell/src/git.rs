@@ -621,21 +621,14 @@ impl WorkspaceModel {
         ]);
     }
 
-    /// VSCode "Commit": staged changes only; when nothing is staged the
-    /// button commits everything (stage-all first, like the VSCode prompt).
     pub fn git_commit(&mut self) {
-        let Some(status) = self.git_status.as_ref() else {
+        let Some(steps) = self
+            .git_status
+            .as_ref()
+            .and_then(|status| git_core::commit_steps(status, &self.git_commit_message))
+        else {
             return;
         };
-        let message = self.git_commit_message.trim().to_string();
-        if message.is_empty() || (status.staged.is_empty() && status.unstaged.is_empty()) {
-            return;
-        }
-        let mut steps: Vec<Vec<String>> = Vec::new();
-        if status.staged.is_empty() {
-            steps.push(git_core::stage_all_args().map(String::from).to_vec());
-        }
-        steps.push(git_core::commit_args(&message, false));
         self.git_operation(steps, true);
     }
 
@@ -941,7 +934,7 @@ impl AppState {
     }
 
     /// VSCode "Commit": staged changes only; when nothing is staged the
-    /// button commits everything (stage-all first, like the VSCode prompt).
+    /// button commits the tracked changes (`git_core::commit_steps`).
     pub fn git_commit(&mut self) {
         self.model.git_commit();
         self.refresh_git_panel();
@@ -1065,12 +1058,18 @@ fn suggest_commit_message(
     let Some(executable) = locate_pi_executable_in(&tools.environment) else {
         return Err("Pitex Agent is not installed yet — see Settings → AI.".into());
     };
-    let files: Vec<String> = (if staged { &status.staged } else { &status.unstaged })
+    // What Commit would take: with nothing staged, tracked changes only.
+    let changes: Vec<&GitChange> = if staged {
+        status.staged.iter().collect()
+    } else {
+        status.unstaged.iter().filter(|c| c.kind != GitChangeKind::Untracked).collect()
+    };
+    let files: Vec<String> = changes
         .iter()
         .take(100)
         .map(|c| format!("{} {}", c.kind.badge(), c.path))
         .collect();
-    let total = if staged { status.staged.len() } else { status.unstaged.len() };
+    let total = changes.len();
     let prompt = commit_message_prompt(&status.branch, &files, &diff, total);
     let arguments = vec![
         "--no-session".to_string(),
