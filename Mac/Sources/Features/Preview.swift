@@ -1,4 +1,6 @@
+import CoreImage
 import PDFKit
+import SettingsFeature
 import SwiftUI
 import SyncTeXCore
 import TexDomain
@@ -16,6 +18,10 @@ struct Preview: View {
     @State private var markdownExport = MarkdownPDFExport()
     /// The PDF toolbar's Back/Forward retrace jumps made through links.
     @StateObject private var linkHistory = PDFLinkHistory()
+    /// Page, zoom and fit state of the PDF view, for the bar under it.
+    @StateObject private var viewControls = PDFViewControls()
+    /// The page-number field's text while the user edits it.
+    @State private var pageText = ""
     /// True inside the popped-out window — the toolbar's third button then
     /// offers Reattach instead of Detach.
     private let detached: Bool
@@ -170,6 +176,9 @@ struct Preview: View {
                     workspace: workspace,
                     highlightSync: settings.forwardSyncHighlight,
                     linkHistory: linkHistory,
+                    controls: viewControls,
+                    layout: settings.settings.pdf.pageLayout,
+                    inverted: settings.invertPDF,
                     onInverseSync: { page, point in
                         Task { await workspace.syncInverse(page: page, point: point) }
                     }
@@ -180,6 +189,8 @@ struct Preview: View {
                 // the column above it: a row that is inserted and removed on
                 // every typing cycle moved the PDF view by its own height.
                 .overlay(alignment: .top) { embeddedStatusOverlay }
+                Divider()
+                pdfNavigationBar
             } else {
                 embeddedStatusLine
                 buildFailureLine
@@ -194,6 +205,69 @@ struct Preview: View {
         }
         .frame(maxHeight: .infinity)
         .accessibilityIdentifier("pitex.preview")
+    }
+
+    /// Page number, zoom level, Fit Width and Dark PDF. Below the PDF, so the
+    /// toolbar above it keeps its layout.
+    private var pdfNavigationBar: some View {
+        HStack(spacing: 8) {
+            TextField(String(localized: "preview.page_number"), text: $pageText)
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 44)
+                .onSubmit {
+                    if let number = Int(pageText.trimmingCharacters(in: .whitespaces)) {
+                        viewControls.goToPage(number: number)
+                    }
+                    pageText = "\(viewControls.pageIndex + 1)"
+                }
+                .help(String(localized: "preview.page_number"))
+                .accessibilityIdentifier("pitex.pdf.pageNumber")
+            Text(verbatim: "/ \(viewControls.pageCount)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                viewControls.zoom(by: 1 / 1.15)
+            } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.zoom_out"))
+            .accessibilityIdentifier("pitex.pdf.zoomOut")
+            Text(verbatim: "\(Int((viewControls.scale * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .frame(minWidth: 40)
+                .accessibilityIdentifier("pitex.pdf.zoomLevel")
+            Button {
+                viewControls.zoom(by: 1.15)
+            } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.zoom_in"))
+            .accessibilityIdentifier("pitex.pdf.zoomIn")
+            Button {
+                viewControls.zoomToFit()
+            } label: {
+                Image(systemName: "arrow.left.and.right.square")
+                    .dimmedWhenDisabled()
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.autoScales)
+            .help(String(localized: "preview.zoom_auto"))
+            .accessibilityIdentifier("pitex.pdf.zoomFit")
+            Toggle(isOn: $settings.invertPDF) {
+                Image(systemName: settings.invertPDF ? "moon.fill" : "moon")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.invert"))
+            .accessibilityIdentifier("pitex.pdf.invert")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .onChange(of: viewControls.pageIndex, initial: true) { _, index in pageText = "\(index + 1)" }
     }
 
     private var syncTeXStatus: some View {
@@ -420,12 +494,53 @@ private struct PDFDocumentView: NSViewRepresentable {
     let workspace: AnyObject
     var highlightSync = false
     let linkHistory: PDFLinkHistory
+    let controls: PDFViewControls
+    var layout: PDFPageLayout = .continuous
+    var inverted = false
     var onInverseSync: (Int, SyncTeXCore.PDFPoint) -> Void = { _, _ in }
+
+    /// `PDFPreferences.pageLayout` in PDFKit terms.
+    static func displayMode(for layout: PDFPageLayout) -> PDFDisplayMode {
+        switch layout {
+        case .singlePage: .singlePage
+        case .continuous: .singlePageContinuous
+        case .twoUp: .twoUpContinuous
+        }
+    }
+
+    /// Dark PDF: inverts luma and keeps chroma (YIQ), so white paper turns
+    /// black, black text white, and figures keep their hue — the same matrix
+    /// the Linux preview applies to its rasters. A view filter only: the
+    /// document bytes, and so Download and Open External, are untouched.
+    static let darkPaper: CIFilter? = {
+        let (r, g, b) = (0.299 * 2, 0.587 * 2, 0.114 * 2)
+        return CIFilter(name: "CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 1 - r, y: -g, z: -b, w: 0),
+            "inputGVector": CIVector(x: -r, y: 1 - g, z: -b, w: 0),
+            "inputBVector": CIVector(x: -r, y: -g, z: 1 - b, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1),
+            "inputBiasVector": CIVector(x: 1, y: 1, z: 1, w: 0),
+        ])
+    }()
+
+    private func applyAppearance(to view: PDFView, _ coordinator: Coordinator) {
+        if coordinator.appliedLayout != layout {
+            coordinator.appliedLayout = layout
+            view.displayMode = Self.displayMode(for: layout)
+            view.displaysAsBook = false
+        }
+        if coordinator.appliedInverted != inverted {
+            coordinator.appliedInverted = inverted
+            view.wantsLayer = true
+            view.layerUsesCoreImageFilters = true
+            view.contentFilters = inverted ? Self.darkPaper.map { [$0] } ?? [] : []
+        }
+    }
 
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        view.displayMode = .singlePageContinuous
+        applyAppearance(to: view, context.coordinator)
         view.displaysPageBreaks = true
         view.document = PDFDocument(data: data)
 
@@ -455,6 +570,7 @@ private struct PDFDocumentView: NSViewRepresentable {
         context.coordinator.highlightSync = highlightSync
         context.coordinator.linkHistory = linkHistory
         linkHistory.attach(view, target: target)
+        controls.attach(view)
 
         NotificationCenter.default.addObserver(
             context.coordinator,
@@ -468,6 +584,8 @@ private struct PDFDocumentView: NSViewRepresentable {
     func updateNSView(_ view: PDFView, context: Context) {
         context.coordinator.onInverseSync = onInverseSync
         context.coordinator.highlightSync = highlightSync
+        applyAppearance(to: view, context.coordinator)
+        controls.attach(view)
         let sameTarget = context.coordinator.renderedTarget == target
         // Fast path: Data is a value type over shared storage, so the same
         // buffer compares equal by base address without a multi-MB memcmp
@@ -566,6 +684,9 @@ private struct PDFDocumentView: NSViewRepresentable {
         /// distinguishes a rebuild of the same target (preserve
         /// position) from a target or workspace switch (reset).
         var renderedTarget = ""
+        /// Layout and Dark PDF last applied to the view (nil: not yet).
+        var appliedLayout: PDFPageLayout?
+        var appliedInverted: Bool?
         var syncMonitor: Any?
         weak var linkHistory: PDFLinkHistory?
         /// The previously displayed document, kept alive one swap: PDFView
@@ -1182,6 +1303,62 @@ final class PDFLinkHistory: ObservableObject {
               let index = view.document?.index(for: page), index != NSNotFound
         else { return nil }
         return Position(page: index, point: destination.point)
+    }
+}
+
+/// Page, zoom and fit state of the PDF view, published for the bar under it.
+@MainActor
+final class PDFViewControls: ObservableObject {
+    @Published private(set) var pageIndex = 0
+    @Published private(set) var pageCount = 0
+    @Published private(set) var scale: CGFloat = 1
+    @Published private(set) var autoScales = true
+    private weak var pdfView: PDFView?
+    private var observers: [NSObjectProtocol] = []
+
+    func attach(_ view: PDFView) {
+        guard view !== pdfView else { return }
+        pdfView = view
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = [Notification.Name.PDFViewPageChanged, .PDFViewScaleChanged, .PDFViewDocumentChanged].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        // Called from a SwiftUI view update, where publishing is not allowed.
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.refresh() } }
+    }
+
+    private func refresh() {
+        guard let view = pdfView else { return }
+        let document = view.document
+        let index = view.currentPage.flatMap { document?.index(for: $0) }
+        pageCount = document?.pageCount ?? 0
+        pageIndex = index == nil || index == NSNotFound ? 0 : index!
+        scale = view.scaleFactor
+        autoScales = view.autoScales
+    }
+
+    /// 1-based, clamped to the document.
+    func goToPage(number: Int) {
+        guard let view = pdfView, let document = view.document, document.pageCount > 0,
+              let page = document.page(at: min(max(number, 1), document.pageCount) - 1) else { return }
+        view.go(to: page)
+    }
+
+    /// Zoom leaves fit-width, from the scale on screen; the range matches Linux.
+    func zoom(by factor: CGFloat) {
+        guard let view = pdfView else { return }
+        let scale = view.scaleFactor
+        view.autoScales = false
+        view.scaleFactor = min(max(scale * factor, 0.4), 6)
+        refresh()
+    }
+
+    /// PDFView `autoScales`: fit the page width to the pane again.
+    func zoomToFit() {
+        pdfView?.autoScales = true
+        refresh()
     }
 }
 
