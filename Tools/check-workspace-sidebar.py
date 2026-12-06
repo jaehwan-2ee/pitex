@@ -291,6 +291,22 @@ import SwiftUI
         try bitmap.representation(using: .png, properties: [:])!
             .write(to: URL(fileURLWithPath: "/tmp/pitex-workspace-sidebar-proof.png"))
 
+        // 9b. A draft renamed to a name the editor cannot open is saved first, so no hidden session keeps it.
+        try "\\section{Notes}\n".write(to: projectDir.appendingPathComponent("notes.tex"), atomically: true, encoding: .utf8)
+        await workspace.rescanProjectNow()
+        await workspace.activateDocument(projectDir.appendingPathComponent("notes.tex"))
+        await replaceEditorText("\\section{Notes}\nDraft.\n")
+        let renamedOut = await workspace.renameWorkspaceItem(
+            at: "notes.tex", to: "notes.tex.bak", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedOut, "Renaming notes.tex to notes.tex.bak failed")
+        let backup = try String(contentsOf: projectDir.appendingPathComponent("notes.tex.bak"), encoding: .utf8)
+        require(backup == "\\section{Notes}\nDraft.\n", "A draft renamed to a non-source name must be saved: \(backup)")
+        require(!workspace.registeredSessions.contains { $0.path.rawValue.hasPrefix("notes.tex") },
+                "No hidden session may keep the renamed draft")
+        print("PASS dirty rename to a non-source name saves the draft instead of hiding it")
+
         // 10. Remote SSH unavailable guards + remote path copy.
         let fakeConn = SSHConnection(name: "lab", destination: "lab.example")
         let fakeProj = RemoteProject(connection: fakeConn, remoteRoot: "/home/alice/paper")

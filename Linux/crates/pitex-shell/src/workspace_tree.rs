@@ -1413,6 +1413,7 @@ impl AppState {
             return Ok(root.join(old_rel));
         }
         let old_abs = join_rel(&root, old_rel);
+        self.refuse_conflicted_move(std::slice::from_ref(&old_abs))?;
         let new_abs = if let Some(remote) = &self.model.remote {
             remote
                 .sync
@@ -1426,6 +1427,26 @@ impl AppState {
         self.workspace_selection.remap_prefix(old_rel, &new_rel);
         self.finish_after_moves(&moves, offer_ref_update);
         Ok(new_abs)
+    }
+
+    /// An open file with an unresolved external-change conflict is resolved
+    /// before it moves, as on the Mac: a moved buffer would lose its conflict.
+    fn refuse_conflicted_move(&self, sources: &[PathBuf]) -> Result<(), String> {
+        let Some(root) = self.model.project_url.as_ref() else { return Ok(()) };
+        let sources: Vec<PathBuf> = sources.iter().map(|p| standardize(p.clone())).collect();
+        for session in &self.model.registered_sessions {
+            let snapshot = session.snapshot();
+            let path = standardize(root.join(snapshot.path.raw_value()));
+            if snapshot.save_state == document_session_core::DocumentSaveState::Conflicted
+                && sources.iter().any(|source| path.starts_with(source))
+            {
+                return Err(format!(
+                    "The file {} has an unresolved external-change conflict. Resolve it before moving it.",
+                    snapshot.path.raw_value()
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
@@ -2132,6 +2153,8 @@ impl AppState {
             .project_url
             .clone()
             .ok_or_else(|| "No project is open.".to_string())?;
+        let sources: Vec<PathBuf> = ops.iter().map(|op| op.source.clone()).collect();
+        self.refuse_conflicted_move(&sources)?;
         let replaced_dests: Vec<PathBuf> = if policy == ConflictChoice::Replace {
             ops.iter()
                 .filter(|o| o.conflict || std::fs::symlink_metadata(&o.dest).is_ok())
@@ -2644,6 +2667,17 @@ mod gtk_tests {
             assert_eq!(snapshot.text.to_string(), draft);
             assert_eq!(snapshot.save_state, document_session_core::DocumentSaveState::Dirty);
         }
+        // A buffer in conflict with an external change is resolved before it moves.
+        std::fs::write(project.join("chapters/context.tex"), "\\section{Changed elsewhere}\n").unwrap();
+        state.borrow_mut().model.process_disk_change(&project.join("chapters/context.tex"), true);
+        assert_eq!(
+            state.borrow().model.document_snapshot.as_ref().unwrap().save_state,
+            document_session_core::DocumentSaveState::Conflicted
+        );
+        assert!(state.borrow_mut().workspace_rename_entry("chapters/context.tex", "elsewhere.tex", false).is_err());
+        assert!(project.join("chapters/context.tex").is_file());
+        std::fs::write(project.join("chapters/context.tex"), "\\section{Intro}\n").unwrap();
+        state.borrow_mut().model.resolve_conflict(true);
         set_text("\\section{Intro}\n");
         state.borrow_mut().workspace_rename_entry("chapters/context.tex", "background.tex", false).unwrap();
 

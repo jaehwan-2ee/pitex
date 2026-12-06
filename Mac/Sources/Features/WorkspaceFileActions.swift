@@ -895,6 +895,27 @@ extension WorkspaceModel {
         await environment?.editor.flushPendingChanges()
         await waitForPendingWrites()
         let affected = affectedOpenDocuments(for: [oldPath], root: root)
+        // A conflict is resolved first. A draft whose new name the editor cannot open is saved,
+        // since its tab closes; every other draft moves unsaved.
+        var saveFirst: Set<String> = []
+        for session in registeredSessions {
+            let snapshot = await session.snapshot()
+            let rel = snapshot.path.rawValue
+            guard rel == oldPath || (isDirectory && rel.hasPrefix(oldPath + "/")) else { continue }
+            if snapshot.saveState == .conflicted {
+                workspaceOperationNotice = "The file \(rel) has an unresolved external-change conflict. Resolve it before moving it."
+                return nil
+            }
+            let newRel = newPath + String(rel.dropFirst(oldPath.count))
+            if snapshot.saveState == .dirty, !Self.isSourceFile(URL(fileURLWithPath: newRel)) { saveFirst.insert(rel) }
+        }
+        if !saveFirst.isEmpty {
+            if let problem = await persistDirtySessions(onlyPaths: saveFirst) {
+                workspaceOperationNotice = problem
+                return nil
+            }
+            await waitForPendingWrites()
+        }
         let wasActive = activeDocumentURL.flatMap { active in
             affected.contains(where: { $0.standardizedFileURL == active.standardizedFileURL }) ? active : nil
         }
