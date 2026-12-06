@@ -45,9 +45,11 @@ jobs:
     strategy:
       matrix:
         os: [macos-latest, ubuntu-24.04, windows-latest]
-    # Back on GitHub-hosted runners while the owner's M2 (self-hosted runner
-    # "mini-m2", label pitex-m2) is offline.
-    runs-on: ${{ matrix.os }}
+    # The macOS leg runs on the owner's M2 (self-hosted runner "mini-m2") for
+    # pushes, manual runs and pull requests from branches of this repository;
+    # hosted macOS runners wait hours in the queue. Fork pull requests stay on
+    # GitHub-hosted runners. Headless only: window jobs use pitex-gui.
+    runs-on: ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && fromJSON('["self-hosted","macOS","pitex-m2"]') || matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -924,9 +926,9 @@ jobs:
 
   macos-preview-engine:
     name: macOS embedded preview helpers
-    # Hosted while the M2 runner is offline; the dependency step below
-    # installs everything a hosted image lacks.
-    runs-on: macos-latest
+    # Same routing as the macOS leg of `updates`; on a hosted image the
+    # dependency step below installs everything the M2 already has.
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'macos-latest' || fromJSON('["self-hosted","macOS","pitex-m2"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
