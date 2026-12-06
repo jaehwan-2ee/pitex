@@ -81,6 +81,31 @@ final class BufferRecoveryTests: XCTestCase {
         _ = orphans
     }
 
+    func testACrashBeforeTheLockIsRenamedLeavesNothingBehind() throws {
+        let base = try temporaryDirectory("pending")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let stale = base.appendingPathComponent("4242-000000001")
+        try FileManager.default.createDirectory(at: stale, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: stale.appendingPathComponent("lock.pending").path, contents: Data())
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-120)],
+                                              ofItemAtPath: stale.appendingPathComponent("lock.pending").path)
+        // Just created: it may be a live process that has not locked it yet.
+        let starting = base.appendingPathComponent("4243-000000002")
+        try FileManager.default.createDirectory(at: starting, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: starting.appendingPathComponent("lock.pending").path, contents: Data())
+        let live = try RecoveryStore(base: base)
+
+        var orphans: RecoveryOrphans? = RecoveryOrphans(base: base, own: live.directory)
+        XCTAssertEqual(orphans?.buffers, [])
+        orphans = nil
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: starting.appendingPathComponent("lock.pending").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: live.directory.path))
+        live.close()
+        _ = orphans
+    }
+
     func testACleanExitAndADiscardLeaveNothing() async throws {
         let base = try temporaryDirectory("clean")
         defer { try? FileManager.default.removeItem(at: base) }

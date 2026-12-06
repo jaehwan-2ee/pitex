@@ -11,6 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "lock";
+/// Far longer than the moment between creating `lock.pending` and renaming it.
+const PENDING_STALE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One unsaved buffer: the text and the disk hash it was based on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +159,19 @@ impl Orphans {
             if own == Some(dir.as_path()) {
                 continue;
             }
-            let Ok(Some(lock)) = lock(&dir.join(LOCK), false) else { continue };
+            // `lock.pending` alone and old: the process died before renaming it, so the folder holds
+            // no copies. A fresh one may belong to a process that has opened but not yet locked it.
+            let Ok(Some(lock)) = lock(&dir.join(LOCK), false).or_else(|_| {
+                let pending = dir.join(format!("{LOCK}.pending"));
+                let stale = std::fs::metadata(&pending)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > PENDING_STALE);
+                if stale { lock(&pending, false) } else { Ok(None) }
+            }) else {
+                continue;
+            };
             let Ok(files) = std::fs::read_dir(&dir) else { continue };
             for file in files.flatten().map(|entry| entry.path()) {
                 if file.extension().is_some_and(|e| e == "json") {
