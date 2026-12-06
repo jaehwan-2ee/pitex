@@ -117,6 +117,28 @@ import PDFKit
         try await wait("Fit restores the fitted scale") { controls.autoScales && abs(view.scaleFactor - fitted) < 0.01 }
         print("PASS zoom: from the fitted scale, 20%–600%, Fit restores")
 
+        // Fit Page: the whole 600 pt page in the pane, never wider than Fit
+        // Width, kept through a resize; a zoom leaves it.
+        func pageFits() -> Bool {
+            let height = 600 * view.scaleFactor
+            return height <= view.bounds.height && height > view.bounds.height - 40
+        }
+        controls.zoomToFitPage()
+        require(controls.fitsPage && !controls.autoScales && pageFits() && view.scaleFactor < fitted,
+                "Fit Page must show the whole page, got scale \(view.scaleFactor) in a \(view.bounds.height) pt pane")
+        window.setContentSize(NSSize(width: 420, height: 380))
+        try await wait("Fit Page follows a shorter pane") { controls.fitsPage && view.bounds.height < 400 && pageFits() }
+        window.setContentSize(NSSize(width: 420, height: 500))
+        try await wait("Fit Page follows a taller pane") { controls.fitsPage && view.bounds.height > 480 && pageFits() }
+        controls.zoom(by: 1.15)
+        require(!controls.fitsPage, "a zoom must leave Fit Page")
+        controls.zoomToFitPage()
+        controls.zoomToFit()
+        try await wait("Fit Width restores the fitted scale") {
+            !controls.fitsPage && controls.autoScales && abs(view.scaleFactor - fitted) < 0.01
+        }
+        print("PASS Fit Page: whole page, follows the pane, left by a zoom, Fit Width restores")
+
         // Outline: flattened depth-first; an entry jumps to its page.
         require(controls.outline.map(\.title) == ["Introduction", "Results", "Table 3"]
                 && controls.outline.map(\.depth) == [0, 0, 1],
@@ -126,46 +148,58 @@ import PDFKit
         print("PASS outline: nested entries and jump")
 
         // Find: case-insensitive, starts at the first hit at or after the
-        // page on screen, steps with wrap-around.
-        controls.goToPage(number: 4)
-        try await wait("page 4 again") { controls.pageIndex == 3 }
-        controls.find("BODY TEXT")
-        try await wait("eight hits") { !controls.searching && controls.findCount == 8 }
-        require(controls.findIndex == 3, "the first hit must be the one on page 4, got \(String(describing: controls.findIndex))")
-        require(view.highlightedSelections?.count == 8 && view.currentSelection != nil,
-                "hits must be highlighted and the current one selected")
-        // The page of the selected hit; `currentPage` may be a neighbor that fills more of the view.
-        func selectedPage() -> Int? {
-            view.currentSelection?.pages.first.flatMap { view.document?.index(for: $0) }
-        }
-        for expected in [4, 5, 6, 7, 0] {
-            controls.findStep(forward: true)
-            require(controls.findIndex == expected && selectedPage() == expected,
-                    "Next must select hit \(expected), got \(String(describing: controls.findIndex)) on page \(String(describing: selectedPage()))")
-        }
-        controls.findStep(forward: false)
-        require(controls.findIndex == 7 && selectedPage() == 7, "Previous from the first hit must wrap to the last")
-
-        // Dark PDF: the filter is its own inverse, so marks colored through
-        // it come back as themselves; hits are recolored when it toggles.
+        // page on screen, steps with wrap-around. Hits are yellow and the
+        // current one orange; it is not the view's selection.
         let yellow = NSColor.systemYellow.withAlphaComponent(0.5).usingColorSpace(.sRGB)!
+        let orange = NSColor.systemOrange.withAlphaComponent(0.6).usingColorSpace(.sRGB)!
         func close(_ a: NSColor?, _ b: NSColor) -> Bool {
             guard let a = a?.usingColorSpace(.sRGB), let b = b.usingColorSpace(.sRGB) else { return false }
             return abs(a.redComponent - b.redComponent) < 0.01 && abs(a.greenComponent - b.greenComponent) < 0.01
                 && abs(a.blueComponent - b.blueComponent) < 0.01 && abs(a.alphaComponent - b.alphaComponent) < 0.01
         }
+        /// Pages of the hits drawn in `color`.
+        func hitPages(_ color: NSColor) -> [Int] {
+            (view.highlightedSelections ?? []).filter { close($0.color, color) }
+                .compactMap { $0.pages.first.flatMap { view.document?.index(for: $0) } }
+        }
+        controls.goToPage(number: 4)
+        try await wait("page 4 again") { controls.pageIndex == 3 }
+        controls.find("BODY TEXT")
+        try await wait("eight hits") { !controls.searching && controls.findCount == 8 }
+        require(controls.findIndex == 3, "the first hit must be the one on page 4, got \(String(describing: controls.findIndex))")
+        require(hitPages(orange) == [3] && hitPages(yellow) == [0, 1, 2, 4, 5, 6, 7] && view.currentSelection == nil,
+                "the hit on page 4 must be orange, the others yellow, and nothing selected; orange on \(hitPages(orange))")
+        for expected in [4, 5, 6, 7, 0] {
+            controls.findStep(forward: true)
+            require(controls.findIndex == expected && hitPages(orange) == [expected],
+                    "Next must mark hit \(expected), got \(String(describing: controls.findIndex)), orange on \(hitPages(orange))")
+        }
+        try await wait("wrapping forward shows page 1") { controls.pageIndex == 0 }
+        controls.findStep(forward: false)
+        require(controls.findIndex == 7 && hitPages(orange) == [7], "Previous from the first hit must wrap to the last")
+
+        // Dark PDF: the filter is its own inverse, so marks colored through
+        // it come back as themselves; hits are recolored when it toggles.
         require(close(NSColor.white.onPaper(inverted: true), .black) && close(NSColor.black.onPaper(inverted: true), .white),
                 "Dark PDF must swap black and white")
         let teal = NSColor(srgbRed: 0.3, green: 0.5, blue: 0.6, alpha: 0.4)
         require(close(teal.onPaper(inverted: true).onPaper(inverted: true), teal) && close(teal.onPaper(inverted: false), teal),
                 "the Dark PDF mapping must be its own inverse")
-        require(close(view.highlightedSelections?.first?.color, yellow), "hits are yellow on light paper")
+        require(hitPages(yellow).count == 7, "hits are yellow on light paper")
+        // In a dark window the filter must still see light-appearance colors:
+        // the dark selection color would come out pale under white text.
+        func appearance() -> NSAppearance.Name? { view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) }
+        window.appearance = NSAppearance(named: .darkAqua)
+        require(appearance() == .darkAqua, "the PDF view follows its window's appearance")
         controls.inverted = true
-        require(close(view.highlightedSelections?.first?.color, yellow.onPaper(inverted: true))
-                && !close(view.highlightedSelections?.first?.color, yellow),
+        require(hitPages(yellow.onPaper(inverted: true)).count == 7 && hitPages(orange.onPaper(inverted: true)) == [7]
+                && hitPages(yellow).isEmpty && hitPages(orange).isEmpty,
                 "hits must be recolored for the Dark PDF filter")
+        require(appearance() == .aqua, "Dark PDF must draw light-appearance colors under its filter")
         controls.inverted = false
-        require(close(view.highlightedSelections?.first?.color, yellow), "hits must return to yellow")
+        require(hitPages(yellow).count == 7 && hitPages(orange) == [7], "hits must return to yellow and orange")
+        require(appearance() == .darkAqua, "without Dark PDF the view follows the window again")
+        window.appearance = nil
         print("PASS find: count, start page, stepping, wrap-around and Dark PDF colors")
 
         controls.find("no such words")
@@ -173,11 +207,11 @@ import PDFKit
         require(controls.findIndex == nil && view.highlightedSelections == nil, "a query without hits must clear the highlights")
         controls.find("text on page 3")
         try await wait("one hit") { !controls.searching && controls.findCount == 1 }
-        // Closing the bar clears the query: no hit may stay selected.
+        // Closing the bar clears the query: no hit may stay marked.
         controls.find("")
         require(controls.findCount == 0 && controls.findIndex == nil && view.highlightedSelections == nil
-                && (view.currentSelection?.string ?? "").isEmpty,
-                "clearing the search must drop the highlights and the selected hit")
+                && view.currentSelection == nil,
+                "clearing the search must drop the highlights and select nothing")
         print("PASS find: no matches and clearing")
     }
 }

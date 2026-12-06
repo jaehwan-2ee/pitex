@@ -290,8 +290,18 @@ struct Preview: View {
             }
             .buttonStyle(.borderless)
             .disabled(viewControls.autoScales)
-            .help(String(localized: "preview.zoom_auto"))
+            .help(String(localized: "preview.fit_width"))
             .accessibilityIdentifier("pitex.pdf.zoomFit")
+            Button {
+                viewControls.zoomToFitPage()
+            } label: {
+                Image(systemName: "arrow.up.and.down.square")
+                    .dimmedWhenDisabled()
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.fitsPage)
+            .help(String(localized: "preview.fit_page"))
+            .accessibilityIdentifier("pitex.pdf.zoomFitPage")
             Toggle(isOn: $settings.invertPDF) {
                 Image(systemName: settings.invertPDF ? "moon.fill" : "moon")
             }
@@ -1455,6 +1465,10 @@ final class PDFViewControls: ObservableObject {
     @Published private(set) var pageCount = 0
     @Published private(set) var scale: CGFloat = 1
     @Published private(set) var autoScales = true
+    /// Fit Page is on. PDFKit has no such mode: the scale is set here, and
+    /// again when the pane resizes or the layout changes.
+    @Published private(set) var fitsPage = false
+    private var fitPageScale: CGFloat = 0
     /// The document's outline, flattened depth-first.
     @Published private(set) var outline: [PDFOutlineEntry] = []
     @Published private(set) var findCount = 0
@@ -1470,23 +1484,41 @@ final class PDFViewControls: ObservableObject {
     var documentData: Data?
     /// A search stops collecting here, like the Linux preview.
     private static let findLimit = 5_000
+    /// Hits are yellow and the current one orange, as on Linux. The current
+    /// hit is not the view's selection: the system draws that in its own
+    /// color, which Dark PDF's filter can turn pale under the white text.
     private static let hitColor = NSColor.systemYellow.withAlphaComponent(0.5)
+    private static let currentHitColor = NSColor.systemOrange.withAlphaComponent(0.6)
     /// Dark PDF is on: hits are colored so its filter does not turn them dark.
     var inverted = false {
         didSet {
             guard inverted != oldValue else { return }
-            found.forEach { $0.color = Self.hitColor.onPaper(inverted: inverted) }
             showHits(reveal: false)
+            applyPaperAppearance()
         }
+    }
+
+    /// Dark PDF shows light-appearance colors through its filter. In a dark
+    /// window the selection color and the gap between pages are dark, and the
+    /// filter would turn them pale: white text on a pale selection.
+    private func applyPaperAppearance() {
+        pdfView?.appearance = inverted ? NSAppearance(named: .aqua) : nil
     }
 
     func attach(_ view: PDFView) {
         guard view !== pdfView else { return }
         pdfView = view
+        applyPaperAppearance()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = [Notification.Name.PDFViewPageChanged, .PDFViewScaleChanged].map { name in
             NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        // A resize arrives inside a layout pass, where publishing is not allowed.
+        observers += [NSView.frameDidChangeNotification, .PDFViewDisplayModeChanged].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.applyFitPage() } }
             }
         }
         observers.append(NotificationCenter.default.addObserver(
@@ -1502,6 +1534,7 @@ final class PDFViewControls: ObservableObject {
     /// search runs again on the new bytes without moving the view.
     private func documentChanged() {
         refresh()
+        applyFitPage()
         outline = pdfView?.document?.outlineRoot.map(PDFOutlineEntry.flatten) ?? []
         search(findQuery, reveal: false)
     }
@@ -1529,8 +1562,6 @@ final class PDFViewControls: ObservableObject {
             findCount = 0
             findIndex = nil
             showHits(reveal: false)
-            // The selected hit stays selected otherwise, still highlighted.
-            pdfView?.clearSelection()
             return
         }
         searching = true
@@ -1548,9 +1579,7 @@ final class PDFViewControls: ObservableObject {
             self.searching = false
             let previous = self.findIndex
             self.found = hits.compactMap { hit in
-                let selection = document.page(at: hit.page)?.selection(for: hit.range)
-                selection?.color = Self.hitColor.onPaper(inverted: self.inverted)
-                return selection
+                document.page(at: hit.page)?.selection(for: hit.range)
             }
             self.findCount = self.found.count
             if reveal {
@@ -1574,9 +1603,11 @@ final class PDFViewControls: ObservableObject {
 
     private func showHits(reveal: Bool) {
         guard let view = pdfView else { return }
+        for (index, hit) in found.enumerated() {
+            hit.color = (index == findIndex ? Self.currentHitColor : Self.hitColor).onPaper(inverted: inverted)
+        }
         view.highlightedSelections = found.isEmpty ? nil : found
         guard reveal, let index = findIndex, found.indices.contains(index) else { return }
-        view.setCurrentSelection(found[index], animate: false)
         view.go(to: found[index])
     }
 
@@ -1598,6 +1629,8 @@ final class PDFViewControls: ObservableObject {
         pageIndex = index == nil || index == NSNotFound ? 0 : index!
         scale = view.scaleFactor
         autoScales = view.autoScales
+        // A pinch or any other scale leaves Fit Page.
+        if fitsPage, abs(view.scaleFactor - fitPageScale) > 0.001 { fitsPage = false }
     }
 
     /// 1-based, clamped to the document.
@@ -1611,6 +1644,7 @@ final class PDFViewControls: ObservableObject {
     func zoom(by factor: CGFloat) {
         guard let view = pdfView else { return }
         let scale = view.scaleFactor
+        fitsPage = false
         view.autoScales = false
         // The fit range, so Zoom Out from a small fitted scale never zooms in.
         view.scaleFactor = min(max(scale * factor, 0.2), 6)
@@ -1619,7 +1653,29 @@ final class PDFViewControls: ObservableObject {
 
     /// PDFView `autoScales`: fit the page width to the pane again.
     func zoomToFit() {
+        fitsPage = false
         pdfView?.autoScales = true
+        refresh()
+    }
+
+    /// Fit Page: the whole page in the pane, never wider than Fit Width.
+    func zoomToFitPage() {
+        fitsPage = true
+        applyFitPage()
+    }
+
+    private func applyFitPage() {
+        guard fitsPage, let view = pdfView, let page = view.currentPage ?? view.document?.page(at: 0) else { return }
+        let box = page.bounds(for: view.displayBox).size
+        let pageHeight = page.rotation % 180 == 0 ? box.height : box.width
+        let margins = view.displaysPageBreaks ? view.pageBreakMargins : NSEdgeInsets()
+        let room = view.bounds.height - margins.top - margins.bottom
+        guard pageHeight > 0, room > 0 else { return }
+        let fit = min(view.scaleFactorForSizeToFit, room / pageHeight)
+        // Before the scale changes: the change notification compares against it.
+        fitPageScale = min(max(fit, 0.2), 6)
+        view.autoScales = false
+        view.scaleFactor = fitPageScale
         refresh()
     }
 }
@@ -1688,7 +1744,10 @@ private struct PDFThumbnails: NSViewRepresentable {
         if view.pdfView !== pdfView { view.pdfView = pdfView }
         // Dark PDF covers the thumbnails too, as on Linux.
         let filters = inverted ? PDFDocumentView.darkPaper : []
-        if view.contentFilters.count != filters.count { view.contentFilters = filters }
+        if view.contentFilters.count != filters.count {
+            view.contentFilters = filters
+            view.appearance = inverted ? NSAppearance(named: .aqua) : nil
+        }
     }
 }
 
