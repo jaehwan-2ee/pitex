@@ -256,6 +256,43 @@ final class EditorMacAdapterMutationTests: XCTestCase {
     }
 
     @MainActor
+    func testTypedDelimitersPairButPasteAndTheDisabledSettingDoNot() async throws {
+        let session = GatedEditorSession(text: "x = ")
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        let typed = NSRange(location: NSNotFound, length: 0)
+        view.setSelectedRange(NSRange(location: 4, length: 0))
+
+        view.insertText("$", replacementRange: typed)
+        assertNative(view, "x = $$", caret: 5)
+        view.deleteBackward(nil)
+        assertNative(view, "x = ", caret: 4)
+        view.insertText("{", replacementRange: typed)
+        view.insertText("a", replacementRange: typed)
+        view.insertText("}", replacementRange: typed)
+        assertNative(view, "x = {a}", caret: 7)
+
+        let pasteboard = NSPasteboard.general
+        let previousPasteboard = pasteboard.string(forType: .string)
+        defer {
+            pasteboard.clearContents()
+            if let previousPasteboard { pasteboard.setString(previousPasteboard, forType: .string) }
+        }
+        pasteboard.clearContents()
+        pasteboard.setString("{", forType: .string)
+        view.paste(nil)
+        assertNative(view, "x = {a}{", caret: 8)
+
+        adapter.setCompletesDelimiters(false)
+        view.insertText("(", replacementRange: typed)
+        assertNative(view, "x = {a}{(", caret: 9)
+        await session.releaseAll()
+        try await waitUntil("the session holds the typed text") { await session.currentText == "x = {a}{(" }
+    }
+
+    @MainActor
     func testActualNativeBufferWinsOverAnIncompleteChangeProposal() async throws {
         let original = paragraph + "\n\n" + following
         let expected = paragraph + " addition\n\n" + following

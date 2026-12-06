@@ -531,6 +531,9 @@ jobs:
           done
           GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --test project_replace -- --ignored --nocapture
         working-directory: Linux
+      - name: Typed delimiters pair in one undo step
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib auto_pair_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Native GTK editing and PDF worker checks
         run: xvfb-run -a cargo test -p pitex-shell --test native -- --ignored
         working-directory: Linux

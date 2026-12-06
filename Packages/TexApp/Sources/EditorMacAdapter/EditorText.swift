@@ -11,6 +11,23 @@ public struct LineIndentEdit: Equatable {
     public var selection: NSRange
 }
 
+/// What a typed delimiter or Backspace does instead of the default edit.
+/// Mirrors Rust `editor_feature::auto_pair::PairAction`.
+public enum PairAction: Equatable {
+    /// Replace the selection with `open`, the selection, then `close`. The
+    /// wrapped text stays selected; an empty selection leaves the caret
+    /// between the pair.
+    case surround(open: String, close: String)
+    /// Move the caret past the next character instead of typing it.
+    case typeOver
+    /// A closer typed after a backslash, with the same escaped closer next
+    /// (`\[x\‸\]` then `]`): drop the typed backslash and move the caret past
+    /// the escaped closer that follows.
+    case typeOverEscaped
+    /// Delete the character before the caret and `after` UTF-16 units after it.
+    case deletePair(after: Int)
+}
+
 enum EditorText {
     static func lineCommentEdit(text: String, selection: NSRange) -> LineCommentEdit {
         let nsText = text as NSString
@@ -62,6 +79,74 @@ enum EditorText {
         let end = max(lineRange.location, NSMaxRange(clamped) + delta)
         return LineIndentEdit(range: lineRange, replacement: replacement,
                               selection: NSRange(location: start, length: end - start))
+    }
+
+    /// Auto-closing of `{}`, `[]`, `()`, `$$`, `\(\)`, `\[\]` and `\{\}`
+    /// for typing `typed` over `selected`, or nil to type it normally.
+    /// `before` and `after` are the caret line's text around the selection.
+    /// Mirrors Rust `editor_feature::auto_pair::typed`; both run
+    /// `Fixtures/editor/auto-pair.json`.
+    static func pairAction(before: String, selected: String, after: String, typed: Character) -> PairAction? {
+        let escaped = endsEscaped(before)
+        if !selected.isEmpty {
+            guard !escaped, let close = closer(for: typed, escaped: false) else { return nil }
+            return .surround(open: String(typed), close: close)
+        }
+        if "}])".contains(typed), !escaped, after.first == typed { return .typeOver }
+        if typed == "$", !escaped, after.first == "$" {
+            // The next `$` closes this formula only when the line's `$` balance;
+            // otherwise it opens another one and this `$` is typed.
+            return unescapedDollars(before) % 2 == 1 && unescapedDollars(after) % 2 == 1 ? .typeOver : nil
+        }
+        if "}])".contains(typed), escaped, after.hasPrefix("\\" + String(typed)) { return .typeOverEscaped }
+        // `\begin{` is closed with its `\end{…}` by environment completion.
+        if typed == "{", before.hasSuffix("\\begin") { return nil }
+        // shortcut: inline math is counted on the caret line only; upgrade if `$…$` spanning lines matters.
+        if typed == "$", unescapedDollars(before) % 2 == 1 { return nil }
+        guard let close = closer(for: typed, escaped: escaped), pairs(before: after) else { return nil }
+        return .surround(open: String(typed), close: close)
+    }
+
+    /// Backspace with an empty selection: removes an empty pair, else nil.
+    static func backspacePairAction(before: String, after: String) -> PairAction? {
+        guard let open = before.last,
+              let close = closer(for: open, escaped: endsEscaped(String(before.dropLast()))),
+              after.hasPrefix(close) else { return nil }
+        return .deletePair(after: close.utf16.count)
+    }
+
+    private static func closer(for open: Character, escaped: Bool) -> String? {
+        switch (open, escaped) {
+        case ("{", false): "}"
+        case ("[", false): "]"
+        case ("(", false): ")"
+        case ("$", false): "$"
+        case ("{", true): "\\}"
+        case ("[", true): "\\]"
+        case ("(", true): "\\)"
+        default: nil
+        }
+    }
+
+    /// A pair opens only before whitespace, the line end, or a closer.
+    private static func pairs(before after: String) -> Bool {
+        guard let next = after.first else { return true }
+        return next.isWhitespace || ")]}$,.;:".contains(next)
+            || ["\\)", "\\]", "\\}"].contains { after.hasPrefix($0) }
+    }
+
+    /// An odd run of backslashes escapes the next character.
+    private static func endsEscaped(_ text: String) -> Bool {
+        text.reversed().prefix { $0 == "\\" }.count % 2 == 1
+    }
+
+    private static func unescapedDollars(_ text: String) -> Int {
+        var count = 0, backslashes = 0
+        for character in text {
+            if character == "$", backslashes % 2 == 0 { count += 1 }
+            backslashes = character == "\\" ? backslashes + 1 : 0
+        }
+        return count
     }
 
     static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {
