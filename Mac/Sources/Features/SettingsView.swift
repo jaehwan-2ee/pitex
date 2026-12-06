@@ -66,6 +66,10 @@ final class SettingsStore: ObservableObject {
     @Published var previewInSeparateWindow: Bool {
         didSet { UserDefaults.standard.set(previewInSeparateWindow, forKey: "pitex.pref.preview.separateWindow") }
     }
+    /// `pitex.pref.preview.invertPDF` — Dark PDF: the preview inverts page luma.
+    @Published var invertPDF: Bool {
+        didSet { UserDefaults.standard.set(invertPDF, forKey: "pitex.pref.preview.invertPDF") }
+    }
     @Published var jumpToCursorAfterBuild: Bool {
         didSet { UserDefaults.standard.set(jumpToCursorAfterBuild, forKey: "pitex.pref.build.jumpToCursorAfterBuild") }
     }
@@ -288,6 +292,7 @@ final class SettingsStore: ObservableObject {
         customShellExecutable = "/bin/zsh"
         switchToPDFOnBuild = true
         previewInSeparateWindow = false
+        invertPDF = false
         jumpToCursorAfterBuild = true
         liveCompileEnabled = false
         liveCompileDelayMilliseconds = 700
@@ -345,6 +350,7 @@ final class SettingsStore: ObservableObject {
         customShellExecutable = defaults.string(forKey: "customShellExecutable") ?? "/bin/zsh"
         switchToPDFOnBuild = defaults.object(forKey: "pitex.pref.build.switchToPDFOnBuild") as? Bool ?? true
         previewInSeparateWindow = defaults.bool(forKey: "pitex.pref.preview.separateWindow")
+        invertPDF = defaults.bool(forKey: "pitex.pref.preview.invertPDF")
         jumpToCursorAfterBuild = defaults.object(forKey: "pitex.pref.build.jumpToCursorAfterBuild") as? Bool ?? true
         liveCompileEnabled = defaults.bool(forKey: "pitex.pref.build.liveCompileEnabled")
         let liveDelay = defaults.object(forKey: "pitex.pref.build.liveCompileDelayMilliseconds") as? Int ?? 700
@@ -639,6 +645,12 @@ struct SettingsView: View {
             Section("settings.compile.behavior") {
                 Toggle("settings.compile.switch_pdf", isOn: $store.switchToPDFOnBuild)
                 Toggle("settings.compile.preview_window", isOn: $store.previewInSeparateWindow)
+                Picker("settings.pdf.page_layout", selection: layoutBinding) {
+                    Text("settings.pdf.layout.single_page").tag(PDFPageLayout.singlePage)
+                    Text("settings.pdf.layout.continuous").tag(PDFPageLayout.continuous)
+                    Text("settings.pdf.layout.two_up").tag(PDFPageLayout.twoUp)
+                }
+                .accessibilityIdentifier("pitex.settings.pdf.pageLayout")
                 Toggle("settings.compile.jump_cursor", isOn: $store.jumpToCursorAfterBuild)
                 Toggle("settings.compile.stop_error", isOn: stopOnErrorBinding)
             }
@@ -1516,44 +1528,6 @@ struct SettingsView: View {
                         autoReloadAfterBuild: store.settings.pdf.autoReloadAfterBuild,
                         highlightsSyncLocation: store.settings.pdf.highlightsSyncLocation,
                         pageLayout: newValue
-                    ),
-                    diagnosticsConsent: store.settings.diagnosticsConsent,
-                    project: store.settings.project
-                ) }
-            }
-        )
-    }
-
-    private var autoReloadBinding: Binding<Bool> {
-        Binding(
-            get: { store.settings.pdf.autoReloadAfterBuild },
-            set: { newValue in
-                store.update { _ in PersistedSettings(
-                    editor: store.settings.editor,
-                    build: store.settings.build,
-                    pdf: PDFPreferences(
-                        autoReloadAfterBuild: newValue,
-                        highlightsSyncLocation: store.settings.pdf.highlightsSyncLocation,
-                        pageLayout: store.settings.pdf.pageLayout
-                    ),
-                    diagnosticsConsent: store.settings.diagnosticsConsent,
-                    project: store.settings.project
-                ) }
-            }
-        )
-    }
-
-    private var highlightBinding: Binding<Bool> {
-        Binding(
-            get: { store.settings.pdf.highlightsSyncLocation },
-            set: { newValue in
-                store.update { _ in PersistedSettings(
-                    editor: store.settings.editor,
-                    build: store.settings.build,
-                    pdf: PDFPreferences(
-                        autoReloadAfterBuild: store.settings.pdf.autoReloadAfterBuild,
-                        highlightsSyncLocation: newValue,
-                        pageLayout: store.settings.pdf.pageLayout
                     ),
                     diagnosticsConsent: store.settings.diagnosticsConsent,
                     project: store.settings.project

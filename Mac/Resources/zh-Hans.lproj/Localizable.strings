@@ -55,6 +55,22 @@
 "preview.embedded_warnings" = "编辑预览警告";
 "preview.embedded_failed" = "编辑预览失败";
 "preview.embedded_updating" = "正在更新编辑预览…";
+"preview.page_number" = "页码";
+"preview.invert" = "深色 PDF（反转颜色）";
+"preview.fit_width" = "适合宽度";
+"preview.fit_page" = "适合页面";
+"settings.pdf.page_layout" = "PDF 页面布局";
+"settings.pdf.layout.single_page" = "单页";
+"settings.pdf.layout.continuous" = "连续";
+"settings.pdf.layout.two_up" = "双页并排";
+"preview.find" = "在 PDF 中查找";
+"preview.find_previous" = "上一个匹配";
+"preview.find_next" = "下一个匹配";
+"preview.find_none" = "无匹配";
+"preview.sidebar" = "大纲和缩略图";
+"preview.outline" = "大纲";
+"preview.thumbnails" = "缩略图";
+"preview.no_outline" = "此 PDF 没有大纲。";
 
 "assistant.title" = "助手";
 "assistant.sign_in" = "登录";

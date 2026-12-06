@@ -68,6 +68,15 @@ pub enum PdfLinkTarget {
     Uri(String),
 }
 
+/// What the preview fits to the pane while the user has not zoomed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfFit {
+    /// The widest page's width, like PDFView `autoScales`.
+    Width,
+    /// The whole page: its width and the tallest page's height.
+    Page,
+}
+
 /// A place in the document: page plus offset from its top edge in PDF points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PdfPosition { pub page: usize, pub top: f64 }
@@ -78,6 +87,17 @@ pub fn pdf_uri_allowed(uri: &str) -> bool {
     let scheme = uri.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
     uri.contains(':') && matches!(scheme.as_str(), "http" | "https" | "mailto")
 }
+
+/// One entry of the PDF's outline (bookmarks), flattened in reading order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfOutlineItem { pub title: String, pub depth: usize, pub target: Option<PdfLinkTarget> }
+
+/// One search hit: its page and its box in top-left PDF points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfMatch { pub page: usize, pub rect: SelectionRect }
+
+/// A search stops collecting here; a longer list is not worth stepping through.
+pub const PDF_FIND_LIMIT: usize = 5_000;
 
 /// A link's clickable area in top-left PDF points.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,6 +127,14 @@ extern "C" {
     fn poppler_page_get_text(page: *mut PopplerPage) -> *mut c_char;
     fn poppler_page_get_selected_text(page: *mut PopplerPage, style: c_int, selection: *mut SelectionRect) -> *mut c_char;
     fn poppler_page_get_selected_region(page: *mut PopplerPage, scale: f64, style: c_int, selection: *mut SelectionRect) -> *mut c_void;
+    fn poppler_page_find_text_with_options(page: *mut PopplerPage, text: *const c_char, options: c_int) -> *mut GList;
+    fn poppler_rectangle_free(rectangle: *mut PopplerRectangle);
+    fn poppler_index_iter_new(document: *mut PopplerDocument) -> *mut c_void;
+    fn poppler_index_iter_get_child(parent: *mut c_void) -> *mut c_void;
+    fn poppler_index_iter_get_action(iter: *mut c_void) -> *mut PopplerActionHead;
+    fn poppler_index_iter_next(iter: *mut c_void) -> c_int;
+    fn poppler_index_iter_free(iter: *mut c_void);
+    fn poppler_action_free(action: *mut PopplerActionHead);
     fn poppler_page_get_link_mapping(page: *mut PopplerPage) -> *mut GList;
     fn poppler_page_free_link_mapping(list: *mut GList);
     fn poppler_document_find_dest(document: *mut PopplerDocument, name: *const c_char) -> *mut PopplerDest;
@@ -121,6 +149,7 @@ extern "C" {
     fn g_free(mem: *mut c_void);
     fn g_bytes_new(data: *const c_void, size: usize) -> *mut GBytes;
     fn g_bytes_unref(bytes: *mut GBytes);
+    fn g_list_free(list: *mut GList);
 }
 #[link(name = "cairo")]
 extern "C" {
@@ -344,6 +373,83 @@ impl PdfDocument {
         links
     }
 
+    /// Case-insensitive matches of `query` on every page, in reading order.
+    pub fn find(&self, query: &str) -> Vec<PdfMatch> {
+        let mut matches = Vec::new();
+        let Ok(text) = std::ffi::CString::new(query) else { return matches };
+        if query.trim().is_empty() { return matches; }
+        for index in 0..self.page_count {
+            let Some((_, height)) = self.page_size(index) else { continue };
+            let page = unsafe { poppler_document_get_page(self.raw, index as c_int) };
+            if page.is_null() { continue; }
+            unsafe {
+                // POPPLER_FIND_DEFAULT: case-insensitive, forward.
+                let list = poppler_page_find_text_with_options(page, text.as_ptr(), 0);
+                let mut node = list;
+                while !node.is_null() {
+                    let rect = (*node).data as *mut PopplerRectangle;
+                    node = (*node).next;
+                    if rect.is_null() { continue; }
+                    // Bottom-left origin, like link areas.
+                    if matches.len() < PDF_FIND_LIMIT {
+                        matches.push(PdfMatch {
+                            page: index,
+                            rect: SelectionRect { x1: (*rect).x1, y1: height - (*rect).y2, x2: (*rect).x2, y2: height - (*rect).y1 },
+                        });
+                    }
+                    poppler_rectangle_free(rect);
+                }
+                g_list_free(list);
+                g_object_unref(page);
+            }
+            if matches.len() >= PDF_FIND_LIMIT { break; }
+        }
+        matches
+    }
+
+    /// The outline (bookmarks) tree, flattened depth-first.
+    pub fn outline(&self) -> Vec<PdfOutlineItem> {
+        let mut items = Vec::new();
+        unsafe {
+            let iter = poppler_index_iter_new(self.raw);
+            if !iter.is_null() {
+                self.walk_outline(iter, 0, &mut items);
+                poppler_index_iter_free(iter);
+            }
+        }
+        items
+    }
+
+    unsafe fn walk_outline(&self, iter: *mut c_void, depth: usize, items: &mut Vec<PdfOutlineItem>) {
+        // A malformed outline can nest without end; real ones are shallow.
+        if depth > 32 || items.len() > 10_000 { return; }
+        loop {
+            let action = poppler_index_iter_get_action(iter);
+            if !action.is_null() {
+                let title = if (*action).title.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr((*action).title).to_string_lossy().into_owned()
+                };
+                let target = match (*action).kind {
+                    POPPLER_ACTION_GOTO_DEST => self.dest_target((*action).payload as *mut PopplerDest),
+                    POPPLER_ACTION_URI if !(*action).payload.is_null() => Some(PdfLinkTarget::Uri(
+                        std::ffi::CStr::from_ptr((*action).payload as *const c_char).to_string_lossy().into_owned(),
+                    )),
+                    _ => None,
+                };
+                items.push(PdfOutlineItem { title, depth, target });
+                poppler_action_free(action);
+            }
+            let child = poppler_index_iter_get_child(iter);
+            if !child.is_null() {
+                self.walk_outline(child, depth + 1, items);
+                poppler_index_iter_free(child);
+            }
+            if poppler_index_iter_next(iter) == 0 { break; }
+        }
+    }
+
     /// Resolves a go-to destination, named ones (hyperref's) included.
     unsafe fn dest_target(&self, dest: *mut PopplerDest) -> Option<PdfLinkTarget> {
         if dest.is_null() { return None; }
@@ -469,7 +575,7 @@ pub fn texture_from_pixels(
 /// spacing and PDFView's `displaysPageBreaks` separation.
 pub const PDF_PAGE_GAP: f64 = 8.0;
 
-/// One page in the continuous preview column (PDFView `singlePageContinuous`).
+/// One page in the preview column: its row's top edge and its size, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PdfPageSpan {
     pub index: usize,
@@ -478,40 +584,58 @@ pub struct PdfPageSpan {
     pub height: f64,
 }
 
-/// Page rectangles at `scale` (pixels per PDF point), top to bottom.
-pub fn pdf_page_spans(sizes: &[(f64, f64)], scale: f64, gap: f64) -> Vec<PdfPageSpan> {
+/// Page rectangles at `scale` (pixels per PDF point), top to bottom, in rows
+/// of `columns` pages (PDFView `singlePageContinuous` is 1, `twoUpContinuous`
+/// is 2). Pages in a row share its top edge; the row is as tall as its tallest page.
+pub fn pdf_page_spans(sizes: &[(f64, f64)], scale: f64, gap: f64, columns: usize) -> Vec<PdfPageSpan> {
     let mut y = 0.0;
     let mut spans = Vec::with_capacity(sizes.len());
-    for (index, &(w_pt, h_pt)) in sizes.iter().enumerate() {
-        let width = (w_pt * scale).ceil().max(1.0);
-        let height = (h_pt * scale).ceil().max(1.0);
-        spans.push(PdfPageSpan { index, y, width, height });
-        y += height;
-        if index + 1 != sizes.len() {
+    for (row, chunk) in sizes.chunks(columns.max(1)).enumerate() {
+        if row > 0 {
             y += gap;
         }
+        let mut row_height: f64 = 0.0;
+        for &(w_pt, h_pt) in chunk {
+            let width = (w_pt * scale).ceil().max(1.0);
+            let height = (h_pt * scale).ceil().max(1.0);
+            spans.push(PdfPageSpan { index: spans.len(), y, width, height });
+            row_height = row_height.max(height);
+        }
+        y += row_height;
     }
     spans
 }
 
-/// Page that owns the viewport's top edge. The gap's lower half belongs to
-/// the following page, so scrolling to a page's `y` keeps that page current.
+/// First page of the row that owns the viewport's top edge. The gap's lower
+/// half belongs to the following row, so scrolling to a page's `y` keeps that
+/// page current.
 pub fn pdf_page_at_viewport(spans: &[PdfPageSpan], scroll_y: f64, _viewport_h: f64) -> usize {
-    if spans.is_empty() {
-        return 0;
-    }
     let y = scroll_y.max(0.0);
-    for (i, span) in spans.iter().enumerate() {
-        let boundary = if let Some(next) = spans.get(i + 1) {
-            span.y + span.height + (next.y - (span.y + span.height)) / 2.0
-        } else {
-            f64::MAX
-        };
+    let mut row_start = 0;
+    while row_start < spans.len() {
+        let top = spans[row_start].y;
+        let row_end = spans[row_start..].iter().position(|s| s.y != top).map_or(spans.len(), |n| row_start + n);
+        let bottom = spans[row_start..row_end].iter().map(|s| s.y + s.height).fold(top, f64::max);
+        let boundary = spans.get(row_end).map_or(f64::MAX, |next| bottom + (next.y - bottom) / 2.0);
         if y < boundary {
-            return span.index;
+            return spans[row_start].index;
         }
+        row_start = row_end;
     }
-    spans.len() - 1
+    0
+}
+
+/// Dark-mode paper: inverts luma and keeps chroma (YIQ), so white paper turns
+/// black, black text white, and colored figures keep their hue. The same
+/// matrix as the Mac preview's `CIColorMatrix`. Pixels are opaque BGRA.
+pub fn invert_luma(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let shift = 255 - 2 * (299 * r + 587 * g + 114 * b) / 1000;
+        px[0] = (b + shift).clamp(0, 255) as u8;
+        px[1] = (g + shift).clamp(0, 255) as u8;
+        px[2] = (r + shift).clamp(0, 255) as u8;
+    }
 }
 
 /// Inclusive page range intersecting `[top, bottom]`.
@@ -559,8 +683,9 @@ pub fn pdf_drag_is_page_pan(dx: f64, dy: f64, scrollable: bool) -> Option<bool> 
 
 /// Only plain metadata/pixels cross threads; each worker owns its Poppler document.
 #[derive(Clone, Debug)]
-pub struct PdfInfo { sizes: Vec<(f64, f64)>, links: Vec<Vec<PdfLink>> }
+pub struct PdfInfo { sizes: Vec<(f64, f64)>, links: Vec<Vec<PdfLink>>, outline: Vec<PdfOutlineItem> }
 impl PdfInfo {
+    pub fn outline(&self) -> &[PdfOutlineItem] { &self.outline }
     pub fn links(&self, index: usize) -> &[PdfLink] { self.links.get(index).map_or(&[], Vec::as_slice) }
     pub fn page_count(&self) -> usize { self.sizes.len() }
     pub fn page_size(&self, index: usize) -> Option<(f64, f64)> { self.sizes.get(index).copied() }
@@ -571,8 +696,11 @@ pub struct RenderedPage {
 }
 enum RenderRequest {
     Load(u64, Arc<[u8]>),
-    Render { hash: u64, key: u64, page: usize, scale: f64 },
+    /// `thumbnail` keeps sidebar renders from replacing (or evicting from the
+    /// cache) the main pages' renders of the same page.
+    Render { hash: u64, key: u64, page: usize, scale: f64, invert: bool, thumbnail: bool },
     Select { hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect },
+    Find { hash: u64, id: u64, query: String },
 }
 pub struct PdfRenderer { sender: Sender<RenderRequest> }
 impl PdfRenderer {
@@ -593,6 +721,7 @@ impl PdfRenderer {
                     let info = document.as_ref().map(|(_, pdf)| PdfInfo {
                         sizes: (0..pdf.page_count()).map(|i| pdf.page_size(i).unwrap_or((612.0, 792.0))).collect(),
                         links: (0..pdf.page_count()).map(|i| pdf.links(i)).collect(),
+                        outline: pdf.outline(),
                     });
                     let _ = sink.send(crate::model::WorkspaceMessage::PdfLoaded { hash, info });
                     continue;
@@ -610,11 +739,13 @@ impl PdfRenderer {
                 }
                 let mut renders: Vec<RenderRequest> = Vec::new();
                 let mut select = None;
+                let mut find = None;
                 for request in incoming {
                     match request {
-                        RenderRequest::Render { page, .. } => {
+                        RenderRequest::Render { page, thumbnail, .. } => {
                             if let Some(pos) = renders.iter().position(|queued| {
-                                matches!(queued, RenderRequest::Render { page: queued_page, .. } if *queued_page == page)
+                                matches!(queued, RenderRequest::Render { page: queued_page, thumbnail: queued_thumbnail, .. }
+                                    if *queued_page == page && *queued_thumbnail == thumbnail)
                             }) {
                                 renders[pos] = request;
                             } else {
@@ -622,18 +753,24 @@ impl PdfRenderer {
                             }
                         }
                         RenderRequest::Select { .. } => select = Some(request),
+                        // The newest search in the batch wins.
+                        RenderRequest::Find { .. } => find = Some(request),
                         RenderRequest::Load(..) => {}
                     }
                 }
                 for request in renders {
-                    let RenderRequest::Render { hash, key, page, scale } = request else { continue };
+                    let RenderRequest::Render { hash, key, page, scale, invert, thumbnail } = request else { continue };
                     let Some((current, pdf)) = &document else { continue };
                     if hash != *current { continue; }
                     let raster = cache.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())
-                        .or_else(|| pdf.render_page(page, scale).map(|(pixels, width, height, stride)|
-                            RenderedPage { pixels: pixels.into(), width, height, stride }));
+                        .or_else(|| pdf.render_page(page, scale).map(|(mut pixels, width, height, stride)| {
+                            if invert {
+                                invert_luma(&mut pixels);
+                            }
+                            RenderedPage { pixels: pixels.into(), width, height, stride }
+                        }));
                     if let Some(raster) = raster {
-                        if !cache.iter().any(|(k, _)| *k == key) && raster.pixels.len() <= 32 * 1024 * 1024 {
+                        if !thumbnail && !cache.iter().any(|(k, _)| *k == key) && raster.pixels.len() <= 32 * 1024 * 1024 {
                             cache.push_back((key, raster.clone()));
                             // A few neighbors stay warm while the viewport scrolls.
                             while cache.len() > 6 || cache.iter().map(|(_, p)| p.pixels.len()).sum::<usize>() > 32 * 1024 * 1024 {
@@ -641,6 +778,14 @@ impl PdfRenderer {
                             }
                         }
                         let _ = sink.send(crate::model::WorkspaceMessage::PdfRendered { key, raster });
+                    }
+                }
+                if let Some(RenderRequest::Find { hash, id, query }) = find {
+                    if let Some((current, pdf)) = &document {
+                        if hash == *current {
+                            let matches = pdf.find(&query);
+                            let _ = sink.send(crate::model::WorkspaceMessage::PdfFound { id, matches });
+                        }
                     }
                 }
                 if let Some(RenderRequest::Select { hash, key, id, page, rectangle }) = select {
@@ -654,8 +799,15 @@ impl PdfRenderer {
         Self { sender }
     }
     pub fn load(&self, hash: u64, data: Arc<[u8]>) { let _ = self.sender.send(RenderRequest::Load(hash, data)); }
-    pub fn render(&self, hash: u64, key: u64, page: usize, scale: f64) {
-        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale });
+    /// `key` must differ between `invert` values: it also keys the raster cache.
+    pub fn render(&self, hash: u64, key: u64, page: usize, scale: f64, invert: bool) {
+        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert, thumbnail: false });
+    }
+    pub fn render_thumbnail(&self, hash: u64, key: u64, page: usize, scale: f64, invert: bool) {
+        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert, thumbnail: true });
+    }
+    pub fn find(&self, hash: u64, id: u64, query: String) {
+        let _ = self.sender.send(RenderRequest::Find { hash, id, query });
     }
     pub fn select(&self, hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect) {
         let _ = self.sender.send(RenderRequest::Select { hash, key, id, page, rectangle });
@@ -668,7 +820,30 @@ mod tests {
 
     fn letter_spans() -> Vec<PdfPageSpan> {
         // Two letter pages and one short page, at 2 px/pt.
-        pdf_page_spans(&[(612.0, 792.0), (612.0, 792.0), (612.0, 100.0)], 2.0, PDF_PAGE_GAP)
+        pdf_page_spans(&[(612.0, 792.0), (612.0, 792.0), (612.0, 100.0)], 2.0, PDF_PAGE_GAP, 1)
+    }
+
+    #[test]
+    fn two_up_rows_share_a_top_edge_and_the_tallest_height() {
+        let spans = pdf_page_spans(&[(612.0, 792.0), (612.0, 100.0), (612.0, 792.0)], 2.0, PDF_PAGE_GAP, 2);
+        assert_eq!((spans[0].y, spans[1].y), (0.0, 0.0));
+        assert_eq!(spans[2].y, 1584.0 + PDF_PAGE_GAP);
+        // The short page shares the first row; the viewport there belongs to page 1.
+        assert_eq!(pdf_page_at_viewport(&spans, 1000.0, 800.0), 0);
+        assert_eq!(pdf_page_at_viewport(&spans, spans[2].y, 800.0), 2);
+        assert_eq!(pdf_pages_intersecting(&spans, 0.0, 10.0), (0, 1));
+    }
+
+    #[test]
+    fn inverted_paper_is_black_with_white_text_and_hues_kept() {
+        // BGRA: white, black, pure red, mid gray.
+        let mut px = vec![255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 255, 128, 128, 128, 255];
+        invert_luma(&mut px);
+        assert_eq!(&px[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&px[4..8], &[255, 255, 255, 255]);
+        // Red stays the reddest channel, lighter than before (luma 76 -> 179).
+        assert!(px[10] > px[9] && px[10] > px[8] && px[9] > 0);
+        assert!((px[12] as i32 - 127).abs() <= 1);
     }
 
     #[test]
@@ -795,6 +970,43 @@ mod tests {
         for uri in ["file:///bin/sh", "javascript:alert(1)", "smb://host/share", "x-scheme:run", "relative/path", ""] {
             assert!(!pdf_uri_allowed(uri), "{uri}");
         }
+    }
+
+    #[test]
+    fn find_and_outline_read_the_text_and_bookmarks() {
+        let page1 = b"BT /F1 12 Tf 20 250 Td (alpha beta alpha) Tj ET";
+        let page2 = b"BT /F1 12 Tf 20 100 Td (Alpha) Tj ET";
+        let stream = |body: &[u8]| format!("<< /Length {} >>\nstream\n{}\nendstream", body.len(), std::str::from_utf8(body).unwrap()).into_bytes();
+        let (s1, s2) = (stream(page1), stream(page2));
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 8 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Outlines /First 9 0 R /Last 10 0 R /Count 2 >>",
+            &s1,
+            &s2,
+            b"<< /Title (Intro) /Parent 6 0 R /Next 10 0 R /First 11 0 R /Last 11 0 R /Count 1 /Dest [3 0 R /XYZ 0 300 null] >>",
+            b"<< /Title (End) /Parent 6 0 R /Prev 9 0 R /Dest [4 0 R /XYZ 0 150 null] >>",
+            b"<< /Title (Sub) /Parent 9 0 R /Dest [4 0 R /Fit] >>",
+        ]);
+        let doc = PdfDocument::from_data(&pdf).expect("synthetic pdf");
+
+        let matches = doc.find("alpha");
+        assert_eq!(matches.iter().map(|m| m.page).collect::<Vec<_>>(), [0, 0, 1], "case-insensitive, in reading order: {matches:?}");
+        // The first hit sits on the baseline 250 pt up a 300 pt page: near the top.
+        let first = matches[0].rect;
+        assert!(first.y1 < 50.0 && first.y2 > 45.0 && first.x1 >= 19.0 && first.x2 > first.x1, "{first:?}");
+        assert!(matches[1].rect.x1 > first.x2, "the second hit is further right");
+        assert!(doc.find("").is_empty() && doc.find("gamma").is_empty());
+
+        let outline: Vec<_> = doc.outline().into_iter().map(|i| (i.title, i.depth, i.target)).collect();
+        assert_eq!(outline, [
+            ("Intro".to_string(), 0, Some(PdfLinkTarget::Page { page: 0, top: Some(0.0) })),
+            ("Sub".to_string(), 1, Some(PdfLinkTarget::Page { page: 1, top: None })),
+            ("End".to_string(), 0, Some(PdfLinkTarget::Page { page: 1, top: Some(150.0) })),
+        ]);
     }
 
     #[test]

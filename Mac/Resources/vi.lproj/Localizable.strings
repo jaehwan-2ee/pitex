@@ -55,6 +55,22 @@
 "preview.embedded_warnings" = "Cảnh báo xem trước khi sửa";
 "preview.embedded_failed" = "Xem trước khi sửa thất bại";
 "preview.embedded_updating" = "Đang cập nhật xem trước khi sửa…";
+"preview.page_number" = "Số trang";
+"preview.invert" = "PDF tối (đảo màu)";
+"preview.fit_width" = "Vừa chiều rộng";
+"preview.fit_page" = "Vừa trang";
+"settings.pdf.page_layout" = "Bố cục trang PDF";
+"settings.pdf.layout.single_page" = "Một trang";
+"settings.pdf.layout.continuous" = "Liên tục";
+"settings.pdf.layout.two_up" = "Hai trang cạnh nhau";
+"preview.find" = "Tìm trong PDF";
+"preview.find_previous" = "Kết quả trước";
+"preview.find_next" = "Kết quả tiếp theo";
+"preview.find_none" = "Không có kết quả";
+"preview.sidebar" = "Mục lục và hình thu nhỏ";
+"preview.outline" = "Mục lục";
+"preview.thumbnails" = "Hình thu nhỏ";
+"preview.no_outline" = "PDF này không có mục lục.";
 
 "assistant.title" = "Trợ lý";
 "assistant.sign_in" = "Đăng nhập";
