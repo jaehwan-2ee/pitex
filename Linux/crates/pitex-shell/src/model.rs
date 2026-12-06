@@ -1672,7 +1672,7 @@ pub struct WorkspaceModel {
     pub retained_pdf: Option<RetainedPdf>,
     /// The bytes of a just-built PDF over the orchestrator's in-memory cap,
     /// read by the build worker for the run that publishes them.
-    built_pdf_over_cap: Arc<std::sync::Mutex<Option<(BuildID, Vec<u8>)>>>,
+    built_pdf_over_cap: Arc<std::sync::Mutex<Option<(BuildID, Arc<[u8]>)>>>,
     pub latest_built_pdf_name: Option<String>,
     pub synctex_binding: Option<SyncTeXBinding>,
     /// Stamps issued `refreshBinding` calls — a build start or context
@@ -5911,7 +5911,8 @@ impl WorkspaceModel {
                 if matches!(&outcome, Ok(o) if matches!(o.lifecycle, BuildLifecycle::Succeeded { .. })) {
                     let bytes = built_pdf_url
                         .filter(|url| file_len(url).is_some_and(|len| len > build_core::MAX_BUILD_PDF_BYTES))
-                        .and_then(|url| std::fs::read(url).ok());
+                        .and_then(|url| std::fs::read(url).ok())
+                        .map(Arc::from);
                     *built_pdf_over_cap.lock().unwrap() = bytes.map(|bytes| (build_id.clone(), bytes));
                 }
                 let _ = sink.send(WorkspaceMessage::BuildFinished {
@@ -6013,9 +6014,11 @@ impl WorkspaceModel {
                 match outcome.lifecycle {
                     BuildLifecycle::Succeeded { .. } => {
                         let over_cap = self.built_pdf_over_cap.lock().unwrap().take();
-                        let pdf = self
+                        // One copy, shared by the viewer and the build state.
+                        let pdf: Arc<[u8]> = self
                             .build_orchestrator
                             .successful_pdf()
+                            .map(Arc::from)
                             .or_else(|| over_cap.filter(|(build, _)| *build == run.build).map(|(_, bytes)| bytes))
                             .unwrap_or_default();
                         self.set_retained_pdf(
@@ -6026,7 +6029,7 @@ impl WorkspaceModel {
                         let hash = self.retained_pdf.as_ref().map(|r| r.hash).unwrap_or(0);
                         self.build_state = WorkspaceBuildState::Succeeded {
                             hash,
-                            pdf: pdf.into(),
+                            pdf,
                             log: self.build_log_text.clone(),
                         };
                         if let Some(root) = self.project_url.clone() {

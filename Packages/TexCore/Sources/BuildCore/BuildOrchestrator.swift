@@ -288,6 +288,17 @@ public actor BuildOrchestrator {
     private var active: ActiveBuild?
     private var lastSuccessfulPDF: Data?
     private var lastSuccessfulPDFPath: URL?
+    /// This machine's name, safe inside a file name and the same for the whole run.
+    private static let backupHost: String = {
+        var buffer = [CChar](repeating: 0, count: 256)
+        let raw = gethostname(&buffer, buffer.count - 1) == 0
+            ? buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } : ""
+        let safe = String(String.UnicodeScalarView(raw.unicodeScalars.prefix(64).map { scalar in
+            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "." || scalar == "-") ? scalar : "_"
+        }))
+        return safe.isEmpty ? "host" : safe
+    }()
+
     /// Outputs whose backup a failed restore left on disk.
     private var unfinishedRestores: Set<URL> = []
     private var mostRecentOutcome: BuildOutcome?
@@ -778,7 +789,11 @@ public actor BuildOrchestrator {
     /// ones whose process is gone. A live process's backup is a build in progress.
     private func removeAbandonedKeptPDFBackups(_ url: URL) {
         let directory = url.deletingLastPathComponent()
-        let prefix = ".\(url.lastPathComponent).pitex-restore-"
+        // Only this machine's backups: on a shared or synced folder another
+        // machine's build may be using its own, and its pid means nothing here.
+        // shortcut: one pid space per machine name, so a backup written from another
+        // pid namespace here looks abandoned; add a namespace tag if both build one project.
+        let prefix = ".\(url.lastPathComponent).pitex-restore-\(Self.backupHost)-"
         for name in (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(prefix) {
             guard let pid = pid_t(name.dropFirst(prefix.count)), pid > 0,
                   pid != ProcessInfo.processInfo.processIdentifier,
@@ -788,10 +803,12 @@ public actor BuildOrchestrator {
         }
     }
 
-    /// Where this process keeps its copy of a PDF over the cap during a build.
+    /// Where this process keeps its copy of a PDF over the cap during a build:
+    /// named for the machine and the process that wrote it.
     public static func keptPDFBackup(_ url: URL) -> URL {
-        url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)")
+        url.deletingLastPathComponent().appendingPathComponent(
+            ".\(url.lastPathComponent).pitex-restore-\(Self.backupHost)-\(ProcessInfo.processInfo.processIdentifier)"
+        )
     }
 
     private func preserveKeptPDF(_ url: URL, _ snapshot: inout PDFSnapshot) throws {

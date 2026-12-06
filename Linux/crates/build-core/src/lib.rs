@@ -3146,7 +3146,11 @@ fn remove_abandoned_kept_pdf_backups(output: &Path) {
     let Some(name) = output.file_name().and_then(|name| name.to_str()) else {
         return;
     };
-    let prefix = format!(".{name}.pitex-restore-");
+    // Only this machine's backups: on a shared or synced folder another
+    // machine's build may be using its own, and its pid means nothing here.
+    // shortcut: one pid space per machine name, so a backup written from another
+    // pid namespace here (WSL, Flatpak) looks abandoned; add a namespace tag if both build one project.
+    let prefix = format!(".{name}.pitex-restore-{}-", backup_host());
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
         let owner = entry
@@ -3189,11 +3193,37 @@ fn process_is_gone(pid: u32) -> bool {
     }
 }
 
-/// Where this process keeps its copy of a PDF over the cap during a build.
+/// This machine's name, safe inside a file name and the same for the whole run.
+fn backup_host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        #[cfg(unix)]
+        let raw = {
+            let mut buffer = [0u8; 256];
+            let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } == 0;
+            std::ffi::CStr::from_bytes_until_nul(&buffer)
+                .ok()
+                .filter(|_| named)
+                .map(|name| name.to_string_lossy().into_owned())
+        };
+        #[cfg(windows)]
+        let raw = std::env::var("COMPUTERNAME").ok();
+        let host: String = raw
+            .unwrap_or_default()
+            .chars()
+            .take(64)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
+        if host.is_empty() { "host".into() } else { host }
+    })
+}
+
+/// Where this process keeps its copy of a PDF over the cap during a build:
+/// named for the machine and the process that wrote it.
 pub fn kept_pdf_backup(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
-    name.push(format!(".pitex-restore-{}", std::process::id()));
+    name.push(format!(".pitex-restore-{}-{}", backup_host(), std::process::id()));
     path.with_file_name(name)
 }
 
