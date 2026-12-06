@@ -2189,6 +2189,9 @@ impl AppState {
         self.model.close_document(&url);
         self.closed_documents.retain(|closed| closed != &url);
         self.closed_documents.push(url);
+        // Closing the active tab selects the next session; bind the editor
+        // to it now, or the closed file's text stays on screen.
+        self.drain_side_effects();
         self.refresh_after_document_change();
         // The open-source set changed: refresh so the helper drops the
         // override and SyncTeX can rebind (no edit-revision bump).
