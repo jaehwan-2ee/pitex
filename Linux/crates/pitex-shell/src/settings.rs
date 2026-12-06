@@ -1033,6 +1033,69 @@ mod tests {
     use super::*;
     use settings_feature::{BuildPreferences, ShellExecutionPreference};
 
+    fn temp_preferences_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-prefs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("preferences.json")
+    }
+
+    fn stored(path: &std::path::Path) -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Two windows loaded the same file; the second one's write keeps the
+    /// first one's change instead of writing back its stale copy.
+    #[test]
+    fn a_second_window_keeps_the_first_windows_change() {
+        let path = temp_preferences_path("windows");
+        let mut first = Preferences { values: BTreeMap::new(), path: path.clone() };
+        let mut second = Preferences { values: BTreeMap::new(), path: path.clone() };
+        first.set("pitex.pref.editor.spellCheck", false);
+        second.set("ai.defaultModel", "model-b");
+        second.remove("pitex.pref.missing");
+        let disk = stored(&path);
+        assert_eq!(disk["pitex.pref.editor.spellCheck"], serde_json::json!(false));
+        assert_eq!(disk["ai.defaultModel"], serde_json::json!("model-b"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Windows writing at once lose nothing.
+    #[test]
+    fn concurrent_writers_keep_every_key() {
+        let path = temp_preferences_path("concurrent");
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut prefs = Preferences { values: BTreeMap::new(), path };
+                    for i in 0..25 {
+                        prefs.set(&format!("pitex.pref.test.{writer}.{i}"), i);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(stored(&path).len(), 100);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A file that does not parse is kept aside, not replaced by one key.
+    #[test]
+    fn an_unreadable_file_is_kept_aside() {
+        let path = temp_preferences_path("unreadable");
+        std::fs::write(&path, b"{\"pitex.pref.editor.spellCheck\": fal").unwrap();
+        let mut prefs = Preferences { values: BTreeMap::new(), path: path.clone() };
+        prefs.set("ai.defaultModel", "model-b");
+        let bad = path.with_extension("json.bad");
+        assert_eq!(std::fs::read(&bad).unwrap(), b"{\"pitex.pref.editor.spellCheck\": fal");
+        assert_eq!(stored(&path)["ai.defaultModel"], serde_json::json!("model-b"));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
     /// `NSColor.hexString` — opaque colors serialize as #RRGGBB, translucent
     /// ones carry the alpha suffix like the reference editor stores them.
     #[test]
