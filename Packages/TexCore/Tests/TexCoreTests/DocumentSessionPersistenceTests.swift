@@ -165,6 +165,23 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         }
     }
 
+    func testAFailedSaveThroughASymlinkNamesTheFileTheUserOpened() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("library.bib")
+        let link = root.appendingPathComponent("refs.bib")
+        try "baseline".write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: target.path)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "library.bib")
+        try XCTSkipIf(FileManager.default.isWritableFile(atPath: target.path), "running as root")
+
+        let save = FoundationAtomicDocumentStore().save(text: "edit", to: link, expectedBaselineHash: .hashing("baseline"))
+
+        XCTAssertEqual(save, .permissionFailure(path: link.path))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "baseline")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), "library.bib")
+    }
+
     func testSaveKeepsTheOriginalFileMode() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
