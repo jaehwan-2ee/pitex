@@ -3,7 +3,7 @@
 // The history list keeps scanning *.jsonl; this index is not a jsonl file,
 // so it never shows up as its own conversation.
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import { storedTodos, type TodoItem } from "./todos.ts";
@@ -37,14 +37,16 @@ export function indexPath(sessionDir: string): string {
 }
 
 export function loadIndex(sessionDir: string): SessionIndex {
+  return readIndex(indexPath(sessionDir)) ?? emptyIndex();
+}
+
+/** Null when the file is missing or does not parse as an index. */
+function readIndex(path: string): SessionIndex | null {
   try {
-    const parsed = JSON.parse(readFileSync(indexPath(sessionDir), "utf8")) as SessionIndex;
-    if (!parsed || parsed.version !== 1 || !parsed.sessions || typeof parsed.sessions !== "object") {
-      return emptyIndex();
-    }
-    return parsed;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as SessionIndex;
+    return parsed && parsed.version === 1 && parsed.sessions && typeof parsed.sessions === "object" ? parsed : null;
   } catch {
-    return emptyIndex();
+    return null;
   }
 }
 
@@ -54,6 +56,43 @@ export function saveIndex(sessionDir: string, index: SessionIndex): void {
   const tmp = `${target}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(index, null, 2)}\n`, "utf8");
   renameSync(tmp, target);
+}
+
+/** Longer than any real update: a lock this old was left by a killed bridge. */
+const STALE_LOCK_MS = 10_000;
+
+/**
+ * Load, change and save the index while holding `<index>.lock`, so two bridges on one project
+ * (two windows, or a restart overlapping the old process) never drop each other's entries.
+ * An index that exists but does not parse is moved to `<index>.bad` instead of being overwritten.
+ */
+function updateIndex(sessionDir: string, change: (index: SessionIndex) => boolean): void {
+  mkdirSync(sessionDir, { recursive: true });
+  const target = indexPath(sessionDir);
+  const lock = `${target}.lock`;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      closeSync(openSync(lock, "wx"));
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK_MS) rmSync(lock, { force: true });
+      } catch {
+        // Released between the open and the stat: retry at once.
+      }
+      Atomics.wait(pause, 0, 0, 5);
+    }
+  }
+  try {
+    const parsed = readIndex(target);
+    if (!parsed && existsSync(target)) renameSync(target, `${target}.bad`);
+    const index = parsed ?? emptyIndex();
+    if (change(index)) saveIndex(sessionDir, index);
+  } finally {
+    rmSync(lock, { force: true });
+  }
 }
 
 export function sessionKey(sessionPath: string): string {
@@ -69,16 +108,17 @@ export function rememberSession(
   todos?: TodoItem[] | null,
   resumeAt?: string | null
 ): void {
-  const index = loadIndex(sessionDir);
-  index.sessions[sessionKey(sessionPath)] = {
-    threadId,
-    ...(model ? { model } : {}),
-    ...(mode && mode !== "default" ? { mode } : {}),
-    ...(todos && todos.length > 0 ? { todos } : {}),
-    ...(resumeAt ? { resumeAt } : {}),
-    updatedAt: new Date().toISOString(),
-  };
-  saveIndex(sessionDir, index);
+  updateIndex(sessionDir, (index) => {
+    index.sessions[sessionKey(sessionPath)] = {
+      threadId,
+      ...(model ? { model } : {}),
+      ...(mode && mode !== "default" ? { mode } : {}),
+      ...(todos && todos.length > 0 ? { todos } : {}),
+      ...(resumeAt ? { resumeAt } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    return true;
+  });
 }
 
 export function threadIdFor(sessionDir: string, sessionPath: string): string | null {
@@ -170,34 +210,35 @@ function canonicalDir(path: string): string {
  */
 export function importListedSessions(sessionDir: string, prefix: string, rows: unknown[], projectRoot: string): string[] {
   const root = canonicalDir(projectRoot);
-  const index = loadIndex(sessionDir);
-  const pathById = new Map(Object.entries(index.sessions).map(([path, record]) => [record.threadId, path]));
   const written: string[] = [];
-  let changed = false;
-  for (const raw of rows) {
-    const row = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-    const id = typeof row.sessionId === "string" ? row.sessionId : "";
-    const cwd = typeof row.cwd === "string" ? row.cwd : "";
-    if (!id || !cwd || !SAFE_SESSION_ID.test(id) || canonicalDir(cwd) !== root) continue;
-    const updated = Date.parse(typeof row.updatedAt === "string" ? row.updatedAt : "");
-    const known = pathById.get(id);
-    if (known) {
-      // Continued in a terminal since the last scan: the row moves up the list.
-      touchForward(known, updated);
-      continue;
+  updateIndex(sessionDir, (index) => {
+    const pathById = new Map(Object.entries(index.sessions).map(([path, record]) => [record.threadId, path]));
+    let changed = false;
+    for (const raw of rows) {
+      const row = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+      const id = typeof row.sessionId === "string" ? row.sessionId : "";
+      const cwd = typeof row.cwd === "string" ? row.cwd : "";
+      if (!id || !cwd || !SAFE_SESSION_ID.test(id) || canonicalDir(cwd) !== root) continue;
+      const updated = Date.parse(typeof row.updatedAt === "string" ? row.updatedAt : "");
+      const known = pathById.get(id);
+      if (known) {
+        // Continued in a terminal since the last scan: the row moves up the list.
+        touchForward(known, updated);
+        continue;
+      }
+      const path = join(sessionDir, `${prefix}-${id}.jsonl`);
+      pathById.set(id, path);
+      // One index write per scan instead of a rememberSession call per row.
+      index.sessions[sessionKey(path)] = { threadId: id, updatedAt: new Date().toISOString() };
+      changed = true;
+      if (existsSync(path)) continue;
+      const title = typeof row.title === "string" ? row.title.trim() : "";
+      writeSessionPrelude(path, title || "Untitled conversation", projectRoot);
+      if (Number.isFinite(updated)) utimesSync(path, new Date(updated), new Date(updated));
+      written.push(path);
     }
-    const path = join(sessionDir, `${prefix}-${id}.jsonl`);
-    pathById.set(id, path);
-    // One index write per scan instead of a rememberSession call per row.
-    index.sessions[sessionKey(path)] = { threadId: id, updatedAt: new Date().toISOString() };
-    changed = true;
-    if (existsSync(path)) continue;
-    const title = typeof row.title === "string" ? row.title.trim() : "";
-    writeSessionPrelude(path, title || "Untitled conversation", projectRoot);
-    if (Number.isFinite(updated)) utimesSync(path, new Date(updated), new Date(updated));
-    written.push(path);
-  }
-  if (changed) saveIndex(sessionDir, index);
+    return changed;
+  });
   return written;
 }
 
