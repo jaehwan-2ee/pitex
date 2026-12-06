@@ -481,6 +481,12 @@ jobs:
       - name: BibTeX sidebar citations join an open cite group
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib bibliography_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Citation insertion is one undoable buffer edit
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib bib_import::tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: Reference imports append to the project bib and cite at the caret
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib reference_import_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Find bar case, whole-word and regex toggles
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib search::tests::case_whole_word_and_regex_toggles -- --ignored --nocapture --test-threads=1
         working-directory: Linux
@@ -714,8 +720,10 @@ jobs:
           cargo test -p windows-platform
           cargo test -p pitex-windows --bin pitex
         working-directory: Windows
-      - name: Bibliography import domain
-        run: cargo test --manifest-path ../Linux/Cargo.toml -p language-core --test bibliography_import
+      - name: Bibliography import domain and curl requests
+        run: |
+          cargo test --manifest-path ../Linux/Cargo.toml -p language-core --test bibliography_import
+          cargo test -p pitex-shell --lib bib_import::tests
         working-directory: Windows
       - name: Windows editing-preview helper contracts
         run: cargo test --locked --manifest-path PreviewEngine/Windows/Cargo.toml
