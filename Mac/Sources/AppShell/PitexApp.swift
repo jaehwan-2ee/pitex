@@ -3244,11 +3244,32 @@ final class WorkspaceModel: ObservableObject {
         let url = location.sourceID.hasPrefix(prefix)
             ? root.appendingPathComponent(String(location.sourceID.dropFirst(prefix.count)))
             : URL(fileURLWithPath: location.sourceID)
-        guard isActiveDocument(url) || projectFiles.contains(url) else { return showNavigationNote(missing) }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+            return showNavigationNote(missing)
+        }
+        // Project sources open in the editor, anything else in its default app.
+        guard isActiveDocument(url) || (projectFiles.contains(url) && Self.isSourceFile(url)) else {
+            NSWorkspace.shared.open(url)
+            return
+        }
         let source = indexed.index.snapshots[location.sourceID]?.source ?? ""
         let lines = source.utf8.prefix(location.range.utf8Offset).split(separator: 10, omittingEmptySubsequences: false)
         await reveal(file: isActiveDocument(url) ? nil : url, line: lines.count,
                      column: lines.last.map { String(decoding: $0, as: UTF8.self).utf16.count } ?? 0)
+    }
+
+    /// F2 and F12 belong to the focused view: the editor runs `command`;
+    /// anything else (the Workspace tree renames a file, the terminal reads
+    /// the key) gets the key event that the menu shortcut took.
+    func routeEditorKey(_ key: Int, to command: () -> Void) {
+        if let event = NSApp.currentEvent, event.type == .keyDown,
+           event.charactersIgnoringModifiers?.unicodeScalars.first?.value == UInt32(key),
+           let responder = NSApp.keyWindow?.firstResponder, responder !== environment?.editor.textView {
+            responder.keyDown(with: event)
+        } else {
+            command()
+        }
     }
 
     /// F2: asks for a new name for the `\label` or reference at the caret.
@@ -3258,9 +3279,9 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Renames label `old` in every project .tex file: the active document
-    /// as one undo step, the others on disk. Nothing changes while a file
-    /// that uses the label has unsaved edits in another tab. Returns the
-    /// problem to show in the prompt, nil once renamed.
+    /// key by key as one undo step, the others on disk. Nothing changes
+    /// while a file that uses the label has unsaved edits in another tab.
+    /// Returns the problem to show in the prompt, nil once renamed.
     func renameLabel(_ old: String, to new: String) async -> String? {
         guard ProjectLanguageIndex.isValidLabel(new) else { return String(localized: "navigation.rename_invalid") }
         guard new != old else { navigationPrompt = nil; return nil }
@@ -3286,14 +3307,20 @@ final class WorkspaceModel: ObservableObject {
         }
         navigationPrompt = nil
         var count = 0, files = 0
-        if let textView = environment?.editor.textView,
-           case let renamed = ProjectLanguageIndex.renameLabel(in: textView.string, from: old, to: new), renamed.count > 0 {
-            let span = ProjectSearch.changedSpan(textView.string, renamed.text)
-            let range = NSRange(span.range)
-            if textView.shouldChangeText(in: range, replacementString: span.replacement) {
-                textView.replaceCharacters(in: range, with: span.replacement)
+        if let textView = environment?.editor.textView, activeDocumentURL?.pathExtension.lowercased() == "tex" {
+            // One edit per key: the caret, folds and marks between keys stay put.
+            let text = textView.string
+            var index = text.utf8.startIndex, offset = 0
+            let ranges = ProjectLanguageIndex.labelKeyRanges(in: text, key: old).map { range -> NSValue in
+                index = text.utf8.index(index, offsetBy: range.utf8Offset - offset)
+                offset = range.utf8Offset
+                return NSValue(range: NSRange(index..<text.utf8.index(index, offsetBy: range.utf8Length), in: text))
+            }
+            if !ranges.isEmpty,
+               textView.shouldChangeText(inRanges: ranges, replacementStrings: Array(repeating: new, count: ranges.count)) {
+                for range in ranges.reversed() { textView.replaceCharacters(in: range.rangeValue, with: new) }
                 textView.didChangeText()
-                count += renamed.count
+                count += ranges.count
                 files += 1
             }
         }
@@ -4243,10 +4270,12 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.go_to_symbol") { workspace.navigationPrompt = .goToSymbol }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(!workspace.hasProject)
-            Button("command.go_to_definition") { Task { await workspace.goToDefinition() } }
+            Button("command.go_to_definition") {
+                workspace.routeEditorKey(NSF12FunctionKey) { Task { await workspace.goToDefinition() } }
+            }
                 .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF12FunctionKey)!)), modifiers: [])
                 .disabled(workspace.environment == nil)
-            Button("command.rename_label") { workspace.beginRenameLabel() }
+            Button("command.rename_label") { workspace.routeEditorKey(NSF2FunctionKey) { workspace.beginRenameLabel() } }
                 .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
                 .disabled(workspace.environment == nil)
             Divider()
