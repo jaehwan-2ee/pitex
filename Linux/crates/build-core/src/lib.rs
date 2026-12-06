@@ -2189,6 +2189,8 @@ struct OrchestratorState {
     active: Option<ActiveBuild>,
     last_successful_pdf: Option<Vec<u8>>,
     last_successful_pdf_path: Option<PathBuf>,
+    /// Backups a failed restore left on disk.
+    kept_backups: HashSet<PathBuf>,
     most_recent_outcome: Option<BuildOutcome>,
     log_sequence: u64,
 }
@@ -2214,6 +2216,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 active: None,
                 last_successful_pdf: None,
                 last_successful_pdf_path: None,
+                kept_backups: HashSet::new(),
                 most_recent_outcome: None,
                 log_sequence: 0,
             }),
@@ -2317,7 +2320,11 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 return Err(error);
             }
         };
-        let mut preexisting = match read_build_pdf(&output_url) {
+        remove_abandoned_kept_pdf_backups(&output_url);
+        let mut preexisting = match self
+            .finish_kept_restore(&output_url)
+            .and_then(|()| read_build_pdf(&output_url))
+        {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 let lifecycle = BuildLifecycle::Failed {
@@ -2437,7 +2444,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         if cancelled {
             let disposition = self.restore_for_build(
                 &id,
-                &preexisting,
+                &mut preexisting,
                 &output_url,
                 partial,
             )?;
@@ -2449,7 +2456,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         if let Some(failure) = stage_failure.take() {
             let disposition = self.restore_for_build(
                 &id,
-                &preexisting,
+                &mut preexisting,
                 &output_url,
                 partial,
             )?;
@@ -2469,7 +2476,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             Ok(Some(data)) => Some(data),
             Ok(None) if output_url.exists() => None,
             Ok(None) | Err(()) => {
-                let disposition = self.restore_for_build(&id, &preexisting, &output_url, partial)?;
+                let disposition = self.restore_for_build(&id, &mut preexisting, &output_url, partial)?;
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),
@@ -2718,6 +2725,22 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         }
     }
 
+    /// A backup this orchestrator kept is a restore that never finished: the
+    /// next build moves it back first, and fails while it cannot.
+    fn finish_kept_restore(&self, output_url: &Path) -> std::io::Result<()> {
+        let backup = kept_pdf_backup(output_url);
+        let mut state = self.state.lock().unwrap();
+        if state.kept_backups.contains(&backup) {
+            if let Err(error) = std::fs::rename(&backup, output_url) {
+                if backup.exists() {
+                    return Err(error);
+                }
+            }
+            state.kept_backups.remove(&backup);
+        }
+        Ok(())
+    }
+
     fn restore(
         &self,
         previous: &PdfSnapshot,
@@ -2755,13 +2778,17 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
     fn restore_for_build(
         &self,
         id: &BuildID,
-        previous: &PdfSnapshot,
+        previous: &mut PdfSnapshot,
         output_url: &Path,
         partial: bool,
     ) -> Result<BuildArtifactDisposition, BuildOrchestratorError> {
         match self.restore(previous, output_url, partial) {
             Ok(disposition) => Ok(disposition),
             Err(error) => {
+                // The restore failed: the backup may be the only copy left, so it stays.
+                if let Some(backup) = previous.backup.take() {
+                    self.state.lock().unwrap().kept_backups.insert(backup);
+                }
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),
@@ -3141,15 +3168,98 @@ fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
     })
 }
 
+/// A build that died with its process left its backup behind: remove the ones
+/// whose process is gone. A live process's backup is a build in progress.
+fn remove_abandoned_kept_pdf_backups(output: &Path) {
+    let Some(name) = output.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    // Only this machine's backups: on a shared or synced folder another
+    // machine's build may be using its own, and its pid means nothing here.
+    // shortcut: one pid space per machine name, so a backup written from another
+    // pid namespace here (WSL, Flatpak) looks abandoned; add a namespace tag if both build one project.
+    let prefix = format!(".{name}.pitex-restore-{}-", backup_host());
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+        let owner = entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.strip_prefix(&prefix)?.parse::<u32>().ok());
+        if owner.is_some_and(|pid| pid != std::process::id() && process_is_gone(pid)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_is_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn process_is_gone(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            // No process has this id; any other failure means one does.
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let mut code = STILL_ACTIVE;
+        let exited = GetExitCodeProcess(process, &mut code) != 0 && code != STILL_ACTIVE;
+        CloseHandle(process);
+        exited
+    }
+}
+
+/// This machine's name, safe inside a file name and the same for the whole run.
+fn backup_host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        #[cfg(unix)]
+        let raw = {
+            let mut buffer = [0u8; 256];
+            let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len() - 1) } == 0;
+            std::ffi::CStr::from_bytes_until_nul(&buffer)
+                .ok()
+                .filter(|_| named)
+                .map(|name| name.to_string_lossy().into_owned())
+        };
+        #[cfg(windows)]
+        let raw = std::env::var("COMPUTERNAME").ok();
+        let host: String = raw
+            .unwrap_or_default()
+            .chars()
+            .take(64)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
+        if host.is_empty() { "host".into() } else { host }
+    })
+}
+
+/// Where this process keeps its copy of a PDF over the cap during a build:
+/// named for the machine and the process that wrote it.
+pub fn kept_pdf_backup(path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".pitex-restore-{}-{}", backup_host(), std::process::id()));
+    path.with_file_name(name)
+}
+
 fn preserve_kept_pdf(path: &Path, snapshot: &mut PdfSnapshot) -> std::io::Result<()> {
     if !snapshot.kept_on_disk {
         return Ok(());
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
-    name.push(format!(".pitex-restore-{}", std::process::id()));
-    let backup = parent.join(name);
+    let backup = kept_pdf_backup(path);
     if let Err(error) = std::fs::copy(path, &backup) {
         let _ = std::fs::remove_file(&backup);
         return Err(error);

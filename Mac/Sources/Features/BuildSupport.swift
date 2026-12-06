@@ -1045,7 +1045,11 @@ extension WorkspaceModel {
             switch outcome.lifecycle {
             case .succeeded:
                 guard runStillCurrent(token, context: context, root: root) else { break }
-                let pdfData = await orchestrator.successfulPDF() ?? Data()
+                // nil above the in-memory cap: only the preview's own copy is read, off the main actor.
+                let builtPDF = root.appendingPathComponent(outputPDF)
+                let pdfData = if let kept = await orchestrator.successfulPDF() { kept } else {
+                    await Task.detached { (try? Data(contentsOf: builtPDF)) ?? Data() }.value
+                }
                 // The await may have raced cancellation or a context change —
                 // verify ownership again before publishing this run's PDF.
                 guard runStillCurrent(token, context: context, root: root) else { break }
@@ -1181,7 +1185,9 @@ extension WorkspaceModel {
         guard activeBuildID == buildID, liveScheduler.acceptsActiveResult(token) else { return }
         switch event {
         case let .log(entry):
-            pendingLogText += entry.text
+            // The flushed log may already end with the mark; pending is empty then.
+            let room = BuildLogCap.isTruncated(buildLogText) ? 0 : max(0, BuildLogCap.maxBytes - buildLogText.utf8.count)
+            BuildLogCap.append(entry.text, to: &pendingLogText, limit: room)
             scheduleLogFlush()
         case let .issue(record):
             pendingBuildIssues.append(record)

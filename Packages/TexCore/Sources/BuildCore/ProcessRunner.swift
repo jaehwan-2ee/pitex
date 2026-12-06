@@ -45,7 +45,9 @@ public struct ProcessResult: Sendable {
     public let processIdentifier: Int32
     public let termination: ProcessTermination
     public let stopReason: ProcessStopReason
+    /// Empty when an output handler received the stream instead.
     public let standardOutput: Data
+    /// Empty when an output handler received the stream instead.
     public let standardError: Data
     public let shellAuthority: ShellAuthority?
 
@@ -141,8 +143,10 @@ public struct ProcessRunner: Sendable {
         )
         let control = ProcessControl(pid: spawned.pid, gracePeriod: terminationGracePeriod)
         let sequencer = OutputSequencer(handler: outputHandler)
-        let standardOutputTask = makeReader(fd: spawned.standardOutput, channel: .standardOutput, sequencer: sequencer)
-        let standardErrorTask = makeReader(fd: spawned.standardError, channel: .standardError, sequencer: sequencer)
+        // A streaming caller owns the output; keep no second, unbounded copy.
+        let collect = outputHandler == nil
+        let standardOutputTask = makeReader(fd: spawned.standardOutput, channel: .standardOutput, sequencer: sequencer, collect: collect)
+        let standardErrorTask = makeReader(fd: spawned.standardError, channel: .standardError, sequencer: sequencer, collect: collect)
         // Blocking POSIX I/O must not occupy Swift's cooperative executor:
         // otherwise the readers/waiter can starve cancellation and timers.
         let waitTask = Task.detached(priority: nil) {
@@ -343,7 +347,8 @@ private func spawn(
 private func makeReader(
     fd: Int32,
     channel: ProcessOutputChannel,
-    sequencer: OutputSequencer
+    sequencer: OutputSequencer,
+    collect: Bool
 ) -> Task<Data, Never> {
     Task.detached(priority: nil) {
         defer { close(fd) }
@@ -361,7 +366,7 @@ private func makeReader(
                 }
             }
             if !bytes.isEmpty {
-                collected.append(bytes)
+                if collect { collected.append(bytes) }
                 await sequencer.emit(channel: channel, bytes: bytes)
             } else if error != EINTR {
                 return collected

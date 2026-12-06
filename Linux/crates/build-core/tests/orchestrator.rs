@@ -1292,6 +1292,162 @@ fn a_failed_build_restores_a_pdf_over_the_cap() {
     assert!(restore_files(&fixture.output_url).is_empty());
 }
 
+fn head(path: &std::path::Path) -> [u8; 8] {
+    let mut head = [0u8; 8];
+    std::io::Read::read_exact(&mut std::fs::File::open(path).unwrap(), &mut head).unwrap();
+    head
+}
+
+/// A restore that fails keeps its backup, and the next build moves it back
+/// before it backs anything up.
+#[test]
+fn a_build_finishes_a_restore_that_never_finished() {
+    let fixture = Fixture::new(&[]);
+    let output = fixture.output_url.clone();
+    let mut file = std::fs::File::create(&output).unwrap();
+    std::io::Write::write_all(&mut file, b"ORIGINAL").unwrap();
+    file.set_len(MAX_BUILD_PDF_BYTES + 1).unwrap();
+    drop(file);
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None },
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: Some(b"replaced".to_vec()) },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
+            }]),
+        )
+        .unwrap();
+
+    // The engine leaves a folder where the PDF was, so the restore fails.
+    let blocked = output.clone();
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            let _ = std::fs::remove_file(&blocked);
+            std::fs::create_dir_all(blocked.join("kept")).unwrap();
+        }
+    });
+    assert_eq!(
+        orchestrator.build(BuildID::new("blocked").unwrap(), handler).unwrap_err(),
+        BuildOrchestratorError::ArtifactRestorationFailed
+    );
+    let backups = restore_files(&output);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(&head(&backups[0]), b"ORIGINAL");
+
+    // Still blocked: the build fails before it touches the backup.
+    assert!(orchestrator
+        .build(BuildID::new("still-blocked").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    assert_eq!(&head(&backups[0]), b"ORIGINAL");
+
+    std::fs::remove_dir_all(&output).unwrap();
+    assert!(orchestrator
+        .build(BuildID::new("unblocked").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    assert_eq!(&head(&output), b"ORIGINAL");
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+    assert!(restore_files(&output).is_empty());
+}
+
+/// A file at the backup's name that this orchestrator did not keep (a crashed
+/// process with the same pid left it) never replaces the output.
+#[test]
+fn a_backup_the_orchestrator_did_not_keep_is_left_alone() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"GOOD").unwrap();
+    std::fs::write(kept_pdf_backup(&fixture.output_url), b"STALE").unwrap();
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
+        exit_code: 1,
+        chunks: vec![],
+        partial_pdf: None,
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
+            }]),
+        )
+        .unwrap();
+    assert!(orchestrator
+        .build(BuildID::new("stale").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"GOOD");
+}
+
+/// The name of a backup as the process `pid` on this machine writes it.
+fn backup_of(output: &std::path::Path, pid: u32) -> PathBuf {
+    let own = kept_pdf_backup(output);
+    let name = own.file_name().unwrap().to_str().unwrap();
+    let stem = name.strip_suffix(&std::process::id().to_string()).unwrap();
+    own.with_file_name(format!("{stem}{pid}"))
+}
+
+/// A build that died with its process left its hidden backup behind. The
+/// next build removes it. It leaves alone the backup of a process that is
+/// still running (a build in progress) and any backup that does not carry
+/// this machine's name: on a shared or synced folder another machine's
+/// build may be using it, and its pid means nothing here.
+#[test]
+fn a_build_removes_the_backup_a_dead_process_left() {
+    use std::process::{Command, Stdio};
+    let fixture = Fixture::new(&[]);
+    let mut dead = if cfg!(windows) {
+        Command::new("cmd").args(["/C", "exit"]).spawn().unwrap()
+    } else {
+        Command::new("true").spawn().unwrap()
+    };
+    dead.wait().unwrap();
+    let mut alive = if cfg!(windows) {
+        Command::new("cmd").args(["/C", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+    } else {
+        Command::new("sleep").arg("60").spawn().unwrap()
+    };
+    let name = fixture.output_url.file_name().unwrap().to_str().unwrap();
+    let elsewhere = fixture
+        .output_url
+        .with_file_name(format!(".{name}.pitex-restore-another-machine-{}", dead.id()));
+    let unnamed = fixture
+        .output_url
+        .with_file_name(format!(".{name}.pitex-restore-{}", dead.id()));
+    std::fs::write(backup_of(&fixture.output_url, dead.id()), b"abandoned").unwrap();
+    std::fs::write(backup_of(&fixture.output_url, alive.id()), b"in progress").unwrap();
+    std::fs::write(&elsewhere, b"another machine").unwrap();
+    // The same file as the abandoned one until backups carry the machine's name.
+    let _ = std::fs::write(&unnamed, b"another machine, older version");
+
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![],
+        pdf: Some(b"pdf".to_vec()),
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
+            }]),
+        )
+        .unwrap();
+    let built = orchestrator.build(BuildID::new("sweep").unwrap(), EventRecorder::new().handler());
+    let mut left = restore_files(&fixture.output_url);
+    left.sort();
+    alive.kill().unwrap();
+    alive.wait().unwrap();
+    built.unwrap();
+    let mut expected = vec![backup_of(&fixture.output_url, alive.id()), elsewhere, unnamed];
+    expected.sort();
+    assert_eq!(left, expected);
+}
+
 fn restore_files(output: &std::path::Path) -> Vec<std::path::PathBuf> {
     let parent = output.parent().unwrap();
     std::fs::read_dir(parent)

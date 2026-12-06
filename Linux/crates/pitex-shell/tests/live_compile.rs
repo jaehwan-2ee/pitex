@@ -245,6 +245,7 @@ fn live_compile_scenarios() {
     nested_source_output_stem();
     own_save_does_not_retrigger();
     manual_build_keeps_sibling_output();
+    a_pdf_over_the_cap_is_shown_after_a_build();
     intermediate_success_then_latest_revision();
     resolved_target_change_retires_live_result();
     pending_edit_failure_keeps_last_good();
@@ -404,6 +405,27 @@ fn manual_build_keeps_sibling_output() {
     assert!(fx._dir.join("main.pdf").exists());
     assert!(fx._dir.join(".pitex-live/main/main.pdf").exists());
     assert_eq!(fx.model.latest_built_pdf_name.as_deref(), Some("main.pdf"));
+}
+
+/// The orchestrator keeps no bytes of a PDF over its in-memory cap, so the
+/// build worker reads the one copy the preview shows.
+fn a_pdf_over_the_cap_is_shown_after_a_build() {
+    let mut fx = Fixture::open(
+        "over-cap",
+        "main.tex",
+        "printf '%%PDF-1.4 big' > {outdir}/main.pdf && dd if=/dev/zero of={outdir}/main.pdf bs=1 count=1 seek=52428800 conv=notrunc 2>/dev/null && : {file}",
+    );
+    fx.model.start_build(&fx.store, "en");
+    let (_, outcome, _) = fx.finish_next();
+    outcome.unwrap_or_else(|e| panic!("build failed: {e}"));
+    let shown = fx.model.retained_pdf.as_ref().expect("a retained PDF");
+    assert_eq!(shown.pdf.len() as u64, build_core::MAX_BUILD_PDF_BYTES + 1);
+    assert!(shown.pdf.starts_with(b"%PDF-1.4 big"));
+    // One copy in the model: the build state shares the retained bytes.
+    assert!(matches!(
+        &fx.model.build_state,
+        WorkspaceBuildState::Succeeded { pdf, .. } if std::sync::Arc::ptr_eq(pdf, &shown.pdf)
+    ));
 }
 
 fn intermediate_success_then_latest_revision() {
