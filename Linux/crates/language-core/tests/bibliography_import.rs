@@ -401,3 +401,132 @@ fn zotero_probe_and_pick_urls() {
         "http://127.0.0.1:23119/better-bibtex/cayw?format=translate&translator=bibtex&minimize=true"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review fixes: requests, untrusted responses, line endings, wider parsing
+
+#[test]
+fn request_percent_encodes_the_doi() {
+    let sici = "10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-#";
+    assert_eq!(
+        doi(sici).unwrap().request().0,
+        "https://doi.org/10.1002/%28SICI%291097-4571%28199806%2949%3A8%3C693%3A%3AAID-ASI4%3E3.0.CO%3B2-%23"
+    );
+    assert_eq!(doi("10.1000/a?b[c]{d}é~_.-").unwrap().request().0, "https://doi.org/10.1000/a%3Fb%5Bc%5D%7Bd%7D%C3%A9~_.-");
+    assert_eq!(arxiv("hep-th/9901001").unwrap().request().0, "https://doi.org/10.48550/arXiv.hep-th/9901001");
+    assert_eq!(BibliographyImport::MAX_RESPONSE_BYTES, 2_000_000);
+}
+
+#[test]
+fn parse_reads_prefixes_in_any_case_and_urls_without_a_scheme() {
+    for input in [
+        "DOI:10.1145/3292500.3330701",
+        "Doi: 10.1145/3292500.3330701",
+        "doi:   10.1145/3292500.3330701",
+        "https://www.doi.org/10.1145/3292500.3330701",
+        "doi.org/10.1145/3292500.3330701",
+        "www.doi.org/10.1145/3292500.3330701",
+        "dx.doi.org/10.1145/3292500.3330701",
+        "HTTPS://DOI.ORG/10.1145/3292500.3330701",
+    ] {
+        assert_eq!(ReferenceIdentifier::parse(input), doi("10.1145/3292500.3330701"), "{input:?}");
+    }
+    for input in [
+        "arxiv.org/abs/1706.03762",
+        "www.arxiv.org/abs/1706.03762v2",
+        "https://www.arxiv.org/pdf/1706.03762.pdf",
+        "http://www.arxiv.org/abs/1706.03762",
+        "arxiv.org/pdf/1706.03762v1",
+    ] {
+        assert_eq!(ReferenceIdentifier::parse(input), arxiv("1706.03762"), "{input:?}");
+    }
+    for input in [
+        "doi: ",
+        "doi.org/",
+        "doi.org/1706.03762",
+        "www.doi.org/10.1145/",
+        "https://doi.org.evil.com/10.1145/3292500.3330701",
+        "ftp://doi.org/10.1145/3292500.3330701",
+        "doi:arXiv:1706.03762",
+        "arxiv.org/abs/",
+        "arxiv.org/list/1706.03762",
+        "10.١٢٣٤/abc",
+        "١٧٠٦.٠٣٧٦٢",
+        "arXiv:１７０６.０３７６２",
+    ] {
+        assert_eq!(ReferenceIdentifier::parse(input), None, "{input:?}");
+    }
+}
+
+#[test]
+fn imported_entry_keeps_only_well_formed_fields_of_a_closed_entry() {
+    let id = doi("10.1/x1234").unwrap();
+    let response = r#"@misc{k, title = {T}, bad name = {x}, 9lives = {y}, ok_1:x-y = {z}, note = "a{b", abstract = "c}d", year = 2020}"#;
+    let (_, bibtex) = BibliographyImport::imported_entry(response, &id, &set(&[])).unwrap();
+    assert_eq!(bibtex, "@misc{2020t,\n  title = {T},\n  ok_1:x-y = {z},\n  year = 2020\n}");
+    for response in ["@misc{k, title = {T}", "@misc{k, title = {T},\n  note = {a}", "@mi$c{k, title = {T}}"] {
+        assert_eq!(BibliographyImport::imported_entry(response, &id, &set(&[])), None, "{response:?}");
+    }
+}
+
+#[test]
+fn imported_entry_keeps_ampersands_verbatim_in_link_fields() {
+    let response = "@article{x, title = {R&amp;D}, url = {https://x.org/?a=1&amp;b=2}, doi = {10.1000/A&amp;B}, eprint = {x&amp;y}, file = {a&amp;b.pdf}, year = {2020}}";
+    let (key, bibtex) =
+        BibliographyImport::imported_entry(response, &doi("10.1000/a&b").unwrap(), &set(&[])).unwrap();
+    assert_eq!(
+        bibtex,
+        "@article{2020rd,\n  title = {R\\&D},\n  url = {https://x.org/?a=1&b=2},\n  doi = {10.1000/A&B},\n  eprint = {x&y},\n  file = {a&b.pdf},\n  year = {2020}\n}"
+    );
+    assert_eq!(BibliographyImport::key_for_doi(&bibtex, "10.1000/a&b"), Some(key));
+}
+
+#[test]
+fn key_for_doi_folds_ascii_case_only() {
+    assert_eq!(BibliographyImport::key_for_doi("@misc{k, doi = {10.1/É}}", "10.1/é"), None);
+    assert_eq!(BibliographyImport::key_for_doi("@misc{k, doi = {10.1/ÉX}}", "10.1/Éx"), Some("k".into()));
+}
+
+#[test]
+fn open_library_values_escape_braces() {
+    let response = r#"{"ISBN:0262033844": {"title": "Sets {A} & {B}", "publish_date": "2001"}}"#;
+    let (key, bibtex) =
+        BibliographyImport::imported_entry(response, &isbn("0262033844").unwrap(), &set(&[])).unwrap();
+    assert_eq!(key, "2001sets");
+    assert_eq!(bibtex, "@book{2001sets,\n  title = {Sets \\{A\\} \\& \\{B\\}},\n  year = {2001},\n  isbn = {0262033844}\n}");
+}
+
+#[test]
+fn open_library_skips_blank_titles_and_items_without_a_name() {
+    let response = r#"{"ISBN:0262033844": {"title": " \t ", "authors": [{"name": "Ann Lee"}, "junk", {"x": 1}, {"name": "Bo Chen"}], "publishers": [{"x": 1}, {"name": "MIT Press"}], "publish_date": "٢٠٠٩, reprinted 2010"}}"#;
+    let (key, bibtex) =
+        BibliographyImport::imported_entry(response, &isbn("0262033844").unwrap(), &set(&[])).unwrap();
+    assert_eq!(key, "lee2010");
+    assert_eq!(
+        bibtex,
+        "@book{lee2010,\n  author = {Ann Lee and Bo Chen},\n  publisher = {MIT Press},\n  year = {2010},\n  isbn = {0262033844}\n}"
+    );
+}
+
+#[test]
+fn appending_keeps_the_bib_line_ending() {
+    let entry = keys(&["@a{x,\n}"]);
+    assert_eq!(BibliographyImport::appending(&entry, "@b{y,\r\n}\r\n"), "@b{y,\r\n}\r\n\r\n@a{x,\r\n}\r\n");
+    assert_eq!(BibliographyImport::appending(&entry, "@b{y,\r\n}"), "@b{y,\r\n}\r\n\r\n@a{x,\r\n}\r\n");
+    assert_eq!(
+        BibliographyImport::appending(&keys(&["@a{x,\r\n}", "@c{z,\n}"]), "@b{y,\r\n}\r\n"),
+        "@b{y,\r\n}\r\n\r\n@a{x,\r\n}\r\n\r\n@c{z,\r\n}\r\n"
+    );
+    assert_eq!(BibliographyImport::appending(&keys(&["@a{x,\r\n}"]), "@b{y,\n}\n"), "@b{y,\n}\n\n@a{x,\n}\n");
+}
+
+#[test]
+fn import_target_prefers_linked_bibs_by_path_then_the_first_declared() {
+    use std::path::{Path, PathBuf};
+    let main = Path::new("/p/main.tex");
+    let linked = [PathBuf::from("/p/a/x.bib"), PathBuf::from("/p/a.bib")];
+    let declared = Some(PathBuf::from("/p/refs.bib"));
+    assert_eq!(BibliographyImport::import_target(main, &linked, declared.clone()), (PathBuf::from("/p/a.bib"), true));
+    assert_eq!(BibliographyImport::import_target(main, &[], declared), (PathBuf::from("/p/refs.bib"), true));
+    assert_eq!(BibliographyImport::import_target(main, &[], None), (PathBuf::from("/p/references.bib"), false));
+}

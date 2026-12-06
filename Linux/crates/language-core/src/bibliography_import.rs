@@ -5,12 +5,15 @@
 
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use crate::{BibTeXEntry, CompletionContextDetector, CompletionContextKind, LanguageIndex};
 
 const BIBTEX: &str = "application/x-bibtex";
 const ARXIV_DOI_PREFIX: &str = "10.48550/arXiv.";
 const STOP_WORDS: &[&str] = &["a", "an", "the", "on", "of", "in", "for", "and", "to"];
+/// Fields that hold links or paths: entities are decoded but `&` stays bare.
+const VERBATIM_FIELDS: &[&str] = &["url", "doi", "eprint", "file"];
 
 /// What the user typed into "Add Reference": a DOI, an arXiv id without its
 /// version suffix, or an ISBN as typed (digits, uppercase `X`).
@@ -46,7 +49,7 @@ impl ReferenceIdentifier {
                 format!("https://openlibrary.org/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data"),
                 "application/json",
             ),
-            _ => (format!("https://doi.org/{}", self.doi().unwrap_or_default()), BIBTEX),
+            _ => (format!("https://doi.org/{}", percent_encoded(&self.doi().unwrap_or_default())), BIBTEX),
         }
     }
 }
@@ -57,6 +60,19 @@ impl BibliographyImport {
     pub const ZOTERO_PROBE_URL: &'static str = "http://127.0.0.1:23119/better-bibtex/cayw?probe=true";
     pub const ZOTERO_PICK_URL: &'static str =
         "http://127.0.0.1:23119/better-bibtex/cayw?format=translate&translator=bibtex&minimize=true";
+    /// The largest lookup or Zotero response accepted, in bytes.
+    pub const MAX_RESPONSE_BYTES: usize = 2_000_000;
+
+    /// Where imported references go, and whether the document declares that
+    /// file: the first `linked` .bib by path string, else the first
+    /// `declared` one (created on import), else `references.bib` beside
+    /// `main`, which the document does not name yet.
+    pub fn import_target(main: &Path, linked: &[PathBuf], declared: Option<PathBuf>) -> (PathBuf, bool) {
+        match linked.iter().min_by(|a, b| a.as_os_str().cmp(b.as_os_str())).cloned().or(declared) {
+            Some(url) => (url, true),
+            None => (main.with_file_name("references.bib"), false),
+        }
+    }
 
     /// `(key, entry)` for a lookup response: doi.org BibTeX (DOI, arXiv) or
     /// Open Library JSON (ISBN), re-keyed `<family><year><word>` so it is
@@ -68,7 +84,17 @@ impl BibliographyImport {
     ) -> Option<(String, String)> {
         let (entry_type, fields) = match id {
             ReferenceIdentifier::Isbn(isbn) => ("book".to_string(), open_library_fields(response, isbn)?),
-            _ => bibtex_fields(&decode_entities(response))?,
+            _ => {
+                let (entry_type, fields) = bibtex_fields(&decode_entities(response))?;
+                let fields = fields
+                    .into_iter()
+                    .map(|(name, value)| {
+                        let value = if VERBATIM_FIELDS.contains(&name.as_str()) { value } else { escape_ampersands(&value) };
+                        (name, value)
+                    })
+                    .collect();
+                (entry_type, fields)
+            }
         };
         let value = |name: &str| fields.iter().find(|(n, _)| n == name).map(|(_, v)| plain(v));
         let key = unique_key(citation_key(value("author"), value("year"), value("title")), existing_keys);
@@ -101,14 +127,17 @@ impl BibliographyImport {
         (entries.into_iter().map(|entry| entry.key).collect(), new_entries)
     }
 
-    /// `bib` with `entries` appended, one blank line between entries.
+    /// `bib` with `entries` appended, one blank line between entries, in
+    /// `bib`'s line ending (CRLF when it has any).
     pub fn appending(entries: &[String], bib: &str) -> String {
         let separator = match bib {
             "" => "",
             _ if bib.ends_with('\n') => "\n",
             _ => "\n\n",
         };
-        format!("{bib}{separator}{}\n", entries.join("\n\n"))
+        let tail = format!("{separator}{}\n", entries.join("\n\n")).replace("\r\n", "\n");
+        let tail = if bib.contains("\r\n") { tail.replace('\n', "\r\n") } else { tail };
+        format!("{bib}{tail}")
     }
 
     /// The UTF-16 range to replace, and its text, to cite `keys` at the
@@ -178,11 +207,22 @@ fn all_digits(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `10.\d{4,9}/\S+` after an optional `doi:` or doi.org URL prefix.
-fn parse_doi(input: &str) -> Option<String> {
-    let body = ["doi:", "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/"]
+/// What follows `host` (one of `hosts`) in `input`, after an optional
+/// `http(s)://`, ignoring case.
+fn url_path<'a>(input: &'a str, hosts: &[&str]) -> Option<&'a str> {
+    let rest = ["https://", "http://"]
         .iter()
-        .find_map(|prefix| input.strip_prefix(prefix))
+        .find_map(|scheme| strip_prefix_ignoring_case(input, scheme))
+        .unwrap_or(input);
+    hosts.iter().find_map(|host| strip_prefix_ignoring_case(rest, host))
+}
+
+/// `10.\d{4,9}/\S+` after an optional `doi:` (any case, spaces allowed
+/// after it) or doi.org URL prefix (scheme and `www.`/`dx.` optional).
+fn parse_doi(input: &str) -> Option<String> {
+    let body = strip_prefix_ignoring_case(input, "doi:")
+        .map(str::trim_start)
+        .or_else(|| url_path(input, &["doi.org/", "www.doi.org/", "dx.doi.org/"]))
         .unwrap_or(input);
     let registrant = body.strip_prefix("10.")?;
     let digits = registrant.bytes().take_while(u8::is_ascii_digit).count();
@@ -192,11 +232,10 @@ fn parse_doi(input: &str) -> Option<String> {
 }
 
 /// New-style `\d{4}.\d{4,5}` or old-style `archive(.XX)/\d{7}` ids after an
-/// optional `arXiv:` or arxiv.org URL prefix, without the `vN` suffix.
+/// optional `arXiv:` or arxiv.org abs/pdf URL prefix (scheme and `www.`
+/// optional), without the `vN` suffix.
 fn parse_arxiv(input: &str) -> Option<String> {
-    let url = ["https://arxiv.org/abs/", "https://arxiv.org/pdf/", "http://arxiv.org/abs/", "http://arxiv.org/pdf/"]
-        .iter()
-        .find_map(|prefix| input.strip_prefix(prefix));
+    let url = url_path(input, &["arxiv.org/abs/", "arxiv.org/pdf/", "www.arxiv.org/abs/", "www.arxiv.org/pdf/"]);
     let body = match url {
         Some(rest) => rest.strip_suffix(".pdf").unwrap_or(rest),
         None => strip_prefix_ignoring_case(input, "arXiv:").unwrap_or(input),
@@ -251,8 +290,7 @@ fn valid_isbn(candidate: &str) -> Option<String> {
     valid.then_some(isbn)
 }
 
-/// Crossref escapes `&<>"'` as HTML entities: decodes each once and makes
-/// every `&` a TeX `\&`.
+/// Crossref escapes `&<>"'` as HTML entities: decodes each once.
 fn decode_entities(text: &str) -> String {
     const ENTITIES: [(&str, char); 5] =
         [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>'), ("&quot;", '"'), ("&#39;", '\'')];
@@ -265,9 +303,6 @@ fn decode_entities(text: &str) -> String {
             .iter()
             .find(|(entity, _)| rest.starts_with(entity))
             .map_or(('&', 1), |(entity, c)| (*c, entity.len()));
-        if decoded == '&' && !out.ends_with('\\') {
-            out.push('\\');
-        }
         out.push(decoded);
         rest = &rest[length..];
     }
@@ -275,9 +310,23 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+/// Every bare `&` as TeX's `\&`.
+fn escape_ampersands(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c == '&' && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// `(type, [(name, value)])` of the first `@type{key, name = value, …}` in
-/// `text`: names lowercased, values as written, empty fields dropped. None
-/// unless `@type{key,` starts it; an unclosed entry ends with the text.
+/// `text`: names lowercased, values as written. Fields that are empty,
+/// whose name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose value has
+/// unbalanced braces are dropped. None unless `@type{key,` starts it and a
+/// `}` closes it.
 fn bibtex_fields(text: &str) -> Option<(String, Vec<(String, String)>)> {
     let rest = &text[text.find('@')? + 1..];
     let type_end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
@@ -307,17 +356,25 @@ fn bibtex_fields(text: &str) -> Option<(String, Vec<(String, String)>)> {
         }
         index += 1;
     }
-    segments.push(&body[start..index.min(bytes.len())]);
+    if index >= bytes.len() {
+        return None;
+    }
+    segments.push(&body[start..index]);
+    let valid_name = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(&b))
+    };
     let fields = segments
         .into_iter()
         .filter_map(|segment| {
             let (name, value) = segment.split_once('=')?;
-            let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+            let (name, value) = (name.trim(), value.trim());
             let inner = [('{', '}'), ('"', '"')]
                 .iter()
                 .find_map(|&(open, close)| value.strip_prefix(open)?.strip_suffix(close))
                 .unwrap_or(value);
-            (!name.is_empty() && !inner.trim().is_empty()).then(|| (name, value.to_string()))
+            (valid_name(name) && balanced_braces(value) && !inner.trim().is_empty())
+                .then(|| (name.to_ascii_lowercase(), value.to_string()))
         })
         .collect();
     Some((entry_type, fields))
@@ -354,15 +411,39 @@ fn open_library_fields(response: &str, isbn: &str) -> Option<Vec<(String, String
     )
 }
 
+fn balanced_braces(value: &str) -> bool {
+    let mut depth = 0i32;
+    value.chars().all(|c| {
+        depth += match c {
+            '{' => 1,
+            '}' => -1,
+            _ => 0,
+        };
+        depth >= 0
+    }) && depth == 0
+}
+
+/// `value` with TeX's specials and braces escaped.
 fn escape_tex(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
-        if matches!(c, '&' | '%' | '$' | '#' | '_') {
+        if matches!(c, '&' | '%' | '$' | '#' | '_' | '{' | '}') {
             out.push('\\');
         }
         out.push(c);
     }
     out
+}
+
+/// Every UTF-8 byte of `text` outside RFC 3986 unreserved characters and
+/// `/` as `%XX`.
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => char::from(b).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 /// A field value without its braces and quotes.

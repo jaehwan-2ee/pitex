@@ -9,22 +9,25 @@ public enum ReferenceIdentifier: Hashable, Sendable {
     /// The ISBN-10 or ISBN-13 digits, `X` uppercase.
     case isbn(String)
 
-    /// A DOI (bare, `doi:` or a doi.org URL), an arXiv id (bare, `arXiv:`
-    /// or an arxiv.org abs/pdf URL, new or old style) or an ISBN with a
-    /// valid checksum; nil for anything else.
+    /// A DOI (bare, `doi:` in any case or a doi.org URL), an arXiv id
+    /// (bare, `arXiv:` or an arxiv.org abs/pdf URL, new or old style) or an
+    /// ISBN with a valid checksum; nil for anything else. URLs may omit the
+    /// scheme and carry `www.`.
     public static func parse(_ input: String) -> ReferenceIdentifier? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let doi = capture(#"^(?:doi:|https?://(?:dx\.)?doi\.org/)?(10\.\d{4,9}/\S+)$"#, in: text) {
+        if let doi = capture(#"^(?i:doi:\s*|(?:https?://)?(?:dx\.|www\.)?doi\.org/)?(10\.[0-9]{4,9}/\S+)$"#, in: text) {
             return .doi(doi)
         }
         var arxiv = text
-        if let prefix = arxiv.range(of: #"^https?://arxiv\.org/(abs|pdf)/"#, options: .regularExpression) {
+        if let prefix = arxiv.range(
+            of: #"^(?:https?://)?(?:www\.)?arxiv\.org/(abs|pdf)/"#, options: [.regularExpression, .caseInsensitive]
+        ) {
             arxiv.removeSubrange(prefix)
             if arxiv.hasSuffix(".pdf") { arxiv.removeLast(4) }
         } else if let prefix = arxiv.range(of: "arXiv:", options: [.anchored, .caseInsensitive]) {
             arxiv.removeSubrange(prefix)
         }
-        if let id = capture(#"^(\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$"#, in: arxiv) {
+        if let id = capture(#"^([0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[A-Z]{2})?/[0-9]{7})(?:v[0-9]+)?$"#, in: arxiv) {
             return .arxiv(id)
         }
         var isbn = text
@@ -42,13 +45,15 @@ public enum ReferenceIdentifier: Hashable, Sendable {
         }
     }
 
-    /// The URL that returns this reference's BibTeX (doi.org) or Open
-    /// Library record, and the `Accept` header to send.
+    /// The URL that returns this reference's BibTeX (doi.org, the DOI's
+    /// UTF-8 bytes outside RFC 3986 unreserved characters and `/`
+    /// percent-encoded) or Open Library record, and the `Accept` header.
     public func request() -> (url: String, accept: String) {
         if case .isbn(let isbn) = self {
             return ("https://openlibrary.org/api/books?bibkeys=ISBN:\(isbn)&format=json&jscmd=data", "application/json")
         }
-        return ("https://doi.org/" + (doi ?? ""), "application/x-bibtex")
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
+        return ("https://doi.org/" + ((doi ?? "").addingPercentEncoding(withAllowedCharacters: allowed) ?? ""), "application/x-bibtex")
     }
 
     private static func capture(_ pattern: String, in text: String) -> String? {
@@ -79,6 +84,19 @@ public enum ReferenceIdentifier: Hashable, Sendable {
 public enum BibliographyImport {
     public static let zoteroProbeURL = "http://127.0.0.1:23119/better-bibtex/cayw?probe=true"
     public static let zoteroPickURL = "http://127.0.0.1:23119/better-bibtex/cayw?format=translate&translator=bibtex&minimize=true"
+    /// The largest lookup or Zotero response accepted, in bytes.
+    public static let maxResponseBytes = 2_000_000
+    /// Fields that hold links or paths: entities are decoded but `&` stays bare.
+    private static let verbatimFields: Set<String> = ["url", "doi", "eprint", "file"]
+
+    /// Where imported references go, and whether the document declares that
+    /// file: the first `linked` .bib by path, else the first `declared` one
+    /// (created on import), else `references.bib` beside `main`, which the
+    /// document does not name yet.
+    public static func importTarget(main: URL, linked: [URL], declared: URL?) -> (url: URL, declared: Bool) {
+        if let url = linked.min(by: { $0.path < $1.path }) ?? declared { return (url, true) }
+        return (main.deletingLastPathComponent().appendingPathComponent("references.bib"), false)
+    }
 
     /// The entry to append for a fetched reference, re-keyed
     /// `<family><year><titleword>` and kept clear of `existingKeys`; nil
@@ -90,7 +108,11 @@ public enum BibliographyImport {
         if case .isbn(let isbn) = id {
             entry = openLibraryBook(response, isbn: isbn)
         } else {
-            entry = bibTeXEntry(decodingEntities(response))
+            entry = bibTeXEntry(decodingEntities(response)).map { entry in
+                (entry.type, entry.fields.map { field in
+                    (field.name, verbatimFields.contains(field.name) ? field.value : escapingAmpersands(field.value))
+                })
+            }
         }
         guard let entry else { return nil }
         func field(_ name: String) -> String? { entry.fields.first { $0.name == name }.map { plain($0.value) } }
@@ -109,20 +131,23 @@ public enum BibliographyImport {
     }
 
     /// The key of the first entry in `bib` whose `doi` field is `doi`,
-    /// ignoring case — importing a reference already there just cites it.
+    /// ignoring ASCII case — importing a reference already there just cites it.
     public static func keyForDOI(bib: String, doi: String) -> String? {
         let bytes = Array(bib.utf8)
         return LanguageIndex.bibliographyEntries(in: bib).first { entry in
             bibTeXEntry(entryText(bytes, entry))?.fields.contains {
-                $0.name == "doi" && plain($0.value).lowercased() == doi.lowercased()
+                $0.name == "doi" && asciiLowercased(plain($0.value)) == asciiLowercased(doi)
             } == true
         }?.key
     }
 
-    /// `bib` with `entries` appended, one blank line between entries.
+    /// `bib` with `entries` appended, one blank line between entries, in
+    /// `bib`'s line ending (CRLF when it has any).
     public static func appending(_ entries: [String], to bib: String) -> String {
-        let separator = bib.isEmpty ? "" : bib.hasSuffix("\n") ? "\n" : "\n\n"
-        return bib + separator + entries.joined(separator: "\n\n") + "\n"
+        let separator = bib.isEmpty ? "" : bib.utf8.last == UInt8(ascii: "\n") ? "\n" : "\n\n"
+        var tail = (separator + entries.joined(separator: "\n\n") + "\n").replacingOccurrences(of: "\r\n", with: "\n")
+        if bib.contains("\r\n") { tail = tail.replacingOccurrences(of: "\n", with: "\r\n") }
+        return bib + tail
     }
 
     /// The edit that cites `keys` at the caret: inside a `\cite{…}`-style
@@ -165,16 +190,20 @@ public enum BibliographyImport {
 
     // MARK: - Parsing
 
-    /// HTML entities Crossref emits, decoded once (`&amp;` last), then every
-    /// bare `&` escaped for TeX.
+    /// HTML entities Crossref emits, decoded once (`&amp;` last).
     private static func decodingEntities(_ text: String) -> String {
         var decoded = text
         for (entity, character) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] {
             decoded = decoded.replacingOccurrences(of: entity, with: character)
         }
+        return decoded
+    }
+
+    /// Every bare `&` as TeX's `\&`.
+    private static func escapingAmpersands(_ value: String) -> String {
         var result = ""
         var previous: Character?
-        for character in decoded {
+        for character in value {
             if character == "&", previous != "\\" { result.append("\\") }
             result.append(character)
             previous = character
@@ -182,8 +211,10 @@ public enum BibliographyImport {
         return result
     }
 
-    /// The type and non-empty `name = value` fields of the first
-    /// `@type{key, …}` entry; values keep their delimiters.
+    /// The type and `name = value` fields of the first `@type{key, …}`
+    /// entry; values keep their delimiters. Fields that are empty, whose
+    /// name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose value has unbalanced
+    /// braces are dropped; nil unless a `}` closes the entry.
     private static func bibTeXEntry(_ text: String) -> (type: String, fields: [(name: String, value: String)])? {
         let scalars = Array(text.unicodeScalars)
         guard var index = scalars.firstIndex(of: "@") else { return nil }
@@ -214,17 +245,37 @@ public enum BibliographyImport {
             }
             index += 1
         }
-        segments.append(scalars[start..<min(index, scalars.count)])
+        guard index < scalars.count else { return nil }
+        segments.append(scalars[start..<index])
         let fields = segments.compactMap { segment -> (name: String, value: String)? in
             guard let equals = segment.firstIndex(of: "=") else { return nil }
-            let name = string(segment[..<equals]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let name = string(segment[..<equals]).trimmingCharacters(in: .whitespacesAndNewlines)
             let value = string(segment[(equals + 1)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let inner = (value.hasPrefix("{") && value.hasSuffix("}")) || (value.hasPrefix("\"") && value.hasSuffix("\""))
+            let inner = value.count >= 2 && ((value.hasPrefix("{") && value.hasSuffix("}")) || (value.hasPrefix("\"") && value.hasSuffix("\"")))
                 ? String(value.dropFirst().dropLast()) : value
-            guard !name.isEmpty, !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return (name, value)
+            guard isFieldName(name), hasBalancedBraces(value),
+                  !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return (name.lowercased(), value)
         }
         return (type, fields)
+    }
+
+    /// `[A-Za-z][A-Za-z0-9_:-]*`.
+    private static func isFieldName(_ name: String) -> Bool {
+        guard let first = name.unicodeScalars.first, first.isASCII, first.properties.isAlphabetic else { return false }
+        return name.unicodeScalars.allSatisfy {
+            $0.isASCII && ($0.properties.isAlphabetic || ("0"..."9").contains($0) || "_:-".unicodeScalars.contains($0))
+        }
+    }
+
+    private static func hasBalancedBraces(_ value: String) -> Bool {
+        var depth = 0
+        for scalar in value.unicodeScalars {
+            if scalar == "{" { depth += 1 }
+            if scalar == "}" { depth -= 1 }
+            if depth < 0 { return false }
+        }
+        return depth == 0
     }
 
     /// An Open Library `jscmd=data` record as `@book` fields, values braced
@@ -232,21 +283,23 @@ public enum BibliographyImport {
     private static func openLibraryBook(_ response: String, isbn: String) -> (type: String, fields: [(name: String, value: String)])? {
         guard let json = try? JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: Any],
               let record = json["ISBN:" + isbn] as? [String: Any] else { return nil }
-        let authors = (record["authors"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+        func names(_ key: String) -> [String] {
+            (record[key] as? [Any] ?? []).compactMap { ($0 as? [String: Any])?["name"] as? String }
+        }
         let year = (record["publish_date"] as? String).flatMap { date in
-            date.range(of: #"\d{4}"#, options: .regularExpression).map { String(date[$0]) }
+            date.range(of: #"[0-9]{4}"#, options: .regularExpression).map { String(date[$0]) }
         }
         let values: [(String, String?)] = [
             ("title", record["title"] as? String),
-            ("author", authors.isEmpty ? nil : authors.joined(separator: " and ")),
-            ("publisher", (record["publishers"] as? [[String: Any]])?.first?["name"] as? String),
+            ("author", names("authors").joined(separator: " and ")),
+            ("publisher", names("publishers").first),
             ("year", year),
             ("isbn", isbn),
         ]
         let fields = values.compactMap { name, value -> (name: String, value: String)? in
-            guard let value, !value.isEmpty else { return nil }
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return (name, "{" + value.reduce(into: "") { escaped, character in
-                if "&%$#_".contains(character) { escaped.append("\\") }
+                if "&%$#_{}".contains(character) { escaped.append("\\") }
                 escaped.append(character)
             } + "}")
         }
@@ -283,6 +336,10 @@ public enum BibliographyImport {
         String(String.UnicodeScalarView(String(text).decomposedStringWithCanonicalMapping.unicodeScalars.filter {
             $0.isASCII && $0.properties.isAlphabetic
         })).lowercased()
+    }
+
+    private static func asciiLowercased(_ text: String) -> String {
+        String(decoding: text.utf8.map { (65...90).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
     }
 
     /// A field value without its braces and quotes.

@@ -368,4 +368,126 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertEqual(cite("\\cite{a} "), "\\cite{a} \\cite{b}")
         XCTAssertEqual(cite("See  now", 4), "See \\cite{b} now")
     }
+
+    // MARK: - Review fixes: requests, untrusted responses, line endings, wider parsing
+
+    func testRequestPercentEncodesTheDoi() {
+        let sici = "10.1002/(SICI)1097-4571(199806)49:8<693::AID-ASI4>3.0.CO;2-#"
+        XCTAssertEqual(
+            ReferenceIdentifier.doi(sici).request().url,
+            "https://doi.org/10.1002/%28SICI%291097-4571%28199806%2949%3A8%3C693%3A%3AAID-ASI4%3E3.0.CO%3B2-%23"
+        )
+        XCTAssertEqual(ReferenceIdentifier.doi("10.1000/a?b[c]{d}é~_.-").request().url, "https://doi.org/10.1000/a%3Fb%5Bc%5D%7Bd%7D%C3%A9~_.-")
+        XCTAssertEqual(ReferenceIdentifier.arxiv("hep-th/9901001").request().url, "https://doi.org/10.48550/arXiv.hep-th/9901001")
+        XCTAssertEqual(BibliographyImport.maxResponseBytes, 2_000_000)
+    }
+
+    func testParseReadsPrefixesInAnyCaseAndURLsWithoutAScheme() {
+        for input in [
+            "DOI:10.1145/3292500.3330701",
+            "Doi: 10.1145/3292500.3330701",
+            "doi:   10.1145/3292500.3330701",
+            "https://www.doi.org/10.1145/3292500.3330701",
+            "doi.org/10.1145/3292500.3330701",
+            "www.doi.org/10.1145/3292500.3330701",
+            "dx.doi.org/10.1145/3292500.3330701",
+            "HTTPS://DOI.ORG/10.1145/3292500.3330701",
+        ] {
+            XCTAssertEqual(ReferenceIdentifier.parse(input), .doi("10.1145/3292500.3330701"), input)
+        }
+        for input in [
+            "arxiv.org/abs/1706.03762",
+            "www.arxiv.org/abs/1706.03762v2",
+            "https://www.arxiv.org/pdf/1706.03762.pdf",
+            "http://www.arxiv.org/abs/1706.03762",
+            "arxiv.org/pdf/1706.03762v1",
+        ] {
+            XCTAssertEqual(ReferenceIdentifier.parse(input), .arxiv("1706.03762"), input)
+        }
+        for input in [
+            "doi: ",
+            "doi.org/",
+            "doi.org/1706.03762",
+            "www.doi.org/10.1145/",
+            "https://doi.org.evil.com/10.1145/3292500.3330701",
+            "ftp://doi.org/10.1145/3292500.3330701",
+            "doi:arXiv:1706.03762",
+            "arxiv.org/abs/",
+            "arxiv.org/list/1706.03762",
+            "10.١٢٣٤/abc",
+            "١٧٠٦.٠٣٧٦٢",
+            "arXiv:１７０６.０３７６２",
+        ] {
+            XCTAssertNil(ReferenceIdentifier.parse(input), input)
+        }
+    }
+
+    func testImportedEntryKeepsOnlyWellFormedFieldsOfAClosedEntry() {
+        let id = ReferenceIdentifier.doi("10.1/x1234")
+        let response = #"@misc{k, title = {T}, bad name = {x}, 9lives = {y}, ok_1:x-y = {z}, note = "a{b", abstract = "c}d", year = 2020}"#
+        XCTAssertEqual(
+            BibliographyImport.importedEntry(response: response, for: id, existingKeys: [])?.bibtex,
+            "@misc{2020t,\n  title = {T},\n  ok_1:x-y = {z},\n  year = 2020\n}"
+        )
+        for response in ["@misc{k, title = {T}", "@misc{k, title = {T},\n  note = {a}", "@mi$c{k, title = {T}}"] {
+            XCTAssertNil(BibliographyImport.importedEntry(response: response, for: id, existingKeys: []), response)
+        }
+    }
+
+    func testImportedEntryKeepsAmpersandsVerbatimInLinkFields() {
+        let response = "@article{x, title = {R&amp;D}, url = {https://x.org/?a=1&amp;b=2}, doi = {10.1000/A&amp;B}, eprint = {x&amp;y}, file = {a&amp;b.pdf}, year = {2020}}"
+        let entry = BibliographyImport.importedEntry(response: response, for: .doi("10.1000/a&b"), existingKeys: [])
+        XCTAssertEqual(
+            entry?.bibtex,
+            "@article{2020rd,\n  title = {R\\&D},\n  url = {https://x.org/?a=1&b=2},\n  doi = {10.1000/A&B},\n  eprint = {x&y},\n  file = {a&b.pdf},\n  year = {2020}\n}"
+        )
+        XCTAssertEqual(BibliographyImport.keyForDOI(bib: entry?.bibtex ?? "", doi: "10.1000/a&b"), entry?.key)
+    }
+
+    func testKeyForDOIFoldsASCIICaseOnly() {
+        XCTAssertNil(BibliographyImport.keyForDOI(bib: "@misc{k, doi = {10.1/É}}", doi: "10.1/é"))
+        XCTAssertEqual(BibliographyImport.keyForDOI(bib: "@misc{k, doi = {10.1/ÉX}}", doi: "10.1/Éx"), "k")
+    }
+
+    func testOpenLibraryValuesEscapeBraces() {
+        let response = #"{"ISBN:0262033844": {"title": "Sets {A} & {B}", "publish_date": "2001"}}"#
+        let entry = BibliographyImport.importedEntry(response: response, for: .isbn("0262033844"), existingKeys: [])
+        XCTAssertEqual(entry?.key, "2001sets")
+        XCTAssertEqual(entry?.bibtex, "@book{2001sets,\n  title = {Sets \\{A\\} \\& \\{B\\}},\n  year = {2001},\n  isbn = {0262033844}\n}")
+    }
+
+    func testOpenLibrarySkipsBlankTitlesAndItemsWithoutAName() {
+        let response = #"{"ISBN:0262033844": {"title": " \t ", "authors": [{"name": "Ann Lee"}, "junk", {"x": 1}, {"name": "Bo Chen"}], "publishers": [{"x": 1}, {"name": "MIT Press"}], "publish_date": "٢٠٠٩, reprinted 2010"}}"#
+        let entry = BibliographyImport.importedEntry(response: response, for: .isbn("0262033844"), existingKeys: [])
+        XCTAssertEqual(entry?.key, "lee2010")
+        XCTAssertEqual(
+            entry?.bibtex,
+            "@book{lee2010,\n  author = {Ann Lee and Bo Chen},\n  publisher = {MIT Press},\n  year = {2010},\n  isbn = {0262033844}\n}"
+        )
+    }
+
+    func testAppendingKeepsTheBibLineEnding() {
+        XCTAssertEqual(BibliographyImport.appending(["@a{x,\n}"], to: "@b{y,\r\n}\r\n"), "@b{y,\r\n}\r\n\r\n@a{x,\r\n}\r\n")
+        XCTAssertEqual(BibliographyImport.appending(["@a{x,\n}"], to: "@b{y,\r\n}"), "@b{y,\r\n}\r\n\r\n@a{x,\r\n}\r\n")
+        XCTAssertEqual(
+            BibliographyImport.appending(["@a{x,\r\n}", "@c{z,\n}"], to: "@b{y,\r\n}\r\n"),
+            "@b{y,\r\n}\r\n\r\n@a{x,\r\n}\r\n\r\n@c{z,\r\n}\r\n"
+        )
+        XCTAssertEqual(BibliographyImport.appending(["@a{x,\r\n}"], to: "@b{y,\n}\n"), "@b{y,\n}\n\n@a{x,\n}\n")
+    }
+
+    func testImportTargetPrefersLinkedBibsByPathThenTheFirstDeclared() {
+        let main = URL(fileURLWithPath: "/p/main.tex")
+        let linked = [URL(fileURLWithPath: "/p/a/x.bib"), URL(fileURLWithPath: "/p/a.bib")]
+        let declared = URL(fileURLWithPath: "/p/refs.bib")
+        let first = BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
+        XCTAssertEqual(first.url.path, "/p/a.bib")
+        XCTAssertTrue(first.declared)
+        let missing = BibliographyImport.importTarget(main: main, linked: [], declared: declared)
+        XCTAssertEqual(missing.url.path, "/p/refs.bib")
+        XCTAssertTrue(missing.declared)
+        let fallback = BibliographyImport.importTarget(main: main, linked: [], declared: nil)
+        XCTAssertEqual(fallback.url.path, "/p/references.bib")
+        XCTAssertFalse(fallback.declared)
+    }
 }
