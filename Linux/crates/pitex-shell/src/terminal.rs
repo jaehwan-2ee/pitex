@@ -167,7 +167,8 @@ impl EmbeddedTerminal {
         let overlay = gtk4::Overlay::new();
         overlay.set_child(Some(&area));
 
-        let adjustment = gtk4::Adjustment::new(0.0, 0.0, 0.0, 1.0, 4.0, 1.0);
+        // An empty range still has to hold its page: GTK 4.24 refuses others.
+        let adjustment = gtk4::Adjustment::new(0.0, 0.0, 1.0, 1.0, 4.0, 1.0);
         let scrollbar = gtk4::Scrollbar::new(gtk4::Orientation::Vertical, Some(&adjustment));
         scrollbar.set_halign(gtk4::Align::End);
 
@@ -1345,6 +1346,25 @@ fn gdk_key(key: gdk::Key) -> Option<Key> {
         gdk::Key::F12 => Key::F(12),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod scroll_range_tests {
+    use super::*;
+
+    /// GTK 4.24 returns NULL from `gtk_adjustment_new` when the page is
+    /// larger than the range. A debug build panics on it while the window is
+    /// built; a release build keeps a NULL adjustment and a dead scrollbar.
+    #[test]
+    #[ignore = "requires a GTK display; run alone"]
+    fn a_new_terminal_starts_with_a_valid_scroll_range() {
+        gtk4::init().unwrap();
+        let adjustment = EmbeddedTerminal::new().inner.adjustment.clone();
+        assert!(
+            adjustment.lower() + adjustment.page_size() <= adjustment.upper(),
+            "page {} does not fit {}..{}", adjustment.page_size(), adjustment.lower(), adjustment.upper()
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

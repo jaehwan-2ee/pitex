@@ -690,6 +690,11 @@ jobs:
       - name: Assistant model catalog
         run: "cargo test -p pitex-shell --lib catalog"
         working-directory: Windows
+      # The window holds the embedded terminal: an adjustment the installed
+      # GTK refuses panics a debug build while the window is built.
+      - name: Embedded terminal builds on the installed GTK
+        run: cargo test -p pitex-shell --lib scroll_range_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Windows
       - run: cargo build -p pitex-windows
         working-directory: Windows
       - name: Stage WebView2 loader for native preview tests
