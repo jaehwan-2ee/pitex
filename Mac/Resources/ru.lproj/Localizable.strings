@@ -772,3 +772,4 @@
 "navigation.renamed" = "Переименовано вхождений: %1$@, файлов: %2$@.";
 "navigation.rename_button" = "Переименовать";
 "navigation.cancel" = "Отмена";
+"settings.reference_hover" = "Показывать предпросмотр ссылок при наведении";

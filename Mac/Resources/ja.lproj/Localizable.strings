@@ -773,3 +773,4 @@
 "navigation.renamed" = "%2$@ 個のファイルで %1$@ 箇所の名前を変更しました。";
 "navigation.rename_button" = "名前を変更";
 "navigation.cancel" = "キャンセル";
+"settings.reference_hover" = "ポインタを合わせると参照のプレビューを表示";
