@@ -1946,6 +1946,9 @@ impl WorkspaceModel {
             .collect();
     }
     fn record_recent(&mut self, store: &mut SettingsStore, url: &Path) {
+        // Another window may have opened files since: start from the stored list.
+        store.prefs_mut().refresh();
+        self.load_recents(store);
         self.recent_documents.retain(|u| u != url);
         self.recent_documents.insert(0, url.to_path_buf());
         self.recent_documents.truncate(10);

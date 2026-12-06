@@ -13,6 +13,8 @@ use std::path::PathBuf;
 pub struct Preferences {
     values: BTreeMap<String, serde_json::Value>,
     path: PathBuf,
+    /// The last write failed: `values` holds changes the file does not.
+    unsaved: bool,
 }
 impl Preferences {
     pub fn standard() -> Self {
@@ -33,7 +35,17 @@ impl Preferences {
             Ok(values) => (values, None),
             Err(kept) => (BTreeMap::new(), kept),
         };
-        (Self { values, path }, kept)
+        (Self { values, path, unsaved: false }, kept)
+    }
+
+    /// Adopts what other windows wrote. Skipped while this window holds a
+    /// change it could not save, so the next write retries it.
+    pub fn refresh(&mut self) {
+        if !self.unsaved {
+            if let Ok(values) = read_values(&self.path) {
+                self.values = values;
+            }
+        }
     }
 
     /// Every window is its own process: re-read the file under a lock and
@@ -43,13 +55,12 @@ impl Preferences {
             let _ = std::fs::create_dir_all(parent);
         }
         let _lock = FileLock::acquire(self.path.with_extension("json.lock"));
-        if let Ok(values) = read_values(&self.path) {
-            self.values = values;
-        }
+        self.refresh();
         change(&mut self.values);
         let Ok(data) = serde_json::to_vec_pretty(&self.values) else { return };
         let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
         let written = std::fs::write(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &self.path));
+        self.unsaved = written.is_err();
         if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
             eprintln!("pitex: could not save {}: {error}", self.path.display());
@@ -83,13 +94,7 @@ impl Preferences {
         self.values.contains_key(key)
     }
     pub fn set(&mut self, key: &str, value: impl Into<serde_json::Value>) {
-        let before = self.values.get(key).cloned();
-        self.set_change(key, before, value.into());
-    }
-    /// Writes this window's change of `key` (`before` → `after`) onto the
-    /// stored value, so a field or list item another window changed since
-    /// survives (`merge_change`).
-    fn set_change(&mut self, key: &str, before: Option<serde_json::Value>, after: serde_json::Value) {
+        let (before, after) = (self.values.get(key).cloned(), value.into());
         self.update(|values| {
             let merged = match values.remove(key) {
                 Some(stored) => merge_change(stored, before.as_ref(), after),
@@ -213,7 +218,9 @@ fn merge_change(
 fn read_values(path: &std::path::Path) -> Result<BTreeMap<String, serde_json::Value>, Option<PathBuf>> {
     let data = std::fs::read(path).map_err(|_| None)?;
     serde_json::from_slice(&data).map_err(|_| {
-        let bad = path.with_extension("json.bad");
+        // A name of its own, so a second unreadable file never replaces the first kept copy.
+        let millis = std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_millis());
+        let bad = path.with_extension(format!("json.{millis}.bad"));
         std::fs::rename(path, &bad).ok().map(|()| bad)
     })
 }
@@ -229,13 +236,18 @@ impl FileLock {
     /// before the lock, so the window never hangs.
     fn acquire(path: PathBuf) -> Self {
         let deadline = std::time::Instant::now() + 2 * Self::STALE;
+        let mut denied = 0;
         while std::time::Instant::now() < deadline {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(_) => return Self(Some(path)),
-                // PermissionDenied: Windows is still deleting the previous lock.
+                // PermissionDenied: Windows is still deleting the previous lock. Past 200 ms it is
+                // a folder that cannot be written, and waiting longer would only freeze the window.
                 Err(error)
                     if error.kind() == std::io::ErrorKind::AlreadyExists
-                        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied) =>
+                        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied && {
+                            denied += 1;
+                            denied <= 40
+                        }) =>
                 {
                     let stale = std::fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|modified| {
                         // A lock dated in the future (the clock moved back) is stale too.
@@ -357,7 +369,16 @@ impl SettingsStore {
         let (Ok(before), Ok(after)) = (serde_json::to_value(before), serde_json::to_value(&self.settings)) else {
             return;
         };
-        self.prefs.set_change(Self::SETTINGS_KEY, Some(before), after);
+        self.prefs.update(|values| {
+            let merged = match values.remove(Self::SETTINGS_KEY) {
+                Some(stored) => merge_change(stored, Some(&before), after.clone()),
+                None => after.clone(),
+            };
+            // A stored blob this version cannot decode (another platform's backup, a hand edit) is
+            // replaced whole: merged field by field it would never decode and no change would stick.
+            let decodes = serde_json::from_value::<PersistedSettings>(merged.clone()).is_ok();
+            values.insert(Self::SETTINGS_KEY.to_string(), if decodes { merged } else { after });
+        });
         self.reload();
     }
 
@@ -1185,8 +1206,8 @@ mod tests {
     #[test]
     fn a_second_window_keeps_the_first_windows_change() {
         let path = temp_preferences_path("windows");
-        let mut first = Preferences { values: BTreeMap::new(), path: path.clone() };
-        let mut second = Preferences { values: BTreeMap::new(), path: path.clone() };
+        let mut first = Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() };
+        let mut second = Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() };
         first.set("pitex.pref.editor.spellCheck", false);
         second.set("ai.defaultModel", "model-b");
         second.remove("pitex.pref.missing");
@@ -1204,7 +1225,7 @@ mod tests {
             .map(|writer| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    let mut prefs = Preferences { values: BTreeMap::new(), path };
+                    let mut prefs = Preferences { values: BTreeMap::new(), path, ..Default::default() };
                     for i in 0..25 {
                         prefs.set(&format!("pitex.pref.test.{writer}.{i}"), i);
                     }
@@ -1262,7 +1283,7 @@ mod tests {
     fn an_unreadable_file_is_kept_aside() {
         let path = temp_preferences_path("unreadable");
         std::fs::write(&path, b"{\"pitex.pref.editor.spellCheck\": fal").unwrap();
-        let mut prefs = Preferences { values: BTreeMap::new(), path: path.clone() };
+        let mut prefs = Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() };
         prefs.set("ai.defaultModel", "model-b");
         let kept_files = || {
             let mut kept: Vec<Vec<u8>> = std::fs::read_dir(path.parent().unwrap())
@@ -1405,6 +1426,7 @@ mod tests {
         let mut prefs = Preferences {
             values: BTreeMap::new(),
             path: std::env::temp_dir().join("pitex-test-preferences.json"),
+            ..Default::default()
         };
         let mut appearance = AppearanceSettings::new(&prefs);
         assert!(!appearance.language_restart_pending());
@@ -1428,6 +1450,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert!(!store.inverse_sync_highlight());
         assert!(!store.forward_sync_highlight());
@@ -1439,6 +1462,7 @@ mod tests {
         let store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert!(store.inverse_sync_highlight());
         assert!(store.forward_sync_highlight());
@@ -1451,7 +1475,7 @@ mod tests {
     fn spell_check_preferences_default_on_automatic_and_persist() {
         let path = std::env::temp_dir().join(format!("pitex-prefs-spell-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut store = SettingsStore::new(Preferences { values: BTreeMap::new(), path: path.clone() });
+        let mut store = SettingsStore::new(Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() });
         assert!(store.spell_check());
         assert_eq!(store.spell_check_language(), "");
         store.set_spell_check(false);
@@ -1459,7 +1483,7 @@ mod tests {
         let values: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(values["pitex.pref.editor.spellCheck"], serde_json::json!(false));
-        let store = SettingsStore::new(Preferences { values, path: path.clone() });
+        let store = SettingsStore::new(Preferences { values, path: path.clone(), ..Default::default() });
         assert!(!store.spell_check());
         assert_eq!(store.spell_check_language(), "en_GB");
         let _ = std::fs::remove_file(&path);
@@ -1477,6 +1501,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert_eq!(store.ai_autocompletion_model(), "");
         store.set_ai_autocompletion_model("  haiku \n");
@@ -1485,6 +1510,7 @@ mod tests {
         let store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert_eq!(store.ai_autocompletion_model(), "haiku");
         let _ = std::fs::remove_file(&path);
@@ -1503,6 +1529,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert!(store.markdown_live_preview());
         assert!(store.markdown_sync_scroll());
@@ -1518,6 +1545,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert!(!store.markdown_live_preview());
         assert!(!store.markdown_sync_scroll());
@@ -1542,6 +1570,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert!(!store.live_compile_enabled());
         assert_eq!(store.live_compile_delay_milliseconds(), 700);
@@ -1560,6 +1589,7 @@ mod tests {
         let store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert!(store.live_compile_enabled());
         assert!(store.live_compile_follow_cursor());
