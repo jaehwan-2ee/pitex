@@ -1101,7 +1101,15 @@ mod tests {
             commit_steps(&status(vec![staged.clone()], vec![output]), "Fix"),
             Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
         );
-        assert_eq!(commit_steps(&status(vec![staged], vec![]), "  "), None);
+        assert_eq!(commit_steps(&status(vec![staged.clone()], vec![]), "  "), None);
+        // `commit -a` would commit an unmerged file with its conflict markers and call it resolved.
+        let unmerged = change("intro.tex", GitChangeKind::Conflicted, false);
+        let edited = change("main.tex", GitChangeKind::Modified, false);
+        assert_eq!(commit_steps(&status(vec![], vec![edited, unmerged.clone()]), "Fix"), None);
+        assert_eq!(
+            commit_steps(&status(vec![staged], vec![unmerged]), "Fix"),
+            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+        );
     }
 
     #[test]

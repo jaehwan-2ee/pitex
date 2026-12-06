@@ -35,6 +35,11 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [staged], unstaged: [output]), message: "Fix"),
                        [["commit", "-m", "Fix"]])
         XCTAssertNil(GitSupport.commitSteps(status: status(staged: [staged], unstaged: []), message: "  "))
+        // `commit -a` would commit an unmerged file with its conflict markers and call it resolved.
+        let unmerged = GitChange(path: "intro.tex", originalPath: nil, kind: .conflicted, staged: false)
+        XCTAssertNil(GitSupport.commitSteps(status: status(staged: [], unstaged: [edited, unmerged]), message: "Fix"))
+        XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [staged], unstaged: [unmerged]), message: "Fix"),
+                       [["commit", "-m", "Fix"]])
     }
 
     func testCommitFilesPreserveNULDelimitedControlCharacters() {
