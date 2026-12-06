@@ -455,6 +455,9 @@
 "settings.editor.spellcheck_language" = "맞춤법 검사 언어";
 "settings.editor.spellcheck_automatic" = "자동";
 "settings.editor.spellcheck_unavailable" = "사용할 수 없음: 이 언어의 Enchant 사전을 찾지 못했습니다";
+"spell.learn" = "철자 학습";
+"spell.ignore" = "철자 무시";
+"spell.no_guesses" = "추측 결과 없음";
 "settings.editor.minimap" = "미니맵";
 "settings.editor.session" = "세션";
 "settings.editor.restore" = "시작 시 마지막 프로젝트 다시 열기";

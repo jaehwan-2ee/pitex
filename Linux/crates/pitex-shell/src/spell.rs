@@ -69,7 +69,7 @@ pub(crate) fn check(text: &str, prose: &[SourceRange], language: &str) -> Option
 /// Marks the misspelled words of `prose`, ranges of `text`, which the
 /// buffer holds.
 pub fn underline_range(buffer: &gtk4::TextBuffer, text: &document_session_core::DocumentText, prose: &[SourceRange], language: &str) {
-    let Some(words) = with_speller(language, |speller| {
+    let Some(words) = with_underline_speller(language, |speller| {
         misspelled(text, prose, |word| {
             if speller.cache.len() > 50_000 {
                 speller.cache.clear();
@@ -115,24 +115,182 @@ struct Speller {
     cache: HashMap<String, bool>,
 }
 
-thread_local! {
-    // Keyed by the setting so a failed dictionary request is not retried
-    // on every highlight pass.
-    static SPELLER: RefCell<Option<(String, Option<Speller>)>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct Spellers {
+    /// One per setting; `None` when its dictionary did not load, so a failed
+    /// request is not retried on every highlight pass.
+    by_setting: HashMap<String, Option<Speller>>,
+    /// The setting whose dictionary drew the current underlines.
+    current: Option<String>,
 }
 
-fn with_speller<R>(setting: &str, f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
-    SPELLER.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        if cell.as_ref().map(|(s, _)| s.as_str()) != Some(setting) {
+thread_local! {
+    static SPELLERS: RefCell<Spellers> = RefCell::new(Spellers::default());
+}
+
+impl Spellers {
+    fn speller(&mut self, setting: &str) -> Option<&mut Speller> {
+        if !self.by_setting.contains_key(setting) {
             let tag = resolve_language(setting);
             let dict = enchant::Dict::request(&tag).or_else(|| {
                 tag.split_once('_').and_then(|(language, _)| enchant::Dict::request(language))
             });
-            *cell = Some((setting.to_string(), dict.map(|dict| Speller { dict, cache: HashMap::new() })));
+            self.by_setting.insert(setting.to_string(), dict.map(|dict| Speller { dict, cache: HashMap::new() }));
         }
-        cell.as_mut().and_then(|(_, speller)| speller.as_mut()).map(f)
+        self.by_setting.get_mut(setting)?.as_mut()
+    }
+}
+
+fn with_speller<R>(setting: &str, f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
+    SPELLERS.with(|cell| cell.borrow_mut().speller(setting).map(f))
+}
+
+/// `with_speller` for the underlines: the context menu then suggests, learns
+/// and ignores in this dictionary, whatever Settings looks up meanwhile.
+fn with_underline_speller<R>(setting: &str, f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
+    SPELLERS.with(|cell| {
+        let mut spellers = cell.borrow_mut();
+        spellers.current = Some(setting.to_string());
+        spellers.speller(setting).map(f)
     })
+}
+
+/// The dictionary that drew the current underlines, if one loaded.
+fn with_current_speller<R>(f: impl FnOnce(&mut Speller) -> R) -> Option<R> {
+    SPELLERS.with(|cell| {
+        let mut spellers = cell.borrow_mut();
+        let current = spellers.current.clone()?;
+        spellers.speller(&current).map(f)
+    })
+}
+
+/// At most this many replacements, so Learn and Ignore stay on screen.
+const MAX_SUGGESTIONS: usize = 5;
+
+/// Replacements the current dictionary offers for `word`, best first.
+pub fn suggestions(word: &str) -> Vec<String> {
+    with_current_speller(|speller| {
+        let mut words = speller.dict.suggest(word);
+        words.truncate(MAX_SUGGESTIONS);
+        words
+    })
+    .unwrap_or_default()
+}
+
+/// Learn Spelling: adds `word` to the user's personal dictionary for this
+/// language, so it stays accepted after a restart.
+pub fn learn(word: &str) {
+    with_current_speller(|speller| {
+        speller.dict.add(word);
+        speller.cache.insert(word.to_string(), true);
+    });
+}
+
+/// Ignore Spelling: accepts `word` until the app quits.
+pub fn ignore(word: &str) {
+    with_current_speller(|speller| {
+        speller.dict.add_to_session(word);
+        speller.cache.insert(word.to_string(), true);
+    });
+}
+
+/// Right-clicking an underlined word puts its suggestions, Learn Spelling
+/// and Ignore Spelling in the editor's context menu, as macOS does natively.
+/// `accepted` runs after Learn or Ignore, whose word's underlines must go;
+/// a replacement is an ordinary edit.
+pub fn install_context_menu(view: &sourceview5::View, lang: &str, accepted: impl Fn() + 'static) {
+    let accepted = std::rc::Rc::new(accepted);
+    let target: std::rc::Rc<RefCell<Option<(String, gtk4::TextMark, gtk4::TextMark)>>> = Default::default();
+    let group = gtk4::gio::SimpleActionGroup::new();
+    let replace = gtk4::gio::SimpleAction::new("replace", Some(gtk4::glib::VariantTy::STRING));
+    replace.connect_activate({
+        let (view, target) = (view.downgrade(), target.clone());
+        move |_, parameter| {
+            let (Some(view), Some(word)) = (view.upgrade(), parameter.and_then(|p| p.str())) else { return };
+            let Some((_, start, end)) = target.borrow().clone() else { return };
+            if !view.is_editable() {
+                return;
+            }
+            let buffer = view.buffer();
+            let (mut from, mut to) = (buffer.iter_at_mark(&start), buffer.iter_at_mark(&end));
+            buffer.begin_user_action();
+            buffer.delete(&mut from, &mut to);
+            buffer.insert(&mut from, word);
+            buffer.end_user_action();
+            // The word is gone: the Menu key must not offer its items again.
+            view.set_extra_menu(None::<&gtk4::gio::MenuModel>);
+        }
+    });
+    group.add_action(&replace);
+    for (name, accept) in [("learn", learn as fn(&str)), ("ignore", ignore)] {
+        let action = gtk4::gio::SimpleAction::new(name, None);
+        let (target, accepted) = (target.clone(), accepted.clone());
+        action.connect_activate(move |_, _| {
+            let Some((word, _, _)) = target.borrow().clone() else { return };
+            accept(&word);
+            accepted();
+        });
+        group.add_action(&action);
+    }
+    view.insert_action_group("spell", Some(&group));
+
+    let (no_guesses, learn_label, ignore_label) =
+        (crate::l10n::tr(lang, "spell.no_guesses"), crate::l10n::tr(lang, "spell.learn"), crate::l10n::tr(lang, "spell.ignore"));
+    let click = gtk4::GestureClick::new();
+    click.set_button(3);
+    // Before the view's own handler builds and shows the menu.
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = view.downgrade();
+    click.connect_pressed(move |_, _, x, y| {
+        let Some(view) = weak.upgrade() else { return };
+        let buffer = view.buffer();
+        if let Some((_, start, end)) = target.borrow_mut().take() {
+            buffer.delete_mark(&start);
+            buffer.delete_mark(&end);
+        }
+        let Some((word, from, to)) = misspelled_word_at(&view, x, y) else {
+            view.set_extra_menu(None::<&gtk4::gio::MenuModel>);
+            return;
+        };
+        let menu = gtk4::gio::Menu::new();
+        let guesses = gtk4::gio::Menu::new();
+        // A read-only view cannot take a replacement.
+        let suggested = if view.is_editable() { suggestions(&word) } else { Vec::new() };
+        for guess in &suggested {
+            let item = gtk4::gio::MenuItem::new(Some(guess), None);
+            item.set_action_and_target_value(Some("spell.replace"), Some(&guess.to_variant()));
+            guesses.append_item(&item);
+        }
+        if suggested.is_empty() {
+            // No action: GTK shows the row greyed out.
+            guesses.append(Some(&no_guesses), Some("spell.none"));
+        }
+        menu.append_section(None, &guesses);
+        let accept = gtk4::gio::Menu::new();
+        accept.append(Some(&learn_label), Some("spell.learn"));
+        accept.append(Some(&ignore_label), Some("spell.ignore"));
+        menu.append_section(None, &accept);
+        *target.borrow_mut() = Some((word, buffer.create_mark(None, &from, true), buffer.create_mark(None, &to, false)));
+        view.set_extra_menu(Some(&menu));
+    });
+    view.add_controller(click);
+}
+
+/// The underlined word under widget point `x`, `y`, with its bounds.
+fn misspelled_word_at(view: &sourceview5::View, x: f64, y: f64) -> Option<(String, gtk4::TextIter, gtk4::TextIter)> {
+    let buffer = view.buffer();
+    let tag = buffer.tag_table().lookup(MISSPELLED_TAG)?;
+    let (bx, by) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+    let iter = view.iter_at_location(bx, by)?;
+    if !iter.has_tag(&tag) {
+        return None;
+    }
+    let (mut from, mut to) = (iter, iter);
+    if !from.starts_tag(Some(&tag)) {
+        from.backward_to_tag_toggle(Some(&tag));
+    }
+    to.forward_to_tag_toggle(Some(&tag));
+    Some((buffer.text(&from, &to, false).to_string(), from, to))
 }
 
 /// Whether a dictionary for `setting` ("" = automatic) can be loaded.
@@ -152,6 +310,11 @@ mod enchant {
         free_dict: unsafe extern "C" fn(*mut c_void, *mut c_void),
         dict_check: unsafe extern "C" fn(*mut c_void, *const c_char, isize) -> c_int,
         list_dicts: unsafe extern "C" fn(*mut c_void, DictDescribe, *mut c_void),
+        // Optional: an Enchant without them still checks, it just offers nothing.
+        dict_suggest: Option<unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut usize) -> *mut *mut c_char>,
+        free_string_list: Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_char)>,
+        dict_add: Option<unsafe extern "C" fn(*mut c_void, *const c_char, isize)>,
+        dict_add_to_session: Option<unsafe extern "C" fn(*mut c_void, *const c_char, isize)>,
     }
 
     thread_local! {
@@ -186,6 +349,10 @@ mod enchant {
             free_dict: std::mem::transmute(symbol(b"enchant_broker_free_dict\0")?),
             dict_check: std::mem::transmute(symbol(b"enchant_dict_check\0")?),
             list_dicts: std::mem::transmute(symbol(b"enchant_broker_list_dicts\0")?),
+            dict_suggest: symbol(b"enchant_dict_suggest\0").map(|f| std::mem::transmute(f)),
+            free_string_list: symbol(b"enchant_dict_free_string_list\0").map(|f| std::mem::transmute(f)),
+            dict_add: symbol(b"enchant_dict_add\0").map(|f| std::mem::transmute(f)),
+            dict_add_to_session: symbol(b"enchant_dict_add_to_session\0").map(|f| std::mem::transmute(f)),
         };
         // The broker lives as long as the process.
         let broker = init();
@@ -215,7 +382,8 @@ mod enchant {
             LIBRARY.with(|library| {
                 let library = library.as_ref()?;
                 let dict = unsafe { (library.request_dict)(library.broker, tag.as_ptr()) };
-                (!dict.is_null()).then_some(Dict(dict))
+                // Lazily: an eager `Dict(null)` would be dropped and freed.
+                (!dict.is_null()).then(|| Dict(dict))
             })
         }
 
@@ -226,6 +394,44 @@ mod enchant {
                     (library.dict_check)(self.0, word.as_ptr().cast(), word.len() as isize) <= 0
                 })
             })
+        }
+
+        pub fn suggest(&self, word: &str) -> Vec<String> {
+            LIBRARY.with(|library| {
+                let Some((suggest, free)) = library.as_ref().and_then(|l| l.dict_suggest.zip(l.free_string_list)) else {
+                    return Vec::new();
+                };
+                let mut count = 0usize;
+                unsafe {
+                    let list = suggest(self.0, word.as_ptr().cast(), word.len() as isize, &mut count);
+                    if list.is_null() {
+                        return Vec::new();
+                    }
+                    let words = (0..count)
+                        .map(|i| *list.add(i))
+                        .filter(|w| !w.is_null())
+                        .map(|w| CStr::from_ptr(w).to_string_lossy().into_owned())
+                        .collect();
+                    free(self.0, list);
+                    words
+                }
+            })
+        }
+
+        pub fn add(&self, word: &str) {
+            LIBRARY.with(|library| {
+                if let Some(add) = library.as_ref().and_then(|l| l.dict_add) {
+                    unsafe { add(self.0, word.as_ptr().cast(), word.len() as isize) };
+                }
+            });
+        }
+
+        pub fn add_to_session(&self, word: &str) {
+            LIBRARY.with(|library| {
+                if let Some(add) = library.as_ref().and_then(|l| l.dict_add_to_session) {
+                    unsafe { add(self.0, word.as_ptr().cast(), word.len() as isize) };
+                }
+            });
         }
     }
 
@@ -281,6 +487,32 @@ mod tests {
         assert_eq!(words.iter().map(|r| &source[r.clone()]).collect::<Vec<_>>(), ["sentense"]);
         assert!(dictionary_available("en_US"));
         assert!(!dictionary_available("xx_NOPE"));
+    }
+
+    /// Needs the Enchant 2 runtime and an en_US dictionary; skips otherwise.
+    #[test]
+    fn the_current_dictionary_suggests_and_ignores_words() {
+        if !available_languages().is_some_and(|l| l.iter().any(|l| l == "en_US")) {
+            eprintln!("skipped: no Enchant en_US dictionary");
+            return;
+        }
+        // The underlines choose the dictionary behind the menu.
+        with_underline_speller("en_US", |_| ()).expect("en_US loads");
+        let suggested = suggestions("sentense");
+        assert!(suggested.iter().any(|w| w == "sentence"), "{suggested:?}");
+        assert!(suggested.len() <= MAX_SUGGESTIONS);
+        let source = "A Kullbackian sentence.";
+        let flagged = |source: &str| {
+            with_speller("en_US", |speller| misspelled(source, &prose(source), |word| speller.dict.check(word))).unwrap()
+        };
+        assert_eq!(flagged(source).len(), 1);
+        // Settings looking up other languages must not move the menu to them.
+        assert!(!dictionary_available("xx_NOPE"));
+        for other in available_languages().unwrap().iter().filter(|l| *l != "en_US") {
+            dictionary_available(other);
+        }
+        ignore("Kullbackian");
+        assert!(flagged(source).is_empty());
     }
 
     #[test]
