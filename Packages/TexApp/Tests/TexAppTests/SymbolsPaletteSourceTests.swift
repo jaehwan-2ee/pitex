@@ -17,7 +17,7 @@ final class SymbolsPaletteSourceTests: XCTestCase {
     /// Never edit a document the user cannot see or edit.
     func testInsertAtCaretGuardsHiddenAndReadOnlyEditors() throws {
         let app = try source("Mac/Sources/AppShell/PitexApp.swift")
-        let start = try XCTUnwrap(app.range(of: "@discardableResult func insertAtCaret(_ text: String) -> Bool {"))
+        let start = try XCTUnwrap(app.range(of: "@discardableResult func insertAtCaret(_ text: String, replacing range: NSRange? = nil) -> Bool {"))
         let body = String(app[start.upperBound...].prefix(500))
         XCTAssertTrue(body.contains("gitDiff == nil"))
         // closeDocument clears activeDocumentURL while environment still holds the closing tab's editor.
