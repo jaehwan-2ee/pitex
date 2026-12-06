@@ -2349,13 +2349,7 @@ impl AppState {
     /// is none (no document, read-only, a diff covering it) so the caller
     /// can fall back instead of editing a hidden document.
     pub fn insert_at_cursor_action(&mut self, text: &str) -> bool {
-        if self.editor_stack_child() != "editor" {
-            return false;
-        }
-        let Some(editor) = self.editor.clone() else { return false };
-        if !editor.view().is_editable() || editor.has_marked_text() {
-            return false;
-        }
+        let Some(editor) = self.editable_editor() else { return false };
         let buffer = editor.buffer().clone();
         buffer.begin_user_action();
         buffer.delete_selection(true, true);
@@ -2366,21 +2360,38 @@ impl AppState {
         true
     }
 
-    /// BibTeX row: inserts `\cite{key}` at the caret of an editable .tex
-    /// document; otherwise, or when `open` is set, shows the entry's line
-    /// in its .bib file.
-    pub fn bibliography_action(&mut self, index: usize, open: bool) {
-        let Some(item) = self.model.bibliography_items.get(index).cloned() else { return };
+    /// The visible editor when it may be edited: not covered by a diff,
+    /// not read-only, no input-method preedit pending.
+    fn editable_editor(&self) -> Option<Rc<GtkEditorAdapter>> {
+        if self.editor_stack_child() != "editor" {
+            return None;
+        }
+        self.editor.clone().filter(|e| e.view().is_editable() && !e.has_marked_text())
+    }
+
+    /// Cites `keys` at the caret of the editable .tex document
+    /// (`citation_insertion`: joins an open cite group, otherwise the
+    /// project's natbib/biblatex command). False when there is none.
+    pub fn insert_citation_action(&mut self, keys: &[String]) -> bool {
         let active_is_tex = self
             .model
             .active_document_url
             .as_ref()
             .and_then(|u| u.extension())
             .is_some_and(|e| e.eq_ignore_ascii_case("tex"));
-        if !open
-            && active_is_tex
-            && self.insert_at_cursor_action(&format!("\\cite{{{}}}", item.entry.key))
-        {
+        let Some(editor) = self.editable_editor().filter(|_| active_is_tex) else { return false };
+        crate::bib_import::insert_citation(editor.buffer(), keys, &self.model.project_vocabulary.packages);
+        self.refresh_after_document_change();
+        editor.view().grab_focus();
+        true
+    }
+
+    /// BibTeX row: cites the key at the caret of an editable .tex
+    /// document; otherwise, or when `open` is set, shows the entry's line
+    /// in its .bib file.
+    pub fn bibliography_action(&mut self, index: usize, open: bool) {
+        let Some(item) = self.model.bibliography_items.get(index).cloned() else { return };
+        if !open && self.insert_citation_action(std::slice::from_ref(&item.entry.key)) {
             return;
         }
         if let Some(tx) = self.tx.clone() {
@@ -11060,6 +11071,51 @@ mod editor_release_tests {
 }
 
 #[cfg(test)]
+mod bibliography_insert_tests {
+    use super::symbol_insert_tests::{drive_until, workspace};
+    use super::*;
+
+    /// The editor text after clicking BibTeX entry `b` in the sidebar with
+    /// the caret at char `caret` of `text` and `packages` loaded.
+    fn cite_from_sidebar(text: &str, caret: i32, packages: &[&str]) -> (String, String) {
+        let (state, _column) = workspace(text);
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let buffer = editor.buffer().clone();
+        buffer.place_cursor(&buffer.iter_at_offset(caret));
+        {
+            let mut st = state.borrow_mut();
+            st.model.project_vocabulary.packages = packages.iter().map(|p| p.to_string()).collect();
+            let range = language_core::SourceRange::new(0, 0).unwrap();
+            let entry = language_core::BibTeXEntry::new("article".into(), "b".into(), range).unwrap();
+            st.model.bibliography_items = vec![crate::model::BibliographyItem {
+                entry,
+                file: "refs.bib".into(),
+                url: "/tmp/refs.bib".into(),
+                line: 1,
+            }];
+            st.bibliography_action(0, false);
+        }
+        let cited = editor.text();
+        buffer.undo();
+        drive_until("undo reached the buffer", || editor.text() == text);
+        (cited, editor.text())
+    }
+
+    /// GTK binds to the first thread that initialises it, so the cases run
+    /// in one test.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn sidebar_citation_joins_an_open_cite_group_and_follows_the_packages() {
+        adw::init().unwrap();
+        assert_eq!(cite_from_sidebar("See \\cite{a,}.", 12, &[]), ("See \\cite{a,b}.".into(), "See \\cite{a,}.".into()));
+        assert_eq!(cite_from_sidebar("See \\cite{a}.", 11, &[]), ("See \\cite{b}.".into(), "See \\cite{a}.".into()));
+        assert_eq!(cite_from_sidebar("See .", 4, &[]).0, "See \\cite{b}.");
+        assert_eq!(cite_from_sidebar("See .", 4, &["natbib"]).0, "See \\citep{b}.");
+        assert_eq!(cite_from_sidebar("See .", 4, &["natbib", "biblatex"]).0, "See \\autocite{b}.");
+    }
+}
+
+#[cfg(test)]
 mod symbol_insert_tests {
     use super::*;
 
@@ -11091,7 +11147,7 @@ mod symbol_insert_tests {
         None
     }
 
-    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+    pub(super) fn drive_until(label: &str, condition: impl Fn() -> bool) {
         let context = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
@@ -11107,7 +11163,7 @@ mod symbol_insert_tests {
     }
 
     /// The real editor column with one open `.tex` session, like the app.
-    fn workspace(text: &str) -> (Rc<RefCell<AppState>>, gtk4::Widget) {
+    pub(super) fn workspace(text: &str) -> (Rc<RefCell<AppState>>, gtk4::Widget) {
         let (tx, _rx) = std::sync::mpsc::channel();
         let state = Rc::new(RefCell::new(AppState::new(
             SettingsStore::new(Preferences::default()),
