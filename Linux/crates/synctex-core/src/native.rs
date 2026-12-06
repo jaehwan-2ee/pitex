@@ -30,6 +30,7 @@ extern "C" {
         y: c_double,
         output_label: *const c_char,
     ) -> *mut c_char;
+    fn pitex_synctex_inputs(handle: *mut RawIndex) -> *mut c_char;
     fn pitex_synctex_free_text(text: *mut c_char);
 }
 
@@ -88,6 +89,20 @@ impl SyncTeXIndex {
         let label = CString::new(output_label).ok()?;
         let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         take(unsafe { pitex_synctex_edit(handle.0.as_ptr(), clamp(page), x, y, label.as_ptr()) })
+    }
+
+    /// The `Input:tag:name` records the parse kept, one per line, so a caller
+    /// needing the source table never reads the file again. Bytes as the
+    /// engine wrote them: a name need not be UTF-8.
+    pub fn input_lines(&self) -> Option<Vec<u8>> {
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let text = unsafe { pitex_synctex_inputs(handle.0.as_ptr()) };
+        if text.is_null() {
+            return None;
+        }
+        let bytes = unsafe { CStr::from_ptr(text) }.to_bytes().to_vec();
+        unsafe { pitex_synctex_free_text(text) };
+        Some(bytes)
     }
 }
 

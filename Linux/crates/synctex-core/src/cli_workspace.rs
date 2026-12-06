@@ -29,6 +29,30 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// The companion file synctex itself reads for `pdf`: the plain `.synctex`
+/// when present, else the `.gz` (upstream's open order), so the fingerprint,
+/// the parsed index and the CLI all describe the same file.
+pub fn metadata_path(pdf: &Path) -> PathBuf {
+    let plain = pdf.with_extension("synctex");
+    if plain.is_file() {
+        plain
+    } else {
+        pdf.with_extension("synctex.gz")
+    }
+}
+
+/// That file's bytes, decompressed.
+pub fn read_metadata(pdf: &Path) -> io::Result<Vec<u8>> {
+    let path = metadata_path(pdf);
+    if path.extension().is_some_and(|extension| extension == "gz") {
+        let mut bytes = Vec::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(path)?).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    } else {
+        std::fs::read(path)
+    }
+}
+
 impl CliWorkspace {
     /// Read the original companion metadata and stage a private query copy.
     /// A hardlink preserves the PDF bytes without copying large documents;
@@ -40,15 +64,7 @@ impl CliWorkspace {
     /// A caller-owned parent permits native validation under a Unicode user
     /// profile without mutating global TEMP or sharing another query's files.
     pub fn prepare_in(pdf: &Path, source_root: &Path, query_parent: &Path) -> io::Result<Self> {
-        let compressed = pdf.with_extension("synctex.gz");
-        let bytes = if compressed.is_file() {
-            let mut bytes = Vec::new();
-            flate2::read::MultiGzDecoder::new(std::fs::File::open(compressed)?)
-                .read_to_end(&mut bytes)?;
-            bytes
-        } else {
-            std::fs::read(pdf.with_extension("synctex"))?
-        };
+        let bytes = read_metadata(pdf)?;
         // Lossy decoding could collapse distinct source identities into the
         // same replacement characters. Published previews are UTF-8; refuse
         // unknown encodings rather than guessing another source's location.
