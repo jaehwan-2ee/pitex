@@ -47,30 +47,34 @@ function ignoredTests() {
     const dir = dirname(manifest);
     const pkg = /^\[package\][^[]*?^name\s*=\s*"([^"]+)"/ms.exec(read(manifest))[1];
     const files = walk(dir).filter((f) => f.endsWith('.rs'));
-    const modules = new Map(); // file -> {target, path}
+    const modules = new Map(); // file -> [{target, path}], one per `mod` that includes it
+    const add = (file, owner) => {
+      const list = modules.get(file) ?? [];
+      if (list.some((o) => o.target === owner.target && o.path.join('::') === owner.path.join('::'))) return false;
+      modules.set(file, [...list, owner]);
+      return true;
+    };
     for (const file of files) {
       const local = relative(dir, file).split('\\').join('/');
       let m;
-      if ((m = /^tests\/([^/]+)(?:\.rs|\/main\.rs)$/.exec(local))) modules.set(file, { target: `test:${m[1]}`, path: [] });
-      else if ((m = /^src\/(.*)\.rs$/.exec(local))) {
-        const bin = /^(main|bin\/)/.test(m[1]) || !files.includes(posix.join(dir, 'src/lib.rs'));
-        modules.set(file, { target: bin ? 'bin' : 'lib', path: m[1].replace(/^bin\/[^/]+/, '').split('/').filter((s) => s && !['lib', 'main', 'mod'].includes(s)) });
-      }
+      if ((m = /^tests\/([^/]+)(?:\.rs|\/main\.rs)$/.exec(local))) add(file, { target: `test:${m[1]}`, path: [] });
+      else if (/^src\/(lib|main|bin\/[^/]+)\.rs$/.test(local)) add(file, { target: local === 'src/lib.rs' ? 'lib' : 'bin', path: [] });
     }
-    // #[path = "x"] mod name;  (resolved against the declaring file's folder)
+    // `mod name;` and `#[path = "x"] mod name;` (paths resolve against the declaring file's folder).
     for (let changed = true; changed;) {
       changed = false;
-      for (const [file, owner] of [...modules]) {
-        for (const m of read(file).matchAll(/#\[path\s*=\s*"([^"]+)"\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g)) {
-          const target = posix.normalize(posix.join(dirname(file), m[1]));
-          if (!modules.has(target) || modules.get(target).path.length !== owner.path.length + 1) {
-            modules.set(target, { target: owner.target, path: [...owner.path, m[2]] });
-            changed = true;
-          }
+      for (const [file, owners] of [...modules]) {
+        const folder = /\/(main|lib|mod)\.rs$/.test(file) ? dirname(file) : file.replace(/\.rs$/, '');
+        for (const m of code(read(file)).matchAll(/(?:#\[path\s*=\s*"([^"]*)"\])?((?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?)mod\s+(\w+)\s*;/g)) {
+          const raw = read(file).slice(m.index, m.index + m[0].length).match(/#\[path\s*=\s*"([^"]+)"\]/);
+          const target = raw ? posix.normalize(posix.join(dirname(file), raw[1]))
+            : [`${folder}/${m[3]}.rs`, `${folder}/${m[3]}/mod.rs`].find((f) => files.includes(f));
+          if (!target) continue;
+          for (const owner of owners) changed = add(target, { target: owner.target, path: [...owner.path, m[3]] }) || changed;
         }
       }
     }
-    for (const [file, owner] of modules) {
+    for (const [file, owners] of modules) for (const owner of owners) {
       const src = code(read(file));
       const scopes = []; // [depth at which an inline `mod` closes, name]
       let depth = 0;
@@ -83,7 +87,7 @@ function ignoredTests() {
         } else if (c === '}') {
           depth--;
           if (scopes.length && scopes.at(-1)[0] === depth) scopes.pop();
-        } else if (src.startsWith('#[ignore', i)) {
+        } else if (src.startsWith('#[ignore', i) || (src.startsWith('#[cfg_attr(', i) && /^#\[cfg_attr\([^\]]*\bignore\b/.test(src.slice(i, i + 300)))) {
           const fn = /\bfn\s+(\w+)/.exec(src.slice(i));
           tests.push({ pkg, target: owner.target, path: [...owner.path, ...scopes.map((s) => s[1]), fn[1]].join('::'), file });
         }
@@ -101,7 +105,7 @@ function selectors() {
     if (!/^on:[\s\S]*?^\s+pull_request:/m.test(text.split(/^jobs:/m)[0])) continue;
     const lines = text.split('\n');
     lines.forEach((line, n) => {
-      if (!/\s--ignored\b/.test(line)) return;
+      if (!/\s--ignored\b/.test(line) || /^\s*#/.test(line)) return; // YAML comments select nothing
       // Expand `for NAME in a b c; do` loops from the lines above.
       let commands = [line];
       for (const v of new Set([...line.matchAll(/\$\{?(\w+)\}?/g)].map((m) => m[1]))) {
@@ -121,6 +125,7 @@ function selectors() {
           else if (['&&', '||', '|', ';', '2>&1', '>'].includes(t)) break;
           else if (t === '--exact') exact = true;
           else if (!after && (t === '-p' || t === '--package')) pkg = args[++i];
+          else if (!after && /^(?:--package=|-p)\S/.test(t)) pkg = t.replace(/^(?:--package=|-p)/, '');
           else if (!after && t === '--manifest-path') {
             const manifest = args[++i].replace(/^(\.\.\/)+/, '');
             const name = existsSync(join(ROOT, manifest)) && /^\[package\][^[]*?^name\s*=\s*"([^"]+)"/ms.exec(read(manifest));
