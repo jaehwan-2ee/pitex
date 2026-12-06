@@ -894,7 +894,20 @@ extension WorkspaceModel {
         }
 
         let buildPreferences = settings.settings.build
-        let engineOptions = EngineOptions(haltOnError: buildPreferences.stopsAfterFirstError)
+        // The main document's magic comments pick the engine and switches
+        // for presets and the engine setting; a custom command is the user's.
+        let magic = TeXMagicComments.parse(snapshot.text)
+        // Shell escape runs whatever the document asks, so a cloned
+        // project gets it only once the user approved shell commands.
+        let shellEscape = magic.shellEscape && buildPreferences.customShellAcknowledged
+        if magic.shellEscape, !shellEscape {
+            buildLogText = String(localized: "build.shell_escape_needs_approval") + "\n"
+        }
+        let engineOptions = EngineOptions(
+            haltOnError: buildPreferences.stopsAfterFirstError,
+            shellEscape: shellEscape,
+            bibProgram: magic.bibProgram
+        )
         let pipeline: BuildPipeline
         // The console's build-command field (or, when it is blank, the
         // Settings fallback command) drives the build: known presets map onto
@@ -903,7 +916,7 @@ extension WorkspaceModel {
         let commandText = buildPreferences.buildCommand(field: buildCommandText)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let stage = Self.engineStage(forCommandPreset: commandText) {
-            pipeline = .singlePass(stage, options: engineOptions)
+            pipeline = .singlePass(magic.engine ?? stage, options: engineOptions)
         } else if !commandText.isEmpty {
             guard buildPreferences.customShellAcknowledged else {
                 if runStillCurrent(token, context: context, root: root) {
@@ -975,7 +988,7 @@ extension WorkspaceModel {
             case .xeLaTeX: .latexmkXeLaTeX
             case .luaLaTeX: .latexmkLuaLaTeX
             }
-            pipeline = .singlePass(stage, options: engineOptions)
+            pipeline = .singlePass(magic.engine ?? stage, options: engineOptions)
         }
 
         do {

@@ -26,6 +26,7 @@
 "build.failed" = "Build Failed";
 "build.log" = "Build Log";
 "build.log_empty" = "No build output yet.";
+"build.shell_escape_needs_approval" = "This document asks for --shell-escape (% !TEX options). Building without it until you approve running custom commands in Settings → TeX Compile.";
 "build.target" = "Build Target";
 
 "preview.title" = "PDF Preview";

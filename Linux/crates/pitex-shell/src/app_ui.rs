@@ -1182,8 +1182,13 @@ impl AppState {
             self.apply_tag_colors();
             return;
         }
+        // `% !TEX spellcheck = en_GB` in the document's header picks its dictionary.
         let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !snapshot.text.is_empty())
-            .then(|| self.store.spell_check_language());
+            .then(|| {
+                build_core::TeXMagicComments::parse_header(&snapshot.text)
+                    .spellcheck
+                    .unwrap_or_else(|| self.store.spell_check_language())
+            });
         let mut highlight = self.highlight.borrow_mut();
         let update = crate::highlight::Highlight::update(&mut highlight, &snapshot.text, dialect, spell_language);
         let current = highlight.as_ref().unwrap();

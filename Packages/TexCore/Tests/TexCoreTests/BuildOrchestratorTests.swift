@@ -384,6 +384,57 @@ final class BuildOrchestratorTests: XCTestCase {
         ])
     }
 
+    /// GAP-10: magic comments pick the engine, the BibTeX, the spelling
+    /// dictionary and shell escape; unknown values never reach a plan.
+    func testMagicCommentsParseOnlyKnownValues() {
+        let header = """
+            % !TeX TS-program = XeLaTeX
+            %!BIB program = upbibtex
+            % !TEX spellcheck = en_GB
+            % !TEX options = -synctex=1 --shell-escape
+            % !TEX program = lualatex
+            \\documentclass{article}
+            """
+        XCTAssertEqual(TeXMagicComments.parse(header), TeXMagicComments(
+            engine: .latexmkXeLaTeX, bibProgram: "upbibtex", spellcheck: "en_GB", shellEscape: true))
+        XCTAssertEqual(TeXMagicComments.parse("% !TEX program = pdflatex\n").engine, .latexmk)
+        XCTAssertEqual(TeXMagicComments.parse("% !TEX program = rm -rf /\n% !BIB program = sh -c x\n% !TEX spellcheck = ../../x\n"),
+                       TeXMagicComments())
+        XCTAssertEqual(TeXMagicComments.parse("Text % !TEX program = xelatex\n"), TeXMagicComments(), "only a comment line counts")
+        XCTAssertFalse(TeXMagicComments.parse("% !TEX options = -shell-restricted\n").shellEscape)
+        XCTAssertNil(EngineOptions(bibProgram: "biber").bibProgram, "latexmk picks biber itself")
+        XCTAssertNil(EngineOptions(bibProgram: "make").bibProgram)
+        // The editor reads `% !TEX spellcheck` from the first 20 lines only.
+        XCTAssertEqual(TeXMagicComments.parseHeader(String(repeating: "x\n", count: 19) + "% !TEX spellcheck = de\n").spellcheck, "de")
+        XCTAssertNil(TeXMagicComments.parseHeader(String(repeating: "x\n", count: 20) + "% !TEX spellcheck = de\n").spellcheck)
+    }
+
+    /// GAP-10: shell escape and the BibTeX program reach latexmk as argv words.
+    func testShellEscapeAndBibProgramReachLatexmkAsArgvWords() async throws {
+        let fixture = try Fixture()
+        let executor = FakeExecutor(behaviors: [
+            .success(chunks: [], pdf: nil),
+            .success(chunks: [], pdf: Data("pdf".utf8)),
+        ])
+        let orchestrator = BuildOrchestrator(executor: executor)
+        let options = EngineOptions(shellEscape: true, bibProgram: "upbibtex")
+        try await orchestrator.select(
+            target: fixture.target,
+            pipeline: .stages([.init(.pdflatex, options: options), .init(.latexmkXeLaTeX, options: options)])
+        )
+
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "magic-args"))
+
+        let arguments = await executor.directArguments()
+        XCTAssertEqual(arguments[0], [
+            "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-shell-escape", "main.tex",
+        ])
+        XCTAssertEqual(arguments[1], [
+            "-pdfxe", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error",
+            "-latexoption=-shell-escape", "-e", "$bibtex=q/upbibtex %O %S/", "main.tex",
+        ])
+    }
+
     func testUnsetBuildDirectoryKeepsExistingArguments() async throws {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [

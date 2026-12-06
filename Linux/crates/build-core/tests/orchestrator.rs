@@ -516,7 +516,7 @@ fn halt_on_error_reaches_direct_engines_and_the_default_latexmk_preset() {
         Behavior::Success { chunks: vec![], pdf: Some(b"pdf".to_vec()) },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
-    let options = EngineOptions { halt_on_error: true };
+    let options = EngineOptions { halt_on_error: true, ..EngineOptions::default() };
     orchestrator
         .select(
             fixture.target.clone(),
@@ -1319,4 +1319,68 @@ fn a_failed_build_leaves_a_pdf_over_the_cap_on_disk() {
         std::fs::metadata(&fixture.output_url).unwrap().len(),
         MAX_BUILD_PDF_BYTES + 1
     );
+}
+
+/// GAP-10: magic comments pick the engine, the BibTeX, the spelling
+/// dictionary and shell escape; unknown values never reach a plan.
+#[test]
+fn magic_comments_parse_only_known_values() {
+    let header = "% !TeX TS-program = XeLaTeX\n%!BIB program = upbibtex\n% !TEX spellcheck = en_GB\n\
+                  % !TEX options = -synctex=1 --shell-escape\n% !TEX program = lualatex\n\\documentclass{article}\n";
+    assert_eq!(
+        TeXMagicComments::parse(header),
+        TeXMagicComments {
+            engine: Some(BuildToolStage::LatexmkXeLaTeX),
+            bib_program: Some("upbibtex".into()),
+            spellcheck: Some("en_GB".into()),
+            shell_escape: true,
+        }
+    );
+    assert_eq!(TeXMagicComments::parse("% !TEX program = pdflatex\n").engine, Some(BuildToolStage::Latexmk));
+    assert_eq!(
+        TeXMagicComments::parse("% !TEX program = rm -rf /\n% !BIB program = sh -c x\n% !TEX spellcheck = ../../x\n"),
+        TeXMagicComments::default()
+    );
+    assert_eq!(TeXMagicComments::parse("Text % !TEX program = xelatex\n"), TeXMagicComments::default(), "only a comment line counts");
+    assert!(!TeXMagicComments::parse("% !TEX options = -shell-restricted\n").shell_escape);
+    // The editor reads `% !TEX spellcheck` from the first 20 lines only.
+    let after = |n: usize| format!("{}% !TEX spellcheck = de\n", "x\n".repeat(n));
+    assert_eq!(TeXMagicComments::parse_header(&after(19)).spellcheck.as_deref(), Some("de"));
+    assert_eq!(TeXMagicComments::parse_header(&after(20)).spellcheck, None);
+}
+
+/// GAP-10: shell escape and the BibTeX program reach latexmk as argv words;
+/// biber and unknown names add nothing.
+#[test]
+fn shell_escape_and_bib_program_reach_latexmk_as_argv_words() {
+    let fixture = Fixture::new(&[]);
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Success { chunks: vec![], pdf: None },
+        Behavior::Success { chunks: vec![], pdf: None },
+        Behavior::Success { chunks: vec![], pdf: Some(b"pdf".to_vec()) },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
+    let options = EngineOptions { halt_on_error: false, shell_escape: true, bib_program: Some("upbibtex".into()) };
+    let biber = EngineOptions { bib_program: Some("make".into()), ..EngineOptions::default() };
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![
+                BuildStagePlan { tool: BuildToolStage::Pdflatex, options: options.clone() },
+                BuildStagePlan { tool: BuildToolStage::LatexmkXeLaTeX, options },
+                BuildStagePlan { tool: BuildToolStage::Latexmk, options: biber },
+            ]),
+        )
+        .unwrap();
+    orchestrator.build(BuildID::new("magic").unwrap(), EventRecorder::new().handler()).unwrap();
+    let arguments = fake.direct_arguments();
+    assert_eq!(arguments[0], ["-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-shell-escape", "main.tex"]);
+    assert_eq!(
+        arguments[1],
+        [
+            "-pdfxe", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error",
+            "-latexoption=-shell-escape", "-e", "$bibtex=q/upbibtex %O %S/", "main.tex",
+        ]
+    );
+    assert_eq!(arguments[2], ["-pdf", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "main.tex"]);
 }
