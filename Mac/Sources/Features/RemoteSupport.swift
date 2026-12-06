@@ -225,6 +225,8 @@ extension WorkspaceModel {
             }
             // Never replace source files while the remote compiler reads them.
             await self.activeBuildTask?.value
+            // Before the build target is read: a rename under way may be changing it.
+            await self.waitForFileOperations()
             await self.environment?.editor.flushPendingChanges()
             let savedRevision = self.embeddedPreview.ledger.editRevision
             self.refreshBuildTarget()
