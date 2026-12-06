@@ -2411,8 +2411,18 @@ impl WorkspaceModel {
         else {
             return;
         };
+        // Autosave does not retry a failed write until the next edit: it
+        // would only fail, and say so, every few seconds.
+        let failed = matches!(
+            result,
+            SaveResult::PermissionFailure(_) | SaveResult::InterruptedWrite(_) | SaveResult::CommitFailed(_)
+        );
+        let autosave = if failed { self.on_autosave_schedule.take() } else { None };
         if self.document_snapshot.as_ref().is_some_and(|s| &s.path == path) {
             self.set_snapshot(session.snapshot());
+        }
+        if failed {
+            self.on_autosave_schedule = autosave;
         }
         match result {
             SaveResult::Saved | SaveResult::Skipped => {}
