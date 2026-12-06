@@ -267,6 +267,9 @@
 "editor.disk_unchanged" = "Изменений на диске нет";
 "editor.minimap" = "Миникарта недоступна";
 "editor.words_unit" = "слов";
+"editor.line_column" = "Стр. %d, стлб. %d";
+"editor.selected_words" = "Выбрано слов: %d";
+"editor.project_words" = "Проект: %d слов";
 "editor.inline_completion_off" = "ИИ-дополнение выкл.";
 "editor.inline_completion_missing" = "Встроенное ИИ-дополнение выключено: Pitex Agent не установлен.";
 "editor.inline_completion_failed" = "Встроенное ИИ-дополнение выключено: не удалось запустить Pitex Agent (%@).";

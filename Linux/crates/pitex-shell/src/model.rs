@@ -1758,6 +1758,11 @@ pub struct WorkspaceModel {
     /// only when this changes instead of on every refresh_sidebar call.
     pub structure_revision: u64,
     cached_word_count: usize,
+    /// Prose words over the build target's `.tex` dependencies; None for a
+    /// single-file document. Mirrors Swift `projectWordCount`.
+    pub project_word_count: Option<usize>,
+    /// Counts per file, reused while the resolver keeps the same parse.
+    project_word_cache: HashMap<PathBuf, (Arc<LanguageFileSnapshot>, usize)>,
     /// Bumped when project files, selection, folders, or build-target badges
     /// change — the sidebar's file tree rebuilds only on a bump.
     pub files_revision: u64,
@@ -1905,6 +1910,8 @@ impl WorkspaceModel {
             bibliography_disk: Vec::new(),
             structure_revision: 0,
             cached_word_count: 0,
+            project_word_count: None,
+            project_word_cache: HashMap::new(),
             files_revision: 0,
             read_write: true,
             files: PlatformFileCapabilityBroker::new(),
@@ -2835,6 +2842,7 @@ impl WorkspaceModel {
                 self.active_document_url = None;
                 self.document_snapshot = None;
                 self.document_project = Default::default();
+                self.project_word_count = None;
                 if let Some(cb) = &mut self.on_active_document_changed {
                     cb();
                 }
@@ -2882,6 +2890,7 @@ impl WorkspaceModel {
         self.project_dirs.clear();
         self.project_scan_limited = false;
         self.document_project = Default::default();
+        self.project_word_count = None;
         self.files_revision += 1;
         self.open_documents.clear();
         self.outline_items.clear();
@@ -3248,6 +3257,7 @@ impl WorkspaceModel {
         let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize);
         let dependencies = main.as_deref().map(|m| self.project_resolver.dependencies(m)).unwrap_or_default();
         self.refresh_language_index(&dependencies);
+        self.refresh_project_word_count(&dependencies);
         match bib {
             BibliographyUpdate::Parsed(items, key) => {
                 self.bibliography_disk = items;
@@ -3271,6 +3281,32 @@ impl WorkspaceModel {
         if let Some(cb) = &mut self.on_structure_changed {
             cb();
         }
+    }
+
+    fn refresh_project_word_count(&mut self, dependencies: &HashSet<PathBuf>) {
+        let tex: Vec<&PathBuf> = dependencies
+            .iter()
+            .filter(|file| file.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")))
+            .collect();
+        if self.active_is_markdown() || tex.len() < 2 {
+            self.project_word_count = None;
+            self.project_word_cache.clear();
+            return;
+        }
+        let mut cache = HashMap::new();
+        let mut total = 0;
+        for file in tex {
+            let Some((_, snapshot, _)) = self.project_resolver.snapshot_entry(file) else { continue };
+            let snapshot = snapshot.clone();
+            let count = match self.project_word_cache.get(file) {
+                Some((old, count)) if Arc::ptr_eq(old, &snapshot) => *count,
+                _ => language_core::ProseText::word_count(&snapshot.source),
+            };
+            total += count;
+            cache.insert(file.clone(), (snapshot, count));
+        }
+        self.project_word_cache = cache;
+        self.project_word_count = Some(total);
     }
 
     /// Outline, labels and static issues from the project index: the build

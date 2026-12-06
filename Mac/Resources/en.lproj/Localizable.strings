@@ -248,6 +248,9 @@
 "editor.disk_unchanged" = "No changes on disk";
 "editor.minimap" = "Minimap unavailable";
 "editor.words_unit" = "words";
+"editor.line_column" = "Ln %d, Col %d";
+"editor.selected_words" = "%d words selected";
+"editor.project_words" = "Project: %d words";
 "editor.inline_completion_off" = "AI completion off";
 "editor.inline_completion_missing" = "AI inline completion is off: Pitex Agent is not installed.";
 "editor.inline_completion_failed" = "AI inline completion is off: Pitex Agent could not start (%@).";

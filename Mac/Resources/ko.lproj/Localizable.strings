@@ -248,6 +248,9 @@
 "editor.disk_unchanged" = "디스크에 변경 사항이 없습니다";
 "editor.minimap" = "미니맵 사용 불가";
 "editor.words_unit" = "단어";
+"editor.line_column" = "줄 %d, 열 %d";
+"editor.selected_words" = "%d단어 선택됨";
+"editor.project_words" = "프로젝트: %d단어";
 "editor.inline_completion_off" = "AI 완성 꺼짐";
 "editor.inline_completion_missing" = "AI 인라인 완성이 꺼졌습니다. Pitex Agent가 설치되어 있지 않습니다.";
 "editor.inline_completion_failed" = "AI 인라인 완성이 꺼졌습니다. Pitex Agent를 시작하지 못했습니다(%@).";

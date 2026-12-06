@@ -55,6 +55,16 @@ import SyncTeXCore
         require(workspace.activeDocumentURL == main, "Folder open must choose main, not alphabetically first fragment/bib")
         await workspace.activateDocument(child)
         require(workspace.buildSourceURL() == main, "Child tab must build main")
+        // Status bar: the project word count sums main and every \input/\include
+        // below it (MainTarget. 1 + intro 3 + deep 3 + results 4), and the
+        // caret reads 1-based line/column with the selection's prose words.
+        for _ in 0..<100 where workspace.projectWordCount != 11 { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.projectWordCount == 11,
+                "Project word count must cover the include tree, got \(String(describing: workspace.projectWordCount))")
+        workspace.environment!.editor.textView.setSelectedRange(NSRange(location: 23, length: 17))
+        let selected = WorkspaceModel.CaretStatus(line: 2, column: 1, selectedWords: 2)
+        for _ in 0..<100 where workspace.caretStatus != selected { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.caretStatus == selected, "Caret status must read Ln 2, Col 1, 2 words selected, got \(String(describing: workspace.caretStatus))")
         await build("BibliographyTarget")
         require(workspace.latestBuiltPDFName == "paper/main.pdf", "Nested outputs belong beside main")
         require(workspace.buildLogText.contains("bibtex"), "First build must run BibTeX")

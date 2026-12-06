@@ -507,9 +507,22 @@ struct WorkspaceView: View {
                     .accessibilityLabel(notice)
                     .accessibilityIdentifier("pitex.editor.inlineCompletionNotice")
             }
+            if let caret = workspace.caretStatus, workspace.documentSaveState != nil {
+                Text(verbatim: String(format: String(localized: "editor.line_column"), caret.line, caret.column))
+                    .monospacedDigit()
+                    .accessibilityIdentifier("pitex.editor.caret")
+                if caret.selectedWords > 0 {
+                    Text(verbatim: String(format: String(localized: "editor.selected_words"), caret.selectedWords))
+                        .accessibilityIdentifier("pitex.editor.selectedWords")
+                }
+            }
             Text(verbatim: workspace.documentSaveState == nil
                  ? "— \(String(localized: "editor.words_unit"))"
                  : "\(workspace.wordCount) \(String(localized: "editor.words_unit"))")
+            if let projectWords = workspace.projectWordCount, workspace.documentSaveState != nil {
+                Text(verbatim: String(format: String(localized: "editor.project_words"), projectWords))
+                    .accessibilityIdentifier("pitex.editor.projectWords")
+            }
         }
         .font(.caption)
         .foregroundStyle(.secondary)

@@ -3946,7 +3946,23 @@ impl AppState {
                 self.update_completion_notice(notice);
             }
             if let Some(words) = ui.footer_words.borrow().as_ref() {
-                words.set_text(&format!(
+                let mut parts = Vec::new();
+                if let (Some(editor), Some(_)) = (&self.editor, &self.model.document_snapshot) {
+                    let buffer = editor.buffer();
+                    let caret = buffer.iter_at_mark(&buffer.get_insert());
+                    let (line, column) = ((caret.line() + 1).to_string(), (caret.line_offset() + 1).to_string());
+                    parts.push(trn(self.language, "editor.line_column", &[&line, &column]));
+                    if let Some((start, end)) = buffer.selection_bounds() {
+                        let selected = buffer.text(&start, &end, true);
+                        let count = if self.model.active_is_markdown() {
+                            selected.split([' ', '\n', '\t']).filter(|w| !w.is_empty()).count()
+                        } else {
+                            language_core::ProseText::word_count(&selected)
+                        };
+                        parts.push(trn(self.language, "editor.selected_words", &[&count.to_string()]));
+                    }
+                }
+                parts.push(format!(
                     "{} {}",
                     if self.model.document_snapshot.is_some() {
                         self.model.word_count().to_string()
@@ -3955,6 +3971,10 @@ impl AppState {
                     },
                     tr(self.language, "editor.words_unit")
                 ));
+                if let (Some(count), Some(_)) = (self.model.project_word_count, &self.model.document_snapshot) {
+                    parts.push(trn(self.language, "editor.project_words", &[&count.to_string()]));
+                }
+                words.set_text(&parts.join("    "));
             }
         });
     }

@@ -267,6 +267,9 @@
 "editor.disk_unchanged" = "磁盘上没有更改";
 "editor.minimap" = "小地图不可用";
 "editor.words_unit" = "词";
+"editor.line_column" = "第 %d 行，第 %d 列";
+"editor.selected_words" = "已选择 %d 个词";
+"editor.project_words" = "项目：%d 个词";
 "editor.inline_completion_off" = "AI 补全已关闭";
 "editor.inline_completion_missing" = "AI 内联补全已关闭：尚未安装 Pitex Agent。";
 "editor.inline_completion_failed" = "AI 内联补全已关闭：无法启动 Pitex Agent（%@）。";
