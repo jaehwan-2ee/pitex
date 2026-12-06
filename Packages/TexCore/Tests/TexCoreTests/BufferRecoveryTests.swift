@@ -42,12 +42,12 @@ final class BufferRecoveryTests: XCTestCase {
         var store: RecoveryStore? = try RecoveryStore(base: base)
         try await edit(main, "first draft")
         try await edit(intro, "intro draft")
-        try store?.record(await unsaved([main, intro, notes], in: root))
+        try await store?.record(await unsaved([main, intro, notes], in: root))
         try await edit(main, "second draft")
         // intro is saved: its copy goes.
         let saved = await intro.snapshot()
         try await intro.apply(.commitSave(writtenDiskHash: saved.contentHash), expectedRevision: saved.revision)
-        try store?.record(await unsaved([main, intro, notes], in: root))
+        try await store?.record(await unsaved([main, intro, notes], in: root))
         // A live process's copies are not offered.
         XCTAssertEqual(RecoveryOrphans(base: base).buffers, [])
 
@@ -70,7 +70,7 @@ final class BufferRecoveryTests: XCTestCase {
         let main = try session("main.tex", "saved")
         try await edit(main, "draft")
         var store: RecoveryStore? = try RecoveryStore(base: base)
-        try store?.record(await unsaved([main], in: root))
+        try await store?.record(await unsaved([main], in: root))
         store = nil
         var orphans: RecoveryOrphans? = RecoveryOrphans(base: base)
         for buffer in orphans?.buffers ?? [] { try buffer.discard() }
@@ -87,15 +87,15 @@ final class BufferRecoveryTests: XCTestCase {
         let main = try session("main.tex", "saved")
         try await edit(main, "draft")
         var store: RecoveryStore? = try RecoveryStore(base: base)
-        try store?.record(await unsaved([main], in: root))
+        try await store?.record(await unsaved([main], in: root))
         // Closing the tab with Don't Save: the buffer is no longer open.
-        try store?.record([])
+        try await store?.record([])
         store = nil
         XCTAssertEqual(RecoveryOrphans(base: base).buffers, [])
 
         let clean = try RecoveryStore(base: base)
-        try clean.record(await unsaved([main], in: root))
-        clean.close()
+        try await clean.record(await unsaved([main], in: root))
+        await clean.close()
         XCTAssertEqual(RecoveryOrphans(base: base).buffers, [])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path), [])
         _ = store
@@ -134,7 +134,7 @@ extension BufferRecoveryTests {
             let main = try session("main.tex", "saved")
             try await edit(main, text)
             let store = try RecoveryStore(base: base)
-            try store.record(await unsaved([main], in: root))
+            try await store.record(await unsaved([main], in: root))
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(RecoveryOrphans(base: base).buffers.map(\.text), ["newer draft", "older draft"])

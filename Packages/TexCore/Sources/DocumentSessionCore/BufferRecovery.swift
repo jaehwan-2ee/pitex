@@ -19,6 +19,9 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
     public let path: String
     public let diskBaselineHash: DiskContentHash
     public let text: String
+    /// The session's hash of `text`, so recording never hashes it again.
+    /// Zero for a copy read back from disk, which is never recorded.
+    private(set) var contentHash = DiskContentHash(rawValue: 0)
     fileprivate(set) var file: URL?
     /// When the copy was written; the newest copy of a file comes first.
     public fileprivate(set) var modified: Date?
@@ -32,6 +35,7 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
         path = snapshot.path.rawValue
         diskBaselineHash = snapshot.diskBaselineHash
         text = snapshot.text
+        contentHash = snapshot.contentHash
     }
 
     public var url: URL { URL(fileURLWithPath: root).appendingPathComponent(path) }
@@ -49,9 +53,10 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
     }
 }
 
-/// This process's recovery folder.
-public final class RecoveryStore {
-    public let directory: URL
+/// This process's recovery folder. An actor so the copies are encoded and
+/// written off the main actor, one record at a time.
+public actor RecoveryStore {
+    public nonisolated let directory: URL
     private var lock: Int32
     /// File name → hash of the text last written there.
     private var written: [String: DiskContentHash] = [:]
@@ -83,7 +88,7 @@ public final class RecoveryStore {
         var keep: [String: DiskContentHash] = [:]
         for buffer in buffers {
             let name = buffer.fileName
-            let hash = DiskContentHash.hashing(buffer.text)
+            let hash = buffer.contentHash
             if written[name] != hash {
                 do {
                     try JSONEncoder().encode(buffer).write(to: directory.appendingPathComponent(name), options: .atomic)
