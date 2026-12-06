@@ -515,6 +515,81 @@ final class BuildOrchestratorTests: XCTestCase {
         let outcome = try await orchestrator.build(id: try BuildID(rawValue: "retry"))
         XCTAssertEqual(outcome.artifactDisposition, .replacedWithSuccessfulPDF)
     }
+
+    func testAPDFOverTheCapStaysOnDiskAndTheBuildSucceeds() async throws {
+        let fixture = try Fixture()
+        try writeOversizedPDF(at: fixture.outputURL)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [.success(chunks: [], pdf: nil)]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "huge"))
+
+        XCTAssertEqual(outcome.lifecycle.exitCode, 0)
+        XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+        let successfulPDF = await orchestrator.successfulPDF()
+        XCTAssertNil(successfulPDF)
+        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
+    }
+
+    func testAFailedBuildRestoresAPDFOverTheCap() async throws {
+        let fixture = try Fixture()
+        try writeOversizedPDF(at: fixture.outputURL, head: Data("ORIGINAL".utf8))
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .failure(exitCode: 1, chunks: [], partialPDF: Data("replaced".utf8))
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "huge-restore")))
+
+        let restored = try FileHandle(forReadingFrom: fixture.outputURL)
+        defer { try? restored.close() }
+        XCTAssertEqual(try restored.read(upToCount: 8), Data("ORIGINAL".utf8))
+        XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
+    }
+
+    func testAFailedBuildLeavesAPDFOverTheCapOnDisk() async throws {
+        let fixture = try Fixture()
+        try writeOversizedPDF(at: fixture.outputURL)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .failure(exitCode: 1, chunks: [], partialPDF: nil)
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "huge-fail")))
+
+        XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
+    }
+
+    func testTheBuildLogStopsAtTheCapAndDropsTheRest() {
+        var log = ""
+        BuildLogCap.append("hello", to: &log, limit: 32)
+        XCTAssertEqual(log, "hello")
+        BuildLogCap.append("éééééééééé", to: &log, limit: 12)
+        XCTAssertTrue(log.contains("[build log truncated]"))
+        XCTAssertLessThanOrEqual(log.utf8.count, 12 + "\n[build log truncated]\n".utf8.count)
+        let stopped = log
+        BuildLogCap.append("more", to: &log, limit: 12)
+        XCTAssertEqual(log, stopped)
+    }
+}
+
+/// A sparse file one byte over the in-memory PDF cap.
+private func writeOversizedPDF(at url: URL, head: Data = Data()) throws {
+    try head.write(to: url)
+    let handle = try FileHandle(forWritingTo: url)
+    defer { try? handle.close() }
+    try handle.truncate(atOffset: UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+}
+
+private func fileSize(_ url: URL) throws -> UInt64 {
+    try XCTUnwrap((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value)
+}
+
+private func restoreFiles(next output: URL) throws -> [String] {
+    try FileManager.default.contentsOfDirectory(atPath: output.deletingLastPathComponent().path)
+        .filter { $0.contains("pitex-restore") }
 }
 
 /// The macOS executor's launch path: the real runner, an engine-less PATH,

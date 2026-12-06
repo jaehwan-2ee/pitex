@@ -122,13 +122,14 @@ final class ProcessRunnerTests: XCTestCase {
             let chunks = await recorder.chunks
 
             XCTAssertEqual(result.termination, .exited(code: 0))
-            XCTAssertEqual(String(decoding: result.standardOutput, as: UTF8.self), "stdout-one\n€ stdout-unicode\n")
-            XCTAssertEqual(String(decoding: result.standardError, as: UTF8.self), "stderr-one\n漢 stderr-unicode\n")
+            XCTAssertEqual(String(decoding: joined(chunks, channel: .standardOutput), as: UTF8.self), "stdout-one\n€ stdout-unicode\n")
+            XCTAssertEqual(String(decoding: joined(chunks, channel: .standardError), as: UTF8.self), "stderr-one\n漢 stderr-unicode\n")
             XCTAssertGreaterThanOrEqual(chunks.filter { $0.channel == .standardOutput }.count, 3)
             XCTAssertGreaterThanOrEqual(chunks.filter { $0.channel == .standardError }.count, 3)
             XCTAssertEqual(chunks.map(\.sequence), Array(0..<UInt64(chunks.count)))
-            XCTAssertEqual(joined(chunks, channel: .standardOutput), result.standardOutput)
-            XCTAssertEqual(joined(chunks, channel: .standardError), result.standardError)
+            // A streaming caller owns the output; the result keeps no second copy.
+            XCTAssertEqual(result.standardOutput, Data())
+            XCTAssertEqual(result.standardError, Data())
         }
     }
 
