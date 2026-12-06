@@ -968,6 +968,20 @@ fn live_build_isolates_outputs_and_mirrors_only_tex_subdirectories() {
     assert!(!output.join("manuscript/assets").exists());
     assert!(!output.join("node_modules").exists());
     assert_eq!(std::fs::read(&manual_pdf).unwrap(), b"manual".to_vec());
+    // Git never lists the live output, so a Commit that stages everything cannot sweep it in.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&fixture.target.project_root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    let status = git(&["status", "--porcelain", "--untracked-files=all"]);
+    assert!(!status.contains(".pitex-live"), "{status}");
+    assert!(status.contains("manuscript/main.tex"), "{status}");
 }
 
 #[test]
