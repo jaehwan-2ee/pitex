@@ -712,6 +712,8 @@ extension WorkspaceModel {
         registerUndo: Bool = true
     ) async -> Bool {
         guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
+        // The copy leaves the main actor, so the project can change meanwhile.
+        let remote = self.remote
         workspaceOperationNotice = nil
         let rootPath = root.standardizedFileURL.path
         let destDirURL = (targetDirectory.isEmpty ? root : root.appendingPathComponent(targetDirectory)).standardizedFileURL
@@ -787,7 +789,7 @@ extension WorkspaceModel {
             let srcURL = URL(fileURLWithPath: item.sourcePath)
             let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
             await MirrorWrites.shared.enter()
-            let result = Result {
+            var result = Result {
                 try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path) {
                     var trashed: NSURL?
@@ -796,7 +798,10 @@ extension WorkspaceModel {
                         replacedTrashPairs.append((dstURL, trashedURL))
                     }
                 }
-                try FileManager.default.copyItem(at: srcURL, to: dstURL)
+            }
+            if case .success = result {
+                // A large folder copies off the main actor so the window keeps responding.
+                result = await Task.detached { Result { try FileManager.default.copyItem(at: srcURL, to: dstURL) } }.value
             }
             MirrorWrites.shared.leave()
             switch result {
@@ -841,6 +846,7 @@ extension WorkspaceModel {
             }
         }
 
+        guard projectURL == root else { return !copiedPaths.isEmpty }
         if remote == nil && registerUndo && !copiedURLs.isEmpty {
             let box = UndoCreatedItemsBox(createdURLs: copiedURLs, replacedPairs: replacedTrashPairs)
             registerUndoForCreatedItems(box, actionName: String(localized: "workspace.undo_copy"))
