@@ -157,6 +157,9 @@ pub struct UiHandles {
     /// swapped for the Markdown preview while a Markdown document is active.
     pub pdf_column: RefCell<Option<gtk4::Box>>,
     pub pdf_toolbar: RefCell<Option<gtk4::Box>>,
+    /// The preview's own window while it is detached; the inspector column is empty then.
+    pub pdf_window: RefCell<Option<gtk4::Window>>,
+    pub pdf_detach_button: RefCell<Option<gtk4::Button>>,
     pub pdf_name_label: RefCell<Option<gtk4::Label>>,
     pub pdf_picture: RefCell<Option<gtk4::Picture>>,
     pub pdf_highlight: RefCell<Option<gtk4::DrawingArea>>,
@@ -2487,6 +2490,7 @@ impl AppState {
     }
 
     fn close_after_save(&mut self) {
+        crate::panes::attach_preview();
         self.watchers.clear();
         self.editor = None;
         self.active_session = None;
@@ -2842,7 +2846,7 @@ impl AppState {
         self.render_visible_pdf_pages(&spans);
     }
 
-    fn scroll_pdf_to_page(&mut self, page: usize) {
+    pub(crate) fn scroll_pdf_to_page(&mut self, page: usize) {
         self.scroll_pdf_to_position(crate::pdf::PdfPosition { page, top: 0.0 });
     }
 
@@ -3688,7 +3692,7 @@ impl AppState {
         self.refresh_pdf_ui();
     }
 
-    fn refresh_console_visibility(&self) {
+    pub(crate) fn refresh_console_visibility(&self) {
         UI.with(|ui| {
             if let Some(stack) = ui.console_stack.borrow().as_ref() {
                 let name = match self.model.console_section {
@@ -5407,6 +5411,9 @@ impl AppState {
                     self.attach_session(session);
                     self.install_watchers();
                     self.refresh_phase();
+                    if self.store.preview_in_separate_window() {
+                        crate::panes::detach_preview(self.language);
+                    }
                     self.refresh_git();
                     self.arm_embedded_timer();
                     self.continue_restore();
@@ -8473,6 +8480,12 @@ fn build_chrome(
     window.set_default_size(1280, 800);
     a11y(&window, "pitex.workspace", "app.name");
     ui.window.replace(Some(window.clone()));
+    // A detached preview never outlives its workspace window.
+    window.connect_destroy(|_| {
+        if let Some(preview) = UI.with(|ui| ui.pdf_window.take()) {
+            preview.destroy();
+        }
+    });
     {
         let state = state.clone();
         window.connect_close_request(move |w| {

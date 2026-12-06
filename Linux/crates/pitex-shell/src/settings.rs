@@ -241,6 +241,13 @@ impl SettingsStore {
     pub fn set_switch_to_pdf_on_build(&mut self, v: bool) {
         self.prefs.set("pitex.pref.build.switchToPDFOnBuild", v);
     }
+    /// `pitex.pref.preview.separateWindow` — detach the preview when a project opens.
+    pub fn preview_in_separate_window(&self) -> bool {
+        self.prefs.bool("pitex.pref.preview.separateWindow").unwrap_or(false)
+    }
+    pub fn set_preview_in_separate_window(&mut self, v: bool) {
+        self.prefs.set("pitex.pref.preview.separateWindow", v);
+    }
     pub fn jump_to_cursor_after_build(&self) -> bool {
         self.prefs.bool("pitex.pref.build.jumpToCursorAfterBuild").unwrap_or(true)
     }

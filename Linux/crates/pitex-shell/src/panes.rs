@@ -1748,6 +1748,18 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
         });
     }
     toolbar.append(&download);
+    let detach = gtk4::Button::from_icon_name("window-new-symbolic");
+    compat::initial_tooltip(&detach, &tr(lang, "preview.detach"));
+    a11y(&detach, "pitex.pdf.detach", "preview.detach");
+    detach.connect_clicked(move |_| {
+        if UI.with(|ui| ui.pdf_window.borrow().is_some()) {
+            attach_preview();
+        } else {
+            detach_preview(lang);
+        }
+    });
+    toolbar.append(&detach);
+    ui.pdf_detach_button.replace(Some(detach));
     ui.pdf_toolbar.replace(Some(toolbar.clone()));
     root.append(&toolbar);
     root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
@@ -1886,6 +1898,78 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     outer.append(&root);
     outer.append(&markdown);
     outer.upcast()
+}
+
+/// Moves the preview column into its own window, the Mac `detachPreview()`.
+/// The widgets move with their state, so rendering, SyncTeX, links and the
+/// Markdown preview keep working; closing the window (or Ctrl+W in it, or
+/// the toolbar button) puts the column back.
+pub fn detach_preview(lang: &'static str) {
+    UI.with(|ui| {
+        if let Some(window) = ui.pdf_window.borrow().as_ref() {
+            window.present();
+            return;
+        }
+        let (Some(paned), Some(main)) = (ui.inner_paned.borrow().clone(), ui.window.borrow().clone()) else { return };
+        let Some(preview) = paned.end_child() else { return };
+        paned.set_end_child(None::<&gtk4::Widget>);
+        let window = gtk4::Window::new();
+        window.set_application(main.application().as_ref());
+        window.set_title(Some(&tr(lang, "preview.title")));
+        window.set_default_size(560, 760);
+        // The inspector may have been hidden; the window always shows it.
+        preview.set_visible(true);
+        window.set_child(Some(&preview));
+        window.connect_close_request(|_| {
+            attach_preview();
+            gtk4::glib::Propagation::Stop
+        });
+        let shortcuts = gtk4::ShortcutController::new();
+        shortcuts.add_shortcut(gtk4::Shortcut::new(
+            gtk4::ShortcutTrigger::parse_string("<Control>w"),
+            Some(gtk4::CallbackAction::new(|_, _| {
+                attach_preview();
+                gtk4::glib::Propagation::Stop
+            })),
+        ));
+        window.add_controller(shortcuts);
+        window.connect_destroy(move |_| set_detach_button(false, lang));
+        set_detach_button(true, lang);
+        ui.pdf_window.replace(Some(window.clone()));
+        window.present();
+    });
+}
+
+fn set_detach_button(detached: bool, lang: &'static str) {
+    UI.with(|ui| {
+        let Some(button) = ui.pdf_detach_button.borrow().clone() else { return };
+        let (icon, tip) = if detached { ("view-restore-symbolic", "preview.attach") } else { ("window-new-symbolic", "preview.detach") };
+        button.set_icon_name(icon);
+        button.set_tooltip_text(Some(&tr(lang, tip)));
+    });
+}
+
+/// Returns the preview column to the inspector and closes its window; a
+/// no-op while attached (also runs when the project closes).
+pub fn attach_preview() {
+    let attached = UI.with(|ui| {
+        let Some(window) = ui.pdf_window.take() else { return false };
+        let preview = window.child();
+        window.set_child(None::<&gtk4::Widget>);
+        if let (Some(paned), Some(preview)) = (ui.inner_paned.borrow().as_ref(), preview) {
+            paned.set_end_child(Some(&preview));
+        }
+        window.destroy();
+        true
+    });
+    if !attached { return; }
+    // Moving the column back shows the inspector, whatever it was before.
+    if let Some(state) = STATE.with(|slot| slot.borrow().as_ref().cloned()) {
+        with_state_mut(&state, |s| {
+            s.model.inspector_visible = true;
+            s.refresh_console_visibility();
+        });
+    }
 }
 
 // ─── Settings ────────────────────────────────────────────────────────────────
@@ -2154,6 +2238,16 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     behavior.add(&switch_pdf_row);
+    let (preview_window_row, preview_window) = compat::switch_row(&tr(lang, "settings.compile.preview_window"));
+    preview_window.set_active(state.borrow().store.preview_in_separate_window());
+    {
+        let state = state.clone();
+        preview_window.connect_active_notify(move |r| {
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_preview_in_separate_window(on));
+        });
+    }
+    behavior.add(&preview_window_row);
     let (jump_row, jump) = compat::switch_row(&tr(lang, "settings.compile.jump_cursor"));
     jump.set_active(state.borrow().store.jump_to_cursor_after_build());
     {

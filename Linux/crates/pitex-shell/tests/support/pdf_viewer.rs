@@ -166,6 +166,33 @@ fn links_jump_and_history_retraces(state: &Rc<RefCell<AppState>>, window: &adw::
     assert!(button_sensitive(|ui| ui.pdf_back_button.borrow().clone()));
 }
 
+fn detach_moves_the_preview_into_its_own_window(state: &Rc<RefCell<AppState>>, window: &adw::ApplicationWindow) {
+    let paned = UI.with(|ui| ui.inner_paned.borrow().clone().unwrap());
+    let column = paned.end_child().expect("the preview sits in the inspector");
+    crate::panes::detach_preview("en");
+    settle();
+    let detached = UI.with(|ui| ui.pdf_window.borrow().clone()).expect("a preview window");
+    assert!(paned.end_child().is_none(), "the inspector column is empty while detached");
+    assert_eq!(detached.child().as_ref(), Some(&column));
+    pump_until("the detached column is laid out", || column.width() > 0 && shown(state, 0));
+    // The viewer keeps working in its new window: a link still jumps.
+    state.borrow_mut().scroll_pdf_to_page(0);
+    pump_until("page 1 at the top", || position(state).page == 0);
+    click(state, 0, 200.0, 100.0);
+    pump_until("the link jumped inside the detached window", || position(state).page == 2);
+    pump_until("page 3 rendered", || shown(state, 2));
+    snap(&detached, "pdf-detached-window");
+    snap(window, "pdf-detached-main-window");
+
+    // Closing the window puts the column back.
+    detached.close();
+    settle();
+    assert!(UI.with(|ui| ui.pdf_window.borrow().is_none()));
+    assert_eq!(paned.end_child().as_ref(), Some(&column));
+    assert!(column.is_visible());
+    pump_until("the reattached column renders", || column.is_mapped() && shown(state, 2));
+}
+
 #[test]
 #[ignore = "requires a GTK display (use xvfb-run)"]
 fn pdf_viewer_scenarios() {
@@ -203,6 +230,7 @@ fn pdf_viewer_scenarios() {
     settle();
 
     links_jump_and_history_retraces(&state, &window);
+    detach_moves_the_preview_into_its_own_window(&state, &window);
 
     window.close();
     let _ = std::fs::remove_dir_all(&root);
