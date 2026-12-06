@@ -767,5 +767,6 @@
 "bibimport.created_bib" = "Создан %@. Добавьте в преамбулу \\addbibresource{%@} (biblatex) или \\bibliography{…}.";
 "bibimport.created_declared_bib" = "Создан %@.";
 "bibimport.zotero_not_running" = "Zotero с дополнением Better BibTeX не запущен. Запустите Zotero и повторите попытку.";
+"bibimport.zotero_waiting" = "Ожидание выбора в Zotero…";
 "bibimport.zotero_added" = "Процитировано источников из Zotero: %1$@; новые записи добавлены в %2$@.";
 "bibimport.no_tex" = "Откройте документ .tex, чтобы вставить ссылку.";

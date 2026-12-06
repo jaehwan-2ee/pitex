@@ -36,9 +36,13 @@ pub fn fetch(url: &str, accept: Option<&str>, timeout_secs: u64, version: &str) 
         arguments.extend(["-H", accept]);
     }
     arguments.push(url);
-    crate::update::curl(&arguments, timeout_secs)
-        .map(|body| String::from_utf8_lossy(&body).into_owned())
-        .map_err(|error| error.trim_start_matches("Download failed: ").to_string())
+    let body = crate::update::curl(&arguments, timeout_secs)
+        .map_err(|error| error.trim_start_matches("Download failed: ").to_string())?;
+    // curl before 8.4 (Ubuntu 22.04) ignores --max-filesize for a body of undeclared length.
+    if body.len() > BibliographyImport::MAX_RESPONSE_BYTES {
+        return Err("the response is too large".into());
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
@@ -163,6 +167,21 @@ mod tests {
         let (url, server) = serve_declaring(&["200 OK"], BibliographyImport::MAX_RESPONSE_BYTES + 1);
         let error = fetch(&url, None, 5, "9.9.9").unwrap_err();
         assert!(error.contains("(63)"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_refuses_an_oversized_body_that_declares_no_length() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            // The client may hang up once it has seen too much.
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&vec![b'a'; BibliographyImport::MAX_RESPONSE_BYTES + 1]);
+        });
+        assert!(fetch(&url, None, 5, "9.9.9").is_err());
         server.join().unwrap();
     }
 

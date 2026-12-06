@@ -767,5 +767,6 @@
 "bibimport.created_bib" = "Se creó %@. Añade \\addbibresource{%@} (biblatex) o \\bibliography{…} al preámbulo.";
 "bibimport.created_declared_bib" = "Se creó %@.";
 "bibimport.zotero_not_running" = "Zotero con el complemento Better BibTeX no se está ejecutando. Inicia Zotero e inténtalo de nuevo.";
+"bibimport.zotero_waiting" = "Esperando tu selección en Zotero…";
 "bibimport.zotero_added" = "Se citaron %1$@ referencias de Zotero; las entradas nuevas se añadieron a %2$@.";
 "bibimport.no_tex" = "Abre un documento .tex para insertar la cita.";

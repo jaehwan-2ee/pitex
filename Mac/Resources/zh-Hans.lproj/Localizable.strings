@@ -767,5 +767,6 @@
 "bibimport.created_bib" = "已创建 %@。请在导言区添加 \\addbibresource{%@}（biblatex）或 \\bibliography{…}。";
 "bibimport.created_declared_bib" = "已创建 %@。";
 "bibimport.zotero_not_running" = "未运行带 Better BibTeX 插件的 Zotero。请启动 Zotero 后重试。";
+"bibimport.zotero_waiting" = "正在等待你在 Zotero 中选择…";
 "bibimport.zotero_added" = "已从 Zotero 引用 %1$@ 条文献；新条目已添加到 %2$@。";
 "bibimport.no_tex" = "请打开 .tex 文档以插入引用。";

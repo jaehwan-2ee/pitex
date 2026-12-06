@@ -768,5 +768,6 @@
 "bibimport.created_bib" = "%@을(를) 만들었습니다. 프리앰블에 \\addbibresource{%@}(biblatex) 또는 \\bibliography{…}를 추가하세요.";
 "bibimport.created_declared_bib" = "%@을(를) 만들었습니다.";
 "bibimport.zotero_not_running" = "Better BibTeX 애드온이 있는 Zotero가 실행 중이 아닙니다. Zotero를 시작한 뒤 다시 시도하세요.";
+"bibimport.zotero_waiting" = "Zotero에서 선택하기를 기다리는 중…";
 "bibimport.zotero_added" = "Zotero에서 참고문헌 %1$@개를 인용했고 새 항목을 %2$@에 추가했습니다.";
 "bibimport.no_tex" = "인용을 삽입하려면 .tex 문서를 여세요.";

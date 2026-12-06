@@ -768,5 +768,6 @@
 "bibimport.created_bib" = "%@ を作成しました。プリアンブルに \\addbibresource{%@}（biblatex）または \\bibliography{…} を追加してください。";
 "bibimport.created_declared_bib" = "%@ を作成しました。";
 "bibimport.zotero_not_running" = "Better BibTeX アドオン付きの Zotero が起動していません。Zotero を起動してもう一度お試しください。";
+"bibimport.zotero_waiting" = "Zotero での選択を待っています…";
 "bibimport.zotero_added" = "Zotero から %1$@ 件の文献を引用し、新しい項目を %2$@ に追加しました。";
 "bibimport.no_tex" = "引用を挿入するには .tex 文書を開いてください。";

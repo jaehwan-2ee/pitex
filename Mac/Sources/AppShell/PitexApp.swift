@@ -3101,9 +3101,11 @@ final class WorkspaceModel: ObservableObject {
     /// "Insert Citation from Zotero…": Better BibTeX's picker. Picked entries
     /// the project lacks are appended to its .bib, then every pick is cited.
     func insertCitationFromZotero() {
-        guard beginReferenceImport(), !zoteroPickPending else { return }
+        guard beginReferenceImport() else { return }
+        // The picker may have opened behind other windows.
+        bibliographyNote = String(localized: "bibimport.zotero_waiting")
+        guard !zoteroPickPending else { return }
         zoteroPickPending = true
-        bibliographyNote = nil
         Task { @MainActor in
             defer { zoteroPickPending = false }
             let probe = try? await Self.fetchReferenceText(BibliographyImport.zoteroProbeURL, accept: nil, timeout: 3)
@@ -3113,6 +3115,7 @@ final class WorkspaceModel: ObservableObject {
             }
             do {
                 let picked = try await Self.fetchReferenceText(BibliographyImport.zoteroPickURL, accept: nil, timeout: 600)
+                bibliographyNote = nil
                 present()
                 guard let target = await bibliographyImportTarget() else { return }
                 let bib = await bibliographyText(target.url)

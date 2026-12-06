@@ -2546,11 +2546,14 @@ impl AppState {
     /// loop. Picked entries the project lacks are appended to its .bib,
     /// then every pick is cited.
     pub fn zotero_cite_action(&mut self) {
-        if !self.begin_reference_import() || self.zotero_pick_pending {
+        if !self.begin_reference_import() {
             return;
         }
-        self.zotero_pick_pending = true;
-        self.set_bibliography_note(None);
+        // The picker may have opened behind other windows.
+        self.set_bibliography_note(Some(&tr(self.language, "bibimport.zotero_waiting")));
+        if std::mem::replace(&mut self.zotero_pick_pending, true) {
+            return;
+        }
         let version = self.app_version.clone();
         std::thread::spawn(move || {
             let pick = crate::bib_import::zotero_pick(|url, timeout| crate::bib_import::fetch(url, None, timeout, &version));
@@ -2560,6 +2563,7 @@ impl AppState {
 
     fn finish_zotero_pick(&mut self, pick: ZoteroPick) {
         self.zotero_pick_pending = false;
+        self.set_bibliography_note(None);
         let lang = self.language;
         let picked = match pick {
             ZoteroPick::NotRunning => {
@@ -11503,6 +11507,7 @@ mod reference_import_tests {
         assert_eq!(note(), trn(project.lang(), "bibimport.zotero_added", &["2", "refs.bib"]));
         project.state.borrow_mut().finish_zotero_pick(ZoteroPick::Picked(String::new()));
         assert_eq!(project.editor_tail(), "See \\cite{knuth1984,lamport1994}.", "a cancelled pick changes nothing");
+        assert_eq!(note(), "", "and leaves no note behind");
     }
 
     fn a_fetched_reference_is_re_keyed_appended_and_cited() {
@@ -11569,13 +11574,16 @@ mod reference_import_tests {
     fn a_second_zotero_command_waits_for_the_pending_pick() {
         let project = Project::new("pending", "\\addbibresource{refs.bib}", Some(""));
         let not_running = tr(project.lang(), "bibimport.zotero_not_running");
+        let waiting = tr(project.lang(), "bibimport.zotero_waiting");
         project.state.borrow_mut().zotero_cite_action();
-        project.state.borrow().set_bibliography_note(Some("picking"));
+        assert_eq!(note(), waiting, "the picker may be behind other windows");
+        project.state.borrow().set_bibliography_note(None);
         project.state.borrow_mut().zotero_cite_action();
-        assert_eq!(note(), "picking", "a second pick never starts while one waits");
+        assert_eq!(note(), waiting, "a second command says why nothing new starts");
+        assert!(project.state.borrow().zotero_pick_pending);
         drive_until("the pick reported back", || note() == not_running);
         project.state.borrow_mut().zotero_cite_action();
-        assert_eq!(note(), "", "the next pick starts once the last one is done");
+        assert_eq!(note(), waiting, "the next pick starts once the last one is done");
         drive_until("the next pick reported back", || note() == not_running);
     }
 
