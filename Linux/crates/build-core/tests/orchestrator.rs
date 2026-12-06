@@ -1325,6 +1325,54 @@ fn a_backup_the_orchestrator_did_not_keep_is_left_alone() {
     assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"GOOD");
 }
 
+/// A build that died with its process left its hidden backup behind. The
+/// next build removes it, and leaves alone the backup of a process that is
+/// still running: that one is a build in progress.
+#[test]
+fn a_build_removes_the_backup_a_dead_process_left() {
+    use std::process::{Command, Stdio};
+    let fixture = Fixture::new(&[]);
+    let backup = |pid: u32| {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(fixture.output_url.file_name().unwrap());
+        name.push(format!(".pitex-restore-{pid}"));
+        fixture.output_url.with_file_name(name)
+    };
+    let mut dead = if cfg!(windows) {
+        Command::new("cmd").args(["/C", "exit"]).spawn().unwrap()
+    } else {
+        Command::new("true").spawn().unwrap()
+    };
+    dead.wait().unwrap();
+    let mut alive = if cfg!(windows) {
+        Command::new("cmd").args(["/C", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+    } else {
+        Command::new("sleep").arg("60").spawn().unwrap()
+    };
+    std::fs::write(backup(dead.id()), b"abandoned").unwrap();
+    std::fs::write(backup(alive.id()), b"in progress").unwrap();
+
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
+        chunks: vec![],
+        pdf: Some(b"pdf".to_vec()),
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+            }]),
+        )
+        .unwrap();
+    let built = orchestrator.build(BuildID::new("sweep").unwrap(), EventRecorder::new().handler());
+    let left = restore_files(&fixture.output_url);
+    alive.kill().unwrap();
+    alive.wait().unwrap();
+    built.unwrap();
+    assert_eq!(left, vec![backup(alive.id())]);
+}
+
 fn restore_files(output: &std::path::Path) -> Vec<std::path::PathBuf> {
     let parent = output.parent().unwrap();
     std::fs::read_dir(parent)

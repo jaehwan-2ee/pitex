@@ -619,6 +619,30 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("GOOD".utf8))
     }
 
+    /// A build that died with its process left its hidden backup behind. The
+    /// next build removes it, and leaves alone the backup of a process that
+    /// is still running: that one is a build in progress.
+    func testABuildRemovesTheBackupADeadProcessLeft() async throws {
+        let fixture = try Fixture()
+        let directory = fixture.outputURL.deletingLastPathComponent()
+        func backup(_ pid: Int32) -> String { ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(pid)" }
+        let dead = Process()
+        dead.executableURL = URL(fileURLWithPath: "/bin/sh")
+        dead.arguments = ["-c", "exit 0"]
+        try dead.run()
+        dead.waitUntilExit()
+        try Data("abandoned".utf8).write(to: directory.appendingPathComponent(backup(dead.processIdentifier)))
+        try Data("in progress".utf8).write(to: directory.appendingPathComponent(backup(getppid())))
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .success(chunks: [], pdf: Data("pdf".utf8))
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "sweep"))
+
+        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [backup(getppid())])
+    }
+
     func testTheBuildLogStopsAtTheCapAndDropsTheRest() {
         var log = ""
         BuildLogCap.append("hello", to: &log, limit: 32)
