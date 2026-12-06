@@ -234,6 +234,93 @@ final class BibliographyImportTests: XCTestCase {
         )
     }
 
+    // MARK: - Cases shared with the Rust suite
+
+    func testParseAcceptsTheRustSuiteForms() {
+        for input in ["  10.1145/3292500.3330701\n", "http://dx.doi.org/10.1145/3292500.3330701"] {
+            XCTAssertEqual(ReferenceIdentifier.parse(input), .doi("10.1145/3292500.3330701"), input)
+        }
+        XCTAssertEqual(ReferenceIdentifier.parse("10.48550/arXiv.1706.03762"), .doi("10.48550/arXiv.1706.03762"))
+        for input in ["1706.03762v5", "ARXIV:1706.03762v2", "http://arxiv.org/pdf/1706.03762"] {
+            XCTAssertEqual(ReferenceIdentifier.parse(input), .arxiv("1706.03762"), input)
+        }
+        for input in ["978 0 262 03384 8", "ISBN 978-0-262-03384-8", "ISBN:9780262033848"] {
+            XCTAssertEqual(ReferenceIdentifier.parse(input), .isbn("9780262033848"), input)
+        }
+        XCTAssertEqual(ReferenceIdentifier.parse("0-262-03384-4"), .isbn("0262033844"))
+        XCTAssertEqual(ReferenceIdentifier.parse("ISBN-10: 0-262-03384-4"), .isbn("0262033844"))
+        XCTAssertEqual(ReferenceIdentifier.parse("0-8044-2957-x"), .isbn("080442957X"))
+        for input in ["   ", "10.12/short-registrant", "10.1145/", "978026203384", "arXiv:"] {
+            XCTAssertNil(ReferenceIdentifier.parse(input), input)
+        }
+    }
+
+    func testImportedEntryRustSuiteCases() {
+        let doi = ReferenceIdentifier.doi("10.1/x1234")
+        let entities = #"@Article{X, title={A &lt;b&gt; &quot;c&quot; &#39;d&#39; \&amp; e &amp;lt;}, note = {}, Volume = "" , year = 2020,}"#
+        XCTAssertEqual(
+            BibliographyImport.importedEntry(response: entities, for: doi, existingKeys: [])?.bibtex,
+            "@article{2020b,\n  title = {A <b> \"c\" 'd' \\& e \\&lt;},\n  year = 2020\n}"
+        )
+        let book = BibliographyImport.importedEntry(
+            response: #"{"ISBN:0262033844": {"title": "Tom & Jerry_100% $5 #1", "publish_date": "March 1999"}}"#,
+            for: .isbn("0262033844"), existingKeys: []
+        )
+        XCTAssertEqual(book?.key, "1999tom")
+        XCTAssertEqual(book?.bibtex, "@book{1999tom,\n  title = {Tom \\& Jerry\\_100\\% \\$5 \\#1},\n  year = {1999},\n  isbn = {0262033844}\n}")
+        XCTAssertNil(BibliographyImport.importedEntry(response: "", for: .doi("10.1145/3292500.3330701"), existingKeys: []))
+        let theory = #"@article{x, author = {M{\"u}ller, J. and Šimić, Ana}, title = {The {Theory} of Everything}, year = {2001}}"#
+        XCTAssertEqual(BibliographyImport.importedEntry(response: theory, for: doi, existingKeys: [])?.key, "muller2001theory")
+        let elan = "@article{x, author = {Šimić, Ana}, title = {On an Élan}, year = {1999}}"
+        XCTAssertEqual(BibliographyImport.importedEntry(response: elan, for: doi, existingKeys: [])?.key, "simic1999elan")
+        let taken: Set<String> = ["vaswani2017attention", "vaswani2017attentiona"]
+        let next = BibliographyImport.importedEntry(response: dataCiteResponse, for: .arxiv("1706.03762"), existingKeys: taken)
+        XCTAssertEqual(next?.key, "vaswani2017attentionb")
+    }
+
+    func testKeyForDOIMatchesTheDoiFieldIgnoringCase() {
+        let bib = "@book{other, doi = {10.1/other}}\n@misc{vaswani,\n  doi = {10.48550/ARXIV.1706.03762},\n  title = {Attention}\n}\n"
+        let id = ReferenceIdentifier.arxiv("1706.03762")
+        XCTAssertEqual(id.doi, "10.48550/arXiv.1706.03762")
+        XCTAssertEqual(BibliographyImport.keyForDOI(bib: bib, doi: id.doi ?? ""), "vaswani")
+        XCTAssertNil(BibliographyImport.keyForDOI(bib: bib, doi: "10.1/missing"))
+        XCTAssertEqual(ReferenceIdentifier.doi("10.1/X").doi, "10.1/X")
+        XCTAssertNil(ReferenceIdentifier.isbn("9780262033848").doi)
+    }
+
+    func testZoteroAndAppendingRustSuiteCases() {
+        let response = "@article{knuth1984,\n  title = {Literate Programming},\n  author = {Knuth, Donald E.},\n  year = {1984}\n}\n\n@book{lamport1994,\n  title = {{\\LaTeX}},\n  year = {1994}\n}\n"
+        let pick = BibliographyImport.zoteroEntries(bibtex: response, existingKeys: ["knuth1984"])
+        XCTAssertEqual(pick.keys, ["knuth1984", "lamport1994"])
+        XCTAssertEqual(pick.newEntries, ["@book{lamport1994,\n  title = {{\\LaTeX}},\n  year = {1994}\n}"])
+        let entries = ["@a{x,}", "@b{y,}"]
+        XCTAssertEqual(BibliographyImport.appending(entries, to: ""), "@a{x,}\n\n@b{y,}\n")
+        XCTAssertEqual(BibliographyImport.appending(entries, to: "@c{z,}"), "@c{z,}\n\n@a{x,}\n\n@b{y,}\n")
+        XCTAssertEqual(BibliographyImport.appending(entries, to: "@c{z,}\n"), "@c{z,}\n\n@a{x,}\n\n@b{y,}\n")
+    }
+
+    /// The source after citing `keys` at the `|` marker (or the end).
+    private func inserted(_ marked: String, _ keys: [String], _ packages: Set<String> = []) -> String {
+        let caret = marked.range(of: "|").map { marked[..<$0.lowerBound].utf16.count } ?? marked.utf16.count
+        return cite(marked.replacingOccurrences(of: "|", with: ""), caret, keys, packages: packages)
+    }
+
+    func testCitationInsertionRustSuiteCases() {
+        XCTAssertEqual(inserted("See |.", ["a", "b"]), "See \\cite{a,b}.")
+        XCTAssertEqual(inserted("See |.", ["a"], ["natbib"]), "See \\citep{a}.")
+        XCTAssertEqual(inserted("See |.", ["a"], ["biblatex"]), "See \\autocite{a}.")
+        XCTAssertEqual(inserted("\\ref{|}", ["a"]), "\\ref{\\cite{a}}")
+        XCTAssertEqual(inserted("\\cite{|}", ["b"], ["biblatex"]), "\\cite{b}")
+        XCTAssertEqual(inserted("\\cite{a, |}", ["b", "c"]), "\\cite{a, b,c}")
+        XCTAssertEqual(inserted("\\cite{| , a}", ["b"]), "\\cite{b , a}")
+        XCTAssertEqual(inserted("\\citep[p.~5]{a,|", ["b"]), "\\citep[p.~5]{a,b")
+        XCTAssertEqual(inserted("\\cite{vas|}", ["vaswani2017attention"]), "\\cite{vaswani2017attention}")
+        XCTAssertEqual(inserted("\\cite{a,vas|}", ["vaswani2017attention"]), "\\cite{a,vaswani2017attention}")
+        XCTAssertEqual(inserted("\\textcite{a|}", ["b"]), "\\textcite{b}")
+        XCTAssertEqual(inserted("é𝔸 \\cite{a,|}", ["b"]), "é𝔸 \\cite{a,b}")
+        XCTAssertEqual(inserted("é𝔸 |", ["b"]), "é𝔸 \\cite{b}")
+    }
+
     // MARK: - citationInsertion
 
     /// The source after applying the edit `citationInsertion` returns.

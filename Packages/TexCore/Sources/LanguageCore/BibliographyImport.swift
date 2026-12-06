@@ -33,14 +33,22 @@ public enum ReferenceIdentifier: Hashable, Sendable {
         return isValidISBN(isbn) ? .isbn(isbn) : nil
     }
 
+    /// The DOI the lookup resolves (arXiv ids through DataCite); nil for ISBNs.
+    public var doi: String? {
+        switch self {
+        case .doi(let doi): doi
+        case .arxiv(let id): "10.48550/arXiv." + id
+        case .isbn: nil
+        }
+    }
+
     /// The URL that returns this reference's BibTeX (doi.org) or Open
     /// Library record, and the `Accept` header to send.
     public func request() -> (url: String, accept: String) {
-        switch self {
-        case .doi(let doi): ("https://doi.org/" + doi, "application/x-bibtex")
-        case .arxiv(let id): ("https://doi.org/10.48550/arXiv." + id, "application/x-bibtex")
-        case .isbn(let isbn): ("https://openlibrary.org/api/books?bibkeys=ISBN:\(isbn)&format=json&jscmd=data", "application/json")
+        if case .isbn(let isbn) = self {
+            return ("https://openlibrary.org/api/books?bibkeys=ISBN:\(isbn)&format=json&jscmd=data", "application/json")
         }
+        return ("https://doi.org/" + (doi ?? ""), "application/x-bibtex")
     }
 
     private static func capture(_ pattern: String, in text: String) -> String? {
@@ -85,10 +93,8 @@ public enum BibliographyImport {
             entry = bibTeXEntry(decodingEntities(response))
         }
         guard let entry else { return nil }
-        func plain(_ name: String) -> String? {
-            entry.fields.first { $0.name == name }.map { $0.value.filter { $0 != "{" && $0 != "}" && $0 != "\"" } }
-        }
-        let key = uniqueKey(author: plain("author"), year: plain("year"), title: plain("title"), existingKeys: existingKeys)
+        func field(_ name: String) -> String? { entry.fields.first { $0.name == name }.map { plain($0.value) } }
+        let key = uniqueKey(author: field("author"), year: field("year"), title: field("title"), existingKeys: existingKeys)
         let body = entry.fields.map { "\n  \($0.name) = \($0.value)" }.joined(separator: ",")
         return (key, "@\(entry.type){\(key),\(body)\n}")
     }
@@ -98,10 +104,19 @@ public enum BibliographyImport {
     public static func zoteroEntries(bibtex: String, existingKeys: Set<String>) -> (keys: [String], newEntries: [String]) {
         let bytes = Array(bibtex.utf8)
         let entries = LanguageIndex.bibliographyEntries(in: bibtex)
-        let newEntries = entries.filter { !existingKeys.contains($0.key) }.map {
-            String(decoding: bytes[$0.range.utf8Offset..<$0.range.utf8Offset + $0.range.utf8Length], as: UTF8.self)
-        }
+        let newEntries = entries.filter { !existingKeys.contains($0.key) }.map { entryText(bytes, $0) }
         return (entries.map(\.key), newEntries)
+    }
+
+    /// The key of the first entry in `bib` whose `doi` field is `doi`,
+    /// ignoring case — importing a reference already there just cites it.
+    public static func keyForDOI(bib: String, doi: String) -> String? {
+        let bytes = Array(bib.utf8)
+        return LanguageIndex.bibliographyEntries(in: bib).first { entry in
+            bibTeXEntry(entryText(bytes, entry))?.fields.contains {
+                $0.name == "doi" && plain($0.value).lowercased() == doi.lowercased()
+            } == true
+        }?.key
     }
 
     /// `bib` with `entries` appended, one blank line between entries.
@@ -255,6 +270,15 @@ public enum BibliographyImport {
         String(String.UnicodeScalarView(String(text).decomposedStringWithCanonicalMapping.unicodeScalars.filter {
             $0.isASCII && $0.properties.isAlphabetic
         })).lowercased()
+    }
+
+    /// A field value without its braces and quotes.
+    private static func plain(_ value: String) -> String {
+        value.filter { $0 != "{" && $0 != "}" && $0 != "\"" }
+    }
+
+    private static func entryText(_ bytes: [UInt8], _ entry: BibTeXEntry) -> String {
+        String(decoding: bytes[entry.range.utf8Offset..<entry.range.utf8Offset + entry.range.utf8Length], as: UTF8.self)
     }
 
     private static func string(_ scalars: ArraySlice<Unicode.Scalar>) -> String {
