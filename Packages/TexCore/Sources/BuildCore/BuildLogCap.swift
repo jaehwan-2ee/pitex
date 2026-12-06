@@ -11,6 +11,13 @@ public enum BuildLogCap {
         log.utf8.suffix(mark.utf8.count).elementsEqual(mark.utf8)
     }
 
+    /// The chunk `log` adds after `shown`, or nil when `log` is another log
+    /// (a new build, a filter) and must replace what a view shows.
+    public static func appended(to shown: String, in log: String) -> String? {
+        guard log.utf8.count >= shown.utf8.count, log.utf8.starts(with: shown.utf8) else { return nil }
+        return String(decoding: log.utf8.dropFirst(shown.utf8.count), as: UTF8.self)
+    }
+
     /// Appends `text` to `log` until `log` holds `limit` UTF-8 bytes, then
     /// ends it with a truncation line and drops everything after.
     public static func append(_ text: String, to log: inout String, limit: Int = maxBytes) {
