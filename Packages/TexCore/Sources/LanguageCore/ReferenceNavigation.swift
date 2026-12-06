@@ -161,6 +161,10 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
             var close: Int?
             while index < limit {
                 if bytes[index] == 92 { index += 2; continue }
+                if bytes[index] == 37 {
+                    while index < limit, !ReferenceToken.isNewline(bytes[index]) { index += 1 }
+                    continue
+                }
                 if bytes[index] == 123 { depth += 1 }
                 if bytes[index] == 125 {
                     depth -= 1
@@ -170,19 +174,33 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
             }
             guard let close else { return nil }
             self.close = close
-            var pieces: [Range<Int>] = []
-            var pieceStart = open + 1
-            for cursor in (open + 1)..<close where kind.isList && bytes[cursor] == 44 {
-                pieces.append(pieceStart..<cursor)
-                pieceStart = cursor + 1
+            // Comments count as whitespace, like the parser's keys.
+            var found: [(key: String, start: Int, end: Int)] = []
+            var current: (start: Int, end: Int)?
+            func flush() {
+                if let piece = current {
+                    found.append((String(decoding: bytes[piece.start..<piece.end], as: UTF8.self), piece.start, piece.end))
+                }
+                current = nil
             }
-            pieces.append(pieceStart..<close)
-            spans = pieces.compactMap { piece in
-                var start = piece.lowerBound, end = piece.upperBound
-                while start < end, ReferenceToken.isWhitespace(bytes[start]) { start += 1 }
-                while end > start, ReferenceToken.isWhitespace(bytes[end - 1]) { end -= 1 }
-                return start < end ? (String(decoding: bytes[start..<end], as: UTF8.self), start, end) : nil
+            var cursor = open + 1
+            while cursor < close {
+                let byte = bytes[cursor]
+                if byte == 44, kind.isList {
+                    flush()
+                    cursor += 1
+                } else if byte == 37 {
+                    while cursor < close, !ReferenceToken.isNewline(bytes[cursor]) { cursor += 1 }
+                } else if ReferenceToken.isWhitespace(byte) {
+                    cursor += 1
+                } else {
+                    let width = byte == 92 ? min(2, close - cursor) : 1
+                    current = (current?.start ?? cursor, cursor + width)
+                    cursor += width
+                }
             }
+            flush()
+            spans = found
             self.kind = kind
             self.name = name
         }

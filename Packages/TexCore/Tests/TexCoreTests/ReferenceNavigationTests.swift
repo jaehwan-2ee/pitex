@@ -101,6 +101,23 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(found?.range, range(21, 10))
     }
 
+    func testTheNearestCommandWinsAndArgumentsKeepNestedBracesButNotComments() {
+        XCTAssertEqual(token("\\ref{a}|\\ref{b}")?.key, "b")
+        XCTAssertEqual(token("\\includegraphics{fig/{a}.p|ng}")?.key, "fig/{a}.png")
+        XCTAssertEqual(token("\\cite{k1,% note\n  k|2}")?.key, "k2")
+        let renamed = ProjectLanguageIndex.renameLabel(in: "\\cref{a,% note\n a}", from: "a", to: "b")
+        XCTAssertEqual(renamed.text, "\\cref{b,% note\n b}")
+        XCTAssertEqual(renamed.count, 2)
+    }
+
+    func testLabelContextBorrowsTheNextLineOnlyAfterExactlyABeginAndOneOption() throws {
+        let source = "\\begin{figure} [h]\\label{spaced}\nNext\n\\begin{table}[h][t]\\label{two}\nNext\r\\label{cr}\rAfter\r"
+        let index = try ProjectLanguageIndex(snapshots: [LanguageFileSnapshot(sourceID: "x.tex", revision: 0, source: source)])
+        XCTAssertEqual(index.labelContext(key: "spaced")?.context, "\\begin{figure} [h]")
+        XCTAssertEqual(index.labelContext(key: "two")?.context, "\\begin{table}[h][t]")
+        XCTAssertEqual(index.labelContext(key: "cr")?.context, "After")
+    }
+
     func testKeySpansOfAParsedCommandRange() throws {
         let source = "x \\cref[s]{ a ,b,a} y\n\\label{ k }"
         let snapshot = try LanguageFileSnapshot(sourceID: "a.tex", revision: 0, source: source, includeTokens: false)
