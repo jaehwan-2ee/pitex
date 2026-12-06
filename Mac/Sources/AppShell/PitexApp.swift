@@ -2407,7 +2407,8 @@ final class WorkspaceModel: ObservableObject {
         if let discovered, projectURL == root {
             projectScanLimited = discovered.limited
             let known = Set(projectFiles)
-            let additions = discovered.files.filter { !known.contains($0) }
+            // The walk can land after a sidebar rename or trash: skip what is gone.
+            let additions = discovered.files.filter { !known.contains($0) && FileManager.default.fileExists(atPath: $0.path) }
             if !additions.isEmpty {
                 projectFiles.append(contentsOf: additions)
                 projectFiles.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }

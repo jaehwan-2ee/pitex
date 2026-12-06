@@ -1584,6 +1584,30 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
+/// `FileStamp` plus, on Unix, inode and change time: an atomic replace or a
+/// pull that keeps the old mtime still moves them.
+type SettledStamp = (FileStamp, u64, i64, i64);
+
+/// The stamp the agent refresh compares to skip an unchanged open file, or
+/// `None` while the last change is under 2 s old: a same-size rewrite in
+/// the same timestamp tick (2 s on FAT) would repeat it.
+fn settled_stamp(path: &Path) -> Option<SettledStamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let stamp = (metadata.modified().ok()?, metadata.len());
+    #[cfg(unix)]
+    let (inode, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        let changed = std::time::UNIX_EPOCH
+            + std::time::Duration::new(u64::try_from(metadata.ctime()).ok()?, metadata.ctime_nsec() as u32);
+        ((metadata.ino(), metadata.ctime(), metadata.ctime_nsec()), changed)
+    };
+    #[cfg(not(unix))]
+    let (inode, changed) = ((0, 0, 0), stamp.0);
+    let changed = changed.max(stamp.0);
+    changed.elapsed().ok().filter(|age| *age > std::time::Duration::from_secs(2))?;
+    Some((stamp, inode.0, inode.1, inode.2))
+}
+
 /// `ProjectLanguageIndex` source ID: '/'-separated with empty segments
 /// collapsed, the spelling the index itself gives a joined include target.
 /// Always rooted (`/C:/…` on Windows), so the index takes an ID used as an
@@ -1766,7 +1790,7 @@ pub struct WorkspaceModel {
     /// change — the sidebar's file tree rebuilds only on a bump.
     pub files_revision: u64,
     /// Disk stamp of each open file when the last agent refresh read it.
-    agent_refresh_stamps: HashMap<PathBuf, FileStamp>,
+    agent_refresh_stamps: HashMap<PathBuf, SettledStamp>,
 
     /// Linux has no sandbox lease — true whenever the filesystem allows it.
     pub read_write: bool,
@@ -3186,14 +3210,12 @@ impl WorkspaceModel {
             self.registered_sessions.iter().map(|s| root.join(s.path().raw_value())).collect();
         self.agent_refresh_stamps.retain(|url, _| open.contains(url));
         for url in open {
-            let stamp = file_stamp(&url);
+            let stamp = settled_stamp(&url);
             if stamp.is_some() && self.agent_refresh_stamps.get(&url) == stamp.as_ref() {
                 continue;
             }
             self.process_disk_change(&url, confirm_overwrite);
-            // A stamp from the last second can repeat for a later write of
-            // the same size, so only older ones may skip the next read.
-            match stamp.filter(|(mtime, _)| mtime.elapsed().is_ok_and(|age| age > std::time::Duration::from_secs(1))) {
+            match stamp {
                 Some(stamp) => self.agent_refresh_stamps.insert(url, stamp),
                 None => self.agent_refresh_stamps.remove(&url),
             };
@@ -3226,7 +3248,9 @@ impl WorkspaceModel {
             return false;
         }
         let known: HashSet<&PathBuf> = self.project_files.iter().collect();
-        let additions: Vec<PathBuf> = scan.files.into_iter().filter(|f| !known.contains(f)).collect();
+        // A walk can land after a sidebar rename or trash: skip what is gone.
+        let additions: Vec<PathBuf> =
+            scan.files.into_iter().filter(|f| !known.contains(f) && f.exists()).collect();
         if additions.is_empty() && self.project_scan_limited == scan.limited {
             return false;
         }

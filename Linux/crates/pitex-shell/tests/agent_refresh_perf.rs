@@ -56,6 +56,8 @@ fn agent_refresh_on_a_large_project() {
     for url in &open {
         std::fs::File::options().write(true).open(url).unwrap().set_modified(old).unwrap();
     }
+    // Their change time settles too (the refresh trusts stamps over 2 s old).
+    std::thread::sleep(Duration::from_millis(2100));
     model.refresh_after_agent_activity(true);
 
     let mut runs: Vec<Duration> = (0..9)
