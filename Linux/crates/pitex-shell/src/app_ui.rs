@@ -355,6 +355,9 @@ pub struct AppState {
     pub equation_preview: Rc<crate::equation_preview::EquationPreviewHost>,
     /// Quick Open's pick, which takes the keyboard once its editor is in place.
     focus_next_editor: Option<PathBuf>,
+    /// The Rename Label prompt and its problem line while the project scan runs.
+    #[allow(deprecated)]
+    rename_prompt: Option<(gtk4::MessageDialog, gtk4::Label)>,
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
@@ -565,6 +568,7 @@ impl AppState {
             #[cfg(feature = "equation-preview")]
             equation_preview: crate::equation_preview::EquationPreviewHost::new(),
             focus_next_editor: None,
+            rename_prompt: None,
             fold_chip: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
@@ -2426,33 +2430,43 @@ impl AppState {
                 d.close();
                 return;
             }
-            let (old, new, dialog, problem) = (old.clone(), entry.text().to_string(), d.clone(), problem.clone());
-            with_app_state_mut(move |st| match st.apply_rename_label(&old, &new) {
-                Some(message) => {
-                    problem.set_text(&message);
-                    problem.set_visible(true);
-                }
-                None => dialog.close(),
-            });
+            let (old, new) = (old.clone(), entry.text().to_string());
+            // One rename at a time: the scan answers on a later main-loop turn.
+            d.set_response_sensitive(gtk4::ResponseType::Accept, false);
+            let (dialog, problem) = (d.clone(), problem.clone());
+            with_app_state_mut(move |st| st.begin_rename_label(old, new, dialog, problem));
         });
         dialog.present();
     }
 
-    /// Renames label `old` to `new` and reports the count; the problem to
-    /// show in the prompt when nothing changed.
-    fn apply_rename_label(&mut self, old: &str, new: &str) -> Option<String> {
+    /// Renames label `old` to `new`. The scan of the project's files runs on
+    /// a worker thread; the prompt stays open, and shows the problem when
+    /// nothing changed.
+    #[allow(deprecated)]
+    fn begin_rename_label(&mut self, old: String, new: String, dialog: gtk4::MessageDialog, problem: gtk4::Label) {
+        let inputs = match self.model.rename_label_inputs(&old, &new) {
+            Ok(inputs) => inputs,
+            Err(error) => return Self::show_rename_outcome(&dialog, &problem, Some(self.rename_problem(error))),
+        };
+        self.rename_prompt = Some((dialog, problem));
+        std::thread::spawn(move || {
+            let users = WorkspaceModel::files_using_label(inputs, &old);
+            // `invoke` needs `Send`: only plain data crosses back.
+            glib::MainContext::default().invoke(move || with_app_state_mut(move |st| st.finish_rename_label(&old, &new, users)));
+        });
+    }
+
+    /// The scan's answer, on the main thread: edits the active document
+    /// through the editor, rewrites the other `users` and reports the count.
+    fn finish_rename_label(&mut self, old: &str, new: &str, users: Vec<PathBuf>) {
+        let Some((dialog, problem)) = self.rename_prompt.take() else { return };
         let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
-        match self.model.rename_label(old, new, editor_text) {
-            Err(RenameError::Invalid) => Some(tr(lang, "navigation.rename_invalid")),
-            Err(RenameError::Exists(name)) => Some(tr1(lang, "navigation.rename_exists", &name)),
-            Err(RenameError::Dirty(file)) => {
-                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                Some(tr1(lang, "navigation.rename_dirty", &name))
-            }
+        let outcome = match self.model.rename_label_apply(old, new, editor_text, users) {
+            Err(error) => Some(self.rename_problem(error)),
             Ok(_) if new == old => None,
             Ok(done) => {
                 if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
@@ -2464,7 +2478,30 @@ impl AppState {
                 self.toast(&trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]));
                 None
             }
+        };
+        Self::show_rename_outcome(&dialog, &problem, outcome);
+    }
+
+    fn rename_problem(&self, error: RenameError) -> String {
+        let lang = self.language;
+        match error {
+            RenameError::Invalid => tr(lang, "navigation.rename_invalid"),
+            RenameError::Exists(name) => tr1(lang, "navigation.rename_exists", &name),
+            RenameError::Dirty(file) => {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                tr1(lang, "navigation.rename_dirty", &name)
+            }
         }
+    }
+
+    /// Closes the Rename Label prompt, or shows `problem` in it and lets the
+    /// user try again.
+    #[allow(deprecated)]
+    fn show_rename_outcome(dialog: &gtk4::MessageDialog, label: &gtk4::Label, problem: Option<String>) {
+        let Some(problem) = problem else { return dialog.close() };
+        label.set_text(&problem);
+        label.set_visible(true);
+        dialog.set_response_sensitive(gtk4::ResponseType::Accept, true);
     }
 
     pub fn filtered_issues(&self) -> Vec<build_core::BuildIssueRecord> {

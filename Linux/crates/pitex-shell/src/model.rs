@@ -3897,71 +3897,96 @@ impl WorkspaceModel {
     /// document's keys come back as editor edits, one per key, applied as one
     /// undo step (`editor_text` is its buffer), the others are rewritten on
     /// disk. Nothing changes when an open file other than the active one
-    /// uses `old` and has unsaved edits.
+    /// uses `old` and has unsaved edits. The three steps in one call; the
+    /// app runs the middle one off the main thread.
     pub fn rename_label(&mut self, old: &str, new: &str, editor_text: Option<String>) -> Result<ProjectReplace, RenameError> {
+        let inputs = self.rename_label_inputs(old, new)?;
+        let users = Self::files_using_label(inputs, old);
+        self.rename_label_apply(old, new, editor_text, users)
+    }
+
+    /// Rename Label, first step: the checks that read no file, then every
+    /// project .tex file but the active one with its `live_text`.
+    pub fn rename_label_inputs(&self, old: &str, new: &str) -> Result<Vec<(PathBuf, Option<String>)>, RenameError> {
         if !ProjectLanguageIndex::is_valid_label(new) {
             return Err(RenameError::Invalid);
         }
         if new == old {
-            return Ok(ProjectReplace::default());
+            return Ok(Vec::new());
         }
         if self.project_label_keys.contains(new) {
             return Err(RenameError::Exists(new.to_string()));
         }
-        let mut files: Vec<PathBuf> = self.project_files.iter().filter(|url| Self::is_tex(url)).cloned().collect();
-        if let Some(active) = self.active_document_url.clone().filter(|url| Self::is_tex(url) && !files.contains(url)) {
-            files.push(active);
-        }
-        let mut changes = Vec::new();
-        for url in files {
-            let active = self.is_active_document(&url);
-            let text = if active {
-                editor_text.clone().or_else(|| self.live_text(&url))
-            } else {
-                self.live_text(&url).or_else(|| read_text_capped(&url))
-            };
-            let Some(text) = text else { continue };
-            let ranges = ProjectLanguageIndex::label_key_ranges(&text, old);
-            if ranges.is_empty() {
-                continue;
-            }
-            if !active && self.unsaved_in_background(&url) {
-                return Err(RenameError::Dirty(url));
-            }
-            let edits = active.then(|| {
-                // UTF-16 offsets, counted once from the start for all keys.
-                let (mut units, mut at) = (0, 0);
-                ranges
-                    .iter()
-                    .map(|range| {
-                        let start = range.utf8_offset as usize;
-                        units += utf16_len(&text[at..start]);
-                        at = start + range.utf8_length as usize;
-                        let key_start = units;
-                        units += utf16_len(&text[start..at]);
-                        (key_start..units, new.to_string())
-                    })
-                    .collect()
-            });
-            changes.push((url, edits, ranges.len()));
-        }
+        Ok(self
+            .project_files
+            .iter()
+            .filter(|url| Self::is_tex(url) && !self.is_active_document(url))
+            .map(|url| (url.clone(), self.live_text(url)))
+            .collect())
+    }
+
+    /// Rename Label, second step, which reads and parses every file and so
+    /// runs off the main thread: the `inputs` that use label `old`.
+    pub fn files_using_label(inputs: Vec<(PathBuf, Option<String>)>, old: &str) -> Vec<PathBuf> {
+        inputs
+            .into_iter()
+            .filter(|(url, live)| {
+                let text = live.clone().or_else(|| read_text_capped(url));
+                text.is_some_and(|text| !ProjectLanguageIndex::label_key_ranges(&text, old).is_empty())
+            })
+            .map(|(url, _)| url)
+            .collect()
+    }
+
+    /// Rename Label, last step: the active document's edits from its buffer
+    /// as it is now, and `users` (from `files_using_label`) rewritten on disk.
+    pub fn rename_label_apply(
+        &mut self,
+        old: &str,
+        new: &str,
+        editor_text: Option<String>,
+        users: Vec<PathBuf>,
+    ) -> Result<ProjectReplace, RenameError> {
         let mut done = ProjectReplace::default();
-        for (url, active_edits, mut count) in changes {
-            if let Some(edits) = active_edits {
-                done.active_edits = edits;
-            } else {
-                match self.transform_file_on_disk(&url, |disk| {
-                    let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
-                    count = n;
-                    (n > 0).then_some(new_text)
-                }) {
-                    DiskTransform::Saved => {}
-                    DiskTransform::Dirty => {
-                        done.skipped.push(url);
-                        continue;
-                    }
-                    DiskTransform::NotWritten => continue,
+        if new == old {
+            return Ok(done);
+        }
+        if let Some(dirty) = users.iter().find(|url| self.unsaved_in_background(url)) {
+            return Err(RenameError::Dirty(dirty.clone()));
+        }
+        let active = self.active_document_url.clone().filter(|url| Self::is_tex(url));
+        if let Some(text) = active.and_then(|url| editor_text.or_else(|| self.live_text(&url))) {
+            // UTF-16 offsets, counted once from the start for all keys.
+            let (mut units, mut at) = (0, 0);
+            done.active_edits = ProjectLanguageIndex::label_key_ranges(&text, old)
+                .iter()
+                .map(|range| {
+                    let start = range.utf8_offset as usize;
+                    units += utf16_len(&text[at..start]);
+                    at = start + range.utf8_length as usize;
+                    let key_start = units;
+                    units += utf16_len(&text[start..at]);
+                    (key_start..units, new.to_string())
+                })
+                .collect();
+            if !done.active_edits.is_empty() {
+                done.files += 1;
+                done.matches += done.active_edits.len();
+            }
+        }
+        for url in users {
+            let mut count = 0;
+            match self.transform_file_on_disk(&url, |disk| {
+                let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
+                count = n;
+                (n > 0).then_some(new_text)
+            }) {
+                DiskTransform::Saved => {}
+                DiskTransform::Dirty => {
+                    done.skipped.push(url);
+                    continue;
                 }
+                DiskTransform::NotWritten => continue,
             }
             done.files += 1;
             done.matches += count;

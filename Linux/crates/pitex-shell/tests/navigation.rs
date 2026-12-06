@@ -151,6 +151,17 @@ fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file()
     let key = "sec:new".to_string();
     assert_eq!(done.active_edits, [(18..19, key.clone()), (39..40, key)]);
     assert_eq!((done.files, done.matches), (2, 3));
+
+    // The app runs the scan of every file on a worker thread, between two
+    // short steps on the main thread.
+    let inputs = model.rename_label_inputs("sec:new", "sec:z").unwrap();
+    assert_eq!(inputs.iter().map(|(url, _)| url).collect::<Vec<_>>(), [&other, &dirty], "the active file is not scanned");
+    let users = std::thread::spawn(move || WorkspaceModel::files_using_label(inputs, "sec:new")).join().unwrap();
+    assert_eq!(users, [other.clone()]);
+    let done = model.rename_label_apply("sec:new", "sec:z", None, users).unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "\\ref{sec:z} and \\ref{ab}\n");
+    // The model test never applied the first rename's edits to the active buffer.
+    assert_eq!((done.files, done.matches, done.active_edits.len()), (1, 1, 0));
 }
 
 #[test]
