@@ -17,3 +17,132 @@ pub fn insert_citation(buffer: &sourceview5::Buffer, keys: &[String], packages: 
     let (range, insertion) = BibliographyImport::citation_insertion(&text, caret, keys, packages);
     crate::search::apply_utf16_edit(buffer, range, &insertion);
 }
+
+/// One GET through `curl`, following redirects (doi.org answers with one);
+/// HTTP errors fail. Blocking: call it off the GTK main loop.
+pub fn fetch(url: &str, accept: Option<&str>, timeout_secs: u64, version: &str) -> Result<String, String> {
+    let user_agent = format!("User-Agent: Pitex/{version}");
+    let accept = accept.map(|accept| format!("Accept: {accept}"));
+    // Better BibTeX listens on loopback; a configured HTTP proxy must not see it.
+    let mut arguments = vec!["-fsSL", "--noproxy", "127.0.0.1,localhost", "-H", &user_agent];
+    if let Some(accept) = &accept {
+        arguments.extend(["-H", accept]);
+    }
+    arguments.push(url);
+    crate::update::curl(&arguments, timeout_secs)
+        .map(|body| String::from_utf8_lossy(&body).into_owned())
+        .map_err(|error| error.trim_start_matches("Download failed: ").to_string())
+}
+
+/// What asking Better BibTeX for a pick came back with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZoteroPick {
+    /// The probe failed or did not answer `ready`.
+    NotRunning,
+    /// The picker's BibTeX; empty when the user cancelled.
+    Picked(String),
+    Failed(String),
+}
+
+/// Probes Better BibTeX (3 s), then waits for the user's pick in Zotero
+/// (600 s). `get(url, timeout_secs)` is the GET: `fetch` in the app.
+pub fn zotero_pick(get: impl Fn(&str, u64) -> Result<String, String>) -> ZoteroPick {
+    match get(BibliographyImport::ZOTERO_PROBE_URL, 3) {
+        Ok(body) if body.trim() == "ready" => {}
+        _ => return ZoteroPick::NotRunning,
+    }
+    match get(BibliographyImport::ZOTERO_PICK_URL, 600) {
+        Ok(body) => ZoteroPick::Picked(body),
+        Err(reason) => ZoteroPick::Failed(reason),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn zotero_pick_probes_then_waits_for_the_pick() {
+        let calls = RefCell::new(Vec::new());
+        let answers = |probe: Result<&str, &str>, pick: Result<&str, &str>| {
+            calls.borrow_mut().clear();
+            zotero_pick(|url, timeout| {
+                calls.borrow_mut().push((url.to_string(), timeout));
+                let answer = if url == BibliographyImport::ZOTERO_PROBE_URL { probe } else { pick };
+                answer.map(str::to_string).map_err(str::to_string)
+            })
+        };
+        assert_eq!(answers(Err("refused"), Ok("@misc{a,}")), ZoteroPick::NotRunning);
+        assert_eq!(calls.borrow().len(), 1, "no pick without a running Better BibTeX");
+        assert_eq!(answers(Ok("no"), Ok("@misc{a,}")), ZoteroPick::NotRunning);
+        assert_eq!(answers(Ok("ready\n"), Ok("@misc{a,}")), ZoteroPick::Picked("@misc{a,}".into()));
+        assert_eq!(
+            *calls.borrow(),
+            vec![
+                (BibliographyImport::ZOTERO_PROBE_URL.to_string(), 3),
+                (BibliographyImport::ZOTERO_PICK_URL.to_string(), 600),
+            ]
+        );
+        assert_eq!(answers(Ok("ready"), Ok("")), ZoteroPick::Picked(String::new()));
+        assert_eq!(answers(Ok("ready"), Err("timed out")), ZoteroPick::Failed("timed out".into()));
+    }
+
+    /// A loopback HTTP server answering each request with the next status.
+    fn serve(statuses: &'static [&'static str]) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/better-bibtex/cayw?probe=true", listener.local_addr().unwrap().port());
+        let server = std::thread::spawn(move || {
+            statuses
+                .iter()
+                .map(|status| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let read = stream.read(&mut chunk).unwrap();
+                        assert!(read > 0, "request ended early");
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready").unwrap();
+                    String::from_utf8_lossy(&request).into_owned()
+                })
+                .collect()
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn fetch_sends_accept_and_user_agent_and_fails_on_http_errors() {
+        let (url, server) = serve(&["200 OK", "404 Not Found"]);
+        assert_eq!(fetch(&url, Some("application/x-bibtex"), 5, "9.9.9"), Ok("ready".into()));
+        let error = fetch(&url, None, 5, "9.9.9").unwrap_err();
+        assert!(error.contains("404"), "{error}");
+        let requests = server.join().unwrap();
+        assert!(requests[0].contains("\r\nAccept: application/x-bibtex\r\n"), "{}", requests[0]);
+        assert!(requests[0].contains("\r\nUser-Agent: Pitex/9.9.9\r\n"), "{}", requests[0]);
+        assert!(!requests[1].contains("Accept: application/x-bibtex"));
+    }
+
+    /// GTK binds to the first thread that initialises it, so the cases run
+    /// in one test.
+    #[test]
+    #[ignore = "requires GTK display; run alone"]
+    fn insert_citation_is_one_undoable_edit_at_the_caret() {
+        gtk4::init().unwrap();
+        let packages = BTreeSet::from(["natbib".to_string()]);
+        for (text, caret, cited) in [
+            ("é𝔸 \\cite{a,}", 11, "é𝔸 \\cite{a,b}"),
+            ("é𝔸 ", 3, "é𝔸 \\citep{b}"),
+        ] {
+            let buffer = sourceview5::Buffer::new(None);
+            buffer.set_text(text);
+            buffer.place_cursor(&buffer.iter_at_offset(caret));
+            insert_citation(&buffer, &["b".to_string()], &packages);
+            assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), cited);
+            buffer.undo();
+            assert_eq!(buffer.text(&buffer.start_iter(), &buffer.end_iter(), true), text);
+        }
+    }
+}

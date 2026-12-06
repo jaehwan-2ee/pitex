@@ -30,7 +30,7 @@ use document_session_core::{
 };
 use git_core::{GitCommit, GitStatus};
 use language_core::{
-    BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
+    BibTeXEntry, BibliographyImport, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
     ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
 };
 use project_core::search::{CompiledSearch, InvalidPattern, SearchMatch, SearchOptions};
@@ -3685,7 +3685,7 @@ impl WorkspaceModel {
         });
     }
 
-    fn is_active_document(&self, url: &Path) -> bool {
+    pub(crate) fn is_active_document(&self, url: &Path) -> bool {
         self.active_document_url
             .as_ref()
             .is_some_and(|a| standardize(a.clone()) == standardize(url.to_path_buf()))
@@ -3785,6 +3785,60 @@ impl WorkspaceModel {
             }
         }
         Ok(done)
+    }
+
+    /// Where imported references go: the first .bib (by path) the build
+    /// root links, else `references.bib` beside the root — the same target
+    /// as macOS.
+    pub fn bibliography_import_target(&mut self) -> Option<PathBuf> {
+        let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize)?;
+        let linked = self
+            .project_resolver
+            .dependencies(&main)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")))
+            .min();
+        Some(linked.unwrap_or_else(|| main.with_file_name("references.bib")))
+    }
+
+    /// A file the editor is not showing, as the app holds it: its open
+    /// session, else the disk, else empty.
+    pub fn background_text(&self, url: &Path) -> String {
+        self.open_session_snapshot(url)
+            .map(|s| s.text.into())
+            .or_else(|| read_text_capped(url))
+            .unwrap_or_default()
+    }
+
+    /// Appends BibTeX `entries` to `url`, which the editor is not showing:
+    /// into its session while that holds unsaved edits, else on disk,
+    /// creating the file when missing. True when the file was created.
+    pub fn append_bibliography(&mut self, url: &Path, entries: &[String]) -> Result<bool, String> {
+        let failed = || format!("{} could not be written", url.display());
+        if let Some(snapshot) = self.open_session_snapshot(url).filter(|s| s.save_state != DocumentSaveState::Clean) {
+            let session = self.session_for_url(url).filter(|_| snapshot.save_state == DocumentSaveState::Dirty);
+            let text = BibliographyImport::appending(entries, &String::from(snapshot.text));
+            session
+                .ok_or_else(failed)?
+                .apply(DocumentMutation::ReplaceText(text), snapshot.revision)
+                .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        if url.exists() {
+            return match self.transform_file_on_disk(url, |disk| Some(BibliographyImport::appending(entries, disk))) {
+                DiskTransform::Saved => Ok(false),
+                DiskTransform::Dirty | DiskTransform::NotWritten => Err(failed()),
+            };
+        }
+        let outcome = {
+            let _write_gate = remote_core::MirrorWrites::shared().ticket();
+            AtomicDocumentStore::new().save(&BibliographyImport::appending(entries, ""), url, None)
+        };
+        if !matches!(outcome, DocumentSaveOutcome::Saved(_)) {
+            return Err(failed());
+        }
+        self.rescan_project();
+        Ok(true)
     }
 
     /// `openTodo` — same-file items publish `on_jump_to` immediately;
