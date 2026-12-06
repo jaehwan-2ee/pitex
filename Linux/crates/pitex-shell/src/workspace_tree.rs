@@ -2613,6 +2613,42 @@ mod gtk_tests {
             "expected trashed copy in XDG Trash, got {trash_files:?}"
         );
 
+        // 10. A batch that fails halfway still rebinds and rescans what it finished.
+        let op = |source: PathBuf, dest: PathBuf| TransferOp { source, dest, conflict: false, is_dir: false };
+        let moved = state.borrow_mut().apply_workspace_move(
+            &[
+                op(project.join("chapters/vanished.tex"), project.join("appendix/vanished.tex")),
+                op(project.join("chapters/proof.tex"), project.join("appendix/proof.tex")),
+            ],
+            ConflictChoice::Skip,
+            false,
+        );
+        assert!(moved.is_err(), "{moved:?}");
+        assert!(project.join("appendix/proof.tex").is_file());
+        let open = state.borrow().model.open_documents.clone();
+        assert!(open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
+        assert!(!open.contains(&standardize(project.join("chapters/proof.tex"))), "{open:?}");
+
+        std::fs::write(external.join("fresh.png"), "fresh-png").unwrap();
+        let copied = state.borrow_mut().apply_workspace_copy_in(
+            &[
+                op(external.join("vanished.png"), project.join("figures/vanished.png")),
+                op(external.join("fresh.png"), project.join("figures/fresh.png")),
+            ],
+            ConflictChoice::Skip,
+        );
+        assert!(copied.is_err(), "{copied:?}");
+        let files = state.borrow().model.project_files.clone();
+        assert!(files.contains(&standardize(project.join("figures/fresh.png"))), "{files:?}");
+
+        assert!(state
+            .borrow_mut()
+            .workspace_trash_entries(&["chapters/vanished.tex".to_string(), "appendix/proof.tex".to_string()])
+            .is_err());
+        assert!(!project.join("appendix/proof.tex").exists());
+        let open = state.borrow().model.open_documents.clone();
+        assert!(!open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
+
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
             if let Some(w) = ui.window.borrow().as_ref() {
