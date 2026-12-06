@@ -103,6 +103,25 @@ final class SyncTeXIndexTests: XCTestCase {
         }
     }
 
+    /// The binding reads its source table from the parsed index instead of
+    /// decompressing the .synctex.gz a second time; it must see the same inputs.
+    func testInputLinesMatchTheDecompressedInputRecords() throws {
+        var corpus = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { corpus.deleteLastPathComponent() }
+        corpus.appendPathComponent("Fixtures/synctex/corpus")
+        let documents = try FileManager.default.contentsOfDirectory(atPath: corpus.path).sorted()
+        XCTAssertFalse(documents.isEmpty)
+        for document in documents {
+            let pdf = corpus.appendingPathComponent(document).appendingPathComponent("main.pdf")
+            let gz = pdf.deletingPathExtension().appendingPathExtension("synctex.gz")
+            let decompressed = String(decoding: try SyncTeXGzip.decompress(at: gz), as: UTF8.self)
+            let recorded = decompressed.split(separator: "\n").filter { $0.hasPrefix("Input:") }.joined(separator: "\n")
+            let index = try XCTUnwrap(SyncTeXIndex(outputURL: pdf), document)
+            XCTAssertEqual(try SyncTeXTextParser.parse(index.inputLines).inputs,
+                           try SyncTeXTextParser.parse(recorded).inputs, document)
+        }
+    }
+
     func testMissingSyncTeXFileYieldsNil() {
         let pdf = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("main.pdf")
