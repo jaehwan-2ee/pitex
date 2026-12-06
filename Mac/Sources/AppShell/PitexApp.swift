@@ -575,6 +575,10 @@ final class WorkspaceModel: ObservableObject {
     /// and include cycles from the project index — kept apart from
     /// `buildIssues`, which a build clears.
     @Published private(set) var staticIssues: [BuildIssueRecord] = []
+    /// ChkTeX/lacheck results, listed last; the next lint run replaces them.
+    @Published private(set) var lintIssues: [BuildIssueRecord] = []
+    private var lintTask: Task<Void, Never>?
+    private var formatTask: Task<Void, Never>?
     private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
     /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
     private var structureGeneration: UInt64 = 0
@@ -587,9 +591,9 @@ final class WorkspaceModel: ObservableObject {
     /// context, kept for Go to Definition, Rename Label, completion and hover.
     private var languageIndex: (index: ProjectLanguageIndex, root: String, labelDetails: [String: String])?
 
-    /// Build issues followed by static ones — what the Issues pane, the
-    /// gutter and Next/Previous Issue show.
-    var allIssues: [BuildIssueRecord] { buildIssues + staticIssues }
+    /// Build issues followed by static ones and lint results — what the Issues
+    /// pane, the gutter and Next/Previous Issue show.
+    var allIssues: [BuildIssueRecord] { buildIssues + staticIssues + lintIssues }
 
     /// The active document's issues that name a line, for the editor's
     /// gutter dots and underlines.
@@ -1077,6 +1081,106 @@ final class WorkspaceModel: ObservableObject {
         guard textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) else { return }
         textView.replaceCharacters(in: edit.range, with: edit.replacement)
         textView.didChangeText()
+    }
+
+    var canFormatActiveDocument: Bool {
+        guard documentSaveState != nil,
+              let ext = activeDocumentURL?.pathExtension.lowercased() else { return false }
+        return ext == "tex" || ext == "sty" || ext == "cls"
+    }
+
+    /// Build → Check with ChkTeX: lints the active buffer off the main actor.
+    func lintActiveDocument() {
+        guard let textView = environment?.editor.textView,
+              let url = activeDocumentURL,
+              let root = projectURL,
+              let relative = try? Self.relativePath(for: url, root: root).rawValue else { return }
+        let source = textView.string
+        lintTask?.cancel()
+        lintTask = Task { @MainActor [weak self] in
+            let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:]))
+            do {
+                let issues = try await WritingTools.lint(
+                    text: source,
+                    document: url,
+                    relativePath: relative,
+                    environment: env
+                )
+                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                self.lintIssues = issues
+                self.consoleSection = .issues
+                self.bottomPanelVisible = true
+            } catch is CancellationError {
+                return
+            } catch let failure as WritingTools.Failure {
+                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                self.presentWritingToolAlert(failure, missingKey: "tools.lint_missing")
+            } catch {
+                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                self.presentWritingToolAlert(
+                    .failed(tool: "chktex", detail: error.localizedDescription),
+                    missingKey: "tools.lint_missing"
+                )
+            }
+        }
+    }
+
+    /// Edit → Format Document: formats the active .tex/.sty/.cls buffer with
+    /// tex-fmt or latexindent and applies the result as one undo step.
+    func formatActiveDocument() {
+        guard canFormatActiveDocument,
+              let textView = environment?.editor.textView,
+              let url = activeDocumentURL else { return }
+        let source = textView.string
+        formatTask?.cancel()
+        formatTask = Task { @MainActor [weak self] in
+            let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:]))
+            do {
+                let formatted = try await WritingTools.format(text: source, document: url, environment: env)
+                guard let self,
+                      !Task.isCancelled,
+                      self.activeDocumentURL == url,
+                      let textView = self.environment?.editor.textView,
+                      textView.isEditable,
+                      textView.string == source,
+                      formatted != source else { return }
+                let caret = WritingTools.caretLocation(textView.selectedRange().location, in: source, formatted: formatted)
+                let fullRange = NSRange(location: 0, length: (source as NSString).length)
+                guard textView.shouldChangeText(in: fullRange, replacementString: formatted) else { return }
+                textView.replaceCharacters(in: fullRange, with: formatted)
+                textView.didChangeText()
+                let caretRange = NSRange(location: caret, length: 0)
+                textView.setSelectedRange(caretRange)
+                textView.scrollRangeToVisible(caretRange)
+            } catch is CancellationError {
+                return
+            } catch let failure as WritingTools.Failure {
+                guard let self, !Task.isCancelled, self.activeDocumentURL == url else { return }
+                self.presentWritingToolAlert(failure, missingKey: "tools.format_missing")
+            } catch {
+                guard let self, !Task.isCancelled, self.activeDocumentURL == url else { return }
+                self.presentWritingToolAlert(
+                    .failed(tool: "tex-fmt", detail: error.localizedDescription),
+                    missingKey: "tools.format_missing"
+                )
+            }
+        }
+    }
+
+    private func presentWritingToolAlert(_ failure: WritingTools.Failure, missingKey: String) {
+        let alert = NSAlert()
+        switch failure {
+        case .notInstalled:
+            alert.alertStyle = .informational
+            alert.messageText = Bundle.main.localizedString(forKey: missingKey, value: nil, table: nil)
+        case let .timedOut(tool):
+            alert.alertStyle = .warning
+            alert.messageText = String(format: String(localized: "tools.timed_out"), tool)
+        case let .failed(tool, detail):
+            alert.alertStyle = .warning
+            alert.messageText = String(format: String(localized: "tools.failed"), tool, detail)
+        }
+        alert.runModal()
     }
 
     func open(_ selectedURL: URL) async {
@@ -1920,6 +2024,11 @@ final class WorkspaceModel: ObservableObject {
         labelItems = []
         languageIndex = nil
         staticIssues = []
+        lintIssues = []
+        lintTask?.cancel()
+        lintTask = nil
+        formatTask?.cancel()
+        formatTask = nil
         bibtexSnapshotCache = [:]
         structureGeneration &+= 1
         todoGeneration &+= 1
@@ -4847,6 +4956,9 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut("/", modifiers: [.command])
                 .disabled(workspace.documentSaveState == nil)
+            Button("command.format_document") { workspace.formatActiveDocument() }
+                .keyboardShortcut("f", modifiers: [.shift, .option])
+                .disabled(!workspace.canFormatActiveDocument)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
                 .keyboardShortcut("l")
@@ -4890,6 +5002,8 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut("j", modifiers: [.command, .shift])
                 .disabled(workspace.syncTeXBinding == nil)
             Divider()
+            Button("command.check_chktex") { workspace.lintActiveDocument() }
+                .disabled(workspace.documentSaveState == nil)
             Button("command.next_issue") { Task { await workspace.goToIssue(forward: true) } }
                 .keyboardShortcut("'", modifiers: .command)
                 .disabled(!workspace.allIssues.contains(where: \.isClickable))

@@ -266,6 +266,12 @@
 "command.save_as" = "Guardar como…";
 "command.save_all" = "Guardar todo";
 "command.toggle_comment" = "Alternar comentario de línea";
+"command.format_document" = "Formatear documento";
+"command.check_chktex" = "Comprobar con ChkTeX";
+"tools.lint_missing" = "No se encontró ChkTeX ni lacheck: instálelo con su distribución de TeX.";
+"tools.format_missing" = "No se encontró tex-fmt ni latexindent: instálelo con su distribución de TeX.";
+"tools.failed" = "%@ falló: %@";
+"tools.timed_out" = "%@ no terminó en 20 segundos.";
 "command.send_selection_ai" = "Enviar selección al asistente de AI";
 "command.build_menu" = "Compilar";
 "command.clean" = "Limpiar archivos generados";

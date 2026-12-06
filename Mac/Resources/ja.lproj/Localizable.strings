@@ -247,6 +247,12 @@
 "command.save_as" = "別名で保存…";
 "command.save_all" = "すべて保存";
 "command.toggle_comment" = "行コメントを切り替え";
+"command.format_document" = "ドキュメントを整形";
+"command.check_chktex" = "ChkTeXでチェック";
+"tools.lint_missing" = "ChkTeX も lacheck も見つかりません。TeX ディストリビューションでインストールしてください。";
+"tools.format_missing" = "tex-fmt も latexindent も見つかりません。TeX ディストリビューションでインストールしてください。";
+"tools.failed" = "%@ が失敗しました: %@";
+"tools.timed_out" = "%@ が20秒以内に終了しませんでした。";
 "command.send_selection_ai" = "選択範囲を AI アシスタントへ送信";
 "command.build_menu" = "ビルド";
 "command.clean" = "生成ファイルを削除";

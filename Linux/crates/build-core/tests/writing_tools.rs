@@ -1,0 +1,129 @@
+//! Port of `Packages/TexCore/Tests/TexCoreTests/WritingToolsTests.swift`.
+
+use build_core::writing_tools::{self, caret_offset, lint, parse_chktex, parse_lacheck, WritingToolFailure};
+use build_core::{BuildIssueRecord, BuildIssueSeverity, EnvironmentPolicy};
+
+fn issue(sequence: u64, severity: BuildIssueSeverity, message: &str, file: &str, line: i64, column: Option<i64>) -> BuildIssueRecord {
+    BuildIssueRecord { sequence, severity, message: message.into(), file: Some(file.into()), line: Some(line), column }
+}
+
+#[test]
+fn chktex_output_becomes_issues_with_zero_based_columns() {
+    let output = "3:12:Warning:26:You ought to remove spaces in front of punctuation.\n\
+                  7:1:Error:15:No match found for `{'.\n\
+                  9:4:Message:2:Non-breaking space (`~') should have been used: see \\ref.\n\
+                  not a chktex line\n";
+    assert_eq!(
+        parse_chktex(output, "chapters/a.tex"),
+        vec![
+            issue(0, BuildIssueSeverity::Warning, "ChkTeX 26: You ought to remove spaces in front of punctuation.", "chapters/a.tex", 3, Some(11)),
+            issue(1, BuildIssueSeverity::Error, "ChkTeX 15: No match found for `{'.", "chapters/a.tex", 7, Some(0)),
+            issue(2, BuildIssueSeverity::Warning, "ChkTeX 2: Non-breaking space (`~') should have been used: see \\ref.", "chapters/a.tex", 9, Some(3)),
+        ]
+    );
+}
+
+#[test]
+fn lacheck_keeps_only_the_checked_file_including_windows_paths() {
+    let checked = r"C:\Users\me\AppData\Local\Temp\pitex-tool-1\main.tex";
+    let output = format!(
+        "\"{checked}\", line 3: perhaps you should insert a `~' before \"\\ref\"\r\n\
+         \"chapter.tex\", line 5: Dots should be ellipsis \"...\"\r\n\
+         \"{checked}\", line 12: <- unmatched \"\\end{{itemize}}\": here\r\n"
+    );
+    assert_eq!(
+        parse_lacheck(&output, "main.tex", checked),
+        vec![
+            issue(0, BuildIssueSeverity::Warning, "lacheck: perhaps you should insert a `~' before \"\\ref\"", "main.tex", 3, None),
+            issue(2, BuildIssueSeverity::Warning, "lacheck: <- unmatched \"\\end{itemize}\": here", "main.tex", 12, None),
+        ]
+    );
+}
+
+#[test]
+fn caret_keeps_its_line_across_formatting() {
+    let formatted = "a\n\t\\item\nend";
+    assert_eq!(caret_offset(1, 13, formatted), formatted.find("\nend").unwrap());
+    assert_eq!(caret_offset(1, 1, formatted), 3);
+    assert_eq!(caret_offset(2, 3, "a"), 1);
+}
+
+#[cfg(unix)]
+mod fake_tools {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// Written from a child process: a write descriptor held in this
+    /// multithreaded test process can leak into another thread's fork and
+    /// make exec fail with ETXTBSY.
+    fn tool(bin: &Path, name: &str, body: &str) {
+        use std::io::Write;
+        let path = bin.join(name);
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The fake's own PATH: the tool search PATH holds only `bin`.
+        let script = format!("#!/bin/sh\nPATH=/usr/bin:/bin\n{body}\n");
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// An empty bin folder for fake tools and `doc/main.tex` in a project folder.
+    fn fixture(tag: &str) -> (PathBuf, PathBuf, EnvironmentPolicy) {
+        let root = std::env::temp_dir().join(format!("WritingToolsTests-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (bin, doc) = (root.join("bin"), root.join("doc"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&doc).unwrap();
+        std::fs::write(doc.join("main.tex"), "on disk\n").unwrap();
+        let path = bin.to_string_lossy().into_owned();
+        (bin, doc.join("main.tex"), EnvironmentPolicy::Replace([("PATH".to_string(), path)].into()))
+    }
+
+    #[test]
+    fn lint_prefers_chktex_and_runs_in_the_document_folder() {
+        let (bin, document, environment) = fixture("chktex");
+        tool(&bin, "chktex", "printf '2:5:Warning:1:in %s\\n' \"$(pwd)\"; exit 2");
+        tool(&bin, "lacheck", "exit 1");
+        let folder = document.parent().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            lint("a\nb\n", &document, "doc/main.tex", &environment),
+            Ok(vec![issue(0, BuildIssueSeverity::Warning, &format!("ChkTeX 1: in {}", folder.display()), "doc/main.tex", 2, Some(4))])
+        );
+    }
+
+    #[test]
+    fn lint_falls_back_to_lacheck_on_the_buffer_text() {
+        let (bin, document, environment) = fixture("lacheck");
+        // Reports the scratch copy's second line, proving it holds the unsaved buffer.
+        tool(&bin, "lacheck", "printf '\"%s\", line 2: %s\\n' \"$1\" \"$(sed -n 2p \"$1\")\"");
+        let issues = lint("saved\nunsaved edit\n", &document, "main.tex", &environment).unwrap();
+        assert_eq!(issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>(), ["lacheck: unsaved edit"]);
+    }
+
+    #[test]
+    fn missing_tools_and_failures_are_reported() {
+        let (bin, document, environment) = fixture("missing");
+        assert_eq!(lint("", &document, "main.tex", &environment), Err(WritingToolFailure::NotInstalled));
+        tool(&bin, "latexindent", "echo 'YAML broken' >&2; exit 255");
+        assert_eq!(
+            writing_tools::format("x", &document, &environment),
+            Err(WritingToolFailure::Failed { tool: "latexindent".into(), detail: "YAML broken".into() })
+        );
+    }
+
+    #[test]
+    fn format_prefers_tex_fmt_then_latexindent_with_scratch_log() {
+        let (bin, document, environment) = fixture("format");
+        // latexindent must keep its indent.log out of the project: -c names the scratch folder.
+        tool(&bin, "latexindent", "[ \"$1\" = -c ] && [ -d \"$2\" ] && tr a-z A-Z < \"$3\"");
+        assert_eq!(writing_tools::format("abc\n", &document, &environment), Ok("ABC\n".into()));
+        tool(&bin, "tex-fmt", "[ \"$1\" = --print ] && sed 's/^/fmt:/' \"$2\"");
+        assert_eq!(writing_tools::format("abc\n", &document, &environment), Ok("fmt:abc\n".into()));
+        let entries: Vec<_> = std::fs::read_dir(document.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, ["main.tex"]);
+    }
+}

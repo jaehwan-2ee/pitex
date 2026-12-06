@@ -3155,6 +3155,46 @@ impl AppState {
         self.refresh_after_document_change();
     }
 
+    /// Build → Check with ChkTeX — `lintActiveDocument()`.
+    pub fn lint_action(&mut self) {
+        if let (Some(editor), Some(tx)) = (&self.editor, self.tx.clone()) {
+            self.model.lint_active_document(editor.text(), tx);
+        }
+    }
+
+    /// Edit → Format Document — `formatActiveDocument()`.
+    pub fn format_document_action(&mut self) {
+        if let (Some(editor), Some(tx)) = (&self.editor, self.tx.clone()) {
+            if editor.view().is_editable() {
+                self.model.format_active_document(editor.text(), tx);
+            }
+        }
+    }
+
+    /// Applies a Format Document result as one undoable edit, the caret kept
+    /// on its line — only while `url`'s buffer still holds `source`.
+    fn apply_formatted(&mut self, url: &Path, source: &str, formatted: &str) {
+        let Some(editor) = self.editor.clone() else { return };
+        if !editor.view().is_editable()
+            || self.model.active_document_url.as_deref() != Some(url)
+            || formatted == source
+            || editor.text() != source
+        {
+            return;
+        }
+        let buffer = editor.buffer().clone();
+        let caret = buffer.iter_at_mark(&buffer.get_insert());
+        let offset = build_core::writing_tools::caret_offset(caret.line() as usize, caret.line_offset() as usize, formatted);
+        buffer.begin_user_action();
+        let (mut start, mut end) = buffer.bounds();
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut buffer.start_iter(), formatted);
+        buffer.end_user_action();
+        buffer.place_cursor(&buffer.iter_at_offset(offset as i32));
+        editor.view().scroll_mark_onscreen(&buffer.get_insert());
+        self.refresh_after_document_change();
+    }
+
     /// Edit → Send Selection to AI — `sendSelectionToAssistant()`: reveal the
     /// assistant and insert the fenced selection into the composer.
     pub fn send_selection_action(&mut self) {
@@ -5360,7 +5400,13 @@ impl AppState {
     // ── refresh: issues / log / build ──────────────────────────────────────
 
     pub fn refresh_issues(&mut self) {
-        let key = view_key(&(self.language, issue_filter_mode(), &self.model.build_issues, &self.model.static_issues));
+        let key = view_key(&(
+            self.language,
+            issue_filter_mode(),
+            &self.model.build_issues,
+            &self.model.static_issues,
+            &self.model.lint_issues,
+        ));
         if self.rendered_issues_key.replace(key) == key { return; }
         self.refresh_issue_marks();
         let issues = self.filtered_issues();
@@ -6932,6 +6978,22 @@ impl AppState {
                 }
                 self.refresh_git_panel();
             }
+            WorkspaceMessage::LintFinished { root, generation, result } => match self.model.finish_lint(root, generation, result) {
+                Ok(true) => {
+                    self.refresh_console_visibility();
+                    self.refresh_issues();
+                }
+                Ok(false) => {}
+                Err(failure) => self.toast(&writing_tool_message(self.language, &failure, "tools.lint_missing")),
+            },
+            WorkspaceMessage::FormatFinished { url, source, result } => match result {
+                Ok(formatted) => self.apply_formatted(&url, &source, &formatted),
+                Err(failure) => {
+                    if self.model.active_document_url.as_deref() == Some(url.as_path()) {
+                        self.toast(&writing_tool_message(self.language, &failure, "tools.format_missing"));
+                    }
+                }
+            },
             WorkspaceMessage::EmbeddedPreview { session, event } => {
                 if self.model.apply_embedded_event(session, event) {
                     self.refresh_pdf_ui();
@@ -6941,6 +7003,17 @@ impl AppState {
             }
         }
         self.drain_side_effects();
+    }
+}
+
+/// The toast for a failed lint or format run; `missing` names the
+/// not-installed message.
+fn writing_tool_message(language: &str, failure: &build_core::writing_tools::WritingToolFailure, missing: &str) -> String {
+    use build_core::writing_tools::WritingToolFailure;
+    match failure {
+        WritingToolFailure::NotInstalled => tr(language, missing),
+        WritingToolFailure::TimedOut { tool } => tr1(language, "tools.timed_out", tool),
+        WritingToolFailure::Failed { tool, detail } => trn(language, "tools.failed", &[tool, detail]),
     }
 }
 
@@ -10130,6 +10203,10 @@ fn build_chrome(
         Some("win.comment"),
     );
     edit_section.append(
+        Some(&tr(lang, "command.format_document")),
+        Some("win.formatdocument"),
+    );
+    edit_section.append(
         Some(&tr(lang, "command.send_selection_ai")),
         Some("win.sendsel"),
     );
@@ -10167,6 +10244,7 @@ fn build_chrome(
         Some(&tr(lang, "command.sync_forward")),
         Some("win.syncforward"),
     );
+    build_section.append(Some(&tr(lang, "command.check_chktex")), Some("win.lint"));
     build_section.append(Some(&tr(lang, "command.next_issue")), Some("win.nextissue"));
     build_section.append(Some(&tr(lang, "command.previous_issue")), Some("win.previousissue"));
     #[cfg(feature = "equation-preview")]
@@ -10298,7 +10376,7 @@ fn build_chrome(
 
     // ── keyboard shortcuts — the macOS `AppCommands` accelerator surface:
     // ⌘N new, ⌘O open, ⌘P quick open, ⌘⇧P pin, ⌘⇧O go to symbol, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
-    // ⌘/ comment, ⌘⇧A send-selection, ⌘B build, ⌘. cancel, ⌘⌃B custom,
+    // ⌘/ comment, ⌘⌥F format, ⌘⇧A send-selection, ⌘B build, ⌘. cancel, ⌘⌃B custom,
     // ⌘⇧J sync, ⌘T left sidebar, ⌘⌥P inspector, ⌘⇧Y bottom panel. (⌘ maps to
     // Ctrl; macOS Control+Command pairs map to Ctrl+Alt here.) ⌘L go to line
     // (Ctrl+G here), F12 definition and F2 rename label are EDITOR_SHORTCUTS.
@@ -10316,6 +10394,7 @@ fn build_chrome(
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.saveall", &["<Control><Alt>s"]);
     app.set_accels_for_action("win.comment", &["<Control>slash"]);
+    app.set_accels_for_action("win.formatdocument", &["<Shift><Alt>f"]);
     app.set_accels_for_action("win.sendsel", &["<Control><Shift>a"]);
     app.set_accels_for_action("win.build", &["<Control>b"]);
     app.set_accels_for_action("win.cancelbuild", &["<Control>period"]);
@@ -10371,6 +10450,18 @@ fn build_chrome(
         comment_action.connect_activate(move |_, _| state.borrow_mut().toggle_comment_action());
     }
     window.add_action(&comment_action);
+    let format_action = gio::SimpleAction::new("formatdocument", None);
+    {
+        let state = state.clone();
+        format_action.connect_activate(move |_, _| state.borrow_mut().format_document_action());
+    }
+    window.add_action(&format_action);
+    let lint_action = gio::SimpleAction::new("lint", None);
+    {
+        let state = state.clone();
+        lint_action.connect_activate(move |_, _| state.borrow_mut().lint_action());
+    }
+    window.add_action(&lint_action);
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();

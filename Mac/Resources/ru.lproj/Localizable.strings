@@ -266,6 +266,12 @@
 "command.save_as" = "Сохранить как…";
 "command.save_all" = "Сохранить все";
 "command.toggle_comment" = "Переключить комментарий строки";
+"command.format_document" = "Форматировать документ";
+"command.check_chktex" = "Проверить с ChkTeX";
+"tools.lint_missing" = "ChkTeX или lacheck не найдены — установите их через свой дистрибутив TeX.";
+"tools.format_missing" = "tex-fmt или latexindent не найдены — установите их через свой дистрибутив TeX.";
+"tools.failed" = "Ошибка %@: %@";
+"tools.timed_out" = "%@ не завершился за 20 секунд.";
 "command.send_selection_ai" = "Отправить выделение AI-ассистенту";
 "command.build_menu" = "Сборка";
 "command.clean" = "Очистить сгенерированные файлы";

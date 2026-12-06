@@ -20,6 +20,7 @@ use build_core::{
     BuildPipeline, BuildTarget, BuildToolStage, LoginShellCommandPlan, ShellAuthority,
     ShellAuthoritySource, StreamingBuildExecutor, WorkingDirectoryPolicy,
 };
+use build_core::writing_tools::WritingToolFailure;
 use build_feature::live::{
     LiveCompileScheduler, LiveCompletion, LiveRequest, LiveRunKind, LiveRunToken,
 };
@@ -513,6 +514,10 @@ pub enum WorkspaceMessage {
         root: String,
         files: Vec<git_core::GitCommitFile>,
     },
+    /// Check with ChkTeX finished for the project at `root`.
+    LintFinished { root: PathBuf, generation: u64, result: Result<Vec<BuildIssueRecord>, WritingToolFailure> },
+    /// Format Document finished for `url`, whose buffer held `source`.
+    FormatFinished { url: PathBuf, source: String, result: Result<String, WritingToolFailure> },
     /// Output of the embedded editing-preview helper for session
     /// `session` (stale sessions are ignored on apply).
     EmbeddedPreview {
@@ -763,6 +768,8 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
+            Self::LintFinished { result, .. } => write!(f, "LintFinished({result:?})"),
+            Self::FormatFinished { result, .. } => write!(f, "FormatFinished({result:?})"),
             Self::EmbeddedPreview { session, event } => write!(f, "EmbeddedPreview({session}, {event:?})"),
         }
     }
@@ -1806,6 +1813,9 @@ pub struct WorkspaceModel {
     /// Project index diagnostics, listed after `build_issues` (which every
     /// build replaces).
     pub static_issues: Vec<BuildIssueRecord>,
+    /// ChkTeX/lacheck results, listed last; the next lint run replaces them.
+    pub lint_issues: Vec<BuildIssueRecord>,
+    lint_generation: u64,
     pub build_state: WorkspaceBuildState,
     pub synctex_state: WorkspaceSyncTeXState,
     pub showing_settings: bool,
@@ -2038,6 +2048,8 @@ impl WorkspaceModel {
             build_log_text: String::new(),
             build_issues: Vec::new(),
             static_issues: Vec::new(),
+            lint_issues: Vec::new(),
+            lint_generation: 0,
             build_state: WorkspaceBuildState::Unavailable(
                 WorkspaceBuildError::NoActiveDocument.to_string(),
             ),
@@ -3139,6 +3151,8 @@ impl WorkspaceModel {
         self.outline_items.clear();
         self.label_items.clear();
         self.static_issues.clear();
+        self.lint_issues.clear();
+        self.lint_generation = self.lint_generation.wrapping_add(1);
         self.project_resolver = TeXProjectResolver::new();
         self.bibliography_items.clear();
         self.bibliography_disk.clear();
@@ -3742,9 +3756,59 @@ impl WorkspaceModel {
         self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root), label_details });
     }
 
-    /// The Issues pane list: build issues, then static diagnostics.
+    /// The Issues pane list: build issues, then static diagnostics, then lint.
     pub fn issues(&self) -> impl Iterator<Item = &BuildIssueRecord> {
-        self.build_issues.iter().chain(&self.static_issues)
+        self.build_issues.iter().chain(&self.static_issues).chain(&self.lint_issues)
+    }
+
+    /// Build → Check with ChkTeX — `lintActiveDocument()`: lints `text`, the
+    /// active buffer, off the main thread; `finish_lint` applies the result.
+    pub fn lint_active_document(&mut self, text: String, tx: Sender<WorkspaceMessage>) {
+        let (Some(url), Some(root)) = (self.active_document_url.clone(), self.project_url.clone()) else { return };
+        let Ok(relative) = Self::relative_path(&url, &root) else { return };
+        self.lint_generation = self.lint_generation.wrapping_add(1);
+        let generation = self.lint_generation;
+        std::thread::spawn(move || {
+            let environment = build_core::EnvironmentPolicy::Inherit {
+                overrides: build_core::augmented_environment(&HashMap::new()),
+            };
+            let result = build_core::writing_tools::lint(&text, &url, relative.raw_value(), &environment);
+            let _ = tx.send(WorkspaceMessage::LintFinished { root, generation, result });
+        });
+    }
+
+    /// Replaces the lint issues and reveals the Issues pane. A result for a
+    /// stale lint run or a project closed since is dropped (`Ok(false)`).
+    pub fn finish_lint(
+        &mut self,
+        root: PathBuf,
+        generation: u64,
+        result: Result<Vec<BuildIssueRecord>, WritingToolFailure>,
+    ) -> Result<bool, WritingToolFailure> {
+        if self.project_url.as_ref() != Some(&root) || self.lint_generation != generation {
+            return Ok(false);
+        }
+        self.lint_issues = result?;
+        self.console_section = ConsoleSection::Issues;
+        self.bottom_panel_visible = true;
+        Ok(true)
+    }
+
+    /// Edit → Format Document — `formatActiveDocument()`: formats `text`, the
+    /// active .tex/.sty/.cls buffer, off the main thread.
+    pub fn format_active_document(&self, text: String, tx: Sender<WorkspaceMessage>) {
+        let Some(url) = self.active_document_url.clone() else { return };
+        let Some(ext) = url.extension().and_then(|e| e.to_str()) else { return };
+        if !(ext.eq_ignore_ascii_case("tex") || ext.eq_ignore_ascii_case("sty") || ext.eq_ignore_ascii_case("cls")) {
+            return;
+        }
+        std::thread::spawn(move || {
+            let environment = build_core::EnvironmentPolicy::Inherit {
+                overrides: build_core::augmented_environment(&HashMap::new()),
+            };
+            let result = build_core::writing_tools::format(&text, &url, &environment);
+            let _ = tx.send(WorkspaceMessage::FormatFinished { url, source: text, result });
+        });
     }
 
     /// The file an issue opens: its path under the project root.

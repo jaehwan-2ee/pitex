@@ -247,6 +247,12 @@
 "command.save_as" = "다른 이름으로 저장…";
 "command.save_all" = "모두 저장";
 "command.toggle_comment" = "행 주석 토글";
+"command.format_document" = "문서 서식 지정";
+"command.check_chktex" = "ChkTeX로 검사";
+"tools.lint_missing" = "ChkTeX 또는 lacheck를 찾을 수 없습니다. TeX 배포판으로 설치하세요.";
+"tools.format_missing" = "tex-fmt 또는 latexindent를 찾을 수 없습니다. TeX 배포판으로 설치하세요.";
+"tools.failed" = "%@ 실패: %@";
+"tools.timed_out" = "%@이(가) 20초 안에 끝나지 않았습니다.";
 "command.send_selection_ai" = "선택 영역을 AI 어시스턴트로 보내기";
 "command.build_menu" = "빌드";
 "command.clean" = "생성된 파일 정리";

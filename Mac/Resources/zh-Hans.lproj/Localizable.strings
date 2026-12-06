@@ -266,6 +266,12 @@
 "command.save_as" = "另存为…";
 "command.save_all" = "全部保存";
 "command.toggle_comment" = "切换行注释";
+"command.format_document" = "格式化文档";
+"command.check_chktex" = "使用 ChkTeX 检查";
+"tools.lint_missing" = "未找到 ChkTeX 或 lacheck — 请通过 TeX 发行版安装。";
+"tools.format_missing" = "未找到 tex-fmt 或 latexindent — 请通过 TeX 发行版安装。";
+"tools.failed" = "%@ 失败：%@";
+"tools.timed_out" = "%@ 未在 20 秒内完成。";
 "command.send_selection_ai" = "发送所选内容给 AI 助手";
 "command.build_menu" = "构建";
 "command.clean" = "清理生成的文件";
