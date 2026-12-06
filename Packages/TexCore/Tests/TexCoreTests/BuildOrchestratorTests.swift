@@ -357,6 +357,33 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(arguments[2], [".pitex-live/manuscript/main/main"])
     }
 
+    /// GAP-12: Stop on first error reaches the engines as an argv word:
+    /// -halt-on-error for a direct engine, -latexoption for latexmk.
+    func testHaltOnErrorReachesDirectEnginesAndTheDefaultLatexmkPreset() async throws {
+        let fixture = try Fixture()
+        let executor = FakeExecutor(behaviors: [
+            .success(chunks: [], pdf: nil),
+            .success(chunks: [], pdf: Data("pdf".utf8)),
+        ])
+        let orchestrator = BuildOrchestrator(executor: executor)
+        let options = EngineOptions(haltOnError: true)
+        try await orchestrator.select(
+            target: fixture.target,
+            pipeline: .stages([.init(.xelatex, options: options), .init(.latexmkXeLaTeX, options: options)])
+        )
+
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "option-args"))
+
+        let arguments = await executor.directArguments()
+        XCTAssertEqual(arguments[0], [
+            "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-halt-on-error", "main.tex",
+        ])
+        XCTAssertEqual(arguments[1], [
+            "-pdfxe", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error",
+            "-latexoption=-halt-on-error", "main.tex",
+        ])
+    }
+
     func testUnsetBuildDirectoryKeepsExistingArguments() async throws {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [

@@ -50,9 +50,6 @@ final class FeatureStateTests: XCTestCase {
         XCTAssertThrowsError(try EditorPreferences(fontSize: 7)) { error in
             XCTAssertEqual(error as? SettingsValidationError, .editorFontSizeOutOfRange)
         }
-        XCTAssertThrowsError(try BuildPreferences(maximumPasses: 0)) { error in
-            XCTAssertEqual(error as? SettingsValidationError, .buildPassLimitOutOfRange)
-        }
         XCTAssertThrowsError(
             try BuildPreferences(shellExecution: .custom(command: "bad\0command"))
         ) { error in

@@ -14,23 +14,23 @@ final class SettingsValidationTests: XCTestCase {
         XCTAssertEqual(high, try EditorPreferences(fontSize: 72, tabWidth: 16, completesDelimiters: false))
     }
 
-    func testDecodingClampsPassesAndDisablesAnInvalidCustomShell() throws {
+    func testDecodingIgnoresStoredPassesAndDisablesAnInvalidCustomShell() throws {
         let empty = try decode(BuildPreferences.self, """
             {"engine":"xeLaTeX","maximumPasses":0,"stopsAfterFirstError":true,
              "shellExecution":{"custom":{"command":""}},"customShellAcknowledged":true}
             """)
-        XCTAssertEqual(empty, try BuildPreferences(engine: .xeLaTeX, maximumPasses: 1, stopsAfterFirstError: true))
+        XCTAssertEqual(empty, try BuildPreferences(engine: .xeLaTeX, stopsAfterFirstError: true))
         let nul = try decode(BuildPreferences.self, """
             {"engine":"pdfLaTeX","maximumPasses":50,"stopsAfterFirstError":false,
              "shellExecution":{"custom":{"command":"latex\\u0000mk"}},"customShellAcknowledged":false}
             """)
-        XCTAssertEqual(nul, try BuildPreferences(maximumPasses: 10))
+        XCTAssertEqual(nul, try BuildPreferences())
     }
 
     func testValidSettingsRoundTripUnchanged() throws {
         let settings = PersistedSettings(
             editor: try EditorPreferences(fontSize: 18, tabWidth: 2),
-            build: try BuildPreferences(maximumPasses: 5, shellExecution: .custom(command: "latexmk"),
+            build: try BuildPreferences(stopsAfterFirstError: true, shellExecution: .custom(command: "latexmk"),
                                         customShellAcknowledged: true)
         )
         let data = try JSONEncoder().encode(settings)
@@ -50,9 +50,6 @@ final class SettingsValidationTests: XCTestCase {
                        try BuildPreferences(engine: .luaLaTeX, stopsAfterFirstError: true,
                                             shellExecution: .custom(command: "latexmk")))
         XCTAssertTrue(try build.with(customShellAcknowledged: true).customShellAcknowledged)
-        XCTAssertThrowsError(try build.with(maximumPasses: 11)) { error in
-            XCTAssertEqual(error as? SettingsValidationError, .buildPassLimitOutOfRange)
-        }
     }
 
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {

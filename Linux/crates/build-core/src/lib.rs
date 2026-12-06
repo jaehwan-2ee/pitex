@@ -1873,9 +1873,20 @@ pub enum BuildToolStage {
     Makeindex,
 }
 
+/// The Settings → Compile switches that a preset build passes to its TeX run. Port of
+/// `EngineOptions` in `BuildOrchestrator.swift`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EngineOptions {
+    /// Stop on first error: `-halt-on-error` instead of running on in
+    /// nonstop mode.
+    pub halt_on_error: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BuildStagePlan {
     pub tool: BuildToolStage,
+    #[serde(default)]
+    pub options: EngineOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1885,8 +1896,8 @@ pub enum BuildPipeline {
 }
 
 impl BuildPipeline {
-    pub fn single_pass(tool: BuildToolStage) -> Self {
-        Self::Stages(vec![BuildStagePlan { tool }])
+    pub fn single_pass(tool: BuildToolStage, options: EngineOptions) -> Self {
+        Self::Stages(vec![BuildStagePlan { tool, options }])
     }
 }
 
@@ -2364,7 +2375,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                         });
                         // The callback itself may cancel; never launch after it.
                         self.ensure_not_cancelled(&id)?;
-                        let plan = command_plan_for(stage.tool, &target)?;
+                        let plan = command_plan_for(stage.tool, &stage.options, &target)?;
                         let request = BuildProcessRequest {
                             build_id: id.clone(),
                             stage_index: index,
@@ -2782,9 +2793,11 @@ fn failure_exit_code(error: &BuildOrchestratorError) -> Option<i32> {
 
 fn command_plan_for(
     tool: BuildToolStage,
+    options: &EngineOptions,
     target: &BuildTarget,
 ) -> Result<DirectCommandPlan, BuildOrchestratorError> {
     let source = target.source_path.clone();
+    let halt: Vec<String> = if options.halt_on_error { vec!["-halt-on-error".into()] } else { Vec::new() };
     let plan = match tool {
         BuildToolStage::Xelatex => DirectCommandPlan::new(
             "xelatex",
@@ -2794,6 +2807,7 @@ fn command_plan_for(
                     "-interaction=nonstopmode".into(),
                     "-file-line-error".into(),
                 ],
+                halt.clone(),
                 output_directory_arguments(target),
                 vec![source],
             ]
@@ -2811,6 +2825,7 @@ fn command_plan_for(
                     "-interaction=nonstopmode".into(),
                     "-file-line-error".into(),
                 ],
+                halt.clone(),
                 output_directory_arguments(target),
                 vec![source],
             ]
@@ -2828,6 +2843,7 @@ fn command_plan_for(
                     "--interaction=nonstopmode".into(),
                     "--file-line-error".into(),
                 ],
+                halt.clone(),
                 output_directory_arguments(target),
                 vec![source],
             ]
@@ -2848,6 +2864,9 @@ fn command_plan_for(
             // latexmk owns bibliography/index dependencies and reruns. -cd
             // keeps relative inputs and output files beside the main source,
             // even when the workspace contains a nested manuscript directory.
+            // latexmk passes -latexoption to every *latex run.
+            let latex_halt: Vec<String> =
+                if options.halt_on_error { vec!["-latexoption=-halt-on-error".into()] } else { Vec::new() };
             DirectCommandPlan::new(
                 "latexmk",
                 [
@@ -2858,6 +2877,7 @@ fn command_plan_for(
                         "-interaction=nonstopmode".into(),
                         "-file-line-error".into(),
                     ],
+                    latex_halt,
                     latexmk_outdir_arguments(target),
                     vec![source],
                 ]
