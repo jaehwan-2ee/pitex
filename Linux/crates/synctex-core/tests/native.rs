@@ -62,6 +62,34 @@ fn in_process_queries_match_the_cli_on_the_corpus() {
     }
 }
 
+/// The binding takes its source table from the parsed index instead of
+/// reading the `.synctex.gz` a second time; it must see the same inputs.
+#[test]
+fn input_lines_match_the_decompressed_input_records() {
+    let mut docs: Vec<PathBuf> = std::fs::read_dir(corpus())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.join("main.synctex.gz").is_file())
+        .collect();
+    docs.sort();
+    assert!(docs.len() >= 5, "corpus documents missing");
+    for doc in &docs {
+        let mut text = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::MultiGzDecoder::new(std::fs::File::open(doc.join("main.synctex.gz")).unwrap()),
+            &mut text,
+        )
+        .unwrap();
+        let mut recorded: Vec<&str> = text.lines().filter(|line| line.starts_with("Input:")).collect();
+        recorded.sort_unstable();
+        let index = SyncTeXIndex::open(&doc.join("main.pdf")).expect("fixture parses");
+        let lines = String::from_utf8(index.input_lines().unwrap()).unwrap();
+        let mut parsed: Vec<&str> = lines.lines().collect();
+        parsed.sort_unstable();
+        assert_eq!(parsed, recorded, "{}", doc.display());
+    }
+}
+
 #[test]
 fn missing_metadata_does_not_parse() {
     assert!(SyncTeXIndex::open(&corpus().join("missing/main.pdf")).is_none());
