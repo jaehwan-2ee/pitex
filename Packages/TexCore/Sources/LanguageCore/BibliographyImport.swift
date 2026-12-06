@@ -255,10 +255,15 @@ public enum BibliographyImport {
                 ? String(value.dropFirst().dropLast()) : value
             guard isFieldName(name), hasBalancedBraces(value),
                   !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return (name.lowercased(), value)
+            // A bare word is a macro to BibTeX, which drops the field when it
+            // is undefined (Crossref sends `month=July`).
+            let macroOrNumber = value.utf8.allSatisfy { (48...57).contains($0) } || monthMacros.contains(value.lowercased())
+            return (name.lowercased(), inner.count == value.count && !macroOrNumber ? "{\(value)}" : value)
         }
         return (type, fields)
     }
+
+    private static let monthMacros: Set<String> = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 
     /// `[A-Za-z][A-Za-z0-9_:-]*`.
     private static func isFieldName(_ name: String) -> Bool {

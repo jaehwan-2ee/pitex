@@ -113,11 +113,23 @@ final class BibliographyImportTests: XCTestCase {
           publisher = {ACM},
           author = {Akiba, Takuya and Sano, Shotaro and Yanase, Toshihiko and Ohta, Takeru and Koyama, Masanori},
           year = {2019},
-          month = July,
+          month = {July},
           pages = {2623–2631},
           collection = {KDD ’19}
         }
         """#)
+    }
+
+    func testImportedEntryBracesBareWordsBibTeXWouldReadAsUndefinedMacros() {
+        let id = ReferenceIdentifier.doi("10.1/x1234")
+        var entry = BibliographyImport.importedEntry(
+            response: "@article{k, title = {T}, year = 2019, month = July, volume = 12a, pages = jan-feb}", for: id, existingKeys: []
+        )
+        XCTAssertEqual(entry?.bibtex, "@article{2019t,\n  title = {T},\n  year = 2019,\n  month = {July},\n  volume = {12a},\n  pages = {jan-feb}\n}")
+        entry = BibliographyImport.importedEntry(
+            response: "@article{k, title = {T}, year = 2019, month = JUL}", for: id, existingKeys: []
+        )
+        XCTAssertEqual(entry?.bibtex, "@article{2019t,\n  title = {T},\n  year = 2019,\n  month = JUL\n}")
     }
 
     func testOpenLibraryRecordBecomesBookEntry() {

@@ -322,6 +322,8 @@ fn escape_ampersands(value: &str) -> String {
     out
 }
 
+const MONTH_MACROS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
 /// `(type, [(name, value)])` of the first `@type{key, name = value, …}` in
 /// `text`: names lowercased, values as written. Fields that are empty,
 /// whose name is not `[A-Za-z][A-Za-z0-9_:-]*` or whose value has
@@ -373,8 +375,12 @@ fn bibtex_fields(text: &str) -> Option<(String, Vec<(String, String)>)> {
                 .iter()
                 .find_map(|&(open, close)| value.strip_prefix(open)?.strip_suffix(close))
                 .unwrap_or(value);
+            // A bare word is a macro to BibTeX, which drops the field when it
+            // is undefined (Crossref sends `month=July`).
+            let macro_or_number = all_digits(value) || MONTH_MACROS.contains(&value.to_ascii_lowercase().as_str());
+            let written = if inner.len() == value.len() && !macro_or_number { format!("{{{value}}}") } else { value.to_string() };
             (valid_name(name) && balanced_braces(value) && !inner.trim().is_empty())
-                .then(|| (name.to_ascii_lowercase(), value.to_string()))
+                .then(|| (name.to_ascii_lowercase(), written))
         })
         .collect();
     Some((entry_type, fields))

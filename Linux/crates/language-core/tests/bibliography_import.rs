@@ -164,7 +164,7 @@ fn imported_entry_splits_a_one_line_crossref_response_and_decodes_entities() {
     assert_eq!(key, "akiba2019optuna");
     assert_eq!(
         bibtex,
-        "@inproceedings{akiba2019optuna,\n  series = {KDD ’19},\n  title = {Optuna: A Next-generation Hyperparameter Optimization Framework},\n  url = {http://dx.doi.org/10.1145/3292500.3330701},\n  doi = {10.1145/3292500.3330701},\n  booktitle = {Proceedings of the 25th ACM SIGKDD International Conference on Knowledge Discovery \\& Data Mining},\n  publisher = {ACM},\n  author = {Akiba, Takuya and Sano, Shotaro and Yanase, Toshihiko and Ohta, Takeru and Koyama, Masanori},\n  year = {2019},\n  month = July,\n  pages = {2623–2631},\n  collection = {KDD ’19}\n}"
+        "@inproceedings{akiba2019optuna,\n  series = {KDD ’19},\n  title = {Optuna: A Next-generation Hyperparameter Optimization Framework},\n  url = {http://dx.doi.org/10.1145/3292500.3330701},\n  doi = {10.1145/3292500.3330701},\n  booktitle = {Proceedings of the 25th ACM SIGKDD International Conference on Knowledge Discovery \\& Data Mining},\n  publisher = {ACM},\n  author = {Akiba, Takuya and Sano, Shotaro and Yanase, Toshihiko and Ohta, Takeru and Koyama, Masanori},\n  year = {2019},\n  month = {July},\n  pages = {2623–2631},\n  collection = {KDD ’19}\n}"
     );
 }
 
@@ -467,6 +467,17 @@ fn imported_entry_keeps_only_well_formed_fields_of_a_closed_entry() {
     for response in ["@misc{k, title = {T}", "@misc{k, title = {T},\n  note = {a}", "@mi$c{k, title = {T}}"] {
         assert_eq!(BibliographyImport::imported_entry(response, &id, &set(&[])), None, "{response:?}");
     }
+}
+
+#[test]
+fn imported_entry_braces_bare_words_bibtex_would_read_as_undefined_macros() {
+    let id = doi("10.1/x1234").unwrap();
+    let response = "@article{k, title = {T}, year = 2019, month = July, volume = 12a, pages = jan-feb}";
+    let (_, bibtex) = BibliographyImport::imported_entry(response, &id, &set(&[])).unwrap();
+    assert_eq!(bibtex, "@article{2019t,\n  title = {T},\n  year = 2019,\n  month = {July},\n  volume = {12a},\n  pages = {jan-feb}\n}");
+    let response = "@article{k, title = {T}, year = 2019, month = JUL}";
+    let (_, bibtex) = BibliographyImport::imported_entry(response, &id, &set(&[])).unwrap();
+    assert_eq!(bibtex, "@article{2019t,\n  title = {T},\n  year = 2019,\n  month = JUL\n}");
 }
 
 #[test]
