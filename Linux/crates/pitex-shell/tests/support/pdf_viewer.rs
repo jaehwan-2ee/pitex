@@ -275,28 +275,40 @@ fn view_controls_jump_zoom_fit_and_invert(state: &Rc<RefCell<AppState>>, window:
     assert!(!button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
 
     // Fit Page shows a whole page: no taller than the pane, no wider than
-    // Fit Width. A short window makes the two differ.
+    // Fit Width, and it follows the pane's height. The two fits differ in a
+    // pane shorter than the fitted page, so the pane is pinned to such a
+    // height: a shown window does not resize on request under every window
+    // manager, and how tall the fitted page is depends on the column's width.
     let pane = UI.with(|ui| ui.pdf_scroll.borrow().clone().unwrap());
     let scale = || f64::from_bits(state.borrow().pdf_layout_scale_bits.get());
-    let tall = pane.height();
-    window.set_default_size(1400, 600);
-    pump_until("the short window leaves the page taller than the pane", || {
-        pane.height() < tall && 600.0 * scale() > pane.height() as f64 + 20.0
-    });
+    let fits = || 600.0 * scale() <= pane.height() as f64 && 600.0 * scale() > pane.height() as f64 - 40.0;
+    let short = (600.0 * fitted * 0.6).max(170.0) as i32;
+    assert!(short + 40 < pane.height(), "the pane ({} px) has room to shrink to {short} px", pane.height());
     assert!(button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()));
     state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Page);
-    let fits = || 600.0 * scale() <= pane.height() as f64 && 600.0 * scale() > pane.height() as f64 - 40.0;
-    pump_until("the whole page fits the pane", fits);
+    settle();
+    assert!(scale() <= fitted && 600.0 * scale() <= pane.height() as f64);
     assert!(!button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()));
     assert!(button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
+    pane.set_valign(gtk4::Align::Start);
+    pane.set_size_request(-1, short);
+    pump_until("Fit Page follows a shorter pane", || pane.height() == short && fits() && scale() < fitted);
     snap(window, "pdf-fit-page");
-    window.set_default_size(1400, 900);
-    pump_until("Fit Page follows the pane's height", || pane.height() == tall && (scale() == fitted || fits()));
+    // The window may settle on another size than before when the pin goes.
+    let pinned = scale();
+    pane.set_size_request(-1, -1);
+    pane.set_valign(gtk4::Align::Fill);
+    pump_until("Fit Page follows a taller pane", || {
+        pane.height() > short + 40 && scale() > pinned && 600.0 * scale() <= pane.height() as f64
+    });
+    assert!(!button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()), "still Fit Page");
     state.borrow_mut().pdf_zoom(1.15);
     settle();
     assert!(button_sensitive(|ui| ui.pdf_fit_page_button.borrow().clone()), "a zoom leaves Fit Page");
     state.borrow_mut().pdf_zoom_to_fit(crate::pdf::PdfFit::Width);
-    pump_until("Fit Width again", || scale() == fitted);
+    pump_until("Fit Width again", || {
+        !button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()) && scale() > pinned
+    });
 
     // Dark PDF re-renders the pages with inverted luma: white paper turns black.
     pump_until("page 1 rendered", || shown(state, 0));
