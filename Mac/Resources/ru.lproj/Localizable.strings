@@ -455,6 +455,9 @@
 "settings.editor.spellcheck_language" = "Язык проверки орфографии";
 "settings.editor.spellcheck_automatic" = "Автоматически";
 "settings.editor.spellcheck_unavailable" = "Недоступно: словарь Enchant для этого языка не найден";
+"spell.learn" = "Запомнить написание";
+"spell.ignore" = "Игнорировать написание";
+"spell.no_guesses" = "Нет вариантов";
 "settings.editor.minimap" = "Миникарта";
 "settings.editor.session" = "Сеанс";
 "settings.editor.restore" = "Открывать последний проект при запуске";

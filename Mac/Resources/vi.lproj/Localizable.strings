@@ -455,6 +455,9 @@
 "settings.editor.spellcheck_language" = "Ngôn ngữ kiểm tra chính tả";
 "settings.editor.spellcheck_automatic" = "Tự động";
 "settings.editor.spellcheck_unavailable" = "Không khả dụng: không tìm thấy từ điển Enchant cho ngôn ngữ này";
+"spell.learn" = "Học chính tả";
+"spell.ignore" = "Bỏ qua chính tả";
+"spell.no_guesses" = "Không tìm thấy gợi ý";
 "settings.editor.minimap" = "Minimap";
 "settings.editor.session" = "Phiên";
 "settings.editor.restore" = "Mở lại dự án gần nhất khi khởi động";

@@ -36,6 +36,12 @@ impl Highlight {
         None
     }
 
+    /// The next `update` repaints everything, so a word the dictionary
+    /// just accepted loses its underlines.
+    pub fn forget_spelling(&mut self) {
+        self.spell = None;
+    }
+
     pub fn painter(&self) -> Rc<dyn SpanPainter> {
         Rc::new(Highlighter { index: Some(self.index.clone()), spell: self.spell.clone() })
     }

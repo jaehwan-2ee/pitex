@@ -455,6 +455,9 @@
 "settings.editor.spellcheck_language" = "Spelling language";
 "settings.editor.spellcheck_automatic" = "Automatic";
 "settings.editor.spellcheck_unavailable" = "Unavailable: no Enchant dictionary found for this language";
+"spell.learn" = "Learn Spelling";
+"spell.ignore" = "Ignore Spelling";
+"spell.no_guesses" = "No Guesses Found";
 "settings.editor.minimap" = "Minimap";
 "settings.editor.session" = "Session";
 "settings.editor.restore" = "Reopen the last project at launch";
