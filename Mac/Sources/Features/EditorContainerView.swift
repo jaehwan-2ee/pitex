@@ -30,6 +30,9 @@ struct EditorContainerView: NSViewRepresentable {
     /// The Settings spelling language ("" = automatic); a document's
     /// `% !TEX spellcheck` header line overrides it while it is shown.
     var spellCheckLanguage = ""
+    /// Hands a spelling language to the app-wide checker. A closure, so this
+    /// view compiles without the settings store.
+    var applySpellCheckLanguage: @MainActor (String) -> Void = { _ in }
     /// The workspace's ghost-text completion session — its overlay mounts
     /// here and its accept/dismiss keys are intercepted by the Coordinator.
     var completion: GhostCompletionCoordinator?
@@ -240,9 +243,7 @@ struct EditorContainerView: NSViewRepresentable {
         }
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
         adapter.setSpellChecking(spellCheckEnabled)
-        SettingsStore.applySpellCheckLanguage(
-            TeXMagicComments.parseHeader(adapter.textView.string).spellcheck ?? spellCheckLanguage
-        )
+        applySpellCheckLanguage(TeXMagicComments.parseHeader(adapter.textView.string).spellcheck ?? spellCheckLanguage)
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible
