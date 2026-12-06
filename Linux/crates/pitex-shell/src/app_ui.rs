@@ -13313,6 +13313,23 @@ mod reference_hover_tests {
         let svg = gtk4::gdk_pixbuf::Pixbuf::formats().iter().any(|format| format.name().is_some_and(|name| name == "svg"));
         assert_eq!(rest("figs/vector", "an svg"), ("figs/vector.svg".to_string(), svg.then_some((100, 50))));
 
+        // A preview hidden in the dispatch that showed it, before its first
+        // layout, leaves the next one whole: it shows and stays.
+        assert_eq!(rest("knuth", "the citation, laid out"), citation);
+        // Several frames, so its layout ran.
+        wait(100);
+        hover.pointer_moved(Some(at("sec:intro} and")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while hover.shown().is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out: the label before its first layout");
+            glib::MainContext::default().iteration(false);
+        }
+        hover.pointer_moved(None);
+        assert_eq!(rest("knuth", "the citation after a preview hidden before its first layout"), citation);
+        wait(300);
+        assert_eq!(hover.shown(), Some(citation.clone()), "a preview after one hidden before its first layout stays");
+        hover.pointer_moved(None);
+
         // Never together with the equation preview (a stand-in here): its
         // showing hides this one, which waits while it is up, even when a
         // thumbnail finishes loading after it showed.

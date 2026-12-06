@@ -271,6 +271,16 @@ impl ReferenceHover {
         self.message.set_visible(thumbnail.is_none());
         self.shown.set(Some((from, range.1)));
         self.popover.set_pointing_to(Some(&rect));
+        // GDK's X11 popup resizes against the size of its last layout. A
+        // preview hidden before its first layout never records its size,
+        // so the next preview of the earlier size is taken for unchanged
+        // and keeps the hidden one's window, and GTK closes a popover laid
+        // out below its minimum. A new surface has no size to keep.
+        // shortcut: a new surface and renderer per preview, drop it when
+        // gdk_x11_surface_layout_popup compares against the configured size.
+        if !self.popover.get_visible() {
+            WidgetExt::unrealize(&self.popover);
+        }
         self.popover.popup();
     }
 }
