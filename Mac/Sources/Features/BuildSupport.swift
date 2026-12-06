@@ -1019,7 +1019,20 @@ extension WorkspaceModel {
         }
 
         let buildPreferences = settings.settings.build
-        let engineOptions = EngineOptions(haltOnError: buildPreferences.stopsAfterFirstError)
+        // The main document's magic comments pick the engine and switches
+        // for presets and the engine setting; a custom command is the user's.
+        let magic = TeXMagicComments.parseHeader(snapshot.text)
+        // Shell escape runs whatever the document asks, so a cloned
+        // project gets it only once the user approved shell commands.
+        let shellEscape = magic.shellEscape && buildPreferences.customShellAcknowledged
+        let shellEscapeNotice = magic.shellEscape && !shellEscape
+            ? String(localized: "build.shell_escape_needs_approval") + "\n" : ""
+        if !shellEscapeNotice.isEmpty { buildLogText = shellEscapeNotice }
+        let engineOptions = EngineOptions(
+            haltOnError: buildPreferences.stopsAfterFirstError,
+            shellEscape: shellEscape,
+            bibProgram: magic.bibProgram
+        )
         let pipeline: BuildPipeline
         // The console's build-command field (or, when it is blank, the
         // Settings fallback command) drives the build: known presets map onto
@@ -1028,7 +1041,7 @@ extension WorkspaceModel {
         let commandText = buildPreferences.buildCommand(field: buildCommandText)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if let stage = Self.engineStage(forCommandPreset: commandText) {
-            pipeline = .singlePass(stage, options: engineOptions)
+            pipeline = .singlePass(magic.engine ?? stage, options: engineOptions)
         } else if !commandText.isEmpty {
             guard buildPreferences.customShellAcknowledged else {
                 if runStillCurrent(token, context: context, root: root) {
@@ -1100,7 +1113,7 @@ extension WorkspaceModel {
             case .xeLaTeX: .latexmkXeLaTeX
             case .luaLaTeX: .latexmkLuaLaTeX
             }
-            pipeline = .singlePass(stage, options: engineOptions)
+            pipeline = .singlePass(magic.engine ?? stage, options: engineOptions)
         }
 
         do {
@@ -1232,7 +1245,7 @@ extension WorkspaceModel {
                 // the command (exit 127, whose message points at the log):
                 // open the log instead of leaving the build silent.
                 let commandMissing = (error as? BuildOrchestratorError)?.isCommandNotFound == true
-                if !live, buildLogText.isEmpty || commandMissing {
+                if !live, buildLogText == shellEscapeNotice || commandMissing {
                     consoleSection = .log
                     bottomPanelVisible = true
                 }

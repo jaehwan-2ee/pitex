@@ -1917,6 +1917,84 @@ pub struct EngineOptions {
     /// Stop on first error: `-halt-on-error` instead of running on in
     /// nonstop mode.
     pub halt_on_error: bool,
+    /// `% !TEX options = --shell-escape`, once the user approved shell
+    /// commands: `-shell-escape` for minted, svg and externalized TikZ.
+    #[serde(default)]
+    pub shell_escape: bool,
+    /// `% !BIB program`: the BibTeX latexmk runs (`bibtex8`, `upbibtex`…).
+    /// `command_plan_for` passes only `TeXMagicComments::BIB_PROGRAMS`.
+    #[serde(default)]
+    pub bib_program: Option<String>,
+}
+
+/// TeXShop-style magic comments on their own line of the main document:
+/// `% !TEX program = xelatex` (also `TS-program`), `% !BIB program =
+/// upbibtex`, `% !TEX spellcheck = en_GB` and `% !TEX options =
+/// --shell-escape`. Keys ignore case. Values outside the known sets are
+/// dropped, so a cloned repository cannot name an arbitrary program. Port of
+/// `TeXMagicComments` in `BuildOrchestrator.swift`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeXMagicComments {
+    /// The engine latexmk runs for presets and the engine setting.
+    pub engine: Option<BuildToolStage>,
+    pub bib_program: Option<String>,
+    /// A spelling dictionary tag such as `en_GB`.
+    pub spellcheck: Option<String>,
+    pub shell_escape: bool,
+}
+
+impl TeXMagicComments {
+    pub const BIB_PROGRAMS: [&'static str; 6] = ["bibtex", "bibtex8", "bibtexu", "pbibtex", "upbibtex", "biber"];
+
+    /// Magic comments in the first 20 lines, where the editor looks for
+    /// `% !TEX spellcheck` on every highlight pass without reading a whole book.
+    pub fn parse_header(text: &str) -> Self {
+        let end = text.match_indices('\n').nth(19).map_or(text.len(), |(i, _)| i);
+        Self::parse(&text[..end])
+    }
+
+    /// The first value of each key wins, like `% !TEX root`.
+    pub fn parse(text: &str) -> Self {
+        let mut result = Self::default();
+        let mut seen = HashSet::new();
+        for line in text.lines() {
+            let Some(rest) = line.trim_start_matches([' ', '\t']).strip_prefix('%') else { continue };
+            let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix('!') else { continue };
+            let Some((key, value)) = rest.split_once('=') else { continue };
+            let key = key.split([' ', '\t']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
+            let value = value.trim_matches([' ', '\t', '\r']);
+            let name = if key == "tex ts-program" { "tex program" } else { key.as_str() };
+            if !["tex program", "bib program", "tex spellcheck", "tex options"].contains(&name) || !seen.insert(name.to_string()) {
+                continue;
+            }
+            match name {
+                "tex program" => {
+                    result.engine = match value.to_lowercase().as_str() {
+                        "pdflatex" | "latexmk" => Some(BuildToolStage::Latexmk),
+                        "xelatex" => Some(BuildToolStage::LatexmkXeLaTeX),
+                        "lualatex" => Some(BuildToolStage::LatexmkLuaLaTeX),
+                        _ => None,
+                    }
+                }
+                "bib program" => {
+                    let program = value.to_lowercase();
+                    if Self::BIB_PROGRAMS.contains(&program.as_str()) {
+                        result.bib_program = Some(program);
+                    }
+                }
+                "tex spellcheck" => {
+                    if !value.is_empty()
+                        && value.chars().count() <= 32
+                        && value.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    {
+                        result.spellcheck = Some(value.to_string());
+                    }
+                }
+                _ => result.shell_escape = value.split_whitespace().any(|w| w == "-shell-escape" || w == "--shell-escape"),
+            }
+        }
+        result
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2861,7 +2939,13 @@ fn command_plan_for(
     target: &BuildTarget,
 ) -> Result<DirectCommandPlan, BuildOrchestratorError> {
     let source = target.source_path.clone();
-    let halt: Vec<String> = if options.halt_on_error { vec!["-halt-on-error".into()] } else { Vec::new() };
+    let mut engine_flags: Vec<String> = Vec::new();
+    if options.halt_on_error {
+        engine_flags.push("-halt-on-error".into());
+    }
+    if options.shell_escape {
+        engine_flags.push("-shell-escape".into());
+    }
     let plan = match tool {
         BuildToolStage::Xelatex => DirectCommandPlan::new(
             "xelatex",
@@ -2871,7 +2955,7 @@ fn command_plan_for(
                     "-interaction=nonstopmode".into(),
                     "-file-line-error".into(),
                 ],
-                halt.clone(),
+                engine_flags.clone(),
                 output_directory_arguments(target),
                 vec![source],
             ]
@@ -2889,7 +2973,7 @@ fn command_plan_for(
                     "-interaction=nonstopmode".into(),
                     "-file-line-error".into(),
                 ],
-                halt.clone(),
+                engine_flags.clone(),
                 output_directory_arguments(target),
                 vec![source],
             ]
@@ -2907,7 +2991,7 @@ fn command_plan_for(
                     "--interaction=nonstopmode".into(),
                     "--file-line-error".into(),
                 ],
-                halt.clone(),
+                engine_flags.clone(),
                 output_directory_arguments(target),
                 vec![source],
             ]
@@ -2928,9 +3012,17 @@ fn command_plan_for(
             // latexmk owns bibliography/index dependencies and reruns. -cd
             // keeps relative inputs and output files beside the main source,
             // even when the workspace contains a nested manuscript directory.
-            // latexmk passes -latexoption to every *latex run.
-            let latex_halt: Vec<String> =
-                if options.halt_on_error { vec!["-latexoption=-halt-on-error".into()] } else { Vec::new() };
+            // latexmk passes -latexoption to every *latex run and reads
+            // $bibtex from -e; all stay argv words, never shell text. latexmk
+            // already picks biber from the document's .bcf.
+            let mut latex_flags: Vec<String> = engine_flags.iter().map(|f| format!("-latexoption={f}")).collect();
+            if let Some(program) = options
+                .bib_program
+                .as_deref()
+                .filter(|p| *p != "biber" && TeXMagicComments::BIB_PROGRAMS.contains(p))
+            {
+                latex_flags.extend(["-e".to_string(), format!("$bibtex=q/{program} %O %S/")]);
+            }
             DirectCommandPlan::new(
                 "latexmk",
                 [
@@ -2941,7 +3033,7 @@ fn command_plan_for(
                         "-interaction=nonstopmode".into(),
                         "-file-line-error".into(),
                     ],
-                    latex_halt,
+                    latex_flags,
                     latexmk_outdir_arguments(target),
                     vec![source],
                 ]

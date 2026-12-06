@@ -27,6 +27,7 @@
 "build.log" = "ビルドログ";
 "build.log_empty" = "ビルド出力はまだありません。";
 "build.log_filter" = "ログを絞り込む";
+"build.shell_escape_needs_approval" = "この文書は --shell-escape を要求しています (% !TEX options)。設定 → TeX コンパイルでカスタムコマンドの実行を承認するまで、このオプションなしでビルドします。";
 "build.target" = "ビルド対象";
 
 "preview.title" = "PDFプレビュー";

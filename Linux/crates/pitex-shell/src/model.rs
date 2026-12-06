@@ -6404,11 +6404,27 @@ impl WorkspaceModel {
         };
 
         let build_prefs = &store.settings.build;
-        let engine_options = build_core::EngineOptions { halt_on_error: build_prefs.stops_after_first_error };
+        // The main document's magic comments pick the engine and switches
+        // for presets and the engine setting; a custom command is the user's.
+        let magic = self
+            .live_text(&source_url)
+            .or_else(|| read_text_capped(&source_url))
+            .map(|text| build_core::TeXMagicComments::parse_header(&text))
+            .unwrap_or_default();
+        // Shell escape runs whatever the document asks, so a cloned project
+        // gets it only once the user approved shell commands.
+        let shell_escape = magic.shell_escape && build_prefs.custom_shell_acknowledged;
+        let shell_escape_notice = (magic.shell_escape && !shell_escape)
+            .then(|| crate::l10n::tr(language, "build.shell_escape_needs_approval"));
+        let engine_options = build_core::EngineOptions {
+            halt_on_error: build_prefs.stops_after_first_error,
+            shell_escape,
+            bib_program: magic.bib_program.clone(),
+        };
         // A blank build-command field falls back to the Settings fallback command.
         let command_text = build_prefs.build_command(&self.build_command_text).trim().to_string();
         let pipeline = if let Some(stage) = Self::engine_stage_for_preset(&command_text) {
-            BuildPipeline::single_pass(stage, engine_options.clone())
+            BuildPipeline::single_pass(magic.engine.unwrap_or(stage), engine_options.clone())
         } else if !command_text.is_empty() {
             if !build_prefs.custom_shell_acknowledged {
                 bail!(self.build_state = WorkspaceBuildState::Failed(
@@ -6480,7 +6496,7 @@ impl WorkspaceModel {
                 TeXEnginePreference::XeLaTeX => BuildToolStage::LatexmkXeLaTeX,
                 TeXEnginePreference::LuaLaTeX => BuildToolStage::LatexmkLuaLaTeX,
             };
-            BuildPipeline::single_pass(stage, engine_options.clone())
+            BuildPipeline::single_pass(magic.engine.unwrap_or(stage), engine_options.clone())
         };
 
         if let Err(e) = self.build_orchestrator.select(target, pipeline) {
@@ -6500,6 +6516,10 @@ impl WorkspaceModel {
         self.invalidate_synctex_for_build();
         self.build_state = WorkspaceBuildState::Building;
         self.build_log_text.clear();
+        if let Some(notice) = shell_escape_notice {
+            self.build_log_text.push_str(&notice);
+            self.build_log_text.push('\n');
+        }
         self.build_issues.clear();
 
         let orchestrator = self.build_orchestrator.clone();

@@ -27,6 +27,7 @@
 "build.log" = "Nhật ký biên dịch";
 "build.log_empty" = "Chưa có kết quả biên dịch.";
 "build.log_filter" = "Lọc nhật ký";
+"build.shell_escape_needs_approval" = "Tài liệu này yêu cầu --shell-escape (% !TEX options). Pitex biên dịch không có tùy chọn này cho đến khi bạn cho phép chạy lệnh tùy chỉnh trong Cài đặt → Biên dịch TeX.";
 "build.target" = "Mục tiêu biên dịch";
 
 "preview.title" = "Xem trước PDF";

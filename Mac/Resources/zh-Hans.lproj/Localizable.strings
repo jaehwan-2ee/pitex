@@ -27,6 +27,7 @@
 "build.log" = "构建日志";
 "build.log_empty" = "暂无构建输出。";
 "build.log_filter" = "筛选日志";
+"build.shell_escape_needs_approval" = "此文档要求 --shell-escape（% !TEX options）。在“设置 → TeX 编译”中批准运行自定义命令之前，将不使用该选项进行构建。";
 "build.target" = "构建目标";
 
 "preview.title" = "PDF 预览";
