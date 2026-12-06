@@ -190,6 +190,9 @@ jobs:
       - name: Find bar overlay checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 Tools/check-find-bar.py build/Build/Products/Release
+      - name: PDF page jump, zoom, outline and find checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 Tools/check-pdf-viewer.py build/Build/Products/Release
       - name: Settings menu checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 Tools/check-settings-menu.py build/Build/Products/Release
