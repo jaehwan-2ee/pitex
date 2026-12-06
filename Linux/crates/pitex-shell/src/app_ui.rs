@@ -9907,6 +9907,8 @@ const PROJECT_SEARCH_ROW_CAP: usize = 2000;
 struct ProjectSearchWidgets {
     query: gtk4::SearchEntry,
     replace: gtk4::Entry,
+    include: gtk4::Entry,
+    exclude: gtk4::Entry,
     toggles: [gtk4::ToggleButton; 3],
     status: gtk4::Label,
     confirm: gtk4::Box,
@@ -9940,6 +9942,19 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     let replace = gtk4::Entry::new();
     replace.set_placeholder_text(Some(&tr(lang, "editor.replace")));
     a11y(&replace, "pitex.sidebar.search.replace", "editor.replace");
+    let files = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let file_field = |key: &str, id: &str| {
+        let entry = gtk4::Entry::new();
+        entry.set_placeholder_text(Some(&tr(lang, key)));
+        entry.set_tooltip_text(Some(&tr(lang, "search.project.files_hint")));
+        entry.set_hexpand(true);
+        a11y(&entry, id, key);
+        entry.connect_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
+        files.append(&entry);
+        entry
+    };
+    let include = file_field("search.project.include", "pitex.sidebar.search.include");
+    let exclude = file_field("search.project.exclude", "pitex.sidebar.search.exclude");
     let options = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     let toggles = search_option_toggles(
         lang,
@@ -9990,10 +10005,10 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     query.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
     // The previewed replacement must be the one applied.
     replace.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
-    for widget in [query.upcast_ref::<gtk4::Widget>(), replace.upcast_ref(), options.upcast_ref(), status.upcast_ref(), confirm.upcast_ref(), scroll.upcast_ref()] {
+    for widget in [query.upcast_ref::<gtk4::Widget>(), replace.upcast_ref(), files.upcast_ref(), options.upcast_ref(), status.upcast_ref(), confirm.upcast_ref(), scroll.upcast_ref()] {
         page.append(widget);
     }
-    ui.project_search.replace(Some(ProjectSearchWidgets { query, replace, toggles, status, confirm, results }));
+    ui.project_search.replace(Some(ProjectSearchWidgets { query, replace, include, exclude, toggles, status, confirm, results }));
     page
 }
 
@@ -10032,6 +10047,8 @@ impl AppState {
             case_sensitive: widgets.toggles[0].is_active(),
             whole_word: widgets.toggles[1].is_active(),
             regex: widgets.toggles[2].is_active(),
+            include: widgets.include.text().to_string(),
+            exclude: widgets.exclude.text().to_string(),
         };
         let search = &mut self.project_search;
         search.generation += 1;
@@ -10048,7 +10065,7 @@ impl AppState {
         widgets.confirm.set_visible(false);
         widgets.status.set_text(&tr(self.language, "search.project.searching"));
         widgets.status.set_visible(true);
-        let inputs = self.model.project_search_inputs();
+        let inputs = self.model.project_search_inputs(&options);
         std::thread::spawn(move || {
             let result = WorkspaceModel::search_project_files(inputs, &options);
             glib::idle_add_once(move || {

@@ -10,6 +10,10 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
     pub regex: bool,
+    /// "Files to include" / "Files to exclude": comma-separated globs over
+    /// the project-relative path, read through [`PathFilter`].
+    pub include: String,
+    pub exclude: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,4 +297,69 @@ pub fn changed_span(old: &str, new: &str) -> (Range<usize>, String) {
         start..start + utf16_len_fast(&old[prefix..old.len() - suffix]),
         new[prefix..new.len() - suffix].to_string(),
     )
+}
+
+/// Project search's file fields, compiled once per search. Each field is a
+/// comma-separated list of globs over the project-relative path, compared
+/// case-insensitively: `*` and `?` stay inside one folder and `**` crosses
+/// folders. A pattern matches a file when it matches the file's path or one
+/// of its folders, and a pattern without `/` also matches any single name,
+/// so `*.bib` and `old` apply at every depth. An empty include keeps every
+/// file. Ported to `ProjectSearch.PathFilter` on macOS.
+#[derive(Debug, Clone, Default)]
+pub struct PathFilter {
+    include: Vec<Vec<char>>,
+    exclude: Vec<Vec<char>>,
+}
+
+impl PathFilter {
+    pub fn new(options: &SearchOptions) -> Self {
+        Self { include: glob_patterns(&options.include), exclude: glob_patterns(&options.exclude) }
+    }
+
+    pub fn matches(&self, relative: &str) -> bool {
+        let path: Vec<char> = relative.to_lowercase().chars().collect();
+        (self.include.is_empty() || self.include.iter().any(|p| path_matches(p, &path)))
+            && !self.exclude.iter().any(|p| path_matches(p, &path))
+    }
+}
+
+fn glob_patterns(field: &str) -> Vec<Vec<char>> {
+    field
+        .split(',')
+        .map(|p| p.trim().trim_start_matches("./").trim_matches('/'))
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_lowercase().chars().collect())
+        .collect()
+}
+
+fn path_matches(pattern: &[char], path: &[char]) -> bool {
+    let any_name = !pattern.contains(&'/');
+    let mut name_start = 0;
+    for end in (0..=path.len()).filter(|&i| i == path.len() || path[i] == '/') {
+        if glob(pattern, &path[..end]) || (any_name && glob(pattern, &path[name_start..end])) {
+            return true;
+        }
+        name_start = end + 1;
+    }
+    false
+}
+
+fn glob(p: &[char], s: &[char]) -> bool {
+    match p.first() {
+        None => s.is_empty(),
+        Some('*') if p.get(1) == Some(&'*') => {
+            // `**/` may also match no folder at all.
+            let (rest, folder) = match p[2..].split_first() {
+                Some(('/', rest)) => (rest, true),
+                _ => (&p[2..], false),
+            };
+            (0..=s.len()).any(|i| (!folder || i == 0 || s[i - 1] == '/') && glob(rest, &s[i..]))
+        }
+        Some('*') => (0..=s.len())
+            .take_while(|&i| i == 0 || s[i - 1] != '/')
+            .any(|i| glob(&p[1..], &s[i..])),
+        Some('?') => s.first().is_some_and(|&c| c != '/') && glob(&p[1..], &s[1..]),
+        Some(c) => s.first() == Some(c) && glob(&p[1..], &s[1..]),
+    }
 }

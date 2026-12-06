@@ -191,6 +191,9 @@
 "sidebar.no_todos_detail" = "Añade comentarios % TODO: para verlos aquí.";
 "sidebar.search" = "Buscar";
 "search.project.placeholder" = "Buscar en el proyecto";
+"search.project.include" = "Archivos para incluir";
+"search.project.exclude" = "Archivos para excluir";
+"search.project.files_hint" = "Patrones glob separados por comas, p. ej. chapters/**, *.tex";
 "search.case_sensitive" = "Coincidir mayúsculas";
 "search.whole_word" = "Palabra completa";
 "search.regex" = "Expresión regular";

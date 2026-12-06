@@ -172,6 +172,9 @@
 "sidebar.no_todos_detail" = "Thêm chú thích % TODO: để xem tại đây.";
 "sidebar.search" = "Tìm kiếm";
 "search.project.placeholder" = "Tìm trong dự án";
+"search.project.include" = "Tệp cần bao gồm";
+"search.project.exclude" = "Tệp cần loại trừ";
+"search.project.files_hint" = "Mẫu glob cách nhau bằng dấu phẩy, ví dụ chapters/**, *.tex";
 "search.case_sensitive" = "Phân biệt hoa thường";
 "search.whole_word" = "Nguyên từ";
 "search.regex" = "Biểu thức chính quy";

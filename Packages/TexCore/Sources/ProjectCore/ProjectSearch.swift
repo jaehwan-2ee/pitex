@@ -14,12 +14,21 @@ public struct SearchOptions: Hashable, Sendable {
     public var caseSensitive: Bool
     public var wholeWord: Bool
     public var regex: Bool
+    /// "Files to include" / "Files to exclude": comma-separated globs over
+    /// the project-relative path, read through `ProjectSearch.PathFilter`.
+    public var include: String
+    public var exclude: String
 
-    public init(query: String, caseSensitive: Bool = false, wholeWord: Bool = false, regex: Bool = false) {
+    public init(
+        query: String, caseSensitive: Bool = false, wholeWord: Bool = false, regex: Bool = false,
+        include: String = "", exclude: String = ""
+    ) {
         self.query = query
         self.caseSensitive = caseSensitive
         self.wholeWord = wholeWord
         self.regex = regex
+        self.include = include
+        self.exclude = exclude
     }
 }
 
@@ -39,6 +48,79 @@ public enum ProjectSearchError: Error, Equatable, Sendable {
 }
 
 public enum ProjectSearch {
+    /// Project search's file fields, compiled once per search. Each field is
+    /// a comma-separated list of globs over the project-relative path,
+    /// compared case-insensitively: `*` and `?` stay inside one folder and
+    /// `**` crosses folders. A pattern matches a file when it matches the
+    /// file's path or one of its folders, and a pattern without `/` also
+    /// matches any single name, so `*.bib` and `old` apply at every depth.
+    /// An empty include keeps every file. Ported to `PathFilter` in
+    /// `Linux/crates/project-core/src/search.rs`.
+    public struct PathFilter: Sendable {
+        private let include: [[Character]]
+        private let exclude: [[Character]]
+
+        public init(_ options: SearchOptions) {
+            include = Self.patterns(options.include)
+            exclude = Self.patterns(options.exclude)
+        }
+
+        public func matches(_ relative: String) -> Bool {
+            let path = Array(relative.lowercased())
+            return (include.isEmpty || include.contains { Self.pathMatches($0, path) })
+                && !exclude.contains { Self.pathMatches($0, path) }
+        }
+
+        private static func patterns(_ field: String) -> [[Character]] {
+            field.split(separator: ",").compactMap { raw in
+                var p = Substring(raw.trimmingCharacters(in: .whitespaces))
+                while p.hasPrefix("./") { p = p.dropFirst(2) }
+                while p.hasPrefix("/") { p = p.dropFirst() }
+                while p.hasSuffix("/") { p = p.dropLast() }
+                return p.isEmpty ? nil : Array(p.lowercased())
+            }
+        }
+
+        private static func pathMatches(_ pattern: [Character], _ path: [Character]) -> Bool {
+            let anyName = !pattern.contains("/")
+            var nameStart = 0
+            for end in 0...path.count where end == path.count || path[end] == "/" {
+                if glob(pattern[...], path[..<end]) || (anyName && glob(pattern[...], path[nameStart..<end])) {
+                    return true
+                }
+                nameStart = end + 1
+            }
+            return false
+        }
+
+        private static func glob(_ p: ArraySlice<Character>, _ s: ArraySlice<Character>) -> Bool {
+            guard let first = p.first else { return s.isEmpty }
+            let rest = p.dropFirst()
+            switch first {
+            case "*" where rest.first == "*":
+                // `**/` may also match no folder at all.
+                var tail = rest.dropFirst()
+                let folder = tail.first == "/"
+                if folder { tail = tail.dropFirst() }
+                for i in s.startIndex...s.endIndex where !folder || i == s.startIndex || s[i - 1] == "/" {
+                    if glob(tail, s[i...]) { return true }
+                }
+                return false
+            case "*":
+                for i in s.startIndex...s.endIndex {
+                    if i > s.startIndex, s[i - 1] == "/" { break }
+                    if glob(rest, s[i...]) { return true }
+                }
+                return false
+            case "?":
+                guard let c = s.first, c != "/" else { return false }
+                return glob(rest, s.dropFirst())
+            default:
+                return s.first == first && glob(rest, s.dropFirst())
+            }
+        }
+    }
+
     /// Pre-compiled query reusable across all files in a project search.
     public struct CompiledQuery: @unchecked Sendable {
         fileprivate let options: SearchOptions

@@ -191,6 +191,9 @@
 "sidebar.no_todos_detail" = "添加 % TODO: 注释即可在此处查看。";
 "sidebar.search" = "搜索";
 "search.project.placeholder" = "在项目中搜索";
+"search.project.include" = "包含的文件";
+"search.project.exclude" = "排除的文件";
+"search.project.files_hint" = "以逗号分隔的通配模式（例如 chapters/**, *.tex）";
 "search.case_sensitive" = "区分大小写";
 "search.whole_word" = "全字匹配";
 "search.regex" = "正则表达式";

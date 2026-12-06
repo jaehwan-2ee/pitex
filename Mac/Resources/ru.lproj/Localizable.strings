@@ -191,6 +191,9 @@
 "sidebar.no_todos_detail" = "Добавьте комментарии % TODO:, чтобы увидеть их здесь.";
 "sidebar.search" = "Поиск";
 "search.project.placeholder" = "Поиск в проекте";
+"search.project.include" = "Включить файлы";
+"search.project.exclude" = "Исключить файлы";
+"search.project.files_hint" = "Шаблоны через запятую, например chapters/**, *.tex";
 "search.case_sensitive" = "С учётом регистра";
 "search.whole_word" = "Слово целиком";
 "search.regex" = "Регулярное выражение";

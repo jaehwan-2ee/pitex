@@ -172,6 +172,9 @@
 "sidebar.no_todos_detail" = "% TODO: コメントを追加するとここに表示されます。";
 "sidebar.search" = "検索";
 "search.project.placeholder" = "プロジェクト内を検索";
+"search.project.include" = "含めるファイル";
+"search.project.exclude" = "除外するファイル";
+"search.project.files_hint" = "カンマ区切りのグロブ (例: chapters/**, *.tex)";
 "search.case_sensitive" = "大文字と小文字を区別";
 "search.whole_word" = "単語単位";
 "search.regex" = "正規表現";

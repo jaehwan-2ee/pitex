@@ -33,7 +33,7 @@ use language_core::{
     BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
     ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
 };
-use project_core::search::{CompiledSearch, InvalidPattern, SearchMatch, SearchOptions};
+use project_core::search::{CompiledSearch, InvalidPattern, PathFilter, SearchMatch, SearchOptions};
 use project_core::ProjectFile;
 use tex_domain::NormalizedRelativePath;
 use settings_feature::TeXEnginePreference;
@@ -3716,11 +3716,17 @@ impl WorkspaceModel {
     }
 
     /// What a project search reads, gathered on the main thread: every
-    /// project source file with its `live_text`.
-    pub fn project_search_inputs(&self) -> Vec<(PathBuf, Option<String>)> {
+    /// project source file the include/exclude fields keep, with its
+    /// `live_text`.
+    pub fn project_search_inputs(&self, options: &SearchOptions) -> Vec<(PathBuf, Option<String>)> {
+        let filter = PathFilter::new(options);
+        let root = self.project_url.clone().unwrap_or_default();
         self.project_files
             .iter()
             .filter(|url| Self::is_source_file(url))
+            .filter(|url| {
+                Self::relative_path(url, &root).map_or(true, |rel| filter.matches(rel.raw_value()))
+            })
             .map(|url| (url.clone(), self.live_text(url)))
             .collect()
     }
