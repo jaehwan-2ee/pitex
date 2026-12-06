@@ -146,6 +146,43 @@ import SwiftUI
         require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Second undo must restore intro.tex")
         print("PASS rename + reference update + undo + redo")
 
+        // 3b. Renaming a file with unsaved edits carries the edits to the new name and never saves them.
+        func replaceEditorText(_ text: String) async {
+            let view = workspace.environment!.editor.textView
+            let all = NSRange(location: 0, length: view.string.utf16.count)
+            require(view.shouldChangeText(in: all, replacementString: text), "Editor refused the edit")
+            view.replaceCharacters(in: all, with: text)
+            view.didChangeText()
+            for _ in 0..<400 where workspace.documentSnapshot?.text != text {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            require(workspace.documentSnapshot?.text == text, "Editor did not publish the edit")
+        }
+        let methodsSaved = "\\section{Methods}\nDetails.\n"
+        let methodsDraft = "\\section{Methods}\nUnsaved draft.\n"
+        await workspace.activateDocument(projectDir.appendingPathComponent("chapters/methods.tex"))
+        await replaceEditorText(methodsDraft)
+        require(workspace.documentSnapshot?.saveState == .dirty, "The draft must make methods.tex dirty")
+        let renamedDirty = await workspace.renameWorkspaceItem(
+            at: "chapters/methods.tex", to: "approach.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedDirty, "Renaming the dirty methods.tex failed")
+        let approachOnDisk = try String(contentsOf: projectDir.appendingPathComponent("chapters/approach.tex"), encoding: .utf8)
+        require(approachOnDisk == methodsSaved, "Rename saved the unsaved draft to disk: \(approachOnDisk)")
+        require(workspace.activeDocumentURL?.lastPathComponent == "approach.tex", "Open tab must track the dirty rename")
+        require(workspace.documentSnapshot?.text == methodsDraft && workspace.documentSnapshot?.saveState == .dirty,
+                "Rename must keep the unsaved draft in the editor: \(String(describing: workspace.documentSnapshot?.saveState))")
+        // Back to the saved text and name for the later steps.
+        await replaceEditorText(methodsSaved)
+        require(workspace.documentSnapshot?.saveState == .clean, "Restoring the saved text must leave approach.tex clean")
+        let renamedBack = await workspace.renameWorkspaceItem(
+            at: "chapters/approach.tex", to: "methods.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedBack, "Renaming approach.tex back failed")
+        print("PASS rename of a dirty open file carries the draft and does not save it")
+
         // 4. Duplicate (multi-select) + Undo.
         let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
         require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
