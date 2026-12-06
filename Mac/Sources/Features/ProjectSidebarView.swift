@@ -211,6 +211,55 @@ struct ProjectSidebarView: View {
     }
 
     private var bibtexPane: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Spacer()
+                Button { workspace.presentAddReference() } label: {
+                    Image(systemName: "plus")
+                }
+                .help(String(localized: "command.add_reference"))
+                .accessibilityLabel(Text("command.add_reference"))
+                .accessibilityIdentifier("pitex.sidebar.bibtex.addReference")
+                Button { workspace.insertCitationFromZotero() } label: {
+                    Image(systemName: "books.vertical")
+                }
+                .help(String(localized: "command.zotero_cite"))
+                .accessibilityLabel(Text("command.zotero_cite"))
+                .accessibilityIdentifier("pitex.sidebar.bibtex.zotero")
+            }
+            .buttonStyle(.borderless)
+            .disabled(!workspace.hasProject)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+
+            if let note = workspace.bibliographyNote {
+                HStack(alignment: .top, spacing: 6) {
+                    Text(verbatim: note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button {
+                        workspace.bibliographyNote = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .imageScale(.small)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
+                .accessibilityIdentifier("pitex.sidebar.bibtex.note")
+            }
+
+            bibliographyList
+        }
+        .frame(maxHeight: .infinity)
+        .accessibilityIdentifier("pitex.sidebar.bibtex")
+    }
+
+    private var bibliographyList: some View {
         Group {
             if workspace.bibliographyItems.isEmpty {
                 ContentUnavailableView(
@@ -245,7 +294,6 @@ struct ProjectSidebarView: View {
             }
         }
         .frame(maxHeight: .infinity)
-        .accessibilityIdentifier("pitex.sidebar.bibtex")
     }
 
     private func bibliographyRow(_ item: BibliographyItem) -> some View {
@@ -759,5 +807,53 @@ private struct ProjectFolderRow<FileRow: View>: View {
             .onTapGesture { withAnimation { isExpanded.toggle() } }
             .accessibilityIdentifier("pitex.project.dir.\(node.path)")
         }
+    }
+}
+
+/// "Add Reference from DOI, arXiv or ISBN…": one identifier field. Invalid
+/// input is flagged inline and sends no request.
+struct AddReferenceSheet: View {
+    @ObservedObject var workspace: WorkspaceModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var invalid = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("bibimport.title")
+                .font(.headline)
+            TextField("bibimport.placeholder", text: $input)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 340)
+                .onSubmit(add)
+                .onChange(of: input) { invalid = false }
+                .accessibilityIdentifier("pitex.bibimport.field")
+            if invalid {
+                Text("bibimport.invalid")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pitex.bibimport.invalid")
+            }
+            HStack {
+                Spacer()
+                Button("workspace.prompt_cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("bibimport.add", action: add)
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("pitex.bibimport.add")
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func add() {
+        guard let id = ReferenceIdentifier.parse(input) else {
+            invalid = true
+            return
+        }
+        dismiss()
+        workspace.importReference(id)
     }
 }

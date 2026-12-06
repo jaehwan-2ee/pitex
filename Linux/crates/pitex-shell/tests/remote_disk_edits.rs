@@ -134,3 +134,17 @@ fn rename_label_uploads_the_rewritten_files_to_the_device() {
     assert_eq!(fx.device("chapter.tex"), "\\label{sec:b}\n");
     assert_eq!(fx.device("main.tex"), "See \\ref{sec:b}.\n");
 }
+
+#[test]
+fn imported_bibliography_entries_upload_to_the_device() {
+    let mut fx = Fixture::new("bib", &[("refs.bib", "@book{a,\n}\n"), ("main.tex", "body\n")]);
+    let refs = fx.mirror("refs.bib");
+    assert_eq!(fx.model.append_bibliography(&refs, &["@book{b,\n}".to_string()]), Ok(false));
+    fx.wait_for_upload();
+    assert!(fx.device("refs.bib").contains("@book{b,"), "{}", fx.device("refs.bib"));
+    // A file the import creates reaches the device too.
+    let created = fx.mirror("new.bib");
+    assert_eq!(fx.model.append_bibliography(&created, &["@book{c,\n}".to_string()]), Ok(true));
+    fx.wait_for_upload();
+    assert!(fx.device("new.bib").contains("@book{c,"), "{}", fx.device("new.bib"));
+}

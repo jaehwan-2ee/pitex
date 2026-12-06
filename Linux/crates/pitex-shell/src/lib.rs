@@ -9,6 +9,7 @@
 pub mod agent;
 mod catalog;
 pub mod app_ui;
+pub mod bib_import;
 mod buffer_recovery;
 pub mod chat_markdown;
 mod chat_view;

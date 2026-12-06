@@ -101,6 +101,20 @@ impl CompletionContextDetector {
         "autocite",
         "smartcite",
         "supercite",
+        "Cite",
+        "Autocite",
+        "Smartcite",
+        "fullcite",
+        "footfullcite",
+        "footcitetext",
+        "citetitle",
+        "citeurl",
+        "citedate",
+        "cites",
+        "parencites",
+        "textcites",
+        "autocites",
+        "footcites",
     ];
 
     /// Commands whose `{…}` argument holds a \label key.
@@ -260,6 +274,46 @@ impl CompletionContextDetector {
             });
         }
         None
+    }
+
+    /// Where a cited key goes when the caret is inside a citation command,
+    /// as a UTF-16 offset: the caret itself in the key group, the end of the
+    /// key group when the caret is in an optional argument before it. None
+    /// anywhere else. Unlike `context`, any key text counts (`müller2020`,
+    /// a comment line between keys); the search stays within the paragraph.
+    pub fn citation_group_caret(source: &str, caret_utf16_offset: usize) -> Option<usize> {
+        let units = source.as_bytes();
+        let caret = byte_index(source, caret_utf16_offset)?;
+        // The nearest `{` or `[` before the caret that nothing closes.
+        let mut open = caret;
+        loop {
+            open = open.checked_sub(1)?;
+            let escaped = open > 0 && units[open - 1] == BACKSLASH;
+            match units[open] {
+                LBRACE | LBRACKET if !escaped => break,
+                b'}' | RBRACKET if !escaped => return None,
+                b'\n' if units[..open].ends_with(b"\n") || units[..open].ends_with(b"\n\r") => return None,
+                _ => {}
+            }
+        }
+        let command = Self::command_name(units, open)?;
+        if !Self::CITATION_COMMANDS.contains(&command.as_str()) {
+            return None;
+        }
+        let mut target = caret;
+        if units[open] == LBRACKET {
+            // Past this and any further optional argument, to the `}` of the key group.
+            loop {
+                target += units[target..].iter().position(|&unit| unit == RBRACKET)? + 1;
+                match units.get(target) {
+                    Some(&LBRACKET) => {}
+                    Some(&LBRACE) => break,
+                    _ => return None,
+                }
+            }
+            target += units[target..].iter().position(|&unit| unit == b'}')?;
+        }
+        Some(source[..target].encode_utf16().count())
     }
 
     /// Command name ending just before `brace` (the `{` index), skipping

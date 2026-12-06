@@ -30,7 +30,7 @@ use document_session_core::{
 };
 use git_core::{GitCommit, GitStatus};
 use language_core::{
-    BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
+    BibTeXEntry, BibliographyImport, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
     ProjectLanguageIndex, ReferenceKind, ReferenceToken, ReferenceTokenKind, SourceLocation, TeXDialect,
 };
 use project_core::search::{CompiledSearch, InvalidPattern, PathFilter, SearchMatch, SearchOptions};
@@ -1461,6 +1461,32 @@ impl TeXProjectResolver {
         if !linked.is_empty() { linked.sort(); return linked; }
         files.iter().filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("bib")).unwrap_or(false)
             && main.map(|m| m.parent() == p.parent()).unwrap_or(true)).cloned().collect()
+    }
+
+    /// The first `\bibliography`/`\addbibresource` file `main` or its
+    /// includes name, where the build looks for it first (`.bib` added when
+    /// it has no extension), whether or not it exists yet.
+    fn first_declared_bibliography(&mut self, main: &Path) -> Option<PathBuf> {
+        let main = Self::canonical(main);
+        let base = main.parent()?.to_path_buf();
+        let mut seen = HashSet::new();
+        let mut pending = vec![main];
+        while let Some(file) = pending.pop() {
+            if !seen.insert(file.clone()) || !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+                continue;
+            }
+            let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
+            if let Some((name, _)) = scan.extra_links.iter().find(|(_, ext)| *ext == "bib") {
+                // `\jobname` and other macros name no file the app can create.
+                if name.contains(['\\', '#']) {
+                    return None;
+                }
+                let path = if Path::new(name).extension().is_none() { format!("{name}.bib") } else { name.clone() };
+                return Some(base.join(path));
+            }
+            pending.extend(self.direct_links(&file, &base, None).into_iter().rev());
+        }
+        None
     }
 
     fn dependencies(&mut self, main: &Path) -> HashSet<PathBuf> {
@@ -4291,6 +4317,84 @@ impl WorkspaceModel {
             None => (positive(input)?, 1),
         };
         Some((line.min(line_count.max(1)), column - 1))
+    }
+
+    /// Where imported references go and whether the build root declares
+    /// that file (`BibliographyImport::import_target`): an existing linked
+    /// .bib, else the first declared one (where `tex_search` finds it, when
+    /// the project does not have it), else `references.bib` beside it.
+    pub fn bibliography_import_target(
+        &mut self,
+        tex_search: impl Fn(&Path, &str) -> TexLibrary,
+    ) -> Option<(PathBuf, bool)> {
+        let main = self.build_source_url().or_else(|| self.active_document_url.clone()).map(standardize)?;
+        let linked: Vec<_> = self
+            .project_resolver
+            .dependencies(&main)
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")))
+            .collect();
+        let declared = self.project_resolver.first_declared_bibliography(&main).and_then(|path| {
+            if !linked.is_empty() || path.exists() {
+                return Some(path);
+            }
+            // A declared file the project lacks may be one TeX finds on
+            // BIBINPUTS: a new file beside main would hide it from BibTeX.
+            let search = || Some(tex_search(main.parent()?, path.strip_prefix(main.parent()?).ok()?.to_str()?));
+            match search().unwrap_or(TexLibrary::Missing) {
+                TexLibrary::Missing => Some(path),
+                TexLibrary::Own(library) => Some(library),
+                TexLibrary::Shipped => None,
+            }
+        });
+        Some(BibliographyImport::import_target(&main, &linked, declared))
+    }
+
+    /// A file the editor is not showing, as the app holds it: its open
+    /// session, else the disk, else empty.
+    pub fn background_text(&self, url: &Path) -> String {
+        self.open_session_snapshot(url)
+            .map(|s| s.text.into())
+            .or_else(|| read_text_capped(url))
+            .unwrap_or_default()
+    }
+
+    /// Appends BibTeX `entries` to `url`, which the editor is not showing:
+    /// into its session while that holds unsaved edits, else on disk,
+    /// creating the file when missing. True when the file was created.
+    pub fn append_bibliography(&mut self, url: &Path, entries: &[String]) -> Result<bool, String> {
+        let failed = || format!("{} could not be written", url.display());
+        if let Some(snapshot) = self.open_session_snapshot(url).filter(|s| s.save_state != DocumentSaveState::Clean) {
+            let session = self.session_for_url(url).filter(|_| snapshot.save_state == DocumentSaveState::Dirty);
+            let text = BibliographyImport::appending(entries, &String::from(snapshot.text));
+            session
+                .ok_or_else(failed)?
+                .apply(DocumentMutation::ReplaceText(text), snapshot.revision)
+                .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        if url.exists() {
+            return match self.transform_file_on_disk(url, |disk| Some(BibliographyImport::appending(entries, disk))) {
+                DiskTransform::Saved => {
+                    self.push_remote();
+                    Ok(false)
+                }
+                DiskTransform::Dirty | DiskTransform::NotWritten => Err(failed()),
+            };
+        }
+        let outcome = {
+            let _write_gate = remote_core::MirrorWrites::shared().ticket();
+            AtomicDocumentStore::new().save(&BibliographyImport::appending(entries, ""), url, None)
+        };
+        if !matches!(outcome, DocumentSaveOutcome::Saved(_)) {
+            return Err(failed());
+        }
+        if self.remote.is_some() {
+            self.pending_disk_uploads.insert(url.to_path_buf());
+            self.push_remote();
+        }
+        self.rescan_project();
+        Ok(true)
     }
 
     /// `openTodo` — same-file items publish `on_jump_to` immediately;
@@ -7229,6 +7333,18 @@ fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
     let info = unsafe { info.assume_init() };
     let index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
     Some((u64::from(info.volume_serial_number), index))
+}
+
+/// What TeX's own search says about a declared .bib the project lacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TexLibrary {
+    /// TeX finds no file of that name: the import may create it beside main.
+    Missing,
+    /// The user's own file elsewhere (BIBINPUTS, TEXMFHOME), symlinks resolved.
+    Own(PathBuf),
+    /// A file outside the user's trees (the TeX distribution), which is not
+    /// the user's to write and which a file of that name beside main would hide.
+    Shipped,
 }
 
 /// `standardizedFileURL` + `resolvingSymlinksInPath`: canonicalize when the
