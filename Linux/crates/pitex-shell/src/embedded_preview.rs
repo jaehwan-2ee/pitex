@@ -344,6 +344,17 @@ pub fn is_preview_artifact(artifact: &str) -> bool {
     Path::new(artifact).starts_with(session_root())
 }
 
+/// A new private (0700) directory for an Open External copy of a preview,
+/// beside the session root: per user, never in a shared folder another
+/// user could own (`set_permissions` fails on a planted one).
+pub fn create_export_dir() -> std::io::Result<PathBuf> {
+    let root = session_root();
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let exports = root.with_file_name(format!("{name}-exports"));
+    create_private_dir(&exports)?;
+    create_session_dir(&exports).map(|(_, dir)| dir)
+}
+
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -1032,6 +1043,27 @@ pub enum ApplyOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn export_copies_go_to_fresh_private_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
+        let run = std::env::temp_dir().join(format!("pitex-export-test-{}", std::process::id()));
+        std::fs::create_dir_all(&run).unwrap();
+        let saved = std::env::var_os("XDG_RUNTIME_DIR");
+        std::env::set_var("XDG_RUNTIME_DIR", &run);
+        let (a, b) = (create_export_dir().unwrap(), create_export_dir().unwrap());
+        let copy = a.join("x.pdf");
+        assert!(!is_preview_artifact(&copy.to_string_lossy()), "a copy is not session state");
+        match saved { Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v), None => std::env::remove_var("XDG_RUNTIME_DIR") }
+        assert_ne!(a, b);
+        assert!(a.starts_with(&run));
+        for dir in [&a, a.parent().unwrap()] {
+            assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700, "{}", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&run);
+    }
 
     #[derive(Clone, Default)]
     struct Pipe(Arc<Mutex<Vec<u8>>>);

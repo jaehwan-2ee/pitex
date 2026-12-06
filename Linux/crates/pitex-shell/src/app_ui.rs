@@ -879,17 +879,17 @@ impl AppState {
             Some(path) => path,
             None => {
                 let Some(bytes) = self.model.pdf_download_bytes() else { return };
-                let dir = std::env::temp_dir()
-                    .join(format!("{} Editing Previews", crate::identity::current().display_name))
-                    .join(crate::model::uuid_v4());
-                let path = dir.join(self.pdf_export_name());
-                if let Err(error) = std::fs::create_dir_all(&dir)
-                    .and_then(|()| std::fs::write(&path, &bytes))
-                {
-                    self.toast(&error.to_string());
-                    return;
+                let written = crate::embedded_preview::create_export_dir().and_then(|dir| {
+                    let path = dir.join(self.pdf_export_name());
+                    std::fs::write(&path, &bytes).map(|()| path)
+                });
+                match written {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.toast(&error.to_string());
+                        return;
+                    }
                 }
-                path
             }
         };
         // `workspace.openDocument` — xdg-open; a raw "file://{path}" URI breaks on spaces/%s.

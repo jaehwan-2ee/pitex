@@ -4298,8 +4298,8 @@ impl WorkspaceModel {
     }
 
     /// Record the artifact the viewer retains. `latest_built_pdf_name`
-    /// mirrors `retained.artifact` for compiler output — the fetch/download
-    /// handle paired with `build_state` bytes. An editing preview leaves it
+    /// mirrors `retained.artifact` for compiler output — the fetch handle
+    /// paired with `build_state` bytes. An editing preview leaves it
     /// (and `build_state`) on the last compiler artifact.
     fn set_retained_pdf(&mut self, artifact: String, source: String, bytes: impl Into<Arc<[u8]>>) {
         let pdf: Arc<[u8]> = bytes.into();
