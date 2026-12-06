@@ -1945,12 +1945,22 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     }
     {
         // Ctrl+wheel / pinch-to-zoom style zoom, like PDFView's magnify.
-        let zoom = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        let zoom = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
         zoom.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let state = state.clone();
-        zoom.connect_scroll(move |controller, _, dy| {
-            if !controller.current_event_state().contains(gtk4::gdk::ModifierType::CONTROL_MASK) || dy == 0.0 {
-                return gtk4::glib::Propagation::Proceed;
+        zoom.connect_scroll(move |controller, dx, dy| {
+            // A touchpad on Wayland reports pixels (GTK 4.8+); about 50 make a wheel notch.
+            #[cfg(feature = "modern-gtk")]
+            let (dx, dy) = match controller.unit() {
+                gtk4::gdk::ScrollUnit::Surface => (dx / 50.0, dy / 50.0),
+                _ => (dx, dy),
+            };
+            let modifiers = controller.current_event_state();
+            if !modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK) || dy == 0.0 {
+                // Shift+wheel and sideways pans stay horizontal scrolls.
+                let vertical = !modifiers.contains(gtk4::gdk::ModifierType::SHIFT_MASK) && dy.abs() > dx.abs();
+                let flipped = vertical && state.try_borrow_mut().is_ok_and(|mut s| s.pdf_wheel_flip(dy));
+                return if flipped { gtk4::glib::Propagation::Stop } else { gtk4::glib::Propagation::Proceed };
             }
             // Proportional to the scroll, so a touchpad's many small deltas zoom smoothly.
             let factor = 1.1_f64.powf(-dy.clamp(-3.0, 3.0));

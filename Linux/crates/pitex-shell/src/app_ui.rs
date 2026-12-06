@@ -454,6 +454,9 @@ pub struct AppState {
     pub agent_config_generation: Cell<u64>,
     /// PDFView `autoScales` — fit page width to the pane until the user zooms.
     pub pdf_auto_fit: bool,
+    /// Wheel travel past the page's edge in single-page layout, in notches.
+    pdf_wheel_overscroll: f64,
+    pdf_wheel_flipped_at: Option<std::time::Instant>,
     /// Back/Forward through the positions left by following PDF links. Reset
     /// with the viewport when the target changes.
     pdf_history: tex_domain::NavigationHistory<crate::pdf::PdfPosition>,
@@ -650,6 +653,8 @@ impl AppState {
             agent_config_monitor: None,
             agent_config_generation: Cell::new(0),
             pdf_auto_fit: true,
+            pdf_wheel_overscroll: 0.0,
+            pdf_wheel_flipped_at: None,
             pdf_history: Default::default(),
             pdf_find_id: 0,
             pdf_find_query: String::new(),
@@ -2642,6 +2647,43 @@ impl AppState {
         }
     }
 
+    /// How long the wheel is ignored at a page's edge after a flip, so one
+    /// touchpad swipe or wheel spin over pages that fit the pane turns one page.
+    pub(crate) const PDF_WHEEL_FLIP_PAUSE: Duration = Duration::from_millis(300);
+
+    /// Single-page layout: a wheel scroll past the page's end shows the next
+    /// page, and one before its start the previous page's end, like PDFView
+    /// `.singlePage`. `dy` is in wheel notches; a flip takes a whole one.
+    /// Returns whether the scroll was used.
+    pub fn pdf_wheel_flip(&mut self, dy: f64) -> bool {
+        if !self.pdf_single_page() || dy == 0.0 { return false; }
+        let Some((value, max)) = UI.with(|ui| {
+            ui.pdf_scroll.borrow().as_ref().map(|s| {
+                let v = s.vadjustment();
+                (v.value(), (v.upper() - v.page_size()).max(0.0))
+            })
+        }) else { return false };
+        let at_edge = if dy > 0.0 { value >= max - 0.5 } else { value <= 0.5 };
+        if !at_edge || self.pdf_wheel_overscroll * dy < 0.0 {
+            self.pdf_wheel_overscroll = 0.0;
+        }
+        if !at_edge { return false; }
+        // Also covers the frames in which the new page's scroll offset is not applied yet.
+        if self.pdf_wheel_flipped_at.is_some_and(|at| at.elapsed() < Self::PDF_WHEEL_FLIP_PAUSE) { return true; }
+        self.pdf_wheel_overscroll += dy;
+        if self.pdf_wheel_overscroll.abs() < 1.0 { return true; }
+        self.pdf_wheel_flipped_at = Some(std::time::Instant::now());
+        if dy > 0.0 {
+            self.pdf_next_page();
+        } else if self.pdf_page > 0 {
+            let page = self.pdf_page - 1;
+            // The page's own height as the offset: the scroll clamps to its end.
+            let top = self.pdf.as_ref().and_then(|doc| doc.page_size(page)).map_or(0.0, |(_, h)| h);
+            self.scroll_pdf_to_position(crate::pdf::PdfPosition { page, top });
+        }
+        true
+    }
+
     pub fn pdf_zoom(&mut self, factor: f64) {
         if self.pdf_auto_fit {
             // Zoom from the fitted scale the user is looking at.
@@ -2978,6 +3020,7 @@ impl AppState {
         if count == 0 { return; }
         let page = position.page.min(count - 1);
         self.pdf_page = page;
+        self.pdf_wheel_overscroll = 0.0;
         self.render_pdf_page();
         let scale = f64::from_bits(self.pdf_layout_scale_bits.get());
         if let Some(span) = self.pdf_spans().and_then(|spans| spans.get(page).copied()) {

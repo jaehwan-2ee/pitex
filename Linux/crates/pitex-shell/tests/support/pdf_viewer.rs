@@ -328,6 +328,50 @@ fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::Applica
     pump_until("page 4 rendered", || shown(state, 3));
     snap(window, "pdf-single-page");
 
+    // The wheel flips pages at a page's edges, a whole notch at a time.
+    let vadj = UI.with(|ui| ui.pdf_scroll.borrow().as_ref().unwrap().vadjustment());
+    let bottom = |adj: &gtk4::Adjustment| adj.upper() - adj.page_size();
+    state.borrow_mut().pdf_zoom(4.0);
+    pump_until("page 4 is taller than the viewport", || bottom(&vadj) > 50.0);
+    vadj.set_value(0.0);
+    settle();
+    assert!(!state.borrow_mut().pdf_wheel_flip(1.0), "inside the page the wheel scrolls it");
+    assert_eq!(state.borrow().pdf_page, 3);
+    vadj.set_value(bottom(&vadj));
+    assert!(state.borrow_mut().pdf_wheel_flip(0.4));
+    assert!(state.borrow_mut().pdf_wheel_flip(0.4));
+    assert_eq!(state.borrow().pdf_page, 3, "part of a notch does not flip yet");
+    assert!(state.borrow_mut().pdf_wheel_flip(0.4));
+    pump_until("the wheel past the end shows page 5 from its top", || {
+        state.borrow().pdf_page == 4 && vadj.value() < 1.0 && bottom(&vadj) > 50.0
+    });
+    std::thread::sleep(AppState::PDF_WHEEL_FLIP_PAUSE);
+    assert!(state.borrow_mut().pdf_wheel_flip(-1.0));
+    pump_until("the wheel before the start shows page 4 at its end", || {
+        state.borrow().pdf_page == 3 && bottom(&vadj) > 50.0 && (vadj.value() - bottom(&vadj)).abs() < 1.0
+    });
+    state.borrow_mut().pdf_go_to_page_number(1);
+    pump_until("page 1", || state.borrow().pdf_page == 0);
+    vadj.set_value(0.0);
+    assert!(state.borrow_mut().pdf_wheel_flip(-1.0));
+    settle();
+    assert_eq!(state.borrow().pdf_page, 0, "nothing before the first page");
+    state.borrow_mut().pdf_go_to_page_number(4);
+    state.borrow_mut().pdf_zoom_to_fit();
+    pump_until("page 4 fits the pane again", || state.borrow().pdf_page == 3 && bottom(&vadj) < 1.0);
+
+    // A page that fits is at both edges: one spin or swipe still turns one page.
+    std::thread::sleep(AppState::PDF_WHEEL_FLIP_PAUSE);
+    assert!(state.borrow_mut().pdf_wheel_flip(1.0));
+    assert_eq!(state.borrow().pdf_page, 4);
+    assert!(state.borrow_mut().pdf_wheel_flip(3.0));
+    assert_eq!(state.borrow().pdf_page, 4, "the rest of the spin is used up without another flip");
+    std::thread::sleep(AppState::PDF_WHEEL_FLIP_PAUSE);
+    assert!(state.borrow_mut().pdf_wheel_flip(1.0));
+    assert_eq!(state.borrow().pdf_page, 5);
+    state.borrow_mut().pdf_go_to_page_number(4);
+    pump_until("page 4 for the next layout", || state.borrow().pdf_page == 3);
+
     state.borrow_mut().set_pdf_page_layout(PDFPageLayout::Continuous);
     pump_until("one page per row again", || {
         let (a, b) = (page_origin(0), page_origin(1));
