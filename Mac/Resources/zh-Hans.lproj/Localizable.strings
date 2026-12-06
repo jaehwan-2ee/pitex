@@ -26,6 +26,7 @@
 "build.failed" = "构建失败";
 "build.log" = "构建日志";
 "build.log_empty" = "暂无构建输出。";
+"build.log_filter" = "筛选日志";
 "build.target" = "构建目标";
 
 "preview.title" = "PDF 预览";
@@ -238,6 +239,7 @@
 "issues.filter.all" = "全部";
 "issues.filter.errors" = "错误";
 "issues.filter.warnings" = "警告";
+"issues.filter.bad_boxes" = "坏盒子";
 "console.no_issues" = "没有问题";
 "console.no_issues_detail" = "上次构建未报告错误或警告。";
 "command.next_issue" = "下一个问题";

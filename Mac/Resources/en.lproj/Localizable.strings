@@ -26,6 +26,7 @@
 "build.failed" = "Build Failed";
 "build.log" = "Build Log";
 "build.log_empty" = "No build output yet.";
+"build.log_filter" = "Filter log";
 "build.target" = "Build Target";
 
 "preview.title" = "PDF Preview";
@@ -219,6 +220,7 @@
 "issues.filter.all" = "All";
 "issues.filter.errors" = "Errors";
 "issues.filter.warnings" = "Warnings";
+"issues.filter.bad_boxes" = "Bad Boxes";
 "console.no_issues" = "No Issues";
 "console.no_issues_detail" = "The last build reported no errors or warnings.";
 "command.next_issue" = "Next Issue";

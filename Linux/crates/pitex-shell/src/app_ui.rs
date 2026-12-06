@@ -157,6 +157,7 @@ pub struct UiHandles {
     pub issues_list: RefCell<Option<gio::ListStore>>,
     pub issue_filter: RefCell<Option<gtk4::DropDown>>,
     pub build_log_view: RefCell<Option<gtk4::TextView>>,
+    pub build_log_filter: RefCell<Option<gtk4::SearchEntry>>,
     /// The `build_preview_pane` column holding the SyncTeX/PDF widgets —
     /// swapped for the Markdown preview while a Markdown document is active.
     pub pdf_column: RefCell<Option<gtk4::Box>>,
@@ -2701,7 +2702,8 @@ impl AppState {
             .issues()
             .filter(|i| match mode {
                 1 => i.severity == build_core::BuildIssueSeverity::Error,
-                2 => i.severity == build_core::BuildIssueSeverity::Warning,
+                2 => i.severity == build_core::BuildIssueSeverity::Warning && !i.is_bad_box(),
+                3 => i.is_bad_box(),
                 _ => true,
             })
             .cloned()
@@ -5677,9 +5679,14 @@ impl AppState {
                 // Borrowed: this runs every 50 ms during a build, and
                 // cloning the whole log per tick was an O(log) copy.
                 let placeholder;
+                let filtered;
+                let query = ui.build_log_filter.borrow().as_ref().map(|f| f.text().to_string()).unwrap_or_default();
                 let text: &str = if self.model.build_log_text.is_empty() {
                     placeholder = tr(self.language, "build.log_empty");
                     &placeholder
+                } else if !query.is_empty() {
+                    filtered = crate::model::filter_build_log(&self.model.build_log_text, &query);
+                    &filtered
                 } else {
                     &self.model.build_log_text
                 };
@@ -7324,7 +7331,7 @@ const ISSUE_MARKS: [(&str, &str, i32); 2] = [
 ];
 const ISSUE_MARK_PREFIX: &str = "pitex-issue-";
 
-/// The Issues pane filter: 0 all, 1 errors, 2 warnings.
+/// The Issues pane filter: 0 all, 1 errors, 2 warnings, 3 bad boxes.
 fn issue_filter_mode() -> u32 {
     UI.with(|ui| ui.issue_filter.borrow().as_ref().map(|d| d.selected()).unwrap_or(0))
 }

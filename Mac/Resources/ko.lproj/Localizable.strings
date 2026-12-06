@@ -26,6 +26,7 @@
 "build.failed" = "빌드 실패";
 "build.log" = "빌드 로그";
 "build.log_empty" = "아직 빌드 출력이 없습니다.";
+"build.log_filter" = "로그 필터";
 "build.target" = "빌드 대상";
 
 "preview.title" = "PDF 미리보기";
@@ -218,6 +219,7 @@
 "issues.filter.all" = "전체";
 "issues.filter.errors" = "오류";
 "issues.filter.warnings" = "경고";
+"issues.filter.bad_boxes" = "배드 박스";
 "console.terminal" = "터미널";
 "console.no_issues" = "이슈 없음";
 "console.no_issues_detail" = "마지막 빌드에서 오류나 경고가 없었습니다.";
