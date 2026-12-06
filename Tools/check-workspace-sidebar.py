@@ -211,12 +211,21 @@ import SwiftUI
         }
         var maxGap = Duration.zero
         var lastTick = ContinuousClock.now
+        var refusedDuringCopy = false
         while !flag.done {
             try await Task.sleep(for: .milliseconds(5))
             let now = ContinuousClock.now
             maxGap = max(maxGap, now - lastTick)
             lastTick = now
+            // One file operation at a time: the copy still writes into bulk_data.
+            if !refusedDuringCopy, !flag.done, fm.fileExists(atPath: projectDir.appendingPathComponent("bulk_data").path) {
+                let created = await workspace.createWorkspaceFolder(named: "during_copy", inDirectory: "", registerUndo: false)
+                require(!created, "A second file operation ran while the copy was still writing")
+                refusedDuringCopy = true
+                lastTick = ContinuousClock.now
+            }
         }
+        require(refusedDuringCopy, "No file operation was tried during the bulk copy")
         let bulkCopied = await bulkCopy.value
         let copyTime = ContinuousClock.now - copyStart
         require(bulkCopied && fm.fileExists(atPath: projectDir.appendingPathComponent("bulk_data/sample9999.dat").path),
