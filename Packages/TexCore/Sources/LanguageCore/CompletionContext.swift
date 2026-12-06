@@ -295,7 +295,8 @@ extension BibTeXEntry {
     public var completionDetail: String? {
         var authors: String?
         if let names = author?.components(separatedBy: " and "), let first = names.first {
-            let family = first.contains(",") ? first.prefix { $0 != "," } : first.split(whereSeparator: \.isWhitespace).last ?? ""
+            // `D.~E.~Knuth`: a tie joins words the way a space does.
+            let family = first.contains(",") ? first.prefix { $0 != "," } : first.split { $0.isWhitespace || $0 == "~" }.last ?? ""
             let name = family.trimmingCharacters(in: .whitespaces)
             if !name.isEmpty { authors = name + (names.count > 1 ? " et al." : "") }
         }

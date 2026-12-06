@@ -141,6 +141,7 @@ final class LanguageIndexTests: XCTestCase {
         }
         XCTAssertEqual(try detail(title: "The {\\TeX}book", author: "Donald E. Knuth", year: "1984"), "The \\TeXbook — Knuth (1984)")
         XCTAssertEqual(try detail(author: "Lamport, Leslie"), "Lamport")
+        XCTAssertEqual(try detail(author: "D.~E.~Knuth and A.~Other"), "Knuth et al.")
         XCTAssertEqual(try detail(author: "Ann Roe and Bo Poe", year: "2001"), "Roe et al. (2001)")
         XCTAssertEqual(try detail(year: "1999"), "(1999)")
         XCTAssertEqual(try detail(title: "Alone"), "Alone")

@@ -221,6 +221,7 @@ fn bibtex_completion_detail_joins_title_first_author_and_year() {
     };
     assert_eq!(detail(Some("The {\\TeX}book"), Some("Donald E. Knuth"), Some("1984")).as_deref(), Some("The \\TeXbook — Knuth (1984)"));
     assert_eq!(detail(None, Some("Lamport, Leslie"), None).as_deref(), Some("Lamport"));
+    assert_eq!(detail(None, Some("D.~E.~Knuth and A.~Other"), None).as_deref(), Some("Knuth et al."));
     assert_eq!(detail(None, Some("Ann Roe and Bo Poe"), Some("2001")).as_deref(), Some("Roe et al. (2001)"));
     assert_eq!(detail(None, None, Some("1999")).as_deref(), Some("(1999)"));
     assert_eq!(detail(Some("Alone"), None, None).as_deref(), Some("Alone"));

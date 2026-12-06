@@ -200,6 +200,9 @@ fn hover_previews_describe_entries_labels_includes_and_graphics() {
     for (text, needle) in [(MAIN, "missing"), (MAIN, "refs}"), (MAIN, "See"), ("\\label{sec:intro}", "sec"), ("\\input{absent}", "absent")] {
         assert_eq!(hover(text, needle), None, "{text:?} at {needle:?}");
     }
+    // The pointer is on the brace or past it, not on a caret after the key.
+    assert_eq!(model.reference_preview("\\cite{knuth}.", 11), Some(preview("\\cite{knuth}.", "knuth", "knuth\nThe \\TeXbook\nKnuth, Donald and Roe, Ann\n1984\nrefs.bib")));
+    assert_eq!(model.reference_preview("\\cite{knuth}.", 12), None);
 }
 
 #[test]

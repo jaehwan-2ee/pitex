@@ -3382,6 +3382,8 @@ final class WorkspaceModel: ObservableObject {
         else { return nil }
         let start = String(decoding: text.utf8.prefix(token.range.utf8Offset), as: UTF8.self).utf16.count
         let range = NSRange(location: start, length: token.key.utf16.count)
+        // A caret just after the group still names its key; a pointer there is on other text.
+        guard utf16Offset <= NSMaxRange(range) else { return nil }
         let rootPrefix = (projectURL?.resolvingSymlinksInPath().standardizedFileURL.path ?? "") + "/"
         func shown(_ path: String) -> String { path.hasPrefix(rootPrefix) ? String(path.dropFirst(rootPrefix.count)) : path }
         // The popover clips; a long title or author list is cut.

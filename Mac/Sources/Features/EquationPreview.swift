@@ -758,7 +758,12 @@ final class EquationPreviewController {
             apply(engine.hover(location: location, nowMs: nowMs))
             referenceHover(location)
         }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            // A click hides the reference preview, as a key does, and passes on.
+            guard event.type == .keyDown else {
+                MainActor.assumeIsolated { self?.hideReference() }
+                return event
+            }
             // NSEvent is not Sendable: only scalars cross into the isolated
             // closure, exactly as the text-edit observer does.
             let isEscape = event.keyCode == 53

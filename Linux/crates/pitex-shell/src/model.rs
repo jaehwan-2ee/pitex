@@ -3912,6 +3912,10 @@ impl WorkspaceModel {
         let active = self.active_document_url.clone().map(standardize)?;
         let start = token.range.utf8_offset as usize;
         let range = start..start + token.range.utf8_length as usize;
+        // A caret just after the group still names its key; a pointer there is on other text.
+        if utf8_offset > range.end {
+            return None;
+        }
         let root = self.project_url.clone();
         let shown = |path: &Path| {
             root.as_deref()
