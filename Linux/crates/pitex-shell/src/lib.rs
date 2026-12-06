@@ -31,6 +31,7 @@ pub mod markdown_preview;
 pub mod model;
 pub mod panes;
 pub mod pdf;
+pub mod reference_hover;
 pub mod remote;
 pub mod search;
 mod ssh_ui;

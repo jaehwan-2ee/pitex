@@ -594,7 +594,8 @@ impl EquationPreviewHost {
         let weak = Rc::downgrade(self);
         motion.connect_motion(move |controller, x, y| {
             let Some(host) = weak.upgrade() else { return };
-            let location = host.character_at(controller, x, y);
+            let location =
+                host.view.borrow().upgrade().and_then(|view| crate::reference_hover::character_at(&view, controller, x, y));
             debug_log(|| format!("hover ({x:.0},{y:.0}) -> {location:?}"));
             host.run(|engine, now| engine.hover(location, now));
         });
@@ -702,22 +703,9 @@ impl EquationPreviewHost {
         self.buffer.borrow().upgrade().as_ref() == Some(buffer)
     }
 
-    /// The character under the pointer (char offset), or None over empty
-    /// space, outside the text, or while a button is held (selecting).
-    fn character_at(&self, controller: &gtk4::EventControllerMotion, x: f64, y: f64) -> Option<usize> {
-        let buttons = gdk::ModifierType::BUTTON1_MASK | gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK;
-        if controller.current_event_state().intersects(buttons) {
-            return None;
-        }
-        let view = self.view.borrow().upgrade()?;
-        let (bx, by) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-        // iter_at_location rounds to the nearest boundary (the next character
-        // in a glyph's right half); iter_at_position keeps the one under the
-        // pointer and reports the trailing half separately.
-        let (iter, _trailing) = view.iter_at_position(bx, by)?;
-        let rect = view.iter_location(&iter);
-        let inside = bx >= rect.x() && bx < rect.x() + rect.width().max(1) && by >= rect.y() && by < rect.y() + rect.height();
-        inside.then(|| iter.offset().max(0) as usize)
+    /// The preview popover is on screen.
+    pub fn is_showing(&self) -> bool {
+        self.popover.is_visible()
     }
 
     // ── Renderer ────────────────────────────────────────────────────────
@@ -1297,31 +1285,8 @@ fn selection_of(buffer: &sourceview5::Buffer) -> (usize, usize) {
     }
 }
 
-/// The visible part of the region in widget coordinates, or None when it
-/// scrolled out of view.
 fn anchor_rect(view: &sourceview5::View, presentation: &EquationPreviewPresentation) -> Option<gdk::Rectangle> {
-    let buffer = view.buffer();
-    let count = buffer.char_count().max(0) as usize;
-    let start = buffer.iter_at_offset(presentation.anchor.start.min(count) as i32);
-    let end = buffer.iter_at_offset(presentation.anchor.end.min(count) as i32);
-    let a = view.iter_location(&start);
-    let b = view.iter_location(&end);
-    let visible = view.visible_rect();
-    let (x0, x1) = if a.y() == b.y() {
-        (a.x(), (b.x() + b.width()).max(a.x() + 1))
-    } else {
-        (visible.x(), visible.x() + visible.width())
-    };
-    let (y0, y1) = (a.y(), b.y() + b.height());
-    let top = y0.max(visible.y());
-    let bottom = y1.min(visible.y() + visible.height());
-    let left = x0.max(visible.x());
-    let right = x1.min(visible.x() + visible.width());
-    if bottom <= top || right <= left {
-        return None;
-    }
-    let (wx, wy) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, left, top);
-    Some(gdk::Rectangle::new(wx, wy, right - left, bottom - top))
+    crate::reference_hover::anchor_rect(view, presentation.anchor.start, presentation.anchor.end)
 }
 
 fn anchor_text(view: &sourceview5::View, presentation: &EquationPreviewPresentation) -> String {
