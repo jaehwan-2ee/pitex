@@ -1761,6 +1761,8 @@ pub struct WorkspaceModel {
     /// Bumped when project files, selection, folders, or build-target badges
     /// change — the sidebar's file tree rebuilds only on a bump.
     pub files_revision: u64,
+    /// SSH mirror paths written by disk-only edits and not yet uploaded.
+    pending_disk_uploads: HashSet<PathBuf>,
 
     /// Linux has no sandbox lease — true whenever the filesystem allows it.
     pub read_write: bool,
@@ -1906,6 +1908,7 @@ impl WorkspaceModel {
             structure_revision: 0,
             cached_word_count: 0,
             files_revision: 0,
+            pending_disk_uploads: HashSet::new(),
             read_write: true,
             files: PlatformFileCapabilityBroker::new(),
             capability_lease: None,
@@ -2608,17 +2611,30 @@ impl WorkspaceModel {
         }
     }
 
-    /// Uploads the mirror on a worker thread after disk-only edits (Replace
-    /// all, TODO edits, reference updates): they leave no unsaved session
-    /// for a Save to pick up. A failure shows in the remote status.
+    /// Uploads, on a worker thread, the files disk-only edits wrote (Replace
+    /// all, TODO edits, reference updates): nothing marks them unsaved, so no
+    /// Save would. Other pending mirror changes stay local, and a running
+    /// build finishes reading its sources first (the build's end calls this
+    /// again).
     pub fn push_remote(&mut self) {
+        if self.pending_disk_uploads.is_empty() || self.is_building() {
+            return;
+        }
+        let written = std::mem::take(&mut self.pending_disk_uploads);
+        let Some(root) = self.project_url.clone() else { return };
+        // Absolute paths: anything left from an earlier project drops out here.
+        let paths: Vec<String> = written
+            .iter()
+            .filter_map(|url| Self::relative_path(url, &root).ok())
+            .map(|relative| relative.raw_value().to_string())
+            .collect();
         let Some(sink) = self.sink() else { return };
         let Some(remote) = self.remote.as_mut() else { return };
         remote.status = crate::remote::RemoteStatus::Syncing;
         let sync = remote.sync.clone();
         let root = sync.mirror.directory.clone();
         std::thread::spawn(move || {
-            let result = sync.push().map(|report| report.conflicts).map_err(|e| e.to_string());
+            let result = sync.push_paths(&paths).map(|report| report.conflicts).map_err(|e| e.to_string());
             let _ = sink.send(WorkspaceMessage::RemotePushFinished { root, result });
         });
     }
@@ -3690,18 +3706,19 @@ impl WorkspaceModel {
         if !matches!(outcome, DocumentSaveOutcome::Saved(_)) {
             return DiskTransform::NotWritten;
         }
+        if self.remote.is_some() {
+            self.pending_disk_uploads.insert(url.to_path_buf());
+        }
         self.process_disk_change(url, true);
         DiskTransform::Saved
     }
 
     fn edit_todo_on_disk(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
-        let outcome = self.transform_file_on_disk(&item.url, |disk| {
+        self.transform_file_on_disk(&item.url, |disk| {
             let (range, replacement) = Self::todo_transform_for(disk, item, &edit)?;
             Some(format!("{}{}{}", &disk[..range.start], replacement, &disk[range.end..]))
         });
-        if matches!(outcome, DiskTransform::Saved) {
-            self.push_remote();
-        }
+        self.push_remote();
     }
 
     fn is_active_document(&self, url: &Path) -> bool {
@@ -3778,7 +3795,6 @@ impl WorkspaceModel {
     ) -> Result<ProjectReplace, InvalidPattern> {
         let compiled = CompiledSearch::compile(options)?;
         let mut done = ProjectReplace::default();
-        let mut wrote_disk = false;
         for url in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
@@ -3799,15 +3815,12 @@ impl WorkspaceModel {
                 DiskTransform::Saved => {
                     done.files += 1;
                     done.matches += count;
-                    wrote_disk = true;
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
                 DiskTransform::NotWritten => {}
             }
         }
-        if wrote_disk {
-            self.push_remote();
-        }
+        self.push_remote();
         Ok(done)
     }
 
@@ -3923,7 +3936,7 @@ impl WorkspaceModel {
 
     pub fn append_todo_to_target(&mut self) {
         let Some(target) = self.todo_append_target() else { return };
-        let outcome = self.transform_file_on_disk(&target, |disk| {
+        self.transform_file_on_disk(&target, |disk| {
             let mut new_text = disk.to_string();
             if !new_text.is_empty() && !new_text.ends_with('\n') {
                 new_text.push('\n');
@@ -3931,9 +3944,7 @@ impl WorkspaceModel {
             new_text.push_str("% TODO: \n");
             Some(new_text)
         });
-        if matches!(outcome, DiskTransform::Saved) {
-            self.push_remote();
-        }
+        self.push_remote();
     }
 
     /// Rebuild the `\label` set and vocabulary the completion provider

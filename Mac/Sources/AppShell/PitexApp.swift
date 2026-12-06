@@ -3119,7 +3119,7 @@ final class WorkspaceModel: ObservableObject {
                   let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator) else { return nil }
             return nsText.replacingCharacters(in: bounds.range, with: replacement)
         }
-        if result == .saved { await pushRemote(); await refreshTodosFromDisk() }
+        if result == .saved { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
@@ -3129,7 +3129,18 @@ final class WorkspaceModel: ObservableObject {
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
             return diskText + separator + "% TODO: \n"
         }
-        if result == .saved { await pushRemote(); await refreshTodosFromDisk() }
+        if result == .saved { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
+    }
+
+    /// On SSH, uploads exactly the files a disk-only edit wrote: nothing marks
+    /// them unsaved, so no Save would. Other pending mirror changes stay local,
+    /// and a running remote build finishes reading its sources first.
+    @discardableResult
+    private func uploadDiskEdits(_ urls: [URL]) async -> String? {
+        guard remote != nil, let root = projectURL, !urls.isEmpty else { return nil }
+        let paths = Set(urls.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
+        await activeBuildTask?.value
+        return await pushRemote(only: paths)
     }
 
     // MARK: - Project search
@@ -3295,7 +3306,7 @@ final class WorkspaceModel: ObservableObject {
     func confirmProjectReplace() async {
         guard let replacement = projectReplacePreview, let options = projectSearchOptions else { return }
         projectReplacePreview = nil
-        var files = 0, matches = 0, skipped = 0, wroteDisk = false
+        var files = 0, matches = 0, skipped = 0, written: [URL] = []
         for file in projectSearchResults {
             if isActiveDocument(file.url) {
                 guard let textView = environment?.editor.textView,
@@ -3320,7 +3331,7 @@ final class WorkspaceModel: ObservableObject {
             case .saved:
                 files += 1
                 matches += count
-                wroteDisk = true
+                written.append(file.url)
             case .dirty:
                 skipped += 1
             case .notWritten:
@@ -3331,7 +3342,9 @@ final class WorkspaceModel: ObservableObject {
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
-        if wroteDisk { await pushRemote() }
+        if let failure = await uploadDiskEdits(written) {
+            note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)
+        }
         await refreshTodosFromDisk()
         // A query typed during the writes owns the list now; don't overwrite it.
         guard projectSearchRequest == options else { projectSearchNote = note; return }

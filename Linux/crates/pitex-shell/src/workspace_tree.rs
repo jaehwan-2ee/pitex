@@ -1568,9 +1568,7 @@ impl AppState {
                 applied_refs += update.replacements;
             }
         }
-        if applied_files > 0 {
-            self.model.push_remote();
-        }
+        self.model.push_remote();
         self.model.refresh_build_target();
         self.model.refresh_structure();
         self.refresh_after_document_change();

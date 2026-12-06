@@ -5473,6 +5473,8 @@ impl AppState {
                 self.refresh_pdf_ui();
                 self.restart_embedded_preview();
                 self.finish_remote_build_wait();
+                // Disk edits made during the build upload now.
+                self.model.push_remote();
                 // A completed run may leave a newer pending edit waiting
                 // for its deadline.
                 self.arm_live_timer();
@@ -5553,6 +5555,9 @@ impl AppState {
                 self.finish_remote_save(root, result);
             }
             WorkspaceMessage::RemotePushFinished { root, result } => {
+                if let Err(error) = &result {
+                    self.toast(&trn(self.language, "remote.build.upload_failed", &[error]));
+                }
                 self.model.apply_remote_push(&root, result);
                 self.refresh_remote_status();
             }
