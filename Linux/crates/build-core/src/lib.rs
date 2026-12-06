@@ -3189,7 +3189,8 @@ fn process_is_gone(pid: u32) -> bool {
     }
 }
 
-fn kept_pdf_backup(path: &Path) -> PathBuf {
+/// Where this process keeps its copy of a PDF over the cap during a build.
+pub fn kept_pdf_backup(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(format!(".pitex-restore-{}", std::process::id()));

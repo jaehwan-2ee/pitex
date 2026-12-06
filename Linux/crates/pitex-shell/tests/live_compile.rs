@@ -421,6 +421,11 @@ fn a_pdf_over_the_cap_is_shown_after_a_build() {
     let shown = fx.model.retained_pdf.as_ref().expect("a retained PDF");
     assert_eq!(shown.pdf.len() as u64, build_core::MAX_BUILD_PDF_BYTES + 1);
     assert!(shown.pdf.starts_with(b"%PDF-1.4 big"));
+    // One copy in the model: the build state shares the retained bytes.
+    assert!(matches!(
+        &fx.model.build_state,
+        WorkspaceBuildState::Succeeded { pdf, .. } if std::sync::Arc::ptr_eq(pdf, &shown.pdf)
+    ));
 }
 
 fn intermediate_success_then_latest_revision() {

@@ -767,7 +767,7 @@ public actor BuildOrchestrator {
     /// next build moves it back first, and fails while it cannot.
     private func finishKeptPDFRestore(_ url: URL) throws {
         guard unfinishedRestores.contains(url) else { return }
-        let backup = keptPDFBackup(url)
+        let backup = Self.keptPDFBackup(url)
         if rename(backup.path, url.path) != 0, fileManager.fileExists(atPath: backup.path) {
             throw BuildOrchestratorError.artifactRestorationFailed
         }
@@ -788,14 +788,15 @@ public actor BuildOrchestrator {
         }
     }
 
-    private func keptPDFBackup(_ url: URL) -> URL {
+    /// Where this process keeps its copy of a PDF over the cap during a build.
+    public static func keptPDFBackup(_ url: URL) -> URL {
         url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)")
     }
 
     private func preserveKeptPDF(_ url: URL, _ snapshot: inout PDFSnapshot) throws {
         guard snapshot.keptOnDisk else { return }
-        let backup = keptPDFBackup(url)
+        let backup = Self.keptPDFBackup(url)
         try? fileManager.removeItem(at: backup)
         do {
             try fileManager.copyItem(at: url, to: backup)

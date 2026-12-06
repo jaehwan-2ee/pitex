@@ -1301,10 +1301,7 @@ fn a_build_finishes_a_restore_that_never_finished() {
 fn a_backup_the_orchestrator_did_not_keep_is_left_alone() {
     let fixture = Fixture::new(&[]);
     std::fs::write(&fixture.output_url, b"GOOD").unwrap();
-    let mut name = std::ffi::OsString::from(".");
-    name.push(fixture.output_url.file_name().unwrap());
-    name.push(format!(".pitex-restore-{}", std::process::id()));
-    std::fs::write(fixture.output_url.with_file_name(name), b"STALE").unwrap();
+    std::fs::write(kept_pdf_backup(&fixture.output_url), b"STALE").unwrap();
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
         exit_code: 1,
         chunks: vec![],
@@ -1325,19 +1322,23 @@ fn a_backup_the_orchestrator_did_not_keep_is_left_alone() {
     assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"GOOD");
 }
 
+/// The name of a backup as the process `pid` on this machine writes it.
+fn backup_of(output: &std::path::Path, pid: u32) -> PathBuf {
+    let own = kept_pdf_backup(output);
+    let name = own.file_name().unwrap().to_str().unwrap();
+    let stem = name.strip_suffix(&std::process::id().to_string()).unwrap();
+    own.with_file_name(format!("{stem}{pid}"))
+}
+
 /// A build that died with its process left its hidden backup behind. The
-/// next build removes it, and leaves alone the backup of a process that is
-/// still running: that one is a build in progress.
+/// next build removes it. It leaves alone the backup of a process that is
+/// still running (a build in progress) and any backup that does not carry
+/// this machine's name: on a shared or synced folder another machine's
+/// build may be using it, and its pid means nothing here.
 #[test]
 fn a_build_removes_the_backup_a_dead_process_left() {
     use std::process::{Command, Stdio};
     let fixture = Fixture::new(&[]);
-    let backup = |pid: u32| {
-        let mut name = std::ffi::OsString::from(".");
-        name.push(fixture.output_url.file_name().unwrap());
-        name.push(format!(".pitex-restore-{pid}"));
-        fixture.output_url.with_file_name(name)
-    };
     let mut dead = if cfg!(windows) {
         Command::new("cmd").args(["/C", "exit"]).spawn().unwrap()
     } else {
@@ -1349,8 +1350,18 @@ fn a_build_removes_the_backup_a_dead_process_left() {
     } else {
         Command::new("sleep").arg("60").spawn().unwrap()
     };
-    std::fs::write(backup(dead.id()), b"abandoned").unwrap();
-    std::fs::write(backup(alive.id()), b"in progress").unwrap();
+    let name = fixture.output_url.file_name().unwrap().to_str().unwrap();
+    let elsewhere = fixture
+        .output_url
+        .with_file_name(format!(".{name}.pitex-restore-another-machine-{}", dead.id()));
+    let unnamed = fixture
+        .output_url
+        .with_file_name(format!(".{name}.pitex-restore-{}", dead.id()));
+    std::fs::write(backup_of(&fixture.output_url, dead.id()), b"abandoned").unwrap();
+    std::fs::write(backup_of(&fixture.output_url, alive.id()), b"in progress").unwrap();
+    std::fs::write(&elsewhere, b"another machine").unwrap();
+    // The same file as the abandoned one until backups carry the machine's name.
+    let _ = std::fs::write(&unnamed, b"another machine, older version");
 
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Success {
         chunks: vec![],
@@ -1366,11 +1377,14 @@ fn a_build_removes_the_backup_a_dead_process_left() {
         )
         .unwrap();
     let built = orchestrator.build(BuildID::new("sweep").unwrap(), EventRecorder::new().handler());
-    let left = restore_files(&fixture.output_url);
+    let mut left = restore_files(&fixture.output_url);
+    left.sort();
     alive.kill().unwrap();
     alive.wait().unwrap();
     built.unwrap();
-    assert_eq!(left, vec![backup(alive.id())]);
+    let mut expected = vec![backup_of(&fixture.output_url, alive.id()), elsewhere, unnamed];
+    expected.sort();
+    assert_eq!(left, expected);
 }
 
 fn restore_files(output: &std::path::Path) -> Vec<std::path::PathBuf> {

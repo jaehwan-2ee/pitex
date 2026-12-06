@@ -605,10 +605,7 @@ final class BuildOrchestratorTests: XCTestCase {
     func testABackupTheOrchestratorDidNotKeepIsLeftAlone() async throws {
         let fixture = try Fixture()
         try Data("GOOD".utf8).write(to: fixture.outputURL)
-        let stale = fixture.outputURL.deletingLastPathComponent().appendingPathComponent(
-            ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)"
-        )
-        try Data("STALE".utf8).write(to: stale)
+        try Data("STALE".utf8).write(to: BuildOrchestrator.keptPDFBackup(fixture.outputURL))
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
             .failure(exitCode: 1, chunks: [], partialPDF: nil)
         ]))
@@ -620,19 +617,29 @@ final class BuildOrchestratorTests: XCTestCase {
     }
 
     /// A build that died with its process left its hidden backup behind. The
-    /// next build removes it, and leaves alone the backup of a process that
-    /// is still running: that one is a build in progress.
+    /// next build removes it. It leaves alone the backup of a process that
+    /// is still running (a build in progress) and any backup that does not
+    /// carry this machine's name: on a shared or synced folder another
+    /// machine's build may be using it, and its pid means nothing here.
     func testABuildRemovesTheBackupADeadProcessLeft() async throws {
         let fixture = try Fixture()
         let directory = fixture.outputURL.deletingLastPathComponent()
-        func backup(_ pid: Int32) -> String { ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(pid)" }
+        let own = BuildOrchestrator.keptPDFBackup(fixture.outputURL).lastPathComponent
+        let stem = String(own.dropLast("\(ProcessInfo.processInfo.processIdentifier)".count))
         let dead = Process()
         dead.executableURL = URL(fileURLWithPath: "/bin/sh")
         dead.arguments = ["-c", "exit 0"]
         try dead.run()
         dead.waitUntilExit()
-        try Data("abandoned".utf8).write(to: directory.appendingPathComponent(backup(dead.processIdentifier)))
-        try Data("in progress".utf8).write(to: directory.appendingPathComponent(backup(getppid())))
+        let abandoned = "\(stem)\(dead.processIdentifier)"
+        let inProgress = "\(stem)\(getppid())"
+        let elsewhere = ".\(fixture.outputURL.lastPathComponent).pitex-restore-another-machine-\(dead.processIdentifier)"
+        let unnamed = ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(dead.processIdentifier)"
+        for name in [abandoned, inProgress, elsewhere] {
+            try Data(name.utf8).write(to: directory.appendingPathComponent(name))
+        }
+        // The same file as the abandoned one until backups carry the machine's name.
+        try Data(unnamed.utf8).write(to: directory.appendingPathComponent(unnamed))
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
             .success(chunks: [], pdf: Data("pdf".utf8))
         ]))
@@ -640,7 +647,7 @@ final class BuildOrchestratorTests: XCTestCase {
 
         _ = try await orchestrator.build(id: try BuildID(rawValue: "sweep"))
 
-        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [backup(getppid())])
+        XCTAssertEqual(try restoreFiles(next: fixture.outputURL).sorted(), [inProgress, elsewhere, unnamed].sorted())
     }
 
     func testTheBuildLogStopsAtTheCapAndDropsTheRest() {
