@@ -573,6 +573,20 @@ final class BuildOrchestratorTests: XCTestCase {
         BuildLogCap.append("more", to: &log, limit: 12)
         XCTAssertEqual(log, stopped)
     }
+
+    /// The cut never splits a scalar, and the bytes a scalar cut leaves
+    /// under the cap never take a second chunk or a second mark.
+    func testATruncatedBuildLogNeverGrowsAgain() {
+        let mark = "\n[build log truncated]\n"
+        let limit = 5 + mark.utf8.count + 5
+        var log = ""
+        BuildLogCap.append("hello", to: &log, limit: limit)
+        BuildLogCap.append(String(repeating: "한", count: 20), to: &log, limit: limit)
+        XCTAssertEqual(log, "hello한" + mark)
+        BuildLogCap.append("y", to: &log, limit: limit)
+        BuildLogCap.append(String(repeating: "z", count: 40), to: &log, limit: limit)
+        XCTAssertEqual(log, "hello한" + mark)
+    }
 }
 
 /// A sparse file one byte over the in-memory PDF cap.

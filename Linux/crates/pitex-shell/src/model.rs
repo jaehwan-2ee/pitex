@@ -6993,6 +6993,19 @@ mod build_log_cap {
     }
 
     #[test]
+    fn a_truncated_build_log_never_grows_again() {
+        let mark = "\n[build log truncated]\n";
+        let limit = 5 + mark.len() + 5;
+        let mut log = String::new();
+        append_build_log_capped(&mut log, "hello", limit);
+        append_build_log_capped(&mut log, &"한".repeat(20), limit);
+        assert_eq!(log, format!("hello한{mark}"));
+        append_build_log_capped(&mut log, "y", limit);
+        append_build_log_capped(&mut log, &"z".repeat(40), limit);
+        assert_eq!(log, format!("hello한{mark}"));
+    }
+
+    #[test]
     fn directive_scanner_matches_full_lexer_comments_and_documentclass() {
         let cases = [
             "\\documentclass{article}\n% \\subfile{no}\n\\bibliography{refs}",
