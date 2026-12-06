@@ -269,6 +269,11 @@ final class SettingsStore: ObservableObject {
                                       forKey: "pitex.pref.equationPreview.delay")
         }
     }
+    /// `pitex.pref.referenceHover.enabled` — previews of `\cite`, `\ref`,
+    /// `\input` and `\includegraphics` targets on hover.
+    @Published var referenceHoverEnabled: Bool {
+        didSet { UserDefaults.standard.set(referenceHoverEnabled, forKey: "pitex.pref.referenceHover.enabled") }
+    }
     /// Devices for "Open via SSH" (Settings → SSH).
     @Published var sshConnections: [SSHConnection] {
         didSet {
@@ -322,6 +327,7 @@ final class SettingsStore: ObservableObject {
         equationPreviewPlacement = "above"
         equationPreviewRenderer = "fast"
         equationPreviewDelayMilliseconds = 80
+        referenceHoverEnabled = true
         sshConnections = []
         lastSSHConnectionID = nil
         reload()
@@ -388,6 +394,7 @@ final class SettingsStore: ObservableObject {
         equationPreviewPlacement = Self.equationPreviewPlacementValue(defaults.string(forKey: "pitex.pref.equationPreview.placement"))
         equationPreviewRenderer = Self.equationPreviewRendererValue(defaults.string(forKey: "pitex.pref.equationPreview.renderer"))
         equationPreviewDelayMilliseconds = Self.equationPreviewDelayValue(defaults.object(forKey: "pitex.pref.equationPreview.delay") as? Int)
+        referenceHoverEnabled = defaults.object(forKey: "pitex.pref.referenceHover.enabled") as? Bool ?? true
         sshConnections = defaults.data(forKey: "pitex.pref.ssh.connections")
             .flatMap { try? JSONDecoder().decode([SSHConnection].self, from: $0) } ?? []
         lastSSHConnectionID = defaults.string(forKey: "pitex.pref.ssh.lastConnection").flatMap(UUID.init(uuidString:))
@@ -836,6 +843,10 @@ struct SettingsView: View {
                 Text("settings.editor.equation_preview.footnote")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("settings.reference_hover", isOn: $store.referenceHoverEnabled)
+                    .accessibilityIdentifier("pitex.settings.referenceHover")
             }
             Section("SyncTeX") {
                 Toggle("settings.synctex.inverse_highlight", isOn: $store.inverseSyncHighlight)

@@ -13,6 +13,7 @@ import LanguageCore
 import MacPlatform
 import ProjectCore
 import ProjectFeature
+import QuickLookThumbnailing
 import SyncTeXCore
 import SwiftUI
 import TexDomain
@@ -1088,7 +1089,8 @@ final class WorkspaceModel: ObservableObject {
             let equationPreview = EquationPreviewController()
             equationPreview.workspace = EquationPreviewController.Workspace(
                 openText: { [weak self] url in await self?.openDocumentText(url) },
-                projectRoot: root
+                projectRoot: root,
+                referencePreview: { [weak self] text, offset in await self?.referencePreview(in: text, at: offset) }
             )
             self.equationPreview = equationPreview
 
@@ -3244,12 +3246,7 @@ final class WorkspaceModel: ObservableObject {
                 || ["ltx", "def", "cfg", "clo", "dtx", "pgf", "pdf_tex", "mps", "ps"].contains(type)
         }
         if token.kind == .graphic {
-            var resolver = TeXProjectResolver()
-            resolver.diskCache = resolverDiskCache
-            if let text = environment?.editor.textView.string { resolver.activeText = (active, text) }
-            guard let url = resolver.graphic(token.key, in: active, main: buildSourceURL() ?? active), isOpenable(url) else {
-                return showNavigationNote(missing)
-            }
+            guard let url = resolveGraphic(token.key, in: active), isOpenable(url) else { return showNavigationNote(missing) }
             NSWorkspace.shared.open(url)
             return
         }
@@ -3368,6 +3365,61 @@ final class WorkspaceModel: ObservableObject {
         }
         showNavigationNote(String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)"))
         return nil
+    }
+
+    /// The file `\includegraphics{name}` in `file` loads, found like the build does.
+    private func resolveGraphic(_ name: String, in file: URL) -> URL? {
+        var resolver = TeXProjectResolver()
+        resolver.diskCache = resolverDiskCache
+        if let text = environment?.editor.textView.string { resolver.activeText = (file, text) }
+        return resolver.graphic(name, in: file, main: buildSourceURL() ?? file)
+    }
+
+    /// What hovering the reference key at `utf16Offset` of the active
+    /// document's `text` shows: a citation's entry, a label's context and
+    /// place, an included file's path and first heading, a graphic's
+    /// thumbnail and path. Nil for anything else.
+    func referencePreview(in text: String, at utf16Offset: Int) async -> ReferencePreview? {
+        let string = text as NSString
+        guard utf16Offset <= string.length, let active = activeDocumentURL,
+              let token = ReferenceToken.at(source: text, utf8Offset: string.substring(to: utf16Offset).utf8.count)
+        else { return nil }
+        let start = String(decoding: text.utf8.prefix(token.range.utf8Offset), as: UTF8.self).utf16.count
+        let range = NSRange(location: start, length: token.key.utf16.count)
+        let rootPrefix = (projectURL?.resolvingSymlinksInPath().standardizedFileURL.path ?? "") + "/"
+        func shown(_ path: String) -> String { path.hasPrefix(rootPrefix) ? String(path.dropFirst(rootPrefix.count)) : path }
+        // The popover clips; a long title or author list is cut.
+        func lines(_ values: [String?]) -> String {
+            values.compactMap { $0 }.map { $0.count > 100 ? String($0.prefix(100)) + "…" : $0 }.joined(separator: "\n")
+        }
+        switch token.kind {
+        case .citation:
+            guard let item = bibliographyItems.first(where: { $0.entry.key == token.key }) else { return nil }
+            let entry = item.entry
+            return ReferencePreview(range: range, text: lines([entry.key, entry.title, entry.author, entry.year, item.url.lastPathComponent]))
+        case .reference:
+            guard let label = labelItems.first(where: { $0.name == token.key }) else { return nil }
+            let place = "\((label.file ?? active).lastPathComponent):\(label.line)"
+            return ReferencePreview(range: range, text: lines([label.name, languageIndex?.labelDetails[label.name], place]))
+        case .include:
+            guard let indexed = languageIndex,
+                  let id = indexed.index.definition(
+                    of: token, from: active.resolvingSymlinksInPath().standardizedFileURL.path, root: indexed.root)?.sourceID,
+                  FileManager.default.fileExists(atPath: id) else { return nil }
+            return ReferencePreview(range: range, text: lines([shown(id), indexed.index.snapshots[id]?.outline.first?.title]))
+        case .graphic:
+            guard let url = resolveGraphic(token.key, in: active) else { return nil }
+            let scale = environment?.editor.textView.window?.backingScaleFactor ?? 2
+            let thumbnail = await Task.detached(priority: .userInitiated) {
+                let request = QLThumbnailGenerator.Request(
+                    fileAt: url, size: CGSize(width: 240, height: 180), scale: scale, representationTypes: .thumbnail)
+                return (try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request))
+                    .map { CroppedImage(image: $0.cgImage) }
+            }.value
+            return ReferencePreview(range: range, text: shown(url.path), image: thumbnail?.image, scale: scale)
+        case .label, .bibliography:
+            return nil
+        }
     }
 
     /// The reference-like token at the caret of the live editor text.
