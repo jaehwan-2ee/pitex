@@ -259,7 +259,7 @@ impl CompletionContextDetector {
     /// Command name ending just before `brace` (the `{` index), skipping
     /// trailing whitespace, `*`, and `[…]` optional args. Returns None when
     /// the text before the brace is not a `\name` sequence.
-    pub(crate) fn command_name(units: &[u8], brace: usize) -> Option<String> {
+    fn command_name(units: &[u8], brace: usize) -> Option<String> {
         let mut index = brace;
         while index > 0 && is_whitespace(units[index - 1]) {
             index -= 1;

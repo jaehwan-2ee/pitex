@@ -50,112 +50,129 @@ pub struct ReferenceToken {
 const WINDOW: usize = 1024;
 
 impl ReferenceToken {
-    /// The key at `utf8_offset`: inside the `{…}` argument of a reference-like
-    /// command (both braces count as inside) or on its name (the first key).
-    /// None in a `%` comment, on a list separator, and for empty keys.
+    /// The key at `utf8_offset` in the nearest navigable command before it
+    /// whose name or `{…}` argument holds it (a caret on a brace touches the
+    /// key beside it; one on the name takes the first key). None in a `%`
+    /// comment, on a list separator, and for empty keys.
     pub fn at(source: &str, utf8_offset: usize) -> Option<Self> {
         let bytes = source.as_bytes();
-        if utf8_offset > bytes.len() {
+        if bytes.is_empty() || utf8_offset > bytes.len() {
             return None;
         }
         let (lo, hi) = window(bytes, utf8_offset);
-        let w = &bytes[lo..hi];
-        let caret = utf8_offset - lo;
-        let mut line = caret;
-        while line > 0 && !matches!(w[line - 1], b'\n' | b'\r') {
+        let mut line = utf8_offset;
+        while line > lo && !matches!(bytes[line - 1], b'\n' | b'\r') {
             line -= 1;
         }
-        if (line..caret).any(|i| w[i] == b'%' && !escaped(w, i)) {
+        if (line..utf8_offset).any(|i| bytes[i] == b'%' && !escaped(bytes, i)) {
             return None;
         }
-        let token = |open: usize, offset: Option<usize>| -> Option<Self> {
-            let command = CompletionContextDetector::command_name(w, open)?;
-            let kind = ReferenceTokenKind::of(&command)?;
-            let close = closing_brace(w, open)?;
-            let spans = key_spans(w, open + 1, close, kind.is_list());
-            let (start, end) = match offset {
-                Some(offset) => {
-                    let offset = offset.clamp(open + 1, close);
-                    *spans.iter().find(|(start, end)| (*start..=*end).contains(&offset))?
-                }
-                None => *spans.first()?,
-            };
-            Some(Self {
-                kind,
-                key: source.get(lo + start..lo + end)?.to_string(),
-                range: SourceRange { utf8_offset: (lo + start) as i64, utf8_length: (end - start) as i64 },
-                command,
-            })
-        };
-        // The group around the caret, or the one it just closed.
-        let mut enclosing = None;
-        let mut index = caret;
-        while index > 0 {
-            index -= 1;
-            if escaped(w, index) {
+        for backslash in (lo..=utf8_offset.min(bytes.len() - 1)).rev() {
+            if bytes[backslash] != b'\\' || escaped(bytes, backslash) {
                 continue;
             }
-            match w[index] {
-                b'{' => enclosing = Some(index),
-                b'}' if index + 1 == caret => enclosing = opening_brace(w, index),
-                b'}' => {}
-                _ => continue,
+            let Some(command) = Command::parse(bytes, backslash, hi) else { continue };
+            if utf8_offset <= command.name_end {
+                return command.token(source, command.spans.first());
             }
-            break;
-        }
-        if let Some(found) = enclosing.and_then(|open| token(open, Some(caret))) {
-            return Some(found);
-        }
-        // The group the caret sits just before.
-        if w.get(caret) == Some(&b'{') && !escaped(w, caret) {
-            if let Some(found) = token(caret, Some(caret)) {
-                return Some(found);
+            if (command.open..=command.close + 1).contains(&utf8_offset) {
+                let caret = utf8_offset.clamp(command.open + 1, command.close);
+                return command.token(source, command.spans.iter().find(|(start, end)| (*start..=*end).contains(&caret)));
             }
         }
-        // The command name under the caret.
-        let name_start = if w.get(caret) == Some(&b'\\') {
-            caret + 1
-        } else {
-            let mut start = caret;
-            while start > 0 && w[start - 1].is_ascii_alphabetic() {
-                start -= 1;
-            }
-            if start == 0 || w[start - 1] != b'\\' {
-                return None;
-            }
-            start
-        };
-        if escaped(w, name_start - 1) {
-            return None;
-        }
-        let mut name_end = name_start;
-        while name_end < w.len() && w[name_end].is_ascii_alphabetic() {
-            name_end += 1;
-        }
-        token(brace_after_name(w, name_end)?, None)
+        None
     }
 
     /// The keys of the command occupying `command_range` (a parser record's
     /// whole `\cmd[..]{a, b}` span) with their exact UTF-8 spans, in order.
     pub fn key_spans(source: &str, command_range: SourceRange) -> Vec<(String, SourceRange)> {
-        let bytes = source.as_bytes();
         let start = command_range.utf8_offset as usize;
-        let end = (start + command_range.utf8_length as usize).min(bytes.len());
-        let Some(w) = bytes.get(..end) else { return Vec::new() };
-        let mut name_end = start + 1;
-        while name_end < end && w[name_end].is_ascii_alphabetic() {
-            name_end += 1;
+        let end = (start + command_range.utf8_length as usize).min(source.len());
+        let Some(command) = Command::parse(source.as_bytes(), start, end) else { return Vec::new() };
+        command.spans.iter().filter_map(|span| command.token(source, Some(span)).map(|t| (t.key, t.range))).collect()
+    }
+}
+
+/// A navigable `\name*[…]{…}`, shaped the way the outline parser reads it.
+struct Command {
+    kind: ReferenceTokenKind,
+    name: String,
+    name_end: usize,
+    /// The argument's `{` and matching `}`.
+    open: usize,
+    close: usize,
+    spans: Vec<(usize, usize)>,
+}
+
+impl Command {
+    fn parse(bytes: &[u8], backslash: usize, limit: usize) -> Option<Self> {
+        let whitespace = |c: u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r');
+        if bytes.get(backslash) != Some(&b'\\') {
+            return None;
         }
-        let Some(name) = source.get(start + 1..name_end) else { return Vec::new() };
-        let list = ReferenceTokenKind::of(name).is_some_and(ReferenceTokenKind::is_list);
-        let Some(open) = brace_after_name(w, name_end) else { return Vec::new() };
-        let Some(close) = closing_brace(w, open) else { return Vec::new() };
-        key_spans(w, open + 1, close, list)
-            .into_iter()
-            .map(|(s, e)| {
-                (source[s..e].to_string(), SourceRange { utf8_offset: s as i64, utf8_length: (e - s) as i64 })
-            })
-            .collect()
+        let mut index = backslash + 1;
+        while index < limit && bytes[index].is_ascii_alphabetic() {
+            index += 1;
+        }
+        let name = std::str::from_utf8(&bytes[backslash + 1..index]).ok()?;
+        let kind = ReferenceTokenKind::of(name)?;
+        let name_end = index;
+        if index < limit && bytes[index] == b'*' {
+            index += 1;
+        }
+        loop {
+            let mut cursor = index;
+            while cursor < limit && whitespace(bytes[cursor]) {
+                cursor += 1;
+            }
+            if cursor >= limit || bytes[cursor] != b'[' {
+                break;
+            }
+            let mut depth = 0;
+            while cursor < limit {
+                match bytes[cursor] {
+                    b'\\' => cursor += 1,
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if cursor >= limit {
+                return None;
+            }
+            index = cursor + 1;
+        }
+        while index < limit && whitespace(bytes[index]) {
+            index += 1;
+        }
+        if index >= limit || bytes[index] != b'{' {
+            return None;
+        }
+        let close = closing_brace(&bytes[..limit], index)?;
+        Some(Self {
+            kind,
+            name: name.to_string(),
+            name_end,
+            open: index,
+            close,
+            spans: key_spans(bytes, index + 1, close, kind.is_list()),
+        })
+    }
+
+    fn token(&self, source: &str, span: Option<&(usize, usize)>) -> Option<ReferenceToken> {
+        let &(start, end) = span?;
+        Some(ReferenceToken {
+            kind: self.kind,
+            key: source.get(start..end)?.to_string(),
+            range: SourceRange { utf8_offset: start as i64, utf8_length: (end - start) as i64 },
+            command: self.name.clone(),
+        })
     }
 }
 
@@ -279,36 +296,6 @@ fn escaped(w: &[u8], index: usize) -> bool {
     w[..index].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1
 }
 
-/// The `{` after a command name, past `*`, whitespace and `[…]` arguments.
-fn brace_after_name(w: &[u8], name_end: usize) -> Option<usize> {
-    let mut index = name_end;
-    loop {
-        match *w.get(index)? {
-            b' ' | b'\t' | b'\n' | b'\r' | b'*' => index += 1,
-            b'{' => return Some(index),
-            b'[' => {
-                let mut depth = 0;
-                loop {
-                    match *w.get(index)? {
-                        b'\\' => index += 1,
-                        b'[' => depth += 1,
-                        b']' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    index += 1;
-                }
-                index += 1;
-            }
-            _ => return None,
-        }
-    }
-}
-
 /// The `}` closing the group opened at `open`, skipping escapes and comments.
 fn closing_brace(w: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0;
@@ -332,27 +319,6 @@ fn closing_brace(w: &[u8], open: usize) -> Option<usize> {
             _ => {}
         }
         index += 1;
-    }
-    None
-}
-
-/// The `{` the `}` at `close` closes.
-fn opening_brace(w: &[u8], close: usize) -> Option<usize> {
-    let mut depth = 0;
-    for index in (0..=close).rev() {
-        if escaped(w, index) {
-            continue;
-        }
-        match w[index] {
-            b'}' => depth += 1,
-            b'{' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
     }
     None
 }

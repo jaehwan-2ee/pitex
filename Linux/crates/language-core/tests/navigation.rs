@@ -122,6 +122,15 @@ fn offsets_and_spans_are_utf8() {
 }
 
 #[test]
+fn the_nearest_command_wins_and_arguments_keep_nested_braces_but_not_comments() {
+    assert_eq!(key("\\ref{a}|\\ref{b}").as_deref(), Some("b"));
+    assert_eq!(key("\\includegraphics{fig/{a}.p|ng}").as_deref(), Some("fig/{a}.png"));
+    assert_eq!(key("\\cite{k1,% note\n  k|2}").as_deref(), Some("k2"));
+    let source = "\\cref{a,% note\n a}";
+    assert_eq!(ProjectLanguageIndex::rename_label(source, "a", "b"), ("\\cref{b,% note\n b}".to_string(), 2));
+}
+
+#[test]
 fn key_spans_of_a_parsed_command_range() {
     let source = "x \\cref[s]{ a ,b,a} y\n\\label{ k }";
     let snapshot = LanguageFileSnapshot::parse_structure("a.tex", 0, source, TeXDialect::Latex).unwrap();
