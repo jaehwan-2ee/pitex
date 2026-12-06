@@ -190,7 +190,8 @@ mod runtime_tests {
         std::fs::write(&ext_file, "External").unwrap();
         let copy_plan = plan_copy_in(&[ext_file], &chapters, &project).unwrap();
         assert!(copy_plan[0].conflict);
-        let created = execute_copy_in(&copy_plan, ConflictChoice::KeepBoth, &mut |_| Ok(())).unwrap();
+        let (created, error) = execute_copy_in(&copy_plan, ConflictChoice::KeepBoth, &mut |_| Ok(()));
+        assert!(error.is_none());
         assert_eq!(created.len(), 1);
         assert!(created[0].ends_with("intro (1).tex"));
 

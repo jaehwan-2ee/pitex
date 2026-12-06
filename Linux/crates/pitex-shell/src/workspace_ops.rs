@@ -761,38 +761,51 @@ pub fn plan_copy_in(
     Ok(ops)
 }
 
+/// The items a batch finished, and the first error. A failed item never
+/// stops the rest (as on the Mac), and the caller always books what was done.
+pub type BatchOutcome<T> = (Vec<T>, Option<WorkspaceOpError>);
+
 pub fn execute_copy_in(
     ops: &[TransferOp],
     policy: ConflictChoice,
     trash_existing: &mut dyn FnMut(&Path) -> Result<(), String>,
-) -> Result<Vec<PathBuf>, WorkspaceOpError> {
-    if policy == ConflictChoice::Cancel {
-        return Ok(Vec::new());
-    }
+) -> BatchOutcome<PathBuf> {
     let mut created = Vec::new();
-    for op in ops {
-        let final_dest = if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
-            match policy {
-                ConflictChoice::Cancel => return Ok(created),
-                ConflictChoice::Skip => continue,
-                ConflictChoice::KeepBoth => next_available_conflict_name(&op.dest, op.is_dir),
-                ConflictChoice::Replace => {
-                    if lexical_normalize(&op.source) == lexical_normalize(&op.dest) {
-                        continue;
-                    }
-                    if std::fs::symlink_metadata(&op.dest).is_ok() {
-                        trash_existing(&op.dest).map_err(WorkspaceOpError::Io)?;
-                    }
-                    op.dest.clone()
-                }
-            }
-        } else {
-            op.dest.clone()
-        };
-        copy_entry_recursive(&op.source, &final_dest)?;
-        created.push(final_dest);
+    let mut first_error = None;
+    if policy == ConflictChoice::Cancel {
+        return (created, first_error);
     }
-    Ok(created)
+    for op in ops {
+        let copied = (|| {
+            let final_dest = if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
+                match policy {
+                    ConflictChoice::Cancel | ConflictChoice::Skip => return Ok(None),
+                    ConflictChoice::KeepBoth => next_available_conflict_name(&op.dest, op.is_dir),
+                    ConflictChoice::Replace => {
+                        if lexical_normalize(&op.source) == lexical_normalize(&op.dest) {
+                            return Ok(None);
+                        }
+                        if std::fs::symlink_metadata(&op.dest).is_ok() {
+                            trash_existing(&op.dest).map_err(WorkspaceOpError::Io)?;
+                        }
+                        op.dest.clone()
+                    }
+                }
+            } else {
+                op.dest.clone()
+            };
+            copy_entry_recursive(&op.source, &final_dest)?;
+            Ok(Some(final_dest))
+        })();
+        match copied {
+            Ok(Some(dest)) => created.push(dest),
+            Ok(None) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    (created, first_error)
 }
 
 pub fn plan_move(
@@ -847,35 +860,44 @@ pub fn execute_move(
     ops: &[TransferOp],
     policy: ConflictChoice,
     trash_existing: &mut dyn FnMut(&Path) -> Result<(), String>,
-) -> Result<Vec<(PathBuf, PathBuf)>, WorkspaceOpError> {
-    if policy == ConflictChoice::Cancel {
-        return Ok(Vec::new());
-    }
+) -> BatchOutcome<(PathBuf, PathBuf)> {
     let mut moved = Vec::new();
-    for op in ops {
-        let final_dest = if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
-            match policy {
-                ConflictChoice::Cancel => return Ok(moved),
-                ConflictChoice::Skip => continue,
-                ConflictChoice::KeepBoth => next_available_conflict_name(&op.dest, op.is_dir),
-                ConflictChoice::Replace => {
-                    if std::fs::symlink_metadata(&op.dest).is_ok() {
-                        trash_existing(&op.dest).map_err(WorkspaceOpError::Io)?;
-                    }
-                    op.dest.clone()
-                }
-            }
-        } else {
-            op.dest.clone()
-        };
-        if let Some(parent) = final_dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-        }
-        std::fs::rename(&op.source, &final_dest)
-            .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))?;
-        moved.push((op.source.clone(), final_dest));
+    let mut first_error = None;
+    if policy == ConflictChoice::Cancel {
+        return (moved, first_error);
     }
-    Ok(moved)
+    for op in ops {
+        let result = (|| {
+            let final_dest = if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
+                match policy {
+                    ConflictChoice::Cancel | ConflictChoice::Skip => return Ok(None),
+                    ConflictChoice::KeepBoth => next_available_conflict_name(&op.dest, op.is_dir),
+                    ConflictChoice::Replace => {
+                        if std::fs::symlink_metadata(&op.dest).is_ok() {
+                            trash_existing(&op.dest).map_err(WorkspaceOpError::Io)?;
+                        }
+                        op.dest.clone()
+                    }
+                }
+            } else {
+                op.dest.clone()
+            };
+            if let Some(parent) = final_dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
+            }
+            std::fs::rename(&op.source, &final_dest)
+                .map_err(|e| WorkspaceOpError::Io(format!("Could not move {}: {e}", op.source.display())))?;
+            Ok(Some(final_dest))
+        })();
+        match result {
+            Ok(Some(dest)) => moved.push((op.source.clone(), dest)),
+            Ok(None) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    (moved, first_error)
 }
 
 pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
@@ -1582,34 +1604,34 @@ mod tests {
 
         // Cancel touches nothing.
         let mut trashed = Vec::new();
-        let created = execute_copy_in(&plan, ConflictChoice::Cancel, &mut |p| {
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::Cancel, &mut |p| {
             trashed.push(p.to_path_buf());
             Ok(())
-        })
-        .unwrap();
+        });
+        assert!(error.is_none());
         assert!(created.is_empty());
         assert_eq!(std::fs::read_to_string(figs.join("plot.png")).unwrap(), "old");
         assert!(!figs.join("new.png").exists());
 
         // Skip keeps existing untouched and copies only fresh file.
-        let created = execute_copy_in(&plan, ConflictChoice::Skip, &mut |_| Ok(())).unwrap();
+        let (created, _) = execute_copy_in(&plan, ConflictChoice::Skip, &mut |_| Ok(()));
         assert_eq!(created.len(), 1);
         assert_eq!(std::fs::read_to_string(figs.join("plot.png")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(figs.join("new.png")).unwrap(), "fresh-bytes");
 
         // KeepBoth writes `plot (1).png` without touching `plot.png`.
         let plan2 = plan_copy_in(std::slice::from_ref(&src_conflict), &figs, &project.0).unwrap();
-        let created = execute_copy_in(&plan2, ConflictChoice::KeepBoth, &mut |_| Ok(())).unwrap();
+        let (created, _) = execute_copy_in(&plan2, ConflictChoice::KeepBoth, &mut |_| Ok(()));
         assert_eq!(created, vec![figs.join("plot (1).png")]);
         assert_eq!(std::fs::read_to_string(figs.join("plot.png")).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(figs.join("plot (1).png")).unwrap(), "new-bytes");
 
         // Replace calls trash_existing before overwriting.
-        let created = execute_copy_in(&plan2, ConflictChoice::Replace, &mut |p| {
+        let (created, error) = execute_copy_in(&plan2, ConflictChoice::Replace, &mut |p| {
             trashed.push(p.to_path_buf());
             std::fs::remove_file(p).map_err(|e| e.to_string())
-        })
-        .unwrap();
+        });
+        assert!(error.is_none());
         assert_eq!(trashed, vec![figs.join("plot.png")]);
         assert_eq!(created, vec![figs.join("plot.png")]);
         assert_eq!(std::fs::read_to_string(figs.join("plot.png")).unwrap(), "new-bytes");
@@ -1630,11 +1652,35 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert!(plan[0].conflict);
 
-        let moved = execute_move(&plan, ConflictChoice::KeepBoth, &mut |_| Ok(())).unwrap();
+        let (moved, _) = execute_move(&plan, ConflictChoice::KeepBoth, &mut |_| Ok(()));
         assert_eq!(moved.len(), 1);
         assert!(moved[0].1.ends_with("ch (1).tex"));
         assert_eq!(std::fs::read_to_string(project.0.join("b/ch.tex")).unwrap(), "b-text");
         assert_eq!(std::fs::read_to_string(project.0.join("b/ch (1).tex")).unwrap(), "a-text");
+    }
+
+    #[test]
+    fn a_failed_item_never_stops_or_hides_the_rest_of_a_batch() {
+        let project = TempDir::new("partial");
+        std::fs::create_dir_all(project.0.join("b")).unwrap();
+        std::fs::write(project.0.join("kept.tex"), "kept").unwrap();
+        let op = |name: &str| TransferOp {
+            source: project.0.join(name),
+            dest: project.0.join("b").join(name),
+            conflict: false,
+            is_dir: false,
+        };
+        let ops = [op("vanished.tex"), op("kept.tex")];
+
+        let (copied, error) = execute_copy_in(&ops, ConflictChoice::Skip, &mut |_| Ok(()));
+        assert!(error.is_some());
+        assert_eq!(copied, vec![project.0.join("b/kept.tex")]);
+        std::fs::remove_file(project.0.join("b/kept.tex")).unwrap();
+
+        let (moved, error) = execute_move(&ops, ConflictChoice::Skip, &mut |_| Ok(()));
+        assert!(error.is_some());
+        assert_eq!(moved, vec![(project.0.join("kept.tex"), project.0.join("b/kept.tex"))]);
+        assert_eq!(std::fs::read_to_string(project.0.join("b/kept.tex")).unwrap(), "kept");
     }
 
     #[test]
