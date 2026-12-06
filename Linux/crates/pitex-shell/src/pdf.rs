@@ -72,6 +72,13 @@ pub enum PdfLinkTarget {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PdfPosition { pub page: usize, pub top: f64 }
 
+/// Schemes a PDF link may open in the system handler; anything else
+/// (`file:`, `javascript:`, custom handlers) could start local programs.
+pub fn pdf_uri_allowed(uri: &str) -> bool {
+    let scheme = uri.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+    uri.contains(':') && matches!(scheme.as_str(), "http" | "https" | "mailto")
+}
+
 /// A link's clickable area in top-left PDF points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdfLink { pub rect: SelectionRect, pub target: PdfLinkTarget }
@@ -351,8 +358,10 @@ impl PdfDocument {
         let page = usize::try_from((*dest).page_num).ok()?.checked_sub(1)?;
         let (_, height) = self.page_size(page)?;
         let top = match (*dest).kind {
-            POPPLER_DEST_XYZ if (*dest).change_flags & POPPLER_DEST_CHANGE_TOP != 0 => Some(height - (*dest).top),
-            POPPLER_DEST_FITH | POPPLER_DEST_FITR | POPPLER_DEST_FITBH => Some(height - (*dest).top),
+            // `null` top (change_top unset) keeps the current offset.
+            POPPLER_DEST_XYZ | POPPLER_DEST_FITH | POPPLER_DEST_FITBH
+                if (*dest).change_flags & POPPLER_DEST_CHANGE_TOP != 0 => Some(height - (*dest).top),
+            POPPLER_DEST_FITR => Some(height - (*dest).top),
             _ => None,
         };
         Some(PdfLinkTarget::Page { page, top: top.map(|t| t.clamp(0.0, height)) })
@@ -747,6 +756,24 @@ mod tests {
             b"<< /Type /Annot /Subtype /Link /Rect [10 500 60 520] /Dest /sec1 >>",
             b"<< /Type /Annot /Subtype /Link /Rect [10 400 60 420] /A << /S /Launch /F (evil.sh) >> >>",
         ]);
+        // `change_top` is its own bit: a null left keeps the top, a null top drops it.
+        let flags = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 800] /Annots [5 0 R 6 0 R 7 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 800] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 700 60 720] /Dest [4 0 R /XYZ null 600 null] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 600 60 620] /Dest [4 0 R /XYZ 0 null null] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 500 60 520] /Dest [4 0 R /FitH null] >>",
+        ]);
+        let mut flagged = PdfDocument::from_data(&flags).expect("flags pdf").links(0);
+        flagged.sort_by(|a, b| a.rect.y1.total_cmp(&b.rect.y1));
+        let tops: Vec<_> = flagged.iter().map(|l| l.target.clone()).collect();
+        assert_eq!(tops, [
+            PdfLinkTarget::Page { page: 1, top: Some(200.0) },
+            PdfLinkTarget::Page { page: 1, top: None },
+            PdfLinkTarget::Page { page: 1, top: None },
+        ]);
         let doc = PdfDocument::from_data(&pdf).expect("synthetic pdf");
         let mut links = doc.links(0);
         links.sort_by(|a, b| a.rect.y1.total_cmp(&b.rect.y1));
@@ -758,6 +785,16 @@ mod tests {
         assert!(links[2].contains(30.0, 290.0));
         assert!(!links[2].contains(30.0, 250.0));
         assert!(doc.links(1).is_empty());
+    }
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        for uri in ["https://example.com/", "HTTP://x", "mailto:a@b.c"] {
+            assert!(pdf_uri_allowed(uri), "{uri}");
+        }
+        for uri in ["file:///bin/sh", "javascript:alert(1)", "smb://host/share", "x-scheme:run", "relative/path", ""] {
+            assert!(!pdf_uri_allowed(uri), "{uri}");
+        }
     }
 
     #[test]

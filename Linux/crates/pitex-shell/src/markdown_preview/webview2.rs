@@ -265,6 +265,10 @@ impl Engine {
         };
     }
 
+    pub(super) fn follow_parent(&self) {
+        self.inner.follow_parent();
+    }
+
     /// Toast cover hint — see the module docs on airspace.
     pub(super) fn set_covered(&self, covered: bool) {
         self.inner.covered.set(covered);

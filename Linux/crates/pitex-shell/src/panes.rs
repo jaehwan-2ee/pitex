@@ -1911,8 +1911,15 @@ pub fn detach_preview(lang: &'static str) {
             return;
         }
         let (Some(paned), Some(main)) = (ui.inner_paned.borrow().clone(), ui.window.borrow().clone()) else { return };
-        let Some(preview) = paned.end_child() else { return };
-        paned.set_end_child(None::<&gtk4::Widget>);
+        // Flip Panels swaps the paned's children: find the preview's slot.
+        let Some(preview) = ui.pdf_column.borrow().as_ref().and_then(|c| c.parent()) else { return };
+        if paned.start_child().as_ref() == Some(&preview) {
+            paned.set_start_child(None::<&gtk4::Widget>);
+        } else if paned.end_child().as_ref() == Some(&preview) {
+            paned.set_end_child(None::<&gtk4::Widget>);
+        } else {
+            return;
+        }
         let window = gtk4::Window::new();
         window.set_application(main.application().as_ref());
         window.set_title(Some(&tr(lang, "preview.title")));
@@ -1952,24 +1959,35 @@ fn set_detach_button(detached: bool, lang: &'static str) {
 /// Returns the preview column to the inspector and closes its window; a
 /// no-op while attached (also runs when the project closes).
 pub fn attach_preview() {
-    let attached = UI.with(|ui| {
-        let Some(window) = ui.pdf_window.take() else { return false };
+    let window = UI.with(|ui| {
+        let window = ui.pdf_window.take()?;
         let preview = window.child();
         window.set_child(None::<&gtk4::Widget>);
         if let (Some(paned), Some(preview)) = (ui.inner_paned.borrow().as_ref(), preview) {
-            paned.set_end_child(Some(&preview));
+            // The empty slot, whichever side Flip Panels left it on.
+            if paned.start_child().is_none() {
+                paned.set_start_child(Some(&preview));
+            } else {
+                paned.set_end_child(Some(&preview));
+            }
         }
-        window.destroy();
-        true
+        window.set_visible(false);
+        Some(window)
     });
-    if !attached { return; }
-    // Moving the column back shows the inspector, whatever it was before.
-    if let Some(state) = STATE.with(|slot| slot.borrow().as_ref().cloned()) {
-        with_state_mut(&state, |s| {
-            s.model.inspector_visible = true;
-            s.refresh_console_visibility();
-        });
-    }
+    let Some(window) = window else { return };
+    let Some(state) = STATE.with(|slot| slot.borrow().as_ref().cloned()) else {
+        window.destroy();
+        return;
+    };
+    with_state_mut(&state, move |s| {
+        // A hidden Markdown preview never maps on the way back, so its
+        // WebView2 window is moved explicitly before its old parent dies.
+        s.markdown.follow_toplevel();
+        window.destroy();
+        // Moving the column back shows the inspector, whatever it was before.
+        s.model.inspector_visible = true;
+        s.refresh_console_visibility();
+    });
 }
 
 // ─── Settings ────────────────────────────────────────────────────────────────

@@ -191,6 +191,29 @@ fn detach_moves_the_preview_into_its_own_window(state: &Rc<RefCell<AppState>>, w
     assert_eq!(paned.end_child().as_ref(), Some(&column));
     assert!(column.is_visible());
     pump_until("the reattached column renders", || column.is_mapped() && shown(state, 2));
+
+    // Flip Panels puts the preview at the start: detach and attach keep the
+    // editor where it is and return the preview to its own slot.
+    let editor_side = paned.start_child().unwrap();
+    paned.set_start_child(None::<&gtk4::Widget>);
+    paned.set_end_child(None::<&gtk4::Widget>);
+    paned.set_start_child(Some(&column));
+    paned.set_end_child(Some(&editor_side));
+    crate::panes::detach_preview("en");
+    settle();
+    assert_eq!(paned.end_child().as_ref(), Some(&editor_side), "the editor stays in the window");
+    assert!(paned.start_child().is_none());
+    // The inspector toggle brings a detached preview back, as on the Mac.
+    state.borrow_mut().toggle_inspector_action();
+    settle();
+    assert!(UI.with(|ui| ui.pdf_window.borrow().is_none()));
+    assert_eq!(paned.start_child().as_ref(), Some(&column));
+    assert_eq!(paned.end_child().as_ref(), Some(&editor_side));
+    paned.set_start_child(None::<&gtk4::Widget>);
+    paned.set_end_child(None::<&gtk4::Widget>);
+    paned.set_start_child(Some(&editor_side));
+    paned.set_end_child(Some(&column));
+    settle();
 }
 
 #[test]

@@ -2531,6 +2531,11 @@ impl AppState {
         if self.model.git_diff.is_some() {
             return;
         }
+        // While detached the toggle brings the preview back, as on the Mac.
+        if UI.with(|ui| ui.pdf_window.borrow().is_some()) {
+            crate::panes::attach_preview();
+            return;
+        }
         self.model.inspector_visible = !self.model.inspector_visible;
         self.refresh_console_visibility();
     }
@@ -2897,8 +2902,7 @@ impl AppState {
                 self.scroll_pdf_to_position(crate::pdf::PdfPosition { page, top: top.unwrap_or(0.0) });
             }
             crate::pdf::PdfLinkTarget::Uri(uri) => {
-                let scheme = uri.split(':').next().unwrap_or("").to_ascii_lowercase();
-                if matches!(scheme.as_str(), "http" | "https" | "mailto") {
+                if crate::pdf::pdf_uri_allowed(&uri) {
                     self.open_external_uri(&uri);
                 }
             }
@@ -8558,11 +8562,7 @@ fn build_chrome(
     {
         let state = state.clone();
         pdf_toggle.connect_clicked(move |_| {
-            with_state_mut(&state, |s| {
-                if s.model.git_diff.is_some() { return; }
-                s.model.inspector_visible = !s.model.inspector_visible;
-                s.refresh_console_visibility();
-            });
+            with_state_mut(&state, |s| s.toggle_inspector_action());
         });
     }
     header.pack_end(&pdf_toggle);
@@ -9900,11 +9900,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     {
         let state = state.clone();
         inspector_btn.connect_clicked(move |_| {
-            with_state_mut(&state, |s| {
-                if s.model.git_diff.is_some() { return; }
-                s.model.inspector_visible = !s.model.inspector_visible;
-                s.refresh_console_visibility();
-            });
+            with_state_mut(&state, |s| s.toggle_inspector_action());
         });
     }
     footer.append(&inspector_btn);

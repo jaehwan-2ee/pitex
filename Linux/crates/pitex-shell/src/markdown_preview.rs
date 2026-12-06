@@ -490,6 +490,17 @@ impl MarkdownPreview {
     /// Airspace bookkeeping: a WebView2 child HWND can't be overdrawn by
     /// in-surface GTK widgets (toasts), so the web layer hides while one is
     /// open. Engines GTK composites itself ignore the hint.
+    /// The preview column moved to another toplevel (the detached preview
+    /// window): a native child window follows it even while unmapped.
+    pub fn follow_toplevel(&self) {
+        #[cfg(feature = "markdown-preview")]
+        if let Some(web) = self.web.borrow().as_ref() {
+            if let Some(engine) = web.engine.borrow().as_ref() {
+                engine.follow_parent();
+            }
+        }
+    }
+
     pub fn overlay_opened(&self) {
         #[cfg(feature = "markdown-preview")]
         self.note_overlay(1);
