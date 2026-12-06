@@ -832,6 +832,7 @@ impl AtomicDocumentStore {
         expected_baseline_hash: Option<DiskContentHash>,
     ) -> DocumentSaveOutcome {
         // Write through a symlinked file (refs.bib -> ~/bib/library.bib): the rename below would replace the link.
+        let shown = url;
         let resolved = std::fs::symlink_metadata(url)
             .is_ok_and(|meta| meta.file_type().is_symlink())
             .then(|| std::fs::canonicalize(url).ok())
@@ -887,11 +888,12 @@ impl AtomicDocumentStore {
 
         match result {
             Ok(outcome) => outcome,
+            // The path the user opened, not Windows' `\\?\` form of the target.
             Err(StoreError::Permission) => DocumentSaveOutcome::PermissionFailure {
-                path: url.to_string_lossy().into_owned(),
+                path: shown.to_string_lossy().into_owned(),
             },
             Err(_) => DocumentSaveOutcome::InterruptedWrite {
-                path: url.to_string_lossy().into_owned(),
+                path: shown.to_string_lossy().into_owned(),
             },
         }
     }
