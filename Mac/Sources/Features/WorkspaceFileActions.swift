@@ -980,6 +980,7 @@ extension WorkspaceModel {
         // there instead, as every draft once was: at once when no session can take the path (it is
         // already open, or the editor cannot address the name), after the rescan when the sidebar
         // does not list it.
+        if moved { await fileOperationProbe?("moved") }
         await environment?.editor.flushPendingChanges()
         var carried: [(url: URL, path: String)] = []
         for oldURL in migration.affectedOldURLs {
@@ -1037,6 +1038,7 @@ extension WorkspaceModel {
         }
         if let oldActive = active {
             let target = mapURL(oldActive)
+            await fileOperationProbe?("rebinding")
             activeDocumentURL = nil
             if projectFiles.contains(target), Self.isSourceFile(target),
                (try? Self.relativePath(for: target, root: migration.root)) != nil {

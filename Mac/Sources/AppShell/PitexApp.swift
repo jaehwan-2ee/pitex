@@ -551,6 +551,11 @@ final class WorkspaceModel: ObservableObject {
     var capabilityBroker: (any FileCapabilityBroker)?
     var capabilityLease: FileAccessLease?
     var registeredSessions: [DocumentSessionCore.DocumentSession] = []
+    /// Tools/check-workspace-sidebar.py answers the unsaved-changes prompt here; nil shows the alert.
+    var saveChangesChoice: (([String]) -> LocalCloseChoice)?
+    /// Tools/check-workspace-sidebar.py acts in the middle of a move: "moved" once the file is at its
+    /// new path, "rebinding" just before its tab is rebound.
+    var fileOperationProbe: ((String) async -> Void)?
     private var fileWatchers: [URL: DispatchSourceFileSystemObject] = [:]
     /// The file state at the last PROCESSED event (and at watcher start) per watched URL — see `fileChangedOnDisk`.
     private var watchedFileStates: [URL: WatchedFileState] = [:]
@@ -1574,6 +1579,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func promptSaveChanges(names: [String]) -> LocalCloseChoice {
+        if let saveChangesChoice { return saveChangesChoice(names) }
         let message: String
         let detail: String
         if names.count == 1 {

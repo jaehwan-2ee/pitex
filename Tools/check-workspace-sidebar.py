@@ -5,6 +5,7 @@ Usage: python3 Tools/check-workspace-sidebar.py <Build/Products/Release>
 Runs inside an isolated app bundle against a temporary project directory.
 """
 from pathlib import Path
+import os
 import plistlib
 import shutil
 import subprocess
@@ -158,6 +159,17 @@ import SwiftUI
             }
             require(workspace.documentSnapshot?.text == text, "Editor did not publish the edit")
         }
+        // New steps can be skipped by number (PITEX_WS_SKIP=3d,5b) to see each one fail on older code.
+        let skipSteps = Set((ProcessInfo.processInfo.environment["PITEX_WS_SKIP"] ?? "").split(separator: ",").map(String.init))
+        /// Appends text the way a keystroke would; false when the editor takes no input right now.
+        func typeIfAccepted(_ text: String) -> Bool {
+            guard let view = workspace.environment?.editor.textView else { return false }
+            let end = NSRange(location: view.string.utf16.count, length: 0)
+            guard view.isEditable, view.shouldChangeText(in: end, replacementString: text) else { return false }
+            view.replaceCharacters(in: end, with: text)
+            view.didChangeText()
+            return true
+        }
         let methodsSaved = "\\section{Methods}\nDetails.\n"
         let methodsDraft = "\\section{Methods}\nUnsaved draft.\n"
         await workspace.activateDocument(projectDir.appendingPathComponent("chapters/methods.tex"))
@@ -207,6 +219,119 @@ import SwiftUI
         require(workspace.documentSnapshot?.saveState == .clean, "Restoring the saved text must leave main.tex clean")
         print("PASS a reference update leaves a dirty buffer unsaved")
 
+        // 3d. Text the editor accepts while files move is never lost. First: text typed while the
+        // reference prompt is up (the update was planned before it).
+        if !skipSteps.contains("3d") {
+            await workspace.activateDocument(mainURL)
+            var typedDuringPrompt = false
+            let renamedWhileTyping = await workspace.renameWorkspaceItem(
+                at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in
+                    typedDuringPrompt = typeIfAccepted("% typed during the move\n")
+                    return .update
+                }
+            )
+            require(renamedWhileTyping, "Renaming intro.tex while typing in main.tex failed")
+            await workspace.environment?.editor.flushPendingChanges()
+            let afterTyping = workspace.environment?.editor.textView.string ?? ""
+            require(afterTyping.contains("\\input{chapters/overview}"), "main.tex must take the reference update: \(afterTyping)")
+            require(!typedDuringPrompt || afterTyping.contains("% typed during the move"),
+                    "The reference update dropped text typed during the move: \(afterTyping)")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            await workspace.activateDocument(mainURL)
+            await replaceEditorText(mainSaved)
+            let savedBack = await workspace.persistDirtySessions()
+            require(savedBack == nil && (try String(contentsOf: mainURL, encoding: .utf8)) == mainSaved, "main.tex must be back to its saved text")
+            print("PASS text typed during a reference update is not overwritten")
+        }
+
+        // 3e. Second: text typed in the last moment of a move, just before the tab is rebound.
+        if !skipSteps.contains("3e") {
+            await workspace.activateDocument(projectDir.appendingPathComponent("chapters/methods.tex"))
+            await replaceEditorText(methodsDraft)
+            var typedLate = false
+            workspace.fileOperationProbe = { phase in
+                if phase == "rebinding" { typedLate = typeIfAccepted("LATE\n") }
+            }
+            let renamedLate = await workspace.renameWorkspaceItem(
+                at: "chapters/methods.tex", to: "approach.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            workspace.fileOperationProbe = nil
+            require(renamedLate, "Renaming the dirty methods.tex failed")
+            await workspace.environment?.editor.flushPendingChanges()
+            let lateText = workspace.environment?.editor.textView.string ?? ""
+            require(lateText.contains("Unsaved draft."), "The draft must follow the rename: \(lateText)")
+            require(!typedLate || lateText.contains("LATE"), "Text typed in the last moment of a move was dropped: \(lateText)")
+            await replaceEditorText(methodsSaved)
+            let renamedLateBack = await workspace.renameWorkspaceItem(
+                at: "chapters/approach.tex", to: "methods.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(renamedLateBack, "Renaming approach.tex back failed")
+            print("PASS text typed in the last moment of a move is not dropped")
+        }
+
+        // 3f. A save started while the file is moving (Save or autosave during a slow SSH rename)
+        // waits for the move and then saves the moved draft. It must not report a conflict.
+        if !skipSteps.contains("3f") {
+            await workspace.activateDocument(projectDir.appendingPathComponent("chapters/methods.tex"))
+            await replaceEditorText(methodsDraft)
+            var saving: Task<String?, Never>?
+            workspace.fileOperationProbe = { phase in
+                guard phase == "moved" else { return }
+                saving = Task { @MainActor in await workspace.persistDirtySessions() }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            let renamedWhileSaving = await workspace.renameWorkspaceItem(
+                at: "chapters/methods.tex", to: "approach.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            workspace.fileOperationProbe = nil
+            require(renamedWhileSaving, "Renaming methods.tex while saving failed")
+            guard let saving else { fatalError("The move never reached the save probe") }
+            let saveProblem = await saving.value
+            require(saveProblem == nil, "A save started during a move failed: \(saveProblem ?? "")")
+            let movedOnDisk = try String(contentsOf: projectDir.appendingPathComponent("chapters/approach.tex"), encoding: .utf8)
+            require(movedOnDisk == methodsDraft && workspace.documentSnapshot?.saveState == .clean,
+                    "The save must land in the moved file: \(movedOnDisk) \(String(describing: workspace.documentSnapshot?.saveState))")
+            await replaceEditorText(methodsSaved)
+            let savedMethods = await workspace.persistDirtySessions()
+            require(savedMethods == nil, "Saving approach.tex failed: \(savedMethods ?? "")")
+            let renamedSavedBack = await workspace.renameWorkspaceItem(
+                at: "chapters/approach.tex", to: "methods.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(renamedSavedBack, "Renaming approach.tex back failed")
+            print("PASS a save started during a move waits and saves the moved draft")
+        }
+
+        // 3g. A file another program changes while the reference prompt is up keeps that change:
+        // the update planned before it is skipped for that file.
+        if !skipSteps.contains("3g") {
+            let citing = projectDir.appendingPathComponent("appendix.tex")
+            try "\\input{chapters/intro}\n".write(to: citing, atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            let renamedUnderEdit = await workspace.renameWorkspaceItem(
+                at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in
+                    try? "\\input{chapters/intro}\n% edited by another program\n".write(to: citing, atomically: true, encoding: .utf8)
+                    return .update
+                }
+            )
+            require(renamedUnderEdit, "Renaming intro.tex while appendix.tex changed failed")
+            let citingAfter = try String(contentsOf: citing, encoding: .utf8)
+            require(citingAfter.contains("% edited by another program"),
+                    "The reference update overwrote a change made after it was planned: \(citingAfter)")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo must restore intro.tex")
+            try fm.removeItem(at: citing)
+            await workspace.rescanProjectNow()
+            print("PASS a reference update skips a file that changed after it was planned")
+        }
+
         // 4. Duplicate (multi-select) + Undo.
         let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
         require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
@@ -223,6 +348,74 @@ import SwiftUI
         require(moved, "moveWorkspaceItems failed")
         require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/draft.tex").path), "Moved file missing")
         print("PASS move within tree")
+
+        // 5b. Two items with the same name from different folders, dropped into one folder.
+        if !skipSteps.contains("5b") {
+            for folder in ["dup/a", "dup/b"] {
+                try fm.createDirectory(at: projectDir.appendingPathComponent(folder), withIntermediateDirectories: true)
+                try "\(folder)\n".write(to: projectDir.appendingPathComponent("\(folder)/same.tex"), atomically: true, encoding: .utf8)
+            }
+            await workspace.rescanProjectNow()
+            let movedSameNames = await workspace.moveWorkspaceItems(
+                ["dup/a/same.tex", "dup/b/same.tex"],
+                intoDirectory: "dup",
+                resolveConflict: { _, _ in (.keepBoth, true) },
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(movedSameNames, "Moving two same-named files into one folder failed")
+            let first = try String(contentsOf: projectDir.appendingPathComponent("dup/same.tex"), encoding: .utf8)
+            let second = try String(contentsOf: projectDir.appendingPathComponent("dup/same 2.tex"), encoding: .utf8)
+            require(first == "dup/a\n" && second == "dup/b\n", "Both files must arrive, the second under a new name: \(first) \(second)")
+            // Replace is never taken between two dragged items: the second is skipped, not put over the first.
+            for folder in ["dup/c", "dup/d"] {
+                try fm.createDirectory(at: projectDir.appendingPathComponent(folder), withIntermediateDirectories: true)
+                try "\(folder)\n".write(to: projectDir.appendingPathComponent("\(folder)/twin.tex"), atomically: true, encoding: .utf8)
+            }
+            await workspace.rescanProjectNow()
+            _ = await workspace.moveWorkspaceItems(
+                ["dup/c/twin.tex", "dup/d/twin.tex"],
+                intoDirectory: "dup",
+                resolveConflict: { _, _ in (.replace, true) },
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            let twin = try String(contentsOf: projectDir.appendingPathComponent("dup/twin.tex"), encoding: .utf8)
+            require(twin == "dup/c\n" && fm.fileExists(atPath: projectDir.appendingPathComponent("dup/d/twin.tex").path),
+                    "Replace put one dragged item over the other: \(twin)")
+            print("PASS moving two same-named items into one folder keeps both")
+        }
+
+        // 5c. Redo of a replacing move: Cancel on the destination's unsaved changes stops the redo.
+        if !skipSteps.contains("5c") {
+            for (folder, text) in [("redo/a", "A\n"), ("redo/b", "B\n")] {
+                try fm.createDirectory(at: projectDir.appendingPathComponent(folder), withIntermediateDirectories: true)
+                try text.write(to: projectDir.appendingPathComponent("\(folder)/note.tex"), atomically: true, encoding: .utf8)
+            }
+            await workspace.rescanProjectNow()
+            let replaced = await workspace.moveWorkspaceItems(
+                ["redo/a/note.tex"],
+                intoDirectory: "redo/b",
+                resolveConflict: { _, _ in (.replace, false) },
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(replaced, "The replacing move failed")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            let destination = projectDir.appendingPathComponent("redo/b/note.tex")
+            require((try String(contentsOf: destination, encoding: .utf8)) == "B\n", "Undo must restore the replaced file")
+            await workspace.activateDocument(destination)
+            await replaceEditorText("B draft\n")
+            workspace.saveChangesChoice = { _ in .cancel }
+            workspace.workspaceUndoManager.redo()
+            await workspace.waitForWorkspaceUndo()
+            workspace.saveChangesChoice = nil
+            require((try String(contentsOf: destination, encoding: .utf8)) == "B\n"
+                        && fm.fileExists(atPath: projectDir.appendingPathComponent("redo/a/note.tex").path),
+                    "Redo went ahead after Cancel and replaced \(destination.lastPathComponent)")
+            require(workspace.documentSnapshot?.text == "B draft\n" && workspace.documentSnapshot?.saveState == .dirty,
+                    "Cancel must keep the destination's draft in the editor")
+            await replaceEditorText("B\n")
+            print("PASS redo of a replacing move stops when the save prompt is cancelled")
+        }
 
         // 6. Copy from Finder with conflict prompt (Keep Both preserves existing refs.bib).
         var conflictSeen = ""
@@ -372,6 +565,38 @@ import SwiftUI
         require(workspace.workspaceOperationNotice != nil, "SSH trash must show clear unavailability notice")
         print("PASS SSH unavailable menu states and non-destructive guard")
 
+        // 10b. Replace in an SSH project never closes the destination's unsaved buffer without a word.
+        if !skipSteps.contains("10b") {
+            workspace.remote = nil
+            for (folder, text) in [("ssh/a", "A\n"), ("ssh/b", "B\n")] {
+                try fm.createDirectory(at: projectDir.appendingPathComponent(folder), withIntermediateDirectories: true)
+                try text.write(to: projectDir.appendingPathComponent("\(folder)/note.tex"), atomically: true, encoding: .utf8)
+            }
+            await workspace.rescanProjectNow()
+            let sshDestination = projectDir.appendingPathComponent("ssh/b/note.tex")
+            await workspace.activateDocument(sshDestination)
+            await replaceEditorText("B draft\n")
+            workspace.remote = RemoteWorkspace(mirror: fakeMirror)
+            let replacedOverSSH = await workspace.moveWorkspaceItems(
+                ["ssh/a/note.tex"],
+                intoDirectory: "ssh/b",
+                resolveConflict: { _, _ in (.replace, false) },
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            workspace.remote = nil
+            require(!replacedOverSSH, "Replace over an unsaved destination must not go ahead in an SSH project")
+            require(workspace.workspaceOperationNotice?.contains("has unsaved changes") == true,
+                    "The refusal must say why: \(workspace.workspaceOperationNotice ?? "no notice")")
+            var keptDraft = false
+            for session in workspace.registeredSessions where session.path.rawValue == "ssh/b/note.tex" {
+                keptDraft = await session.snapshot().text == "B draft\n"
+            }
+            require(keptDraft, "Replace in an SSH project closed the destination's unsaved buffer without asking")
+            await workspace.activateDocument(sshDestination)
+            await replaceEditorText("B\n")
+            print("PASS SSH replace keeps the destination's unsaved buffer")
+        }
+
         workspace.remote = nil
         // Step 7 leaves main.tex unsaved, and nothing saves it as a side effect any more: save it, or close() asks.
         let unsavedProblem = await workspace.persistDirtySessions()
@@ -428,9 +653,10 @@ with tempfile.TemporaryDirectory(prefix='pitex-ws-sidebar-check-') as tmp:
             '--env', 'PI_AGENT_PATH=/usr/bin/false',
             '--env', f'PI_CODING_AGENT_DIR={tmp_path / "pi"}',
             '--env', f'PITEX_WS_TEST_DIR={test_dir}',
+            '--env', f'PITEX_WS_SKIP={os.environ.get("PITEX_WS_SKIP", "")}',
             str(tmp_path / 'WorkspaceSidebarCheck.app'),
             '--args', '-AppleLanguages', '(en)',
-        ], check=True, timeout=90)
+        ], check=True, timeout=180)
     finally:
         for log in (out_log, err_log):
             if log.exists():
