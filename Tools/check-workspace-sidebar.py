@@ -209,30 +209,35 @@ import SwiftUI
             flag.done = true
             return copied
         }
+        // The heartbeat must keep running while the folder fills: with the copy
+        // on the main actor it cannot tick between the first file and the last.
+        let bulkDest = projectDir.appendingPathComponent("bulk_data").path
         var maxGap = Duration.zero
+        var gapAt = 0
+        var midCopyTicks = 0
         var lastTick = ContinuousClock.now
         var refusedDuringCopy = false
         while !flag.done {
             try await Task.sleep(for: .milliseconds(5))
-            let now = ContinuousClock.now
-            maxGap = max(maxGap, now - lastTick)
-            lastTick = now
+            let gap = ContinuousClock.now - lastTick
+            let copied = (try? fm.contentsOfDirectory(atPath: bulkDest).count) ?? 0
+            if gap > maxGap { (maxGap, gapAt) = (gap, copied) }
+            if copied > 0 && copied < 10_000 { midCopyTicks += 1 }
             // One file operation at a time: the copy still writes into bulk_data.
-            if !refusedDuringCopy, !flag.done, fm.fileExists(atPath: projectDir.appendingPathComponent("bulk_data").path) {
+            if !refusedDuringCopy, !flag.done, copied > 0 {
                 let created = await workspace.createWorkspaceFolder(named: "during_copy", inDirectory: "", registerUndo: false)
                 require(!created, "A second file operation ran while the copy was still writing")
                 refusedDuringCopy = true
-                lastTick = ContinuousClock.now
             }
+            lastTick = ContinuousClock.now
         }
-        require(refusedDuringCopy, "No file operation was tried during the bulk copy")
         let bulkCopied = await bulkCopy.value
         let copyTime = ContinuousClock.now - copyStart
         require(bulkCopied && fm.fileExists(atPath: projectDir.appendingPathComponent("bulk_data/sample9999.dat").path),
                 "Bulk folder copy missing")
-        print("INFO bulk copy took \(copyTime); longest main-actor gap \(maxGap)")
-        require(copyTime > .milliseconds(300), "Bulk copy finished too fast to measure (\(copyTime))")
-        require(maxGap < .milliseconds(150), "Copy-in blocked the main actor for \(maxGap)")
+        print("INFO bulk copy took \(copyTime); \(midCopyTicks) main-actor ticks while it wrote; longest gap \(maxGap) with \(gapAt) of 10000 files copied")
+        require(midCopyTicks >= 5, "Copy-in held the main actor while it wrote (\(midCopyTicks) ticks, longest gap \(maxGap))")
+        require(refusedDuringCopy, "No file operation was tried during the bulk copy")
         try fm.removeItem(at: projectDir.appendingPathComponent("bulk_data"))
         await workspace.rescanProjectNow()
         print("PASS Finder drag-in copy of a large folder leaves the main actor free")
@@ -318,6 +323,9 @@ import SwiftUI
         print("PASS SSH unavailable menu states and non-destructive guard")
 
         workspace.remote = nil
+        // Step 7 leaves main.tex unsaved, and nothing saves it as a side effect any more: save it, or close() asks.
+        let unsavedProblem = await workspace.persistDirtySessions()
+        require(unsavedProblem == nil, "Saving before close failed: \(unsavedProblem ?? "")")
         await workspace.close()
     }
 }
