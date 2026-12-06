@@ -230,7 +230,7 @@ pub struct BibliographyItem {
 }
 
 /// The suffixes kpathsea reads as written for the `tex` format.
-const TEX_SUFFIXES: [&str; 10] = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf", "box"];
+const TEX_SUFFIXES: [&str; 9] = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"];
 
 /// What Go to Definition hands to the system's default app: the Mac
 /// app's `projectFileExtensions` and the other text files TeX inputs.

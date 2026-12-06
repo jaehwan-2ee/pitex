@@ -3259,7 +3259,7 @@ final class WorkspaceModel: ObservableObject {
         // name, because the dependency walk takes `.1` for its extension. The
         // name may also be a folder, whose URL ends in a slash.
         let withTeX = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".tex", isDirectory: false)
-        let asWritten = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf", "box"].contains(url.pathExtension)
+        let asWritten = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"].contains(url.pathExtension)
         if !asWritten, FileManager.default.fileExists(atPath: withTeX.path, isDirectory: &isDirectory), !isDirectory.boolValue { url = withTeX }
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
             return showNavigationNote(missing)
