@@ -57,6 +57,8 @@ private final class SessionTextView: NSTextView {
     /// only `k` — NSTextView's word-boundary default would swallow `a,k`.
     var userCompletionRange: (() -> NSRange?)?
     var hasCustomCompletionSource: (() -> Bool)?
+    /// Popup row → the text accepting it inserts, for rows that show a detail.
+    var completionInsertions: [String: String] = [:]
 
     override func completions(forPartialWordRange charRange: NSRange,
                               indexOfSelectedItem index: UnsafeMutablePointer<Int>) -> [String]? {
@@ -222,7 +224,8 @@ private final class SessionTextView: NSTextView {
             }
             return
         }
-        super.insertCompletion(word, forPartialWordRange: charRange, movement: movement, isFinal: flag)
+        super.insertCompletion(completionInsertions[word] ?? word, forPartialWordRange: charRange,
+                               movement: movement, isFinal: flag)
         guard !hasMarkedText(),
               let followUp = completionFollowUp?(string, selectedRange().location),
               shouldChangeText(in: followUp.range, replacementString: followUp.text) else { return }
@@ -693,12 +696,24 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Used for caret-driven chrome such as bracket matching.
     public var onSelectionDidChange: (@MainActor () -> Void)?
 
+    /// A completion popup row: accepting it inserts `text`; the row reads
+    /// `text — detail` when there is a detail.
+    public struct CompletionCandidate: Hashable, Sendable {
+        public let text: String
+        public let detail: String?
+
+        public init(text: String, detail: String? = nil) {
+            self.text = text
+            self.detail = detail
+        }
+    }
+
     /// Supplies candidates for the native completion popup. Called on the
     /// main actor with the live text and caret UTF-16 offset; returns the
-    /// UTF-16 range the chosen candidate replaces plus the candidate
-    /// strings in display order. A nil result (or empty list) keeps the
-    /// popup closed — the data source stays outside this adapter.
-    public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [String])?)?
+    /// UTF-16 range the chosen candidate replaces plus the candidates in
+    /// display order. A nil result (or empty list) keeps the popup closed —
+    /// the data source stays outside this adapter.
+    public var completionSource: (@MainActor (_ text: String, _ caretUTF16Offset: Int) -> (range: NSRange, candidates: [CompletionCandidate])?)?
 
     /// Whether a misspelling mark may cover this UTF-16 range. Nil allows
     /// every mark; the app limits marks to TeX prose through it.
@@ -1135,7 +1150,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
         guard let completionSource else { return words }
         let candidates = completionSource(textView.string, caret)?.candidates ?? []
         if !candidates.isEmpty { index?.pointee = 0 }
-        return candidates
+        let rows = candidates.map { candidate in
+            (candidate.detail.map { "\(candidate.text) — \($0)" } ?? candidate.text, candidate.text)
+        }
+        sessionTextView.completionInsertions = Dictionary(rows.filter { $0.0 != $0.1 }, uniquingKeysWith: { first, _ in first })
+        return rows.map(\.0)
     }
 
     /// Shows the native completion popup when the caret sits in a

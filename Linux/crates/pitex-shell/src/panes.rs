@@ -3215,6 +3215,21 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     eq_footnote.set_sensitive(false);
     eq_group.add(&eq_footnote);
     editor.add(&eq_group);
+    // `Section { Toggle("settings.reference_hover") }` right below the
+    // equation preview, as on macOS.
+    let hover_group = adw::PreferencesGroup::new();
+    let (hover_row, hover) = compat::switch_row(&tr(lang, "settings.reference_hover"));
+    hover.set_active(state.borrow().store.reference_hover_enabled());
+    a11y(&hover, "pitex.settings.referenceHover", "settings.reference_hover");
+    {
+        let state = state.clone();
+        hover.connect_active_notify(move |r| {
+            let on = r.is_active();
+            with_state_mut(&state, move |s| s.store.set_reference_hover_enabled(on));
+        });
+    }
+    hover_group.add(&hover_row);
+    editor.add(&hover_group);
     {
         let state = state.clone();
         let eq_typing_row = eq_typing_row.clone();

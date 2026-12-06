@@ -4,7 +4,7 @@
 //! queries — runs on background threads and reports back through
 //! `WorkspaceMessage` on the channel installed with `set_event_sink`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -250,6 +250,17 @@ pub enum Definition {
     Missing(String),
 }
 
+/// What hovering a reference key shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencePreview {
+    /// UTF-8 span of the key in the hovered text.
+    pub range: std::ops::Range<usize>,
+    /// Lines joined with `\n`; a graphic's caption.
+    pub text: String,
+    /// The graphic to show as a thumbnail.
+    pub graphic: Option<PathBuf>,
+}
+
 /// Why Rename Label changed nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenameError {
@@ -260,11 +271,23 @@ pub enum RenameError {
     Dirty(PathBuf),
 }
 
-/// The last project index with each source ID's file and the root's ID.
+/// The last project index with each source ID's file, the root's ID and
+/// each label's non-empty context.
 struct RetainedIndex {
     index: ProjectLanguageIndex,
     files: HashMap<String, PathBuf>,
     root: String,
+    label_details: BTreeMap<String, String>,
+}
+
+impl RetainedIndex {
+    /// The file a source ID names, indexed or not.
+    fn file(&self, source_id: &str) -> PathBuf {
+        self.files.get(source_id).cloned().unwrap_or_else(|| {
+            // `index_source_id` roots Windows paths as `/C:/…`.
+            PathBuf::from(source_id.strip_prefix('/').filter(|rest| rest.get(1..2) == Some(":")).unwrap_or(source_id))
+        })
+    }
 }
 
 /// `DocumentTodoItem` — one `% TODO:`/`% DONE:` comment collected from the
@@ -3623,7 +3646,12 @@ impl WorkspaceModel {
                 LanguageDiagnostic::MalformedGroup { .. } => {}
             }
         }
-        self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root) });
+        let label_details = index
+            .label_contexts()
+            .into_iter()
+            .filter_map(|(key, (_, context))| (!context.is_empty()).then_some((key, context)))
+            .collect();
+        self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root), label_details });
     }
 
     /// The Issues pane list: build issues, then static diagnostics.
@@ -4043,11 +4071,7 @@ impl WorkspaceModel {
         let Some(location) = retained.index.definition(&token, &index_source_id(&active), &retained.root) else {
             return Some(missing);
         };
-        let file = retained.files.get(&location.source_id).cloned().unwrap_or_else(|| {
-            // `index_source_id` roots Windows paths as `/C:/…`.
-            let id = location.source_id.as_str();
-            PathBuf::from(id.strip_prefix('/').filter(|rest| rest.get(1..2) == Some(":")).unwrap_or(id))
-        });
+        let file = retained.file(&location.source_id);
         // TeX reads `name.tex` first unless the name ends in one of its own
         // suffixes: `sections/3.1` is not indexed under that name, because
         // the dependency walk takes `.1` for its extension.
@@ -4067,6 +4091,67 @@ impl WorkspaceModel {
             (before.matches('\n').count() + 1, before[line_start..].chars().count())
         });
         Some(Definition::Source(file, line, column))
+    }
+
+    /// What hovering the key at `utf8_offset` of the active document's live
+    /// `text` shows: a citation's entry, a label's context and place, an
+    /// included file's path and first heading, a graphic's path. None for
+    /// anything else.
+    pub fn reference_preview(&mut self, text: &str, utf8_offset: usize) -> Option<ReferencePreview> {
+        let token = ReferenceToken::at(text, utf8_offset)?;
+        let active = self.active_document_url.clone().map(standardize)?;
+        let start = token.range.utf8_offset as usize;
+        let range = start..start + token.range.utf8_length as usize;
+        // A caret just after the group still names its key; a pointer there is on other text.
+        if utf8_offset > range.end {
+            return None;
+        }
+        let root = self.project_url.clone();
+        let shown = |path: &Path| {
+            root.as_deref()
+                .and_then(|root| Self::relative_path(path, root).ok())
+                .map_or_else(|| path.to_string_lossy().into_owned(), |path| path.raw_value().to_string())
+        };
+        let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The popover clips; a long title or author list is cut.
+        let lines = |values: &[Option<&str>]| {
+            values.iter().flatten().map(|line| language_core::shortened(line, 100)).collect::<Vec<_>>().join("\n")
+        };
+        let text = match token.kind {
+            ReferenceTokenKind::Citation => {
+                let item = self.bibliography_items.iter().find(|item| item.entry.key == token.key)?;
+                let entry = &item.entry;
+                lines(&[
+                    Some(entry.key.as_str()),
+                    entry.title.as_deref(),
+                    entry.author.as_deref(),
+                    entry.year.as_deref(),
+                    Some(name(&item.url).as_str()),
+                ])
+            }
+            ReferenceTokenKind::Reference => {
+                let label = self.label_items.iter().find(|label| label.name == token.key)?;
+                let context = self.language_index.as_ref().and_then(|retained| retained.label_details.get(&label.name));
+                let place = format!("{}:{}", name(&label.file), label.line);
+                lines(&[Some(label.name.as_str()), context.map(String::as_str), Some(place.as_str())])
+            }
+            ReferenceTokenKind::Include => {
+                let retained = self.language_index.as_ref()?;
+                let id = retained.index.definition(&token, &index_source_id(&active), &retained.root)?.source_id;
+                let file = retained.file(&id);
+                if !file.is_file() {
+                    return None;
+                }
+                let heading = retained.index.snapshots.get(&id).and_then(|s| s.outline.first()).map(|o| o.title.as_str());
+                lines(&[Some(shown(&file).as_str()), heading])
+            }
+            ReferenceTokenKind::Graphic => {
+                let file = self.graphic_file(&token.key, &active)?;
+                return Some(ReferencePreview { range, text: shown(&file), graphic: Some(file) });
+            }
+            ReferenceTokenKind::Label | ReferenceTokenKind::Bibliography => return None,
+        };
+        Some(ReferencePreview { range, text, graphic: None })
     }
 
     /// `\includegraphics{name}` in `file`, found the way the build finds it:
@@ -4478,12 +4563,21 @@ impl WorkspaceModel {
                     .collect()
             })
             .unwrap_or_default();
+        let bibliography: Vec<BibTeXEntry> = match context.kind {
+            language_core::CompletionContextKind::Citation => {
+                self.bibliography_items.iter().map(|item| item.entry.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let no_details = BTreeMap::new();
         language_core::LanguageIndex::completions(
             context,
             &self.project_label_keys,
             &self.citation_keys,
             &self.project_vocabulary,
             &files,
+            &bibliography,
+            self.language_index.as_ref().map_or(&no_details, |retained| &retained.label_details),
         )
     }
 

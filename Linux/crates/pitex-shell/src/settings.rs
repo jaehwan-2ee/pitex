@@ -714,6 +714,14 @@ impl SettingsStore {
     pub fn set_equation_preview_delay_milliseconds(&mut self, v: i64) {
         self.prefs.set("pitex.pref.equationPreview.delay", v);
     }
+    /// `pitex.pref.referenceHover.enabled` — previews of `\cite`, `\ref`,
+    /// `\input` and `\includegraphics` targets on hover, default on.
+    pub fn reference_hover_enabled(&self) -> bool {
+        self.prefs.bool("pitex.pref.referenceHover.enabled").unwrap_or(true)
+    }
+    pub fn set_reference_hover_enabled(&mut self, v: bool) {
+        self.prefs.set("pitex.pref.referenceHover.enabled", v);
+    }
 
     pub fn update_settings(&mut self, next: PersistedSettings) {
         let before = std::mem::replace(&mut self.settings, next);

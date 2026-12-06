@@ -130,6 +130,9 @@ public struct BibTeXEntry: Hashable, Codable, Sendable {
     public var title: String?
     public var author: String?
     public var year: String?
+    /// `Family` or `Family et al.`, read while the author value still had
+    /// its braces (`{World Health Organization}` is one name).
+    public var authorShort: String?
 
     public init(
         type: String, key: String, range: SourceRange,
@@ -191,10 +194,12 @@ public enum CompletionKind: String, Hashable, Codable, Sendable {
 public struct LanguageCompletion: Hashable, Codable, Sendable {
     public let text: String
     public let kind: CompletionKind
+    public let detail: String?
 
-    public init(text: String, kind: CompletionKind) {
+    public init(text: String, kind: CompletionKind, detail: String? = nil) {
         self.text = text
         self.kind = kind
+        self.detail = detail
     }
 }
 
@@ -681,9 +686,11 @@ private enum LanguageParser {
             } ?? bytes.count
             let range = try SourceRange(utf8Offset: start, utf8Length: (end ?? stop) - start)
             let fields = bibTeXFields(bytes, from: index + 1, stop: stop)
-            result.bibliography.append(try BibTeXEntry(
+            var entry = try BibTeXEntry(
                 type: type, key: key, range: range, title: fields.title, author: fields.author, year: fields.year
-            ))
+            )
+            entry.authorShort = fields.authorShort
+            result.bibliography.append(entry)
             guard let end else {
                 result.diagnostics.append(.malformedGroup(sourceID: sourceID, command: "@" + type, range: range))
                 index = stop
@@ -773,13 +780,14 @@ private enum LanguageParser {
         }
     }
 
-    /// `(title, author, year)` from the `name = value` list of one entry
-    /// body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces are
-    /// dropped and whitespace collapsed for display. Macros stay unexpanded.
+    /// `(title, author, year, authorShort)` from the `name = value` list of
+    /// one entry body. Values may be `{…}`, `"…"`, bare, or `#`-joined; braces
+    /// are dropped and whitespace collapsed for display. Macros stay unexpanded.
     private static func bibTeXFields(
         _ bytes: [UInt8], from start: Int, stop: Int
-    ) -> (title: String?, author: String?, year: String?) {
+    ) -> (title: String?, author: String?, year: String?, authorShort: String?) {
         var fields: [String: String] = [:]
+        var authorShort: String?
         var index = start
         while true {
             while index < stop, isWhitespace(bytes[index]) || bytes[index] == 44 || bytes[index] == 37 {
@@ -821,10 +829,11 @@ private enum LanguageParser {
                 break
             }
             guard ["title", "author", "year"].contains(name), fields[name] == nil else { continue }
+            if name == "author" { authorShort = BibTeXEntry.authorShort(value) }
             let cleaned = value.filter { $0 != "{" && $0 != "}" }.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             if !cleaned.isEmpty { fields[name] = cleaned }
         }
-        return (fields["title"], fields["author"], fields["year"])
+        return (fields["title"], fields["author"], fields["year"], authorShort)
     }
 
     private static func group(after start: Int, bytes: [UInt8]) -> (contentStart: Int, contentEnd: Int, end: Int)? {

@@ -805,3 +805,4 @@
 "navigation.renamed" = "파일 %2$@개에서 %1$@곳의 이름을 변경했습니다.";
 "navigation.rename_button" = "이름 변경";
 "navigation.cancel" = "취소";
+"settings.reference_hover" = "포인터를 올리면 참조 미리보기 표시";

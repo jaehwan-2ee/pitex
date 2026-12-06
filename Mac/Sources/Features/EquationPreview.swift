@@ -395,7 +395,8 @@ final class EquationPreviewPopover: NSObject, NSPopoverDelegate {
         didSet { content.onPointerInside = onPointerInside }
     }
 
-    override init() {
+    init(accessibilityLabel: String = String(localized: "equation_preview.accessibility_label"),
+         accessibilityIdentifier: String = "pitex.equationPreview") {
         super.init()
         popover.behavior = .applicationDefined
         popover.delegate = self
@@ -405,12 +406,13 @@ final class EquationPreviewPopover: NSObject, NSPopoverDelegate {
         content.wantsLayer = true
         content.setAccessibilityElement(true)
         content.setAccessibilityRole(.image)
-        content.setAccessibilityLabel(String(localized: "equation_preview.accessibility_label"))
-        content.setAccessibilityIdentifier("pitex.equationPreview")
+        content.setAccessibilityLabel(accessibilityLabel)
+        content.setAccessibilityIdentifier(accessibilityIdentifier)
 
         badge.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 1)
         badge.textColor = .secondaryLabelColor
         badge.alignment = .right
+        badge.lineBreakMode = .byTruncatingMiddle
         badge.setAccessibilityElement(false)
         message.font = .systemFont(ofSize: NSFont.systemFontSize)
         message.textColor = .secondaryLabelColor
@@ -539,12 +541,19 @@ final class EquationPreviewController {
         /// Unsaved text of an open document, by URL.
         var openText: @MainActor (URL) async -> String? = { _ in nil }
         var projectRoot: URL?
+        /// What hovering the character at a UTF-16 offset of the text shows.
+        var referencePreview: @MainActor (_ text: String, _ utf16Offset: Int) async -> ReferencePreview? = { _, _ in nil }
     }
 
     var workspace = Workspace()
     private var engine = EquationPreviewEngine()
     private lazy var renderer: MathJaxEquationRenderer = makeRenderer()
     private let popover = EquationPreviewPopover()
+    private let referencePopover = EquationPreviewPopover(accessibilityLabel: "", accessibilityIdentifier: "pitex.referencePreview")
+    private var referenceTask: Task<Void, Never>?
+    /// The character under the pointer, and the key whose preview is shown.
+    private var referenceHoverIndex: Int?
+    private var referenceRange: NSRange?
     private weak var textView: NSTextView?
     private weak var observedWindow: NSWindow?
     private var windowObservation: NSKeyValueObservation?
@@ -730,7 +739,10 @@ final class EquationPreviewController {
         })
         scrollView.contentView.postsBoundsChangedNotifications = true
         observers.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reposition() }
+            MainActor.assumeIsolated {
+                self?.hideReference()
+                self?.reposition()
+            }
         })
         textView.postsFrameChangedNotifications = true
         observers.append(center.addObserver(forName: NSView.frameDidChangeNotification, object: textView, queue: .main) { [weak self] _ in
@@ -744,8 +756,14 @@ final class EquationPreviewController {
         hoverTracker = EquationHoverTracker(textView: textView) { [weak self] location in
             guard let self else { return }
             apply(engine.hover(location: location, nowMs: nowMs))
+            referenceHover(location)
         }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            // A click hides the reference preview, as a key does, and passes on.
+            guard event.type == .keyDown else {
+                MainActor.assumeIsolated { self?.hideReference() }
+                return event
+            }
             // NSEvent is not Sendable: only scalars cross into the isolated
             // closure, exactly as the text-edit observer does.
             let isEscape = event.keyCode == 53
@@ -753,8 +771,9 @@ final class EquationPreviewController {
                 .subtracting(.capsLock).isEmpty
             let windowID = event.window.map { ObjectIdentifier($0) }
             let consumed = MainActor.assumeIsolated {
-                self?.handleEscape(isEscape: isEscape, modifierClear: modifierClear,
-                                   windowID: windowID) ?? false
+                self?.hideReference()
+                return self?.handleEscape(isEscape: isEscape, modifierClear: modifierClear,
+                                          windowID: windowID) ?? false
             }
             return consumed ? nil : event
         }
@@ -787,9 +806,11 @@ final class EquationPreviewController {
         presentation = nil
         showToken += 1
         popover.hide()
+        hideReference()
     }
 
     private func textDidChange() {
+        hideReference()
         revision += 1
         apply(engine.textChanged(revision: revision, nowMs: nowMs))
         apply(engine.compositionChanged(textView?.hasMarkedText() ?? false, nowMs: nowMs))
@@ -812,6 +833,7 @@ final class EquationPreviewController {
             }
         }
         let focused = textView.window?.isKeyWindow == true && textView.window?.firstResponder === textView
+        if textView.window?.isKeyWindow != true { hideReference() }
         apply(engine.focusChanged(focused, nowMs: nowMs))
     }
 
@@ -982,6 +1004,7 @@ final class EquationPreviewController {
     // MARK: Presentation
 
     private func show(_ presentation: EquationPreviewPresentation) {
+        hideReference()
         self.presentation = presentation
         showToken += 1
         let token = showToken
@@ -1023,10 +1046,12 @@ final class EquationPreviewController {
     }
 
     private func present(_ body: EquationPreviewPopover.Body, label: String, background: NSColor) {
-        guard let presentation, let textView, let rect = anchorRect(for: presentation) else {
+        guard let presentation, let textView, let rect = anchorRect(for: clampedRange(presentation)) else {
             popover.hide()
             return
         }
+        // A reference preview that appeared while this one rendered gives way.
+        hideReference()
         popover.present(body, label: label, source: sourceText(presentation), rect: rect, in: textView,
                         placement: presentation.placement, background: background)
     }
@@ -1046,8 +1071,8 @@ final class EquationPreviewController {
 
     /// The visible part of the region in text-view coordinates, or nil when
     /// it scrolled out of view.
-    private func anchorRect(for presentation: EquationPreviewPresentation) -> NSRect? {
-        guard let textView, let range = clampedRange(presentation),
+    private func anchorRect(for range: NSRange?) -> NSRect? {
+        guard let textView, let range, NSMaxRange(range) <= (textView.string as NSString).length,
               let layoutManager = textView.layoutManager, let container = textView.textContainer else { return nil }
         let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         var rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
@@ -1059,7 +1084,7 @@ final class EquationPreviewController {
 
     private func reposition() {
         guard let presentation else { return }
-        if let rect = anchorRect(for: presentation) {
+        if let rect = anchorRect(for: clampedRange(presentation)) {
             if popover.isShown {
                 popover.reposition(rect)
             } else {
@@ -1068,6 +1093,56 @@ final class EquationPreviewController {
         } else {
             popover.hide()
         }
+    }
+}
+
+// MARK: - Reference hover
+
+/// A reference hover's content: `text` (or `image` with `text` as its
+/// caption) shown next to the key at `range`, UTF-16 in the text view.
+struct ReferencePreview {
+    var range: NSRange
+    var text: String
+    var image: CGImage?
+    var scale: CGFloat = 2
+}
+
+extension EquationPreviewController {
+    /// The pointer resting ~400 ms on a `\cite`, `\ref`, `\input` or
+    /// `\includegraphics` key shows its preview, never over an equation
+    /// preview; leaving the key hides it.
+    fileprivate func referenceHover(_ location: Int?) {
+        guard location != referenceHoverIndex else { return }
+        if let location, let range = referenceRange, NSLocationInRange(location, range) {
+            referenceHoverIndex = location
+            return
+        }
+        hideReference()
+        referenceHoverIndex = location
+        guard let location, SettingsStore.shared.referenceHoverEnabled, isTeXDocument else { return }
+        referenceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !Task.isCancelled, let text = textView?.string,
+                  let preview = await workspace.referencePreview(text, location),
+                  !Task.isCancelled, !popover.isShown, let textView, let rect = anchorRect(for: preview.range) else { return }
+            // Resting on the command name shows its first key: stay open from its backslash on.
+            let name = location < preview.range.location
+                ? (text as NSString).range(of: "\\", options: .backwards, range: NSRange(location: 0, length: location + 1)).location
+                : NSNotFound
+            let from = name == NSNotFound ? preview.range.location : name
+            referenceRange = NSRange(location: from, length: NSMaxRange(preview.range) - from)
+            let body: EquationPreviewPopover.Body = preview.image.map { .exact($0, scale: preview.scale) } ?? .message(preview.text)
+            referencePopover.present(body, label: preview.image == nil ? "" : preview.text, source: preview.text,
+                                     rect: rect, in: textView, placement: .above, background: colors.background)
+        }
+    }
+
+    fileprivate func hideReference() {
+        referenceTask?.cancel()
+        referenceTask = nil
+        referenceHoverIndex = nil
+        referenceRange = nil
+        referencePopover.hide()
     }
 }
 

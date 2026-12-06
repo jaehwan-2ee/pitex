@@ -287,6 +287,8 @@ fn completion_provider_answers_the_popup() {
                 &Default::default(),
                 &Default::default(),
                 &[],
+                &[],
+                &Default::default(),
             )
         }),
     ));

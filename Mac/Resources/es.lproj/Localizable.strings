@@ -804,3 +804,4 @@
 "navigation.renamed" = "Se renombraron %1$@ apariciones en %2$@ archivos.";
 "navigation.rename_button" = "Renombrar";
 "navigation.cancel" = "Cancelar";
+"settings.reference_hover" = "Mostrar vistas previas de referencias al pasar el puntero";

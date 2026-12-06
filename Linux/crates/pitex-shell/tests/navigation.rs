@@ -1,10 +1,12 @@
-//! Go to Definition, Rename Label, Quick Open and Go to Line at the model
-//! level: definitions resolve against the project index the last structure
-//! refresh kept, and a rename either rewrites every file that uses the
-//! label or, when an unsaved open file uses it, changes nothing.
+//! Go to Definition, Rename Label, Quick Open, Go to Line, completion
+//! details and hover previews at the model level: definitions resolve
+//! against the project index the last structure refresh kept, and a rename
+//! either rewrites every file that uses the label or, when an unsaved open
+//! file uses it, changes nothing.
 
 use document_session_core::{DocumentMutation, DocumentSession};
-use pitex_shell::model::{standardize, Definition, RenameError, WorkspaceMessage, WorkspaceModel};
+use language_core::{CompletionContextDetector, CompletionKind, LanguageCompletion};
+use pitex_shell::model::{standardize, Definition, ReferencePreview, RenameError, WorkspaceMessage, WorkspaceModel};
 use project_core::ProjectFile;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -119,6 +121,89 @@ fn go_to_definition_opens_only_project_sources_in_the_editor() {
     // The default app of a script runs it: F12 never hands one over.
     assert_eq!(at("setup.sh"), Some(Definition::Missing("setup.sh".into())));
     assert_eq!(at("run.command"), Some(Definition::Missing("run.command".into())));
+}
+
+/// `MAIN` with a labelled equation in the chapter, a .bib with a duplicate
+/// and an overlong entry, and the graphic, indexed.
+fn preview_project(tag: &str) -> (TempDir, WorkspaceModel, PathBuf) {
+    let dir = temp_dir(tag);
+    let main = write(&dir.0.join("main.tex"), MAIN);
+    let intro = write(&dir.0.join("chapters/intro.tex"), "\\section{Intro}\n\\begin{equation}\\label{sec:intro}\n  E = mc^2\n\\end{equation}\n");
+    let long = "e\u{301}".repeat(120);
+    let bib = write(
+        &dir.0.join("refs.bib"),
+        &format!("@book{{knuth, title={{The {{\\TeX}}book}}, author={{Knuth, Donald and Roe, Ann}}, year=1984}}\n@misc{{knuth, title={{Second}}}}\n@misc{{long, title={{{long}}}}}\n"),
+    );
+    let plot = write(&dir.0.join("figs/plot.png"), "png");
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), intro, bib, plot.clone()];
+    model.automatic_build_target = Some(main.clone());
+    model.active_document_url = Some(main);
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("main").unwrap(),
+        path: NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    model.document_snapshot = Some(DocumentSession::new(&file, MAIN.into(), None).snapshot());
+    model.refresh_structure();
+    (dir, model, plot)
+}
+
+#[test]
+fn completions_carry_the_entry_and_label_context_as_detail() {
+    let (_dir, model, _) = preview_project("completion");
+    let complete = |source: &str| {
+        let context = CompletionContextDetector::context(source, source.encode_utf16().count()).unwrap();
+        model.editor_completions(&context)
+    };
+    // The first entry of a key wins.
+    assert_eq!(
+        complete("\\cite{kn"),
+        [LanguageCompletion {
+            text: "knuth".into(),
+            kind: CompletionKind::Citation,
+            detail: Some("The \\TeXbook — Knuth et al. (1984)".into()),
+        }]
+    );
+    assert_eq!(
+        complete("\\ref{sec"),
+        [LanguageCompletion {
+            text: "sec:intro".into(),
+            kind: CompletionKind::Label,
+            detail: Some("\\begin{equation} E = mc^2".into()),
+        }]
+    );
+}
+
+#[test]
+fn hover_previews_describe_entries_labels_includes_and_graphics() {
+    let (_dir, mut model, plot) = preview_project("preview");
+    let mut hover = |text: &str, needle: &str| model.reference_preview(text, text.find(needle).unwrap() + 2);
+    let preview = |text: &str, key: &str, shown: &str| ReferencePreview {
+        range: text.find(key).unwrap()..text.find(key).unwrap() + key.len(),
+        text: shown.into(),
+        graphic: None,
+    };
+    // The first entry of a key wins, as in completion.
+    assert_eq!(hover(MAIN, "knuth"), Some(preview(MAIN, "knuth", "knuth\nThe \\TeXbook\nKnuth, Donald and Roe, Ann\n1984\nrefs.bib")));
+    assert_eq!(
+        hover(MAIN, "sec:intro"),
+        Some(preview(MAIN, "sec:intro", "sec:intro\n\\begin{equation} E = mc^2\nintro.tex:2"))
+    );
+    assert_eq!(hover(MAIN, "chapters/intro"), Some(preview(MAIN, "chapters/intro", "chapters/intro.tex\nIntro")));
+    assert_eq!(
+        hover(MAIN, "plot"),
+        Some(ReferencePreview { graphic: Some(plot), ..preview(MAIN, "plot", "figs/plot.png") })
+    );
+    // 100 user-perceived characters, as on the Mac.
+    let cut = format!("long\n{}…\nrefs.bib", "e\u{301}".repeat(100));
+    assert_eq!(hover("\\cite{long}", "long"), Some(preview("\\cite{long}", "long", &cut)));
+    for (text, needle) in [(MAIN, "missing"), (MAIN, "refs}"), (MAIN, "See"), ("\\label{sec:intro}", "sec"), ("\\input{absent}", "absent")] {
+        assert_eq!(hover(text, needle), None, "{text:?} at {needle:?}");
+    }
+    // The pointer is on the brace or past it, not on a caret after the key.
+    assert_eq!(model.reference_preview("\\cite{knuth}.", 11), Some(preview("\\cite{knuth}.", "knuth", "knuth\nThe \\TeXbook\nKnuth, Donald and Roe, Ann\n1984\nrefs.bib")));
+    assert_eq!(model.reference_preview("\\cite{knuth}.", 12), None);
 }
 
 #[test]

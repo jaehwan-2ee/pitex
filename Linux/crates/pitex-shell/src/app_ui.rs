@@ -36,7 +36,8 @@ use crate::l10n::{resolve_language, tr, tr1, trn};
 use project_core::search::{SearchMatch, SearchOptions};
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
-    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, RenameError, SidebarSection, TodoLineEdit,
+    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ReferencePreview, RenameError, SidebarSection,
+    TodoLineEdit,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -381,6 +382,9 @@ pub struct AppState {
     #[allow(deprecated)]
     rename_prompt: Option<(u64, gtk4::MessageDialog, gtk4::Label)>,
     rename_scans: u64,
+    /// Citation, label, include and graphic previews on hover, rebound per
+    /// session in `attach_session`.
+    pub reference_hover: Rc<crate::reference_hover::ReferenceHover>,
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
@@ -618,6 +622,7 @@ impl AppState {
             focus_next_editor: None,
             rename_prompt: None,
             rename_scans: 0,
+            reference_hover: crate::reference_hover::ReferenceHover::new(),
             fold_chip: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
@@ -738,6 +743,11 @@ impl AppState {
                     .and_then(|state| state.try_borrow().ok().and_then(|st| st.open_document_text(path)))
             })
         }));
+        state.reference_hover.set_source(Box::new(|text, offset| {
+            STATE.with(|s| s.borrow().as_ref()?.try_borrow_mut().ok()?.reference_preview(text, offset))
+        }));
+        #[cfg(feature = "equation-preview")]
+        state.reference_hover.yield_to(state.equation_preview.popover());
         state
     }
 
@@ -1553,6 +1563,7 @@ impl AppState {
                 editor.upgrade().map(|editor| editor.shown_text()).unwrap_or_default()
             }));
         }
+        self.reference_hover.attach(adapter.view(), adapter.buffer());
         self.rebind_editor_widget();
         self.apply_editor_preferences();
         self.apply_theme();
@@ -2532,6 +2543,15 @@ impl AppState {
                 true
             },
         );
+    }
+
+    /// The hover preview of the key at `utf8_offset` of the editor's
+    /// `text`; none while previews are off or outside TeX sources.
+    fn reference_preview(&mut self, text: &str, utf8_offset: usize) -> Option<ReferencePreview> {
+        let tex = self.model.active_document_url.as_deref().and_then(Path::extension).is_some_and(|e| {
+            matches!(e.to_string_lossy().to_lowercase().as_str(), "tex" | "ltx" | "sty" | "cls")
+        });
+        (self.store.reference_hover_enabled() && tex).then(|| self.model.reference_preview(text, utf8_offset)).flatten()
     }
 
     /// Go to Definition (F12) for the reference at the caret.
@@ -13569,6 +13589,228 @@ mod navigation_tests {
                 && std::fs::read_to_string(&main).unwrap().contains("\\label{sec:start-here}\nSee \\ref{sec:start-here}")
         });
         assert_eq!(caret(), at("chapters/a.tex", 1, 29), "the caret stays between the renamed keys");
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod reference_hover_tests {
+    use super::*;
+
+    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait(milliseconds: u64) {
+        let until = std::time::Instant::now() + Duration::from_millis(milliseconds);
+        drive_until("the wait", || std::time::Instant::now() > until);
+    }
+
+    /// A one-page PDF without an xref table, which poppler rebuilds.
+    const PAGE_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+                            3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 300]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
+
+    /// Resting on a key or its command name shows its preview after the
+    /// dwell; moving within them or pressing a modifier alone keeps it;
+    /// leaving them, another key or an edit hides it; graphics show a
+    /// thumbnail, never enlarged, captioned with their path; it never shows
+    /// with the equation preview; the setting turns it off.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn reference_previews_show_after_a_dwell_and_hide_on_edit() {
+        let root = std::env::temp_dir().join(format!("pitex-reference-hover-{}", std::process::id()));
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("figs")).unwrap();
+        let source = "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\\label{sec:intro}\n\
+                      See \\ref{sec:intro} and \\cite{knuth}.\n\\includegraphics{figs/plot} \\includegraphics{figs/page} \
+                      \\includegraphics{figs/small} \\includegraphics{figs/vector}\n\
+                      \\bibliography{refs}\n\\end{document}\n";
+        let main = project.join("main.tex");
+        std::fs::write(&main, source).unwrap();
+        std::fs::write(
+            project.join("refs.bib"),
+            "@book{knuth, title={The Art of Computer Programming}, author={Knuth, Donald}, year=1968}\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("figs/page.pdf"), PAGE_PDF).unwrap();
+        std::fs::write(
+            project.join("figs/vector.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"50\"><rect width=\"100\" height=\"50\" fill=\"#5a5\"/></svg>",
+        )
+        .unwrap();
+
+        adw::init().unwrap();
+        for (name, width, height) in [("plot", 400, 300), ("small", 100, 50)] {
+            let pixels = glib::Bytes::from_owned(vec![90u8; width * height * 3]);
+            gdk::MemoryTexture::new(width as i32, height as i32, gdk::MemoryFormat::R8g8b8, &pixels, width * 3)
+                .save_to_png(project.join(format!("figs/{name}.png")))
+                .unwrap();
+        }
+        let app = adw::Application::builder().application_id("app.pitex.ReferenceHover").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "reference-hover-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main.clone());
+        drive_until("the project opens and is indexed", || {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready)
+                && s.editor.is_some()
+                && s.model.label_items.len() == 1
+                && s.model.bibliography_items.len() == 1
+        });
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let hover = state.borrow().reference_hover.clone();
+        // Real key presses reach the focused editor.
+        let xdotool = |args: &[&str]| assert!(std::process::Command::new("xdotool").args(args).status().unwrap().success());
+        let windows = std::process::Command::new("xdotool")
+            .args(["search", "--onlyvisible", "--pid", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let id = String::from_utf8(windows.stdout).unwrap().lines().next().unwrap().to_owned();
+        xdotool(&["windowfocus", "--sync", &id]);
+        let view = state.borrow().editor.as_ref().unwrap().view().clone();
+        view.grab_focus();
+        let at = |needle: &str| source[..source.find(needle).unwrap()].chars().count() + 1;
+        let rest = |needle: &str, label: &str| {
+            let started = std::time::Instant::now();
+            hover.pointer_moved(Some(at(needle)));
+            assert_eq!(hover.shown(), None, "{label}: nothing before the dwell");
+            drive_until(label, || hover.shown().is_some());
+            assert!(started.elapsed() >= Duration::from_millis(400), "{label} waited {:?}", started.elapsed());
+            if let Ok(out) = std::env::var("PITEX_REFERENCE_HOVER_SHOT") {
+                let settled = std::time::Instant::now() + Duration::from_millis(300);
+                drive_until("the popover settles", || std::time::Instant::now() > settled);
+                let popover = hover.popover();
+                let snapshot = gtk4::Snapshot::new();
+                gtk4::WidgetPaintable::new(Some(popover)).snapshot(&snapshot, popover.width() as f64, popover.height() as f64);
+                if let Some(node) = snapshot.to_node() {
+                    let texture = popover.renderer().unwrap().render_texture(&node, None);
+                    texture.save_to_png(format!("{out}-{}.png", needle.replace(['/', ':', '}', ' '], "_"))).unwrap();
+                }
+            }
+            hover.shown().unwrap()
+        };
+
+        assert_eq!(
+            rest("knuth", "the citation"),
+            ("knuth\nThe Art of Computer Programming\nKnuth, Donald\n1968\nrefs.bib".to_string(), None)
+        );
+        hover.pointer_moved(Some(at("knuth") + 3));
+        assert!(hover.shown().is_some(), "moving within the key keeps the preview");
+        hover.pointer_moved(Some(at("knuth") + 6));
+        assert_eq!(hover.shown(), None, "leaving the key hides it");
+
+        // Resting on the command name shows its first key; moving along the
+        // name to the key keeps it.
+        let citation = rest("cite{knuth}", "the citation from its command name");
+        let backslash = at("\\cite{knuth}") - 1;
+        for (offset, place) in [(backslash + 1, "the name"), (backslash, "the backslash"), (backslash + 5, "the brace"), (backslash + 7, "the key")] {
+            hover.pointer_moved(Some(offset));
+            assert_eq!(hover.shown(), Some(citation.clone()), "moving onto {place} keeps it");
+        }
+
+        assert_eq!(rest("sec:intro} and", "the label").0, "sec:intro\n\\section{Intro}\nmain.tex:3");
+        let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        buffer.insert(&mut buffer.end_iter(), " ");
+        assert_eq!(hover.shown(), None, "an edit hides it");
+
+        assert_eq!(rest("figs/plot", "the png thumbnail"), ("figs/plot.png".to_string(), Some((240, 180))));
+        assert_eq!(rest("figs/page", "the pdf thumbnail"), ("figs/page.pdf".to_string(), Some((240, 180))));
+        // Small images keep their size, as QuickLook does; SVG is
+        // thumbnailed when gdk-pixbuf has its loader.
+        assert_eq!(rest("figs/small", "a small png"), ("figs/small.png".to_string(), Some((100, 50))));
+        let svg = gtk4::gdk_pixbuf::Pixbuf::formats().iter().any(|format| format.name().is_some_and(|name| name == "svg"));
+        assert_eq!(rest("figs/vector", "an svg"), ("figs/vector.svg".to_string(), svg.then_some((100, 50))));
+
+        // A preview hidden in the dispatch that showed it, before its first
+        // layout, leaves the next one whole: it shows and stays.
+        assert_eq!(rest("knuth", "the citation, laid out"), citation);
+        // Several frames, so its layout ran.
+        wait(100);
+        hover.pointer_moved(Some(at("sec:intro} and")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while hover.shown().is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out: the label before its first layout");
+            glib::MainContext::default().iteration(false);
+        }
+        hover.pointer_moved(None);
+        assert_eq!(rest("knuth", "the citation after a preview hidden before its first layout"), citation);
+        wait(300);
+        assert_eq!(hover.shown(), Some(citation.clone()), "a preview after one hidden before its first layout stays");
+        hover.pointer_moved(None);
+
+        // Never together with the equation preview (a stand-in here): its
+        // showing hides this one, which waits while it is up, even when a
+        // thumbnail finishes loading after it showed.
+        let equation = gtk4::Popover::new();
+        equation.set_autohide(false);
+        equation.set_parent(&view);
+        hover.yield_to(&equation);
+        rest("knuth", "the citation before the equation preview");
+        equation.popup();
+        assert_eq!(hover.shown(), None, "the equation preview hides it");
+        hover.pointer_moved(Some(at("sec:intro} and")));
+        wait(600);
+        assert_eq!(hover.shown(), None, "nothing while the equation preview shows");
+        equation.popdown();
+        hover.pointer_moved(Some(at("figs/plot")));
+        while hover.waiting() {
+            glib::MainContext::default().iteration(true);
+        }
+        equation.popup();
+        wait(600);
+        assert_eq!(hover.shown(), None, "a thumbnail loaded after the equation preview showed stays hidden");
+        equation.popdown();
+        equation.unparent();
+
+        hover.pointer_moved(Some(at("sec:intro}\n")));
+        wait(600);
+        assert_eq!(hover.shown(), None, "the label's own key has no preview");
+        state.borrow_mut().store.set_reference_hover_enabled(false);
+        hover.pointer_moved(Some(at("knuth")));
+        wait(600);
+        assert_eq!(hover.shown(), None, "the setting turns previews off");
+
+        // Last, as the real pointer then stays on the text: with it resting
+        // on the key, a modifier alone (Ctrl before a click) keeps the
+        // preview, as on the Mac, where it sends no key-down; another key
+        // hides it.
+        state.borrow_mut().store.set_reference_hover_enabled(true);
+        hover.pointer_moved(None);
+        let rect = crate::reference_hover::anchor_rect(&view, at("knuth") - 1, at("knuth") + 4).unwrap();
+        let (dx, dy) = window.surface_transform();
+        let point = view.compute_point(&window, &gtk4::graphene::Point::new(rect.x() as f32 + 3.0, rect.y() as f32 + rect.height() as f32 / 2.0)).unwrap();
+        let (x, y) = ((point.x() as f64 + dx) as i32, (point.y() as f64 + dy) as i32);
+        xdotool(&["mousemove", "--window", &id, &x.to_string(), &y.to_string()]);
+        drive_until("the pointer rests on the key", || hover.shown() == Some(citation.clone()));
+        for key in ["Control_L", "Shift_L", "Alt_L"] {
+            xdotool(&["key", key]);
+            wait(200);
+            assert_eq!(hover.shown(), Some(citation.clone()), "{key} alone keeps it");
+        }
+        xdotool(&["key", "Right"]);
+        drive_until("another key hides it", || hover.shown().is_none());
 
         state.borrow_mut().shutdown_agent();
         window.close();
