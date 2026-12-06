@@ -506,6 +506,13 @@ jobs:
       - name: Symbols palette inserts at the caret
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib symbol_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Workspace sidebar file operations (local, and SSH off the GTK thread)
+        run: |
+          # Each test owns its GTK application, so they run in separate processes.
+          for test in workspace_tree_end_to_end_local_operations_dnd_keyboard_and_context_menu workspace_tree_remote_ssh_operations_and_unavailable_actions; do
+            GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "workspace_tree::gtk_tests::$test" -- --ignored --exact --nocapture
+          done
+        working-directory: Linux
       - name: Native GTK editing and PDF worker checks
         run: xvfb-run -a cargo test -p pitex-shell --test native -- --ignored
         working-directory: Linux

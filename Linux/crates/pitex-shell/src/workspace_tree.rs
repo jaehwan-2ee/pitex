@@ -2589,6 +2589,24 @@ mod gtk_tests {
         assert_eq!(std::fs::read_to_string(project.join("figures/plot.png")).unwrap(), "original-png");
         assert_eq!(std::fs::read_to_string(project.join("figures/plot (1).png")).unwrap(), "incoming-png");
 
+        // 6b. Copy-in runs off the GTK thread. Reading a FIFO blocks until a
+        // writer opens it, here 2 s later, like a copy of a large folder.
+        let fifo = external.join("stream.fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            })
+        };
+        let started = Instant::now();
+        state.borrow_mut().handle_workspace_drop(vec![fifo], project.join("figures"));
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(500), "copy-in blocked the GTK thread for {took:?}");
+        drive("blocked copy settled", Duration::from_secs(10), &|| writer.is_finished());
+        writer.join().unwrap();
+
         // 7. In-tree drag-and-drop move: move appendix/proof.tex into chapters/.
         state
             .borrow_mut()
@@ -2720,9 +2738,10 @@ mod gtk_tests {
         crate::write_test_executable(
             &fake_ssh,
             &format!(
-                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                "#!/bin/sh\nexport HOME={}\nexport XDG_DATA_HOME={}\n[ -e {} ] && sleep 1\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
                 SshClient::quote(base.to_str().unwrap()),
-                SshClient::quote(data_home.to_str().unwrap())
+                SshClient::quote(data_home.to_str().unwrap()),
+                SshClient::quote(base.join("slow").to_str().unwrap())
             ),
             0o700,
         );
@@ -2782,17 +2801,37 @@ mod gtk_tests {
             .unwrap();
         assert!(!open_def.1, "Open with Default App must be disabled on remote");
 
-        // Remote create folder, create file, copy remote path, rename, duplicate, trash.
-        state
-            .borrow_mut()
-            .workspace_create_folder("", "sections")
-            .unwrap();
-        assert!(remote_root.join("sections").is_dir());
-        state
-            .borrow_mut()
-            .workspace_create_file("sections", "part1.tex")
-            .unwrap();
-        assert!(remote_root.join("sections/part1.tex").is_file());
+        // Every remote operation now waits 1 s per SSH call, like a slow
+        // link or a pull holding the sync lock: each call must return to the
+        // GTK loop at once and land later.
+        std::fs::write(base.join("slow"), "").unwrap();
+        let quick = |label: &str, op: &dyn Fn()| {
+            let started = Instant::now();
+            op();
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(500), "{label} blocked the GTK thread for {took:?}");
+        };
+        let landed = |label: &str, condition: &dyn Fn() -> bool| drive(label, Duration::from_secs(30), condition);
+        let mirror_root = mirror.root();
+
+        quick("create folder", &|| {
+            state.borrow_mut().workspace_create_folder("", "sections").unwrap();
+        });
+        landed("folder created", &|| {
+            remote_root.join("sections").is_dir() && visible_ws_row_names().contains(&"sections".to_string())
+        });
+        quick("create file", &|| {
+            state.borrow_mut().workspace_create_file("sections", "part1.tex").unwrap();
+        });
+        landed("file created and opened", &|| {
+            remote_root.join("sections/part1.tex").is_file()
+                && state
+                    .borrow()
+                    .model
+                    .active_document_url
+                    .as_ref()
+                    .is_some_and(|u| u.ends_with("sections/part1.tex"))
+        });
         let copied = state
             .borrow()
             .workspace_copy_paths(&["sections/part1.tex".to_string()], false)
@@ -2802,18 +2841,66 @@ mod gtk_tests {
             format!("{}/sections/part1.tex", remote_root.to_string_lossy())
         );
 
-        state
-            .borrow_mut()
-            .workspace_rename_entry("sections/part1.tex", "intro.tex", false)
-            .unwrap();
-        assert!(remote_root.join("sections/intro.tex").is_file());
-        assert!(!remote_root.join("sections/part1.tex").exists());
+        quick("rename", &|| {
+            state
+                .borrow_mut()
+                .workspace_rename_entry("sections/part1.tex", "intro.tex", false)
+                .unwrap();
+        });
+        landed("renamed", &|| {
+            remote_root.join("sections/intro.tex").is_file()
+                && !remote_root.join("sections/part1.tex").exists()
+                && state
+                    .borrow()
+                    .model
+                    .active_document_url
+                    .as_ref()
+                    .is_some_and(|u| u.ends_with("sections/intro.tex"))
+        });
 
-        state
-            .borrow_mut()
-            .workspace_trash_entries(&["sections/intro.tex".to_string()])
-            .unwrap();
-        assert!(!remote_root.join("sections/intro.tex").exists());
+        quick("duplicate", &|| {
+            state.borrow_mut().workspace_duplicate_entries(&["sections/intro.tex".to_string()]);
+        });
+        landed("duplicated", &|| {
+            remote_root.join("sections/intro copy.tex").is_file()
+                && visible_ws_row_names().contains(&"sections/intro copy.tex".to_string())
+        });
+
+        let external = base.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("fig.png"), "png").unwrap();
+        quick("copy in", &|| {
+            state
+                .borrow_mut()
+                .handle_workspace_drop(vec![external.join("fig.png")], mirror_root.join("sections"));
+        });
+        landed("copied in", &|| {
+            remote_root.join("sections/fig.png").is_file() && visible_ws_row_names().contains(&"sections/fig.png".to_string())
+        });
+        quick("move", &|| {
+            state
+                .borrow_mut()
+                .handle_workspace_drop(vec![mirror_root.join("sections/fig.png")], mirror_root.clone());
+        });
+        landed("moved", &|| {
+            remote_root.join("fig.png").is_file() && !remote_root.join("sections/fig.png").exists()
+        });
+
+        quick("trash", &|| {
+            state
+                .borrow_mut()
+                .workspace_trash_entries(&["sections/intro.tex".to_string()])
+                .unwrap();
+        });
+        landed("trashed and closed", &|| {
+            !remote_root.join("sections/intro.tex").exists()
+                && !state
+                    .borrow()
+                    .model
+                    .open_documents
+                    .iter()
+                    .any(|u| u.ends_with("sections/intro.tex"))
+        });
         assert!(data_home.join("Trash/files").is_dir());
 
         state.borrow_mut().shutdown_agent();
