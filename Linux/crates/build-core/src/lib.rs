@@ -2962,6 +2962,13 @@ fn prepare_build_directory(target: &BuildTarget) -> Result<(), BuildOrchestrator
             "unable to create build directory {directory}: {error}"
         ))
     })?;
+    // Keep live outputs out of Git, so a Commit that stages everything cannot sweep them in.
+    if directory.starts_with(&format!("{}/", BuildTarget::LIVE_DIRECTORY_NAME)) {
+        let ignore = target.project_root.join(BuildTarget::LIVE_DIRECTORY_NAME).join(".gitignore");
+        if !ignore.exists() {
+            let _ = std::fs::write(&ignore, "*\n");
+        }
+    }
     mirror_tex_subdirectories(&target.project_root, &output_url)?;
     let source_dir = source_directory_for(target)?;
     if source_dir != target.project_root {
