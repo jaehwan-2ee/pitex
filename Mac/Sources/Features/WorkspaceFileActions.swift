@@ -113,9 +113,9 @@ extension WorkspaceModel {
 
     /// ⌘V with an image on the clipboard: saves it as `figures/pasted-N.png`
     /// beside the snippet base and inserts its `\includegraphics` (or
-    /// Markdown image) at `utf16Offset`, through the same copy and drop
-    /// paths as dragging a file in from Finder.
-    func pasteImageForEditor(_ png: Data, at utf16Offset: Int) -> Bool {
+    /// Markdown image) in place of `selection`, through the same copy and
+    /// drop paths as dragging a file in from Finder.
+    func pasteImageForEditor(_ png: Data, replacing selection: NSRange) -> Bool {
         guard let root = projectURL, let active = activeDocumentURL, let editor = environment?.editor,
               ensureWritableProject() else { return false }
         let directory = WorkspacePathRules.join(directory: editorSnippetBaseDirectory(root: root, active: active), name: "figures")
@@ -130,11 +130,21 @@ extension WorkspaceModel {
             workspaceOperationNotice = error.localizedDescription
             return false
         }
+        let textAtPaste = editor.text
         Task { @MainActor [weak self] in
             defer { try? FileManager.default.removeItem(at: staging) }
-            guard let self, await copyExternalItems([staged], intoDirectory: directory),
-                  environment?.editor === editor else { return }
-            editor.performFileDrop([root.appendingPathComponent(directory).appendingPathComponent(name)], at: utf16Offset)
+            var copied: [URL] = []
+            guard let self,
+                  await copyExternalItems([staged], intoDirectory: directory,
+                                          resolveConflict: { _, _ in (.keepBoth, false) },
+                                          onCopied: { copied = $0 }),
+                  environment?.editor === editor, !copied.isEmpty else { return }
+            // Edits made while copying move the paste target; fall back to the caret.
+            if editor.text == textAtPaste {
+                editor.performFileDrop(copied, at: selection.location, replacing: selection.length)
+            } else {
+                editor.performFileDrop(copied)
+            }
         }
         return true
     }
@@ -742,7 +752,8 @@ extension WorkspaceModel {
         _ externalURLs: [URL],
         intoDirectory targetDirectory: String,
         resolveConflict: ((String, Bool) -> (choice: WorkspaceConflictChoice, applyToAll: Bool))? = nil,
-        registerUndo: Bool = true
+        registerUndo: Bool = true,
+        onCopied: (([URL]) -> Void)? = nil
     ) async -> Bool {
         guard !isClosing, let root = projectURL, ensureWritableProject() else { return false }
         workspaceOperationNotice = nil
@@ -881,6 +892,7 @@ extension WorkspaceModel {
         await rescanProjectNow()
         if !copiedPaths.isEmpty { workspaceSelectRequest = copiedPaths }
         refreshGit()
+        onCopied?(copiedURLs)
         return !copiedPaths.isEmpty
     }
 

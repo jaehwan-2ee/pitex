@@ -162,9 +162,9 @@ private final class SessionTextView: NSTextView {
         NSApp.postEvent(cancel, atStart: true)
     }
 
-    /// Takes a pasted clipboard image as PNG data and the paste offset;
-    /// true when the workspace saved it and will insert its reference.
-    var imagePasteHandler: (@MainActor (_ png: Data, _ utf16Offset: Int) -> Bool)?
+    /// Takes a pasted clipboard image as PNG data and the selection it
+    /// replaces; true when the workspace saved it and will insert its reference.
+    var imagePasteHandler: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)?
 
     override func paste(_ sender: Any?) {
         dismissActiveCompletion()
@@ -183,7 +183,7 @@ private final class SessionTextView: NSTextView {
                   .flatMap({ $0.tiffRepresentation })
                   .flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })
         else { return false }
-        return imagePasteHandler(png, selectedRange().location)
+        return imagePasteHandler(png, selectedRange())
     }
 
     override func pasteAsPlainText(_ sender: Any?) {
@@ -311,11 +311,12 @@ private final class SessionTextView: NSTextView {
     }
 
     @discardableResult
-    func insertFileDrop(_ urls: [URL], at utf16Offset: Int, optionPressed: Bool) -> Bool {
+    func insertFileDrop(_ urls: [URL], at utf16Offset: Int, replacing length: Int = 0, optionPressed: Bool) -> Bool {
         guard isEditable, !hasMarkedText(),
               let snippet = fileDropHandler?(urls, optionPressed), !snippet.isEmpty else { return false }
-        let bounded = min(max(utf16Offset, 0), (string as NSString).length)
-        let range = NSRange(location: bounded, length: 0)
+        let count = (string as NSString).length
+        let bounded = min(max(utf16Offset, 0), count)
+        let range = NSRange(location: bounded, length: min(max(length, 0), count - bounded))
         guard shouldChangeText(in: range, replacementString: snippet) else { return false }
         dismissActiveCompletion()
         replaceCharacters(in: range, with: snippet)
@@ -599,15 +600,15 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     }
 
     /// Saves a pasted clipboard image; see `SessionTextView.imagePasteHandler`.
-    public var onImagePaste: (@MainActor (_ png: Data, _ utf16Offset: Int) -> Bool)? {
+    public var onImagePaste: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)? {
         didSet { sessionTextView.imagePasteHandler = onImagePaste }
     }
 
     /// Runs the file-drop insertion path at `utf16Offset` (or the current caret).
     @discardableResult
-    public func performFileDrop(_ urls: [URL], at utf16Offset: Int? = nil, optionPressed: Bool = false) -> Bool {
+    public func performFileDrop(_ urls: [URL], at utf16Offset: Int? = nil, replacing length: Int = 0, optionPressed: Bool = false) -> Bool {
         let offset = utf16Offset ?? textView.selectedRange().location
-        return sessionTextView.insertFileDrop(urls, at: offset, optionPressed: optionPressed)
+        return sessionTextView.insertFileDrop(urls, at: offset, replacing: length, optionPressed: optionPressed)
     }
 
     private let session: any DocumentSessionPort

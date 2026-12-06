@@ -48,7 +48,7 @@ struct EditorContainerView: NSViewRepresentable {
     /// Formats files dragged into the editor into a LaTeX/Markdown include snippet.
     var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
     /// Saves a pasted clipboard image into the project and inserts its reference.
-    var onImagePaste: (@MainActor (_ png: Data, _ utf16Offset: Int) -> Bool)?
+    var onImagePaste: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)?
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = adapter.textView

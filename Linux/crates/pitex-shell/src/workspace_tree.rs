@@ -800,6 +800,7 @@ pub(crate) fn install_editor_image_paste(view: &sourceview5::View) {
         let formats = clipboard.formats();
         if !formats.contains_type(gdk::Texture::static_type())
             || formats.contain_mime_type("text/plain")
+            || formats.contains_type(glib::Type::STRING)
             || formats.contains_type(gdk::FileList::static_type())
             || !view.is_editable()
         {
@@ -2262,10 +2263,16 @@ impl AppState {
             let staged = staging.join(&name);
             std::fs::write(&staged, png).map_err(|e| e.to_string())?;
             if !figures.is_dir() {
-                let _write_gate = self.model.remote.as_ref().map(|_| remote_core::MirrorWrites::shared().ticket());
-                std::fs::create_dir_all(&figures).map_err(|e| e.to_string())?;
-                if let (Some(remote), Some(rel)) = (&self.model.remote, workspace_ops::relative_posix_path(&figures, &root)) {
-                    remote.sync.create_directory(&rel).map_err(|e| e.to_string())?;
+                match (&self.model.remote, workspace_ops::relative_posix_path(&figures, &root)) {
+                    // create_directory mirrors the folder itself and takes the mirror write gate.
+                    (Some(remote), Some(rel)) => match remote.sync.create_directory(&rel) {
+                        Err(remote_core::SshError::Remote { status: 17, .. }) => {
+                            let _write_gate = remote_core::MirrorWrites::shared().ticket();
+                            std::fs::create_dir_all(&figures).map_err(|e| e.to_string())?;
+                        }
+                        other => other.map_err(|e| e.to_string())?,
+                    },
+                    _ => std::fs::create_dir_all(&figures).map_err(|e| e.to_string())?,
                 }
             }
             let ops = workspace_ops::plan_copy_in(&[staged], &figures, &root).map_err(|e| e.to_string())?;
@@ -2334,6 +2341,10 @@ impl AppState {
             .unwrap_or_else(|| buffer.iter_at_mark(&buffer.get_insert()));
 
         buffer.begin_user_action();
+        if coords.is_none() && buffer.delete_selection(true, true) {
+            // A keyboard insert (image paste) replaces the selection.
+            iter = buffer.iter_at_mark(&buffer.get_insert());
+        }
         buffer.place_cursor(&iter);
         buffer.insert(&mut iter, &snippet);
         buffer.end_user_action();
@@ -2650,6 +2661,21 @@ mod gtk_tests {
         }
         assert_eq!(state.borrow().editor.as_ref().unwrap().text(), main_tex);
 
+        // 5b. A pasted image lands in figures/ and replaces the selection.
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            let selected = "% \\input{chapters/intro}";
+            let start = main_tex.find(selected).unwrap() as i32;
+            buf.select_range(&buf.iter_at_offset(start), &buf.iter_at_offset(start + selected.len() as i32));
+        }
+        assert!(state.borrow_mut().paste_image_into_editor(b"png"));
+        assert_eq!(std::fs::read(project.join("figures/pasted-1.png")).unwrap(), b"png");
+        let editor_text = state.borrow().editor.as_ref().unwrap().text();
+        assert!(editor_text.contains("\\includegraphics{figures/pasted-1.png}"), "{editor_text}");
+        assert!(!editor_text.contains("% \\input"), "{editor_text}");
+        state.borrow().editor.as_ref().unwrap().buffer().undo();
+        assert_eq!(state.borrow().editor.as_ref().unwrap().text(), main_tex);
+
         // 6. External OS drag-and-drop copy-in with conflict prompt -> Keep Both preserves original.
         state
             .borrow_mut()
@@ -2862,6 +2888,9 @@ mod gtk_tests {
             .workspace_create_folder("", "sections")
             .unwrap();
         assert!(remote_root.join("sections").is_dir());
+        // Pasting an image creates figures/ on the device and uploads into it.
+        assert!(state.borrow_mut().paste_image_into_editor(b"png"));
+        assert_eq!(std::fs::read(remote_root.join("figures/pasted-1.png")).unwrap(), b"png");
         state
             .borrow_mut()
             .workspace_create_file("sections", "part1.tex")
