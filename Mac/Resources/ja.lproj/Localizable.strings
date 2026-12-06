@@ -55,6 +55,20 @@
 "preview.embedded_warnings" = "編集プレビューの警告";
 "preview.embedded_failed" = "編集プレビューに失敗しました";
 "preview.embedded_updating" = "編集プレビューを更新しています…";
+"preview.page_number" = "ページ番号";
+"preview.invert" = "ダークPDF（色を反転）";
+"settings.pdf.page_layout" = "PDFのページレイアウト";
+"settings.pdf.layout.single_page" = "単一ページ";
+"settings.pdf.layout.continuous" = "連続";
+"settings.pdf.layout.two_up" = "2ページを並べて表示";
+"preview.find" = "PDF内を検索";
+"preview.find_previous" = "前の一致";
+"preview.find_next" = "次の一致";
+"preview.find_none" = "一致なし";
+"preview.sidebar" = "アウトラインとサムネール";
+"preview.outline" = "アウトライン";
+"preview.thumbnails" = "サムネール";
+"preview.no_outline" = "このPDFにはアウトラインがありません。";
 
 "assistant.title" = "アシスタント";
 "assistant.sign_in" = "サインイン";

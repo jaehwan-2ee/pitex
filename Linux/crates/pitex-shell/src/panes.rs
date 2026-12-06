@@ -1767,6 +1767,7 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     // Page navigation + zoom.
     let nav = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     nav.set_margin_start(10);
+    nav.set_margin_end(10);
     nav.set_margin_top(4);
     nav.set_margin_bottom(4);
     // Up/down: pages stack vertically, and left/right is the link history.
@@ -1774,7 +1775,25 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     compat::initial_tooltip(&prev, &tr(lang, "preview.previous_page"));
     let next = gtk4::Button::from_icon_name("go-down-symbolic");
     compat::initial_tooltip(&next, &tr(lang, "preview.next_page"));
+    let page_entry = gtk4::Entry::new();
+    page_entry.set_width_chars(3);
+    page_entry.set_max_width_chars(5);
+    page_entry.set_input_purpose(gtk4::InputPurpose::Digits);
+    gtk4::prelude::EntryExt::set_alignment(&page_entry, 1.0);
+    compat::initial_tooltip(&page_entry, &tr(lang, "preview.page_number"));
+    a11y(&page_entry, "pitex.pdf.pageNumber", "preview.page_number");
+    {
+        let s = state.clone();
+        page_entry.connect_activate(move |entry| {
+            let typed = entry.text().trim().parse::<usize>().ok();
+            with_state_mut(&s, move |s| match typed {
+                Some(number) => s.pdf_go_to_page_number(number),
+                None => s.update_pdf_nav_chrome(),
+            });
+        });
+    }
     let page_label = gtk4::Label::new(Some("—"));
+    page_label.add_css_class("dim-label");
     let zoom_out = gtk4::Button::from_icon_name("zoom-out-symbolic");
     compat::initial_tooltip(&zoom_out, &tr(lang, "preview.zoom_out"));
     let zoom_in = gtk4::Button::from_icon_name("zoom-in-symbolic");
@@ -1795,14 +1814,44 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
         let s = state.clone();
         zoom_in.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom(1.15)));
     }
+    let zoom_label = gtk4::Label::new(None);
+    zoom_label.set_width_chars(5);
+    zoom_label.add_css_class("caption");
+    let fit = gtk4::Button::from_icon_name("zoom-fit-best-symbolic");
+    compat::initial_tooltip(&fit, &tr(lang, "preview.zoom_auto"));
+    a11y(&fit, "pitex.pdf.zoomFit", "preview.zoom_auto");
+    {
+        let s = state.clone();
+        fit.connect_clicked(move |_| with_state_mut(&s, |s| s.pdf_zoom_to_fit()));
+    }
+    let invert = gtk4::ToggleButton::new();
+    invert.set_icon_name("weather-clear-night-symbolic");
+    invert.set_active(state.borrow().store.pdf_invert());
+    compat::initial_tooltip(&invert, &tr(lang, "preview.invert"));
+    a11y(&invert, "pitex.pdf.invert", "preview.invert");
+    {
+        let s = state.clone();
+        invert.connect_toggled(move |b| {
+            let on = b.is_active();
+            with_state_mut(&s, move |s| s.set_pdf_invert(on));
+        });
+    }
     nav.append(&prev);
     nav.append(&next);
+    nav.append(&page_entry);
     nav.append(&page_label);
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     nav.append(&spacer);
     nav.append(&zoom_out);
+    nav.append(&zoom_label);
     nav.append(&zoom_in);
+    nav.append(&fit);
+    nav.append(&invert);
+    ui.pdf_page_entry.replace(Some(page_entry));
+    ui.pdf_zoom_label.replace(Some(zoom_label));
+    ui.pdf_fit_button.replace(Some(fit));
+    ui.pdf_invert_button.replace(Some(invert));
     ui.pdf_prev_button.replace(Some(prev.clone()));
     ui.pdf_next_button.replace(Some(next.clone()));
     ui.pdf_page_label.replace(Some(page_label.clone()));
@@ -1864,6 +1913,21 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     {
         let state = state.clone();
         scroll.vadjustment().connect_value_changed(move |_| with_state_mut(&state, |s| s.on_pdf_scrolled()));
+    }
+    {
+        // Ctrl+wheel / pinch-to-zoom style zoom, like PDFView's magnify.
+        let zoom = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        zoom.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let state = state.clone();
+        zoom.connect_scroll(move |controller, _, dy| {
+            if !controller.current_event_state().contains(gtk4::gdk::ModifierType::CONTROL_MASK) || dy == 0.0 {
+                return gtk4::glib::Propagation::Proceed;
+            }
+            let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
+            with_state_mut(&state, move |s| s.pdf_zoom(factor));
+            gtk4::glib::Propagation::Stop
+        });
+        scroll.add_controller(zoom);
     }
     // Highlight rectangle drawn on top after forward sync. Reparented onto
     // the destination page when a forward sync arrives.
@@ -2266,6 +2330,32 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     behavior.add(&preview_window_row);
+    // `PDFPreferences.pageLayout`, shared with the Mac settings.
+    let page_layout = adw::ComboRow::new();
+    page_layout.set_title(&tr(lang, "settings.pdf.page_layout"));
+    let layout_items = [
+        tr(lang, "settings.pdf.layout.single_page"),
+        tr(lang, "settings.pdf.layout.continuous"),
+        tr(lang, "settings.pdf.layout.two_up"),
+    ];
+    let layout_strs: Vec<&str> = layout_items.iter().map(String::as_str).collect();
+    page_layout.set_model(Some(&gtk4::StringList::new(&layout_strs)));
+    const LAYOUTS: [settings_feature::PDFPageLayout; 3] = [
+        settings_feature::PDFPageLayout::SinglePage,
+        settings_feature::PDFPageLayout::Continuous,
+        settings_feature::PDFPageLayout::TwoUp,
+    ];
+    let current = store_settings.pdf.page_layout;
+    page_layout.set_selected(LAYOUTS.iter().position(|l| *l == current).unwrap_or(1) as u32);
+    a11y(&page_layout, "pitex.settings.pdf.pageLayout", "settings.pdf.page_layout");
+    {
+        let state = state.clone();
+        page_layout.connect_selected_notify(move |r| {
+            let layout = LAYOUTS.get(r.selected() as usize).copied().unwrap_or(settings_feature::PDFPageLayout::Continuous);
+            with_state_mut(&state, move |s| s.set_pdf_page_layout(layout));
+        });
+    }
+    behavior.add(&page_layout);
     let (jump_row, jump) = compat::switch_row(&tr(lang, "settings.compile.jump_cursor"));
     jump.set_active(state.borrow().store.jump_to_cursor_after_build());
     {

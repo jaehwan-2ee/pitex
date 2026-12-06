@@ -55,6 +55,20 @@
 "preview.embedded_warnings" = "Editing preview has warnings";
 "preview.embedded_failed" = "Editing preview failed";
 "preview.embedded_updating" = "Updating editing preview…";
+"preview.page_number" = "Page Number";
+"preview.invert" = "Dark PDF (Invert Colors)";
+"settings.pdf.page_layout" = "PDF page layout";
+"settings.pdf.layout.single_page" = "Single page";
+"settings.pdf.layout.continuous" = "Continuous";
+"settings.pdf.layout.two_up" = "Two pages side by side";
+"preview.find" = "Find in PDF";
+"preview.find_previous" = "Previous Match";
+"preview.find_next" = "Next Match";
+"preview.find_none" = "No matches";
+"preview.sidebar" = "Outline and Thumbnails";
+"preview.outline" = "Outline";
+"preview.thumbnails" = "Thumbnails";
+"preview.no_outline" = "This PDF has no outline.";
 
 "assistant.title" = "Assistant";
 "assistant.sign_in" = "Sign In";

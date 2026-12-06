@@ -55,6 +55,20 @@
 "preview.embedded_warnings" = "편집 미리보기 경고";
 "preview.embedded_failed" = "편집 미리보기에 실패했습니다";
 "preview.embedded_updating" = "편집 미리보기 업데이트 중…";
+"preview.page_number" = "페이지 번호";
+"preview.invert" = "어두운 PDF(색 반전)";
+"settings.pdf.page_layout" = "PDF 페이지 배치";
+"settings.pdf.layout.single_page" = "한 페이지";
+"settings.pdf.layout.continuous" = "연속";
+"settings.pdf.layout.two_up" = "두 페이지 나란히";
+"preview.find" = "PDF에서 찾기";
+"preview.find_previous" = "이전 결과";
+"preview.find_next" = "다음 결과";
+"preview.find_none" = "결과 없음";
+"preview.sidebar" = "개요 및 미리보기 이미지";
+"preview.outline" = "개요";
+"preview.thumbnails" = "미리보기 이미지";
+"preview.no_outline" = "이 PDF에는 개요가 없습니다.";
 
 "assistant.title" = "어시스턴트";
 "assistant.sign_in" = "로그인";

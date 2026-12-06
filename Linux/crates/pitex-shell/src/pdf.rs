@@ -469,7 +469,7 @@ pub fn texture_from_pixels(
 /// spacing and PDFView's `displaysPageBreaks` separation.
 pub const PDF_PAGE_GAP: f64 = 8.0;
 
-/// One page in the continuous preview column (PDFView `singlePageContinuous`).
+/// One page in the preview column: its row's top edge and its size, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PdfPageSpan {
     pub index: usize,
@@ -478,40 +478,58 @@ pub struct PdfPageSpan {
     pub height: f64,
 }
 
-/// Page rectangles at `scale` (pixels per PDF point), top to bottom.
-pub fn pdf_page_spans(sizes: &[(f64, f64)], scale: f64, gap: f64) -> Vec<PdfPageSpan> {
+/// Page rectangles at `scale` (pixels per PDF point), top to bottom, in rows
+/// of `columns` pages (PDFView `singlePageContinuous` is 1, `twoUpContinuous`
+/// is 2). Pages in a row share its top edge; the row is as tall as its tallest page.
+pub fn pdf_page_spans(sizes: &[(f64, f64)], scale: f64, gap: f64, columns: usize) -> Vec<PdfPageSpan> {
     let mut y = 0.0;
     let mut spans = Vec::with_capacity(sizes.len());
-    for (index, &(w_pt, h_pt)) in sizes.iter().enumerate() {
-        let width = (w_pt * scale).ceil().max(1.0);
-        let height = (h_pt * scale).ceil().max(1.0);
-        spans.push(PdfPageSpan { index, y, width, height });
-        y += height;
-        if index + 1 != sizes.len() {
+    for (row, chunk) in sizes.chunks(columns.max(1)).enumerate() {
+        if row > 0 {
             y += gap;
         }
+        let mut row_height: f64 = 0.0;
+        for &(w_pt, h_pt) in chunk {
+            let width = (w_pt * scale).ceil().max(1.0);
+            let height = (h_pt * scale).ceil().max(1.0);
+            spans.push(PdfPageSpan { index: spans.len(), y, width, height });
+            row_height = row_height.max(height);
+        }
+        y += row_height;
     }
     spans
 }
 
-/// Page that owns the viewport's top edge. The gap's lower half belongs to
-/// the following page, so scrolling to a page's `y` keeps that page current.
+/// First page of the row that owns the viewport's top edge. The gap's lower
+/// half belongs to the following row, so scrolling to a page's `y` keeps that
+/// page current.
 pub fn pdf_page_at_viewport(spans: &[PdfPageSpan], scroll_y: f64, _viewport_h: f64) -> usize {
-    if spans.is_empty() {
-        return 0;
-    }
     let y = scroll_y.max(0.0);
-    for (i, span) in spans.iter().enumerate() {
-        let boundary = if let Some(next) = spans.get(i + 1) {
-            span.y + span.height + (next.y - (span.y + span.height)) / 2.0
-        } else {
-            f64::MAX
-        };
+    let mut row_start = 0;
+    while row_start < spans.len() {
+        let top = spans[row_start].y;
+        let row_end = spans[row_start..].iter().position(|s| s.y != top).map_or(spans.len(), |n| row_start + n);
+        let bottom = spans[row_start..row_end].iter().map(|s| s.y + s.height).fold(top, f64::max);
+        let boundary = spans.get(row_end).map_or(f64::MAX, |next| bottom + (next.y - bottom) / 2.0);
         if y < boundary {
-            return span.index;
+            return spans[row_start].index;
         }
+        row_start = row_end;
     }
-    spans.len() - 1
+    0
+}
+
+/// Dark-mode paper: inverts luma and keeps chroma (YIQ), so white paper turns
+/// black, black text white, and colored figures keep their hue. The same
+/// matrix as the Mac preview's `CIColorMatrix`. Pixels are opaque BGRA.
+pub fn invert_luma(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let (b, g, r) = (px[0] as i32, px[1] as i32, px[2] as i32);
+        let shift = 255 - 2 * (299 * r + 587 * g + 114 * b) / 1000;
+        px[0] = (b + shift).clamp(0, 255) as u8;
+        px[1] = (g + shift).clamp(0, 255) as u8;
+        px[2] = (r + shift).clamp(0, 255) as u8;
+    }
 }
 
 /// Inclusive page range intersecting `[top, bottom]`.
@@ -571,7 +589,7 @@ pub struct RenderedPage {
 }
 enum RenderRequest {
     Load(u64, Arc<[u8]>),
-    Render { hash: u64, key: u64, page: usize, scale: f64 },
+    Render { hash: u64, key: u64, page: usize, scale: f64, invert: bool },
     Select { hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect },
 }
 pub struct PdfRenderer { sender: Sender<RenderRequest> }
@@ -626,12 +644,16 @@ impl PdfRenderer {
                     }
                 }
                 for request in renders {
-                    let RenderRequest::Render { hash, key, page, scale } = request else { continue };
+                    let RenderRequest::Render { hash, key, page, scale, invert } = request else { continue };
                     let Some((current, pdf)) = &document else { continue };
                     if hash != *current { continue; }
                     let raster = cache.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone())
-                        .or_else(|| pdf.render_page(page, scale).map(|(pixels, width, height, stride)|
-                            RenderedPage { pixels: pixels.into(), width, height, stride }));
+                        .or_else(|| pdf.render_page(page, scale).map(|(mut pixels, width, height, stride)| {
+                            if invert {
+                                invert_luma(&mut pixels);
+                            }
+                            RenderedPage { pixels: pixels.into(), width, height, stride }
+                        }));
                     if let Some(raster) = raster {
                         if !cache.iter().any(|(k, _)| *k == key) && raster.pixels.len() <= 32 * 1024 * 1024 {
                             cache.push_back((key, raster.clone()));
@@ -654,8 +676,9 @@ impl PdfRenderer {
         Self { sender }
     }
     pub fn load(&self, hash: u64, data: Arc<[u8]>) { let _ = self.sender.send(RenderRequest::Load(hash, data)); }
-    pub fn render(&self, hash: u64, key: u64, page: usize, scale: f64) {
-        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale });
+    /// `key` must differ between `invert` values: it also keys the raster cache.
+    pub fn render(&self, hash: u64, key: u64, page: usize, scale: f64, invert: bool) {
+        let _ = self.sender.send(RenderRequest::Render { hash, key, page, scale, invert });
     }
     pub fn select(&self, hash: u64, key: u64, id: u64, page: usize, rectangle: SelectionRect) {
         let _ = self.sender.send(RenderRequest::Select { hash, key, id, page, rectangle });
@@ -668,7 +691,30 @@ mod tests {
 
     fn letter_spans() -> Vec<PdfPageSpan> {
         // Two letter pages and one short page, at 2 px/pt.
-        pdf_page_spans(&[(612.0, 792.0), (612.0, 792.0), (612.0, 100.0)], 2.0, PDF_PAGE_GAP)
+        pdf_page_spans(&[(612.0, 792.0), (612.0, 792.0), (612.0, 100.0)], 2.0, PDF_PAGE_GAP, 1)
+    }
+
+    #[test]
+    fn two_up_rows_share_a_top_edge_and_the_tallest_height() {
+        let spans = pdf_page_spans(&[(612.0, 792.0), (612.0, 100.0), (612.0, 792.0)], 2.0, PDF_PAGE_GAP, 2);
+        assert_eq!((spans[0].y, spans[1].y), (0.0, 0.0));
+        assert_eq!(spans[2].y, 1584.0 + PDF_PAGE_GAP);
+        // The short page shares the first row; the viewport there belongs to page 1.
+        assert_eq!(pdf_page_at_viewport(&spans, 1000.0, 800.0), 0);
+        assert_eq!(pdf_page_at_viewport(&spans, spans[2].y, 800.0), 2);
+        assert_eq!(pdf_pages_intersecting(&spans, 0.0, 10.0), (0, 1));
+    }
+
+    #[test]
+    fn inverted_paper_is_black_with_white_text_and_hues_kept() {
+        // BGRA: white, black, pure red, mid gray.
+        let mut px = vec![255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 255, 128, 128, 128, 255];
+        invert_luma(&mut px);
+        assert_eq!(&px[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&px[4..8], &[255, 255, 255, 255]);
+        // Red stays the reddest channel, lighter than before (luma 76 -> 179).
+        assert!(px[10] > px[9] && px[10] > px[8] && px[9] > 0);
+        assert!((px[12] as i32 - 127).abs() <= 1);
     }
 
     #[test]

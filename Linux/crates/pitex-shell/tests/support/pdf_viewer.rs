@@ -216,6 +216,93 @@ fn detach_moves_the_preview_into_its_own_window(state: &Rc<RefCell<AppState>>, w
     settle();
 }
 
+/// Top-left pixel of page `page`'s raster, BGRA.
+fn corner_pixel(page: usize) -> [u8; 4] {
+    let picture = UI.with(|ui| ui.pdf_page_pictures.borrow()[page].clone());
+    let texture = picture.paintable().and_then(|p| p.downcast::<gdk::Texture>().ok()).expect("a raster");
+    let (w, h) = (texture.width() as usize, texture.height() as usize);
+    let mut bytes = vec![0u8; w * h * 4];
+    texture.download(&mut bytes, w * 4);
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+fn page_origin(page: usize) -> (f32, f32) {
+    UI.with(|ui| {
+        let column = ui.pdf_pages.borrow().clone().unwrap();
+        let overlay = ui.pdf_page_overlays.borrow()[page].clone();
+        let bounds = overlay.compute_bounds(&column).expect("page laid out");
+        (bounds.x(), bounds.y())
+    })
+}
+
+fn view_controls_jump_zoom_fit_and_invert(state: &Rc<RefCell<AppState>>, window: &adw::ApplicationWindow) {
+    // Page entry: 1-based and clamped.
+    state.borrow_mut().pdf_go_to_page_number(5);
+    pump_until("the page entry jumped to page 5", || position(state).page == 4);
+    state.borrow_mut().pdf_go_to_page_number(99);
+    pump_until("a page past the end clamps to the last page", || state.borrow().pdf_page == 7);
+    state.borrow_mut().pdf_go_to_page_number(1);
+    pump_until("back on page 1", || position(state).page == 0);
+
+    // Zoom leaves fit-width; the label shows the scale and Fit restores it.
+    let fitted = f64::from_bits(state.borrow().pdf_layout_scale_bits.get());
+    assert!(!button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
+    state.borrow_mut().pdf_zoom(2.0);
+    settle();
+    let zoomed = f64::from_bits(state.borrow().pdf_layout_scale_bits.get());
+    assert!((zoomed - fitted * 2.0).abs() < 1e-6, "zoom starts from the fitted scale");
+    let label = UI.with(|ui| ui.pdf_zoom_label.borrow().as_ref().unwrap().text());
+    assert_eq!(label.as_str(), format!("{:.0}%", zoomed * 100.0));
+    assert!(button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
+    state.borrow_mut().pdf_zoom_to_fit();
+    settle();
+    assert_eq!(f64::from_bits(state.borrow().pdf_layout_scale_bits.get()), fitted);
+    assert!(!button_sensitive(|ui| ui.pdf_fit_button.borrow().clone()));
+
+    // Dark PDF re-renders the pages with inverted luma: white paper turns black.
+    pump_until("page 1 rendered", || shown(state, 0));
+    assert_eq!(corner_pixel(0)[..3], [255, 255, 255]);
+    let invert = UI.with(|ui| ui.pdf_invert_button.borrow().clone().unwrap());
+    invert.set_active(true);
+    pump_until("page 1 re-rendered dark", || shown(state, 0) && corner_pixel(0)[..3] == [0, 0, 0]);
+    snap(window, "pdf-dark");
+    invert.set_active(false);
+    pump_until("page 1 light again", || shown(state, 0) && corner_pixel(0)[..3] == [255, 255, 255]);
+}
+
+fn page_layouts_place_pages(state: &Rc<RefCell<AppState>>, window: &adw::ApplicationWindow) {
+    use settings_feature::PDFPageLayout;
+    state.borrow_mut().set_pdf_page_layout(PDFPageLayout::TwoUp);
+    pump_until("two pages per row", || {
+        let (a, b, c) = (page_origin(0), page_origin(1), page_origin(2));
+        a.1 == b.1 && a.0 < b.0 && c.1 > a.1
+    });
+    pump_until("both pages of the first row rendered", || shown(state, 0) && shown(state, 1));
+    snap(window, "pdf-two-up");
+    // A link still lands on its page in rows.
+    click(state, 0, 200.0, 100.0);
+    pump_until("the link jumped in two-page layout", || position(state).page == 2);
+
+    state.borrow_mut().set_pdf_page_layout(PDFPageLayout::SinglePage);
+    pump_until("only page 3 is on screen", || {
+        UI.with(|ui| ui.pdf_page_overlays.borrow().iter().enumerate().all(|(i, o)| o.is_visible() == (i == 2)))
+    });
+    state.borrow_mut().pdf_next_page();
+    pump_until("Next shows page 4 alone", || {
+        UI.with(|ui| ui.pdf_page_overlays.borrow().iter().enumerate().all(|(i, o)| o.is_visible() == (i == 3)))
+            && state.borrow().pdf_page == 3
+    });
+    pump_until("page 4 rendered", || shown(state, 3));
+    snap(window, "pdf-single-page");
+
+    state.borrow_mut().set_pdf_page_layout(PDFPageLayout::Continuous);
+    pump_until("one page per row again", || {
+        let (a, b) = (page_origin(0), page_origin(1));
+        b.1 > a.1 && UI.with(|ui| ui.pdf_page_overlays.borrow().iter().all(|o| o.is_visible()))
+    });
+    pump_until("the current page survives the layout change", || position(state).page == 3);
+}
+
 #[test]
 #[ignore = "requires a GTK display (use xvfb-run)"]
 fn pdf_viewer_scenarios() {
@@ -254,6 +341,8 @@ fn pdf_viewer_scenarios() {
 
     links_jump_and_history_retraces(&state, &window);
     detach_moves_the_preview_into_its_own_window(&state, &window);
+    view_controls_jump_zoom_fit_and_invert(&state, &window);
+    page_layouts_place_pages(&state, &window);
 
     window.close();
     let _ = std::fs::remove_dir_all(&root);

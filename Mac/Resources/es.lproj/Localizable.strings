@@ -55,6 +55,20 @@
 "preview.embedded_warnings" = "Advertencias en la vista previa de edición";
 "preview.embedded_failed" = "La vista previa de edición falló";
 "preview.embedded_updating" = "Actualizando la vista previa de edición…";
+"preview.page_number" = "Número de página";
+"preview.invert" = "PDF oscuro (invertir colores)";
+"settings.pdf.page_layout" = "Diseño de página del PDF";
+"settings.pdf.layout.single_page" = "Una página";
+"settings.pdf.layout.continuous" = "Continuo";
+"settings.pdf.layout.two_up" = "Dos páginas lado a lado";
+"preview.find" = "Buscar en el PDF";
+"preview.find_previous" = "Coincidencia anterior";
+"preview.find_next" = "Siguiente coincidencia";
+"preview.find_none" = "Sin coincidencias";
+"preview.sidebar" = "Esquema y miniaturas";
+"preview.outline" = "Esquema";
+"preview.thumbnails" = "Miniaturas";
+"preview.no_outline" = "Este PDF no tiene esquema.";
 
 "assistant.title" = "Asistente";
 "assistant.sign_in" = "Iniciar sesión";
