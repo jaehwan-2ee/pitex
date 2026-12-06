@@ -415,6 +415,8 @@ pub struct AppState {
     pub rendered_files_revision: Cell<u64>,
     /// Last `refresh_tabs` identity key — tab chips rebuild only on a bump.
     pub rendered_tabs_key: Cell<u64>,
+    /// Tabs closed by the user, newest last, for Reopen Closed Tab.
+    pub closed_documents: Vec<PathBuf>,
     /// Last requested key for the current page — the raster skips while it
     /// matches `displayed_pdf_key`. Per-page keys live in `pdf_page_keys`.
     pub rendered_pdf_key: Cell<u64>,
@@ -633,6 +635,7 @@ impl AppState {
             pending_pdf_highlight: None,
             rendered_files_revision: Cell::new(0),
             rendered_tabs_key: Cell::new(0),
+            closed_documents: Vec::new(),
             disk_pending: RefCell::new(HashMap::new()),
             watchers: Vec::new(),
             pdf: None,
@@ -2320,6 +2323,11 @@ impl AppState {
 
     fn close_document_after_save(&mut self, url: PathBuf) {
         self.model.close_document(&url);
+        self.closed_documents.retain(|closed| closed != &url);
+        self.closed_documents.push(url);
+        // Closing the active tab selects the next session; bind the editor
+        // to it now, or the closed file's text stays on screen.
+        self.drain_side_effects();
         self.refresh_after_document_change();
         // The open-source set changed: refresh so the helper drops the
         // override and SyncTeX can rebind (no edit-revision bump).
@@ -2606,8 +2614,42 @@ impl AppState {
         self.apply_pending_composer();
     }
 
-    /// File → Close — drop the project (sessions, watchers, lease) and return
-    /// to the status page.
+    /// File → Close / Ctrl+W — the active tab; with no tab open, the project.
+    pub fn close_tab_action(&mut self) {
+        match self.model.active_document_url.clone() {
+            Some(url) => self.close_document(url),
+            None => self.close_action(),
+        }
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab — the next or previous tab, wrapping around.
+    pub fn activate_adjacent_document(&mut self, offset: isize) {
+        // Skip tabs whose file left the project; activating them does nothing.
+        let active = self.model.active_document_url.as_ref();
+        let tabs: Vec<PathBuf> = self
+            .model
+            .open_documents
+            .iter()
+            .filter(|url| Some(*url) == active || self.model.project_files.contains(url))
+            .cloned()
+            .collect();
+        if let Some(url) = adjacent_document(&tabs, active, offset) {
+            self.activate_document(url);
+        }
+    }
+
+    /// Ctrl+Shift+T — the most recently closed tab that still exists.
+    pub fn reopen_closed_document(&mut self) {
+        while let Some(url) = self.closed_documents.pop() {
+            if self.model.project_files.contains(&url) && !self.model.open_documents.contains(&url) {
+                self.activate_document(url);
+                return;
+            }
+        }
+    }
+
+    /// File → Close Project / Ctrl+Shift+W — drop the project (sessions,
+    /// watchers, lease) and return to the status page.
     pub fn close_action(&mut self) {
         if self.model.remote.is_some() {
             self.begin_remote_save(RemoteSaveAction::CloseProject);
@@ -2619,6 +2661,7 @@ impl AppState {
     fn close_after_save(&mut self) {
         crate::panes::attach_preview();
         self.watchers.clear();
+        self.closed_documents.clear();
         self.editor = None;
         self.active_session = None;
         self.search = None;
@@ -4127,11 +4170,17 @@ impl AppState {
                     Some("win.pintarget"),
                 );
                 tail.append(Some(&tr(self.language, "command.close")), Some("win.close"));
+                tail.append(Some(&tr(self.language, "command.close_project")), Some("win.closeproject"));
                 // `command.clear_session` — `await workspace.close()` again.
                 tail.append(
                     Some(&tr(self.language, "command.clear_session")),
-                    Some("win.close"),
+                    Some("win.closeproject"),
                 );
+                let tabs = gio::Menu::new();
+                tabs.append(Some(&tr(self.language, "command.next_tab")), Some("win.nexttab"));
+                tabs.append(Some(&tr(self.language, "command.previous_tab")), Some("win.previoustab"));
+                tabs.append(Some(&tr(self.language, "command.reopen_closed_tab")), Some("win.reopentab"));
+                tail.append_section(None, &tabs);
                 menu.append_section(None, &tail);
                 add.set_menu_model(Some(&menu));
             }
@@ -4226,6 +4275,7 @@ impl AppState {
     // ── refresh: tabs / sidebar / footer ───────────────────────────────────
 
     pub fn refresh_tabs(&mut self) {
+        let unsaved = self.local_unsaved(None);
         // Cheap identity key — rebuilding every tab chip per keystroke was
         // O(tabs) widget churn on each `refresh_after_document_change`.
         let key = {
@@ -4233,11 +4283,7 @@ impl AppState {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             self.model.open_documents.hash(&mut h);
             self.model.active_document_url.hash(&mut h);
-            self.model
-                .document_snapshot
-                .as_ref()
-                .map(|s| s.save_state != DocumentSaveState::Clean)
-                .hash(&mut h);
+            unsaved.hash(&mut h);
             h.finish()
         };
         if key == self.rendered_tabs_key.get() {
@@ -4255,12 +4301,7 @@ impl AppState {
             let labels = project_feature::project_file_labels(&self.model.project_files.iter().map(relative).collect::<Vec<_>>());
             for url in &self.model.open_documents {
                 let active = self.model.active_document_url.as_ref() == Some(url);
-                let is_dirty = self
-                    .model
-                    .document_snapshot
-                    .as_ref()
-                    .map(|s| active && s.save_state != DocumentSaveState::Clean)
-                    .unwrap_or(false);
+                let is_dirty = unsaved.contains(url);
                 let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
                 chip.add_css_class("pitex-tab");
                 if active {
@@ -4269,9 +4310,6 @@ impl AppState {
                 chip.set_margin_start(2);
                 chip.set_margin_end(2);
                 let title = gtk4::Label::new(labels.get(&relative(url)).map(String::as_str));
-                if is_dirty {
-                    title.add_css_class("dim-label");
-                }
                 let url2 = url.clone();
                 let gesture = gtk4::GestureClick::new();
                 gesture.connect_released(move |_, _, _, _| {
@@ -4289,6 +4327,13 @@ impl AppState {
                     with_app_state_mut(move |s| s.close_document(url));
                 });
                 chip.append(&title);
+                if is_dirty {
+                    let dot = gtk4::Label::new(Some("●"));
+                    dot.add_css_class("dim-label");
+                    compat::initial_tooltip(&dot, &tr(self.language, "editor.unsaved"));
+                    a11y(&dot, "pitex.editor.tabUnsaved", "editor.unsaved");
+                    chip.append(&dot);
+                }
                 chip.append(&close);
                 a11y(&chip, "pitex.editor.tab", "editor.title");
                 row.append(&chip);
@@ -7337,6 +7382,28 @@ fn append_project_node(
     }
 }
 
+/// The tab `offset` places from `active`, wrapping; None with fewer than two tabs.
+fn adjacent_document(open: &[PathBuf], active: Option<&PathBuf>, offset: isize) -> Option<PathBuf> {
+    let index = open.iter().position(|url| Some(url) == active)?;
+    (open.len() > 1).then(|| open[(index as isize + offset).rem_euclid(open.len() as isize) as usize].clone())
+}
+
+#[cfg(test)]
+mod tab_navigation_tests {
+    use super::adjacent_document;
+    use std::path::PathBuf;
+
+    #[test]
+    fn adjacent_document_wraps_both_ways() {
+        let tabs: Vec<PathBuf> = ["a.tex", "b.tex", "c.tex"].map(PathBuf::from).to_vec();
+        assert_eq!(adjacent_document(&tabs, Some(&tabs[2]), 1), Some(tabs[0].clone()));
+        assert_eq!(adjacent_document(&tabs, Some(&tabs[0]), -1), Some(tabs[2].clone()));
+        assert_eq!(adjacent_document(&tabs, Some(&tabs[1]), 1), Some(tabs[2].clone()));
+        assert_eq!(adjacent_document(&tabs[..1], Some(&tabs[0]), 1), None);
+        assert_eq!(adjacent_document(&tabs, None, 1), None);
+    }
+}
+
 fn dialect_for(url: Option<&Path>) -> TeXDialect {
     match url.and_then(|u| u.extension()).and_then(|e| e.to_str()) {
         Some("bib") => TeXDialect::Bibtex,
@@ -9479,6 +9546,10 @@ fn build_chrome(
     app.set_accels_for_action("win.open", &["<Control>o"]);
     app.set_accels_for_action("win.pintarget", &["<Control>p"]);
     app.set_accels_for_action("win.close", &["<Control>w"]);
+    app.set_accels_for_action("win.closeproject", &["<Control><Shift>w"]);
+    app.set_accels_for_action("win.nexttab", &["<Control>Tab", "<Control>Page_Down"]);
+    app.set_accels_for_action("win.previoustab", &["<Control><Shift>Tab", "<Control><Shift>ISO_Left_Tab", "<Control>Page_Up"]);
+    app.set_accels_for_action("win.reopentab", &["<Control><Shift>t"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.saveall", &["<Control><Alt>s"]);
@@ -9553,9 +9624,27 @@ fn build_chrome(
     let close_action = gio::SimpleAction::new("close", None);
     {
         let state = state.clone();
-        close_action.connect_activate(move |_, _| state.borrow_mut().close_action());
+        close_action.connect_activate(move |_, _| state.borrow_mut().close_tab_action());
     }
     window.add_action(&close_action);
+    let close_project_action = gio::SimpleAction::new("closeproject", None);
+    {
+        let state = state.clone();
+        close_project_action.connect_activate(move |_, _| state.borrow_mut().close_action());
+    }
+    window.add_action(&close_project_action);
+    for (name, offset) in [("nexttab", 1), ("previoustab", -1)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| state.borrow_mut().activate_adjacent_document(offset));
+        window.add_action(&action);
+    }
+    let reopen_action = gio::SimpleAction::new("reopentab", None);
+    {
+        let state = state.clone();
+        reopen_action.connect_activate(move |_, _| state.borrow_mut().reopen_closed_document());
+    }
+    window.add_action(&reopen_action);
     let assistant_action = gio::SimpleAction::new("assistant", None);
     {
         let state = state.clone();

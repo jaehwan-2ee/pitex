@@ -1071,6 +1071,7 @@ extension WorkspaceModel {
                     if !registeredSessions.contains(where: { $0 === session }) { registeredSessions.append(session) }
                     startWatcher(for: url)
                     carried.append((url, path.rawValue))
+                    noteSaveState(await session.snapshot())
                 } else {
                     await MirrorWrites.shared.enter()
                     let written = FoundationAtomicDocumentStore().save(
@@ -1096,6 +1097,14 @@ extension WorkspaceModel {
             } else {
                 await waitForPendingWrites()
                 await closeDocumentSilently(url, root: migration.root)
+            }
+        }
+        // After the saves above: saving republishes the active snapshot, which is still the old path's.
+        if moved {
+            for oldURL in migration.affectedOldURLs {
+                guard let oldPath = try? Self.relativePath(for: oldURL, root: migration.root),
+                      !registeredSessions.contains(where: { $0.path == oldPath }) else { continue }
+                forgetSaveState(ofPath: oldPath.rawValue)
             }
         }
         // A tab of a moving file that was opened during the move is rebound too.
@@ -1135,6 +1144,7 @@ extension WorkspaceModel {
             BufferRecovery.record()
         }
         openDocuments.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
+        if let path = try? Self.relativePath(for: url, root: root) { forgetSaveState(ofPath: path.rawValue) }
         requestEmbeddedPreviewFlush()
         editorViewStates.removeValue(forKey: url.standardizedFileURL)
         paneLayout.remove(url)
@@ -1267,7 +1277,8 @@ extension WorkspaceModel {
                     skippedConflicted.append(currentRel)
                     continue
                 }
-                if (try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision)) != nil {
+                if let updated = try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision) {
+                    noteSaveState(updated)
                     modifiedPaths.insert(currentRel)
                 }
             } else {

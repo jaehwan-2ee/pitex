@@ -195,6 +195,29 @@ import SwiftUI
         require(renamedBack, "Renaming approach.tex back failed")
         print("PASS rename of a dirty open file carries the draft and does not save it")
 
+        // 3b2. A draft in a background tab keeps its unsaved dot under the new name.
+        let methodsURL = projectDir.appendingPathComponent("chapters/methods.tex")
+        let approachURL = projectDir.appendingPathComponent("chapters/approach.tex")
+        await replaceEditorText(methodsDraft)
+        await workspace.activateDocument(projectDir.appendingPathComponent("main.tex"))
+        require(workspace.isUnsaved(methodsURL), "The background draft must show its unsaved dot before the rename")
+        let renamedBackground = await workspace.renameWorkspaceItem(
+            at: "chapters/methods.tex", to: "approach.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedBackground, "Renaming methods.tex with a draft in a background tab failed")
+        require(workspace.isUnsaved(approachURL) && !workspace.isUnsaved(methodsURL),
+                "A draft carried in a background tab must keep its unsaved dot under the new name only")
+        await workspace.activateDocument(approachURL)
+        require(workspace.documentSnapshot?.text == methodsDraft, "The background draft was lost in the rename")
+        await replaceEditorText(methodsSaved)
+        let renamedBackgroundBack = await workspace.renameWorkspaceItem(
+            at: "chapters/approach.tex", to: "methods.tex", isDirectory: false,
+            confirmReferenceUpdates: { _ in .skip }
+        )
+        require(renamedBackgroundBack && !workspace.isUnsaved(methodsURL), "Renaming approach.tex back failed")
+        print("PASS a draft in a background tab keeps its unsaved dot through a rename")
+
         // 3c. Updating references edits a buffer with unsaved changes in memory only, as on Linux.
         let mainURL = projectDir.appendingPathComponent("main.tex")
         let mainSaved = try String(contentsOf: mainURL, encoding: .utf8)
