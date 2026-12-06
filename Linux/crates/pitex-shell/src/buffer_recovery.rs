@@ -36,6 +36,8 @@ pub(crate) struct RecoveryWriter {
     jobs: mpsc::Sender<Job>,
     /// A queued copy could not be written: the next record sends all again.
     failed: Arc<AtomicBool>,
+    /// The timer's last copy is still queued or being written.
+    busy: Arc<AtomicBool>,
 }
 
 enum Job {
@@ -50,7 +52,8 @@ impl RecoveryWriter {
         let dir = store.dir().to_path_buf();
         let (jobs, queue) = mpsc::channel();
         let failed = Arc::new(AtomicBool::new(false));
-        let flag = failed.clone();
+        let busy = Arc::new(AtomicBool::new(false));
+        let (flag, queued) = (failed.clone(), busy.clone());
         std::thread::spawn(move || {
             for job in queue {
                 match job {
@@ -64,10 +67,16 @@ impl RecoveryWriter {
                                 eprintln!("pitex: could not keep a recovery copy: {error}");
                                 false
                             }
-                            _ => true,
+                            // A full record that succeeds makes up for every earlier failure.
+                            Some(Ok(())) => {
+                                flag.store(false, Ordering::Relaxed);
+                                true
+                            }
+                            None => true,
                         };
-                        if let Some(done) = done {
-                            let _ = done.send(written);
+                        match done {
+                            Some(done) => drop(done.send(written)),
+                            None => queued.store(false, Ordering::Relaxed),
                         }
                     }
                     Job::Close(done) => {
@@ -78,17 +87,23 @@ impl RecoveryWriter {
                 }
             }
         });
-        Self { dir, jobs, failed }
+        Self { dir, jobs, failed, busy }
     }
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
 
+    /// Whether a copy queued without waiting is not on disk yet.
+    pub(crate) fn busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+
     /// Queues `unsaved`. With `wait`, returns once every copy queued so far
     /// is on disk, and false when one of them could not be written.
     pub(crate) fn record(&self, unsaved: Option<(PathBuf, Vec<DocumentSnapshot>)>, wait: bool) -> bool {
         let (done, result) = mpsc::channel();
+        self.busy.fetch_or(!wait, Ordering::Relaxed);
         if self.jobs.send(Job::Record(unsaved, wait.then_some(done))).is_err() {
             return false;
         }
@@ -158,6 +173,11 @@ impl AppState {
 
     fn send_recovery(&mut self, wait: bool) -> bool {
         let Some(writer) = self.recovery.as_ref() else { return false };
+        // A slow disk must not build a queue that a save or a close then
+        // waits out: the next tick sends the newest state instead.
+        if !wait && writer.busy() {
+            return true;
+        }
         if writer.failed.swap(false, Ordering::Relaxed) {
             self.recovery_signature = None;
         }
@@ -396,6 +416,36 @@ mod writer_tests {
         assert!(std::fs::read_to_string(&copies[0]).unwrap().contains("third draft"));
         writer.close();
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The timer sends nothing while its last copy is still being written, so
+    /// a slow disk never builds a queue that a save or a close must wait out.
+    /// A full record that succeeds makes up for a queued copy that failed.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_or_failed_queued_copy_neither_piles_up_nor_fails_the_next_record() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("pitex-recovery-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let writer = RecoveryWriter::new(RecoveryStore::open(&base).unwrap());
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&file, "saved".to_string(), None);
+        let root = PathBuf::from("/projects/paper");
+        edit(&session, "draft");
+        assert!(!writer.busy());
+        // The folder turns read-only, so the queued copy cannot be written.
+        std::fs::set_permissions(writer.dir(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(writer.record(Some((root.clone(), vec![session.snapshot()])), false));
+        while writer.busy() {
+            std::thread::yield_now();
+        }
+        std::fs::set_permissions(writer.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(writer.record(Some((root, vec![session.snapshot()])), true));
+        writer.close();
         let _ = std::fs::remove_dir_all(&base);
     }
 }
