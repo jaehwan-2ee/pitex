@@ -209,7 +209,9 @@ public enum CompletionContextDetector {
 extension LanguageIndex {
     /// Project-wide candidates for a detected context: command contexts
     /// filter the built-in command list; citation/reference contexts filter
-    /// the supplied project key sets (every project .bib key / \label); file
+    /// the supplied project key sets (every project .bib key / \label), a
+    /// citation also by its `bibliography` entry's words after the key
+    /// matches, with `completionDetail` / `labelDetails` as details; file
     /// contexts filter `projectFiles`, '/'-separated paths relative to the
     /// build root's directory. Deterministically ordered like
     /// `ProjectLanguageIndex.completions`.
@@ -218,7 +220,9 @@ extension LanguageIndex {
         labels: Set<String>,
         citationKeys: Set<String>,
         vocabulary: CompletionVocabulary = CompletionVocabulary(),
-        projectFiles: [String] = []
+        projectFiles: [String] = [],
+        bibliography: [BibTeXEntry] = [],
+        labelDetails: [String: String] = [:]
     ) -> [LanguageCompletion] {
         switch context.kind {
         case .command:
@@ -229,15 +233,19 @@ extension LanguageIndex {
                 .sorted()
                 .map { LanguageCompletion(text: $0, kind: .environment) }
         case .citation:
-            return citationKeys
-                .filter { $0.hasPrefix(context.prefix) }
+            let entries = Dictionary(bibliography.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+            let byKey = citationKeys.filter { $0.hasPrefix(context.prefix) }.sorted()
+            let byEntry = context.prefix.isEmpty ? [] : citationKeys
+                .filter { !$0.hasPrefix(context.prefix) && entries[$0]?.matches(context.prefix) == true }
                 .sorted()
-                .map { LanguageCompletion(text: $0, kind: .citation) }
+            return (byKey + byEntry).map {
+                LanguageCompletion(text: $0, kind: .citation, detail: entries[$0]?.completionDetail)
+            }
         case .reference:
             return labels
                 .filter { $0.hasPrefix(context.prefix) }
                 .sorted()
-                .map { LanguageCompletion(text: $0, kind: .label) }
+                .map { LanguageCompletion(text: $0, kind: .label, detail: labelDetails[$0]) }
         case .input:
             return fileCompletions(prefix: context.prefix, files: projectFiles, extensions: ["tex"], stripExtension: true)
         case .graphic:
@@ -277,5 +285,23 @@ extension LanguageIndex {
 
     private static func nameCompletions(prefix: String, names: Set<String>) -> [LanguageCompletion] {
         names.filter { $0.hasPrefix(prefix) }.sorted().map { LanguageCompletion(text: $0, kind: .package) }
+    }
+}
+
+extension BibTeXEntry {
+    /// `<title> — <authors> (<year>)` from the pieces present, where authors
+    /// is the first author's family name plus " et al." when there are more.
+    public var completionDetail: String? {
+        var authors: String?
+        if let names = author?.components(separatedBy: " and "), let first = names.first {
+            let family = first.contains(",") ? first.prefix { $0 != "," } : first.split(whereSeparator: \.isWhitespace).last ?? ""
+            let name = family.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { authors = name + (names.count > 1 ? " et al." : "") }
+        }
+        let year = self.year.flatMap { $0.isEmpty ? nil : "(\($0))" }
+        let byline = [authors, year].compactMap { $0 }.joined(separator: " ")
+        let title = self.title?.filter { $0 != "{" && $0 != "}" } ?? ""
+        let detail = [title, byline].filter { !$0.isEmpty }.joined(separator: " — ")
+        return detail.isEmpty ? nil : detail
     }
 }

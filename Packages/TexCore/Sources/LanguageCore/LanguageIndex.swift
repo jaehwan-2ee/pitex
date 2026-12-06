@@ -191,10 +191,12 @@ public enum CompletionKind: String, Hashable, Codable, Sendable {
 public struct LanguageCompletion: Hashable, Codable, Sendable {
     public let text: String
     public let kind: CompletionKind
+    public let detail: String?
 
-    public init(text: String, kind: CompletionKind) {
+    public init(text: String, kind: CompletionKind, detail: String? = nil) {
         self.text = text
         self.kind = kind
+        self.detail = detail
     }
 }
 

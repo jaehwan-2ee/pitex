@@ -127,6 +127,26 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertNil(decoded.title)
     }
 
+    func testBibTeXCompletionDetailJoinsTitleFirstAuthorAndYear() throws {
+        let source = "@article{alpha, title = {A {Nested} Title}, author = \"Doe, Jane and {R\\\"o}ck, Bob\", year = 2024}\n@misc(beta, title = \"Part\" # { Two}, YEAR = {1999})\n@book{gamma, publisher = {X}}"
+        XCTAssertEqual(
+            LanguageIndex.bibliographyEntries(in: source).map(\.completionDetail),
+            ["A Nested Title — Doe et al. (2024)", "Part Two — (1999)", nil]
+        )
+        func detail(title: String? = nil, author: String? = nil, year: String? = nil) throws -> String? {
+            try BibTeXEntry(
+                type: "book", key: "k", range: SourceRange(utf8Offset: 0, utf8Length: 1),
+                title: title, author: author, year: year
+            ).completionDetail
+        }
+        XCTAssertEqual(try detail(title: "The {\\TeX}book", author: "Donald E. Knuth", year: "1984"), "The \\TeXbook — Knuth (1984)")
+        XCTAssertEqual(try detail(author: "Lamport, Leslie"), "Lamport")
+        XCTAssertEqual(try detail(author: "Ann Roe and Bo Poe", year: "2001"), "Roe et al. (2001)")
+        XCTAssertEqual(try detail(year: "1999"), "(1999)")
+        XCTAssertEqual(try detail(title: "Alone"), "Alone")
+        XCTAssertNil(try detail())
+    }
+
     func testCommentsVerbatimAndEscapedCommandsAreConservative() throws {
         let source = """
         % \\section{commented}
