@@ -613,7 +613,18 @@ import SyncTeXCore
         try await waitFor(workspace.activeDocumentURL != cycleStart, "Next Tab must switch tabs")
         workspace.activateAdjacentDocument(offset: -1)
         try await waitFor(workspace.activeDocumentURL == cycleStart, "Previous Tab must return to the first tab")
-        print("PASS tabs: Cmd-W closes the tab not the project, reopen, cycle, unsaved dot")
+        // A dirty background tab that adopts a disk change drops its dot.
+        let confirmOverwrite = workspace.settings.confirmOverwrite
+        workspace.settings.confirmOverwrite = false
+        workspace.environment!.editor.textView.insertText("% mine\n", replacementRange: NSRange(location: 0, length: 0))
+        try await waitFor(workspace.isUnsaved(cycleStart), "An edit must mark the tab unsaved")
+        workspace.activateAdjacentDocument(offset: 1)
+        try await waitFor(workspace.activeDocumentURL != cycleStart, "Next Tab must leave the edited tab")
+        try "% disk\n".write(to: cycleStart, atomically: true, encoding: .utf8)
+        try await waitFor(!workspace.isUnsaved(cycleStart),
+                          "A background tab that took the disk version must drop its unsaved dot")
+        workspace.settings.confirmOverwrite = confirmOverwrite
+        print("PASS tabs: Cmd-W closes the tab not the project, reopen, cycle, unsaved dot, background disk change")
 
         // Closing the owning workspace closes and releases the window.
         workspace.detachPreview()

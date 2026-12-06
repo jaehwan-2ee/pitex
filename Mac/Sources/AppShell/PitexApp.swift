@@ -877,7 +877,8 @@ final class WorkspaceModel: ObservableObject {
 
     /// ⇧⌘] / ⇧⌘[ — the next or previous tab, wrapping around.
     func activateAdjacentDocument(offset: Int) {
-        guard let url = Self.adjacentDocument(in: openDocuments, from: activeDocumentURL, offset: offset) else { return }
+        let tabs = openDocuments.filter { $0 == activeDocumentURL || projectFiles.contains($0) }
+        guard let url = Self.adjacentDocument(in: tabs, from: activeDocumentURL, offset: offset) else { return }
         Task { await activateDocument(url) }
     }
 
@@ -1373,7 +1374,11 @@ final class WorkspaceModel: ObservableObject {
         }
         pendingWrites[url] = task
         // Save All and close write background tabs too; their dots follow.
-        Task { @MainActor [weak self] in self?.noteSaveState(await task.value.snapshot) }
+        // Re-read: edits typed while the write ran keep the tab unsaved.
+        Task { @MainActor [weak self] in
+            _ = await task.value
+            self?.noteSaveState(await session.snapshot())
+        }
         return task
     }
 
@@ -2366,8 +2371,9 @@ final class WorkspaceModel: ObservableObject {
             if snapshot.saveState != .clean, snapshot.conflict == nil,
                let updated = try? await session.applyTextNeutral(
                    .recordExternalChange(observedDiskHash: observed)
-               ), snapshot.path == documentSnapshot?.path {
-                documentSnapshot = updated
+               ) {
+                noteSaveState(updated)
+                if snapshot.path == documentSnapshot?.path { documentSnapshot = updated }
             }
             return
         }
@@ -2386,14 +2392,19 @@ final class WorkspaceModel: ObservableObject {
             if let updated = try? await session.apply(
                 .resolveConflict(text: diskText, diskBaselineHash: observedHash),
                 expectedRevision: snapshot.revision
-            ), updated.path == documentSnapshot?.path {
-                documentSnapshot = updated
-                await environment?.editor.refreshFromSession()
+            ) {
+                // Background tabs have no documentSnapshot; their dot follows here.
+                noteSaveState(updated)
+                if updated.path == documentSnapshot?.path {
+                    documentSnapshot = updated
+                    await environment?.editor.refreshFromSession()
+                }
             }
         } else if let updated = try? await session.applyTextNeutral(
             .recordExternalChange(observedDiskHash: observedHash)
-        ), snapshot.path == documentSnapshot?.path {
-            documentSnapshot = updated
+        ) {
+            noteSaveState(updated)
+            if snapshot.path == documentSnapshot?.path { documentSnapshot = updated }
         }
         // The flush requested at entry may have run before the adoption above
         // changed this session's hash (a non-active source raises no edit): ask

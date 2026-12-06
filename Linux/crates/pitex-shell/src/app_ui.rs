@@ -2488,7 +2488,16 @@ impl AppState {
 
     /// Ctrl+Tab / Ctrl+Shift+Tab — the next or previous tab, wrapping around.
     pub fn activate_adjacent_document(&mut self, offset: isize) {
-        if let Some(url) = adjacent_document(&self.model.open_documents, self.model.active_document_url.as_ref(), offset) {
+        // Skip tabs whose file left the project; activating them does nothing.
+        let active = self.model.active_document_url.as_ref();
+        let tabs: Vec<PathBuf> = self
+            .model
+            .open_documents
+            .iter()
+            .filter(|url| Some(*url) == active || self.model.project_files.contains(url))
+            .cloned()
+            .collect();
+        if let Some(url) = adjacent_document(&tabs, active, offset) {
             self.activate_document(url);
         }
     }
