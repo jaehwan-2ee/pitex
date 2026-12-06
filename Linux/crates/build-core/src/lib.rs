@@ -1924,7 +1924,7 @@ impl TeXMagicComments {
             let Some(rest) = line.trim_start_matches([' ', '\t']).strip_prefix('%') else { continue };
             let Some(rest) = rest.trim_start_matches([' ', '\t']).strip_prefix('!') else { continue };
             let Some((key, value)) = rest.split_once('=') else { continue };
-            let key = key.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            let key = key.split([' ', '\t']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase();
             let value = value.trim_matches([' ', '\t', '\r']);
             let name = if key == "tex ts-program" { "tex program" } else { key.as_str() };
             if !["tex program", "bib program", "tex spellcheck", "tex options"].contains(&name) || !seen.insert(name.to_string()) {

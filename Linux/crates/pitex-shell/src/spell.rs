@@ -140,6 +140,25 @@ pub fn dictionary_available(setting: &str) -> bool {
     with_speller(setting, |_| ()).is_some()
 }
 
+/// The dictionary for a document: its `% !TEX spellcheck` tag, else the
+/// Settings language. A tag with no installed dictionary falls back to
+/// automatic (""), as on macOS.
+pub fn document_language(tag: Option<String>, setting: String) -> String {
+    thread_local! {
+        // The highlighter asks on every edit; a tag is looked up once.
+        static LAST: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
+    }
+    let Some(tag) = tag else { return setting };
+    let available = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.as_ref().map(|(t, _)| t.as_str()) != Some(tag.as_str()) {
+            *last = Some((tag.clone(), dictionary_available(&tag)));
+        }
+        last.as_ref().is_some_and(|(_, ok)| *ok)
+    });
+    if available { tag } else { String::new() }
+}
+
 
 mod enchant {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -260,6 +279,12 @@ mod tests {
         });
         assert_eq!(asked, ["Helo", "don't", "helo's", "quoted"]);
         assert_eq!(words.iter().map(|r| &source[r.clone()]).collect::<Vec<_>>(), ["helo's"]);
+    }
+
+    #[test]
+    fn a_document_tag_without_a_dictionary_falls_back_to_automatic() {
+        assert_eq!(document_language(None, "de".into()), "de");
+        assert_eq!(document_language(Some("xx_NOPE".into()), "de".into()), "");
     }
 
     /// Needs the Enchant 2 runtime and an en_US dictionary; skips otherwise.

@@ -402,6 +402,9 @@ final class BuildOrchestratorTests: XCTestCase {
                        TeXMagicComments())
         XCTAssertEqual(TeXMagicComments.parse("Text % !TEX program = xelatex\n"), TeXMagicComments(), "only a comment line counts")
         XCTAssertFalse(TeXMagicComments.parse("% !TEX options = -shell-restricted\n").shellEscape)
+        // Only a space or a tab separates the key's words, and only a newline ends a line, on every platform.
+        XCTAssertEqual(TeXMagicComments.parse("% !TEX\u{a0}program = xelatex\n"), TeXMagicComments())
+        XCTAssertEqual(TeXMagicComments.parse("x\u{2028}% !TEX options = --shell-escape\n"), TeXMagicComments())
         XCTAssertNil(EngineOptions(bibProgram: "biber").bibProgram, "latexmk picks biber itself")
         XCTAssertNil(EngineOptions(bibProgram: "make").bibProgram)
         // The editor reads `% !TEX spellcheck` from the first 20 lines only.

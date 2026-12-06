@@ -55,8 +55,10 @@ public struct TeXMagicComments: Equatable, Sendable {
         self.shellEscape = shellEscape
     }
 
+    // Only a newline ends a line, as in the Rust port's `lines()`.
     private static let line = try! NSRegularExpression(
-        pattern: #"(?im)^[ \t]*%[ \t]*![ \t]*(tex[ \t]+ts-program|tex[ \t]+program|bib[ \t]+program|tex[ \t]+spellcheck|tex[ \t]+options)[ \t]*=[ \t]*(.*?)[ \t]*$"#
+        pattern: #"(?im)^[ \t]*%[ \t]*![ \t]*(tex[ \t]+ts-program|tex[ \t]+program|bib[ \t]+program|tex[ \t]+spellcheck|tex[ \t]+options)[ \t]*=[ \t]*(.*?)[ \t\r]*$"#,
+        options: .useUnixLineSeparators
     )
 
     /// Magic comments in the first 20 lines, where the editor looks for

@@ -900,9 +900,9 @@ extension WorkspaceModel {
         // Shell escape runs whatever the document asks, so a cloned
         // project gets it only once the user approved shell commands.
         let shellEscape = magic.shellEscape && buildPreferences.customShellAcknowledged
-        if magic.shellEscape, !shellEscape {
-            buildLogText = String(localized: "build.shell_escape_needs_approval") + "\n"
-        }
+        let shellEscapeNotice = magic.shellEscape && !shellEscape
+            ? String(localized: "build.shell_escape_needs_approval") + "\n" : ""
+        if !shellEscapeNotice.isEmpty { buildLogText = shellEscapeNotice }
         let engineOptions = EngineOptions(
             haltOnError: buildPreferences.stopsAfterFirstError,
             shellEscape: shellEscape,
@@ -1116,7 +1116,7 @@ extension WorkspaceModel {
                 // the command (exit 127, whose message points at the log):
                 // open the log instead of leaving the build silent.
                 let commandMissing = (error as? BuildOrchestratorError)?.isCommandNotFound == true
-                if !live, buildLogText.isEmpty || commandMissing {
+                if !live, buildLogText == shellEscapeNotice || commandMissing {
                     consoleSection = .log
                     bottomPanelVisible = true
                 }

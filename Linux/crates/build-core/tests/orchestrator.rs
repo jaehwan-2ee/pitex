@@ -1343,6 +1343,9 @@ fn magic_comments_parse_only_known_values() {
     );
     assert_eq!(TeXMagicComments::parse("Text % !TEX program = xelatex\n"), TeXMagicComments::default(), "only a comment line counts");
     assert!(!TeXMagicComments::parse("% !TEX options = -shell-restricted\n").shell_escape);
+    // Only a space or a tab separates the key's words, and only a newline ends a line, on every platform.
+    assert_eq!(TeXMagicComments::parse("% !TEX\u{a0}program = xelatex\n"), TeXMagicComments::default());
+    assert_eq!(TeXMagicComments::parse("x\u{2028}% !TEX options = --shell-escape\n"), TeXMagicComments::default());
     // The editor reads `% !TEX spellcheck` from the first 20 lines only.
     let after = |n: usize| format!("{}% !TEX spellcheck = de\n", "x\n".repeat(n));
     assert_eq!(TeXMagicComments::parse_header(&after(19)).spellcheck.as_deref(), Some("de"));
