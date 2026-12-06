@@ -46,6 +46,17 @@ public struct BuildIssueRecord: Hashable, Codable, Sendable {
         return first..<(last + 1)
     }
 
+    /// Log phrases of an Overfull or Underfull box, lowercase.
+    static let badBoxes = ["overfull \\hbox", "underfull \\hbox", "overfull \\vbox", "underfull \\vbox"]
+
+    /// An Overfull or Underfull box: a layout warning the Issues tab files
+    /// apart from warnings about mistakes. Ported to
+    /// `BuildIssueRecord::is_bad_box`.
+    public var isBadBox: Bool {
+        let lower = message.lowercased()
+        return Self.badBoxes.contains { lower.contains($0) }
+    }
+
     public var issue: BuildIssue {
         get throws {
             try BuildIssue(severity: severity, message: message, file: file, line: line)
@@ -54,6 +65,17 @@ public struct BuildIssueRecord: Hashable, Codable, Sendable {
 }
 
 public struct BuildLogParser: Sendable {
+    /// The Build Log's filter field: the lines of `log` holding `query`,
+    /// ignoring case, or the whole log for an empty query. Ported to
+    /// `filter_build_log` in pitex-shell.
+    public static func lines(of log: String, matching query: String) -> String {
+        guard !query.isEmpty else { return log }
+        let needle = query.lowercased()
+        return log.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { $0.lowercased().contains(needle) }
+            .joined(separator: "\n")
+    }
+
     private let projectRoot: URL
     private var buffers: [BuildLogChannel: Data] = [:]
     private var fileStack: [String] = []
@@ -212,7 +234,7 @@ public struct BuildLogParser: Sendable {
     ) -> PendingIssue? {
         let lower = line.lowercased()
         let severity: BuildIssueSeverity?
-        if lower.hasPrefix("warning--") || lower.contains(" warning:") || lower.hasPrefix("warning:") || lower.contains("warning (file") || lower.contains("overfull \\hbox") || lower.contains("underfull \\hbox") {
+        if lower.hasPrefix("warning--") || lower.contains(" warning:") || lower.hasPrefix("warning:") || lower.contains("warning (file") || BuildIssueRecord.badBoxes.contains(where: { lower.contains($0) }) {
             severity = .warning
         } else if lower.hasPrefix("error:") || lower.hasPrefix("error--") || lower.hasPrefix("!!") || lower.contains("error message") || lower.contains("not found") || lower.contains("couldn't open") || lower.contains("cannot open") {
             severity = .error

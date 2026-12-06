@@ -26,6 +26,7 @@
 "build.failed" = "Сборка не удалась";
 "build.log" = "Журнал сборки";
 "build.log_empty" = "Вывод сборки пока отсутствует.";
+"build.log_filter" = "Фильтр журнала";
 "build.target" = "Цель сборки";
 
 "preview.title" = "Просмотр PDF";
@@ -238,6 +239,7 @@
 "issues.filter.all" = "Все";
 "issues.filter.errors" = "Ошибки";
 "issues.filter.warnings" = "Предупреждения";
+"issues.filter.bad_boxes" = "Плохие боксы";
 "console.no_issues" = "Нет проблем";
 "console.no_issues_detail" = "Последняя сборка не сообщила об ошибках или предупреждениях.";
 "command.next_issue" = "Следующая проблема";

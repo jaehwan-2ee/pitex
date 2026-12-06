@@ -520,6 +520,9 @@ pub struct BuildIssueRecord {
 }
 
 impl BuildIssueRecord {
+    /// Log phrases of an Overfull or Underfull box, lowercase.
+    pub const BAD_BOXES: [&str; 4] = ["overfull \\hbox", "underfull \\hbox", "overfull \\vbox", "underfull \\vbox"];
+
     pub fn is_clickable(&self) -> bool {
         self.file.is_some() && self.line.is_some()
     }
@@ -547,6 +550,16 @@ impl BuildIssueRecord {
         let first = chars.iter().position(|c| !space(c))?;
         let last = chars.iter().rposition(|c| !space(c))?;
         Some(first..last + 1)
+    }
+
+    /// An Overfull or Underfull box: a layout warning the Issues tab files
+    /// apart from warnings about mistakes. Port of
+    /// `BuildIssueRecord.isBadBox`.
+    pub fn is_bad_box(&self) -> bool {
+        let lower = self.message.to_lowercase();
+        Self::BAD_BOXES
+            .iter()
+            .any(|kind| lower.contains(kind))
     }
 
     pub fn issue(&self) -> Result<BuildIssue, BuildCoreError> {
@@ -763,8 +776,7 @@ impl BuildLogParser {
             || lower.contains(" warning:")
             || lower.starts_with("warning:")
             || lower.contains("warning (file")
-            || lower.contains("overfull \\hbox")
-            || lower.contains("underfull \\hbox")
+            || BuildIssueRecord::BAD_BOXES.iter().any(|kind| lower.contains(kind))
         {
             BuildIssueSeverity::Warning
         } else if lower.starts_with("error:")

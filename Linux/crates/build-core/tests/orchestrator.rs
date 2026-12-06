@@ -1514,3 +1514,31 @@ fn issues_underline_their_word_or_their_line() {
     assert_eq!(issue(Some(1)).underline_range("éx}"), Some(1..2), "columns count chars");
     assert_eq!(issue(Some(4)).underline_range("See \\ref{alpha}."), Some(4..15), "a command keeps its brace");
 }
+
+/// GAP-15: Overfull and Underfull boxes get their own Issues filter chip.
+#[test]
+fn bad_boxes_are_told_apart_from_other_warnings() {
+    let issue = |message: &str| BuildIssueRecord {
+        sequence: 0,
+        severity: BuildIssueSeverity::Warning,
+        message: message.into(),
+        file: None,
+        line: None,
+        column: None,
+    };
+    assert!(issue("Overfull \\hbox (12.3pt too wide) in paragraph at lines 3--4").is_bad_box());
+    assert!(issue("Underfull \\vbox (badness 10000) has occurred while \\output is active").is_bad_box());
+    assert!(!issue("Package natbib Warning: Citation `foo' undefined").is_bad_box());
+    assert!(!issue("LaTeX Warning: Reference `sec:x' on page 1 undefined").is_bad_box());
+
+    // The log parser files a \vbox the same way it files a \hbox.
+    let mut parser = BuildLogParser::new(Path::new("/work/project"));
+    let mut parsed = parser.consume(
+        "(./main.tex\nUnderfull \\vbox (badness 10000) has occurred while \\output is active\n)\n",
+        BuildLogChannel::StandardOutput,
+    );
+    parsed.extend(parser.finish());
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].severity, BuildIssueSeverity::Warning);
+    assert!(parsed[0].is_bad_box());
+}
