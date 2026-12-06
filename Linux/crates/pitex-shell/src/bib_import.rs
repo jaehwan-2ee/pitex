@@ -58,10 +58,31 @@ fn capped(body: Vec<u8>) -> Result<String, String> {
 pub fn kpsewhich(directory: &Path, name: &str) -> TexLibrary {
     let Some(hit) = kpsewhich_line(directory, name) else { return TexLibrary::Missing };
     let mut roots: Vec<PathBuf> = kpsewhich_line(directory, "-var-value=TEXMFHOME").map(PathBuf::from).into_iter().collect();
-    if let Some(inputs) = std::env::var_os("BIBINPUTS") {
-        roots.extend(std::env::split_paths(&inputs).filter(|entry| !entry.as_os_str().is_empty()).map(|entry| directory.join(entry)));
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    for variable in ["BIBINPUTS", "TEXBIB"] {
+        if let Some(list) = std::env::var_os(variable) {
+            roots.extend(search_roots(&list, &home, directory));
+        }
     }
     tex_library(&directory.join(hit), &roots)
+}
+
+/// The directories a BIBINPUTS-style `list` names, with the leading `!!`,
+/// `~` and `$HOME` expanded as kpathsea does; relative ones are in `directory`.
+fn search_roots(list: &std::ffi::OsStr, home: &Path, directory: &Path) -> Vec<PathBuf> {
+    std::env::split_paths(list)
+        .filter_map(|entry| {
+            let entry = entry.to_string_lossy();
+            let entry = entry.trim_start_matches("!!");
+            let in_home = ["~", "$HOME", "${HOME}"]
+                .iter()
+                .find_map(|prefix| entry.strip_prefix(prefix).filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\'])));
+            match in_home {
+                Some(rest) => Some(home.join(rest.trim_start_matches(['/', '\\']))),
+                None => (!entry.is_empty()).then(|| directory.join(entry)),
+            }
+        })
+        .collect()
 }
 
 /// The first line `kpsewhich argument` prints when run in `directory`.
@@ -231,6 +252,14 @@ mod tests {
         });
         assert!(fetch(&url, None, 5, "9.9.9").is_err());
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_roots_expand_what_kpathsea_expands() {
+        let roots = search_roots(std::ffi::OsStr::new("~/bib//:$HOME/b2::!!/abs/x:rel:${HOME}:~other"), Path::new("/h"), Path::new("/p"));
+        let expected = ["/h/bib//", "/h/b2", "/abs/x", "/p/rel", "/h", "/p/~other"];
+        assert_eq!(roots, expected.map(PathBuf::from));
     }
 
     #[test]

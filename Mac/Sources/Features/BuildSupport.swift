@@ -423,7 +423,17 @@ struct TeXProjectResolver {
         let resolved = found.resolvingSymlinksInPath()
         guard FileManager.default.isReadableFile(atPath: resolved.path) else { return .missing }
         var roots = [kpsewhichLine("-var-value=TEXMFHOME", from: directory)].compactMap { $0 }
-        roots += (ProcessInfo.processInfo.environment["BIBINPUTS"] ?? "").split(separator: ":").map(String.init)
+        for variable in ["BIBINPUTS", "TEXBIB"] {
+            for entry in (ProcessInfo.processInfo.environment[variable] ?? "").split(separator: ":") {
+                // kpathsea expands a leading `!!`, `~` and `$HOME` itself.
+                var entry = String(entry)
+                while entry.hasPrefix("!!") { entry.removeFirst(2) }
+                if let prefix = ["~", "$HOME", "${HOME}"].first(where: { entry == $0 || entry.hasPrefix($0 + "/") }) {
+                    entry = NSHomeDirectory() + entry.dropFirst(prefix.count)
+                }
+                roots.append(entry)
+            }
+        }
         let own = roots.map { URL(fileURLWithPath: $0, relativeTo: directory).standardizedFileURL }.contains { root in
             found.path.hasPrefix(root.path + "/") || resolved.path.hasPrefix(root.resolvingSymlinksInPath().path + "/")
         }
