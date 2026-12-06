@@ -516,6 +516,7 @@ fn citation_insertion_joins_the_key_group_from_an_optional_argument_or_after_any
     assert_eq!(inserted("\\cite[see|]{a}", &["b"], &[]), "\\cite[see]{a,b}");
     assert_eq!(inserted("\\citep[see][p.~5|]{a, c}", &["b", "c"], &["natbib"]), "\\citep[see][p.~5]{a, c,b}");
     assert_eq!(inserted("\\cite[|]{}", &["b"], &[]), "\\cite[]{b}");
+    assert_eq!(inserted("\\cite[for $\\{x_n\\}$ see|]{a}", &["b"], &[]), "\\cite[for $\\{x_n\\}$ see]{a,b}");
     // Keys are not only ASCII, and a comment may sit between them.
     assert_eq!(inserted("\\cite{müller2020|}", &["b"], &[]), "\\cite{müller2020,b}");
     assert_eq!(inserted("😀 \\cite{o'brien|, z}", &["b"], &[]), "😀 \\cite{o'brien,b, z}");

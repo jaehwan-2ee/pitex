@@ -171,8 +171,9 @@ public enum CompletionContextDetector {
             guard let current = unit(open) else { return nil }
             let escaped = unit(open - 1) == 92
             switch current {
-            case 123, 91 where !escaped: break search
-            case 125, 93 where !escaped: return nil
+            // A `where` clause guards only the pattern it follows.
+            case 123 where !escaped, 91 where !escaped: break search
+            case 125 where !escaped, 93 where !escaped: return nil
             case 10 where unit(open - 1) == 10 || (unit(open - 1) == 13 && unit(open - 2) == 10): return nil
             default: break
             }

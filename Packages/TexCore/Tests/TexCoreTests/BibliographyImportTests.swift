@@ -167,6 +167,7 @@ final class BibliographyImportTests: XCTestCase {
         XCTAssertEqual(inserted("\\cite[see|]{a}", ["b"]), "\\cite[see]{a,b}")
         XCTAssertEqual(inserted("\\citep[see][p.~5|]{a, c}", ["b", "c"], ["natbib"]), "\\citep[see][p.~5]{a, c,b}")
         XCTAssertEqual(inserted("\\cite[|]{}", ["b"]), "\\cite[]{b}")
+        XCTAssertEqual(inserted("\\cite[for $\\{x_n\\}$ see|]{a}", ["b"]), "\\cite[for $\\{x_n\\}$ see]{a,b}")
         // Keys are not only ASCII, and a comment may sit between them.
         XCTAssertEqual(inserted("\\cite{müller2020|}", ["b"]), "\\cite{müller2020,b}")
         XCTAssertEqual(inserted("😀 \\cite{o'brien|, z}", ["b"]), "😀 \\cite{o'brien,b, z}")
