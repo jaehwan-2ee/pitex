@@ -22,6 +22,10 @@ struct Preview: View {
     @StateObject private var viewControls = PDFViewControls()
     /// The page-number field's text while the user edits it.
     @State private var pageText = ""
+    @State private var findVisible = false
+    @State private var findQuery = ""
+    @State private var sidebarVisible = false
+    @State private var sidebarShowsThumbnails = false
     /// True inside the popped-out window — the toolbar's third button then
     /// offers Reattach instead of Detach.
     private let detached: Bool
@@ -166,29 +170,40 @@ struct Preview: View {
                 // The last-good PDF stays up but the failure is still
                 // visible — details live in Build Log/Issues.
                 buildFailureLine
-                PDFDocumentView(
-                    data: retained.data,
-                    // Identity is the workspace + resolved source, NOT the
-                    // artifact path: a manual main.pdf and a live
-                    // .pitex-live/main/main.pdf of the same source must keep
-                    // the viewport across the first auto build.
-                    target: "\(workspace.projectGeneration.uuidString)/\(retained.sourceTarget)",
-                    workspace: workspace,
-                    highlightSync: settings.forwardSyncHighlight,
-                    linkHistory: linkHistory,
-                    controls: viewControls,
-                    layout: settings.settings.pdf.pageLayout,
-                    inverted: settings.invertPDF,
-                    onInverseSync: { page, point in
-                        Task { await workspace.syncInverse(page: page, point: point) }
+                HStack(spacing: 0) {
+                    if sidebarVisible {
+                        pdfSidebar
+                            .frame(width: 170)
+                        Divider()
                     }
-                )
-                .frame(maxHeight: .infinity)
-                .accessibilityIdentifier("pitex.pdf")
-                // The embedded status overlays the PDF instead of sitting in
-                // the column above it: a row that is inserted and removed on
-                // every typing cycle moved the PDF view by its own height.
-                .overlay(alignment: .top) { embeddedStatusOverlay }
+                    PDFDocumentView(
+                        data: retained.data,
+                        // Identity is the workspace + resolved source, NOT the
+                        // artifact path: a manual main.pdf and a live
+                        // .pitex-live/main/main.pdf of the same source must keep
+                        // the viewport across the first auto build.
+                        target: "\(workspace.projectGeneration.uuidString)/\(retained.sourceTarget)",
+                        workspace: workspace,
+                        highlightSync: settings.forwardSyncHighlight,
+                        linkHistory: linkHistory,
+                        controls: viewControls,
+                        layout: settings.settings.pdf.pageLayout,
+                        inverted: settings.invertPDF,
+                        onInverseSync: { page, point in
+                            Task { await workspace.syncInverse(page: page, point: point) }
+                        }
+                    )
+                    .frame(maxHeight: .infinity)
+                    .accessibilityIdentifier("pitex.pdf")
+                    // The embedded status overlays the PDF instead of sitting in
+                    // the column above it: a row that is inserted and removed on
+                    // every typing cycle moved the PDF view by its own height.
+                    .overlay(alignment: .top) { embeddedStatusOverlay }
+                }
+                if findVisible {
+                    Divider()
+                    pdfFindBar
+                }
                 Divider()
                 pdfNavigationBar
             } else {
@@ -211,6 +226,13 @@ struct Preview: View {
     /// toolbar above it keeps its layout.
     private var pdfNavigationBar: some View {
         HStack(spacing: 8) {
+            Toggle(isOn: $sidebarVisible) {
+                Image(systemName: "sidebar.left")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.sidebar"))
+            .accessibilityIdentifier("pitex.pdf.sidebar")
             TextField(String(localized: "preview.page_number"), text: $pageText)
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
@@ -264,10 +286,112 @@ struct Preview: View {
             .buttonStyle(.borderless)
             .help(String(localized: "preview.invert"))
             .accessibilityIdentifier("pitex.pdf.invert")
+            Toggle(isOn: $findVisible) {
+                Image(systemName: "magnifyingglass")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help(String(localized: "preview.find"))
+            .accessibilityIdentifier("pitex.pdf.find")
+            .onChange(of: findVisible) { _, visible in
+                if !visible {
+                    findQuery = ""
+                    viewControls.find("")
+                }
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .onChange(of: viewControls.pageIndex, initial: true) { _, index in pageText = "\(index + 1)" }
+    }
+
+    /// Find in PDF: Return steps forward, Shift-Return back, Escape closes.
+    private var pdfFindBar: some View {
+        HStack(spacing: 8) {
+            TextField(String(localized: "preview.find"), text: $findQuery)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { viewControls.findStep(forward: !NSEvent.modifierFlags.contains(.shift)) }
+                .onChange(of: findQuery) { _, query in viewControls.find(query) }
+                .onExitCommand { findVisible = false }
+                .accessibilityIdentifier("pitex.pdf.findField")
+            Text(verbatim: findStatus)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("pitex.pdf.findCount")
+            Button {
+                viewControls.findStep(forward: false)
+            } label: {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.findCount == 0)
+            .help(String(localized: "preview.find_previous"))
+            .accessibilityIdentifier("pitex.pdf.findPrevious")
+            Button {
+                viewControls.findStep(forward: true)
+            } label: {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewControls.findCount == 0)
+            .help(String(localized: "preview.find_next"))
+            .accessibilityIdentifier("pitex.pdf.findNext")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+    }
+
+    private var findStatus: String {
+        if findQuery.trimmingCharacters(in: .whitespaces).isEmpty || viewControls.searching { return "" }
+        guard viewControls.findCount > 0 else { return String(localized: "preview.find_none") }
+        guard let index = viewControls.findIndex else { return "\(viewControls.findCount)" }
+        return "\(index + 1) / \(viewControls.findCount)"
+    }
+
+    /// Outline and thumbnails beside the pages.
+    private var pdfSidebar: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $sidebarShowsThumbnails) {
+                Image(systemName: "list.bullet")
+                    .help(String(localized: "preview.outline"))
+                    .tag(false)
+                Image(systemName: "square.grid.2x2")
+                    .help(String(localized: "preview.thumbnails"))
+                    .tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(6)
+            Divider()
+            if sidebarShowsThumbnails {
+                PDFThumbnails(pdfView: viewControls.pdfView)
+                    .accessibilityIdentifier("pitex.pdf.thumbnails")
+            } else if viewControls.outline.isEmpty {
+                Text("preview.no_outline")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding()
+                    .frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                List(viewControls.outline) { entry in
+                    Button {
+                        linkHistory.recordJump()
+                        viewControls.go(to: entry)
+                    } label: {
+                        Text(verbatim: entry.title)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.leading, CGFloat(min(entry.depth, 8)) * 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(entry.title)
+                }
+                .listStyle(.sidebar)
+                .accessibilityIdentifier("pitex.pdf.outline")
+            }
+        }
     }
 
     private var syncTeXStatus: some View {
@@ -1313,20 +1437,118 @@ final class PDFViewControls: ObservableObject {
     @Published private(set) var pageCount = 0
     @Published private(set) var scale: CGFloat = 1
     @Published private(set) var autoScales = true
-    private weak var pdfView: PDFView?
+    /// The document's outline, flattened depth-first.
+    @Published private(set) var outline: [PDFOutlineEntry] = []
+    @Published private(set) var findCount = 0
+    @Published private(set) var findIndex: Int?
+    @Published private(set) var searching = false
+    /// The attached view; the sidebar's thumbnails bind to it.
+    private(set) weak var pdfView: PDFView?
     private var observers: [NSObjectProtocol] = []
+    private var findQuery = ""
+    private var found: [PDFSelection] = []
+    /// A search stops collecting here, like the Linux preview.
+    private static let findLimit = 5_000
 
     func attach(_ view: PDFView) {
         guard view !== pdfView else { return }
         pdfView = view
         observers.forEach(NotificationCenter.default.removeObserver)
-        observers = [Notification.Name.PDFViewPageChanged, .PDFViewScaleChanged, .PDFViewDocumentChanged].map { name in
+        observers = [Notification.Name.PDFViewPageChanged, .PDFViewScaleChanged].map { name in
             NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             }
         }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .PDFViewDocumentChanged, object: view, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.documentChanged() }
+        })
+        // PDFKit's background search reports each hit and the end of the search.
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .PDFDocumentDidFindMatch, object: nil, queue: .main
+        ) { [weak self] note in
+            let delivered = MainQueueNotification(note: note)
+            MainActor.assumeIsolated { self?.record(delivered.note) }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .PDFDocumentDidEndFind, object: nil, queue: .main
+        ) { [weak self] note in
+            let delivered = MainQueueNotification(note: note)
+            MainActor.assumeIsolated { self?.findEnded(delivered.note) }
+        })
         // Called from a SwiftUI view update, where publishing is not allowed.
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.refresh() } }
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.documentChanged() } }
+    }
+
+    /// A new document (a rebuild or a target change): fresh outline, and the
+    /// search runs again because the hits moved.
+    private func documentChanged() {
+        refresh()
+        outline = pdfView?.document?.outlineRoot.map(PDFOutlineEntry.flatten) ?? []
+        find(findQuery)
+    }
+
+    /// Find in PDF: PDFKit searches on its own thread; an empty query clears.
+    func find(_ query: String) {
+        pdfView?.document?.cancelFindString()
+        findQuery = query
+        found = []
+        findCount = 0
+        findIndex = nil
+        showHits()
+        guard !query.trimmingCharacters(in: .whitespaces).isEmpty, let document = pdfView?.document else {
+            searching = false
+            return
+        }
+        searching = true
+        document.beginFindString(query, withOptions: [.caseInsensitive])
+    }
+
+    private func record(_ note: Notification) {
+        guard let selection = note.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection,
+              let document = note.object as? PDFDocument,
+              document === pdfView?.document, found.count < Self.findLimit else { return }
+        selection.color = NSColor.systemYellow.withAlphaComponent(0.5)
+        found.append(selection)
+        findCount = found.count
+    }
+
+    private func findEnded(_ note: Notification) {
+        guard let document = note.object as? PDFDocument, document === pdfView?.document, searching else { return }
+        searching = false
+        // The first hit at or after the page on screen, like the Linux preview.
+        let current = pageIndex
+        findIndex = found.firstIndex { hit in
+            hit.pages.first.map { document.index(for: $0) >= current } ?? false
+        } ?? (found.isEmpty ? nil : 0)
+        showHits()
+    }
+
+    /// Next/previous hit, wrapping around the document.
+    func findStep(forward: Bool) {
+        guard !found.isEmpty else { return }
+        let count = found.count
+        findIndex = findIndex.map { forward ? ($0 + 1) % count : ($0 + count - 1) % count } ?? 0
+        showHits()
+    }
+
+    private func showHits() {
+        guard let view = pdfView else { return }
+        view.highlightedSelections = found.isEmpty ? nil : found
+        guard let index = findIndex, found.indices.contains(index) else { return }
+        view.setCurrentSelection(found[index], animate: false)
+        view.go(to: found[index])
+    }
+
+    func go(to entry: PDFOutlineEntry) {
+        guard let view = pdfView else { return }
+        if let destination = entry.outline.destination ?? (entry.outline.action as? PDFActionGoTo)?.destination {
+            view.go(to: destination)
+        } else if let url = (entry.outline.action as? PDFActionURL)?.url,
+                  ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func refresh() {
@@ -1359,6 +1581,53 @@ final class PDFViewControls: ObservableObject {
     func zoomToFit() {
         pdfView?.autoScales = true
         refresh()
+    }
+}
+
+/// A notification delivered on the main queue (`queue: .main`), read only there.
+private struct MainQueueNotification: @unchecked Sendable {
+    let note: Notification
+}
+
+/// One outline (bookmark) entry with its depth, for the sidebar list.
+struct PDFOutlineEntry: Identifiable {
+    let id: Int
+    let title: String
+    let depth: Int
+    let outline: PDFOutline
+
+    /// Depth-first, the root itself excluded; a malformed outline that nests
+    /// without end stops at 32 levels and 10,000 entries, like Linux.
+    @MainActor static func flatten(_ root: PDFOutline) -> [PDFOutlineEntry] {
+        var entries: [PDFOutlineEntry] = []
+        func walk(_ node: PDFOutline, depth: Int) {
+            guard depth <= 32 else { return }
+            for index in 0..<node.numberOfChildren {
+                guard entries.count < 10_000, let child = node.child(at: index) else { return }
+                entries.append(PDFOutlineEntry(id: entries.count, title: child.label ?? "", depth: depth, outline: child))
+                walk(child, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return entries
+    }
+}
+
+/// PDFKit's own thumbnail strip, bound to the preview's PDF view.
+private struct PDFThumbnails: NSViewRepresentable {
+    weak var pdfView: PDFView?
+
+    func makeNSView(context: Context) -> PDFThumbnailView {
+        let view = PDFThumbnailView()
+        view.thumbnailSize = NSSize(width: 110, height: 140)
+        view.maximumNumberOfColumns = 1
+        view.backgroundColor = .clear
+        view.pdfView = pdfView
+        return view
+    }
+
+    func updateNSView(_ view: PDFThumbnailView, context: Context) {
+        if view.pdfView !== pdfView { view.pdfView = pdfView }
     }
 }
 
