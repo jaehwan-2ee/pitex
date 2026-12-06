@@ -502,5 +502,7 @@ pub(crate) fn author_short(authors: &str) -> Option<String> {
         Some(end) => words[..end].join(" "),
         None => words.pop().unwrap_or_default(),
     };
+    // A brace group may wrap across lines in the .bib file.
+    let family = family.split_whitespace().collect::<Vec<_>>().join(" ");
     (!family.is_empty()).then(|| if more { format!("{family} et al.") } else { family })
 }

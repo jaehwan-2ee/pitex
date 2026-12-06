@@ -326,7 +326,9 @@ extension BibTeXEntry {
                 word.append(character)
             }
         }
-        let family = comma.map { words[..<$0].joined(separator: " ") } ?? words.last ?? ""
+        // A brace group may wrap across lines in the .bib file.
+        let family = (comma.map { words[..<$0].joined(separator: " ") } ?? words.last ?? "")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return family.isEmpty ? nil : family + (more ? " et al." : "")
     }
 }
