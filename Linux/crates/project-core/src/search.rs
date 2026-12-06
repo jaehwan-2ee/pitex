@@ -317,6 +317,11 @@ impl PathFilter {
         Self { include: glob_patterns(&options.include), exclude: glob_patterns(&options.exclude) }
     }
 
+    /// True when both fields are blank, so every file is kept.
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
     pub fn matches(&self, relative: &str) -> bool {
         let path: Vec<char> = relative.to_lowercase().chars().collect();
         (self.include.is_empty() || self.include.iter().any(|p| path_matches(p, &path)))
@@ -327,17 +332,22 @@ impl PathFilter {
 fn glob_patterns(field: &str) -> Vec<Vec<char>> {
     field
         .split(',')
-        .map(|p| p.trim().trim_start_matches("./").trim_matches('/'))
+        .map(|p| p.trim().replace('\\', "/"))
+        .map(|p| p.trim_start_matches("./").trim_matches('/').to_lowercase())
         .filter(|p| !p.is_empty())
-        .map(|p| p.to_lowercase().chars().collect())
+        .map(|p| p.chars().collect())
         .collect()
 }
 
 fn path_matches(pattern: &[char], path: &[char]) -> bool {
     let any_name = !pattern.contains(&'/');
+    // Only a literal folder keeps what is under it: `chapters/*` stays in `chapters`.
+    let last = pattern.rsplit(|&c| c == '/').next().unwrap_or_default();
+    let folder_prefix = !last.contains(&'*') && !last.contains(&'?');
     let mut name_start = 0;
     for end in (0..=path.len()).filter(|&i| i == path.len() || path[i] == '/') {
-        if glob(pattern, &path[..end]) || (any_name && glob(pattern, &path[name_start..end])) {
+        let whole = (end == path.len() || folder_prefix) && glob(pattern, &path[..end]);
+        if whole || (any_name && glob(pattern, &path[name_start..end])) {
             return true;
         }
         name_start = end + 1;

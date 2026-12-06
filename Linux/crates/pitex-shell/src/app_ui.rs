@@ -9907,8 +9907,8 @@ const PROJECT_SEARCH_ROW_CAP: usize = 2000;
 struct ProjectSearchWidgets {
     query: gtk4::SearchEntry,
     replace: gtk4::Entry,
-    include: gtk4::Entry,
-    exclude: gtk4::Entry,
+    include: gtk4::SearchEntry,
+    exclude: gtk4::SearchEntry,
     toggles: [gtk4::ToggleButton; 3],
     status: gtk4::Label,
     confirm: gtk4::Box,
@@ -9944,12 +9944,13 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     a11y(&replace, "pitex.sidebar.search.replace", "editor.replace");
     let files = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let file_field = |key: &str, id: &str| {
-        let entry = gtk4::Entry::new();
+        // A SearchEntry debounces typing like the query field.
+        let entry = gtk4::SearchEntry::new();
         entry.set_placeholder_text(Some(&tr(lang, key)));
         entry.set_tooltip_text(Some(&tr(lang, "search.project.files_hint")));
         entry.set_hexpand(true);
         a11y(&entry, id, key);
-        entry.connect_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
+        entry.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
         files.append(&entry);
         entry
     };

@@ -272,6 +272,8 @@ final class ProjectSearchTests: XCTestCase {
         // `**` crosses folders, including none; a folder keeps what is under it.
         XCTAssertEqual(keeps("chapters/**/*.tex", ""), ["chapters/intro.tex", "chapters/old/draft.tex"])
         XCTAssertEqual(keeps("./chapters/", ""), ["chapters/intro.tex", "chapters/old/draft.tex"])
+        XCTAssertEqual(keeps("chapters\\old", ""), ["chapters/old/draft.tex"])
+        XCTAssertEqual(keeps("chapters/*", ""), ["chapters/intro.tex"])
         // Excludes win, lists are comma-separated, and case is ignored.
         XCTAssertEqual(keeps("", "old, *.bib"), ["main.tex", "chapters/intro.tex", "style/My.STY"])
         XCTAssertEqual(keeps("*.sty , refs.???", ""), ["refs.bib", "style/My.STY"])

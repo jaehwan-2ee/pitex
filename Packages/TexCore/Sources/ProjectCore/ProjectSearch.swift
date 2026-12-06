@@ -65,6 +65,9 @@ public enum ProjectSearch {
             exclude = Self.patterns(options.exclude)
         }
 
+        /// True when both fields are blank, so every file is kept.
+        public var isEmpty: Bool { include.isEmpty && exclude.isEmpty }
+
         public func matches(_ relative: String) -> Bool {
             let path = Array(relative.lowercased())
             return (include.isEmpty || include.contains { Self.pathMatches($0, path) })
@@ -73,7 +76,7 @@ public enum ProjectSearch {
 
         private static func patterns(_ field: String) -> [[Character]] {
             field.split(separator: ",").compactMap { raw in
-                var p = Substring(raw.trimmingCharacters(in: .whitespaces))
+                var p = Substring(raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\", with: "/"))
                 while p.hasPrefix("./") { p = p.dropFirst(2) }
                 while p.hasPrefix("/") { p = p.dropFirst() }
                 while p.hasSuffix("/") { p = p.dropLast() }
@@ -83,9 +86,13 @@ public enum ProjectSearch {
 
         private static func pathMatches(_ pattern: [Character], _ path: [Character]) -> Bool {
             let anyName = !pattern.contains("/")
+            // Only a literal folder keeps what is under it: `chapters/*` stays in `chapters`.
+            let last = pattern.split(separator: "/", omittingEmptySubsequences: false).last ?? []
+            let folderPrefix = !last.contains("*") && !last.contains("?")
             var nameStart = 0
             for end in 0...path.count where end == path.count || path[end] == "/" {
-                if glob(pattern[...], path[..<end]) || (anyName && glob(pattern[...], path[nameStart..<end])) {
+                let whole = (end == path.count || folderPrefix) && glob(pattern[...], path[..<end])
+                if whole || (anyName && glob(pattern[...], path[nameStart..<end])) {
                     return true
                 }
                 nameStart = end + 1

@@ -3725,7 +3725,8 @@ impl WorkspaceModel {
             .iter()
             .filter(|url| Self::is_source_file(url))
             .filter(|url| {
-                Self::relative_path(url, &root).map_or(true, |rel| filter.matches(rel.raw_value()))
+                filter.is_empty()
+                    || Self::relative_path(url, &root).map_or(true, |rel| filter.matches(rel.raw_value()))
             })
             .map(|url| (url.clone(), self.live_text(url)))
             .collect()

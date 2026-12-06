@@ -3161,7 +3161,7 @@ final class WorkspaceModel: ObservableObject {
         let fileFilter = ProjectSearch.PathFilter(options)
         let sourceFiles = projectFiles.filter { url in
             guard Self.isSourceFile(url) else { return false }
-            guard let root, let relative = try? Self.relativePath(for: url, root: root) else { return true }
+            guard !fileFilter.isEmpty, let root, let relative = try? Self.relativePath(for: url, root: root) else { return true }
             return fileFilter.matches(relative.rawValue)
         }
         let activeURL = activeDocumentURL

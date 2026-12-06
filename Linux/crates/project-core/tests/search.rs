@@ -181,6 +181,8 @@ fn file_fields_keep_included_globs_and_drop_excluded_ones() {
     // `**` crosses folders, including none; a folder keeps what is under it.
     assert_eq!(keeps(&filter("chapters/**/*.tex", ""), &paths), ["chapters/intro.tex", "chapters/old/draft.tex"]);
     assert_eq!(keeps(&filter("./chapters/", ""), &paths), ["chapters/intro.tex", "chapters/old/draft.tex"]);
+    assert_eq!(keeps(&filter("chapters\\old", ""), &paths), ["chapters/old/draft.tex"]);
+    assert_eq!(keeps(&filter("chapters/*", ""), &paths), ["chapters/intro.tex"]);
     // Excludes win, lists are comma-separated, and case is ignored.
     assert_eq!(keeps(&filter("", "old, *.bib"), &paths), ["main.tex", "chapters/intro.tex", "style/My.STY"]);
     assert_eq!(keeps(&filter("*.sty , refs.???", ""), &paths), ["refs.bib", "style/My.STY"]);
