@@ -355,9 +355,11 @@ pub struct AppState {
     pub equation_preview: Rc<crate::equation_preview::EquationPreviewHost>,
     /// Quick Open's pick, which takes the keyboard once its editor is in place.
     focus_next_editor: Option<PathBuf>,
-    /// The Rename Label prompt and its problem line while the project scan runs.
+    /// The Rename Label prompt and its problem line while project scan
+    /// number `.0` runs; None once the scan answered or the prompt closed.
     #[allow(deprecated)]
-    rename_prompt: Option<(gtk4::MessageDialog, gtk4::Label)>,
+    rename_prompt: Option<(u64, gtk4::MessageDialog, gtk4::Label)>,
+    rename_scans: u64,
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
@@ -569,6 +571,7 @@ impl AppState {
             equation_preview: crate::equation_preview::EquationPreviewHost::new(),
             focus_next_editor: None,
             rename_prompt: None,
+            rename_scans: 0,
             fold_chip: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
@@ -2427,6 +2430,8 @@ impl AppState {
         let old = token.key;
         dialog.connect_response(move |d, response| {
             if response != gtk4::ResponseType::Accept {
+                // Closing the prompt also cancels a scan that has not answered yet.
+                with_app_state_mut(|st| st.rename_prompt = None);
                 d.close();
                 return;
             }
@@ -2448,18 +2453,25 @@ impl AppState {
             Ok(inputs) => inputs,
             Err(error) => return Self::show_rename_outcome(&dialog, &problem, Some(self.rename_problem(error))),
         };
-        self.rename_prompt = Some((dialog, problem));
+        self.rename_scans += 1;
+        let scan = self.rename_scans;
+        self.rename_prompt = Some((scan, dialog, problem));
         std::thread::spawn(move || {
             let users = WorkspaceModel::files_using_label(inputs, &old);
             // `invoke` needs `Send`: only plain data crosses back.
-            glib::MainContext::default().invoke(move || with_app_state_mut(move |st| st.finish_rename_label(&old, &new, users)));
+            glib::MainContext::default()
+                .invoke(move || with_app_state_mut(move |st| st.finish_rename_label(scan, &old, &new, users)));
         });
     }
 
-    /// The scan's answer, on the main thread: edits the active document
-    /// through the editor, rewrites the other `users` and reports the count.
-    fn finish_rename_label(&mut self, old: &str, new: &str, users: Vec<PathBuf>) {
-        let Some((dialog, problem)) = self.rename_prompt.take() else { return };
+    /// The answer of scan number `scan`, on the main thread: edits the active
+    /// document through the editor, rewrites the other `users` and reports
+    /// the count. Nothing happens when its prompt was closed meanwhile.
+    fn finish_rename_label(&mut self, scan: u64, old: &str, new: &str, users: Vec<PathBuf>) {
+        if self.rename_prompt.as_ref().map(|(waiting, ..)| *waiting) != Some(scan) {
+            return;
+        }
+        let Some((_, dialog, problem)) = self.rename_prompt.take() else { return };
         let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
@@ -12538,8 +12550,9 @@ mod navigation_tests {
 
         place(1, 15);
         press(&xid, "F2");
-        drive_until("F2 asks for the new name", || dialog().is_some());
-        let dialog = dialog().unwrap();
+        let find_dialog = dialog;
+        drive_until("F2 asks for the new name", || find_dialog().is_some());
+        let dialog = find_dialog().unwrap();
         let entry = descendant::<gtk4::Entry>(dialog.upcast_ref()).unwrap();
         assert_eq!(entry.text(), "sec:intro");
         entry.set_text("sec start");
@@ -12555,6 +12568,21 @@ mod navigation_tests {
             false
         });
         assert!(dialog.is_visible(), "the prompt stays open on an invalid name");
+        // Cancel while the project scan runs: nothing is renamed.
+        let before = (editor().text(), std::fs::read_to_string(&main).unwrap());
+        entry.set_text("sec:cancelled");
+        dialog.response(gtk4::ResponseType::Accept);
+        dialog.response(gtk4::ResponseType::Cancel);
+        let settled = std::time::Instant::now() + Duration::from_millis(500);
+        drive_until("the cancelled scan has answered", || std::time::Instant::now() > settled);
+        assert_eq!((editor().text(), std::fs::read_to_string(&main).unwrap()), before, "a cancelled rename changed text");
+
+        editor().view().grab_focus();
+        drive_until("the cancelled prompt is gone", || find_dialog().is_none());
+        press(&xid, "F2");
+        drive_until("F2 asks again", || find_dialog().is_some());
+        let dialog = find_dialog().unwrap();
+        let entry = descendant::<gtk4::Entry>(dialog.upcast_ref()).unwrap();
         // Each key is its own edit: a caret between them only shifts by
         // the longer first key.
         place(1, 24);
