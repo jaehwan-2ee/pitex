@@ -294,6 +294,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=''
       - name: Sidebar UI checks (English and Korean)
         run: python3 Tools/check-sidebar-ui.py build/Build/Products/Release
+      - name: Workspace sidebar file operations
+        if: ${{ !cancelled() }}
+        run: python3 Tools/check-workspace-sidebar.py build/Build/Products/Release
       - name: Sidebar UI screenshots
         if: always()
         uses: actions/upload-artifact@v4
