@@ -5779,7 +5779,7 @@ impl WorkspaceModel {
         let magic = self
             .live_text(&source_url)
             .or_else(|| read_text_capped(&source_url))
-            .map(|text| build_core::TeXMagicComments::parse(&text))
+            .map(|text| build_core::TeXMagicComments::parse_header(&text))
             .unwrap_or_default();
         // Shell escape runs whatever the document asks, so a cloned project
         // gets it only once the user approved shell commands.

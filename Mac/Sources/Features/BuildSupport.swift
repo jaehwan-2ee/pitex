@@ -896,7 +896,7 @@ extension WorkspaceModel {
         let buildPreferences = settings.settings.build
         // The main document's magic comments pick the engine and switches
         // for presets and the engine setting; a custom command is the user's.
-        let magic = TeXMagicComments.parse(snapshot.text)
+        let magic = TeXMagicComments.parseHeader(snapshot.text)
         // Shell escape runs whatever the document asks, so a cloned
         // project gets it only once the user approved shell commands.
         let shellEscape = magic.shellEscape && buildPreferences.customShellAcknowledged

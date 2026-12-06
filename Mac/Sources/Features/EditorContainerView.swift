@@ -240,7 +240,7 @@ struct EditorContainerView: NSViewRepresentable {
         }
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
         adapter.setSpellChecking(spellCheckEnabled)
-        context.coordinator.applySpellLanguage(
+        SettingsStore.applySpellCheckLanguage(
             TeXMagicComments.parseHeader(adapter.textView.string).spellcheck ?? spellCheckLanguage
         )
         // SwiftUI's .disabled never reaches an AppKit text view; a closing workspace must stop taking keystrokes.
@@ -314,15 +314,6 @@ struct EditorContainerView: NSViewRepresentable {
         var onSyncRequest: ((Int, Int) -> Void)?
         var onBuildRequest: (() -> Void)?
         var lastAppearanceKey: AppearanceKey?
-        private var spellLanguage: String?
-
-        /// NSSpellChecker's language is app-wide; set it only when it changes.
-        func applySpellLanguage(_ language: String) {
-            guard language != spellLanguage else { return }
-            spellLanguage = language
-            SettingsStore.applySpellCheckLanguage(language)
-        }
-
         /// Tab/Esc while a ghost is showing — the Copilot-style accept and
         /// dismiss pair. A keyDown monitor sees the event before the text
         /// view: Tab must not insert a tab character and Esc must not fall

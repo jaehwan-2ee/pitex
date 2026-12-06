@@ -407,6 +407,9 @@ final class BuildOrchestratorTests: XCTestCase {
         // The editor reads `% !TEX spellcheck` from the first 20 lines only.
         XCTAssertEqual(TeXMagicComments.parseHeader(String(repeating: "x\n", count: 19) + "% !TEX spellcheck = de\n").spellcheck, "de")
         XCTAssertNil(TeXMagicComments.parseHeader(String(repeating: "x\n", count: 20) + "% !TEX spellcheck = de\n").spellcheck)
+        // A CRLF document counts lines the same way.
+        XCTAssertEqual(TeXMagicComments.parseHeader(String(repeating: "x\r\n", count: 19) + "% !TEX spellcheck = de\r\n").spellcheck, "de")
+        XCTAssertNil(TeXMagicComments.parseHeader(String(repeating: "x\r\n", count: 20) + "% !TEX spellcheck = de\r\n").spellcheck)
     }
 
     /// GAP-10: shell escape and the BibTeX program reach latexmk as argv words.

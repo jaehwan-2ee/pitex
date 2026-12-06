@@ -62,7 +62,14 @@ public struct TeXMagicComments: Equatable, Sendable {
     /// Magic comments in the first 20 lines, where the editor looks for
     /// `% !TEX spellcheck` on every update without reading a whole book.
     public static func parseHeader(_ text: String) -> TeXMagicComments {
-        parse(text.split(separator: "\n", maxSplits: 20, omittingEmptySubsequences: false).prefix(20).joined(separator: "\n"))
+        // Counted in UTF-8: a CRLF is one Character and would never equal "\n".
+        var end = text.utf8.endIndex
+        var lines = 0
+        for index in text.utf8.indices where text.utf8[index] == 0x0A {
+            lines += 1
+            if lines == 20 { end = index; break }
+        }
+        return parse(String(text[..<end]))
     }
 
     /// The first value of each key wins, like `% !TEX root`.
@@ -699,7 +706,9 @@ public actor BuildOrchestrator {
             // latexmk passes -latexoption to every *latex run and reads
             // $bibtex from -e; all stay argv words, never shell text.
             let latexFlags = engineFlags.map { "-latexoption=\($0)" }
-                + (options.bibProgram.map { ["-e", "$bibtex=q/\($0) %O %S/"] } ?? [])
+                // Checked again here: a decoded EngineOptions skips init's check, and
+                // latexmk evaluates this as Perl.
+                + (options.bibProgram.flatMap { TeXMagicComments.bibPrograms.contains($0) && $0 != "biber" ? ["-e", "$bibtex=q/\($0) %O %S/"] : nil } ?? [])
             // latexmk owns bibliography/index dependencies and reruns. -cd
             // keeps relative inputs and output files beside the main source,
             // even when the workspace contains a nested manuscript directory.

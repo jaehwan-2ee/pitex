@@ -1347,6 +1347,9 @@ fn magic_comments_parse_only_known_values() {
     let after = |n: usize| format!("{}% !TEX spellcheck = de\n", "x\n".repeat(n));
     assert_eq!(TeXMagicComments::parse_header(&after(19)).spellcheck.as_deref(), Some("de"));
     assert_eq!(TeXMagicComments::parse_header(&after(20)).spellcheck, None);
+    let crlf = |n: usize| format!("{}% !TEX spellcheck = de\r\n", "x\r\n".repeat(n));
+    assert_eq!(TeXMagicComments::parse_header(&crlf(19)).spellcheck.as_deref(), Some("de"));
+    assert_eq!(TeXMagicComments::parse_header(&crlf(20)).spellcheck, None);
 }
 
 /// GAP-10: shell escape and the BibTeX program reach latexmk as argv words;
@@ -1357,17 +1360,20 @@ fn shell_escape_and_bib_program_reach_latexmk_as_argv_words() {
     let fake = Arc::new(FakeExecutor::new(vec![
         Behavior::Success { chunks: vec![], pdf: None },
         Behavior::Success { chunks: vec![], pdf: None },
+        Behavior::Success { chunks: vec![], pdf: None },
         Behavior::Success { chunks: vec![], pdf: Some(b"pdf".to_vec()) },
     ]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
     let options = EngineOptions { halt_on_error: false, shell_escape: true, bib_program: Some("upbibtex".into()) };
-    let biber = EngineOptions { bib_program: Some("make".into()), ..EngineOptions::default() };
+    let unknown = EngineOptions { bib_program: Some("make".into()), ..EngineOptions::default() };
+    let biber = EngineOptions { bib_program: Some("biber".into()), ..EngineOptions::default() };
     orchestrator
         .select(
             fixture.target.clone(),
             BuildPipeline::Stages(vec![
                 BuildStagePlan { tool: BuildToolStage::Pdflatex, options: options.clone() },
                 BuildStagePlan { tool: BuildToolStage::LatexmkXeLaTeX, options },
+                BuildStagePlan { tool: BuildToolStage::Latexmk, options: unknown },
                 BuildStagePlan { tool: BuildToolStage::Latexmk, options: biber },
             ]),
         )
@@ -1383,4 +1389,5 @@ fn shell_escape_and_bib_program_reach_latexmk_as_argv_words() {
         ]
     );
     assert_eq!(arguments[2], ["-pdf", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "main.tex"]);
+    assert_eq!(arguments[3], arguments[2]);
 }
