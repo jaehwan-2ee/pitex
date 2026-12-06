@@ -963,7 +963,9 @@ jobs:
             make -j4
             make install
           )
-          echo "PKG_CONFIG_PATH=$preview_deps/lib/pkgconfig:$(brew --prefix icu4c@78)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          # ICU from the prefix PreviewEngine/Makefile uses, so the cargo steps find
+          # the ICU the helpers were built against; the M2 has no icu4c@78 keg.
+          echo "PKG_CONFIG_PATH=$preview_deps/lib/pkgconfig:$(brew --prefix icu4c)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
       - name: Build helpers against the macOS SDK
         run: make -C PreviewEngine BUILD_DIR="$RUNNER_TEMP/pitex-preview-engine" all selftest
       - name: In-process service and PDF interpreter tests
