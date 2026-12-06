@@ -350,30 +350,31 @@ public actor BuildOrchestrator {
             )
             throw error
         }
-        var preexistingPDF: Data?
-        if fileManager.fileExists(atPath: outputURL.path) {
-            do {
-                preexistingPDF = try Data(contentsOf: outputURL)
-            } catch {
-                let lifecycle = BuildLifecycle.failed(
-                    exitCode: nil,
-                    finishedAtMilliseconds: nowMilliseconds()
-                )
-                _ = await finish(
-                    id: id,
-                    lifecycle: lifecycle,
-                    disposition: .noPDF(partialOutputWasDiscarded: false),
-                    eventHandler: eventHandler
-                )
-                throw BuildOrchestratorError.processError(
-                    "Unable to preserve the existing PDF before building"
-                )
+        var preexistingPDF: PDFSnapshot
+        do {
+            preexistingPDF = try readBuildPDF(outputURL)
+            if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
+                preexistingPDF = PDFSnapshot(bytes: lastSuccessfulPDF, size: UInt64(lastSuccessfulPDF.count))
             }
-        } else {
-            preexistingPDF = nil
+            try preserveKeptPDF(outputURL, &preexistingPDF)
+        } catch {
+            let lifecycle = BuildLifecycle.failed(
+                exitCode: nil,
+                finishedAtMilliseconds: nowMilliseconds()
+            )
+            _ = await finish(
+                id: id,
+                lifecycle: lifecycle,
+                disposition: .noPDF(partialOutputWasDiscarded: false),
+                eventHandler: eventHandler
+            )
+            throw BuildOrchestratorError.processError(
+                "Unable to preserve the existing PDF before building"
+            )
         }
-        if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
-            preexistingPDF = lastSuccessfulPDF
+        defer {
+            // Gone already when a restore moved it back into place.
+            if let backup = preexistingPDF.backup { try? fileManager.removeItem(at: backup) }
         }
         var stageFailure: BuildOrchestratorError?
 
@@ -457,7 +458,8 @@ public actor BuildOrchestrator {
             _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
             throw stageFailure!
         }
-        guard let successfulData = try? Data(contentsOf: outputURL) else {
+        // Above the cap the PDF stays on disk and no bytes are kept.
+        guard let result = try? readBuildPDF(outputURL), result.bytes != nil || result.keptOnDisk else {
             let disposition = try await restoreForBuild(
                 id: id,
                 previous: preexistingPDF,
@@ -470,7 +472,7 @@ public actor BuildOrchestrator {
             throw BuildOrchestratorError.missingPDF
         }
 
-        lastSuccessfulPDF = successfulData
+        lastSuccessfulPDF = result.bytes
         lastSuccessfulPDFPath = outputURL
         let lifecycle = BuildLifecycle.succeeded(exitCode: 0, finishedAtMilliseconds: nowMilliseconds())
         return await finish(
@@ -727,20 +729,77 @@ public actor BuildOrchestrator {
         }
     }
 
-    private func outputChanged(at url: URL, comparedWith previous: Data?) -> Bool {
-        let current = try? Data(contentsOf: url)
-        return current != previous
+    /// PDFs larger than this are never read into memory: a build keeps them
+    /// on disk and backs them up by file copy (the Rust `MAX_BUILD_PDF_BYTES`).
+    public static let maxBuildPDFBytes = 50 * 1024 * 1024
+
+    /// The output PDF as a build found it: its bytes, or, above the cap, only
+    /// its size and date plus a backup copy on disk.
+    private struct PDFSnapshot {
+        var bytes: Data?
+        var keptOnDisk = false
+        var backup: URL?
+        var size: UInt64 = 0
+        var modified: Date?
+    }
+
+    private func readBuildPDF(_ url: URL) throws -> PDFSnapshot {
+        guard fileManager.fileExists(atPath: url.path) else { return PDFSnapshot() }
+        let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+        let modified = attributes[.modificationDate] as? Date
+        if size > Self.maxBuildPDFBytes {
+            return PDFSnapshot(keptOnDisk: true, size: size, modified: modified)
+        }
+        let data = try Data(contentsOf: url)
+        if data.count > Self.maxBuildPDFBytes {
+            return PDFSnapshot(keptOnDisk: true, size: UInt64(data.count), modified: modified)
+        }
+        return PDFSnapshot(bytes: data, size: size, modified: modified)
+    }
+
+    private func preserveKeptPDF(_ url: URL, _ snapshot: inout PDFSnapshot) throws {
+        guard snapshot.keptOnDisk else { return }
+        let backup = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)")
+        try? fileManager.removeItem(at: backup)
+        do {
+            try fileManager.copyItem(at: url, to: backup)
+        } catch {
+            try? fileManager.removeItem(at: backup)
+            throw error
+        }
+        snapshot.backup = backup
+    }
+
+    private func restoreKeptPDF(_ outputURL: URL, from previous: PDFSnapshot) throws {
+        guard let backup = previous.backup else { throw BuildOrchestratorError.artifactRestorationFailed }
+        guard rename(backup.path, outputURL.path) != 0 else { return }
+        if fileManager.fileExists(atPath: outputURL.path) { try fileManager.removeItem(at: outputURL) }
+        try fileManager.copyItem(at: backup, to: outputURL)
+        try fileManager.removeItem(at: backup)
+    }
+
+    private func outputChanged(at url: URL, comparedWith previous: PDFSnapshot) -> Bool {
+        guard let current = try? readBuildPDF(url) else { return previous.bytes != nil || previous.keptOnDisk }
+        if previous.keptOnDisk && current.keptOnDisk {
+            return current.size != previous.size || current.modified != previous.modified
+        }
+        if previous.keptOnDisk || current.keptOnDisk { return true }
+        return current.bytes != previous.bytes
     }
 
     private func restore(
-        _ previous: Data?,
+        _ previous: PDFSnapshot,
         at outputURL: URL,
         partial: Bool
     ) throws -> BuildArtifactDisposition {
         if partial {
             do {
-                if let previous {
-                    try previous.write(to: outputURL, options: .atomic)
+                if previous.keptOnDisk {
+                    try restoreKeptPDF(outputURL, from: previous)
+                } else if let bytes = previous.bytes {
+                    try bytes.write(to: outputURL, options: .atomic)
                 } else if fileManager.fileExists(atPath: outputURL.path) {
                     try fileManager.removeItem(at: outputURL)
                 }
@@ -748,7 +807,7 @@ public actor BuildOrchestrator {
                 throw BuildOrchestratorError.artifactRestorationFailed
             }
         }
-        if previous != nil || lastSuccessfulPDFPath == outputURL {
+        if previous.bytes != nil || previous.keptOnDisk || lastSuccessfulPDFPath == outputURL {
             return .preservedLastSuccessfulPDF(partialOutputWasDiscarded: partial)
         }
         return .noPDF(partialOutputWasDiscarded: partial)
@@ -756,7 +815,7 @@ public actor BuildOrchestrator {
 
     private func restoreForBuild(
         id: BuildID,
-        previous: Data?,
+        previous: PDFSnapshot,
         outputURL: URL,
         partial: Bool,
         eventHandler: EventHandler
@@ -771,7 +830,7 @@ public actor BuildOrchestrator {
             _ = await finish(
                 id: id,
                 lifecycle: lifecycle,
-                disposition: previous == nil
+                disposition: previous.bytes == nil && !previous.keptOnDisk
                     ? .noPDF(partialOutputWasDiscarded: partial)
                     : .preservedLastSuccessfulPDF(partialOutputWasDiscarded: partial),
                 eventHandler: eventHandler
