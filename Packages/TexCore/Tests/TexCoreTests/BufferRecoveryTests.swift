@@ -42,12 +42,12 @@ final class BufferRecoveryTests: XCTestCase {
         var store: RecoveryStore? = try RecoveryStore(base: base)
         try await edit(main, "first draft")
         try await edit(intro, "intro draft")
-        try store?.record(await unsaved([main, intro, notes], in: root))
+        try await store?.record(await unsaved([main, intro, notes], in: root))
         try await edit(main, "second draft")
         // intro is saved: its copy goes.
         let saved = await intro.snapshot()
         try await intro.apply(.commitSave(writtenDiskHash: saved.contentHash), expectedRevision: saved.revision)
-        try store?.record(await unsaved([main, intro, notes], in: root))
+        try await store?.record(await unsaved([main, intro, notes], in: root))
         // A live process's copies are not offered.
         XCTAssertEqual(RecoveryOrphans(base: base).buffers, [])
 
@@ -70,7 +70,7 @@ final class BufferRecoveryTests: XCTestCase {
         let main = try session("main.tex", "saved")
         try await edit(main, "draft")
         var store: RecoveryStore? = try RecoveryStore(base: base)
-        try store?.record(await unsaved([main], in: root))
+        try await store?.record(await unsaved([main], in: root))
         store = nil
         var orphans: RecoveryOrphans? = RecoveryOrphans(base: base)
         for buffer in orphans?.buffers ?? [] { try buffer.discard() }
@@ -81,7 +81,7 @@ final class BufferRecoveryTests: XCTestCase {
         _ = orphans
     }
 
-    func testACrashBeforeTheLockIsRenamedLeavesNothingBehind() throws {
+    func testACrashBeforeTheLockIsRenamedLeavesNothingBehind() async throws {
         let base = try temporaryDirectory("pending")
         defer { try? FileManager.default.removeItem(at: base) }
         let stale = base.appendingPathComponent("4242-000000001")
@@ -102,7 +102,7 @@ final class BufferRecoveryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: starting.appendingPathComponent("lock.pending").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: live.directory.path))
-        live.close()
+        await live.close()
         _ = orphans
     }
 
@@ -112,18 +112,44 @@ final class BufferRecoveryTests: XCTestCase {
         let main = try session("main.tex", "saved")
         try await edit(main, "draft")
         var store: RecoveryStore? = try RecoveryStore(base: base)
-        try store?.record(await unsaved([main], in: root))
+        try await store?.record(await unsaved([main], in: root))
         // Closing the tab with Don't Save: the buffer is no longer open.
-        try store?.record([])
+        try await store?.record([])
         store = nil
         XCTAssertEqual(RecoveryOrphans(base: base).buffers, [])
 
         let clean = try RecoveryStore(base: base)
-        try clean.record(await unsaved([main], in: root))
-        clean.close()
+        try await clean.record(await unsaved([main], in: root))
+        await clean.close()
         XCTAssertEqual(RecoveryOrphans(base: base).buffers, [])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path), [])
         _ = store
+    }
+
+    /// The 5 s timer must cost nothing for a buffer that did not change:
+    /// its copy is not written again. A copy is never written after close.
+    func testAnUnchangedBufferIsNotWrittenAgainAndCloseIsFinal() async throws {
+        let base = try temporaryDirectory("unchanged")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let main = try session("main.tex", "saved")
+        try await edit(main, "draft")
+        let store = try RecoveryStore(base: base)
+        try await store.record(await unsaved([main], in: root))
+        let copies = try FileManager.default.contentsOfDirectory(at: store.directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }
+        XCTAssertEqual(copies.count, 1)
+        try FileManager.default.removeItem(at: copies[0])
+        try await store.record(await unsaved([main], in: root))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies[0].path))
+        try await edit(main, "second draft")
+        try await store.record(await unsaved([main], in: root))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copies[0].path))
+
+        await store.close()
+        // Edited, so the record below does try to write its copy.
+        try await edit(main, "third draft")
+        try? await store.record(await unsaved([main], in: root))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base.path), [])
     }
 
     func testARestoredBufferSavesOnlyOverTheDiskTextItWasBasedOn() async throws {
@@ -159,7 +185,7 @@ extension BufferRecoveryTests {
             let main = try session("main.tex", "saved")
             try await edit(main, text)
             let store = try RecoveryStore(base: base)
-            try store.record(await unsaved([main], in: root))
+            try await store.record(await unsaved([main], in: root))
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(RecoveryOrphans(base: base).buffers.map(\.text), ["newer draft", "older draft"])
