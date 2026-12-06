@@ -10296,43 +10296,10 @@ fn build_chrome(
         window.set_content(Some(&chrome));
     }
 
-    // ── keyboard shortcuts — the macOS `AppCommands` accelerator surface:
-    // ⌘N new, ⌘O open, ⌘P quick open, ⌘⇧P pin, ⌘⇧O go to symbol, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
-    // ⌘/ comment, ⌘⇧A send-selection, ⌘B build, ⌘. cancel, ⌘⌃B custom,
-    // ⌘⇧J sync, ⌘T left sidebar, ⌘⌥P inspector, ⌘⇧Y bottom panel. (⌘ maps to
-    // Ctrl; macOS Control+Command pairs map to Ctrl+Alt here.) ⌘L go to line
-    // (Ctrl+G here), F12 definition and F2 rename label are EDITOR_SHORTCUTS.
-    app.set_accels_for_action("win.newdoc", &["<Control>n"]);
-    app.set_accels_for_action("win.open", &["<Control>o"]);
-    app.set_accels_for_action("win.quickopen", &["<Control>p"]);
-    app.set_accels_for_action("win.pintarget", &["<Control><Shift>p"]);
-    app.set_accels_for_action("win.gotosymbol", &["<Control><Shift>o"]);
-    app.set_accels_for_action("win.close", &["<Control>w"]);
-    app.set_accels_for_action("win.closeproject", &["<Control><Shift>w"]);
-    app.set_accels_for_action("win.nexttab", &["<Control>Tab", "<Control>Page_Down"]);
-    app.set_accels_for_action("win.previoustab", &["<Control><Shift>Tab", "<Control><Shift>ISO_Left_Tab", "<Control>Page_Up"]);
-    app.set_accels_for_action("win.reopentab", &["<Control><Shift>t"]);
-    app.set_accels_for_action("win.save", &["<Control>s"]);
-    app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
-    app.set_accels_for_action("win.saveall", &["<Control><Alt>s"]);
-    app.set_accels_for_action("win.comment", &["<Control>slash"]);
-    app.set_accels_for_action("win.sendsel", &["<Control><Shift>a"]);
-    app.set_accels_for_action("win.build", &["<Control>b"]);
-    app.set_accels_for_action("win.cancelbuild", &["<Control>period"]);
-    app.set_accels_for_action("win.runcustom", &["<Control><Alt>b"]);
-    app.set_accels_for_action("win.syncforward", &["<Control><Shift>j"]);
-    // F8 / Shift+F8 also work on layouts where Shift changes the apostrophe key.
-    app.set_accels_for_action("win.nextissue", &["<Control>apostrophe", "F8"]);
-    app.set_accels_for_action("win.previousissue", &["<Control><Shift>apostrophe", "<Shift>F8"]);
-    // ⌘⌥E on macOS: exact TeX render of the equation at the caret/pointer.
-    #[cfg(feature = "equation-preview")]
-    app.set_accels_for_action("win.exactequation", &["<Control><Alt>e"]);
-    app.set_accels_for_action("win.sidebar", &["<Control>t"]);
-    app.set_accels_for_action("win.inspector", &["<Control><Alt>p"]);
-    app.set_accels_for_action("win.bottompanel", &["<Control><Shift>y"]);
-    app.set_accels_for_action("win.find", &["<Control>f"]);
-    app.set_accels_for_action("win.projectfind", &["<Control><Shift>f"]);
-    app.set_accels_for_action("win.settings", &["<Control>comma"]);
+    // ── keyboard shortcuts — the macOS `AppCommands` accelerator surface,
+    // defaults in `keybindings::COMMANDS`, user overrides from Settings.
+    // ⌘L go to line (Ctrl+G here), F12 definition and F2 rename label are EDITOR_SHORTCUTS.
+    crate::keybindings::apply(app.upcast_ref(), &crate::keybindings::load(&state.borrow().store));
 
     let save_action = gio::SimpleAction::new("save", None);
     {

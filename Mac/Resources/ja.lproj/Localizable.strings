@@ -625,6 +625,13 @@
 /* SSH remote projects */
 "command.open_via_ssh" = "SSH経由で開く…";
 "settings.tab.ssh" = "SSH";
+"settings.tab.shortcuts" = "ショートカット";
+"settings.shortcuts.note" = "ショートカットをクリックして新しいキーを押します。Esc でキャンセル、Backspace または Delete で割り当てを解除します。Tab や Shift+Return などのエディタのキーは変更できません。";
+"settings.shortcuts.record" = "キーを押してください…";
+"settings.shortcuts.none" = "なし";
+"settings.shortcuts.reset" = "デフォルトに戻す";
+"settings.shortcuts.reset_all" = "すべてリセット";
+"settings.shortcuts.moved" = "%@ から移動しました（そちらは割り当てなしになりました）";
 "settings.ssh.connections" = "SSH接続";
 "settings.ssh.empty" = "デバイスがまだありません。SSH設定からホストを追加するか、手動で入力してください。";
 "settings.ssh.add" = "SSH接続を追加…";

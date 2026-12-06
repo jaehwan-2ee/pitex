@@ -624,6 +624,13 @@
 /* SSH remote projects */
 "command.open_via_ssh" = "通过 SSH 打开…";
 "settings.tab.ssh" = "SSH";
+"settings.tab.shortcuts" = "快捷键";
+"settings.shortcuts.note" = "点按一个快捷键，然后按下新的按键。Esc 取消；Backspace 或 Delete 移除快捷键。Tab、Shift+Return 等编辑器按键固定不变。";
+"settings.shortcuts.record" = "请按键…";
+"settings.shortcuts.none" = "无";
+"settings.shortcuts.reset" = "恢复默认";
+"settings.shortcuts.reset_all" = "全部重置";
+"settings.shortcuts.moved" = "已从“%@”移来，该命令现在没有快捷键";
 "settings.ssh.connections" = "SSH 连接";
 "settings.ssh.empty" = "还没有设备。可从 SSH 配置添加主机,或手动输入。";
 "settings.ssh.add" = "添加 SSH 连接…";

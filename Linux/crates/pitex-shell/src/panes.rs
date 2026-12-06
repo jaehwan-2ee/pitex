@@ -3316,6 +3316,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     synctex_group.add(&note);
     editor.add(&synctex_group);
     window.add(&editor);
+    let reload_shortcuts = shortcuts_page(&window, state, lang, parent.application());
 
     // ── Appearance ──
     let appearance = adw::PreferencesPage::new();
@@ -4213,6 +4214,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             let row = row.clone();
             let window = window.clone().upcast::<gtk4::Window>();
             let state = state.clone();
+            let reload_shortcuts = reload_shortcuts.clone();
             crate::compat::pick_settings_file(
                 Some(&window),
                 &tr(lang, "settings.general.import"),
@@ -4221,7 +4223,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                         Ok(data) => data,
                         Err(e) => return row.set_subtitle(&e.to_string()),
                     };
-                    let row = row.clone();
+                    let (row, reload_shortcuts) = (row.clone(), reload_shortcuts.clone());
                     with_state_mut(&state, move |s| {
                         // Bind first — a match scrutinee keeps its
                         // temporaries (the prefs_mut borrow) alive for
@@ -4230,6 +4232,7 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                         let msg = match result {
                             Ok(count) => {
                                 s.reload_imported_settings();
+                                reload_shortcuts(&s.store);
                                 tr1(lang, "settings.general.imported", &count.to_string())
                             }
                             Err(e) => e,
@@ -4398,6 +4401,146 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     window.add(&updates_page);
 
     window.present();
+}
+
+/// Settings → Keyboard Shortcuts: one row per `keybindings::COMMANDS` entry.
+/// The shortcut button records the next chord (Esc cancels, Backspace or
+/// Delete unbinds); every change re-registers the app accelerators at once.
+/// Returns a closure that re-reads and applies the keymap after a settings import.
+fn shortcuts_page(
+    window: &adw::PreferencesWindow,
+    state: &Rc<RefCell<AppState>>,
+    lang: &'static str,
+    app: Option<gtk4::Application>,
+) -> Rc<dyn Fn(&crate::settings::SettingsStore)> {
+    use crate::keybindings::{self, Keymap, COMMANDS};
+    let page = adw::PreferencesPage::new();
+    page.set_title(&tr(lang, "settings.tab.shortcuts"));
+    page.set_icon_name(Some("preferences-desktop-keyboard-shortcuts-symbolic"));
+    let group = adw::PreferencesGroup::new();
+    group.set_description(Some(&tr(lang, "settings.shortcuts.note")));
+    let rows: Rc<Vec<(&'static str, adw::ActionRow, gtk4::Button, gtk4::Button)>> = Rc::new(
+        COMMANDS
+            .iter()
+            .map(|(id, title, _)| {
+                let row = adw::ActionRow::new();
+                row.set_title(&tr(lang, title));
+                let record = gtk4::Button::new();
+                record.set_valign(gtk4::Align::Center);
+                let reset = gtk4::Button::from_icon_name("edit-undo-symbolic");
+                reset.set_valign(gtk4::Align::Center);
+                reset.add_css_class("flat");
+                compat::initial_tooltip(&reset, &tr(lang, "settings.shortcuts.reset"));
+                row.add_suffix(&record);
+                row.add_suffix(&reset);
+                group.add(&row);
+                (*id, row, record, reset)
+            })
+            .collect(),
+    );
+    let keymap = Rc::new(RefCell::new(keybindings::load(&state.borrow().store)));
+    let recording: Rc<std::cell::Cell<Option<&'static str>>> = Rc::default();
+    // `note` is (row id, text) for the row whose new shortcut came from others.
+    let refresh: Rc<dyn Fn(Option<(&'static str, String)>)> = {
+        let (rows, keymap, recording) = (rows.clone(), keymap.clone(), recording.clone());
+        Rc::new(move |note| {
+            let keymap = keymap.borrow();
+            for (id, row, record, reset) in rows.iter() {
+                let accels = keymap.accels(id);
+                record.set_label(&if recording.get() == Some(*id) {
+                    tr(lang, "settings.shortcuts.record")
+                } else if accels.is_empty() {
+                    tr(lang, "settings.shortcuts.none")
+                } else {
+                    keybindings::label(&accels)
+                });
+                // Hidden by opacity so the shortcut buttons stay in one column.
+                let overridden = keymap.is_overridden(id);
+                reset.set_opacity(if overridden { 1.0 } else { 0.0 });
+                reset.set_sensitive(overridden);
+                row.set_subtitle(note.as_ref().filter(|(at, _)| at == id).map_or("", |(_, text)| text.as_str()));
+            }
+        })
+    };
+    type Change = Box<dyn FnOnce(&mut Keymap) -> Vec<&'static str>>;
+    let edit: Rc<dyn Fn(&'static str, Change)> = {
+        let (state, app, keymap, refresh) = (state.clone(), app.clone(), keymap.clone(), refresh.clone());
+        Rc::new(move |id, change| {
+            let lost = change(&mut keymap.borrow_mut());
+            let overrides = keymap.borrow().overrides().clone();
+            with_state_mut(&state, move |s| s.store.set_keybinding_overrides(&overrides));
+            if let Some(app) = &app {
+                keybindings::apply(app, &keymap.borrow());
+            }
+            let titles: Vec<String> = lost
+                .iter()
+                .filter_map(|lost| COMMANDS.iter().find(|(id, _, _)| id == lost))
+                .map(|(_, title, _)| tr(lang, title))
+                .collect();
+            refresh((!titles.is_empty()).then(|| (id, tr1(lang, "settings.shortcuts.moved", &titles.join(", ")))));
+        })
+    };
+    for (id, _, record, reset) in rows.iter() {
+        let id = *id;
+        let (recording, refresh) = (recording.clone(), refresh.clone());
+        record.connect_clicked(move |_| {
+            recording.set(if recording.get() == Some(id) { None } else { Some(id) });
+            refresh(None);
+        });
+        let edit = edit.clone();
+        reset.connect_clicked(move |_| edit(id, Box::new(move |keys| keys.reset(id))));
+    }
+    // Capture phase: the chord reaches the recorder before any widget or
+    // accelerator in this window.
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let (recording, refresh, edit) = (recording.clone(), refresh.clone(), edit.clone());
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            use gtk4::gdk::Key;
+            let Some(id) = recording.get() else {
+                return gtk4::glib::Propagation::Proceed;
+            };
+            let mods = mods & gtk4::accelerator_get_default_mod_mask();
+            if mods.is_empty() && key == Key::Escape {
+                recording.set(None);
+                refresh(None);
+            } else if mods.is_empty() && matches!(key, Key::BackSpace | Key::Delete | Key::KP_Delete) {
+                recording.set(None);
+                edit(id, Box::new(move |keys| {
+                    keys.unbind(id);
+                    Vec::new()
+                }));
+            } else if let Some(accel) = keybindings::canonical(&gtk4::accelerator_name(key, mods)) {
+                recording.set(None);
+                edit(id, Box::new(move |keys| keys.assign(id, &accel)));
+            }
+            // A lone modifier or an unmodified key keeps listening.
+            gtk4::glib::Propagation::Stop
+        });
+    }
+    window.add_controller(keys);
+    page.add(&group);
+    let reset_group = adw::PreferencesGroup::new();
+    let reset_all = gtk4::Button::with_label(&tr(lang, "settings.shortcuts.reset_all"));
+    reset_all.set_halign(gtk4::Align::End);
+    reset_all.connect_clicked(move |_| {
+        edit("", Box::new(|keys| {
+            keys.reset_all();
+            Vec::new()
+        }))
+    });
+    reset_group.add(&reset_all);
+    page.add(&reset_group);
+    window.add(&page);
+    refresh(None);
+    Rc::new(move |store| {
+        *keymap.borrow_mut() = keybindings::load(store);
+        if let Some(app) = &app {
+            keybindings::apply(app, &keymap.borrow());
+        }
+        refresh(None);
+    })
 }
 
 fn tr1(lang: &str, key: &str, arg: &str) -> String {

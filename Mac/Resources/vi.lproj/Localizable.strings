@@ -624,6 +624,13 @@
 /* SSH remote projects */
 "command.open_via_ssh" = "Mở qua SSH…";
 "settings.tab.ssh" = "SSH";
+"settings.tab.shortcuts" = "Phím tắt";
+"settings.shortcuts.note" = "Nhấp vào một phím tắt rồi nhấn tổ hợp phím mới. Esc để hủy; Backspace hoặc Delete để xóa phím tắt. Các phím của trình soạn thảo như Tab và Shift+Return là cố định.";
+"settings.shortcuts.record" = "Nhấn phím…";
+"settings.shortcuts.none" = "Không có";
+"settings.shortcuts.reset" = "Đặt lại mặc định";
+"settings.shortcuts.reset_all" = "Đặt lại tất cả";
+"settings.shortcuts.moved" = "Đã lấy từ %@, lệnh đó giờ không có phím tắt";
 "settings.ssh.connections" = "Kết nối SSH";
 "settings.ssh.empty" = "Chưa có thiết bị. Thêm máy chủ từ cấu hình SSH hoặc nhập thủ công.";
 "settings.ssh.add" = "Thêm kết nối SSH…";

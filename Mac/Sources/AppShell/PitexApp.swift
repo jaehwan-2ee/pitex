@@ -14,6 +14,7 @@ import MacPlatform
 import ProjectCore
 import ProjectFeature
 import QuickLookThumbnailing
+import SettingsFeature
 import SyncTeXCore
 import SwiftUI
 import TexDomain
@@ -4773,10 +4774,12 @@ struct AppCommands: Commands {
 /// a stale focus snapshot must never aim ⌘W at the wrong project.
 private struct WorkspaceCommandContent: Commands {
     @ObservedObject var target: WorkspaceModel
+    @ObservedObject var settings = SettingsStore.shared
     private var workspace: WorkspaceModel {
         let key = NSApp.keyWindow
         return WorkspaceWindows.workspace(for: key?.sheetParent ?? key) ?? target
     }
+    private func shortcut(_ id: String) -> KeyShortcut? { settings.keymap.shortcut(for: id) }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -4784,12 +4787,12 @@ private struct WorkspaceCommandContent: Commands {
             // submenu takes no shortcut so the key equivalent registers
             // once. `workspace` resolves the key window's model when the
             // item fires, not when this body is built.
-            NewDocumentMenu(latexShortcut: KeyboardShortcut("n"),
+            NewDocumentMenu(latexShortcut: shortcut("newdoc")?.swiftUI,
                             creationEnabled: workspace.hasProject) { format in
                 Task { await workspace.createDocument(format) }
             }
             Button("command.open") { workspace.presentOpenPanel() }
-                .keyboardShortcut("o")
+                .keyboardShortcut(shortcut("open"))
                 .accessibilityIdentifier("pitex.command.open")
             if !workspace.recentDocuments.isEmpty {
                 Menu("command.open_recent") {
@@ -4803,56 +4806,56 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.open_via_ssh") { workspace.presentOpenViaSSH() }
                 .accessibilityIdentifier("pitex.command.openViaSSH")
             Button("command.quick_open") { workspace.navigationPrompt = .quickOpen }
-                .keyboardShortcut("p")
+                .keyboardShortcut(shortcut("quickopen"))
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.pin_build_target") { workspace.togglePinnedBuildTarget() }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("pintarget"))
                 .disabled(workspace.activeDocumentURL == nil)
             Divider()
             // Closes the active tab, else the project; an empty window
             // closes itself. While the detached preview is key it reattaches only.
             Button("command.close") { workspace.performCloseCommand() }
-                .keyboardShortcut("w")
+                .keyboardShortcut(shortcut("close"))
                 .disabled(workspace.window == nil && workspace.detachedPreviewWindow == nil)
             Button("command.close_project") { workspace.performCloseProjectCommand() }
-                .keyboardShortcut("w", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("closeproject"))
                 .disabled(!workspace.hasProject)
             Button("command.clear_session") { Task { await workspace.close() } }
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.next_tab") { workspace.activateAdjacentDocument(offset: 1) }
-                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("nexttab"))
                 .disabled(workspace.openDocuments.count < 2)
             Button("command.previous_tab") { workspace.activateAdjacentDocument(offset: -1) }
-                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("previoustab"))
                 .disabled(workspace.openDocuments.count < 2)
             Button("command.reopen_closed_tab") { workspace.reopenClosedDocument() }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("reopentab"))
                 .disabled(!workspace.canReopenClosedDocument)
         }
         CommandGroup(replacing: .saveItem) {
             Button("editor.save") { Task { await workspace.save() } }
-                .keyboardShortcut("s")
+                .keyboardShortcut(shortcut("save"))
                 .disabled(!workspace.canSave)
             Button("command.save_as") { Task { await workspace.saveAs() } }
-                .keyboardShortcut("s", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("saveas"))
                 .disabled(workspace.documentSaveState == nil)
             Button("command.save_all") { Task { await workspace.saveAll() } }
-                .keyboardShortcut("s", modifiers: [.command, .option])
+                .keyboardShortcut(shortcut("saveall"))
                 .disabled(!workspace.hasProject)
         }
         CommandGroup(after: .textEditing) {
             Divider()
             Button("command.toggle_comment") { workspace.toggleLineComment() }
-                .keyboardShortcut("/", modifiers: [.command])
+                .keyboardShortcut(shortcut("comment"))
                 .disabled(workspace.documentSaveState == nil)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
                 .keyboardShortcut("l")
                 .disabled(workspace.environment == nil)
             Button("command.go_to_symbol") { workspace.navigationPrompt = .goToSymbol }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("gotosymbol"))
                 .disabled(!workspace.hasProject)
             Button("command.go_to_definition") {
                 workspace.routeEditorKey(NSF12FunctionKey) { Task { await workspace.goToDefinition() } }
@@ -4869,57 +4872,57 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.send_selection_ai") { workspace.sendSelectionToAssistant() }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("sendsel"))
                 .disabled(workspace.environment == nil || workspace.agent == nil)
         }
         CommandMenu("command.build_menu") {
             Button("command.build") { Task { await workspace.startBuild() } }
-                .keyboardShortcut("b")
+                .keyboardShortcut(shortcut("build"))
                 .disabled(!workspace.canBuild || workspace.isBuilding)
             Button("command.cancel_build") { Task { await workspace.cancelBuild() } }
-                .keyboardShortcut(".", modifiers: [.command])
+                .keyboardShortcut(shortcut("cancelbuild"))
                 .disabled(!workspace.isBuilding)
             Button("command.clean") { workspace.cleanBuildArtifacts() }
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.run_custom") { Task { await workspace.runCustomCommand() } }
-                .keyboardShortcut("b", modifiers: [.command, .control])
+                .keyboardShortcut(shortcut("runcustom"))
                 .disabled(!workspace.hasProject)
             Divider()
             Button("command.sync_forward") { Task { await workspace.syncForward() } }
-                .keyboardShortcut("j", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("syncforward"))
                 .disabled(workspace.syncTeXBinding == nil)
             Divider()
             Button("command.next_issue") { Task { await workspace.goToIssue(forward: true) } }
-                .keyboardShortcut("'", modifiers: .command)
+                .keyboardShortcut(shortcut("nextissue"))
                 .disabled(!workspace.allIssues.contains(where: \.isClickable))
             Button("command.previous_issue") { Task { await workspace.goToIssue(forward: false) } }
-                .keyboardShortcut("'", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("previousissue"))
                 .disabled(!workspace.allIssues.contains(where: \.isClickable))
             Divider()
             // Compiles only the equation at the caret/pointer, with the
             // project's engine — the fast preview never runs TeX.
             Button("command.exact_equation_preview") { workspace.equationPreview?.requestExact() }
-                .keyboardShortcut("e", modifiers: [.command, .option])
+                .keyboardShortcut(shortcut("exactequation"))
                 .disabled(workspace.equationPreview == nil)
         }
         CommandMenu("command.view") {
             Button("command.toggle_inspector") { workspace.toggleInspectorPane() }
-                .keyboardShortcut("p", modifiers: [.command, .option])
+                .keyboardShortcut(shortcut("inspector"))
                 .disabled(!workspace.hasProject || workspace.gitDiff != nil)
             Button("command.toggle_bottom") { workspace.bottomPanelVisible.toggle() }
-                .keyboardShortcut("y", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("bottompanel"))
                 .disabled(!workspace.hasProject)
             Button("command.toggle_sidebar") { workspace.sidebarVisible.toggle() }
-                .keyboardShortcut("t", modifiers: [.command])
+                .keyboardShortcut(shortcut("sidebar"))
                 .disabled(!workspace.hasProject)
             Button("command.find_in_project") { workspace.showProjectSearch() }
-                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcut("projectfind"))
                 .disabled(!workspace.hasProject)
         }
         CommandGroup(replacing: .appSettings) {
             Button("command.settings") { WorkspaceWindows.presentSettings(from: workspace) }
-                .keyboardShortcut(",")
+                .keyboardShortcut(shortcut("settings"))
         }
     }
 }
