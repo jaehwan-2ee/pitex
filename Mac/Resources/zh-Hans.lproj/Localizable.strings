@@ -103,6 +103,11 @@
 "command.project" = "项目";
 "command.open" = "打开…";
 "command.close" = "关闭";
+"command.close_project" = "关闭项目";
+"command.next_tab" = "下一个标签页";
+"command.previous_tab" = "上一个标签页";
+"command.reopen_closed_tab" = "重新打开关闭的标签页";
+"editor.unsaved" = "未保存的更改";
 "close.save" = "保存";
 "close.dont_save" = "不保存";
 "close.cancel" = "取消";

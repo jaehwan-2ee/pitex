@@ -103,6 +103,11 @@
 "command.project" = "Проект";
 "command.open" = "Открыть…";
 "command.close" = "Закрыть";
+"command.close_project" = "Закрыть проект";
+"command.next_tab" = "Следующая вкладка";
+"command.previous_tab" = "Предыдущая вкладка";
+"command.reopen_closed_tab" = "Открыть закрытую вкладку";
+"editor.unsaved" = "Несохранённые изменения";
 "close.save" = "Сохранить";
 "close.dont_save" = "Не сохранять";
 "close.cancel" = "Отмена";

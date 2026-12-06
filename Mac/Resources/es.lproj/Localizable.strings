@@ -103,6 +103,11 @@
 "command.project" = "Proyecto";
 "command.open" = "Abrir…";
 "command.close" = "Cerrar";
+"command.close_project" = "Cerrar proyecto";
+"command.next_tab" = "Pestaña siguiente";
+"command.previous_tab" = "Pestaña anterior";
+"command.reopen_closed_tab" = "Reabrir pestaña cerrada";
+"editor.unsaved" = "Cambios sin guardar";
 "close.save" = "Guardar";
 "close.dont_save" = "No guardar";
 "close.cancel" = "Cancelar";

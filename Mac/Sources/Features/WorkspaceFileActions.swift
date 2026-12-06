@@ -1099,7 +1099,8 @@ extension WorkspaceModel {
                     skippedConflicted.append(currentRel)
                     continue
                 }
-                if (try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision)) != nil {
+                if let updated = try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision) {
+                    noteSaveState(updated)
                     modifiedPaths.insert(currentRel)
                 }
             } else {

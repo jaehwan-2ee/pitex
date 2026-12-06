@@ -345,6 +345,14 @@ struct WorkspaceView: View {
                                 .help(url.path)
                         }
                         .buttonStyle(.plain)
+                        if workspace.isUnsaved(url) {
+                            Circle()
+                                .fill(Color.secondary)
+                                .frame(width: 7, height: 7)
+                                .help(Text("editor.unsaved"))
+                                .accessibilityLabel(Text("editor.unsaved"))
+                                .accessibilityIdentifier("pitex.editor.tabUnsaved")
+                        }
                         Button {
                             Task { await workspace.closeDocument(url) }
                         } label: {

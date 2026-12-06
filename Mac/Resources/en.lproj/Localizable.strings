@@ -84,6 +84,11 @@
 "command.project" = "Project";
 "command.open" = "Open…";
 "command.close" = "Close";
+"command.close_project" = "Close Project";
+"command.next_tab" = "Next Tab";
+"command.previous_tab" = "Previous Tab";
+"command.reopen_closed_tab" = "Reopen Closed Tab";
+"editor.unsaved" = "Unsaved changes";
 "close.save" = "Save";
 "close.dont_save" = "Don't Save";
 "close.cancel" = "Cancel";

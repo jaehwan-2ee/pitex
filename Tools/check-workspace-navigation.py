@@ -590,6 +590,31 @@ import SyncTeXCore
                 "untitled.bib must survive the second creation")
         print("PASS new document formats: tex/bib/md create+activate, template kept, empty drafts, per-extension naming")
 
+        // ── Tabs: ⌘W closes only the active tab and keeps the project;
+        // ⇧⌘T reopens it; ⇧⌘] / ⇧⌘[ cycle; an edit shows the unsaved dot
+        // until the save.
+        window.makeKeyAndOrderFront(nil)
+        try await settle()
+        require(!workspace.isUnsaved(bib2URL), "A fresh tab must not show the unsaved dot")
+        workspace.environment!.editor.textView.insertText("@misc{k}", replacementRange: NSRange(location: 0, length: 0))
+        try await waitFor(workspace.isUnsaved(bib2URL), "An edit must mark its tab unsaved")
+        await workspace.save()
+        try await waitFor(!workspace.isUnsaved(bib2URL), "Saving must clear the unsaved dot")
+        let tabCount = workspace.openDocuments.count
+        workspace.performCloseCommand()
+        try await waitFor(workspace.openDocuments.count == tabCount - 1, "Cmd-W must close the active tab")
+        require(workspace.hasProject, "Cmd-W must keep the project open")
+        require(!workspace.openDocuments.contains { canon($0) == canon(bib2URL) }, "Cmd-W must close untitled-2.bib")
+        workspace.reopenClosedDocument()
+        try await waitFor(workspace.activeDocumentURL.map { canon($0) == canon(bib2URL) } == true,
+                          "Reopen Closed Tab must bring untitled-2.bib back")
+        let cycleStart = workspace.activeDocumentURL!
+        workspace.activateAdjacentDocument(offset: 1)
+        try await waitFor(workspace.activeDocumentURL != cycleStart, "Next Tab must switch tabs")
+        workspace.activateAdjacentDocument(offset: -1)
+        try await waitFor(workspace.activeDocumentURL == cycleStart, "Previous Tab must return to the first tab")
+        print("PASS tabs: Cmd-W closes the tab not the project, reopen, cycle, unsaved dot")
+
         // Closing the owning workspace closes and releases the window.
         workspace.detachPreview()
         try await settle()

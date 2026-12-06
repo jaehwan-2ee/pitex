@@ -84,6 +84,11 @@
 "command.project" = "Dự án";
 "command.open" = "Mở…";
 "command.close" = "Đóng";
+"command.close_project" = "Đóng dự án";
+"command.next_tab" = "Thẻ tiếp theo";
+"command.previous_tab" = "Thẻ trước";
+"command.reopen_closed_tab" = "Mở lại thẻ đã đóng";
+"editor.unsaved" = "Thay đổi chưa lưu";
 "close.save" = "Lưu";
 "close.dont_save" = "Không lưu";
 "close.cancel" = "Hủy";

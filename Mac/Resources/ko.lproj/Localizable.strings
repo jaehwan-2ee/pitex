@@ -84,6 +84,11 @@
 "command.project" = "프로젝트";
 "command.open" = "열기…";
 "command.close" = "닫기";
+"command.close_project" = "프로젝트 닫기";
+"command.next_tab" = "다음 탭";
+"command.previous_tab" = "이전 탭";
+"command.reopen_closed_tab" = "닫은 탭 다시 열기";
+"editor.unsaved" = "저장하지 않은 변경 사항";
 "close.save" = "저장";
 "close.dont_save" = "저장 안 함";
 "close.cancel" = "취소";
