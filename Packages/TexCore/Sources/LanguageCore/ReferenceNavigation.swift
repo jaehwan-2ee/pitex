@@ -260,15 +260,32 @@ extension ProjectLanguageIndex {
     /// nothing) takes the next non-empty line too. Whitespace collapsed,
     /// cut at 80 characters.
     public func labelContext(key: String) -> (location: SourceLocation, context: String)? {
-        // `references` order, walked lazily: the shells call this once per label.
+        // `references` order, walked lazily.
         let ordered = snapshots.keys.sorted().lazy.flatMap { id in self.snapshots[id]!.references.lazy.map { (sourceID: id, record: $0) } }
         guard let label = ordered.first(where: { $0.record.kind == .label && $0.record.key == key }),
               let source = snapshots[label.sourceID]?.source else { return nil }
-        let bytes = Array(source.utf8)
+        return (SourceLocation(sourceID: label.sourceID, range: label.record.range), Self.labelLine(Array(source.utf8), label.record.range))
+    }
+
+    /// Every label key's `labelContext`, in one pass over the index.
+    public func labelContexts() -> [String: (location: SourceLocation, context: String)] {
+        var contexts: [String: (location: SourceLocation, context: String)] = [:]
+        for id in snapshots.keys.sorted() {
+            let snapshot = snapshots[id]!
+            var bytes: [UInt8] = []
+            for record in snapshot.references where record.kind == .label && contexts[record.key] == nil {
+                if bytes.isEmpty { bytes = Array(snapshot.source.utf8) }
+                contexts[record.key] = (SourceLocation(sourceID: id, range: record.range), Self.labelLine(bytes, record.range))
+            }
+        }
+        return contexts
+    }
+
+    /// The line of the `\label{…}` at `range` without it; see `labelContext`.
+    private static func labelLine(_ bytes: [UInt8], _ range: SourceRange) -> String {
         func text(_ range: Range<Int>) -> String {
             String(decoding: bytes[range], as: UTF8.self).trimmingWhitespace()
         }
-        let range = label.record.range
         var lineStart = range.utf8Offset
         while lineStart > 0, bytes[lineStart - 1] != 10, bytes[lineStart - 1] != 13 { lineStart -= 1 }
         var cursor = range.endUTF8Offset
@@ -288,8 +305,7 @@ extension ProjectLanguageIndex {
             }
         }
         context = context.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        if context.count > 80 { context = String(context.prefix(80)) + "…" }
-        return (SourceLocation(sourceID: label.sourceID, range: range), context)
+        return context.count > 80 ? String(context.prefix(80)) + "…" : context
     }
 
     /// The UTF-8 spans of every `\label{key}` key and reference to it in one

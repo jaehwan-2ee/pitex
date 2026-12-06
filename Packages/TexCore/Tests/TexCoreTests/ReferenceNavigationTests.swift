@@ -274,6 +274,46 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertEqual(index.labelContext(key: "eq:e")?.location, SourceLocation(sourceID: "ctx.tex", range: range(labelOffset, 12)))
     }
 
+    func testLabelContextsAreEachKeysLabelContextInOnePass() throws {
+        let index = try ProjectLanguageIndex(snapshots: [
+            LanguageFileSnapshot(sourceID: "b.tex", revision: 0, source: "\\section{B}\\label{dup}\n\\label{solo}\nNext\n"),
+            LanguageFileSnapshot(
+                sourceID: "a.tex", revision: 0,
+                source: "\\ref{dup}\n\\begin{equation}\\label{dup}\n  x\n\\end{equation}\n\\label{dup}\n"),
+        ])
+        let contexts = index.labelContexts()
+        XCTAssertEqual(contexts.keys.sorted(), ["dup", "solo"])
+        for key in ["dup", "solo"] {
+            XCTAssertEqual(contexts[key]?.location, index.labelContext(key: key)?.location, key)
+            XCTAssertEqual(contexts[key]?.context, index.labelContext(key: key)?.context, key)
+        }
+        XCTAssertEqual(contexts["dup"]?.context, "\\begin{equation} x")
+    }
+
+    /// What a typing pause costs a 3,000-label, 60,000-reference project:
+    /// `PITEX_TIMING=1 swift test -c release -Xswiftc -enable-testing --filter testLabelContextsTiming`
+    func testLabelContextsTiming() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["PITEX_TIMING"] != nil, "timing; run in release")
+        let files = try (0..<30).map { file in
+            var source = ""
+            for label in 0..<100 {
+                source += "\\section{Part \(file).\(label)}\\label{sec:\(file)-\(label)}\n"
+                for reference in 0..<20 { source += "See \\ref{sec:\((file * 7 + reference) % 30)-\((label + reference) % 100)}.\n" }
+            }
+            return try LanguageFileSnapshot(sourceID: String(format: "chapter%02d.tex", file), revision: 0, source: source, includeTokens: false)
+        }
+        let index = try ProjectLanguageIndex(snapshots: files)
+        let keys = Set(index.references.filter { $0.record.kind == .label }.map(\.record.key))
+        XCTAssertEqual([keys.count, index.references.count], [3_000, 63_000])
+        let clock = ContinuousClock()
+        var each: [String: String] = [:]
+        let perKey = clock.measure { for key in keys { each[key] = index.labelContext(key: key)?.context } }
+        print("labelContext per key: \(perKey)")
+        var once: [String: (location: SourceLocation, context: String)] = [:]
+        print("labelContexts: \(clock.measure { once = index.labelContexts() })")
+        XCTAssertEqual([each.count, once.count], [3_000, 3_000])
+    }
+
     // MARK: - Rename
 
     func testRenameLabelRewritesDefinitionsAndReferencesOnly() {

@@ -290,6 +290,54 @@ fn label_context_is_the_defining_line_without_the_label() {
     assert_eq!(index.label_context("eq:e").map(|(l, _)| l), Some(location("ctx.tex", range(label_offset, 12))));
 }
 
+#[test]
+fn label_contexts_are_each_keys_label_context_in_one_pass() {
+    let index = ProjectLanguageIndex::new(vec![
+        snapshot("b.tex", "\\section{B}\\label{dup}\n\\label{solo}\nNext\n", TeXDialect::Latex),
+        snapshot("a.tex", "\\ref{dup}\n\\begin{equation}\\label{dup}\n  x\n\\end{equation}\n\\label{dup}\n", TeXDialect::Latex),
+    ])
+    .unwrap();
+    let contexts = index.label_contexts();
+    assert_eq!(contexts.keys().collect::<Vec<_>>(), ["dup", "solo"]);
+    for key in ["dup", "solo"] {
+        assert_eq!(contexts.get(key), index.label_context(key).as_ref(), "{key}");
+    }
+    assert_eq!(contexts["dup"].1, "\\begin{equation} x");
+}
+
+/// What a typing pause costs a 3,000-label, 60,000-reference project:
+/// `cargo test --release -p language-core --test navigation label_contexts_timing -- --ignored --nocapture`
+#[test]
+#[ignore = "timing; run in release"]
+fn label_contexts_timing() {
+    let files: Vec<_> = (0..30)
+        .map(|file| {
+            let mut source = String::new();
+            for label in 0..100 {
+                source += &format!("\\section{{Part {file}.{label}}}\\label{{sec:{file}-{label}}}\n");
+                for reference in 0..20 {
+                    source += &format!("See \\ref{{sec:{}-{}}}.\n", (file * 7 + reference) % 30, (label + reference) % 100);
+                }
+            }
+            snapshot(&format!("chapter{file:02}.tex"), &source, TeXDialect::Latex)
+        })
+        .collect();
+    let index = ProjectLanguageIndex::new(files).unwrap();
+    let keys: Vec<String> = index
+        .snapshots
+        .values()
+        .flat_map(|s| s.references.iter().filter(|r| r.kind == ReferenceKind::Label).map(|r| r.key.clone()))
+        .collect();
+    assert_eq!((keys.len(), index.snapshots.values().map(|s| s.references.len()).sum::<usize>()), (3_000, 63_000));
+    let started = std::time::Instant::now();
+    let each: Vec<_> = keys.iter().filter_map(|key| index.label_context(key)).collect();
+    println!("label_context per key: {:?}", started.elapsed());
+    let started = std::time::Instant::now();
+    let once = index.label_contexts();
+    println!("label_contexts: {:?}", started.elapsed());
+    assert_eq!((each.len(), once.len()), (3_000, 3_000));
+}
+
 // ---------------------------------------------------------------------------
 // Rename
 

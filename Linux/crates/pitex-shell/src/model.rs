@@ -3468,11 +3468,10 @@ impl WorkspaceModel {
                 LanguageDiagnostic::MalformedGroup { .. } => {}
             }
         }
-        let label_details = self
-            .label_items
-            .iter()
-            .filter_map(|label| Some((label.name.clone(), index.label_context(&label.name)?.1)))
-            .filter(|(_, context)| !context.is_empty())
+        let label_details = index
+            .label_contexts()
+            .into_iter()
+            .filter_map(|(key, (_, context))| (!context.is_empty()).then_some((key, context)))
             .collect();
         self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root), label_details });
     }

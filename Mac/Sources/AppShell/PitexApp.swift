@@ -2841,11 +2841,7 @@ final class WorkspaceModel: ObservableObject {
                 id: "\(item.sourceID)#\(item.record.range.utf8Offset)", name: item.record.key,
                 line: position(item.sourceID, item.record.range.utf8Offset).line, file: url(item.sourceID))
         }
-        // shortcut: labelContext rescans the project's references for each label; build the map in one pass if refreshes of huge projects get slow.
-        var labelDetails: [String: String] = [:]
-        for name in Set(labels.map(\.name)) {
-            if let context = index.labelContext(key: name)?.context, !context.isEmpty { labelDetails[name] = context }
-        }
+        let labelDetails = index.labelContexts().compactMapValues { $0.context.isEmpty ? nil : $0.context }
         var issues: [BuildIssueRecord] = []
         func add(_ key: String, _ argument: String, sourceID: String, utf8Offset: Int?) {
             let place = utf8Offset.map { position(sourceID, $0) }

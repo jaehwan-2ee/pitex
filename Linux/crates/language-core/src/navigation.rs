@@ -6,6 +6,7 @@ use crate::{
     language_parser, CompletionContextDetector, ProjectLanguageIndex, ReferenceKind, SourceLocation,
     SourceRange, TeXDialect,
 };
+use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,21 +220,22 @@ impl ProjectLanguageIndex {
     /// collapse and anything past 80 characters becomes "…".
     pub fn label_context(&self, key: &str) -> Option<(SourceLocation, String)> {
         let location = self.first_record(ReferenceKind::Label, key)?;
-        let source = &self.snapshots.get(&location.source_id)?.source;
-        let start = location.range.utf8_offset as usize;
-        let end = start + location.range.utf8_length as usize;
-        let line_start = source[..start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
-        let line_end = source[end..].find(['\n', '\r']).map_or(source.len(), |i| end + i);
-        let mut context = format!("{}{}", &source[line_start..start], &source[end..line_end]).trim().to_string();
-        if context.is_empty() || is_bare_begin(&context) {
-            if let Some(next) = source[line_end..].split(['\n', '\r']).map(str::trim).find(|l| !l.is_empty()) {
-                context = format!("{context} {next}");
+        let context = label_line(&self.snapshots.get(&location.source_id)?.source, location.range);
+        Some((location, context))
+    }
+
+    /// Every label key's `label_context`, in one pass over the index.
+    pub fn label_contexts(&self) -> BTreeMap<String, (SourceLocation, String)> {
+        let mut contexts = BTreeMap::new();
+        for (id, snapshot) in &self.snapshots {
+            for record in snapshot.references.iter().filter(|r| r.kind == ReferenceKind::Label) {
+                if !contexts.contains_key(&record.key) {
+                    let location = SourceLocation { source_id: id.clone(), range: record.range };
+                    contexts.insert(record.key.clone(), (location, label_line(&snapshot.source, record.range)));
+                }
             }
         }
-        let context = context.split_whitespace().collect::<Vec<_>>().join(" ");
-        let graphemes: Vec<&str> = context.graphemes(true).collect();
-        let context = if graphemes.len() > 80 { format!("{}…", graphemes[..80].concat()) } else { context };
-        Some((location, context))
+        contexts
     }
 
     /// `source` with every `\label`/`\ref`-family key `old` renamed to
@@ -280,6 +282,23 @@ impl ProjectLanguageIndex {
             Some(SourceLocation { source_id: id.clone(), range: record.range })
         })
     }
+}
+
+/// The line of the `\label{…}` at `range` without it; see `label_context`.
+fn label_line(source: &str, range: SourceRange) -> String {
+    let start = range.utf8_offset as usize;
+    let end = start + range.utf8_length as usize;
+    let line_start = source[..start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let line_end = source[end..].find(['\n', '\r']).map_or(source.len(), |i| end + i);
+    let mut context = format!("{}{}", &source[line_start..start], &source[end..line_end]).trim().to_string();
+    if context.is_empty() || is_bare_begin(&context) {
+        if let Some(next) = source[line_end..].split(['\n', '\r']).map(str::trim).find(|l| !l.is_empty()) {
+            context = format!("{context} {next}");
+        }
+    }
+    let context = context.split_whitespace().collect::<Vec<_>>().join(" ");
+    let graphemes: Vec<&str> = context.graphemes(true).collect();
+    if graphemes.len() > 80 { format!("{}…", graphemes[..80].concat()) } else { context }
 }
 
 /// At most `WINDOW` bytes on each side of `offset`, never across a blank
