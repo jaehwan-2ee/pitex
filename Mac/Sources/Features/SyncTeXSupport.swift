@@ -126,18 +126,18 @@ actor SyncTeXRunner {
         if let displayedPDF, Self.hexDigest(displayedPDF) != outputHash { throw SyncTeXQueryError.staleResult }
         let fingerprint = try syncTeXFingerprint(pdfURL: pdf)
         // Parse once per build. A failed parse, or a .synctex rewritten
-        // during it, keeps no index: queries then run the CLI.
-        parsed = nil
-        if let index = SyncTeXIndex(outputURL: pdf), (try? syncTeXFingerprint(pdfURL: pdf)) == fingerprint {
-            parsed = (pdf, fingerprint, index)
-        } else {
-            _ = try await resolvedTool()
+        // during it, keeps no index: queries then run the CLI. Held in a
+        // local: another refresh may replace `parsed` while this one awaits.
+        let index = SyncTeXIndex(outputURL: pdf).flatMap {
+            (try? syncTeXFingerprint(pdfURL: pdf)) == fingerprint ? $0 : nil
         }
+        parsed = index.map { (pdf, fingerprint, $0) }
+        if index == nil { _ = try await resolvedTool() }
         // Input tag 1 records the original main source. Its absolute path
         // on the build device minus the known project-relative main
         // reveals the remote project root; a relative recording means the
         // build ran here and inputs are already local anchors.
-        let inputs = try SyncTeXTextParser.parse(parsed?.index.inputLines ?? Self.inputLines(of: pdf)).inputs
+        let inputs = try SyncTeXTextParser.parse(index?.inputLines ?? Self.inputLines(of: pdf)).inputs
         let recordedRoot = (inputs.first { $0.tag == 1 }?.path.value).flatMap {
             SyncTeXSourceMapper.recordedProjectRoot(originalMain: $0, mainRelative: mainRelativePath)
         }
@@ -291,6 +291,26 @@ actor SyncTeXRunner {
         return String(decoding: result.standardOutput, as: UTF8.self)
     }
 
+    /// The `Input:` lines of the .synctex(.gz) next to `pdf`, read from disk —
+    /// only when the in-process parse failed and left no index to ask.
+    private static func inputLines(of pdf: URL) throws -> String {
+        let metadata = metadataURL(pdf)
+        guard metadata.pathExtension == "gz" else { return inputLines(try Data(contentsOf: metadata)) }
+        do {
+            return inputLines(try SyncTeXGzip.decompress(at: metadata))
+        } catch {
+            throw SyncTeXSupportError.missingMetadata
+        }
+    }
+
+    /// The file synctex itself reads: the plain .synctex when present, else
+    /// the .gz (upstream's open order), so the fingerprint, the parsed index
+    /// and the CLI all describe the same file.
+    private static func metadataURL(_ pdf: URL) -> URL {
+        let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
+        return FileManager.default.fileExists(atPath: plain.path) ? plain : plain.appendingPathExtension("gz")
+    }
+
     /// The `Input:` lines of a decompressed .synctex file, joined by \n —
     /// a byte scan so refreshBinding never decodes or splits the whole
     /// metadata blob (tens of MB for a thesis) just to filter it.
@@ -298,19 +318,6 @@ actor SyncTeXRunner {
     /// lines starting with "Input:" (the prefix is ASCII, and \n can never
     /// sit inside a multi-byte UTF-8 sequence, so per-line decoding is
     /// identical to decoding the whole file first).
-    /// The `Input:` lines of the .synctex(.gz) next to `pdf`, read from disk —
-    /// only when the in-process parse failed and left no index to ask.
-    private static func inputLines(of pdf: URL) throws -> String {
-        let plain = pdf.deletingPathExtension().appendingPathExtension("synctex")
-        let gz = plain.appendingPathExtension("gz")
-        guard FileManager.default.fileExists(atPath: gz.path) else { return inputLines(try Data(contentsOf: plain)) }
-        do {
-            return inputLines(try SyncTeXGzip.decompress(at: gz))
-        } catch {
-            throw SyncTeXSupportError.missingMetadata
-        }
-    }
-
     static func inputLines(_ metadata: Data) -> String {
         var lines: [String] = []
         var start = metadata.startIndex
@@ -436,10 +443,7 @@ actor SyncTeXRunner {
     }
 
     private func syncTeXFingerprint(pdfURL: URL) throws -> UInt64 {
-        let gz = pdfURL.deletingPathExtension().appendingPathExtension("synctex.gz")
-        let plain = pdfURL.deletingPathExtension().appendingPathExtension("synctex")
-        let metadataURL = FileManager.default.fileExists(atPath: gz.path) ? gz : plain
-        guard let digest = try? fileDigest(metadataURL), let value = UInt64(digest.prefix(16), radix: 16)
+        guard let digest = try? fileDigest(Self.metadataURL(pdfURL)), let value = UInt64(digest.prefix(16), radix: 16)
         else { throw SyncTeXSupportError.missingMetadata }
         return value
     }
