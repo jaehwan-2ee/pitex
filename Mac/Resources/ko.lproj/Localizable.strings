@@ -759,3 +759,4 @@
 "workspace.undo_duplicate" = "복제";
 "workspace.undo_copy" = "항목 복사";
 "workspace.undo_trash" = "휴지통으로 이동";
+"settings.preferences_unreadable" = "설정 파일을 읽을 수 없어 설정을 초기화했습니다. 이전 파일은 %@에 보관했습니다.";

@@ -759,3 +759,4 @@
 "workspace.undo_duplicate" = "複製";
 "workspace.undo_copy" = "項目のコピー";
 "workspace.undo_trash" = "ゴミ箱に入れる";
+"settings.preferences_unreadable" = "設定ファイルを読み込めなかったため、設定をリセットしました。以前のファイルは %@ に保存してあります。";

@@ -13,29 +13,57 @@ use std::path::PathBuf;
 pub struct Preferences {
     values: BTreeMap<String, serde_json::Value>,
     path: PathBuf,
+    /// The last write failed: `values` holds changes the file does not.
+    unsaved: bool,
 }
 impl Preferences {
     pub fn standard() -> Self {
+        Self::standard_with_notice().0
+    }
+
+    /// The store, and the file an unreadable `preferences.json` was moved
+    /// to, so the window can say once why its settings were reset.
+    pub fn standard_with_notice() -> (Self, Option<PathBuf>) {
         let dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(crate::identity::current().xdg_dir_name);
-        let path = dir.join("preferences.json");
-        let values = std::fs::read(&path)
-            .ok()
-            .and_then(|d| serde_json::from_slice(&d).ok())
-            .unwrap_or_default();
-        Self { values, path }
+        Self::load(dir.join("preferences.json"))
     }
 
-    fn persist(&self) {
+    pub(crate) fn load(path: PathBuf) -> (Self, Option<PathBuf>) {
+        let (values, kept) = match read_values(&path) {
+            Ok(values) => (values, None),
+            Err(kept) => (BTreeMap::new(), kept),
+        };
+        (Self { values, path, unsaved: false }, kept)
+    }
+
+    /// Adopts what other windows wrote. Skipped while this window holds a
+    /// change it could not save, so the next write retries it.
+    pub fn refresh(&mut self) {
+        if !self.unsaved {
+            if let Ok(values) = read_values(&self.path) {
+                self.values = values;
+            }
+        }
+    }
+
+    /// Every window is its own process: re-read the file under a lock and
+    /// apply only this change, so another window's keys survive.
+    fn update(&mut self, change: impl FnOnce(&mut BTreeMap<String, serde_json::Value>)) {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(data) = serde_json::to_vec_pretty(&self.values) {
-            let tmp = self.path.with_extension("tmp");
-            if std::fs::write(&tmp, &data).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-            }
+        let _lock = FileLock::acquire(self.path.with_extension("json.lock"));
+        self.refresh();
+        change(&mut self.values);
+        let Ok(data) = serde_json::to_vec_pretty(&self.values) else { return };
+        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let written = std::fs::write(&tmp, &data).and_then(|()| std::fs::rename(&tmp, &self.path));
+        self.unsaved = written.is_err();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("pitex: could not save {}: {error}", self.path.display());
         }
     }
 
@@ -66,12 +94,19 @@ impl Preferences {
         self.values.contains_key(key)
     }
     pub fn set(&mut self, key: &str, value: impl Into<serde_json::Value>) {
-        self.values.insert(key.to_string(), value.into());
-        self.persist();
+        let (before, after) = (self.values.get(key).cloned(), value.into());
+        self.update(|values| {
+            let merged = match values.remove(key) {
+                Some(stored) => merge_change(stored, before.as_ref(), after),
+                None => after,
+            };
+            values.insert(key.to_string(), merged);
+        });
     }
     pub fn remove(&mut self, key: &str) {
-        self.values.remove(key);
-        self.persist();
+        self.update(|values| {
+            values.remove(key);
+        });
     }
 
     /// Settings backup — the same key filter the macOS `SettingsBackup`
@@ -118,15 +153,124 @@ impl Preferences {
             .get("preferences")
             .and_then(|v| v.as_object())
             .unwrap_or(root);
-        let mut applied = 0;
-        for (key, value) in prefs {
-            if Self::backup_key(key) {
-                self.values.insert(key.clone(), value.clone());
-                applied += 1;
+        let applied: Vec<(String, serde_json::Value)> = prefs
+            .iter()
+            .filter(|(key, _)| Self::backup_key(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let count = applied.len();
+        self.update(|values| values.extend(applied));
+        Ok(count)
+    }
+}
+
+/// `stored` with this window's change from `before` to `after` applied:
+/// changed object fields recurse, list items are added or removed, other
+/// values are replaced. When nobody else changed the value it is `after`.
+fn merge_change(
+    stored: serde_json::Value,
+    before: Option<&serde_json::Value>,
+    after: serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    // A key this window had not seen yet: its change adds to an empty list or object.
+    let (no_items, no_fields) = (Value::Array(Vec::new()), Value::Object(Default::default()));
+    let before = match (before, &stored, &after) {
+        (None, Value::Array(_), Value::Array(_)) => Some(&no_items),
+        (None, Value::Object(_), Value::Object(_)) => Some(&no_fields),
+        (before, ..) => before,
+    };
+    if before == Some(&stored) {
+        return after;
+    }
+    match (stored, before, after) {
+        (Value::Object(mut stored), Some(Value::Object(before)), Value::Object(after)) => {
+            for key in before.keys().filter(|key| !after.contains_key(*key)) {
+                stored.remove(key);
+            }
+            for (key, value) in after {
+                if before.get(&key) != Some(&value) {
+                    let merged = match stored.remove(&key) {
+                        Some(old) => merge_change(old, before.get(&key), value),
+                        None => value,
+                    };
+                    stored.insert(key, merged);
+                }
+            }
+            Value::Object(stored)
+        }
+        (Value::Array(mut stored), Some(Value::Array(before)), Value::Array(after)) => {
+            stored.retain(|item| !before.contains(item) || after.contains(item));
+            for item in after {
+                if !before.contains(&item) && !stored.contains(&item) {
+                    stored.push(item);
+                }
+            }
+            Value::Array(stored)
+        }
+        (_, _, after) => after,
+    }
+}
+
+/// The stored map. `Err(None)`: no file yet (or unreadable for a reason a
+/// retry may fix). `Err(Some(bad))`: it did not parse and was moved to `bad`,
+/// so the next write cannot overwrite the user's settings.
+fn read_values(path: &std::path::Path) -> Result<BTreeMap<String, serde_json::Value>, Option<PathBuf>> {
+    let data = std::fs::read(path).map_err(|_| None)?;
+    serde_json::from_slice(&data).map_err(|_| {
+        // A name of its own, so a second unreadable file never replaces the first kept copy.
+        let millis = std::time::UNIX_EPOCH.elapsed().map_or(0, |since| since.as_millis());
+        let bad = path.with_extension(format!("json.{millis}.bad"));
+        std::fs::rename(path, &bad).ok().map(|()| bad)
+    })
+}
+
+/// A lock file shared by every window process, created exclusively.
+struct FileLock(Option<PathBuf>);
+
+impl FileLock {
+    /// Longer than any real write: a lock this old was left by a killed process.
+    const STALE: std::time::Duration = std::time::Duration::from_secs(3);
+
+    /// Bounded: past twice `STALE` the write goes ahead unlocked, as it did
+    /// before the lock, so the window never hangs.
+    fn acquire(path: PathBuf) -> Self {
+        let deadline = std::time::Instant::now() + 2 * Self::STALE;
+        let mut denied = 0;
+        while std::time::Instant::now() < deadline {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Self(Some(path)),
+                // PermissionDenied: Windows is still deleting the previous lock. Past 200 ms it is
+                // a folder that cannot be written, and waiting longer would only freeze the window.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied && {
+                            denied += 1;
+                            denied <= 40
+                        }) =>
+                {
+                    let stale = std::fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|modified| {
+                        // A lock dated in the future (the clock moved back) is stale too.
+                        modified.elapsed().map_or(true, |age| age > Self::STALE)
+                    });
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                // An unwritable folder: the write below fails and says so.
+                Err(_) => break,
             }
         }
-        self.persist();
-        Ok(applied)
+        Self(None)
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -219,10 +363,23 @@ impl SettingsStore {
         Self { prefs, settings }
     }
 
-    fn persist_settings(&mut self) {
-        if let Ok(v) = serde_json::to_value(&self.settings) {
-            self.prefs.set(Self::SETTINGS_KEY, v);
-        }
+    /// Writes the fields this window changed since `before` and adopts the
+    /// stored result, so another window's settings changes survive.
+    fn persist_settings(&mut self, before: &PersistedSettings) {
+        let (Ok(before), Ok(after)) = (serde_json::to_value(before), serde_json::to_value(&self.settings)) else {
+            return;
+        };
+        self.prefs.update(|values| {
+            let merged = match values.remove(Self::SETTINGS_KEY) {
+                Some(stored) => merge_change(stored, Some(&before), after.clone()),
+                None => after.clone(),
+            };
+            // A stored blob this version cannot decode (another platform's backup, a hand edit) is
+            // replaced whole: merged field by field it would never decode and no change would stick.
+            let decodes = serde_json::from_value::<PersistedSettings>(merged.clone()).is_ok();
+            values.insert(Self::SETTINGS_KEY.to_string(), if decodes { merged } else { after });
+        });
+        self.reload();
     }
 
     // Field accessors with the exact UserDefaults key + default.
@@ -545,8 +702,8 @@ impl SettingsStore {
     }
 
     pub fn update_settings(&mut self, next: PersistedSettings) {
-        self.settings = next;
-        self.persist_settings();
+        let before = std::mem::replace(&mut self.settings, next);
+        self.persist_settings(&before);
     }
     /// Re-read the `PersistedSettings` blob after a settings import wrote
     /// new values behind the store's back (flat keys read live already).
@@ -1033,6 +1190,158 @@ mod tests {
     use super::*;
     use settings_feature::{BuildPreferences, ShellExecutionPreference};
 
+    fn temp_preferences_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-prefs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("preferences.json")
+    }
+
+    fn stored(path: &std::path::Path) -> BTreeMap<String, serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Two windows loaded the same file; the second one's write keeps the
+    /// first one's change instead of writing back its stale copy.
+    #[test]
+    fn a_second_window_keeps_the_first_windows_change() {
+        let path = temp_preferences_path("windows");
+        let mut first = Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() };
+        let mut second = Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() };
+        first.set("pitex.pref.editor.spellCheck", false);
+        second.set("ai.defaultModel", "model-b");
+        second.remove("pitex.pref.missing");
+        let disk = stored(&path);
+        assert_eq!(disk["pitex.pref.editor.spellCheck"], serde_json::json!(false));
+        assert_eq!(disk["ai.defaultModel"], serde_json::json!("model-b"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// Windows writing at once lose nothing.
+    #[test]
+    fn concurrent_writers_keep_every_key() {
+        let path = temp_preferences_path("concurrent");
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut prefs = Preferences { values: BTreeMap::new(), path, ..Default::default() };
+                    for i in 0..25 {
+                        prefs.set(&format!("pitex.pref.test.{writer}.{i}"), i);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(stored(&path).len(), 100);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// The settings struct and the SSH host list are single keys: two windows
+    /// changing different fields or adding different hosts keep both.
+    #[test]
+    fn windows_changing_one_key_keep_each_others_fields_and_list_items() {
+        let path = temp_preferences_path("fields");
+        let store = |path: &PathBuf| SettingsStore::new(Preferences::load(path.clone()).0);
+        let (mut first, mut second) = (store(&path), store(&path));
+        let mut next = first.settings.clone();
+        next.editor.tab_width = 8;
+        first.update_settings(next);
+        let mut next = second.settings.clone();
+        next.editor.font_size = 20;
+        second.update_settings(next);
+        assert_eq!((second.settings.editor.tab_width, second.settings.editor.font_size), (8, 20));
+        let reread = store(&path);
+        assert_eq!((reread.settings.editor.tab_width, reread.settings.editor.font_size), (8, 20));
+
+        let host = |name: &str| remote_core::SshConnection::new(name, name, None, None, None);
+        let (mut first, mut second) = (store(&path), store(&path));
+        let mut hosts = first.ssh_connections();
+        hosts.push(host("alpha"));
+        first.set_ssh_connections(&hosts);
+        let mut hosts = second.ssh_connections();
+        hosts.push(host("beta"));
+        second.set_ssh_connections(&hosts);
+        let names: Vec<String> = store(&path).ssh_connections().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn merging_a_change_keeps_order_when_nobody_else_wrote() {
+        let before = serde_json::json!(["a", "b", "c"]);
+        let after = serde_json::json!(["c", "a", "b"]);
+        assert_eq!(merge_change(before.clone(), Some(&before), after.clone()), after);
+        let stored = serde_json::json!(["a", "b", "c", "d"]);
+        assert_eq!(merge_change(stored, Some(&before), serde_json::json!(["a", "c"])), serde_json::json!(["a", "c", "d"]));
+    }
+
+    /// A file that does not parse is kept aside, not replaced by one key.
+    #[test]
+    fn an_unreadable_file_is_kept_aside() {
+        let path = temp_preferences_path("unreadable");
+        std::fs::write(&path, b"{\"pitex.pref.editor.spellCheck\": fal").unwrap();
+        let mut prefs = Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() };
+        prefs.set("ai.defaultModel", "model-b");
+        let kept_files = || {
+            let mut kept: Vec<Vec<u8>> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".bad"))
+                .map(|entry| std::fs::read(entry.path()).unwrap())
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(kept_files(), [b"{\"pitex.pref.editor.spellCheck\": fal".to_vec()]);
+        assert_eq!(stored(&path)["ai.defaultModel"], serde_json::json!("model-b"));
+
+        // A second unreadable file never replaces the first kept copy.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&path, b"not json").unwrap();
+        let (loaded, kept) = Preferences::load(path.clone());
+        assert!(loaded.values.is_empty());
+        assert_eq!(std::fs::read(kept.unwrap()).unwrap(), b"not json");
+        assert_eq!(kept_files().len(), 2);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_settings_blob_this_version_cannot_read_is_replaced_by_the_next_change() {
+        let path = temp_preferences_path("undecodable");
+        // The macOS app's field names: a backup imported from it does not decode here.
+        std::fs::write(&path, br#"{"dev.pitex.settings": {"editor": {"fontSize": 14, "tabWidth": 2}}}"#).unwrap();
+        let mut store = SettingsStore::new(Preferences::load(path.clone()).0);
+        let mut next = store.settings.clone();
+        next.editor.tab_width = 8;
+        store.update_settings(next);
+        let reread = SettingsStore::new(Preferences::load(path.clone()).0);
+        assert_eq!(reread.settings.editor.tab_width, 8);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_change_that_could_not_be_saved_is_written_with_the_next_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_preferences_path("unsaved");
+        let dir = path.parent().unwrap();
+        let mut prefs = Preferences::load(path.clone()).0;
+        prefs.set("ai.defaultModel", "model-a");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let root = std::fs::write(dir.join("probe"), b"").is_ok();
+        prefs.set("pitex.pref.editor.spellCheck", false);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prefs.set("appearance.theme", "dark");
+        if !root {
+            assert_eq!(stored(&path)["pitex.pref.editor.spellCheck"], serde_json::json!(false));
+        }
+        assert_eq!(stored(&path).len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// `NSColor.hexString` — opaque colors serialize as #RRGGBB, translucent
     /// ones carry the alpha suffix like the reference editor stores them.
     #[test]
@@ -1076,10 +1385,7 @@ mod tests {
     /// An explicit stored value always wins.
     #[test]
     fn default_palette_follows_effective_mode() {
-        let prefs = Preferences {
-            values: BTreeMap::new(),
-            path: std::env::temp_dir().join("pitex-test-palette-defaults.json"),
-        };
+        let prefs = Preferences::load(temp_preferences_path("palette-defaults")).0;
         let mut a = AppearanceSettings::new(&prefs);
         assert_eq!(a.theme, Theme::System);
         // System starts resolved-dark until apply_theme observes the OS.
@@ -1120,6 +1426,7 @@ mod tests {
         let mut prefs = Preferences {
             values: BTreeMap::new(),
             path: std::env::temp_dir().join("pitex-test-preferences.json"),
+            ..Default::default()
         };
         let mut appearance = AppearanceSettings::new(&prefs);
         assert!(!appearance.language_restart_pending());
@@ -1143,6 +1450,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert!(!store.inverse_sync_highlight());
         assert!(!store.forward_sync_highlight());
@@ -1154,6 +1462,7 @@ mod tests {
         let store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert!(store.inverse_sync_highlight());
         assert!(store.forward_sync_highlight());
@@ -1166,7 +1475,7 @@ mod tests {
     fn spell_check_preferences_default_on_automatic_and_persist() {
         let path = std::env::temp_dir().join(format!("pitex-prefs-spell-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut store = SettingsStore::new(Preferences { values: BTreeMap::new(), path: path.clone() });
+        let mut store = SettingsStore::new(Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() });
         assert!(store.spell_check());
         assert_eq!(store.spell_check_language(), "");
         store.set_spell_check(false);
@@ -1174,7 +1483,7 @@ mod tests {
         let values: BTreeMap<String, serde_json::Value> =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(values["pitex.pref.editor.spellCheck"], serde_json::json!(false));
-        let store = SettingsStore::new(Preferences { values, path: path.clone() });
+        let store = SettingsStore::new(Preferences { values, path: path.clone(), ..Default::default() });
         assert!(!store.spell_check());
         assert_eq!(store.spell_check_language(), "en_GB");
         let _ = std::fs::remove_file(&path);
@@ -1192,6 +1501,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert_eq!(store.ai_autocompletion_model(), "");
         store.set_ai_autocompletion_model("  haiku \n");
@@ -1200,6 +1510,7 @@ mod tests {
         let store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert_eq!(store.ai_autocompletion_model(), "haiku");
         let _ = std::fs::remove_file(&path);
@@ -1218,6 +1529,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert!(store.markdown_live_preview());
         assert!(store.markdown_sync_scroll());
@@ -1233,6 +1545,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert!(!store.markdown_live_preview());
         assert!(!store.markdown_sync_scroll());
@@ -1257,6 +1570,7 @@ mod tests {
         let mut store = SettingsStore::new(Preferences {
             values: BTreeMap::new(),
             path: path.clone(),
+            ..Default::default()
         });
         assert!(!store.live_compile_enabled());
         assert_eq!(store.live_compile_delay_milliseconds(), 700);
@@ -1275,6 +1589,7 @@ mod tests {
         let store = SettingsStore::new(Preferences {
             values,
             path: path.clone(),
+            ..Default::default()
         });
         assert!(store.live_compile_enabled());
         assert!(store.live_compile_follow_cursor());
