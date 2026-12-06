@@ -600,17 +600,23 @@ import SyncTeXCore
         try await waitFor(workspace.isUnsaved(bib2URL), "An edit must mark its tab unsaved")
         await workspace.save()
         try await waitFor(!workspace.isUnsaved(bib2URL), "Saving must clear the unsaved dot")
+        // The tab commands replace the focused editor, and typing must continue in the tab they show.
+        func editorFocused() -> Bool { window.firstResponder === workspace.environment?.editor.textView }
+        window.makeFirstResponder(workspace.environment!.editor.textView)
         let tabCount = workspace.openDocuments.count
         workspace.performCloseCommand()
         try await waitFor(workspace.openDocuments.count == tabCount - 1, "Cmd-W must close the active tab")
+        try await waitFor(editorFocused(), "Cmd-W must leave keyboard focus in the tab it shows")
         require(workspace.hasProject, "Cmd-W must keep the project open")
         require(!workspace.openDocuments.contains { canon($0) == canon(bib2URL) }, "Cmd-W must close untitled-2.bib")
         workspace.reopenClosedDocument()
         try await waitFor(workspace.activeDocumentURL.map { canon($0) == canon(bib2URL) } == true,
                           "Reopen Closed Tab must bring untitled-2.bib back")
+        try await waitFor(editorFocused(), "Reopen Closed Tab must keep keyboard focus in the editor")
         let cycleStart = workspace.activeDocumentURL!
         workspace.activateAdjacentDocument(offset: 1)
         try await waitFor(workspace.activeDocumentURL != cycleStart, "Next Tab must switch tabs")
+        try await waitFor(editorFocused(), "Next Tab must keep keyboard focus in the editor")
         workspace.activateAdjacentDocument(offset: -1)
         try await waitFor(workspace.activeDocumentURL == cycleStart, "Previous Tab must return to the first tab")
         // A dirty background tab that adopts a disk change drops its dot.

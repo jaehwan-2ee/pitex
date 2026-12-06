@@ -328,9 +328,20 @@ private final class SessionTextView: NSTextView {
         restoreViewportIfReady()
     }
 
+    /// Takes keyboard focus now, or when the view is put in a window.
+    func focusWhenMounted() {
+        focusesOnMount = window?.makeFirstResponder(self) != true
+    }
+
+    private var focusesOnMount = false
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         needsLayout = true
+        if focusesOnMount, let window {
+            focusesOnMount = false
+            window.makeFirstResponder(self)
+        }
     }
 
     func normalizeFrameOrigin() {
@@ -836,6 +847,12 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// `revealSelection` cancels the staged offset — navigation wins.
     public func applyViewState(_ state: ViewState) {
         sessionTextView.applyViewState(state)
+    }
+
+    /// Keyboard focus for a newly activated document, which SwiftUI may not
+    /// have mounted yet.
+    public func focusWhenMounted() {
+        sessionTextView.focusWhenMounted()
     }
 
     /// A newly activated document may not be mounted by SwiftUI yet.

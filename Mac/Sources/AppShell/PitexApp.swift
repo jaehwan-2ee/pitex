@@ -854,12 +854,13 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// File → Close / ⌘W. While the detached preview is key it only
-    /// reattaches the pane. Otherwise it closes the active tab; with no tab
-    /// open it closes the project, and an empty window closes itself.
+    /// reattaches the pane. Otherwise it closes the active tab (else a tab
+    /// whose file left the project); with no tab open it closes the project,
+    /// and an empty window closes itself.
     func performCloseCommand() {
         if let detached = detachedPreviewWindow, detached === NSApp.keyWindow {
             attachPreview()
-        } else if let url = activeDocumentURL {
+        } else if let url = activeDocumentURL ?? openDocuments.first {
             Task { await closeDocument(url) }
         } else {
             performCloseProjectCommand()
@@ -1220,6 +1221,10 @@ final class WorkspaceModel: ObservableObject {
             if let outgoing = activeDocumentURL, let editor = environment?.editor {
                 editorViewStates[outgoing.standardizedFileURL] = editor.viewState
             }
+            // The tab commands replace the focused editor; typing continues in the new one.
+            if let outgoing = environment?.editor.textView, outgoing.window?.firstResponder === outgoing {
+                appEnvironment.editor.focusWhenMounted()
+            }
             environment = appEnvironment
             activeDocumentURL = url
             if !openDocuments.contains(url) { openDocuments.append(url) }
@@ -1498,6 +1503,7 @@ final class WorkspaceModel: ObservableObject {
                 // The adopted disk content is the baseline now; the
                 // own-write record no longer describes the file.
                 lastOwnWrite[url.standardizedFileURL] = nil
+                noteSaveState(updated)
                 guard documentLoadGeneration == generation,
                       updated.path == documentSnapshot?.path,
                       updated.revision >= documentSnapshot?.revision ?? 0 else { return }
@@ -1693,7 +1699,7 @@ final class WorkspaceModel: ObservableObject {
         editorViewStates.removeValue(forKey: url.standardizedFileURL)
         paneLayout.remove(url)
         if activeDocumentURL == url {
-            if let next = openDocuments.first {
+            if let next = openDocuments.first(where: { projectFiles.contains($0) }) {
                 activeDocumentURL = nil
                 await activateDocument(next)
             } else {
