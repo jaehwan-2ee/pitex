@@ -4257,7 +4257,7 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
                 prepared.append(workspace)
             }
             // Every window's buffers were saved or discarded.
-            BufferRecovery.close()
+            await BufferRecovery.close()
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -4333,7 +4333,7 @@ enum BufferRecovery {
                 buffers += await workspace.unsavedBuffers()
             }
             do {
-                try store?.record(buffers)
+                try await store?.record(buffers)
                 return store != nil
             } catch {
                 NSLog("Pitex: could not keep a recovery copy: \(error)")
@@ -4345,11 +4345,13 @@ enum BufferRecovery {
     }
 
     /// Every buffer was saved or discarded: nothing is left to recover.
-    static func close() {
+    /// Waits for a record already running, so none lands after the folder goes.
+    static func close() async {
         timer?.invalidate()
         timer = nil
-        store?.close()
+        let closing = store
         store = nil
+        await closing?.close()
     }
 
     /// Asks whether to restore the first crashed project's unsaved buffers
