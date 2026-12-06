@@ -260,7 +260,9 @@ extension ProjectLanguageIndex {
     /// nothing) takes the next non-empty line too. Whitespace collapsed,
     /// cut at 80 characters.
     public func labelContext(key: String) -> (location: SourceLocation, context: String)? {
-        guard let label = references.first(where: { $0.record.kind == .label && $0.record.key == key }),
+        // `references` order, walked lazily: the shells call this once per label.
+        let ordered = snapshots.keys.sorted().lazy.flatMap { id in self.snapshots[id]!.references.lazy.map { (sourceID: id, record: $0) } }
+        guard let label = ordered.first(where: { $0.record.kind == .label && $0.record.key == key }),
               let source = snapshots[label.sourceID]?.source else { return nil }
         let bytes = Array(source.utf8)
         func text(_ range: Range<Int>) -> String {
