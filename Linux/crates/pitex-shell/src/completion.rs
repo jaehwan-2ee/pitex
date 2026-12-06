@@ -184,8 +184,11 @@ mod provider_imp {
             let Some(proposal) = proposal.downcast_ref::<TexProposal>() else { return };
             match cell.column() {
                 sourceview5::CompletionColumn::TypedText => cell.set_text(Some(proposal.text().as_str())),
-                // One comment cell under the list follows the selection; clear it for rows without a detail.
-                sourceview5::CompletionColumn::Comment => cell.set_text(proposal.imp().detail.borrow().as_deref()),
+                // The After column is drawn on every row, like the Mac popup's `key — detail`;
+                // Comment is one cell under the list that follows the selection only.
+                sourceview5::CompletionColumn::After => {
+                    cell.set_text(proposal.imp().detail.borrow().as_deref().map(|detail| format!(" — {detail}")).as_deref())
+                }
                 _ => {}
             }
         }
