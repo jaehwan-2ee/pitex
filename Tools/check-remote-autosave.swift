@@ -473,7 +473,10 @@ import RemoteCore
             workspace.settings.liveCompileEnabled = false
 
             // Replace All and TODO edits rewrite a closed file on disk only;
-            // nothing is left unsaved, so they upload without a Save.
+            // nothing is left unsaved, so they upload without a Save. The
+            // draft persisted locally (as before an agent turn) stays local.
+            let draftFailure = await workspace.persistDirtySessions()
+            try require(draftFailure == nil, "Local persistence failed")
             await workspace.previewProjectReplace(SearchOptions(query: "ReplaceOld"), with: "ReplaceNew")
             await workspace.confirmProjectReplace()
             try require(try await remote("chapter.tex") == "ReplaceNew\n% TODO: remote task\n",
@@ -485,7 +488,7 @@ import RemoteCore
                 try require(.now < todoDeadline, "TODO edit left the closed file stale on the device")
                 try await Task.sleep(for: .milliseconds(25))
             }
-            try require(try await remote() == tex("CompilerSavedMarker"), "A disk edit uploaded the unsaved draft")
+            try require(try await remote() == tex("CompilerSavedMarker"), "A disk edit uploaded the locally persisted draft")
             print("PASS Replace All and TODO edits upload closed files; the open draft stays local")
 
             try await edit(tex("CloseMarker"))

@@ -595,6 +595,22 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(pushed.uploaded, [], "the baseline matches the device")
     }
 
+    /// `push(only:)` uploads what one edit wrote; other pending mirror
+    /// changes stay local until a full push (an explicit Save).
+    func testPushOnlyUploadsTheNamedPaths() async throws {
+        let (directory, remote, _, mirror, sync) = try tearingFixture("push-only")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await sync.pull()
+        try "edited".write(to: mirror.root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        try "draft".write(to: mirror.root.appendingPathComponent("draft.tex"), atomically: true, encoding: .utf8)
+        let report = try await sync.push(only: ["main.tex"])
+        XCTAssertEqual(report.uploaded, ["main.tex"])
+        XCTAssertEqual(try String(contentsOf: remote.appendingPathComponent("main.tex"), encoding: .utf8), "edited")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remote.appendingPathComponent("draft.tex").path))
+        let saved = try await sync.push()
+        XCTAssertEqual(saved.uploaded, ["draft.tex"])
+    }
+
     /// Taking the device's side of a conflict downloads after probing;
     /// bytes that no longer match the probe must not replace the local copy.
     func testResolveRefusesDownloadThatDiffersFromTheProbe() async throws {

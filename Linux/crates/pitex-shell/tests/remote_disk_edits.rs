@@ -1,6 +1,6 @@
 //! On an SSH project, Replace all and TODO edits rewrite closed files in the
 //! local mirror. Nothing marks those files unsaved, so they must reach the
-//! device on their own, through the same upload a Save uses.
+//! device on their own, without taking other unsaved mirror changes along.
 //!
 //! The "device" is a local folder reached through a fake `ssh` that runs the
 //! remote command with `/bin/sh`, like the GTK remote workspace test.
@@ -98,12 +98,16 @@ fn todo(url: &Path, line: usize, text: &str) -> DocumentTodoItem {
 #[test]
 fn replace_all_uploads_closed_files_to_the_device() {
     let mut fx = Fixture::new("replace", &[("chapter.tex", "old word\n"), ("main.tex", "\\input{chapter}\n")]);
+    // Persisted to the mirror (as before an agent turn) but never saved:
+    // only an explicit Save uploads it.
+    std::fs::write(fx.mirror("main.tex"), "local draft\n").unwrap();
     let files = vec![fx.mirror("chapter.tex")];
     let options = SearchOptions { query: "old".into(), ..Default::default() };
     let done = fx.model.replace_in_project(&files, &options, "new", None).unwrap();
     assert_eq!(done.files, 1);
     fx.wait_for_upload();
     assert_eq!(fx.device("chapter.tex"), "new word\n");
+    assert_eq!(fx.device("main.tex"), "\\input{chapter}\n");
     assert!(matches!(fx.model.remote.as_ref().unwrap().status, RemoteStatus::Synced));
 }
 
