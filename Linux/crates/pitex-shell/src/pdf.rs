@@ -17,7 +17,7 @@ type GError = c_void;
 type GBytes = c_void;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectionRect { pub x1: f64, pub y1: f64, pub x2: f64, pub y2: f64 }
 
 #[repr(C)]
@@ -26,6 +26,61 @@ pub struct SelectionRegion { pub x: c_int, pub y: c_int, pub width: c_int, pub h
 
 #[derive(Debug, Default)]
 pub struct SelectedText { pub text: String, pub regions: Vec<SelectionRegion> }
+
+#[repr(C)]
+struct PopplerRectangle { x1: f64, y1: f64, x2: f64, y2: f64 }
+#[repr(C)]
+struct PopplerLinkMapping { area: PopplerRectangle, action: *mut PopplerActionHead }
+/// The members every `PopplerAction` variant shares, plus the first payload
+/// pointer: `dest` for `GOTO_DEST`, `uri` for `URI`.
+#[repr(C)]
+struct PopplerActionHead { kind: c_int, title: *mut c_char, payload: *mut c_void }
+#[repr(C)]
+struct PopplerDest {
+    kind: c_int,
+    page_num: c_int,
+    left: f64,
+    bottom: f64,
+    right: f64,
+    top: f64,
+    zoom: f64,
+    named_dest: *mut c_char,
+    change_flags: std::ffi::c_uint,
+}
+#[repr(C)]
+struct GList { data: *mut c_void, next: *mut GList, prev: *mut GList }
+
+const POPPLER_ACTION_GOTO_DEST: c_int = 2;
+const POPPLER_ACTION_URI: c_int = 5;
+const POPPLER_DEST_XYZ: c_int = 1;
+const POPPLER_DEST_FITH: c_int = 3;
+const POPPLER_DEST_FITR: c_int = 5;
+const POPPLER_DEST_FITBH: c_int = 7;
+const POPPLER_DEST_NAMED: c_int = 9;
+/// `PopplerDest.change_top` is the second bit of the bitfield.
+const POPPLER_DEST_CHANGE_TOP: std::ffi::c_uint = 1 << 1;
+
+/// Where a PDF link goes. Pages are 0-based; `top` is in PDF points from the
+/// page's top edge, `None` when the destination keeps the current offset.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PdfLinkTarget {
+    Page { page: usize, top: Option<f64> },
+    Uri(String),
+}
+
+/// A place in the document: page plus offset from its top edge in PDF points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdfPosition { pub page: usize, pub top: f64 }
+
+/// A link's clickable area in top-left PDF points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfLink { pub rect: SelectionRect, pub target: PdfLinkTarget }
+
+impl PdfLink {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.rect.x1 && x <= self.rect.x2 && y >= self.rect.y1 && y <= self.rect.y2
+    }
+}
 
 #[link(name = "poppler-glib")]
 extern "C" {
@@ -45,6 +100,10 @@ extern "C" {
     fn poppler_page_get_text(page: *mut PopplerPage) -> *mut c_char;
     fn poppler_page_get_selected_text(page: *mut PopplerPage, style: c_int, selection: *mut SelectionRect) -> *mut c_char;
     fn poppler_page_get_selected_region(page: *mut PopplerPage, scale: f64, style: c_int, selection: *mut SelectionRect) -> *mut c_void;
+    fn poppler_page_get_link_mapping(page: *mut PopplerPage) -> *mut GList;
+    fn poppler_page_free_link_mapping(list: *mut GList);
+    fn poppler_document_find_dest(document: *mut PopplerDocument, name: *const c_char) -> *mut PopplerDest;
+    fn poppler_dest_free(dest: *mut PopplerDest);
 }
 #[link(name = "gobject-2.0")]
 extern "C" {
@@ -242,6 +301,63 @@ impl PdfDocument {
         result
     }
 
+    /// The page's internal (go-to) and web links. Other actions (launch,
+    /// remote documents, named actions) are dropped.
+    pub fn links(&self, index: usize) -> Vec<PdfLink> {
+        let mut links = Vec::new();
+        let Some((_, height)) = self.page_size(index) else { return links };
+        let page = unsafe { poppler_document_get_page(self.raw, index as c_int) };
+        if page.is_null() { return links; }
+        unsafe {
+            let list = poppler_page_get_link_mapping(page);
+            let mut node = list;
+            while !node.is_null() {
+                let mapping = (*node).data as *const PopplerLinkMapping;
+                node = (*node).next;
+                if mapping.is_null() || (*mapping).action.is_null() { continue; }
+                let action = &*(*mapping).action;
+                let target = match action.kind {
+                    POPPLER_ACTION_GOTO_DEST => self.dest_target(action.payload as *mut PopplerDest),
+                    POPPLER_ACTION_URI if !action.payload.is_null() => Some(PdfLinkTarget::Uri(
+                        std::ffi::CStr::from_ptr(action.payload as *const c_char).to_string_lossy().into_owned(),
+                    )),
+                    _ => None,
+                };
+                let Some(target) = target else { continue };
+                let area = &(*mapping).area;
+                // Poppler's link areas are bottom-left origin.
+                links.push(PdfLink {
+                    rect: SelectionRect { x1: area.x1, y1: height - area.y2, x2: area.x2, y2: height - area.y1 },
+                    target,
+                });
+            }
+            poppler_page_free_link_mapping(list);
+            g_object_unref(page);
+        }
+        links
+    }
+
+    /// Resolves a go-to destination, named ones (hyperref's) included.
+    unsafe fn dest_target(&self, dest: *mut PopplerDest) -> Option<PdfLinkTarget> {
+        if dest.is_null() { return None; }
+        if (*dest).kind == POPPLER_DEST_NAMED {
+            if (*dest).named_dest.is_null() { return None; }
+            let named = poppler_document_find_dest(self.raw, (*dest).named_dest);
+            if named.is_null() { return None; }
+            let target = if (*named).kind == POPPLER_DEST_NAMED { None } else { self.dest_target(named) };
+            poppler_dest_free(named);
+            return target;
+        }
+        let page = usize::try_from((*dest).page_num).ok()?.checked_sub(1)?;
+        let (_, height) = self.page_size(page)?;
+        let top = match (*dest).kind {
+            POPPLER_DEST_XYZ if (*dest).change_flags & POPPLER_DEST_CHANGE_TOP != 0 => Some(height - (*dest).top),
+            POPPLER_DEST_FITH | POPPLER_DEST_FITR | POPPLER_DEST_FITBH => Some(height - (*dest).top),
+            _ => None,
+        };
+        Some(PdfLinkTarget::Page { page, top: top.map(|t| t.clamp(0.0, height)) })
+    }
+
     /// All pages' text concatenated — PDFKit `document.string` equivalent.
     pub fn text(&self) -> String {
         let mut out = String::new();
@@ -434,8 +550,9 @@ pub fn pdf_drag_is_page_pan(dx: f64, dy: f64, scrollable: bool) -> Option<bool> 
 
 /// Only plain metadata/pixels cross threads; each worker owns its Poppler document.
 #[derive(Clone, Debug)]
-pub struct PdfInfo { sizes: Vec<(f64, f64)> }
+pub struct PdfInfo { sizes: Vec<(f64, f64)>, links: Vec<Vec<PdfLink>> }
 impl PdfInfo {
+    pub fn links(&self, index: usize) -> &[PdfLink] { self.links.get(index).map_or(&[], Vec::as_slice) }
     pub fn page_count(&self) -> usize { self.sizes.len() }
     pub fn page_size(&self, index: usize) -> Option<(f64, f64)> { self.sizes.get(index).copied() }
 }
@@ -466,6 +583,7 @@ impl PdfRenderer {
                     document = PdfDocument::from_data(&data).map(|pdf| (hash, pdf));
                     let info = document.as_ref().map(|(_, pdf)| PdfInfo {
                         sizes: (0..pdf.page_count()).map(|i| pdf.page_size(i).unwrap_or((612.0, 792.0))).collect(),
+                        links: (0..pdf.page_count()).map(|i| pdf.links(i)).collect(),
                     });
                     let _ = sink.send(crate::model::WorkspaceMessage::PdfLoaded { hash, info });
                     continue;
@@ -596,32 +714,62 @@ mod tests {
         assert_eq!(pdf_drag_is_page_pan(9.0, 4.0, true), Some(false));
     }
 
+    /// A PDF from numbered object bodies (object `i + 1` is `objs[i]`).
+    fn build_pdf(objs: &[&[u8]]) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objs.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn links_resolve_pages_named_destinations_and_uris() {
+        let pdf = build_pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Dests << /sec1 [4 0 R /XYZ 0 700 null] >> >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 800] /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 800] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 700 60 720] /Dest [4 0 R /XYZ 0 600 null] >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 600 60 620] /A << /S /URI /URI (https://example.com/) >> >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 500 60 520] /Dest /sec1 >>",
+            b"<< /Type /Annot /Subtype /Link /Rect [10 400 60 420] /A << /S /Launch /F (evil.sh) >> >>",
+        ]);
+        let doc = PdfDocument::from_data(&pdf).expect("synthetic pdf");
+        let mut links = doc.links(0);
+        links.sort_by(|a, b| a.rect.y1.total_cmp(&b.rect.y1));
+        assert_eq!(links.len(), 3, "the launch action is dropped: {links:?}");
+        assert_eq!(links[0].rect, SelectionRect { x1: 10.0, y1: 80.0, x2: 60.0, y2: 100.0 });
+        assert_eq!(links[0].target, PdfLinkTarget::Page { page: 1, top: Some(200.0) });
+        assert_eq!(links[1].target, PdfLinkTarget::Uri("https://example.com/".into()));
+        assert_eq!(links[2].target, PdfLinkTarget::Page { page: 1, top: Some(100.0) });
+        assert!(links[2].contains(30.0, 290.0));
+        assert!(!links[2].contains(30.0, 250.0));
+        assert!(doc.links(1).is_empty());
+    }
+
     #[test]
     fn render_page_matches_reference_cairo_surface() {
-        let mut pdf = Vec::new();
-        let mut offsets = vec![0usize; 6];
-        pdf.extend_from_slice(b"%PDF-1.4\n");
         let stream = b"0 0 1 rg 10 10 40 30 re f";
-        let objs: [&[u8]; 5] = [
+        let pdf = build_pdf(&[
             b"<< /Type /Catalog /Pages 2 0 R >>",
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 80] /Contents 4 0 R >>",
             &format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), std::str::from_utf8(stream).unwrap()).into_bytes(),
             b"<< >>",
-        ];
-        for (i, body) in objs.iter().enumerate() {
-            let id = i + 1;
-            offsets[id] = pdf.len();
-            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
-            pdf.extend_from_slice(body);
-            pdf.extend_from_slice(b"\nendobj\n");
-        }
-        let xref = pdf.len();
-        pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
-        for &off in &offsets[1..] {
-            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        ]);
 
         let doc = PdfDocument::from_data(&pdf).expect("synthetic pdf");
         let (pixels, width, height, stride) = doc.render_page(0, 1.7).expect("render");

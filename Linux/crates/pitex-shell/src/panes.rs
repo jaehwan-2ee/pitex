@@ -1691,6 +1691,26 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     name.add_css_class("caption");
     ui.pdf_name_label.replace(Some(name.clone()));
     toolbar.append(&name);
+    let back = gtk4::Button::from_icon_name("go-previous-symbolic");
+    compat::initial_tooltip(&back, &tr(lang, "preview.back"));
+    a11y(&back, "pitex.pdf.back", "preview.back");
+    back.set_sensitive(false);
+    {
+        let state = state.clone();
+        back.connect_clicked(move |_| with_state_mut(&state, |s| s.pdf_go_back()));
+    }
+    toolbar.append(&back);
+    let forward = gtk4::Button::from_icon_name("go-next-symbolic");
+    compat::initial_tooltip(&forward, &tr(lang, "preview.forward"));
+    a11y(&forward, "pitex.pdf.forward", "preview.forward");
+    forward.set_sensitive(false);
+    {
+        let state = state.clone();
+        forward.connect_clicked(move |_| with_state_mut(&state, |s| s.pdf_go_forward()));
+    }
+    toolbar.append(&forward);
+    ui.pdf_back_button.replace(Some(back));
+    ui.pdf_forward_button.replace(Some(forward));
     let external = gtk4::Button::from_icon_name("document-send-symbolic");
     compat::initial_tooltip(&external, &tr(lang, "preview.open_external"));
     a11y(&external, "pitex.pdf.openExternal", "preview.open_external");
@@ -1737,9 +1757,10 @@ pub fn build_preview_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4
     nav.set_margin_start(10);
     nav.set_margin_top(4);
     nav.set_margin_bottom(4);
-    let prev = gtk4::Button::from_icon_name("go-previous-symbolic");
+    // Up/down: pages stack vertically, and left/right is the link history.
+    let prev = gtk4::Button::from_icon_name("go-up-symbolic");
     compat::initial_tooltip(&prev, &tr(lang, "preview.previous_page"));
-    let next = gtk4::Button::from_icon_name("go-next-symbolic");
+    let next = gtk4::Button::from_icon_name("go-down-symbolic");
     compat::initial_tooltip(&next, &tr(lang, "preview.next_page"));
     let page_label = gtk4::Label::new(Some("—"));
     let zoom_out = gtk4::Button::from_icon_name("zoom-out-symbolic");
@@ -1988,6 +2009,20 @@ pub(crate) fn mount_pdf_page(page: usize) -> (gtk4::Overlay, gtk4::Picture, gtk4
             }
         });
         picture.add_controller(click);
+        // PDFView's pointing hand over links.
+        let motion = gtk4::EventControllerMotion::new();
+        motion.connect_motion({
+            let state = Rc::downgrade(state);
+            move |controller, x, y| {
+                let Some(state) = state.upgrade() else { return };
+                let Ok(s) = state.try_borrow() else { return };
+                if s.pdf_pointer_drag_active() { return; }
+                let Ok(picture) = controller.widget().downcast::<gtk4::Picture>() else { return };
+                let over_link = s.pdf_link_at(page, &picture, x, y).is_some();
+                picture.set_cursor_from_name(Some(if over_link { "pointer" } else { "text" }));
+            }
+        });
+        picture.add_controller(motion);
     }
     (overlay, picture, selection)
 }

@@ -171,6 +171,8 @@ pub struct UiHandles {
     pub pdf_page_label: RefCell<Option<gtk4::Label>>,
     pub pdf_prev_button: RefCell<Option<gtk4::Button>>,
     pub pdf_next_button: RefCell<Option<gtk4::Button>>,
+    pub pdf_back_button: RefCell<Option<gtk4::Button>>,
+    pub pdf_forward_button: RefCell<Option<gtk4::Button>>,
     pub synctex_status_icon: RefCell<Option<gtk4::Image>>,
     pub synctex_status_label: RefCell<Option<gtk4::Label>>,
     pub transcript_box: RefCell<Option<gtk4::Box>>,
@@ -432,6 +434,9 @@ pub struct AppState {
     pub agent_config_generation: Cell<u64>,
     /// PDFView `autoScales` — fit page width to the pane until the user zooms.
     pub pdf_auto_fit: bool,
+    /// Back/Forward through the positions left by following PDF links. Reset
+    /// with the viewport when the target changes.
+    pdf_history: tex_domain::NavigationHistory<crate::pdf::PdfPosition>,
     /// Hash of the PDF byte buffer currently loaded in `pdf`.
     pub pdf_hash: u64,
     /// Bumps on every workspace open AND close — reopening the same
@@ -609,6 +614,7 @@ impl AppState {
             agent_config_monitor: None,
             agent_config_generation: Cell::new(0),
             pdf_auto_fit: true,
+            pdf_history: Default::default(),
             pdf_hash: 0,
             workspace_epoch: 0,
             pdf_identity: None,
@@ -2725,6 +2731,16 @@ impl AppState {
     }
 
     pub fn pdf_pointer_drag_end(&mut self, page: usize, picture: &gtk4::Picture, x: f64, y: f64, _dx: f64, _dy: f64) {
+        // A press that never left the slop is a click: on a link it follows the link.
+        if self.pdf_pointer_drag == PdfPointerDrag::Undecided {
+            if let Some(link) = self.pdf_link_at(page, picture, x, y) {
+                self.pdf_pointer_drag = PdfPointerDrag::Idle;
+                self.pdf_selection_start = None;
+                self.clear_pdf_selection();
+                self.pdf_follow_link(link);
+                return;
+            }
+        }
         if self.pdf_pointer_drag != PdfPointerDrag::Pan {
             self.pdf_pointer_drag = PdfPointerDrag::Select;
             self.pdf_selection_update(page, picture, x, y);
@@ -2827,18 +2843,76 @@ impl AppState {
     }
 
     fn scroll_pdf_to_page(&mut self, page: usize) {
+        self.scroll_pdf_to_position(crate::pdf::PdfPosition { page, top: 0.0 });
+    }
+
+    /// Puts `position` at the top of the viewport. The page is clamped: a
+    /// rebuilt document may be shorter than the one a history entry saw.
+    fn scroll_pdf_to_position(&mut self, position: crate::pdf::PdfPosition) {
         let Some(count) = self.pdf.as_ref().map(|d| d.page_count()) else { return };
-        if page >= count { return; }
+        if count == 0 { return; }
+        let page = position.page.min(count - 1);
         self.pdf_page = page;
         self.render_pdf_page();
-        if let Some(spans) = self.pdf_spans() {
-            if let Some(span) = spans.get(page) {
-                self.set_pdf_scroll_anchor(Some(span.y));
-            }
+        let scale = f64::from_bits(self.pdf_layout_scale_bits.get());
+        if let Some(span) = self.pdf_spans().and_then(|spans| spans.get(page).copied()) {
+            self.set_pdf_scroll_anchor(Some(span.y + position.top * scale));
         }
         self.apply_pdf_scroll_anchor();
         self.bind_pdf_page_handles(page);
         self.update_pdf_nav_chrome();
+    }
+
+    /// The viewport's top edge as page + offset in PDF points, so a history
+    /// entry survives a rebuild or a zoom.
+    pub(crate) fn pdf_position(&self) -> Option<crate::pdf::PdfPosition> {
+        let spans = self.pdf_spans()?;
+        let scale = f64::from_bits(self.pdf_layout_scale_bits.get());
+        let (y, viewport) = self.pdf_viewport_origin();
+        let page = crate::pdf::pdf_page_at_viewport(&spans, y, viewport);
+        let span = spans.get(page)?;
+        Some(crate::pdf::PdfPosition { page, top: ((y - span.y) / scale).max(0.0) })
+    }
+
+    pub(crate) fn pdf_link_at(&self, page: usize, picture: &gtk4::Picture, x: f64, y: f64) -> Option<crate::pdf::PdfLink> {
+        let (scale, ox, oy) = self.pdf_transform_for(page, picture.width(), picture.height())?;
+        let (x, y) = ((x - ox) / scale, (y - oy) / scale);
+        self.pdf.as_ref()?.links(page).iter().find(|link| link.contains(x, y)).cloned()
+    }
+
+    /// A plain click on a link: an internal link jumps and records where the
+    /// reader was; a web or mail link opens in the system handler. Other
+    /// schemes (`file:`, `javascript:`) are ignored, as a document must not
+    /// launch local programs.
+    fn pdf_follow_link(&mut self, link: crate::pdf::PdfLink) {
+        match link.target {
+            crate::pdf::PdfLinkTarget::Page { page, top } => {
+                if let Some(current) = self.pdf_position() {
+                    self.pdf_history.jump(current);
+                }
+                self.scroll_pdf_to_position(crate::pdf::PdfPosition { page, top: top.unwrap_or(0.0) });
+            }
+            crate::pdf::PdfLinkTarget::Uri(uri) => {
+                let scheme = uri.split(':').next().unwrap_or("").to_ascii_lowercase();
+                if matches!(scheme.as_str(), "http" | "https" | "mailto") {
+                    self.open_external_uri(&uri);
+                }
+            }
+        }
+    }
+
+    pub fn pdf_go_back(&mut self) {
+        let Some(current) = self.pdf_position() else { return };
+        if let Some(target) = self.pdf_history.go_back(current) {
+            self.scroll_pdf_to_position(target);
+        }
+    }
+
+    pub fn pdf_go_forward(&mut self) {
+        let Some(current) = self.pdf_position() else { return };
+        if let Some(target) = self.pdf_history.go_forward(current) {
+            self.scroll_pdf_to_position(target);
+        }
     }
 
     fn pdf_spans_at(&self, scale: f64) -> Option<Vec<crate::pdf::PdfPageSpan>> {
@@ -2892,6 +2966,11 @@ impl AppState {
             h.set_value(crate::pdf::pdf_drag_offset(ox, dx, h.lower(), h.upper(), h.page_size()));
             v.set_value(crate::pdf::pdf_drag_offset(oy, dy, v.lower(), v.upper(), v.page_size()));
         });
+    }
+
+    /// A drag owns the cursor (grabbing) until it ends.
+    pub(crate) fn pdf_pointer_drag_active(&self) -> bool {
+        self.pdf_pointer_drag == PdfPointerDrag::Pan
     }
 
     fn set_pdf_drag_cursor(&self, grabbing: bool) {
@@ -3030,6 +3109,12 @@ impl AppState {
             if let Some(b) = ui.pdf_next_button.borrow().as_ref() {
                 b.set_sensitive(self.pdf_page + 1 < page_count);
             }
+            if let Some(b) = ui.pdf_back_button.borrow().as_ref() {
+                b.set_sensitive(self.pdf_history.can_go_back());
+            }
+            if let Some(b) = ui.pdf_forward_button.borrow().as_ref() {
+                b.set_sensitive(self.pdf_history.can_go_forward());
+            }
         });
     }
 
@@ -3102,7 +3187,7 @@ impl AppState {
         }
     }
 
-    fn pdf_page_is_shown(&self, page: usize) -> bool {
+    pub(crate) fn pdf_page_is_shown(&self, page: usize) -> bool {
         let key = self.pdf_page_keys.borrow().get(page).copied().unwrap_or(0);
         key != 0 && self.pdf_page_shown.borrow().get(page).copied() == Some(key)
     }
@@ -4535,6 +4620,7 @@ impl AppState {
                 if self.pdf_identity != identity {
                     self.pdf_page = 0;
                     self.pdf_auto_fit = true;
+                    self.pdf_history = Default::default();
                     self.pdf = None;
                     self.pdf_hash = 0;
                     self.pdf_identity = identity;
@@ -4602,6 +4688,7 @@ impl AppState {
                 // later document starts from page 1 fit-to-width.
                 self.pdf_page = 0;
                 self.pdf_auto_fit = true;
+                self.pdf_history = Default::default();
                 self.pdf_identity = None;
                 self.reset_pdf_layout();
                 self.clear_pdf_page_widgets();
@@ -10685,6 +10772,10 @@ mod typing_cost_tests;
 #[cfg(test)]
 #[path = "../tests/support/large_document.rs"]
 mod large_document_tests;
+
+#[cfg(test)]
+#[path = "../tests/support/pdf_viewer.rs"]
+mod pdf_viewer_tests;
 
 #[cfg(test)]
 #[path = "../tests/support/highlight_parity.rs"]

@@ -1,6 +1,9 @@
 //! Portable domain primitives for the Pitex document model.
 //! Port of `Packages/TexCore/Sources/TexDomain/TexDomain.swift`.
 
+mod navigation_history;
+pub use navigation_history::NavigationHistory;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::fmt;
