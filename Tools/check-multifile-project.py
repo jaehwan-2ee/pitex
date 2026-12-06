@@ -55,6 +55,17 @@ import SyncTeXCore
         require(workspace.activeDocumentURL == main, "Folder open must choose main, not alphabetically first fragment/bib")
         await workspace.activateDocument(child)
         require(workspace.buildSourceURL() == main, "Child tab must build main")
+        // Status bar: the project word count sums main and every \input/\include
+        // below it (MainTarget. 1 + intro 3 + deep 3 + results 4) but not the
+        // preamble's \input{macros} or the file that one inputs, and the
+        // caret reads 1-based line/column with the selection's prose words.
+        for _ in 0..<100 where workspace.projectWordCount != 11 { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.projectWordCount == 11,
+                "Project word count must cover the include tree, got \(String(describing: workspace.projectWordCount))")
+        workspace.environment!.editor.textView.setSelectedRange(NSRange(location: 23, length: 17))
+        let selected = WorkspaceModel.CaretStatus(line: 2, column: 1, selectedWords: 2)
+        for _ in 0..<100 where workspace.caret.status != selected { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.caret.status == selected, "Caret status must read Ln 2, Col 1, 2 words selected, got \(String(describing: workspace.caret.status))")
         await build("BibliographyTarget")
         require(workspace.latestBuiltPDFName == "paper/main.pdf", "Nested outputs belong beside main")
         require(workspace.buildLogText.contains("bibtex"), "First build must run BibTeX")
@@ -96,7 +107,7 @@ import SyncTeXCore
         print("PASS LuaLaTeX/biblatex/Biber first build")
 
         let roots = root.appendingPathComponent("roots")
-        let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true)
+        let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true).files
         var resolver = TeXProjectResolver()
         let hinted = try resolver.resolve(active: roots.appendingPathComponent("chapters/hinted.tex"), files: files)
         require(hinted == roots.appendingPathComponent("second.tex"), "Explicit root directive must win")
@@ -112,6 +123,13 @@ import SyncTeXCore
         workspace.togglePinnedBuildTarget()
         await workspace.activateDocument(roots.appendingPathComponent("chapters/shared.tex"))
         require(workspace.buildSourceURL() == roots.appendingPathComponent("first.tex"), "Pin must override automatic selection")
+        // The project count follows the pinned target: first.tex has no prose, shared.tex has two words.
+        for _ in 0..<100 where workspace.projectWordCount != 2 { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.projectWordCount == 2,
+                "Project word count must follow the pinned target, got \(String(describing: workspace.projectWordCount))")
+        await workspace.activateDocument(roots.appendingPathComponent("chapters/hinted.tex"))
+        for _ in 0..<100 where workspace.projectWordCount != nil { try await Task.sleep(for: .milliseconds(50)) }
+        require(workspace.projectWordCount == nil, "A file outside the pinned target's tree has no project word count")
 
         if CommandLine.arguments.count > 2 {
             let actual = URL(fileURLWithPath: CommandLine.arguments[2])
@@ -149,6 +167,7 @@ with tempfile.TemporaryDirectory(prefix='pitex multifile 한글 ', dir='/tmp') a
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
     write('project/paper/main.tex', r'''\documentclass{article}
+\input{macros}
 \begin{document}
 MainTarget.
 \input{sections/intro}
@@ -157,6 +176,8 @@ MainTarget.
 \bibliography{refs/library}
 \end{document}
 ''')
+    write('project/paper/macros.tex', '% Preamble words are not prose.\n\\newcommand{\\pitexname}{Pitex editor}\n\\input{moremacros}\n')
+    write('project/paper/moremacros.tex', '\\newcommand{\\pitexmore}{More macro words}\n')
     write('project/paper/sections/intro.tex', '\\section{Introduction}\nChildTarget cites \\cite{sample}.\n\\input{sections/deep}\n')
     write('project/paper/sections/deep.tex', 'NestedTarget appears here.\n')
     write('project/paper/sections/results.tex', '\\section{Results}\nResultTarget appears here.\n')

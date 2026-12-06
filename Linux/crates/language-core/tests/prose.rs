@@ -77,3 +77,12 @@ fn environment_options_and_dimensions_are_not_prose() {
     assert_eq!(prose(source), ["Caption", "a", "b", "c", "Title", "end"]);
     assert_eq!(ProseText::word_count("\\begin{figure}[htbp]\n\\vspace{1em}Text\\\\[2pt]\n\\end{figure}"), 1);
 }
+
+#[test]
+fn preamble_inputs_stop_at_begin_document_and_skip_comments() {
+    let source = "\\documentclass{article}\n\\input{macros}\\usepackage[utf8]{inputenc}\n\
+                  % \\input{commented}\n\\include { defs/style.tex } 50\\% \\input{after-escaped}\n\
+                  \\includegraphics{fig}\\includeonly{x}\n\\begin{document}\n\\input{chapter}\n";
+    assert_eq!(ProseText::preamble_inputs(source), ["macros", "defs/style.tex", "after-escaped"]);
+    assert!(ProseText::preamble_inputs("\\input{body}").contains(&"body".to_string()));
+}

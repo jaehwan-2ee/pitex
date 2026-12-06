@@ -356,6 +356,25 @@ final class WorkspaceModel: ObservableObject {
     var gitRefreshInFlight = false
     let gitRuntime = GitPanelRuntime()
     @Published private(set) var wordCount = 0
+    /// Prose words in the active document's whole project (its main file and
+    /// every `\input`/`\include` below it); nil for a single-file document.
+    @Published private(set) var projectWordCount: Int?
+    /// The status bar's caret position and selection size. Its own object, so
+    /// a caret move redraws only the status bar, not the workspace views.
+    let caret = CaretStatusModel()
+    private var selectionWordsTask: Task<Void, Never>?
+
+    final class CaretStatusModel: ObservableObject {
+        @Published fileprivate(set) var status: CaretStatus?
+    }
+
+    struct CaretStatus: Equatable {
+        /// 1-based line and column; the column counts Unicode scalars.
+        var line: Int
+        var column: Int
+        /// Prose words in the selection, 0 without one.
+        var selectedWords: Int
+    }
     let registry = DocumentSessionRegistry()
     let settings = SettingsStore.shared
     /// Local builds, or the device's while a remote project is open.
@@ -1863,6 +1882,7 @@ final class WorkspaceModel: ObservableObject {
         pinnedBuildTarget = nil
         automaticBuildTarget = nil
         documentProject = DocumentProject()
+        projectWordCount = nil
         buildTargetMessage = nil
         consoleSection = .assistant
         outlineItems = []
@@ -1947,8 +1967,43 @@ final class WorkspaceModel: ObservableObject {
             object: textView,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.syncSelectionAttachment() }
+            Task { @MainActor [weak self] in
+                self?.syncSelectionAttachment()
+                self?.syncCaretStatus()
+            }
         }
+        syncCaretStatus()
+    }
+
+    private func syncCaretStatus() {
+        selectionWordsTask?.cancel()
+        guard let textView = environment?.editor.textView else {
+            caret.status = nil
+            return
+        }
+        let text = textView.string as NSString
+        let range = textView.selectedRange()
+        guard NSMaxRange(range) <= text.length else { return }
+        let (line, offset) = EditorContainerView.Coordinator.lineAndColumn(for: range.location, in: textView)
+        let column = text.substring(with: NSRange(location: range.location - offset, length: offset)).unicodeScalars.count + 1
+        // The selection keeps its last count until the debounced recount lands.
+        let previousWords = range.length == 0 ? 0 : caret.status?.selectedWords ?? 0
+        let status = CaretStatus(line: line, column: column, selectedWords: previousWords)
+        if caret.status != status { caret.status = status }
+        guard range.length > 0 else { return }
+        let selected = text.substring(with: range)
+        let markdown = activeDocumentIsMarkdown
+        selectionWordsTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let words = await Task.detached(priority: .userInitiated) { Self.countWords(selected, markdown: markdown) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.caret.status?.selectedWords = words
+        }
+    }
+
+    nonisolated static func countWords(_ text: String, markdown: Bool) -> Int {
+        markdown ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count : ProseText.wordCount(text)
     }
 
     private func syncSelectionAttachment() {
@@ -2602,10 +2657,8 @@ final class WorkspaceModel: ObservableObject {
                     buffers[url.resolvingSymlinksInPath().standardizedFileURL] = open.text
                 }
             }
-            let (count, disk) = await Task.detached(priority: .userInitiated) {
-                let wordCount = markdown
-                    ? text.split { $0 == " " || $0 == "\n" || $0 == "\t" }.count
-                    : ProseText.wordCount(text)
+            let (count, projectCount, disk) = await Task.detached(priority: .userInitiated) {
+                let wordCount = Self.countWords(text, markdown: markdown)
                 let activeTodoItems = activeTodo.map { Self.parseTodos(text, file: $0.1, url: $0.0) }
                 let disk = Self.readProjectDisk(
                     active: active, activeText: snapshot == nil ? nil : text, activeRevision: activeRevision,
@@ -2614,7 +2667,7 @@ final class WorkspaceModel: ObservableObject {
                     bufferTexts: buffers, bibtexCache: bibtexCache, cachedBibliographyKey: cachedBibliographyKey,
                     todoCache: existingTodoCache, labelCache: existingLabelCache
                 )
-                return (wordCount, disk)
+                return (wordCount, markdown ? nil : disk.projectWordCount, disk)
             }.value
             guard let self,
                   projectGeneration == myProjectGen,
@@ -2626,6 +2679,7 @@ final class WorkspaceModel: ObservableObject {
                   documentSnapshot?.revision == snapshot?.revision else { return }
             bibtexSnapshotCache = disk.bibtexCache
             if wordCount != count { wordCount = count }
+            if projectWordCount != projectCount { projectWordCount = projectCount }
             // Outline, labels, TODOs, and completion keys all arrive prebuilt
             // from the detached pass so main-actor application only assigns state.
             refreshBibliography(disk, resolverInputsCurrent: automaticBuildTarget == buildMain && projectFiles == files)
@@ -2670,6 +2724,7 @@ final class WorkspaceModel: ObservableObject {
     /// stats, parses, TODO scans, and label scans all run off the main actor.
     private struct ProjectDisk: Sendable {
         var project: DocumentProject
+        var projectWordCount: Int?
         var diskCache: [URL: TeXProjectResolver.DiskEntry]
         var bibliographyKey: [String]
         /// nil when `bibliographyKey` matches the cached parse.
@@ -2713,8 +2768,9 @@ final class WorkspaceModel: ObservableObject {
             texFiles: tex, active: active, activeText: activeText, mtimes: mtimes,
             resolver: &resolver, existingCache: labelCache
         )
+        let projectWordCount = resolver.projectWordCount(main: indexMain, active: active)
         return ProjectDisk(
-            project: project, diskCache: resolver.diskCache, bibliographyKey: key,
+            project: project, projectWordCount: projectWordCount, diskCache: resolver.diskCache, bibliographyKey: key,
             bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
             mtimes: mtimes, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
             todos: todos, projectLabels: labels

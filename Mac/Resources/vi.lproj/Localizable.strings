@@ -272,6 +272,9 @@
 "editor.disk_unchanged" = "Không có thay đổi trên đĩa";
 "editor.minimap" = "Minimap không khả dụng";
 "editor.words_unit" = "từ";
+"editor.line_column" = "Dòng %d, Cột %d";
+"editor.selected_words" = "Đã chọn %d từ";
+"editor.project_words" = "Dự án: %d từ";
 "editor.inline_completion_off" = "Gợi ý AI đang tắt";
 "editor.inline_completion_missing" = "Gợi ý nội tuyến bằng AI đang tắt: Pitex Agent chưa được cài đặt.";
 "editor.inline_completion_failed" = "Gợi ý nội tuyến bằng AI đang tắt: không khởi động được Pitex Agent (%@).";

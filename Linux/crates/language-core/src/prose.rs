@@ -231,3 +231,45 @@ impl ProseText {
             .count()
     }
 }
+
+impl ProseText {
+    /// `\input`/`\include` names before `\begin{document}`. Those files hold
+    /// macros, not prose, so the project word count leaves them out.
+    /// Mirrors Swift `ProseText.preambleInputs`.
+    pub fn preamble_inputs(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in source.lines() {
+            let code = uncommented(line);
+            if code.contains("\\begin{document}") {
+                break;
+            }
+            let mut rest = code;
+            while let Some(at) = rest.find('\\') {
+                rest = &rest[at + 1..];
+                let Some(tail) = rest.strip_prefix("input").or_else(|| rest.strip_prefix("include")) else {
+                    continue;
+                };
+                if let Some((arg, _)) = tail.trim_start().strip_prefix('{').and_then(|t| t.split_once('}')) {
+                    if !arg.trim().is_empty() {
+                        names.push(arg.trim().to_string());
+                    }
+                }
+            }
+        }
+        names
+    }
+}
+
+/// `line` up to its first unescaped `%`.
+fn uncommented(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'%' => return &line[..index],
+            _ => index += 1,
+        }
+    }
+    line
+}
