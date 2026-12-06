@@ -332,6 +332,20 @@ char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, co
     return finish(&buffer);
 }
 
+char *pitex_synctex_inputs(pitex_synctex *handle)
+{
+    text_buffer buffer = {NULL, 0, 0, 0};
+    synctex_node_p input;
+    const char *name;
+    start_budget(BUDGET_BASE + handle->parse_bytes); /* clears a stale budget_spent that finish() reads */
+    for (input = synctex_scanner_input(handle->scanner); input; input = synctex_node_sibling(input)) {
+        if ((name = synctex_node_get_name(input)) != NULL) {
+            append(&buffer, "Input:%i:%s\n", synctex_node_tag(input), name);
+        }
+    }
+    return finish(&buffer);
+}
+
 void pitex_synctex_free_text(char *text)
 {
     free(text);

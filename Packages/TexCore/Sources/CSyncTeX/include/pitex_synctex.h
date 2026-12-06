@@ -24,6 +24,8 @@ void pitex_synctex_close(pitex_synctex *handle);
 char *pitex_synctex_view(pitex_synctex *handle, const char *input, int line, int column, const char *output_label);
 /* `synctex edit -o page:x:y:output_label`. NULL only when out of memory. */
 char *pitex_synctex_edit(pitex_synctex *handle, int page, double x, double y, const char *output_label);
+/* Every `Input:tag:name` record the parse kept, one per line. NULL only when out of memory. */
+char *pitex_synctex_inputs(pitex_synctex *handle);
 void pitex_synctex_free_text(char *text);
 
 enum {

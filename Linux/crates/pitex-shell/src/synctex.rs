@@ -24,6 +24,7 @@ use synctex_core::native::SyncTeXIndex;
 use synctex_core::windows_spelling_to_parser_path;
 #[cfg(windows)]
 use synctex_core::cli_workspace::{CliWorkspace, PDF_FILE};
+use synctex_core::cli_workspace::{metadata_path, read_metadata};
 use crate::model::standardize;
 
 /// Re-roots a Windows path spelling (`C:\…`, `\\?\…`, `\\s\s`) to the
@@ -210,20 +211,21 @@ impl SyncTeXRunner {
         self.digest_cache.lock().unwrap().clear();
         let output_hash = self.file_digest(&pdf)?;
         let fingerprint = self.synctex_fingerprint(&pdf)?;
-        let plain = pdf.with_extension("synctex");
-        let gz = pdf.with_extension("synctex.gz");
-        let metadata: Vec<u8> = if gz.exists() {
-            // Native decode of the gzipped metadata — the Linux equivalent
-            // of `/usr/bin/gzip -cd` in the macOS implementation.
-            let data =
-                std::fs::read(&gz).map_err(|_| SyncTeXSupportError::MissingMetadata)?;
-            let mut out = Vec::new();
-            flate2::read::MultiGzDecoder::new(&data[..])
-                .read_to_end(&mut out)
-                .map_err(|_| SyncTeXSupportError::MissingMetadata)?;
-            out
-        } else {
-            std::fs::read(&plain).map_err(|_| SyncTeXSupportError::MissingMetadata)?
+        // Parse once per build: the index already holds the `Input:` table,
+        // so the file is read again only when the parse left no index. An
+        // index parsed from a file that changed under us would answer for
+        // another build; drop it and let the CLI path validate.
+        let mut index = SyncTeXIndex::open(&pdf)
+            .filter(|_| self.synctex_fingerprint(&pdf).ok() == Some(fingerprint));
+        let mut metadata = index.as_ref().and_then(SyncTeXIndex::input_lines);
+        // Windows' CLI path refuses non-UTF-8 metadata (ANSI-code-page Input
+        // paths), so the index must not answer differently there.
+        if cfg!(windows) && metadata.as_deref().is_some_and(|m| std::str::from_utf8(m).is_err()) {
+            (index, metadata) = (None, None);
+        }
+        let metadata = match metadata {
+            Some(metadata) => metadata,
+            None => read_metadata(&pdf).map_err(|_| SyncTeXSupportError::MissingMetadata)?,
         };
         let text = String::from_utf8_lossy(&metadata);
         // Parse inputs line by line — one malformed or unresolvable entry
@@ -257,15 +259,7 @@ impl SyncTeXRunner {
         let original_root = derive_original_root(main_relative, &inputs);
         let source_paths =
             map_source_paths(&root, &source_root, original_root.as_deref(), &inputs);
-        // An index parsed from a file that changed under us would answer
-        // for another build; drop it and let the CLI path validate. Windows'
-        // CLI path refuses non-UTF-8 metadata (ANSI-code-page Input paths),
-        // so the index must not answer differently there.
-        let index = (!cfg!(windows) || std::str::from_utf8(&metadata).is_ok())
-            .then(|| SyncTeXIndex::open(&pdf))
-            .flatten()
-            .filter(|_| self.synctex_fingerprint(&pdf).ok() == Some(fingerprint))
-            .map(Arc::new);
+        let index = index.map(Arc::new);
         Ok(SyncTeXBinding {
             revision: SyncTeXRevision::new(build_id, fingerprint)
                 .map_err(|e| SyncTeXSupportError::Query(e.to_string()))?,
@@ -742,10 +736,7 @@ impl SyncTeXRunner {
 
     /// First 8 SHA-256 bytes of the `.synctex(.gz)` file next to the PDF.
     fn synctex_fingerprint(&self, pdf_url: &Path) -> Result<u64, SyncTeXSupportError> {
-        let gz = pdf_url.with_extension("synctex.gz");
-        let plain = pdf_url.with_extension("synctex");
-        let metadata = if gz.exists() { gz } else { plain };
-        let digest = self.file_digest(&metadata)?;
+        let digest = self.file_digest(&metadata_path(pdf_url))?;
         u64::from_str_radix(&digest[..16], 16).map_err(|_| SyncTeXSupportError::MissingMetadata)
     }
 
