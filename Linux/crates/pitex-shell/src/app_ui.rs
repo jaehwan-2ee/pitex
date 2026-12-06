@@ -28,7 +28,7 @@ use crate::compat;
 use settings_feature::{BuildPreferences, EditorPreferences, PersistedSettings, ShellExecutionPreference};
 
 use gtk_editor_adapter::{FnSessionClient, GtkEditorAdapter, SessionClient};
-use language_core::TeXDialect;
+use language_core::{ReferenceToken, ReferenceTokenKind, TeXDialect};
 
 use crate::agent::{AgentCoordinator, AgentSelectionAttachment};
 use crate::ghost_completion::{CompletionContext, GhostCompletionCoordinator};
@@ -36,7 +36,7 @@ use crate::l10n::{resolve_language, tr, tr1, trn};
 use project_core::search::{SearchMatch, SearchOptions};
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
-    ConsoleSection, DocumentTodoItem, NewDocumentFormat, SidebarSection, TodoLineEdit,
+    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, RenameError, SidebarSection, TodoLineEdit,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -2254,6 +2254,167 @@ impl AppState {
         }
         self.refresh_git_diff();
         self.drain_side_effects();
+    }
+
+    /// The visible editor's live text and the caret's UTF-8 offset in it.
+    fn caret_text(&self) -> Option<(String, usize)> {
+        if self.editor_stack_child() != "editor" {
+            return None;
+        }
+        let buffer = self.editor.as_ref()?.buffer();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        let caret = buffer.iter_at_mark(&buffer.get_insert()).offset() as usize;
+        let offset = text.char_indices().nth(caret).map_or(text.len(), |(byte, _)| byte);
+        Some((text, offset))
+    }
+
+    /// Quick Open: the project's source files by fuzzy path.
+    pub fn quick_open_action(&mut self) {
+        let files = self.model.quick_open_paths();
+        let candidates: Vec<String> = files.keys().cloned().collect();
+        show_picker(
+            "navigation.quick_open_placeholder",
+            move |query| {
+                project_core::QuickOpen::filter(query, &candidates)
+                    .into_iter()
+                    .map(|path| {
+                        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                        let row = ListRow { detail: folder.to_string(), ..ListRow::text(name) };
+                        (row, path)
+                    })
+                    .collect()
+            },
+            move |_, path| {
+                if let Some(url) = path.and_then(|path| files.get(&path).cloned()) {
+                    with_app_state_mut(move |st| st.activate_document(url));
+                }
+            },
+        );
+    }
+
+    /// Go to Line: `N` or `N:C` in the active document.
+    pub fn go_to_line_action(&mut self) {
+        if self.editor_stack_child() != "editor" {
+            return;
+        }
+        show_picker("navigation.go_to_line_placeholder", |_| Vec::<(ListRow, ())>::new(), |query, _| {
+            let query = query.to_string();
+            with_app_state_mut(move |st| {
+                let lines = st.editor.as_ref().map_or(1, |editor| editor.buffer().line_count().max(1) as usize);
+                if let Some((line, column)) = WorkspaceModel::go_to_line_target(&query, lines) {
+                    st.jump_to(line, column, false);
+                }
+            });
+        });
+    }
+
+    /// Go to Symbol: the project outline, then its labels.
+    pub fn go_to_symbol_action(&mut self) {
+        let detail = |file: &Path, line: usize| {
+            format!("{}:{line}", file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+        };
+        let symbols: Vec<(String, i32, String, PathBuf, usize)> = self
+            .model
+            .outline_items
+            .iter()
+            .map(|i| (i.title.clone(), 8 + i.level as i32 * 10, detail(&i.file, i.line), i.file.clone(), i.line))
+            .chain(self.model.label_items.iter().map(|i| (i.name.clone(), 8, detail(&i.file, i.line), i.file.clone(), i.line)))
+            .collect();
+        show_picker(
+            "navigation.go_to_symbol_placeholder",
+            move |query| {
+                let query = query.to_lowercase();
+                symbols
+                    .iter()
+                    .filter(|(title, ..)| title.to_lowercase().contains(&query))
+                    .map(|(title, indent, detail, file, line)| {
+                        (ListRow { indent: *indent, detail: detail.clone(), ..ListRow::text(title) }, (file.clone(), *line))
+                    })
+                    .collect()
+            },
+            |_, target| {
+                if let Some((file, line)) = target {
+                    with_app_state_mut(move |st| st.open_at(file, line, 0));
+                }
+            },
+        );
+    }
+
+    /// Go to Definition (F12) for the reference at the caret.
+    pub fn go_to_definition_action(&mut self) {
+        let Some((text, offset)) = self.caret_text() else { return };
+        match self.model.definition_at(&text, offset) {
+            Some(Definition::Source(path, line, column)) => self.open_at(path, line, column),
+            Some(Definition::External(path)) => self.open_external(&path),
+            Some(Definition::Missing(key)) => self.toast(&tr1(self.language, "navigation.no_definition", &key)),
+            None => {}
+        }
+    }
+
+    /// Rename Label (F2) for the label or reference at the caret.
+    #[allow(deprecated)]
+    pub fn rename_label_action(&mut self) {
+        let Some((text, offset)) = self.caret_text() else { return };
+        let Some(token) = ReferenceToken::at(&text, offset)
+            .filter(|t| matches!(t.kind, ReferenceTokenKind::Label | ReferenceTokenKind::Reference))
+        else {
+            return;
+        };
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            &tr(lang, "navigation.rename_title"),
+        );
+        dialog.set_secondary_text(Some(&tr1(lang, "navigation.rename_message", &token.key)));
+        let entry = gtk4::Entry::new();
+        entry.set_text(&token.key);
+        entry.set_activates_default(true);
+        entry.select_region(0, -1);
+        dialog.message_area().downcast::<gtk4::Box>().unwrap().append(&entry);
+        dialog.add_button(&tr(lang, "navigation.cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "navigation.rename_button"), gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        let old = token.key;
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let (old, new) = (old.clone(), entry.text().to_string());
+                with_app_state_mut(move |st| st.apply_rename_label(&old, &new));
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    fn apply_rename_label(&mut self, old: &str, new: &str) {
+        let lang = self.language;
+        let editor_text = self.editor.as_ref().map(|editor| {
+            let buffer = editor.buffer();
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
+        });
+        let note = match self.model.rename_label(old, new, editor_text) {
+            Err(RenameError::Invalid) => tr(lang, "navigation.rename_invalid"),
+            Err(RenameError::Exists(name)) => tr1(lang, "navigation.rename_exists", &name),
+            Err(RenameError::Dirty(file)) => {
+                let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                tr1(lang, "navigation.rename_dirty", &name)
+            }
+            Ok(done) => {
+                if let (Some((range, text)), Some(editor)) = (done.active_edit.clone(), self.editor.clone()) {
+                    crate::search::apply_utf16_edit(editor.buffer(), range, &text);
+                    self.refresh_after_document_change();
+                }
+                self.model.refresh_structure();
+                self.refresh_sidebar();
+                trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()])
+            }
+        };
+        self.toast(&note);
     }
 
     pub fn filtered_issues(&self) -> Vec<build_core::BuildIssueRecord> {
@@ -6171,6 +6332,114 @@ pub(crate) fn set_rows(store: &gio::ListStore, rows: Vec<ListRow>) {
     store.splice(0, store.n_items(), &rows);
 }
 
+/// Quick Open, Go to Line and Go to Symbol: a filter field over a
+/// `row_list` in a popover at the top of the editor. Up and Down move the
+/// selection, Enter or a click accepts, Escape closes. `rows` lists a
+/// query's rows with the value each accepts; `accept` gets the query and
+/// the selected value (None without rows).
+fn show_picker<T: Clone + 'static>(
+    placeholder_key: &str,
+    rows: impl Fn(&str) -> Vec<(ListRow, T)> + 'static,
+    accept: impl Fn(&str, Option<T>) + 'static,
+) {
+    let Some(anchor) = UI.with(|ui| ui.editor_stack.borrow().clone()) else { return };
+    let focus = anchor.root().and_then(|root| root.focus()).map(|widget| widget.downgrade());
+    let popover = gtk4::Popover::new();
+    popover.set_has_arrow(false);
+    popover.set_position(gtk4::PositionType::Bottom);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(anchor.width() / 2, 0, 1, 1)));
+    let column = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    column.set_width_request(480);
+    column.set_margin_top(6);
+    column.set_margin_bottom(6);
+    column.set_margin_start(6);
+    column.set_margin_end(6);
+    let search = gtk4::SearchEntry::new();
+    search.set_placeholder_text(Some(&tr(language(), placeholder_key)));
+    a11y(&search, "pitex.navigation.picker", placeholder_key);
+    let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let values: Rc<RefCell<Vec<T>>> = Rc::default();
+    let choose = {
+        let (popover, search, values) = (popover.downgrade(), search.downgrade(), values.clone());
+        Rc::new(move |position: u32| {
+            let (Some(popover), Some(search)) = (popover.upgrade(), search.upgrade()) else { return };
+            let value = values.borrow().get(position as usize).cloned();
+            let query = search.text().to_string();
+            popover.popdown();
+            accept(&query, value);
+        })
+    };
+    let list = row_list(&store, {
+        let choose = choose.clone();
+        move |position| choose(position)
+    });
+    let selection = gtk4::SingleSelection::new(Some(store.clone()));
+    list.set_model(Some(&selection));
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    // A fixed height: the popover keeps its first size when the list shrinks.
+    scroll.set_min_content_height(320);
+    scroll.set_max_content_height(320);
+    scroll.set_child(Some(&list));
+    let refill = {
+        let (store, selection, values) = (store.clone(), selection.clone(), values.clone());
+        move |query: &str| {
+            let (shown, accepted): (Vec<ListRow>, Vec<T>) = rows(query).into_iter().unzip();
+            set_rows(&store, shown);
+            *values.borrow_mut() = accepted;
+            selection.set_selected(0);
+        }
+    };
+    refill("");
+    scroll.set_visible(store.n_items() > 0);
+    search.connect_search_changed(move |entry| refill(&entry.text()));
+    {
+        let selection = selection.clone();
+        search.connect_activate(move |_| choose(selection.selected()));
+    }
+    {
+        let popover = popover.downgrade();
+        search.connect_stop_search(move |_| {
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
+        });
+    }
+    {
+        let keys = gtk4::EventControllerKey::new();
+        let list = list.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let step: i64 = match key {
+                gdk::Key::Down => 1,
+                gdk::Key::Up => -1,
+                _ => return glib::Propagation::Proceed,
+            };
+            let count = i64::from(selection.n_items());
+            if count > 0 {
+                let current = selection.selected();
+                let next = if current == gtk4::INVALID_LIST_POSITION { 0 } else { (i64::from(current) + step).clamp(0, count - 1) };
+                selection.set_selected(next as u32);
+                // GtkListBase's own action (GTK 4.0+); `ListView::scroll_to` needs 4.12.
+                let _ = list.activate_action("list.scroll-to-item", Some(&(next as u32).to_variant()));
+            }
+            glib::Propagation::Stop
+        });
+        search.add_controller(keys);
+    }
+    column.append(&search);
+    column.append(&scroll);
+    popover.set_child(Some(&column));
+    popover.set_parent(&anchor);
+    popover.connect_closed(move |popover| {
+        if let Some(widget) = focus.as_ref().and_then(|w| w.upgrade()) {
+            widget.grab_focus();
+        }
+        popover.unparent();
+    });
+    popover.popup();
+    search.grab_focus();
+}
+
 /// Update a `gio::ListStore` of `BoxedAnyObject<T>` with minimal splices so
 /// `gtk4::ListView` keeps its pooled row widgets and scroll position across
 /// small updates (such as moving the active-file highlight or toggling one folder).
@@ -8506,6 +8775,17 @@ fn build_chrome(
         Some("win.sendsel"),
     );
     primary.append_section(Some(&tr(lang, "command.project")), &edit_section);
+    let navigation_section = gio::Menu::new();
+    for (key, action) in [
+        ("command.quick_open", "win.quickopen"),
+        ("command.go_to_line", "win.gotoline"),
+        ("command.go_to_symbol", "win.gotosymbol"),
+        ("command.go_to_definition", "win.gotodefinition"),
+        ("command.rename_label", "win.renamelabel"),
+    ] {
+        navigation_section.append(Some(&tr(lang, key)), Some(action));
+    }
+    primary.append_section(None, &navigation_section);
     let build_section = gio::Menu::new();
     build_section.append(Some(&tr(lang, "command.build")), Some("win.build"));
     build_section.append(
@@ -8651,13 +8931,19 @@ fn build_chrome(
     }
 
     // ── keyboard shortcuts — the macOS `AppCommands` accelerator surface:
-    // ⌘N new, ⌘O open, ⌘P pin, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
+    // ⌘N new, ⌘O open, ⌘P quick open, ⌘⇧P pin, ⌘L go to line (Ctrl+G
+    // here), ⌘⇧O go to symbol, F12 definition, F2 rename label, ⌘W close, ⌘S save, ⌘⇧S save-as, ⌘⌥S save-all,
     // ⌘/ comment, ⌘⇧A send-selection, ⌘B build, ⌘. cancel, ⌘⌃B custom,
     // ⌘⇧J sync, ⌘T left sidebar, ⌘⌥P inspector, ⌘⇧Y bottom panel. (⌘ maps to
     // Ctrl; macOS Control+Command pairs map to Ctrl+Alt here.)
     app.set_accels_for_action("win.newdoc", &["<Control>n"]);
     app.set_accels_for_action("win.open", &["<Control>o"]);
-    app.set_accels_for_action("win.pintarget", &["<Control>p"]);
+    app.set_accels_for_action("win.quickopen", &["<Control>p"]);
+    app.set_accels_for_action("win.pintarget", &["<Control><Shift>p"]);
+    app.set_accels_for_action("win.gotoline", &["<Control>g"]);
+    app.set_accels_for_action("win.gotosymbol", &["<Control><Shift>o"]);
+    app.set_accels_for_action("win.gotodefinition", &["F12"]);
+    app.set_accels_for_action("win.renamelabel", &["F2"]);
     app.set_accels_for_action("win.close", &["<Control>w"]);
     app.set_accels_for_action("win.save", &["<Control>s"]);
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
@@ -8730,6 +9016,19 @@ fn build_chrome(
         pin_action.connect_activate(move |_, _| state.borrow_mut().pin_target_action());
     }
     window.add_action(&pin_action);
+    let navigation_actions: [(&str, fn(&mut AppState)); 5] = [
+        ("quickopen", AppState::quick_open_action),
+        ("gotoline", AppState::go_to_line_action),
+        ("gotosymbol", AppState::go_to_symbol_action),
+        ("gotodefinition", AppState::go_to_definition_action),
+        ("renamelabel", AppState::rename_label_action),
+    ];
+    for (name, run) in navigation_actions {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| run(&mut state.borrow_mut()));
+        window.add_action(&action);
+    }
     let close_action = gio::SimpleAction::new("close", None);
     {
         let state = state.clone();
@@ -11928,6 +12227,168 @@ mod issue_navigation_tests {
         assert_eq!(marks(1, Some("pitex.issue.warning")).len(), 1, "the activated chapter shows its issue");
         step("win.nextissue", "main.tex", 0, 0);
         step("win.previousissue", "chapters/a.tex", 1, 4);
+
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod navigation_tests {
+    use super::*;
+
+    fn drive_until(label: &str, condition: impl Fn() -> bool) {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn descendant<T: IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Option<T> {
+        if let Ok(found) = root.clone().downcast::<T>() {
+            return Some(found);
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = descendant::<T>(&widget) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    /// The picker popover open on the editor.
+    fn picker() -> Option<gtk4::Popover> {
+        let stack = UI.with(|ui| ui.editor_stack.borrow().clone())?;
+        let mut child = stack.first_child();
+        while let Some(widget) = child {
+            if let Some(popover) = widget.downcast_ref::<gtk4::Popover>().filter(|p| p.is_visible()) {
+                return Some(popover.clone());
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    /// Types `query` into the open picker, waits for `rows` rows, and
+    /// presses Enter.
+    fn pick(query: &str, rows: u32) {
+        drive_until("the picker opens", || picker().is_some());
+        let popover = picker().unwrap();
+        let search = descendant::<gtk4::SearchEntry>(popover.upcast_ref()).unwrap();
+        let list = descendant::<gtk4::ListView>(popover.upcast_ref()).unwrap();
+        search.set_text(query);
+        drive_until(&format!("{query} lists {rows} rows"), || {
+            list.model().is_some_and(|m| m.n_items() == rows) && search.text() == query
+        });
+        if let Ok(out) = std::env::var("PITEX_NAVIGATION_SHOT") {
+            let resized = std::time::Instant::now() + Duration::from_millis(300);
+            drive_until("the popover fits its rows", || std::time::Instant::now() > resized);
+            let widget = popover.upcast_ref::<gtk4::Widget>();
+            let snapshot = gtk4::Snapshot::new();
+            gtk4::WidgetPaintable::new(Some(widget)).snapshot(&snapshot, widget.width() as f64, widget.height() as f64);
+            if let Some(node) = snapshot.to_node() {
+                let texture = popover.renderer().unwrap().render_texture(&node, None);
+                texture.save_to_png(format!("{out}-{}.png", query.replace(['/', ':'], "_"))).unwrap();
+            }
+        }
+        search.emit_by_name::<()>("activate", &[]);
+        drive_until("the picker closes", || picker().is_none());
+    }
+
+    /// Go to Definition, Go to Line, Go to Symbol, Quick Open and Rename
+    /// Label through their window actions, as the keys and menu run them.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    #[allow(deprecated)]
+    fn navigation_commands_move_the_caret_open_files_and_rename_labels() {
+        let root = std::env::temp_dir().join(format!("pitex-navigation-ui-{}", std::process::id()));
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("chapters")).unwrap();
+        let main = project.join("main.tex");
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\\label{sec:intro}\nSee \\ref{sec:intro}.\n\\input{chapters/a}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("chapters/a.tex"), "\\section{A}\nBack to \\ref{sec:intro}.\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.NavigationCommands").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "navigation-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main.clone());
+        drive_until("the project opens and is indexed", || {
+            let s = state.borrow();
+            matches!(s.model.phase, WorkspacePhase::Ready) && s.editor.is_some() && s.model.label_items.len() == 1
+        });
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let editor = || state.borrow().editor.as_ref().unwrap().clone();
+        let caret = || {
+            let buffer = editor().buffer().clone();
+            let at = buffer.iter_at_mark(&buffer.get_insert());
+            let file = state.borrow().model.document_snapshot.as_ref().unwrap().path.raw_value().to_string();
+            (file, at.line(), at.line_offset())
+        };
+        let run = |action: &str| WidgetExt::activate_action(&window, action, None).unwrap();
+        let place = |line: i32, column: i32| {
+            let buffer = editor().buffer().clone();
+            buffer.place_cursor(&buffer.iter_at_line_offset(line, column).unwrap());
+        };
+        let at = |file: &str, line: i32, column: i32| (file.to_string(), line, column);
+
+        place(3, 12);
+        run("win.gotodefinition");
+        drive_until("F12 reaches the label", || caret() == at("main.tex", 2, 15));
+
+        run("win.gotoline");
+        pick("4:3", 0);
+        drive_until("Go to Line reaches 4:3", || caret() == at("main.tex", 3, 2));
+
+        run("win.gotosymbol");
+        pick("sec:intro", 1);
+        drive_until("Go to Symbol reaches the label's line", || caret() == at("main.tex", 2, 0));
+
+        run("win.quickopen");
+        pick("chap", 1);
+        drive_until("Quick Open activates the chapter", || caret().0 == "chapters/a.tex");
+
+        place(1, 15);
+        run("win.renamelabel");
+        let dialog = || {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::MessageDialog>().ok())
+                .find(|d| d.is_visible())
+        };
+        drive_until("F2 asks for the new name", || dialog().is_some());
+        let dialog = dialog().unwrap();
+        let entry = descendant::<gtk4::Entry>(dialog.upcast_ref()).unwrap();
+        assert_eq!(entry.text(), "sec:intro");
+        entry.set_text("sec:start");
+        dialog.response(gtk4::ResponseType::Accept);
+        drive_until("the rename reaches the chapter buffer and main.tex on disk", || {
+            editor().text().contains("\\ref{sec:start}")
+                && std::fs::read_to_string(&main).unwrap().contains("\\label{sec:start}\nSee \\ref{sec:start}")
+        });
 
         state.borrow_mut().shutdown_agent();
         window.close();

@@ -31,7 +31,7 @@ use document_session_core::{
 use git_core::{GitCommit, GitStatus};
 use language_core::{
     BibTeXEntry, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
-    ProjectLanguageIndex, ReferenceKind, SourceLocation, TeXDialect,
+    ProjectLanguageIndex, ReferenceKind, ReferenceToken, ReferenceTokenKind, SourceLocation, TeXDialect,
 };
 use project_core::search::{CompiledSearch, InvalidPattern, SearchMatch, SearchOptions};
 use project_core::ProjectFile;
@@ -227,6 +227,34 @@ pub struct BibliographyItem {
     pub url: PathBuf,
     /// 1-based line of the entry's `@`.
     pub line: usize,
+}
+
+/// Where Go to Definition leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Definition {
+    /// A source position: 1-based line and char column.
+    Source(PathBuf, usize, usize),
+    /// A graphic, which opens in the system's default app.
+    External(PathBuf),
+    /// The key has no target.
+    Missing(String),
+}
+
+/// Why Rename Label changed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameError {
+    Invalid,
+    Exists(String),
+    /// An open file other than the active one uses the label and has
+    /// unsaved changes.
+    Dirty(PathBuf),
+}
+
+/// The last project index with each source ID's file and the root's ID.
+struct RetainedIndex {
+    index: ProjectLanguageIndex,
+    files: HashMap<String, PathBuf>,
+    root: String,
 }
 
 /// `DocumentTodoItem` — one `% TODO:`/`% DONE:` comment collected from the
@@ -1283,19 +1311,24 @@ impl TeXProjectResolver {
                 directories.extend(graphics_paths.iter().map(|p| base.join(p)));
                 directories.extend(scan.graphics_paths.iter().map(|p| base.join(p)));
                 for name in &scan.graphics {
-                    let names: Vec<_> = if Path::new(name).extension().is_none() {
-                        ["pdf", "png", "jpg", "jpeg", "eps", "svg"].iter().map(|ext| format!("{name}.{ext}")).collect()
-                    } else { vec![name.clone()] };
-                    let target = directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-                        .find(|p| is_readable_file(p));
-                    if let Some(target) = target {
-                        let target = Self::canonical(&target);
+                    if let Some(target) = Self::graphic_target(&directories, name) {
                         if !targets.contains(&target) { targets.push(target); }
                     }
                 }
             }
         }
         targets
+    }
+
+    /// The first readable `name` in `directories`, canonical, trying the
+    /// image extensions the build accepts when it has none.
+    fn graphic_target(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
+        let names: Vec<_> = if Path::new(name).extension().is_none() {
+            ["pdf", "png", "jpg", "jpeg", "eps", "svg"].iter().map(|ext| format!("{name}.{ext}")).collect()
+        } else { vec![name.to_string()] };
+        directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+            .find(|p| is_readable_file(p))
+            .map(|p| Self::canonical(&p))
     }
 
     /// The canonical file `name` in `file` names (`.ext` added when it has
@@ -1742,6 +1775,8 @@ pub struct WorkspaceModel {
     indexed_alone: bool,
     /// `\bibitem` keys from the last index.
     indexed_bibitems: Vec<String>,
+    /// What Go to Definition resolves against.
+    language_index: Option<RetainedIndex>,
     /// Merged project macros, environments and packages from every project
     /// .tex plus the active document — feeds command/environment candidates.
     pub project_vocabulary: language_core::CompletionVocabulary,
@@ -1897,6 +1932,7 @@ impl WorkspaceModel {
             project_label_keys: BTreeSet::new(),
             indexed_alone: true,
             indexed_bibitems: Vec::new(),
+            language_index: None,
             citation_keys: BTreeSet::new(),
             project_vocabulary: Default::default(),
             label_scan_cache: HashMap::new(),
@@ -3283,6 +3319,7 @@ impl WorkspaceModel {
         self.static_issues.clear();
         self.indexed_alone = true;
         self.indexed_bibitems.clear();
+        self.language_index = None;
         let Some(active) = self.active_document_url.clone().map(standardize) else { return };
         let (root, files, alone) = match self.build_source_url().map(standardize) {
             Some(target) if dependencies.contains(&active) => (target, dependencies.clone(), false),
@@ -3398,6 +3435,7 @@ impl WorkspaceModel {
                 LanguageDiagnostic::MalformedGroup { .. } => {}
             }
         }
+        self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root) });
     }
 
     /// The Issues pane list: build issues, then static diagnostics.
@@ -3785,6 +3823,131 @@ impl WorkspaceModel {
             }
         }
         Ok(done)
+    }
+
+    /// Go to Definition for the reference at `utf8_offset` of the active
+    /// document's live `text`, against the last project index. None when
+    /// the caret is on no reference.
+    pub fn definition_at(&mut self, text: &str, utf8_offset: usize) -> Option<Definition> {
+        let token = ReferenceToken::at(text, utf8_offset)?;
+        let missing = Definition::Missing(token.key.clone());
+        let Some(active) = self.active_document_url.clone().map(standardize) else { return Some(missing) };
+        if token.kind == ReferenceTokenKind::Graphic {
+            return Some(self.graphic_file(&token.key, &active).map_or(missing, Definition::External));
+        }
+        let Some(retained) = &self.language_index else { return Some(missing) };
+        let Some(location) = retained.index.definition(&token, &index_source_id(&active), &retained.root) else {
+            return Some(missing);
+        };
+        let file = retained.files.get(&location.source_id).cloned().unwrap_or_else(|| {
+            // `index_source_id` roots Windows paths as `/C:/…`.
+            let id = location.source_id.as_str();
+            PathBuf::from(id.strip_prefix('/').filter(|rest| rest.get(1..2) == Some(":")).unwrap_or(id))
+        });
+        if !file.is_file() {
+            return Some(missing);
+        }
+        let (line, column) = retained.index.snapshots.get(&location.source_id).map_or((1, 0), |snapshot| {
+            let before = &snapshot.source[..location.range.utf8_offset as usize];
+            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+            (before.matches('\n').count() + 1, before[line_start..].chars().count())
+        });
+        Some(Definition::Source(file, line, column))
+    }
+
+    /// `\includegraphics{name}` in `file`, found the way the build finds it:
+    /// beside the build root, beside `file`, then in each `\graphicspath`.
+    fn graphic_file(&mut self, name: &str, file: &Path) -> Option<PathBuf> {
+        let main = self.build_source_url().map(standardize).unwrap_or_else(|| file.to_path_buf());
+        let base = main.parent()?.to_path_buf();
+        let mut directories = vec![base.clone(), file.parent()?.to_path_buf()];
+        for source in [main.as_path(), file] {
+            if let Some((_, _, scan)) = self.project_resolver.snapshot_entry(source) {
+                directories.extend(scan.graphics_paths.iter().map(|p| base.join(p)));
+            }
+        }
+        TeXProjectResolver::graphic_target(&directories, name)
+    }
+
+    /// Rename Label in every project .tex file that uses `old`: the active
+    /// document's change comes back as one editor edit (`editor_text` is
+    /// its buffer), the others are rewritten on disk. Nothing changes when
+    /// an open file other than the active one uses `old` and has unsaved
+    /// edits.
+    pub fn rename_label(&mut self, old: &str, new: &str, editor_text: Option<String>) -> Result<ProjectReplace, RenameError> {
+        if !ProjectLanguageIndex::is_valid_label(new) {
+            return Err(RenameError::Invalid);
+        }
+        if self.project_label_keys.contains(new) {
+            return Err(RenameError::Exists(new.to_string()));
+        }
+        let is_tex = |url: &Path| url.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"));
+        let mut files: Vec<PathBuf> = self.project_files.iter().filter(|url| is_tex(url)).cloned().collect();
+        if let Some(active) = self.active_document_url.clone().filter(|url| is_tex(url) && !files.contains(url)) {
+            files.push(active);
+        }
+        let mut changes = Vec::new();
+        for url in files {
+            let active = self.is_active_document(&url);
+            let text = if active {
+                editor_text.clone().or_else(|| self.live_text(&url))
+            } else {
+                self.live_text(&url).or_else(|| read_text_capped(&url))
+            };
+            let Some(text) = text else { continue };
+            let (new_text, count) = ProjectLanguageIndex::rename_label(&text, old, new);
+            if count == 0 {
+                continue;
+            }
+            if !active && self.unsaved_in_background(&url) {
+                return Err(RenameError::Dirty(url));
+            }
+            changes.push((url, active.then(|| project_core::search::changed_span(&text, &new_text)), count));
+        }
+        let mut done = ProjectReplace::default();
+        for (url, active_edit, mut count) in changes {
+            if active_edit.is_some() {
+                done.active_edit = active_edit;
+            } else {
+                match self.transform_file_on_disk(&url, |disk| {
+                    let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
+                    count = n;
+                    (n > 0).then_some(new_text)
+                }) {
+                    DiskTransform::Saved => {}
+                    DiskTransform::Dirty => {
+                        done.skipped.push(url);
+                        continue;
+                    }
+                    DiskTransform::NotWritten => continue,
+                }
+            }
+            done.files += 1;
+            done.matches += count;
+        }
+        Ok(done)
+    }
+
+    /// Quick Open's candidates: each project source file by its relative
+    /// path.
+    pub fn quick_open_paths(&self) -> HashMap<String, PathBuf> {
+        let Some(root) = &self.project_url else { return HashMap::new() };
+        self.project_files
+            .iter()
+            .filter(|url| Self::is_source_file(url))
+            .filter_map(|url| Some((Self::relative_path(url, root).ok()?.raw_value().to_string(), url.clone())))
+            .collect()
+    }
+
+    /// Go to Line's `N` or `N:C` (1-based) as a 1-based line clamped to
+    /// `line_count` and a 0-based char column. None for anything else.
+    pub fn go_to_line_target(input: &str, line_count: usize) -> Option<(usize, usize)> {
+        let positive = |text: &str| text.trim().parse::<usize>().ok().filter(|&n| n > 0);
+        let (line, column) = match input.split_once(':') {
+            Some((line, column)) => (positive(line)?, positive(column)?),
+            None => (positive(input)?, 1),
+        };
+        Some((line.min(line_count.max(1)), column - 1))
     }
 
     /// `openTodo` — same-file items publish `on_jump_to` immediately;

@@ -1,0 +1,137 @@
+//! Go to Definition, Rename Label, Quick Open and Go to Line at the model
+//! level: definitions resolve against the project index the last structure
+//! refresh kept, and a rename either rewrites every file that uses the
+//! label or, when an unsaved open file uses it, changes nothing.
+
+use document_session_core::{DocumentMutation, DocumentSession};
+use pitex_shell::model::{standardize, Definition, RenameError, WorkspaceMessage, WorkspaceModel};
+use project_core::ProjectFile;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::time::Duration;
+use tex_domain::{NormalizedRelativePath, StableDocumentID};
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(tag: &str) -> TempDir {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("pitex-navigation-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDir(standardize(dir))
+}
+
+fn write(path: &Path, text: &str) -> PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    standardize(path.to_path_buf())
+}
+
+fn activate(model: &mut WorkspaceModel, url: &Path) {
+    let (tx, rx) = channel();
+    model.activate_document(url.to_path_buf(), tx);
+    match rx.recv_timeout(Duration::from_secs(10)).expect("activation reported back") {
+        WorkspaceMessage::ActivateFinished { generation, root, result } => {
+            assert!(model.finish_activate(generation, root, result).is_some_and(|r| r.is_ok()));
+        }
+        other => panic!("expected ActivateFinished, got {other:?}"),
+    }
+}
+
+const MAIN: &str = "\\documentclass{article}\n\\graphicspath{{figs/}}\n\\begin{document}\n\\input{chapters/intro}\n\
+                    See \\ref{sec:intro} and \\cite{knuth}.\n\\includegraphics{plot} \\ref{missing}\n\
+                    \\bibliography{refs}\n\\end{document}\n";
+
+#[test]
+fn go_to_definition_follows_labels_citations_includes_and_graphics() {
+    let dir = temp_dir("definition");
+    let main = write(&dir.0.join("main.tex"), MAIN);
+    let intro = write(&dir.0.join("chapters/intro.tex"), "\\section{Intro}\nText \\label{sec:intro}\n");
+    let bib = write(&dir.0.join("refs.bib"), "% header\n@book{knuth, title={TAOCP}}\n");
+    let plot = write(&dir.0.join("figs/plot.png"), "png");
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), intro.clone(), bib.clone(), plot.clone()];
+    model.automatic_build_target = Some(main.clone());
+    model.active_document_url = Some(main.clone());
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("main").unwrap(),
+        path: NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    model.document_snapshot = Some(DocumentSession::new(&file, MAIN.into(), None).snapshot());
+    model.refresh_structure();
+
+    let mut at = |needle: &str| model.definition_at(MAIN, MAIN.find(needle).unwrap() + 2);
+    assert_eq!(at("sec:intro"), Some(Definition::Source(intro.clone(), 2, 5)));
+    assert_eq!(at("knuth"), Some(Definition::Source(bib, 2, 0)));
+    assert_eq!(at("chapters/intro"), Some(Definition::Source(intro, 1, 0)));
+    assert_eq!(at("plot"), Some(Definition::External(plot)));
+    assert_eq!(at("missing"), Some(Definition::Missing("missing".into())));
+    assert_eq!(at("See"), None);
+}
+
+#[test]
+fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file() {
+    let dir = temp_dir("rename");
+    let main_text = "\\section{A}\\label{a}\nSee \\ref{a}.\n";
+    let main = write(&dir.0.join("main.tex"), main_text);
+    let other = write(&dir.0.join("other.tex"), "\\ref{a} and \\ref{ab}\n");
+    let dirty = write(&dir.0.join("dirty.tex"), "nothing\n");
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), other.clone(), dirty.clone()];
+    activate(&mut model, &dirty);
+    let draft = model.registered_sessions[0].clone();
+    draft.apply(DocumentMutation::ReplaceText("\\ref{a}\n".into()), 0).unwrap();
+    activate(&mut model, &main);
+
+    assert_eq!(model.rename_label("a", "b c", None), Err(RenameError::Invalid));
+    assert_eq!(model.rename_label("a", "a", None), Err(RenameError::Exists("a".into())));
+    assert_eq!(model.rename_label("a", "sec:new", None), Err(RenameError::Dirty(dirty.clone())));
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "\\ref{a} and \\ref{ab}\n", "a refused rename wrote a file");
+
+    let revision = draft.snapshot().revision;
+    draft.apply(DocumentMutation::ReplaceText("no references\n".into()), revision).unwrap();
+    let done = model.rename_label("a", "sec:new", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "\\ref{sec:new} and \\ref{ab}\n");
+    assert_eq!(std::fs::read_to_string(&main).unwrap(), main_text, "the active file goes through the editor");
+    let (range, replacement) = done.active_edit.expect("an edit for the active document");
+    let edited = format!("{}{}{}", &main_text[..range.start], replacement, &main_text[range.end..]);
+    assert_eq!(edited, "\\section{A}\\label{sec:new}\nSee \\ref{sec:new}.\n");
+    assert_eq!((done.files, done.matches), (2, 3));
+}
+
+#[test]
+fn quick_open_lists_project_source_files_by_relative_path() {
+    let dir = temp_dir("quickopen");
+    let main = write(&dir.0.join("main.tex"), "");
+    let intro = write(&dir.0.join("chapters/intro.tex"), "");
+    let bib = write(&dir.0.join("refs.bib"), "");
+    let plot = write(&dir.0.join("figs/plot.png"), "");
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), intro.clone(), bib.clone(), plot];
+    let mut paths: Vec<(String, PathBuf)> = model.quick_open_paths().into_iter().collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![("chapters/intro.tex".into(), intro), ("main.tex".into(), main), ("refs.bib".into(), bib)]
+    );
+}
+
+#[test]
+fn go_to_line_takes_a_line_or_line_and_column_and_clamps_the_line() {
+    let target = |input: &str| WorkspaceModel::go_to_line_target(input, 100);
+    assert_eq!(target("12"), Some((12, 0)));
+    assert_eq!(target("12:5"), Some((12, 4)));
+    assert_eq!(target(" 7 : 3 "), Some((7, 2)));
+    assert_eq!(target("500"), Some((100, 0)));
+    for invalid in ["", "0", "x", "3:", ":4", "3:0", "-1", "1:2:3"] {
+        assert_eq!(target(invalid), None, "{invalid:?}");
+    }
+}
