@@ -1617,6 +1617,25 @@ impl AppState {
         // document change (main document vs. chapter/bibliography target).
         self.refresh_pdf_ui();
         self.schedule_markdown_render();
+        self.present_save_failure();
+    }
+
+    /// `showSaveFailure`: a failed save keeps the editor and its unsaved
+    /// text on screen and says why (`MessageDialog` — `AlertDialog` needs GTK 4.10).
+    #[allow(deprecated)]
+    fn present_save_failure(&mut self) {
+        let Some(problem) = self.model.save_failure.take() else { return };
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Error,
+            gtk4::ButtonsType::Close,
+            &tr(self.language, "save.failed_title"),
+        );
+        dialog.set_secondary_text(Some(&problem));
+        dialog.connect_response(|d, _| d.close());
+        dialog.present();
     }
 
     /// The visible `editor_stack` child — a `gitDiff` session covers the
@@ -2038,7 +2057,9 @@ impl AppState {
     /// and activates it — matches `createDocument(_:)` (no save panel).
     pub fn create_document_action(&mut self, format: NewDocumentFormat) {
         if let Some(tx) = self.tx.clone() {
-            self.model.create_document(format, tx);
+            if let Some(error) = self.model.create_document(format, tx) {
+                self.toast(&error);
+            }
         }
         self.refresh_after_document_change();
     }

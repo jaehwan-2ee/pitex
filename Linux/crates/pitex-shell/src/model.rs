@@ -1711,6 +1711,9 @@ pub struct WorkspaceModel {
     /// enabled while a suggestion runs.
     pub git_suggest_busy: bool,
     pub git_error: Option<String>,
+    /// A save or conflict resolution that failed. The window says so once
+    /// and keeps the editor: the error page is only for opening.
+    pub save_failure: Option<String>,
     /// `gitDiff` — the diff session covering the editor area; the PDF
     /// inspector hides while this is set.
     pub git_diff: Option<GitDiff>,
@@ -1883,6 +1886,7 @@ impl WorkspaceModel {
             git_busy: false,
             git_suggest_busy: false,
             git_error: None,
+            save_failure: None,
             git_diff: None,
             git_expanded_commits: std::collections::HashSet::new(),
             git_commit_files: HashMap::new(),
@@ -2418,16 +2422,12 @@ impl WorkspaceModel {
                 );
             }
             SaveResult::PermissionFailure(path) => {
-                self.phase = WorkspacePhase::Failed(
-                    WorkspaceOpenError::SavePermissionDenied(path).to_string(),
-                )
+                self.save_failure = Some(WorkspaceOpenError::SavePermissionDenied(path).to_string())
             }
             SaveResult::InterruptedWrite(path) => {
-                self.phase = WorkspacePhase::Failed(
-                    WorkspaceOpenError::SaveInterrupted(path).to_string(),
-                )
+                self.save_failure = Some(WorkspaceOpenError::SaveInterrupted(path).to_string())
             }
-            SaveResult::CommitFailed(reason) => self.phase = WorkspacePhase::Failed(reason),
+            SaveResult::CommitFailed(reason) => self.save_failure = Some(reason),
         }
     }
 
@@ -2466,15 +2466,11 @@ impl WorkspaceModel {
                 ) {
                     Ok(updated) => self.set_snapshot(updated),
                     Err(e) => {
-                        self.phase = WorkspacePhase::Failed(format!(
-                            "The conflict could not be resolved: {e}"
-                        ))
+                        self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                     }
                 },
                 Err(e) => {
-                    self.phase = WorkspacePhase::Failed(format!(
-                        "The conflict could not be resolved: {e}"
-                    ))
+                    self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                 }
             }
         } else {
@@ -2483,14 +2479,10 @@ impl WorkspaceModel {
             match self.writes.write(&session, &url, true) {
                 SaveResult::Saved | SaveResult::Skipped => self.set_snapshot(session.snapshot()),
                 SaveResult::CommitFailed(e) => {
-                    self.phase = WorkspacePhase::Failed(format!(
-                        "The conflict could not be resolved: {e}"
-                    ))
+                    self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                 }
                 _ => {
-                    self.phase = WorkspacePhase::Failed(
-                        "The conflicted file could not be written to disk.".into(),
-                    )
+                    self.save_failure = Some("The conflicted file could not be written to disk.".into())
                 }
             }
         }
@@ -2931,8 +2923,9 @@ impl WorkspaceModel {
 
     /// File → New inside the open project — `untitled.<ext>` in the
     /// format's own sequence, so .bib/.md don't share the .tex counter.
-    pub fn create_document(&mut self, format: NewDocumentFormat, sink: Sender<WorkspaceMessage>) {
-        let Some(root) = self.project_url.clone() else { return };
+    /// Returns why the file could not be written.
+    pub fn create_document(&mut self, format: NewDocumentFormat, sink: Sender<WorkspaceMessage>) -> Option<String> {
+        let root = self.project_url.clone()?;
         // Name choice and write as one step against a remote sync commit —
         // the ticket ends with the write so `activate_document` can take
         // its own later.
@@ -2955,8 +2948,10 @@ impl WorkspaceModel {
                     self.files_revision += 1;
                 }
                 self.activate_document(url, sink);
+                None
             }
-            Err(e) => self.phase = WorkspacePhase::Failed(e.to_string()),
+            // The open project and its unsaved tabs stay on screen.
+            Err(e) => Some(e.to_string()),
         }
     }
 

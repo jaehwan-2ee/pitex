@@ -142,5 +142,6 @@ fn a_failed_save_keeps_the_workspace_and_its_unsaved_text() {
     let snapshot = model.document_snapshot.clone().unwrap();
     assert_eq!(snapshot.text, "unsaved draft\n");
     assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    assert!(model.save_failure.is_some_and(|problem| problem.contains("a.tex")));
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
 }
