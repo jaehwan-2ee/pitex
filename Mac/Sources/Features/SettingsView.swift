@@ -798,6 +798,7 @@ struct SettingsView: View {
                     in: 1...16
                 )
                 Toggle("settings.editor.wrap", isOn: wrapBinding)
+                Toggle("settings.editor.insert_spaces", isOn: insertsSpacesBinding)
             }
             Section("settings.editor.equation_preview.title") {
                 Toggle("settings.editor.equation_preview.enabled", isOn: $store.equationPreviewEnabled)
@@ -1506,6 +1507,15 @@ struct SettingsView: View {
             get: { Int(store.settings.editor.tabWidth) },
             set: { newValue in
                 store.updateEditor { try $0.editor.with(tabWidth: UInt8(clamping: newValue)) }
+            }
+        )
+    }
+
+    private var insertsSpacesBinding: Binding<Bool> {
+        Binding(
+            get: { store.settings.editor.insertsSpaces },
+            set: { newValue in
+                store.updateEditor { try $0.editor.with(insertsSpaces: newValue) }
             }
         )
     }

@@ -437,6 +437,7 @@
 "settings.editor.restore" = "시작 시 마지막 프로젝트 다시 열기";
 "settings.editor.tab_width" = "탭 너비: %u";
 "settings.editor.wrap" = "줄 바꿈";
+"settings.editor.insert_spaces" = "Tab 키로 공백 삽입";
 "settings.synctex.inverse_highlight" = "Inverse Sync: 편집기의 소스 위치 강조";
 "settings.synctex.forward_highlight" = "Forward Sync: PDF의 도착 위치 강조";
 "settings.synctex.highlight_note" = "도착 위치를 노란색으로 잠깐 표시합니다. 하이라이트를 꺼도 위치 이동은 작동합니다.";

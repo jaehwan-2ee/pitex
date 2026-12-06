@@ -2603,6 +2603,19 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     session_group.add(&wrap_row);
+    let (spaces_row, spaces) = compat::switch_row(&tr(lang, "settings.editor.insert_spaces"));
+    spaces.set_active(store_settings.editor.inserts_spaces);
+    {
+        let state = state.clone();
+        spaces.connect_active_notify(move |r| {
+            let on = r.is_active();
+            with_state_mut(&state, move |s| {
+                s.update_editor_prefs(|e| e.inserts_spaces = on);
+                s.apply_editor_preferences();
+            });
+        });
+    }
+    session_group.add(&spaces_row);
     editor.add(&session_group);
 
     // `Section("SyncTeX")` — independent highlight toggles, both off by

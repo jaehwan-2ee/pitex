@@ -437,6 +437,7 @@
 "settings.editor.restore" = "Reopen the last project at launch";
 "settings.editor.tab_width" = "Tab width: %u";
 "settings.editor.wrap" = "Wrap lines";
+"settings.editor.insert_spaces" = "Insert spaces for Tab";
 "settings.synctex.inverse_highlight" = "Inverse Sync: highlight the source in the editor";
 "settings.synctex.forward_highlight" = "Forward Sync: highlight the destination in the PDF";
 "settings.synctex.highlight_note" = "Briefly show a yellow highlight at the destination. Navigation still works when highlights are off.";

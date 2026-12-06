@@ -437,6 +437,7 @@
 "settings.editor.restore" = "Mở lại dự án gần nhất khi khởi động";
 "settings.editor.tab_width" = "Độ rộng tab: %u";
 "settings.editor.wrap" = "Tự xuống dòng";
+"settings.editor.insert_spaces" = "Chèn dấu cách khi nhấn Tab";
 "settings.synctex.inverse_highlight" = "Inverse Sync: tô sáng vị trí nguồn trong trình soạn thảo";
 "settings.synctex.forward_highlight" = "Forward Sync: tô sáng vị trí đích trong PDF";
 "settings.synctex.highlight_note" = "Hiển thị vùng tô sáng màu vàng trong chốc lát tại vị trí đích. Việc chuyển đến vị trí vẫn hoạt động khi tắt tô sáng.";

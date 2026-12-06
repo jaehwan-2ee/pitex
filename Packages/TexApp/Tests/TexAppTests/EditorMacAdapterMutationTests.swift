@@ -37,6 +37,25 @@ final class EditorMacAdapterMutationTests: XCTestCase {
     }
 
     @MainActor
+    func testReturnAndTabFollowTheIndentationSetting() async throws {
+        let session = GatedEditorSession(text: "  \\item a")
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        view.setSelectedRange(NSRange(location: 9, length: 0))
+        view.insertNewline(nil)
+        assertNative(view, "  \\item a\n  ", caret: 12)
+        view.insertTab(nil)
+        assertNative(view, "  \\item a\n    ", caret: 14)
+        adapter.setInsertsSpaces(false)
+        view.insertTab(nil)
+        assertNative(view, "  \\item a\n    \t", caret: 15)
+        await session.releaseAll()
+        try await waitUntil("the session holds the indented text") { await session.currentText == "  \\item a\n    \t" }
+    }
+
+    @MainActor
     func testAcceptedCompletionAppliesTheFollowUpEditButCancelDoesNot() async throws {
         let original = "  \\begin{ite"
         let session = GatedEditorSession(text: original)

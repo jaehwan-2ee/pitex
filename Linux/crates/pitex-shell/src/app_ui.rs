@@ -1083,7 +1083,7 @@ impl AppState {
         } else {
             gtk4::WrapMode::None
         });
-        editor.view().set_insert_spaces_instead_of_tabs(true);
+        editor.view().set_insert_spaces_instead_of_tabs(settings.inserts_spaces);
         editor.view().set_auto_indent(true);
         editor.view().set_highlight_current_line(true);
         editor.view().set_show_line_numbers(true);

@@ -37,9 +37,12 @@ enum EditorText {
         return LineCommentEdit(range: lineRange, replacement: transformed)
     }
 
-    /// Indents (or outdents) every line touched by `selection` by one tab.
-    /// Outdent removes one leading tab, else up to `tabWidth` leading spaces.
-    static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4) -> LineIndentEdit {
+    /// Indents (or outdents) every line touched by `selection` by one tab,
+    /// or `tabWidth` spaces when `insertsSpaces`. Outdent removes one leading
+    /// tab, else up to `tabWidth` leading spaces.
+    static func lineIndentEdit(text: String, selection: NSRange, outdent: Bool, tabWidth: Int = 4,
+                               insertsSpaces: Bool = false) -> LineIndentEdit {
+        let unit = insertsSpaces ? String(repeating: " ", count: max(tabWidth, 1)) : "\t"
         let nsText = text as NSString
         let location = min(max(selection.location, 0), nsText.length)
         let length = min(max(selection.length, 0), nsText.length - location)
@@ -47,7 +50,7 @@ enum EditorText {
         let lineRange = nsText.lineRange(for: clamped)
         let replacement = nsText.substring(with: lineRange).components(separatedBy: "\n").map { line -> String in
             guard !line.trimmingCharacters(in: .newlines).isEmpty else { return line }
-            guard outdent else { return "\t" + line }
+            guard outdent else { return unit + line }
             if line.hasPrefix("\t") { return String(line.dropFirst()) }
             return String(line.dropFirst(line.prefix(max(tabWidth, 1)).prefix { $0 == " " }.count))
         }.joined(separator: "\n")
@@ -62,6 +65,24 @@ enum EditorText {
         let end = max(lineRange.location, NSMaxRange(clamped) + delta)
         return LineIndentEdit(range: lineRange, replacement: replacement,
                               selection: NSRange(location: start, length: end - start))
+    }
+
+    /// What Tab types at a caret preceded by `lineBeforeCaret`: a tab, or
+    /// spaces up to the next multiple of `tabWidth` columns (a tab already
+    /// on the line counts to its stop), as GtkSourceView does.
+    static func tabInsertion(lineBeforeCaret: String, tabWidth: Int, insertsSpaces: Bool) -> String {
+        guard insertsSpaces else { return "\t" }
+        let width = max(tabWidth, 1)
+        let column = lineBeforeCaret.reduce(0) { column, character in
+            character == "\t" ? (column / width + 1) * width : column + 1
+        }
+        return String(repeating: " ", count: width - column % width)
+    }
+
+    /// What Return types: a newline plus the leading whitespace of the
+    /// caret's line up to the caret (auto-indent, as GtkSourceView does).
+    static func newlineInsertion(lineBeforeCaret: String) -> String {
+        "\n" + lineBeforeCaret.prefix { $0 == " " || $0 == "\t" }
     }
 
     static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {

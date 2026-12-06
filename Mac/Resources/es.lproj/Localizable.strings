@@ -437,6 +437,7 @@
 "settings.editor.restore" = "Reabrir el último proyecto al iniciar";
 "settings.editor.tab_width" = "Ancho de tabulación: %u";
 "settings.editor.wrap" = "Ajustar líneas";
+"settings.editor.insert_spaces" = "Insertar espacios con Tab";
 "settings.synctex.inverse_highlight" = "Sincronización inversa: resaltar la fuente en el editor";
 "settings.synctex.forward_highlight" = "Sincronización directa: resaltar el destino en el PDF";
 "settings.synctex.highlight_note" = "Muestra brevemente un resaltado amarillo en el destino. La navegación sigue funcionando con el resaltado desactivado.";

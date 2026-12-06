@@ -437,6 +437,7 @@
 "settings.editor.restore" = "Открывать последний проект при запуске";
 "settings.editor.tab_width" = "Ширина табуляции: %u";
 "settings.editor.wrap" = "Перенос строк";
+"settings.editor.insert_spaces" = "Вставлять пробелы вместо Tab";
 "settings.synctex.inverse_highlight" = "Обратная синхронизация: подсвечивать источник в редакторе";
 "settings.synctex.forward_highlight" = "Прямая синхронизация: подсвечивать место назначения в PDF";
 "settings.synctex.highlight_note" = "Кратковременно показывать жёлтую подсветку в месте назначения. Навигация работает и при выключенной подсветке.";
