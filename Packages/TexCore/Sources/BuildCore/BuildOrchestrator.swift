@@ -11,7 +11,7 @@ public enum BuildToolStage: String, CaseIterable, Codable, Sendable {
     case makeindex
 }
 
-/// Settings → Compile switches a preset passes to its TeX run. Ported to
+/// The Settings → Compile switches that a preset build passes to its TeX run. Ported to
 /// `EngineOptions` in `Linux/crates/build-core/src/lib.rs`.
 public struct EngineOptions: Hashable, Codable, Sendable {
     /// Stop on first error: `-halt-on-error` instead of running on in

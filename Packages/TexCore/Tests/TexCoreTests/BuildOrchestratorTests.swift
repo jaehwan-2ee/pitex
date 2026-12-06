@@ -359,7 +359,7 @@ final class BuildOrchestratorTests: XCTestCase {
 
     /// GAP-12: Stop on first error reaches the engines as an argv word:
     /// -halt-on-error for a direct engine, -latexoption for latexmk.
-    func testEngineOptionsReachEveryEngineAsArgvWords() async throws {
+    func testHaltOnErrorReachesDirectEnginesAndTheDefaultLatexmkPreset() async throws {
         let fixture = try Fixture()
         let executor = FakeExecutor(behaviors: [
             .success(chunks: [], pdf: nil),
@@ -369,7 +369,7 @@ final class BuildOrchestratorTests: XCTestCase {
         let options = EngineOptions(haltOnError: true)
         try await orchestrator.select(
             target: fixture.target,
-            pipeline: .stages([.init(.xelatex, options: options), .init(.latexmk, options: options)])
+            pipeline: .stages([.init(.xelatex, options: options), .init(.latexmkXeLaTeX, options: options)])
         )
 
         _ = try await orchestrator.build(id: try BuildID(rawValue: "option-args"))
@@ -379,7 +379,7 @@ final class BuildOrchestratorTests: XCTestCase {
             "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-halt-on-error", "main.tex",
         ])
         XCTAssertEqual(arguments[1], [
-            "-pdf", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error",
+            "-pdfxe", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error",
             "-latexoption=-halt-on-error", "main.tex",
         ])
     }

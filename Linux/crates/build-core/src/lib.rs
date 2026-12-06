@@ -1873,7 +1873,7 @@ pub enum BuildToolStage {
     Makeindex,
 }
 
-/// Settings → Compile switches a preset passes to its TeX run. Port of
+/// The Settings → Compile switches that a preset build passes to its TeX run. Port of
 /// `EngineOptions` in `BuildOrchestrator.swift`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EngineOptions {

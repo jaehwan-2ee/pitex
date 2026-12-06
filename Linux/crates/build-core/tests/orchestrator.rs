@@ -509,7 +509,7 @@ fn parser_tracks_nested_files_classic_errors_warnings_and_control_characters() {
 /// GAP-12: Stop on first error reaches the engines as an argv word:
 /// -halt-on-error for a direct engine, -latexoption for latexmk.
 #[test]
-fn engine_options_reach_every_engine_as_argv_words() {
+fn halt_on_error_reaches_direct_engines_and_the_default_latexmk_preset() {
     let fixture = Fixture::new(&[]);
     let fake = Arc::new(FakeExecutor::new(vec![
         Behavior::Success { chunks: vec![], pdf: None },
@@ -522,7 +522,7 @@ fn engine_options_reach_every_engine_as_argv_words() {
             fixture.target.clone(),
             BuildPipeline::Stages(vec![
                 BuildStagePlan { tool: BuildToolStage::Xelatex, options: options.clone() },
-                BuildStagePlan { tool: BuildToolStage::Latexmk, options },
+                BuildStagePlan { tool: BuildToolStage::LatexmkXeLaTeX, options },
             ]),
         )
         .unwrap();
@@ -531,7 +531,7 @@ fn engine_options_reach_every_engine_as_argv_words() {
     assert_eq!(arguments[0], ["-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-halt-on-error", "main.tex"]);
     assert_eq!(
         arguments[1],
-        ["-pdf", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-latexoption=-halt-on-error", "main.tex"]
+        ["-pdfxe", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-latexoption=-halt-on-error", "main.tex"]
     );
 }
 
