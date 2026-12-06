@@ -1234,23 +1234,81 @@ fn a_failed_build_restores_a_pdf_over_the_cap() {
     assert!(restore_files(&fixture.output_url).is_empty());
 }
 
-/// A backup still next to the output is a restore that never finished: the
-/// next build finishes it before it backs anything up.
+fn head(path: &std::path::Path) -> [u8; 8] {
+    let mut head = [0u8; 8];
+    std::io::Read::read_exact(&mut std::fs::File::open(path).unwrap(), &mut head).unwrap();
+    head
+}
+
+/// A restore that fails keeps its backup, and the next build moves it back
+/// before it backs anything up.
 #[test]
 fn a_build_finishes_a_restore_that_never_finished() {
     let fixture = Fixture::new(&[]);
-    std::fs::write(&fixture.output_url, b"partial").unwrap();
-    let mut name = std::ffi::OsString::from(".");
-    name.push(fixture.output_url.file_name().unwrap());
-    name.push(format!(".pitex-restore-{}", std::process::id()));
-    let mut file = std::fs::File::create(fixture.output_url.with_file_name(name)).unwrap();
+    let output = fixture.output_url.clone();
+    let mut file = std::fs::File::create(&output).unwrap();
     std::io::Write::write_all(&mut file, b"ORIGINAL").unwrap();
     file.set_len(MAX_BUILD_PDF_BYTES + 1).unwrap();
     drop(file);
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None },
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: Some(b"replaced".to_vec()) },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+            }]),
+        )
+        .unwrap();
+
+    // The engine leaves a folder where the PDF was, so the restore fails.
+    let blocked = output.clone();
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            let _ = std::fs::remove_file(&blocked);
+            std::fs::create_dir_all(blocked.join("kept")).unwrap();
+        }
+    });
+    assert_eq!(
+        orchestrator.build(BuildID::new("blocked").unwrap(), handler).unwrap_err(),
+        BuildOrchestratorError::ArtifactRestorationFailed
+    );
+    let backups = restore_files(&output);
+    assert_eq!(backups.len(), 1);
+    assert_eq!(&head(&backups[0]), b"ORIGINAL");
+
+    // Still blocked: the build fails before it touches the backup.
+    assert!(orchestrator
+        .build(BuildID::new("still-blocked").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    assert_eq!(&head(&backups[0]), b"ORIGINAL");
+
+    std::fs::remove_dir_all(&output).unwrap();
+    assert!(orchestrator
+        .build(BuildID::new("unblocked").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    assert_eq!(&head(&output), b"ORIGINAL");
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+    assert!(restore_files(&output).is_empty());
+}
+
+/// A file at the backup's name that this orchestrator did not keep (a crashed
+/// process with the same pid left it) never replaces the output.
+#[test]
+fn a_backup_the_orchestrator_did_not_keep_is_left_alone() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, b"GOOD").unwrap();
+    let mut name = std::ffi::OsString::from(".");
+    name.push(fixture.output_url.file_name().unwrap());
+    name.push(format!(".pitex-restore-{}", std::process::id()));
+    std::fs::write(fixture.output_url.with_file_name(name), b"STALE").unwrap();
     let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
         exit_code: 1,
         chunks: vec![],
-        partial_pdf: Some(b"replaced".to_vec()),
+        partial_pdf: None,
     }]));
     let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
     orchestrator
@@ -1262,14 +1320,9 @@ fn a_build_finishes_a_restore_that_never_finished() {
         )
         .unwrap();
     assert!(orchestrator
-        .build(BuildID::new("unfinished").unwrap(), EventRecorder::new().handler())
+        .build(BuildID::new("stale").unwrap(), EventRecorder::new().handler())
         .is_err());
-    let mut restored = std::fs::File::open(&fixture.output_url).unwrap();
-    let mut head = [0u8; 8];
-    std::io::Read::read_exact(&mut restored, &mut head).unwrap();
-    assert_eq!(&head, b"ORIGINAL");
-    assert_eq!(restored.metadata().unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
-    assert!(restore_files(&fixture.output_url).is_empty());
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"GOOD");
 }
 
 fn restore_files(output: &std::path::Path) -> Vec<std::path::PathBuf> {

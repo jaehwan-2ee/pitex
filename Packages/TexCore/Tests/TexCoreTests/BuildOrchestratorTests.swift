@@ -562,27 +562,61 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
     }
 
-    /// A backup still next to the output is a restore that never finished:
-    /// the next build finishes it before it backs anything up.
+    /// A restore that fails keeps its backup, and the next build moves it
+    /// back before it backs anything up.
     func testABuildFinishesARestoreThatNeverFinished() async throws {
         let fixture = try Fixture()
-        try Data("partial".utf8).write(to: fixture.outputURL)
-        let backup = fixture.outputURL.deletingLastPathComponent().appendingPathComponent(
-            ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)"
-        )
-        try writeOversizedPDF(at: backup, head: Data("ORIGINAL".utf8))
+        let output = fixture.outputURL
+        try writeOversizedPDF(at: output, head: Data("ORIGINAL".utf8))
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
-            .failure(exitCode: 1, chunks: [], partialPDF: Data("replaced".utf8))
+            .failure(exitCode: 1, chunks: [], partialPDF: nil),
+            .failure(exitCode: 1, chunks: [], partialPDF: Data("replaced".utf8)),
         ]))
         try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
 
-        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "unfinished")))
+        // The engine leaves a folder that can be neither replaced nor removed
+        // where the PDF was, so the restore fails.
+        let locked = output.appendingPathComponent("locked")
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "blocked")) { event in
+            guard case .stageStarted = event else { return }
+            try? FileManager.default.removeItem(at: output)
+            try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+            try? Data().write(to: locked.appendingPathComponent("file"))
+            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        }) { XCTAssertEqual($0 as? BuildOrchestratorError, .artifactRestorationFailed) }
+        let backup = output.deletingLastPathComponent()
+            .appendingPathComponent(try XCTUnwrap(try restoreFiles(next: output).first))
+        XCTAssertEqual(try head(of: backup), Data("ORIGINAL".utf8))
 
-        let restored = try FileHandle(forReadingFrom: fixture.outputURL)
-        defer { try? restored.close() }
-        XCTAssertEqual(try restored.read(upToCount: 8), Data("ORIGINAL".utf8))
-        XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
-        XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
+        // Still blocked: the build fails before it touches the backup.
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "still-blocked")))
+        XCTAssertEqual(try head(of: backup), Data("ORIGINAL".utf8))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        try FileManager.default.removeItem(at: output)
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "unblocked")))
+        XCTAssertEqual(try head(of: output), Data("ORIGINAL".utf8))
+        XCTAssertEqual(try fileSize(output), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+        XCTAssertEqual(try restoreFiles(next: output), [])
+    }
+
+    /// A file at the backup's name that this orchestrator did not keep (a
+    /// crashed process with the same pid left it) never replaces the output.
+    func testABackupTheOrchestratorDidNotKeepIsLeftAlone() async throws {
+        let fixture = try Fixture()
+        try Data("GOOD".utf8).write(to: fixture.outputURL)
+        let stale = fixture.outputURL.deletingLastPathComponent().appendingPathComponent(
+            ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(ProcessInfo.processInfo.processIdentifier)"
+        )
+        try Data("STALE".utf8).write(to: stale)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+            .failure(exitCode: 1, chunks: [], partialPDF: nil)
+        ]))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "stale")))
+
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("GOOD".utf8))
     }
 
     func testTheBuildLogStopsAtTheCapAndDropsTheRest() {
@@ -631,6 +665,12 @@ private func writeOversizedPDF(at url: URL, head: Data = Data()) throws {
     let handle = try FileHandle(forWritingTo: url)
     defer { try? handle.close() }
     try handle.truncate(atOffset: UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
+}
+
+private func head(of url: URL) throws -> Data? {
+    let handle = try FileHandle(forReadingFrom: url)
+    defer { try? handle.close() }
+    return try handle.read(upToCount: 8)
 }
 
 private func fileSize(_ url: URL) throws -> UInt64 {
