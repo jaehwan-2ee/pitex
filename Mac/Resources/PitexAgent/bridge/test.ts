@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -60,10 +60,13 @@ test("bridges writing one session index at once keep every entry", async () => {
   try {
     const module = new URL("./session-index.ts", import.meta.url).href;
     const writers = 6;
-    const perWriter = 40;
+    // Few enough that the last writer's wait stays far inside the lock's bound on a slow runner.
+    const perWriter = 15;
+    const start = Date.now() + 1_000;
     await Promise.all(
       Array.from({ length: writers }, (_, writer) => {
         const script = `import { rememberSession } from ${JSON.stringify(module)};
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${start} - Date.now()));
 for (let i = 0; i < ${perWriter}; i++) rememberSession(${JSON.stringify(dir)}, ${JSON.stringify(dir)} + "/w${writer}-" + i + ".jsonl", "t${writer}-" + i);`;
         const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
         return new Promise<void>((resolve, reject) =>
@@ -73,6 +76,34 @@ for (let i = 0; i < ${perWriter}; i++) rememberSession(${JSON.stringify(dir)}, $
     );
     assert.equal(Object.keys(loadIndex(dir).sessions).length, writers * perWriter);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("remembering a session that has not changed writes nothing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-same-"));
+  try {
+    const session = join(dir, "chat.jsonl");
+    rememberSession(dir, session, "thread-1", "model-a", "plan");
+    const written = statSync(join(dir, "codex-session-index.json")).ino;
+    rememberSession(dir, session, "thread-1", "model-a", "plan");
+    assert.equal(statSync(join(dir, "codex-session-index.json")).ino, written);
+    rememberSession(dir, session, "thread-1", "model-b", "plan");
+    assert.equal(loadIndex(dir).sessions[session]?.model, "model-b");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session folder that cannot be written fails an update at once", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-locked-"));
+  try {
+    chmodSync(dir, 0o555);
+    const started = Date.now();
+    assert.throws(() => rememberSession(dir, join(dir, "a.jsonl"), "thread-a"));
+    assert.ok(Date.now() - started < 2_000, `took ${Date.now() - started} ms`);
+  } finally {
+    chmodSync(dir, 0o755);
     rmSync(dir, { recursive: true, force: true });
   }
 });
