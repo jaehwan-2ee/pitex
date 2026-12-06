@@ -56,16 +56,22 @@ fn same_size_rewrites_in_one_tick_are_adopted() {
 }
 
 #[test]
-fn old_stamps_skip_the_read_until_the_file_changes() {
-    let (mut p, main) = project("old");
-    // Age the file past the racy window so its stamp is cached.
+fn a_settled_file_still_adopts_a_replace_that_keeps_size_and_mtime() {
+    let (mut p, main) = project("settled");
+    // Settle the file past the racy window (its change time included) so
+    // its stamp is cached.
     let old = std::time::SystemTime::now() - Duration::from_secs(60);
     std::fs::write(&main, "version 1\n").unwrap();
     std::fs::File::options().write(true).open(&main).unwrap().set_modified(old).unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
     p.model.refresh_after_agent_activity(false);
     assert_eq!(open_text(&p.model), "version 1\n");
     p.model.refresh_after_agent_activity(false);
-    std::fs::write(&main, "version 2\n").unwrap();
+    // Like a pull: new bytes of the same size, the old mtime, renamed in.
+    let incoming = p.root.join(".incoming");
+    std::fs::write(&incoming, "version 2\n").unwrap();
+    std::fs::File::options().write(true).open(&incoming).unwrap().set_modified(old).unwrap();
+    std::fs::rename(&incoming, &main).unwrap();
     p.model.refresh_after_agent_activity(false);
     assert_eq!(open_text(&p.model), "version 2\n");
 }
@@ -89,4 +95,16 @@ fn files_an_agent_creates_join_the_project_after_the_walk() {
     }
     assert!(p.model.project_files.iter().any(|f| f.ends_with("chapters/new.tex")));
     assert!(p.model.files_revision > revision);
+}
+
+#[test]
+fn a_late_walk_does_not_bring_back_a_file_that_is_gone() {
+    let (mut p, _) = project("late");
+    let gone = p.root.join("renamed-away.tex");
+    let scan = WorkspaceModel::discover_tex_files(&p.root, &p.root, true).unwrap();
+    let mut files = scan.files;
+    files.push(gone.clone());
+    let stale = pitex_shell::model::ProjectFileScan { files, directories: scan.directories, limited: false };
+    p.model.apply_agent_files_scan(&p.root.clone(), stale);
+    assert!(!p.model.project_files.contains(&gone));
 }
