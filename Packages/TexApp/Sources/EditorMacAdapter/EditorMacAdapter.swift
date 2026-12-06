@@ -36,6 +36,10 @@ private final class SessionTextView: NSTextView {
            let action = NSTextFinder.Action(rawValue: item.tag), let findController {
             return findController.finder.validateAction(action)
         }
+        // A plain-text view disables Paste for an image-only clipboard.
+        if item.action == #selector(paste(_:)), isEditable, imagePasteHandler != nil, clipboardHoldsOnlyImage {
+            return true
+        }
         return super.validateUserInterfaceItem(item)
     }
 
@@ -174,11 +178,14 @@ private final class SessionTextView: NSTextView {
 
     /// A clipboard holding only an image (a screenshot, say) goes to
     /// `imagePasteHandler`. Text and copied files paste as before.
+    private var clipboardHoldsOnlyImage: Bool {
+        let board = NSPasteboard.general
+        return board.availableType(from: [.png, .tiff]) != nil && board.availableType(from: [.string, .fileURL]) == nil
+    }
+
     private func pasteClipboardImage() -> Bool {
         let board = NSPasteboard.general
-        guard isEditable, !hasMarkedText(), let imagePasteHandler,
-              board.string(forType: .string) == nil,
-              board.availableType(from: [.fileURL]) == nil,
+        guard isEditable, !hasMarkedText(), let imagePasteHandler, clipboardHoldsOnlyImage,
               let png = board.data(forType: .png) ?? NSImage(pasteboard: board)
                   .flatMap({ $0.tiffRepresentation })
                   .flatMap({ NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })

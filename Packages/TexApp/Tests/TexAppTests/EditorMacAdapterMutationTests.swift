@@ -650,6 +650,49 @@ final class EditorMacAdapterMutationTests: XCTestCase {
     }
 
     @MainActor
+    func testImageOnlyClipboardEnablesPasteAndReachesTheImageHandler() async throws {
+        let session = GatedEditorSession(text: "see here")
+        addTeardownBlock { await session.releaseAll() }
+        let (adapter, window) = try await mount(session)
+        defer { window.orderOut(nil) }
+        let view = adapter.textView
+        let pasteboard = NSPasteboard.general
+        let previous = pasteboard.string(forType: .string)
+        defer {
+            pasteboard.clearContents()
+            if let previous { pasteboard.setString(previous, forType: .string) }
+        }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+                                                     samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        pasteboard.clearContents()
+        pasteboard.setData(png, forType: .png)
+        let pasteItem = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+
+        // No handler (Markdown preview, say): AppKit's own rule applies.
+        XCTAssertFalse(view.validateUserInterfaceItem(pasteItem))
+        var received: (Data, NSRange)?
+        adapter.onImagePaste = { data, selection in
+            received = (data, selection)
+            return true
+        }
+        XCTAssertTrue(view.validateUserInterfaceItem(pasteItem), "Edit > Paste must be enabled for a screenshot")
+        view.setSelectedRange(NSRange(location: 4, length: 4))
+        view.paste(nil)
+        XCTAssertEqual(received?.0, png)
+        XCTAssertEqual(received?.1, NSRange(location: 4, length: 4))
+        XCTAssertEqual(view.string, "see here", "The workspace inserts the reference once the file is saved")
+
+        // Text on the clipboard pastes as text.
+        pasteboard.clearContents()
+        pasteboard.setString("text", forType: .string)
+        received = nil
+        view.paste(nil)
+        XCTAssertNil(received)
+    }
+
+    @MainActor
     func testFileDropInsertsSnippetAtDropOffsetIsUndoableAndSyncsToSession() async throws {
         let original = "\\begin{document}\n\n\\end{document}"
         let session = GatedEditorSession(text: original)
