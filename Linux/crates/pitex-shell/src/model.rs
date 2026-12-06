@@ -6753,8 +6753,8 @@ pub enum TexLibrary {
     Missing,
     /// The user's own file elsewhere (BIBINPUTS, TEXMFHOME), symlinks resolved.
     Own(PathBuf),
-    /// A file of the TeX distribution, which is not the user's to write and
-    /// which a file of that name beside main would hide.
+    /// A file outside the user's trees (the TeX distribution), which is not
+    /// the user's to write and which a file of that name beside main would hide.
     Shipped,
 }
 

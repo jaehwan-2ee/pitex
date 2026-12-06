@@ -406,39 +406,49 @@ struct TeXProjectResolver {
     enum TeXLibrary {
         /// TeX finds no file of that name: the import may create it beside main.
         case missing
-        /// The user's own file elsewhere (BIBINPUTS, TEXMFHOME), symlinks
+        /// The user's own file elsewhere (TEXMFHOME, BIBINPUTS), symlinks
         /// resolved so a write never replaces a link by a copy.
         case own(URL)
-        /// A file of the TeX distribution (TeX Live ships `sample.bib`,
-        /// `report.bib` and more), which is not the user's to write and
-        /// which a file of that name beside main would hide.
+        /// A file outside the user's trees: TeX Live and MiKTeX carry
+        /// `sample.bib`, `xampl.bib` and more, which are not the user's to
+        /// write and which a file of that name beside main would hide.
         case shipped
     }
 
-    /// Where TeX finds `name` from `directory` (BIBINPUTS and the texmf
-    /// trees). `.missing` also without a TeX installation or an answer
-    /// within two seconds.
+    /// What TeX's search from `directory` says about `name`. `.missing` also
+    /// without a TeX installation or an answer within two seconds.
     static func kpsewhich(_ name: String, from directory: URL) -> TeXLibrary {
+        guard let hit = kpsewhichLine(name, from: directory) else { return .missing }
+        let found = URL(fileURLWithPath: hit, relativeTo: directory).standardizedFileURL
+        let resolved = found.resolvingSymlinksInPath()
+        guard FileManager.default.isReadableFile(atPath: resolved.path) else { return .missing }
+        var roots = [kpsewhichLine("-var-value=TEXMFHOME", from: directory)].compactMap { $0 }
+        roots += (ProcessInfo.processInfo.environment["BIBINPUTS"] ?? "").split(separator: ":").map(String.init)
+        let own = roots.map { URL(fileURLWithPath: $0, relativeTo: directory).standardizedFileURL }.contains { root in
+            found.path.hasPrefix(root.path + "/") || resolved.path.hasPrefix(root.resolvingSymlinksInPath().path + "/")
+        }
+        return own ? .own(resolved) : .shipped
+    }
+
+    /// The first line `kpsewhich argument` prints when run in `directory`.
+    private static func kpsewhichLine(_ argument: String, from directory: URL) -> String? {
         let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
         guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
-            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return .missing }
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
         // The timeout below ends it from another queue; Process allows that.
         nonisolated(unsafe) let process = Process()
         process.executableURL = tool
-        process.arguments = [name]
+        process.arguments = [argument]
         process.currentDirectoryURL = directory
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return .missing }
+        guard (try? process.run()) != nil else { return nil }
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { process.terminate() } }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first else { return .missing }
-        let found = URL(fileURLWithPath: String(line), relativeTo: directory).resolvingSymlinksInPath().standardizedFileURL
-        guard FileManager.default.isReadableFile(atPath: found.path) else { return .missing }
-        let shipped = found.pathComponents.contains { ["texmf-dist", "miktex"].contains($0.lowercased()) }
-        return shipped ? .shipped : .own(found)
+        let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) }
+        return line?.isEmpty == false ? line : nil
     }
 
     /// The first `\bibliography`/`\addbibresource` file `main` or its
