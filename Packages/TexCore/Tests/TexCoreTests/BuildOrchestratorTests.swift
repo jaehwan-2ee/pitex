@@ -822,6 +822,18 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(log, "hello한" + mark)
     }
 
+    /// The console appends what a flush added and replaces the text only for
+    /// another log. Compared as bytes: "\r" then "\n" is an append too.
+    func testTheLogViewAppendsAChunkAndReplacesAnotherLog() {
+        XCTAssertEqual(BuildLogCap.appended(to: "", in: "first\n"), "first\n")
+        XCTAssertEqual(BuildLogCap.appended(to: "first\n", in: "first\nsecond 한\n"), "second 한\n")
+        XCTAssertEqual(BuildLogCap.appended(to: "a한", in: "a한b"), "b")
+        XCTAssertEqual(BuildLogCap.appended(to: "progress\r", in: "progress\r\nnext"), "\nnext")
+        XCTAssertEqual(BuildLogCap.appended(to: "same", in: "same"), "")
+        XCTAssertNil(BuildLogCap.appended(to: "old build\n", in: "new build\nmore"))
+        XCTAssertNil(BuildLogCap.appended(to: "longer log", in: "long"))
+    }
+
     /// A "\r" kept just before the mark joins its "\n" into one Character;
     /// the log is full all the same.
     func testATruncatedBuildLogEndingInACarriageReturnNeverGrowsAgain() {
