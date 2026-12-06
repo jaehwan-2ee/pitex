@@ -566,6 +566,10 @@ final class LineNumberGutterView: NSView {
         super.init(frame: .zero)
         clipsToBounds = true
         autoresizingMask = [.maxXMargin, .height]
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(String(localized: "accessibility.gutter"))
+        setAccessibilityIdentifier("pitex.editor.gutter")
         observers.append(NotificationCenter.default.addObserver(
             forName: NSText.didChangeNotification,
             object: textView,
@@ -624,6 +628,29 @@ final class LineNumberGutterView: NSView {
             foldEngine?.toggle(atLine: triangle.line)
             return
         }
+    }
+
+    /// VoiceOver sees the visible fold triangles as buttons that fold or
+    /// unfold, and the issue dots as text naming the line and severity.
+    override func accessibilityChildren() -> [Any]? {
+        let folds = triangleRects.map { triangle in
+            let folded = foldEngine?.region(atLine: triangle.line)?.folded ?? false
+            return OverlayAccessibilityElement.button(
+                in: self, rect: triangle.rect, label: String(
+                    format: String(localized: folded ? "accessibility.fold.collapsed" : "accessibility.fold.expanded"),
+                    "\(triangle.line + 1)"),
+                role: .disclosureTriangle
+            ) { [weak foldEngine] in foldEngine?.toggle(atLine: triangle.line) }
+        }
+        let issues = dotRects.compactMap { dot -> OverlayAccessibilityElement? in
+            guard let entry = issueLines[dot.line] else { return nil }
+            return OverlayAccessibilityElement.button(
+                in: self, rect: dot.rect, label: String(
+                    format: String(localized: entry.severity == .error ? "accessibility.issue.error" : "accessibility.issue.warning"),
+                    "\(dot.line + 1)"),
+                role: .staticText, onPress: nil)
+        }
+        return folds + issues
     }
 
     override func draw(_ dirtyRect: NSRect) {

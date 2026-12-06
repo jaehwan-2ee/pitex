@@ -164,6 +164,17 @@
 "accessibility.send_message" = "Gửi tin nhắn cho trợ lý";
 "accessibility.on" = "Bật";
 "accessibility.off" = "Tắt";
+"accessibility.gutter" = "L\U1EC1 tr\U00ECnh so\U1EA1n th\U1EA3o";
+"accessibility.fold.expanded" = "Thu g\U1ECDn v\U00F9ng t\U1EA1i d\U00F2ng %@";
+"accessibility.fold.collapsed" = "M\U1EDF r\U1ED9ng v\U00F9ng t\U1EA1i d\U00F2ng %@";
+"accessibility.fold.chip" = "M\U1EDF r\U1ED9ng v\U00F9ng t\U1EA1i d\U00F2ng %@ (\U1EA9n %@ d\U00F2ng)";
+"accessibility.issue.error" = "L\U1ED7i t\U1EA1i d\U00F2ng %@";
+"accessibility.issue.warning" = "C\U1EA3nh b\U00E1o t\U1EA1i d\U00F2ng %@";
+"accessibility.folded" = "\U0110\U00E3 thu g\U1ECDn d\U00F2ng %@";
+"accessibility.unfolded" = "\U0110\U00E3 m\U1EDF r\U1ED9ng d\U00F2ng %@";
+"command.toggle_fold" = "Chuy\U1EC3n \U0111\U1ED5i thu g\U1ECDn";
+"command.focus_next_pane" = "Chuy\U1EC3n ti\U00EAu \U0111i\U1EC3m sang khung ti\U1EBFp theo";
+"command.focus_previous_pane" = "Chuy\U1EC3n ti\U00EAu \U0111i\U1EC3m sang khung tr\U01B0\U1EDBc \U0111\U00F3";
 
 "build.issues" = "Vấn đề";
 

@@ -3155,6 +3155,51 @@ impl AppState {
         self.refresh_after_document_change();
     }
 
+    /// Edit → Toggle Fold — keyboard path to the gutter's disclosure triangles.
+    pub fn toggle_fold_action(&mut self) {
+        if let Some(fold) = &self.fold {
+            fold.toggle_at_caret();
+        }
+    }
+
+    /// View → Focus Next/Previous Pane (F6 / Shift+F6): sidebar, editor,
+    /// console, PDF preview, in screen order, skipping hidden panes.
+    pub fn focus_pane_action(&mut self, forward: bool) {
+        let editor_widget = self.editor.as_ref().map(|e| e.view().clone().upcast::<gtk4::Widget>());
+        UI.with(|ui| {
+            let Some(window) = ui.window.borrow().as_ref().cloned() else { return };
+            let sidebar = ui.outer_paned.borrow().as_ref().and_then(|p| p.start_child());
+            let console = ui.console_paned.borrow().as_ref().and_then(|p| p.end_child());
+            let preview = ui.inner_paned.borrow().as_ref().and_then(|p| p.end_child());
+            let mut panes: Vec<(gtk4::Widget, gtk4::Widget)> = Vec::new();
+            if let Some(root) = sidebar.filter(|w| w.is_visible()) {
+                if let Some(target) = first_focusable_widget(&root) {
+                    panes.push((root, target));
+                }
+            }
+            if let Some(ed) = editor_widget.filter(|w| w.is_visible() && w.is_sensitive()) {
+                panes.push((ed.clone(), ed));
+            }
+            if let Some(root) = console.filter(|w| w.is_visible()) {
+                if let Some(target) = first_focusable_widget(&root) {
+                    panes.push((root, target));
+                }
+            }
+            if let Some(root) = preview.filter(|w| w.is_visible()) {
+                if let Some(target) = first_focusable_widget(&root) {
+                    panes.push((root, target));
+                }
+            }
+            let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+            let current = focus.as_ref().and_then(|f| {
+                panes.iter().position(|(root, _)| f == root || f.is_ancestor(root))
+            });
+            if let Some(index) = next_pane_index(current, panes.len(), forward) {
+                panes[index].1.grab_focus();
+            }
+        });
+    }
+
     /// Edit → Send Selection to AI — `sendSelectionToAssistant()`: reveal the
     /// assistant and insert the fenced selection into the composer.
     pub fn send_selection_action(&mut self) {
@@ -4856,14 +4901,20 @@ impl AppState {
             for url in &self.model.open_documents {
                 let active = self.model.active_document_url.as_ref() == Some(url);
                 let is_dirty = unsaved.contains(url);
-                let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+                let label_text = labels.get(&relative(url)).map(String::as_str);
+                let chip = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Horizontal)
+                    .spacing(5)
+                    .accessible_role(gtk4::AccessibleRole::Tab)
+                    .focusable(true)
+                    .build();
                 chip.add_css_class("pitex-tab");
                 if active {
                     chip.add_css_class("pitex-tab-active");
                 }
                 chip.set_margin_start(2);
                 chip.set_margin_end(2);
-                let title = gtk4::Label::new(labels.get(&relative(url)).map(String::as_str));
+                let title = gtk4::Label::new(label_text);
                 let url2 = url.clone();
                 let gesture = gtk4::GestureClick::new();
                 gesture.connect_released(move |_, _, _, _| {
@@ -4871,6 +4922,17 @@ impl AppState {
                     with_app_state_mut(move |s| s.activate_document(url));
                 });
                 chip.add_controller(gesture);
+                let key_ctrl = gtk4::EventControllerKey::new();
+                let url_key = url.clone();
+                key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                    if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space) {
+                        let url = url_key.clone();
+                        with_app_state_mut(move |s| s.activate_document(url));
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                });
+                chip.add_controller(key_ctrl);
                 let close = gtk4::Button::from_icon_name("window-close-symbolic");
                 close.add_css_class("flat");
                 compat::initial_tooltip(&close, &tr(self.language, "editor.close"));
@@ -4890,6 +4952,10 @@ impl AppState {
                 }
                 chip.append(&close);
                 a11y(&chip, "pitex.editor.tab", "editor.title");
+                if let Some(name) = label_text {
+                    chip.update_property(&[gtk4::accessible::Property::Label(name)]);
+                }
+                chip.update_state(&[gtk4::accessible::State::Selected(Some(active))]);
                 row.append(&chip);
             }
         });
@@ -10130,6 +10196,10 @@ fn build_chrome(
         Some("win.comment"),
     );
     edit_section.append(
+        Some(&tr(lang, "command.toggle_fold")),
+        Some("win.togglefold"),
+    );
+    edit_section.append(
         Some(&tr(lang, "command.send_selection_ai")),
         Some("win.sendsel"),
     );
@@ -10187,6 +10257,14 @@ fn build_chrome(
     view_section.append(
         Some(&tr(lang, "command.toggle_sidebar")),
         Some("win.sidebar"),
+    );
+    view_section.append(
+        Some(&tr(lang, "command.focus_next_pane")),
+        Some("win.focusnextpane"),
+    );
+    view_section.append(
+        Some(&tr(lang, "command.focus_previous_pane")),
+        Some("win.focusprevpane"),
     );
     primary.append_section(Some(&tr(lang, "command.view")), &view_section);
     let tail_section = gio::Menu::new();
@@ -10316,6 +10394,7 @@ fn build_chrome(
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.saveall", &["<Control><Alt>s"]);
     app.set_accels_for_action("win.comment", &["<Control>slash"]);
+    app.set_accels_for_action("win.togglefold", &["<Control><Shift>bracketleft", "<Control><Shift>braceleft"]);
     app.set_accels_for_action("win.sendsel", &["<Control><Shift>a"]);
     app.set_accels_for_action("win.build", &["<Control>b"]);
     app.set_accels_for_action("win.cancelbuild", &["<Control>period"]);
@@ -10328,6 +10407,8 @@ fn build_chrome(
     #[cfg(feature = "equation-preview")]
     app.set_accels_for_action("win.exactequation", &["<Control><Alt>e"]);
     app.set_accels_for_action("win.sidebar", &["<Control>t"]);
+    app.set_accels_for_action("win.focusnextpane", &["F6"]);
+    app.set_accels_for_action("win.focusprevpane", &["<Shift>F6"]);
     app.set_accels_for_action("win.inspector", &["<Control><Alt>p"]);
     app.set_accels_for_action("win.bottompanel", &["<Control><Shift>y"]);
     app.set_accels_for_action("win.find", &["<Control>f"]);
@@ -10371,6 +10452,18 @@ fn build_chrome(
         comment_action.connect_activate(move |_, _| state.borrow_mut().toggle_comment_action());
     }
     window.add_action(&comment_action);
+    let fold_action = gio::SimpleAction::new("togglefold", None);
+    {
+        let state = state.clone();
+        fold_action.connect_activate(move |_, _| state.borrow_mut().toggle_fold_action());
+    }
+    window.add_action(&fold_action);
+    for (name, forward) in [("focusnextpane", true), ("focusprevpane", false)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| state.borrow_mut().focus_pane_action(forward));
+        window.add_action(&action);
+    }
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();
@@ -14871,5 +14964,45 @@ mod git_commit_ui_tests {
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
     }
+
+    #[test]
+    fn next_pane_index_cycles_forward_backward_and_handles_empty() {
+        assert_eq!(next_pane_index(None, 0, true), None);
+        assert_eq!(next_pane_index(None, 3, true), Some(0));
+        assert_eq!(next_pane_index(None, 3, false), Some(2));
+        assert_eq!(next_pane_index(Some(0), 3, true), Some(1));
+        assert_eq!(next_pane_index(Some(2), 3, true), Some(0));
+        assert_eq!(next_pane_index(Some(0), 3, false), Some(2));
+        assert_eq!(next_pane_index(Some(1), 3, false), Some(0));
+        assert_eq!(next_pane_index(Some(0), 1, true), Some(0));
+    }
+}
+
+/// Cyclic pane-focus index math for F6 / Shift+F6 across visible workspace panes.
+pub(crate) fn next_pane_index(current: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match current {
+        Some(idx) if idx < count => Some((idx + if forward { 1 } else { count - 1 }) % count),
+        _ => Some(if forward { 0 } else { count - 1 }),
+    }
+}
+
+fn first_focusable_widget(root: &gtk4::Widget) -> Option<gtk4::Widget> {
+    if !root.is_visible() || !root.is_sensitive() {
+        return None;
+    }
+    if root.is_focusable() && root.can_focus() {
+        return Some(root.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = first_focusable_widget(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
 }
 

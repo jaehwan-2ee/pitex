@@ -18,6 +18,19 @@ pub struct FoldRegion {
     pub folded: bool,
 }
 
+/// The fold header for a caret on `line`: a region starting there, else the
+/// innermost region whose hidden lines contain it.
+pub fn header_line_for_caret(line: usize, regions: &[FoldRegion]) -> Option<usize> {
+    if regions.iter().any(|r| r.header_line == line) {
+        return Some(line);
+    }
+    regions
+        .iter()
+        .filter(|r| line >= r.hidden_line_range.0 && line <= r.hidden_line_range.1)
+        .map(|r| r.header_line)
+        .max()
+}
+
 /// Line index → (byte offset, char offset) of the line start. Token ranges
 /// are UTF-8 bytes; text iters take unichar offsets, so both are tracked.
 pub fn compute_line_starts(text: &str) -> Vec<(usize, usize)> {
@@ -254,5 +267,10 @@ mod tests {
         assert_eq!(regions[0].header_line, 0);
         assert_eq!(regions[1].header_line, 1);
         assert_eq!(regions[1].hidden_line_range, (2, 3));
+        assert_eq!(header_line_for_caret(0, &regions), Some(0));
+        assert_eq!(header_line_for_caret(1, &regions), Some(1));
+        assert_eq!(header_line_for_caret(2, &regions), Some(1));
+        assert_eq!(header_line_for_caret(4, &regions), Some(0));
+        assert_eq!(header_line_for_caret(0, &[]), None);
     }
 }
