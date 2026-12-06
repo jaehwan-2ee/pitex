@@ -1,0 +1,177 @@
+import Foundation
+
+/// Multi-cursor caret set in UTF-16 offsets; mirrors `Linux/crates/editor-feature/src/multi_cursor.rs`.
+/// Sorted, non-overlapping carets and selections. The primary range is the
+/// most recently added one and mirrors the text view's own selection.
+public struct CaretSet: Equatable {
+    public struct Edit: Equatable {
+        public let range: NSRange
+        public let replacement: String
+
+        public init(range: NSRange, replacement: String) {
+            self.range = range
+            self.replacement = replacement
+        }
+    }
+
+    public enum Direction {
+        case left, right
+    }
+
+    public private(set) var ranges: [NSRange]
+    public private(set) var primaryIndex: Int
+
+    public var primary: NSRange { ranges[primaryIndex] }
+    public var isMulti: Bool { ranges.count > 1 }
+
+    /// Sorts and merges `ranges`; `primaryIndex` indexes the input and follows its merged group.
+    /// A caret touching a selection joins it; touching selections stay apart.
+    public init(ranges: [NSRange], primaryIndex: Int) {
+        precondition(ranges.indices.contains(primaryIndex), "a caret set needs its primary range")
+        var merged: [NSRange] = []
+        var mergedPrimary = 0
+        let order = ranges.indices.sorted {
+            (ranges[$0].location, NSMaxRange(ranges[$0])) < (ranges[$1].location, NSMaxRange(ranges[$1]))
+        }
+        for index in order {
+            let range = ranges[index]
+            if let last = merged.last, range.location < NSMaxRange(last)
+                || (range.location == NSMaxRange(last) && (range.length == 0 || last.length == 0)) {
+                merged[merged.count - 1].length = max(NSMaxRange(last), NSMaxRange(range)) - last.location
+            } else {
+                merged.append(range)
+            }
+            if index == primaryIndex { mergedPrimary = merged.count - 1 }
+        }
+        self.ranges = merged
+        self.primaryIndex = mergedPrimary
+    }
+
+    public init(_ range: NSRange) {
+        self.init(ranges: [range], primaryIndex: 0)
+    }
+
+    /// An empty primary selects the word around it; otherwise adds the next
+    /// case-sensitive occurrence of the primary's text after it, wrapping
+    /// around and skipping occurrences that overlap a selection.
+    public func addingNextOccurrence(in text: NSString) -> CaretSet {
+        let primary = self.primary
+        if primary.length == 0 {
+            guard let word = Self.word(in: text, at: primary.location) else { return self }
+            var ranges = self.ranges
+            ranges[primaryIndex] = word
+            return CaretSet(ranges: ranges, primaryIndex: primaryIndex)
+        }
+        let found = Self.occurrences(of: text.substring(with: primary), in: text)
+        let isFree = { (candidate: NSRange) in
+            !ranges.contains { $0.length > 0 && candidate.location < NSMaxRange($0) && $0.location < NSMaxRange(candidate) }
+        }
+        let after = found.filter { $0.location >= NSMaxRange(primary) }
+        guard let next = (after + found).first(where: isFree) else { return self }
+        return CaretSet(ranges: ranges + [next], primaryIndex: ranges.count)
+    }
+
+    /// Every non-overlapping occurrence of the primary's text (or of the word
+    /// around an empty primary); the one at the old primary stays primary.
+    public func selectingAllOccurrences(in text: NSString) -> CaretSet {
+        var primary = self.primary
+        if primary.length == 0 {
+            guard let word = Self.word(in: text, at: primary.location) else { return self }
+            primary = word
+        }
+        var selected: [NSRange] = []
+        for range in Self.occurrences(of: text.substring(with: primary), in: text)
+        where range.location >= (selected.last.map(NSMaxRange) ?? 0) {
+            selected.append(range)
+        }
+        guard !selected.isEmpty else { return self }
+        let index = selected.firstIndex { $0.location <= primary.location && primary.location < NSMaxRange($0) } ?? 0
+        return CaretSet(ranges: selected, primaryIndex: index)
+    }
+
+    public func inserting(_ string: String) -> (edits: [Edit], carets: CaretSet) {
+        replacingEach(with: string) { $0 }
+    }
+
+    public func deletingBackward(in text: NSString) -> (edits: [Edit], carets: CaretSet) {
+        replacingEach(with: "") { range in
+            guard range.length == 0, range.location > 0 else { return range }
+            let start = text.rangeOfComposedCharacterSequence(at: range.location - 1).location
+            return NSRange(location: start, length: range.location - start)
+        }
+    }
+
+    public func deletingForward(in text: NSString) -> (edits: [Edit], carets: CaretSet) {
+        replacingEach(with: "") { range in
+            guard range.length == 0, range.location < text.length else { return range }
+            let end = NSMaxRange(text.rangeOfComposedCharacterSequence(at: range.location))
+            return NSRange(location: range.location, length: end - range.location)
+        }
+    }
+
+    /// Collapses selections onto the side moved toward, else steps one composed character.
+    public func moving(_ direction: Direction, in text: NSString) -> CaretSet {
+        let moved = ranges.map { range -> NSRange in
+            let at = switch (direction, range.length == 0) {
+            case (.left, true) where range.location > 0:
+                text.rangeOfComposedCharacterSequence(at: range.location - 1).location
+            case (.right, true) where range.location < text.length:
+                NSMaxRange(text.rangeOfComposedCharacterSequence(at: range.location))
+            case (.left, _): range.location
+            case (.right, _): NSMaxRange(range)
+            }
+            return NSRange(location: at, length: 0)
+        }
+        return CaretSet(ranges: moved, primaryIndex: primaryIndex)
+    }
+
+    /// Replaces `target(range)` with `string` for every range. Targets never
+    /// overlap because touching carets were merged. Edits come back last first
+    /// so each applies without shifting the ones still to come.
+    private func replacingEach(with string: String, _ target: (NSRange) -> NSRange) -> (edits: [Edit], carets: CaretSet) {
+        let inserted = (string as NSString).length
+        var shift = 0
+        var edits: [Edit] = []
+        var carets: [NSRange] = []
+        for range in ranges {
+            let target = target(range)
+            carets.append(NSRange(location: target.location + shift + inserted, length: 0))
+            shift += inserted - target.length
+            if target.length > 0 || inserted > 0 { edits.append(Edit(range: target, replacement: string)) }
+        }
+        return (edits.reversed(), CaretSet(ranges: carets, primaryIndex: primaryIndex))
+    }
+
+    private static func word(in text: NSString, at offset: Int) -> NSRange? {
+        func isWord(_ range: NSRange) -> Bool {
+            guard let scalar = text.substring(with: range).unicodeScalars.first else { return false }
+            return scalar == "_" || CharacterSet.alphanumerics.contains(scalar)
+        }
+        var start = min(max(offset, 0), text.length)
+        var end = start
+        while start > 0 {
+            let previous = text.rangeOfComposedCharacterSequence(at: start - 1)
+            guard isWord(previous) else { break }
+            start = previous.location
+        }
+        while end < text.length {
+            let next = text.rangeOfComposedCharacterSequence(at: end)
+            guard isWord(next) else { break }
+            end = NSMaxRange(next)
+        }
+        return end > start ? NSRange(location: start, length: end - start) : nil
+    }
+
+    /// Every occurrence of `needle`, overlapping ones included.
+    private static func occurrences(of needle: String, in text: NSString) -> [NSRange] {
+        var found: [NSRange] = []
+        var from = 0
+        while from < text.length {
+            let match = text.range(of: needle, options: .literal, range: NSRange(location: from, length: text.length - from))
+            guard match.location != NSNotFound else { break }
+            found.append(match)
+            from = match.location + 1
+        }
+        return found
+    }
+}
