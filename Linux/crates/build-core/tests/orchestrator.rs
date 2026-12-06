@@ -1490,3 +1490,27 @@ fn a_failed_build_leaves_a_pdf_over_the_cap_on_disk() {
         MAX_BUILD_PDF_BYTES + 1
     );
 }
+
+/// GAP-15: an issue underlines its word from the column (a `\ref` key up to
+/// the brace), or its line's text without the indentation when no column is
+/// known; a blank line gets none. macOS runs the same table in UTF-16 units.
+#[test]
+fn issues_underline_their_word_or_their_line() {
+    let issue = |column: Option<i64>| BuildIssueRecord {
+        sequence: 0,
+        severity: BuildIssueSeverity::Warning,
+        message: "m".into(),
+        file: Some("main.tex".into()),
+        line: Some(1),
+        column,
+    };
+    let line = "  See \\ref{sec:intro, sec:b} here.  ";
+    let key = line.find("sec:intro").unwrap();
+    assert_eq!(issue(Some(key as i64)).underline_range(line), Some(key..key + "sec:intro".len()));
+    assert_eq!(issue(None).underline_range(line), Some(2..line.trim_end().len()));
+    assert_eq!(issue(Some(0)).underline_range(line), Some(2..line.trim_end().len()), "a column on a space falls back");
+    assert_eq!(issue(Some(999)).underline_range(line), Some(2..line.trim_end().len()));
+    assert_eq!(issue(None).underline_range(" \t "), None);
+    assert_eq!(issue(Some(1)).underline_range("éx}"), Some(1..2), "columns count chars");
+    assert_eq!(issue(Some(4)).underline_range("See \\ref{alpha}."), Some(4..15), "a command keeps its brace");
+}
