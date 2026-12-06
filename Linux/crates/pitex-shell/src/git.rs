@@ -934,7 +934,7 @@ impl AppState {
     }
 
     /// VSCode "Commit": staged changes only; when nothing is staged the
-    /// button commits everything (stage-all first, like the VSCode prompt).
+    /// button commits the tracked changes (`git_core::commit_steps`).
     pub fn git_commit(&mut self) {
         self.model.git_commit();
         self.refresh_git_panel();

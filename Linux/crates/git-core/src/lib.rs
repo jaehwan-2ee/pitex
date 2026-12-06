@@ -266,9 +266,12 @@ pub fn commit_args(message: &str, all: bool) -> Vec<String> {
 }
 impl GitStatus {
     /// Something the Commit button can commit: staged changes, or tracked
-    /// changes it commits with `commit -a` when nothing is staged.
+    /// changes it commits with `commit -a` when nothing is staged. Not while
+    /// a file is unmerged: `commit -a` would commit its conflict markers.
     pub fn has_committable_changes(&self) -> bool {
-        !self.staged.is_empty() || self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
+        !self.staged.is_empty()
+            || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
+                && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
 }
 

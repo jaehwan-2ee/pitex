@@ -185,9 +185,11 @@ public struct GitStatus: Sendable, Equatable {
 
 extension GitStatus {
     /// Something the Commit button can commit: staged changes, or tracked
-    /// changes it commits with `commit -a` when nothing is staged.
+    /// changes it commits with `commit -a` when nothing is staged. Not while
+    /// a file is unmerged: `commit -a` would commit its conflict markers.
     public var hasCommittableChanges: Bool {
-        !staged.isEmpty || unstaged.contains { $0.kind != .untracked }
+        !staged.isEmpty
+            || (unstaged.contains { $0.kind != .untracked } && !unstaged.contains { $0.kind == .conflicted })
     }
 }
 

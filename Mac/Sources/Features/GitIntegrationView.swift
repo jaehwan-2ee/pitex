@@ -259,9 +259,9 @@ extension WorkspaceModel {
     }
 
     /// Sequential git steps inside the repository; first failure wins.
-    func gitOperation(_ steps: [[String]]) {
+    func gitOperation(_ steps: [[String]], onSuccess: (@MainActor () -> Void)? = nil) {
         let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree)) { root in
+        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree), onSuccess: onSuccess) { root in
             for args in steps {
                 guard !Task.isCancelled else { return "Git request cancelled" }
                 let result = await GitRunner.run(args, in: root, remote: remoteSync)
@@ -287,7 +287,11 @@ extension WorkspaceModel {
         }
     }
 
-    private func runGit(pullRemoteChanges: Bool, _ body: @Sendable @escaping (URL) async -> String?) {
+    private func runGit(
+        pullRemoteChanges: Bool,
+        onSuccess: (@MainActor () -> Void)? = nil,
+        _ body: @Sendable @escaping (URL) async -> String?
+    ) {
         guard let status = gitStatus, !gitBusy else { return }
         let root = URL(fileURLWithPath: status.root)
         let generation = projectGeneration
@@ -304,6 +308,7 @@ extension WorkspaceModel {
             let error = await body(root)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitError = error
+            if error == nil { onSuccess?() }
             if remoteSync != nil, pullRemoteChanges { await pullRemote() }
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.operationID == request else { return }
             gitRuntime.operationTask = nil
@@ -335,8 +340,11 @@ extension WorkspaceModel {
     func commitGit() {
         guard let status = gitStatus,
               let steps = GitSupport.commitSteps(status: status, message: gitCommitMessage) else { return }
-        gitOperation(steps)
-        gitCommitMessage = ""
+        // Cleared only once the commit went through, as on GTK: a busy or failed commit keeps the text.
+        let committed = gitCommitMessage
+        gitOperation(steps) { [weak self] in
+            if self?.gitCommitMessage == committed { self?.gitCommitMessage = "" }
+        }
     }
 
     func fetchGit() { gitOperation([GitSupport.fetchArgs]) }
