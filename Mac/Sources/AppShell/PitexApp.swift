@@ -296,6 +296,11 @@ final class WorkspaceModel: ObservableObject {
     }
     /// Non-fatal status or unavailability notice from Workspace file actions.
     @Published var workspaceOperationNotice: String?
+    /// Progress or result of a reference import, shown in the BibTeX pane.
+    @Published var bibliographyNote: String?
+    @Published var showingAddReference = false
+    /// A Better BibTeX pick waits up to 600 s for the user; one at a time.
+    private var zoteroPickPending = false
     /// Relative paths the Workspace outline should reveal and select after a file op.
     @Published var workspaceSelectRequest: [String]?
     /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
@@ -3051,14 +3056,14 @@ final class WorkspaceModel: ObservableObject {
         Task { await appendTodoComment(to: target) }
     }
 
-    /// Replaces the selection with `text` as one undoable edit in the visible,
-    /// editable editor and focuses it. False when there is none (no document,
-    /// read-only, a commit diff covering it) so callers can fall back instead
-    /// of editing a hidden document.
-    @discardableResult func insertAtCaret(_ text: String) -> Bool {
+    /// Replaces `range` (the selection by default) with `text` as one
+    /// undoable edit in the visible, editable editor and focuses it. False
+    /// when there is none (no document, read-only, a commit diff covering
+    /// it) so callers can fall back instead of editing a hidden document.
+    @discardableResult func insertAtCaret(_ text: String, replacing range: NSRange? = nil) -> Bool {
         guard gitDiff == nil, !isClosing, activeDocumentURL != nil, let textView = environment?.editor.textView,
               textView.isEditable, !textView.hasMarkedText() else { return false }
-        let range = textView.selectedRange()
+        let range = range ?? textView.selectedRange()
         guard textView.shouldChangeText(in: range, replacementString: text) else { return false }
         textView.replaceCharacters(in: range, with: text)
         textView.didChangeText()
@@ -3066,12 +3071,23 @@ final class WorkspaceModel: ObservableObject {
         return true
     }
 
-    /// BibTeX row: inserts `\cite{key}` at the caret of an editable .tex
-    /// document; otherwise, or when `open` is set, shows the entry's line
-    /// in its .bib file.
+    /// Cites `keys` at the caret of the editable active .tex document with
+    /// the project's cite command, joining an open `\cite{…}` group.
+    @discardableResult func insertCitation(_ keys: [String]) -> Bool {
+        guard activeDocumentURL?.pathExtension.lowercased() == "tex",
+              let textView = environment?.editor.textView else { return false }
+        let edit = BibliographyImport.citationInsertion(
+            source: textView.string, caretUTF16Offset: textView.selectedRange().location,
+            keys: keys, packages: projectVocabulary.packages
+        )
+        return insertAtCaret(edit.text, replacing: edit.range)
+    }
+
+    /// BibTeX row: cites the key at the caret of an editable .tex document;
+    /// otherwise, or when `open` is set, shows the entry's line in its .bib
+    /// file.
     func activateBibliographyItem(_ item: BibliographyItem, open: Bool) async {
-        if !open, activeDocumentURL?.pathExtension.lowercased() == "tex",
-           insertAtCaret("\\cite{\(item.entry.key)}") {
+        if !open, insertCitation([item.entry.key]) {
             return
         }
         if item.url != activeDocumentURL {
@@ -3079,6 +3095,249 @@ final class WorkspaceModel: ObservableObject {
         }
         guard item.url == activeDocumentURL else { return }
         jumpTo(line: item.line, column: 0)
+    }
+
+    // MARK: - Reference import
+
+    /// "Add Reference from DOI, arXiv or ISBN…" opens the identifier sheet.
+    func presentAddReference() {
+        guard beginReferenceImport() else { return }
+        showingAddReference = true
+    }
+
+    /// Fetches `id`'s BibTeX, appends it to the project's .bib and cites it.
+    /// An entry already carrying the same DOI is cited without a request.
+    func importReference(_ id: ReferenceIdentifier) {
+        guard beginReferenceImport() else { return }
+        bibliographyNote = String(localized: "bibimport.fetching")
+        Task { @MainActor in
+            guard let target = await bibliographyImportTarget() else { return }
+            let bib = await bibliographyText(target.url)
+            if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
+                citeImported([key], note: nil, created: nil)
+                return
+            }
+            let request = id.request()
+            let response: Result<String, Error>
+            do {
+                response = .success(try await Self.fetchReferenceText(request.url, accept: request.accept, timeout: 20))
+            } catch {
+                response = .failure(error)
+            }
+            do {
+                // Another import may have added this reference while the
+                // request ran, whatever this request answered.
+                let bib = await bibliographyText(target.url)
+                if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
+                    citeImported([key], note: nil, created: nil)
+                    return
+                }
+                let response = try response.get()
+                let existing = citationKeys.union(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
+                guard let entry = BibliographyImport.importedEntry(response: response, for: id, existingKeys: existing) else {
+                    throw URLError(.cannotParseResponse)
+                }
+                let created = try await appendBibliography([entry.bibtex], to: target.url)
+                citeImported([entry.key], note: String(
+                    format: String(localized: "bibimport.added"), entry.key, target.url.lastPathComponent
+                ), created: created.map { (url: $0, declared: target.declared) })
+            } catch {
+                bibliographyNote = String(format: String(localized: "bibimport.failed"), error.localizedDescription)
+            }
+        }
+    }
+
+    /// "Insert Citation from Zotero…": Better BibTeX's picker. Picked entries
+    /// the project lacks are appended to its .bib, then every pick is cited.
+    func insertCitationFromZotero() {
+        guard beginReferenceImport() else { return }
+        // The picker may have opened behind other windows.
+        bibliographyNote = String(localized: "bibimport.zotero_waiting")
+        guard !zoteroPickPending else { return }
+        zoteroPickPending = true
+        Task { @MainActor in
+            defer { zoteroPickPending = false }
+            let probe = try? await Self.fetchReferenceText(BibliographyImport.zoteroProbeURL, accept: nil, timeout: 3)
+            guard probe?.trimmingCharacters(in: .whitespacesAndNewlines) == "ready" else {
+                bibliographyNote = String(localized: "bibimport.zotero_not_running")
+                return
+            }
+            do {
+                let picked = try await Self.fetchReferenceText(BibliographyImport.zoteroPickURL, accept: nil, timeout: 600)
+                bibliographyNote = nil
+                present()
+                guard let target = await bibliographyImportTarget() else { return }
+                let bib = await bibliographyText(target.url)
+                let existing = citationKeys.union(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
+                let pick = BibliographyImport.zoteroEntries(bibtex: picked, existingKeys: existing)
+                // An empty pick is Zotero's cancel.
+                guard !pick.keys.isEmpty else { return }
+                let created = pick.newEntries.isEmpty ? nil : try await appendBibliography(pick.newEntries, to: target.url)
+                citeImported(pick.keys, note: String(
+                    format: String(localized: "bibimport.zotero_added"), String(pick.keys.count), target.url.lastPathComponent
+                ), created: created.map { (url: $0, declared: target.declared) })
+            } catch {
+                bibliographyNote = String(format: String(localized: "bibimport.failed"), error.localizedDescription)
+            }
+        }
+    }
+
+    /// Shows the BibTeX pane, where import notes appear. Imports cite into
+    /// the active .tex document, so without one they stop here.
+    private func beginReferenceImport() -> Bool {
+        sidebarVisible = true
+        sidebarSection = .bibtex
+        guard activeDocumentURL?.pathExtension.lowercased() == "tex" else {
+            bibliographyNote = String(localized: "bibimport.no_tex")
+            return false
+        }
+        return true
+    }
+
+    /// Cites `keys` and shows `note`, naming a .bib the import just
+    /// `created`, with the preamble hint unless the document declares it.
+    private func citeImported(_ keys: [String], note: String?, created: (url: URL, declared: Bool)?) {
+        var parts = [note]
+        if let created {
+            let name = created.url.lastPathComponent
+            parts.append(created.declared
+                ? String(format: String(localized: "bibimport.created_declared_bib"), name)
+                : String(format: String(localized: "bibimport.created_bib"), name, name))
+        }
+        // The user may have switched documents while Zotero was picking.
+        if !insertCitation(keys) { parts.append(String(localized: "bibimport.no_tex")) }
+        let text = parts.compactMap { $0 }.joined(separator: " ")
+        bibliographyNote = text.isEmpty ? nil : text
+    }
+
+    /// Where imported references go and whether the root document declares
+    /// that file (`BibliographyImport.importTarget`): an existing linked
+    /// .bib, else the first declared one (where TeX finds it, when the
+    /// project does not have it), else `references.bib` beside it. Unsaved
+    /// text counts, as it does for the sidebar.
+    private func bibliographyImportTarget() async -> (url: URL, declared: Bool)? {
+        guard let main = buildSourceURL() ?? activeDocumentURL else { return nil }
+        let active = activeDocumentURL.flatMap { url in documentSnapshot.map { (url, $0.text) } }
+        var buffers: [URL: String] = [:]
+        if let root = projectURL {
+            for session in registeredSessions {
+                let open = await session.snapshot()
+                guard open.saveState != .clean, open.documentID != documentSnapshot?.documentID else { continue }
+                buffers[root.appendingPathComponent(open.path.rawValue).resolvingSymlinksInPath().standardizedFileURL] = open.text
+            }
+        }
+        let diskCache = resolverDiskCache
+        return await Task.detached(priority: .userInitiated) {
+            var resolver = TeXProjectResolver()
+            resolver.diskCache = diskCache
+            if let active { resolver.activeText = active }
+            resolver.bufferTexts = buffers
+            let linked = resolver.linkedBibliographyFiles(of: main)
+            var declared = resolver.firstDeclaredBibliography(of: main)
+            // A declared file the project lacks may be one TeX finds on
+            // BIBINPUTS: a new file beside main would hide it from BibTeX.
+            let directory = main.deletingLastPathComponent().standardizedFileURL
+            if linked.isEmpty, let missing = declared, !FileManager.default.fileExists(atPath: missing.path),
+               missing.path.hasPrefix(directory.path + "/") {
+                switch TeXProjectResolver.kpsewhich(String(missing.path.dropFirst(directory.path.count + 1)), from: directory) {
+                case .missing: break
+                case .own(let library): declared = library
+                case .shipped: declared = nil
+                }
+            }
+            return BibliographyImport.importTarget(main: main, linked: linked, declared: declared)
+        }.value
+    }
+
+    /// `url`'s current text: the editor or open buffer, else disk ("" when missing).
+    private func bibliographyText(_ url: URL) async -> String {
+        if isActiveDocument(url), let textView = environment?.editor.textView { return textView.string }
+        if let session = registeredSession(for: url) { return await session.snapshot().text }
+        return (try? Self.readExactUTF8(url)) ?? ""
+    }
+
+    /// The open session for `url`, by project path or by the file it
+    /// resolves to: the import target is canonical, while a symlinked .bib's
+    /// tab is registered under the link.
+    private func registeredSession(for url: URL) -> DocumentSessionCore.DocumentSession? {
+        guard let root = projectURL else { return nil }
+        let relative = try? Self.relativePath(for: url, root: root)
+        let resolved = url.resolvingSymlinksInPath()
+        return registeredSessions.first {
+            $0.path == relative || root.appendingPathComponent($0.path.rawValue).resolvingSymlinksInPath() == resolved
+        }
+    }
+
+    /// Appends `entries` to `url` through the editor when it is active, into
+    /// its buffer when open with unsaved edits, else on disk. Returns `url`
+    /// when the file had to be created.
+    private func appendBibliography(_ entries: [String], to url: URL) async throws -> URL? {
+        let failure = CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
+        if isActiveDocument(url), let textView = environment?.editor.textView {
+            let text = textView.string as NSString
+            let tail = (BibliographyImport.appending(entries, to: text as String) as NSString).substring(from: text.length)
+            guard insertAtCaret(tail, replacing: NSRange(location: text.length, length: 0)) else { throw failure }
+            return nil
+        }
+        if let session = registeredSession(for: url) {
+            let snapshot = await session.snapshot()
+            if snapshot.saveState != .clean {
+                guard snapshot.saveState == .dirty, (try? await session.apply(
+                    .replaceText(BibliographyImport.appending(entries, to: snapshot.text)), expectedRevision: snapshot.revision
+                )) != nil else { throw failure }
+                scheduleStructureRefresh()
+                return nil
+            }
+        }
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        if exists, let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil {
+            guard await transformFileOnDisk(url, { BibliographyImport.appending(entries, to: $0) }) == .saved else { throw failure }
+            scheduleStructureRefresh()
+            return nil
+        }
+        // A new file, or a shared .bib outside the project that no session tracks.
+        let text = try BibliographyImport.appending(entries, to: exists ? Self.readExactUTF8(url) : "")
+        await MirrorWrites.shared.enter()
+        let written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        MirrorWrites.shared.leave()
+        try written.get()
+        if exists { scheduleStructureRefresh() } else { await rescanProjectNow() }
+        return exists ? nil : url
+    }
+
+    /// GETs `address` for a reference import like the Linux `curl -f
+    /// --max-time --max-filesize` call: a status outside 2xx throws,
+    /// `timeout` caps the whole request, and so does a body over
+    /// `BibliographyImport.maxResponseBytes`.
+    nonisolated private static func fetchReferenceText(
+        _ address: String, accept: String?, timeout: TimeInterval
+    ) async throws -> String {
+        guard let url = URL(string: address) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        request.setValue("Pitex/" + version, forHTTPHeaderField: "User-Agent")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        let (bytes, response) = try await session.bytes(for: request)
+        if let status = (response as? HTTPURLResponse)?.statusCode, !(200..<300).contains(status) {
+            throw URLError(.badServerResponse, userInfo: [
+                NSLocalizedDescriptionKey: "HTTP \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))",
+            ])
+        }
+        let limit = BibliographyImport.maxResponseBytes
+        let tooLarge = URLError(.dataLengthExceedsMaximum, userInfo: [
+            NSLocalizedDescriptionKey: "The response is larger than \(limit) bytes.",
+        ])
+        guard response.expectedContentLength <= Int64(limit) else { throw tooLarge }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else { throw tooLarge }
+            data.append(byte)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Click-to-jump: activate the item's file when needed, then land the
@@ -4360,6 +4619,11 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF2FunctionKey)!)), modifiers: [])
                 .disabled(workspace.environment == nil)
             Divider()
+            Button("command.zotero_cite") { workspace.insertCitationFromZotero() }
+                .disabled(!workspace.hasProject)
+            Button("command.add_reference") { workspace.presentAddReference() }
+                .disabled(!workspace.hasProject)
+            Divider()
             Button("command.send_selection_ai") { workspace.sendSelectionToAssistant() }
                 .keyboardShortcut("a", modifiers: [.command, .shift])
                 .disabled(workspace.environment == nil || workspace.agent == nil)
@@ -4682,6 +4946,9 @@ private struct WorkspaceWindow: View {
             }
             .sheet(item: $workspace.navigationPrompt) { prompt in
                 NavigationSheet(workspace: workspace, prompt: prompt)
+            }
+            .sheet(isPresented: $workspace.showingAddReference) {
+                AddReferenceSheet(workspace: workspace)
             }
             // Coming back to a remote project's window picks up edits made
             // on the device meanwhile.

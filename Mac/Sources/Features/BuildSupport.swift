@@ -401,10 +401,97 @@ struct TeXProjectResolver {
     /// references reached through included chapters. Undeclared .bib files
     /// fall back to this manuscript's directory only.
     mutating func bibliographyFiles(main: URL?, files: [URL]) -> [URL] {
-        let linked = main.map { dependencies(of: $0).filter { $0.pathExtension.lowercased() == "bib" } } ?? []
-        if !linked.isEmpty { return linked.sorted { $0.path < $1.path } }
+        let linked = main.map { linkedBibliographyFiles(of: $0) } ?? []
+        if !linked.isEmpty { return linked }
         return files.filter { $0.pathExtension.lowercased() == "bib"
             && (main == nil || $0.deletingLastPathComponent() == main?.deletingLastPathComponent()) }
+    }
+
+    /// The existing .bib files that `main` and its includes name in
+    /// `\bibliography`/`\addbibresource`, by path.
+    mutating func linkedBibliographyFiles(of main: URL) -> [URL] {
+        dependencies(of: main).filter { $0.pathExtension.lowercased() == "bib" }.sorted { $0.path < $1.path }
+    }
+
+    /// What TeX's own search says about a declared .bib the project lacks.
+    enum TeXLibrary {
+        /// TeX finds no file of that name: the import may create it beside main.
+        case missing
+        /// The user's own file elsewhere (TEXMFHOME, BIBINPUTS), symlinks
+        /// resolved so a write never replaces a link by a copy.
+        case own(URL)
+        /// A file outside the user's trees: TeX Live and MiKTeX carry
+        /// `sample.bib`, `xampl.bib` and more, which are not the user's to
+        /// write and which a file of that name beside main would hide.
+        case shipped
+    }
+
+    /// What TeX's search from `directory` says about `name`. `.missing` also
+    /// without a TeX installation or an answer within two seconds.
+    static func kpsewhich(_ name: String, from directory: URL) -> TeXLibrary {
+        guard let hit = kpsewhichLine(name, from: directory) else { return .missing }
+        let found = URL(fileURLWithPath: hit, relativeTo: directory).standardizedFileURL
+        let resolved = found.resolvingSymlinksInPath()
+        guard FileManager.default.isReadableFile(atPath: resolved.path) else { return .missing }
+        var roots = [kpsewhichLine("-var-value=TEXMFHOME", from: directory)].compactMap { $0 }
+        for variable in ["BIBINPUTS", "TEXBIB"] {
+            for entry in (ProcessInfo.processInfo.environment[variable] ?? "").split(separator: ":") {
+                // kpathsea expands a leading `!!`, `~` and `$HOME` itself.
+                var entry = String(entry)
+                while entry.hasPrefix("!!") { entry.removeFirst(2) }
+                if let prefix = ["~", "$HOME", "${HOME}"].first(where: { entry == $0 || entry.hasPrefix($0 + "/") }) {
+                    entry = NSHomeDirectory() + entry.dropFirst(prefix.count)
+                }
+                roots.append(entry)
+            }
+        }
+        let own = roots.map { URL(fileURLWithPath: $0, relativeTo: directory).standardizedFileURL }.contains { root in
+            found.path.hasPrefix(root.path + "/") || resolved.path.hasPrefix(root.resolvingSymlinksInPath().path + "/")
+        }
+        return own ? .own(resolved) : .shipped
+    }
+
+    /// The first line `kpsewhich argument` prints when run in `directory`.
+    private static func kpsewhichLine(_ argument: String, from directory: URL) -> String? {
+        let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
+        guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
+        // The timeout below ends it from another queue; Process allows that.
+        nonisolated(unsafe) let process = Process()
+        process.executableURL = tool
+        process.arguments = [argument]
+        process.currentDirectoryURL = directory
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { process.terminate() } }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) }
+        return line?.isEmpty == false ? line : nil
+    }
+
+    /// The first `\bibliography`/`\addbibresource` file `main` or its
+    /// includes name, where the build looks for it first (`.bib` added when
+    /// it has no extension), whether or not it exists yet.
+    mutating func firstDeclaredBibliography(of main: URL) -> URL? {
+        let main = canonical(main)
+        let base = main.deletingLastPathComponent()
+        var seen = Set<URL>()
+        var pending = [main]
+        while let file = pending.popLast() {
+            guard seen.insert(file).inserted, file.pathExtension.lowercased() == "tex",
+                  let info = fileInfo(file) else { continue }
+            if let link = info.rawLinks.first(where: { $0.ext == "bib" }) {
+                // `\jobname` and other macros name no file the app can create.
+                guard !link.name.contains("\\"), !link.name.contains("#") else { return nil }
+                let name = (link.name as NSString).pathExtension.isEmpty ? link.name + ".bib" : link.name
+                return URL(fileURLWithPath: name, relativeTo: base).standardizedFileURL
+            }
+            pending.append(contentsOf: directLinks(of: file, base: base).reversed())
+        }
+        return nil
     }
 
     /// The language index behind the outline, labels and static

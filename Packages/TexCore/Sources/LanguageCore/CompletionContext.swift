@@ -58,6 +58,9 @@ public enum CompletionContextDetector {
         "Citep", "Citet", "Citealt", "Citealp", "Citeauthor",
         "parencite", "Parencite", "textcite", "Textcite", "footcite",
         "autocite", "smartcite", "supercite",
+        "Cite", "Autocite", "Smartcite", "fullcite", "footfullcite", "footcitetext",
+        "citetitle", "citeurl", "citedate",
+        "cites", "parencites", "textcites", "autocites", "footcites",
     ]
 
     /// Commands whose `{…}` argument holds a \label key.
@@ -150,6 +153,49 @@ public enum CompletionContextDetector {
             return CompletionContext(kind: .command, prefix: prefix, prefixUTF16Offset: index - 1)
         }
         return nil
+    }
+
+    /// Where a cited key goes when the caret is inside a citation command,
+    /// as a UTF-16 offset: the caret itself in the key group, the end of the
+    /// key group when the caret is in an optional argument before it. nil
+    /// anywhere else. Unlike `context`, any key text counts (`müller2020`,
+    /// a comment line between keys); the search stays within the paragraph.
+    public static func citationGroupCaret(in source: String, caretUTF16Offset: Int) -> Int? {
+        let units = source as NSString
+        let caret = min(max(caretUTF16Offset, 0), units.length)
+        func unit(_ index: Int) -> unichar? { index >= 0 && index < units.length ? units.character(at: index) : nil }
+        // The nearest `{` or `[` before the caret that nothing closes.
+        var open = caret
+        search: while true {
+            open -= 1
+            guard let current = unit(open) else { return nil }
+            let escaped = unit(open - 1) == 92
+            switch current {
+            // A `where` clause guards only the pattern it follows.
+            case 123 where !escaped, 91 where !escaped: break search
+            case 125 where !escaped, 93 where !escaped: return nil
+            case 10 where unit(open - 1) == 10 || (unit(open - 1) == 13 && unit(open - 2) == 10): return nil
+            default: break
+            }
+        }
+        guard let command = commandName(before: open, units: units), citationCommands.contains(command) else { return nil }
+        var target = caret
+        if unit(open) == 91 {
+            // Past this and any further optional argument, to the `}` of the key group.
+            func next(_ wanted: unichar, from start: Int) -> Int? {
+                (start..<units.length).first { units.character(at: $0) == wanted }
+            }
+            while true {
+                guard let bracket = next(93, from: target) else { return nil }
+                target = bracket + 1
+                if unit(target) == 91 { continue }
+                guard unit(target) == 123 else { return nil }
+                break
+            }
+            guard let close = next(125, from: target) else { return nil }
+            target = close
+        }
+        return target
     }
 
     /// Command name ending just before `brace` (the `{` index), skipping

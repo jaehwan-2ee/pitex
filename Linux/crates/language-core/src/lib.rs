@@ -2,6 +2,7 @@
 //! cross-file language index, outline/reference parsing, and the
 //! UTF-8/UTF-16/line-column coordinate map.
 
+mod bibliography_import;
 mod completion;
 mod navigation;
 mod prose;
@@ -10,6 +11,7 @@ mod symbols;
 mod vocabulary;
 pub mod equation_preview;
 
+pub use bibliography_import::{BibliographyImport, ReferenceIdentifier};
 pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };
