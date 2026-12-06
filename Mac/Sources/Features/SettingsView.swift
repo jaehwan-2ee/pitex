@@ -1549,44 +1549,6 @@ struct SettingsView: View {
             }
         )
     }
-
-    private var autoReloadBinding: Binding<Bool> {
-        Binding(
-            get: { store.settings.pdf.autoReloadAfterBuild },
-            set: { newValue in
-                store.update { _ in PersistedSettings(
-                    editor: store.settings.editor,
-                    build: store.settings.build,
-                    pdf: PDFPreferences(
-                        autoReloadAfterBuild: newValue,
-                        highlightsSyncLocation: store.settings.pdf.highlightsSyncLocation,
-                        pageLayout: store.settings.pdf.pageLayout
-                    ),
-                    diagnosticsConsent: store.settings.diagnosticsConsent,
-                    project: store.settings.project
-                ) }
-            }
-        )
-    }
-
-    private var highlightBinding: Binding<Bool> {
-        Binding(
-            get: { store.settings.pdf.highlightsSyncLocation },
-            set: { newValue in
-                store.update { _ in PersistedSettings(
-                    editor: store.settings.editor,
-                    build: store.settings.build,
-                    pdf: PDFPreferences(
-                        autoReloadAfterBuild: store.settings.pdf.autoReloadAfterBuild,
-                        highlightsSyncLocation: newValue,
-                        pageLayout: store.settings.pdf.pageLayout
-                    ),
-                    diagnosticsConsent: store.settings.diagnosticsConsent,
-                    project: store.settings.project
-                ) }
-            }
-        )
-    }
 }
 
 /// Font-family chooser for the Appearance tab: a filterable popup listing the
