@@ -87,6 +87,11 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         to url: URL,
         expectedBaselineHash: DiskContentHash?
     ) -> DocumentSaveOutcome {
+        // Write through a symlinked file (refs.bib -> ~/bib/library.bib): the rename below would replace the link.
+        // A failure names the file the user opened, not the link's target.
+        let opened = url
+        let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+        let url = isLink ? url.resolvingSymlinksInPath() : url
         let local = PersistedDocument(text: text)
         let parent = url.deletingLastPathComponent()
         let temporaryURL = parent.appendingPathComponent(
@@ -95,7 +100,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         )
         // The rename below needs only the folder's write permission; never replace a file the user cannot write.
         if FileManager.default.fileExists(atPath: url.path), !FileManager.default.isWritableFile(atPath: url.path) {
-            return .permissionFailure(path: url.path)
+            return .permissionFailure(path: opened.path)
         }
         var ownsTemporaryFile = false
 
@@ -147,7 +152,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
             try synchronizeDirectory(parent)
             return .saved(local)
         } catch {
-            return saveFailure(error, path: url.path)
+            return saveFailure(error, path: opened.path)
         }
     }
 
