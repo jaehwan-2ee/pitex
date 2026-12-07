@@ -1038,12 +1038,14 @@ final class LineNumberGutterView: NSView {
             if debounced {
                 try? await Task.sleep(for: EditorTiming.analysisDebounce)
             }
-            guard let self, !Task.isCancelled, self.gitDiffGeneration == generation,
-                  let head = self.gitHeadText, let text = self.textView?.string else { return }
+            guard !Task.isCancelled,
+                  self?.gitDiffGeneration == generation,
+                  let head = self?.gitHeadText,
+                  let text = self?.textView?.string else { return }
             let next = await Task.detached(priority: .utility) {
                 GitSupport.gutterDiff(head: head, current: text)
             }.value
-            guard !Task.isCancelled, self.gitDiffGeneration == generation else { return }
+            guard let self, !Task.isCancelled, self.gitDiffGeneration == generation else { return }
             if next != self.gitMarks {
                 self.gitMarks = next
                 self.needsDisplay = true

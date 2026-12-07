@@ -538,6 +538,12 @@ jobs:
       - name: Split editor shows two files side by side and swaps focus
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib split_editor_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Live Git gutter diff is debounced off the UI thread and drops stale results
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_gutter_perf_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: LanguageTool emoji underline targets exact word in GTK buffer
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib languagetool_gtk_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Issue gutter marks and Next/Previous Issue
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib issue_navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
