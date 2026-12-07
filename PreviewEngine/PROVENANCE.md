@@ -152,12 +152,13 @@ their upstream paths and notices.
   checkpoint chain sees EOF and exits when the driver dies; the exec'd root
   engine gets `PR_SET_PDEATHSIG` on Linux.
 - **macOS font barrier** (`xetex-ext.c`, `main.c`, `fork.c`,
-  `texpresso_protocol.c`, `sprotocol.[ch]`, `engine_tex.c`): upstream delays
-  the first `fork()` until output starts because CoreText cannot load fonts
-  in a forked child. A checkpoint child that would load a platform font now
-  reports `FNTB` and exits; the driver restarts from a freshly exec'd engine
-  and takes no checkpoint before that point, so late `\setmainfont{…}` /
-  system-font loads run in an exec'd process.
+  `texpresso_protocol.c`, `sprotocol.[ch]`, `engine_tex.c`): speculative first
+  checkpoints wait until output starts on both platforms while eager
+  `\begin{document}` checkpoints run immediately. A checkpoint child that would
+  load a platform font reports `FNTB` and exits; the driver restarts from a
+  freshly exec'd engine and places no checkpoints or replay fences at or before
+  that barrier, so late `\setmainfont{…}` / system-font loads run in an exec'd
+  process.
 - Standard SyncTeX output (TeXpresso's `/<tag>` extension records disabled),
   cache directory overridable with `PITEX_PREVIEW_CACHE`.
 - `xetex/common/texlive_provider.c`: `doc/` and `source/` trees are no longer

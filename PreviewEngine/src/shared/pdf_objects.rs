@@ -187,7 +187,18 @@ impl ObjectStreams {
 mod tests {
     use super::*;
 
-    unsafe fn build_link_pdf(level: i32, version: i32) -> Vec<u8> {
+    extern "C" {
+        fn pr_open(data: *const u8, len: size_t) -> *mut pr_doc;
+        fn pr_close(d: *mut pr_doc);
+        fn pr_page_count(d: *mut pr_doc) -> ::core::ffi::c_int;
+        fn pr_get(
+            d: *mut pr_doc,
+            dict: *mut pr_obj,
+            key: *const ::core::ffi::c_char,
+        ) -> *mut pr_obj;
+    }
+
+    unsafe fn build_link_pdf(level: i32, version: i32) -> (Vec<u8>, i32, Vec<i32>) {
         let mut out = pbuf {
             data: std::ptr::null_mut(),
             len: 0,
@@ -255,7 +266,7 @@ mod tests {
         let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
         pdfw_free(w);
         pbuf_free(&raw mut out);
-        bytes
+        (bytes, page, annots)
     }
 
     fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -265,9 +276,9 @@ mod tests {
     #[test]
     fn pdfw_object_compression_packs_indirect_objects_and_shrinks_pdf() {
         unsafe {
-            let plain = build_link_pdf(0, 15);
-            let packed = build_link_pdf(3, 15);
-            let pdf14 = build_link_pdf(3, 14);
+            let (plain, _, _) = build_link_pdf(0, 15);
+            let (packed, page_id, annot_ids) = build_link_pdf(3, 15);
+            let (pdf14, _, _) = build_link_pdf(3, 14);
 
             assert!(!contains_subslice(&plain, b"/Type/ObjStm"));
             assert!(!contains_subslice(&plain, b"/Type/XRef"));
@@ -288,12 +299,28 @@ mod tests {
                 packed.len()
             );
             assert!(!contains_subslice(&pdf14, b"/Type/ObjStm"));
-            eprintln!(
-                "pdfw_object_compression: plain={}B packed={}B ({:.1}% reduction)",
-                plain.len(),
-                packed.len(),
-                (1.0 - packed.len() as f64 / plain.len() as f64) * 100.0
-            );
+
+            let doc = pr_open(packed.as_ptr(), packed.len());
+            assert!(!doc.is_null(), "packed PDF must parse with pr_open");
+            assert_eq!(pr_page_count(doc), 1);
+            let page_obj = pr_load(doc, page_id);
+            assert!(!page_obj.is_null());
+            let annots_obj = pr_get(doc, page_obj, b"Annots\0".as_ptr().cast());
+            assert!(!annots_obj.is_null());
+            assert_eq!((*annots_obj).type_0, PR_ARRAY);
+            assert_eq!((*annots_obj).u.arr.n, 150);
+            for &id in &[annot_ids[0], annot_ids[149]] {
+                let annot = pr_load(doc, id);
+                assert!(!annot.is_null());
+                let subtype = pr_get(doc, annot, b"Subtype\0".as_ptr().cast());
+                assert!(!subtype.is_null());
+                assert_eq!((*subtype).type_0, PR_NAME);
+                assert_eq!(
+                    std::ffi::CStr::from_ptr((*subtype).u.str_0.s).to_bytes(),
+                    b"Link"
+                );
+            }
+            pr_close(doc);
         }
     }
 }

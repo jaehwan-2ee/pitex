@@ -2743,20 +2743,13 @@ mod checkpoint_tests {
             eng.processes[0] = proc_entry(5, false, 0);
             eng.snapshot_barrier = 2;
 
-            compute_fences(&raw mut eng, 2, 128);
+            assert_eq!(compute_fences(&raw mut eng, 2, 128), 2);
             assert_eq!(eng.fence_pos, -1);
 
-            compute_fences(&raw mut eng, 4, 128);
-            assert!(eng.fence_pos >= 0);
-            for i in 0..=eng.fence_pos as usize {
-                let entry_ptr = eng.fences[i].entry;
-                assert!(
-                    entry_ptr != &raw mut entries[0]
-                        && entry_ptr != &raw mut entries[1]
-                        && entry_ptr != &raw mut entries[2],
-                    "fence {i} must not target a trace entry at or before snapshot_barrier"
-                );
-            }
+            assert_eq!(compute_fences(&raw mut eng, 4, 128), -1);
+            assert_eq!(eng.fence_pos, 1);
+            assert_eq!(eng.fences[0].entry, &raw mut entries[4]);
+            assert_eq!(eng.fences[1].entry, &raw mut entries[3]);
         }
     }
 }
