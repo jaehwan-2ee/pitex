@@ -182,7 +182,7 @@ struct LtReplacement {
 }
 
 /// Parses a LanguageTool `/v2/check` JSON response into `BuildIssueRecord`
-/// warnings with 1-based line and 0-based UTF-16 column in `source`.
+/// warnings with 1-based line and 0-based `char` column in `source`.
 pub fn parse_response(
     data: &[u8],
     source: &str,
@@ -220,20 +220,23 @@ pub fn parse_response(
         .collect())
 }
 
-/// 1-based line and 0-based UTF-16 column for `utf16_offset` in `source`.
+/// 1-based line and 0-based `char` column for `utf16_offset` in `source`.
 pub fn line_and_column(utf16_offset: usize, source: &str) -> (i64, i64) {
     let mut line = 1i64;
     let mut column = 0i64;
-    for (count, unit) in source.encode_utf16().enumerate() {
-        if count == utf16_offset {
+    let mut utf16 = 0usize;
+    for ch in source.chars() {
+        let len = ch.len_utf16();
+        if utf16 + len > utf16_offset {
             break;
         }
-        if unit == 0x0A {
+        if ch == '\n' {
             line += 1;
             column = 0;
         } else {
             column += 1;
         }
+        utf16 += len;
     }
     (line, column)
 }

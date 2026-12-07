@@ -45,6 +45,31 @@ fn parse_response_maps_utf16_offsets_and_suggestions() {
 }
 
 #[test]
+fn parse_response_converts_utf16_offset_after_emoji_to_char_column() {
+    let source = "😀 teh\nSecond 🚀 wrld.\n";
+    let teh_utf16 = source[..source.find("teh").unwrap()].encode_utf16().count();
+    let wrld_utf16 = source[..source.find("wrld").unwrap()].encode_utf16().count();
+    assert_eq!(teh_utf16, 3);
+    let payload = serde_json::json!({
+        "matches": [
+            { "message": "Typo.", "offset": teh_utf16, "length": 3, "replacements": [] },
+            { "message": "Typo.", "offset": wrld_utf16, "length": 4, "replacements": [] }
+        ]
+    })
+    .to_string();
+
+    let issues = parse_response(payload.as_bytes(), source, "main.tex").unwrap();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0].line, Some(1));
+    assert_eq!(issues[0].column, Some(2));
+    assert_eq!(issues[0].underline_range("😀 teh"), Some(2..5));
+
+    assert_eq!(issues[1].line, Some(2));
+    assert_eq!(issues[1].column, Some(9));
+    assert_eq!(issues[1].underline_range("Second 🚀 wrld."), Some(9..14));
+}
+
+#[test]
 fn endpoint_and_language_code_validation() {
     assert_eq!(language_code(""), "auto");
     assert_eq!(language_code("en_US"), "en-US");
