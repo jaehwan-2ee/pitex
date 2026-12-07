@@ -96,8 +96,9 @@ public enum LanguageTool {
         } catch {
             throw Failure.badResponse(error.localizedDescription)
         }
+        let lineIndex = UTF16LineIndex(source: source)
         return decoded.matches.enumerated().map { index, match in
-            let (line, column) = lineAndColumn(utf16Offset: match.offset, in: source)
+            let (line, column) = lineIndex.lineAndColumn(utf16Offset: match.offset)
             let suggestions = (match.replacements ?? []).map(\.value).filter { !$0.isEmpty }.prefix(3)
             let detail = suggestions.isEmpty
                 ? match.message
@@ -130,6 +131,39 @@ public enum LanguageTool {
             count += 1
         }
         return (line, column)
+    }
+
+    private struct UTF16LineIndex {
+        let lineStarts: [Int]
+        let totalUTF16: Int
+
+        init(source: String) {
+            var starts: [Int] = [0]
+            var offset = 0
+            for unit in source.utf16 {
+                offset += 1
+                if unit == 0x0A {
+                    starts.append(offset)
+                }
+            }
+            self.lineStarts = starts
+            self.totalUTF16 = offset
+        }
+
+        func lineAndColumn(utf16Offset: Int) -> (line: Int, column: Int) {
+            let target = min(max(utf16Offset, 0), totalUTF16)
+            var lo = 0
+            var hi = lineStarts.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if lineStarts[mid] <= target {
+                    lo = mid
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return (lo + 1, target - lineStarts[lo])
+        }
     }
 
     private static func percentEncode(_ string: String) -> String {

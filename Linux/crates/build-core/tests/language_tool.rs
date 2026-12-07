@@ -70,6 +70,34 @@ fn parse_response_converts_utf16_offset_after_emoji_to_char_column() {
 }
 
 #[test]
+fn parse_response_matches_line_and_column_across_edge_cases_and_large_doc() {
+    let edge_source = "😀 teh\nSecond line\n";
+    let edge_offsets = [0usize, 1, 2, 3, 6, 7, 19, 999];
+    let edge_matches: Vec<_> = edge_offsets
+        .iter()
+        .map(|&offset| serde_json::json!({ "message": "m", "offset": offset, "length": 1 }))
+        .collect();
+    let edge_payload = serde_json::json!({ "matches": edge_matches }).to_string();
+    let edge_issues = parse_response(edge_payload.as_bytes(), edge_source, "edge.tex").unwrap();
+    for (&offset, issue) in edge_offsets.iter().zip(&edge_issues) {
+        let (line, col) = build_core::language_tool::line_and_column(offset, edge_source);
+        assert_eq!((issue.line, issue.column), (Some(line), Some(col)), "offset {offset}");
+    }
+
+    let line = format!("{}\n", "a".repeat(79));
+    let large_source = line.repeat(5000);
+    let total_utf16 = large_source.len(); // ASCII
+    let large_matches: Vec<_> = (0..400)
+        .map(|i| serde_json::json!({ "message": "Typo", "offset": (i * total_utf16) / 400 + 5, "length": 4 }))
+        .collect();
+    let large_payload = serde_json::json!({ "matches": large_matches }).to_string();
+    let large_issues = parse_response(large_payload.as_bytes(), &large_source, "large.tex").unwrap();
+    assert_eq!(large_issues.len(), 400);
+    assert_eq!((large_issues[0].line, large_issues[0].column), (Some(1), Some(5)));
+    assert_eq!((large_issues[399].line, large_issues[399].column), (Some(4988), Some(45)));
+}
+
+#[test]
 fn endpoint_and_language_code_validation() {
     assert_eq!(language_code(""), "auto");
     assert_eq!(language_code("en_US"), "en-US");
