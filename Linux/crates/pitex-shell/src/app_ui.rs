@@ -1557,8 +1557,8 @@ impl AppState {
 
     fn detach_vim_mode(&self) {
         if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
-            im.set_client_widget(None::<&gtk4::Widget>);
             ctrl.set_im_context(None::<&gtk4::IMContext>);
+            im.set_client_widget(None::<&gtk4::Widget>);
             if let Some(editor) = &self.editor {
                 editor.view().remove_controller(&ctrl);
                 editor.view().set_overwrite(false);
@@ -1634,8 +1634,9 @@ impl AppState {
         });
         let ctrl = gtk4::EventControllerKey::new();
         ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        ctrl.set_im_context(Some(&im));
         view.add_controller(ctrl.clone());
+        ctrl.set_im_context(Some(&im));
+        im.set_client_widget(Some(view));
         *self.vim_status.borrow_mut() = "NORMAL".to_owned();
         *self.vim_im.borrow_mut() = Some((im, ctrl));
     }
@@ -17034,16 +17035,19 @@ mod vim_mode_tests {
 
         // Off by default
         assert!(state.borrow().vim_im.borrow().is_none());
-        // Enable Vim mode (explicitly disable auto-save so :w performs the save).
+        // Enable Vim mode (disable auto-save and live compile so only :w can save).
         {
             let mut st = state.borrow_mut();
             st.store.set_auto_save(false);
+            st.store.set_live_compile_enabled(false);
             st.store.set_vim_mode(true);
             st.apply_editor_preferences();
         }
         assert!(state.borrow().vim_im.borrow().is_some());
         assert_eq!(state.borrow().vim_status.borrow().as_str(), "NORMAL");
-        // Dirty the buffer, then execute :w via VimIMContext and verify disk bytes update.
+        // Dirty the buffer, then trigger Vim :w via execute-command (note:
+        // GtkSourceVimIMContext::execute_command explicitly suppresses the
+        // execute-command signal; typing `:w<CR>` emits execute-command).
         let edited = "hello vim\n";
         {
             let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
@@ -17055,7 +17059,7 @@ mod vim_mode_tests {
         assert_eq!(std::fs::read_to_string(&main).unwrap(), "hello world\n");
         {
             let im = state.borrow().vim_im.borrow().as_ref().unwrap().0.clone();
-            im.execute_command(":w");
+            assert!(im.emit_by_name::<bool>("execute-command", &[&":w"]));
         }
         let save_deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::fs::read_to_string(&main).unwrap() != edited {
