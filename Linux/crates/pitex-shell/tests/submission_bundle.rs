@@ -281,3 +281,70 @@ fn nested_manuscript_keeps_parent_project_graphics() {
     assert_eq!(read.keys().map(String::as_str).collect::<Vec<_>>(), ["paper/main.tex", "plot.pdf"]);
     assert_eq!(read["plot.pdf"], b"%PDF-1.4 root plot");
 }
+
+#[test]
+fn export_never_flattens_files_outside_project_root() {
+    let dir = TempDir::new("outside-flatten");
+    let secret = dir.0.join("secret_notes.tex");
+    std::fs::write(&secret, "TOP SECRET PRIVATE NOTES\n").unwrap();
+
+    // Case 1: relative ../ include outside project root.
+    let proj_rel = dir.0.join("proj-rel");
+    std::fs::create_dir_all(&proj_rel).unwrap();
+    let main_rel = proj_rel.join("main.tex");
+    std::fs::write(
+        &main_rel,
+        "\\documentclass{article}\n\\begin{document}\n\\input{../secret_notes}\n\\end{document}\n",
+    )
+    .unwrap();
+    let zip_rel = dir.0.join("rel.zip");
+    export(&proj_rel, &main_rel, &zip_rel).unwrap();
+    if let Some(read) = read_zip(&zip_rel) {
+        for (name, bytes) in &read {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("TOP SECRET"), "outside relative file leaked into {name}: {text}");
+        }
+    }
+
+    // Case 2: absolute include outside project root.
+    let proj_abs = dir.0.join("proj-abs");
+    std::fs::create_dir_all(&proj_abs).unwrap();
+    let main_abs = proj_abs.join("main.tex");
+    let secret_str = secret.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &main_abs,
+        format!("\\documentclass{{article}}\n\\begin{{document}}\n\\input{{{secret_str}}}\n\\end{{document}}\n"),
+    )
+    .unwrap();
+    let zip_abs = dir.0.join("abs.zip");
+    export(&proj_abs, &main_abs, &zip_abs).unwrap();
+    if let Some(read) = read_zip(&zip_abs) {
+        for (name, bytes) in &read {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("TOP SECRET"), "outside absolute file leaked into {name}: {text}");
+        }
+    }
+
+    // Case 3 (Unix): symlink inside project pointing outside project root.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let proj_sym = dir.0.join("proj-sym");
+        std::fs::create_dir_all(&proj_sym).unwrap();
+        symlink(&secret, proj_sym.join("notes.tex")).unwrap();
+        let main_sym = proj_sym.join("main.tex");
+        std::fs::write(
+            &main_sym,
+            "\\documentclass{article}\n\\begin{document}\n\\input{notes}\n\\end{document}\n",
+        )
+        .unwrap();
+        let zip_sym = dir.0.join("sym.zip");
+        export(&proj_sym, &main_sym, &zip_sym).unwrap();
+        if let Some(read) = read_zip(&zip_sym) {
+            for (name, bytes) in &read {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(!text.contains("TOP SECRET"), "symlinked outside file leaked into {name}: {text}");
+            }
+        }
+    }
+}

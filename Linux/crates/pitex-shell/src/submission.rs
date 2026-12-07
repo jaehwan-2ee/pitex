@@ -256,31 +256,291 @@ pub fn bbl_path(main: &Path, root: &Path) -> Option<PathBuf> {
     inside_root(&live).then_some(live)
 }
 
-/// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` if installed.
-pub fn flatten(main: &Path, bbl: Option<&Path>, path_env: &str) -> Option<String> {
-    let main_name = main.file_name()?.to_string_lossy().into_owned();
-    let cwd = main.parent()?;
-    let mut cmd = Command::new("latexpand");
-    cmd.arg("--keep-comments");
-    if let Some(bbl) = bbl {
-        cmd.arg("--expand-bbl").arg(bbl);
+/// Returns true when every TeX file-inclusion directive in `text` (ignoring
+/// comments) resolves statically within `base_dir` from `file_rel_dir`.
+fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
+    let stripped = strip_comments(text);
+    let bytes = stripped.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    let read_braced = |start: usize| -> Option<(String, usize)> {
+        let mut p = start;
+        while p < len && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= len || bytes[p] != b'{' {
+            return None;
+        }
+        p += 1;
+        let begin = p;
+        let mut depth = 1usize;
+        while p < len && depth > 0 {
+            match bytes[p] {
+                b'\\' => p += 2,
+                b'{' => {
+                    depth += 1;
+                    p += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((stripped[begin..p].trim().to_string(), p + 1));
+                    }
+                    p += 1;
+                }
+                _ => p += 1,
+            }
+        }
+        None
+    };
+
+    let is_safe_target = |raw: &str| -> bool {
+        let target = raw.trim();
+        if target.is_empty() {
+            return true;
+        }
+        if target.starts_with('/')
+            || target.starts_with('\\')
+            || target.contains('\\')
+            || target.contains('#')
+            || target.as_bytes().get(1) == Some(&b':')
+        {
+            return false;
+        }
+        let mut depth: isize = file_rel_dir
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count() as isize;
+        for part in target.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => depth += 1,
+            }
+        }
+        true
+    };
+
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < len && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        if end == start {
+            i = (start + 1).min(len);
+            continue;
+        }
+        let cmd = &stripped[start..end];
+        let mut p = end;
+        if p < len && bytes[p] == b'*' {
+            p += 1;
+        }
+        match cmd {
+            "input" => {
+                if let Some((arg, next)) = read_braced(p) {
+                    if !is_safe_target(&arg) {
+                        return false;
+                    }
+                    i = next;
+                } else {
+                    // TeX primitive `\input filename` (whitespace-delimited).
+                    while p < len && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                        p += 1;
+                    }
+                    let begin = p;
+                    while p < len && !bytes[p].is_ascii_whitespace() && bytes[p] != b'%' {
+                        p += 1;
+                    }
+                    if p > begin && !is_safe_target(&stripped[begin..p]) {
+                        return false;
+                    }
+                    i = p;
+                }
+            }
+            "include" | "subfile" | "InputIfFileExists" | "IfFileExists" => {
+                if let Some((arg, next)) = read_braced(p) {
+                    if !is_safe_target(&arg) {
+                        return false;
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "import" | "subimport" | "includefrom" | "subincludefrom" | "inputfrom" | "subinputfrom" => {
+                if let Some((dir, after_dir)) = read_braced(p) {
+                    if !is_safe_target(&dir) {
+                        return false;
+                    }
+                    if let Some((file, next)) = read_braced(after_dir) {
+                        let combined = if dir.ends_with('/') || dir.is_empty() {
+                            format!("{dir}{file}")
+                        } else {
+                            format!("{dir}/{file}")
+                        };
+                        if !is_safe_target(&combined) {
+                            return false;
+                        }
+                        i = next;
+                    } else {
+                        i = after_dir;
+                    }
+                } else {
+                    i = end;
+                }
+            }
+            _ => i = end,
+        }
     }
-    cmd.arg("--").arg(&main_name)
-        .current_dir(cwd)
-        .env("PATH", path_env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
+    true
+}
+
+fn create_private_stage_dir() -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("pitex-flatten-{pid}-{nanos:x}-{seq}"));
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create staging directory",
+    ))
+}
+
+/// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` inside a
+/// private staging directory containing only validated in-root inputs, with
+/// `TEXINPUTS=.` so external files cannot be read. Returns `None` when
+/// confinement cannot be guaranteed or `latexpand` is unavailable.
+pub fn flatten(
+    root: &Path,
+    main: &Path,
+    files: &[PathBuf],
+    bbl: Option<&Path>,
+    path_env: &str,
+) -> Option<String> {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root_canon = canonical(root);
+    let main_canon = canonical(main);
+    if !main_canon.starts_with(&root_canon) {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+
+    let mut in_root: Vec<PathBuf> = files
+        .iter()
+        .map(|p| canonical(p))
+        .filter(|canon| canon.starts_with(&root_canon))
+        .collect();
+    if !in_root.contains(&main_canon) {
+        in_root.push(main_canon.clone());
+    }
+
+    let mut base_dir = main_canon.parent()?.to_path_buf();
+    for canon in &in_root {
+        while !canon.starts_with(&base_dir) {
+            let Some(parent) = base_dir.parent() else { break };
+            if !parent.starts_with(&root_canon) {
+                base_dir = root_canon.clone();
+                break;
+            }
+            base_dir = parent.to_path_buf();
+        }
+    }
+
+    let mut staged_tex: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for canon in &in_root {
+        if !canon.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+            continue;
+        }
+        let rel = canon.strip_prefix(&base_dir).ok()?.to_path_buf();
+        let bytes = std::fs::read(canon).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let rel_dir = rel.parent().unwrap_or(Path::new(""));
+        if !includes_stay_within_base(&text, rel_dir) {
+            return None;
+        }
+        staged_tex.push((rel, bytes));
+    }
+
+    let main_rel = main_canon.strip_prefix(&base_dir).ok()?;
+    let main_name = main_rel.file_name()?.to_string_lossy().into_owned();
+    let stage = create_private_stage_dir().ok()?;
+    let result = (|| -> Option<String> {
+        for (rel, bytes) in &staged_tex {
+            let target = stage.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).ok()?;
+            }
+            std::fs::write(&target, bytes).ok()?;
+        }
+        let staged_bbl = if let Some(bbl) = bbl {
+            let bbl_canon = canonical(bbl);
+            if !bbl_canon.starts_with(&root_canon) {
+                return None;
+            }
+            let bytes = std::fs::read(&bbl_canon).ok()?;
+            let bbl_path = stage.join("__pitex_staged.bbl");
+            std::fs::write(&bbl_path, bytes).ok()?;
+            Some(bbl_path)
+        } else {
+            None
+        };
+
+        let cwd = stage.join(main_rel.parent().unwrap_or(Path::new("")));
+        let mut cmd = Command::new("latexpand");
+        cmd.arg("--keep-comments");
+        if let Some(bbl_path) = &staged_bbl {
+            cmd.arg("--expand-bbl").arg(bbl_path);
+        }
+        cmd.arg("--")
+            .arg(&main_name)
+            .current_dir(&cwd)
+            .env("PATH", path_env)
+            .env("TEXINPUTS", ".")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let output = cmd.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    })();
+    let _ = std::fs::remove_dir_all(&stage);
+    result
 }
 
 /// Assembles relative archive paths and contents for the bundle.
@@ -455,7 +715,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
-    let flattened = flatten(main, bbl.as_deref(), &path_env);
+    let flattened = flatten(root, main, &files, bbl.as_deref(), &path_env);
     let entries = bundle_entries(root, main, &files, flattened.as_deref(), bbl.as_deref());
     write_zip(destination, &entries).map_err(|e| e.to_string())?;
     Ok(ExportReport {

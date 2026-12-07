@@ -248,26 +248,229 @@ public enum SubmissionBundle {
         return nil
     }
 
-    /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` if `latexpand`
-    /// is executable on `path`, returning the flattened source or `nil`.
-    public static func flatten(main: URL, bbl: URL?, path: String) -> String? {
+    /// Returns true when every TeX file-inclusion directive in `text` (ignoring
+    /// comments) resolves statically within the archive base from `fileRelativeDir`.
+    private static func includesStayWithinBase(_ text: String, fileRelativeDir: String) -> Bool {
+        let stripped = stripComments(text)
+        let bytes = Array(stripped.utf8)
+        let len = bytes.count
+        var i = 0
+
+        func readBraced(_ start: Int) -> (String, Int)? {
+            var p = start
+            while p < len && (bytes[p] == 0x20 || bytes[p] == 0x09 || bytes[p] == 0x0A || bytes[p] == 0x0D) {
+                p += 1
+            }
+            guard p < len, bytes[p] == 0x7B else { return nil } // '{'
+            p += 1
+            let begin = p
+            var depth = 1
+            while p < len && depth > 0 {
+                switch bytes[p] {
+                case 0x5C: // '\\'
+                    p += 2
+                case 0x7B: // '{'
+                    depth += 1
+                    p += 1
+                case 0x7D: // '}'
+                    depth -= 1
+                    if depth == 0 {
+                        let s = String(decoding: bytes[begin..<p], as: UTF8.self)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        return (s, p + 1)
+                    }
+                    p += 1
+                default:
+                    p += 1
+                }
+            }
+            return nil
+        }
+
+        let baseDepth = fileRelativeDir.split(separator: "/").filter { !$0.isEmpty && $0 != "." }.count
+        func isSafeTarget(_ raw: String) -> Bool {
+            let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if target.isEmpty { return true }
+            if target.hasPrefix("/") || target.hasPrefix("\\")
+                || target.contains("\\") || target.contains("#") {
+                return false
+            }
+            if target.count >= 2 {
+                let idx = target.index(after: target.startIndex)
+                if target[idx] == ":" { return false }
+            }
+            var depth = baseDepth
+            for part in target.split(separator: "/") {
+                if part == "." || part.isEmpty { continue }
+                if part == ".." {
+                    depth -= 1
+                    if depth < 0 { return false }
+                } else {
+                    depth += 1
+                }
+            }
+            return true
+        }
+
+        while i < len {
+            guard bytes[i] == 0x5C else { i += 1; continue } // '\\'
+            let start = i + 1
+            var end = start
+            while end < len && ((bytes[end] >= 0x41 && bytes[end] <= 0x5A) || (bytes[end] >= 0x61 && bytes[end] <= 0x7A)) {
+                end += 1
+            }
+            if end == start {
+                i = min(start + 1, len)
+                continue
+            }
+            let cmd = String(decoding: bytes[start..<end], as: UTF8.self)
+            var p = end
+            if p < len && bytes[p] == 0x2A { p += 1 } // '*'
+            switch cmd {
+            case "input":
+                if let (arg, next) = readBraced(p) {
+                    guard isSafeTarget(arg) else { return false }
+                    i = next
+                } else {
+                    while p < len && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
+                    let begin = p
+                    while p < len && bytes[p] != 0x20 && bytes[p] != 0x09 && bytes[p] != 0x0A && bytes[p] != 0x0D && bytes[p] != 0x25 {
+                        p += 1
+                    }
+                    if p > begin {
+                        let arg = String(decoding: bytes[begin..<p], as: UTF8.self)
+                        guard isSafeTarget(arg) else { return false }
+                    }
+                    i = p
+                }
+            case "include", "subfile", "InputIfFileExists", "IfFileExists":
+                if let (arg, next) = readBraced(p) {
+                    guard isSafeTarget(arg) else { return false }
+                    i = next
+                } else {
+                    i = end
+                }
+            case "import", "subimport", "includefrom", "subincludefrom", "inputfrom", "subinputfrom":
+                if let (dir, afterDir) = readBraced(p) {
+                    guard isSafeTarget(dir) else { return false }
+                    if let (file, next) = readBraced(afterDir) {
+                        let combined = (dir.isEmpty || dir.hasSuffix("/")) ? (dir + file) : (dir + "/" + file)
+                        guard isSafeTarget(combined) else { return false }
+                        i = next
+                    } else {
+                        i = afterDir
+                    }
+                } else {
+                    i = end
+                }
+            default:
+                i = end
+            }
+        }
+        return true
+    }
+
+    /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` inside a
+    /// private staging directory containing only validated in-root inputs, with
+    /// `TEXINPUTS=.` so external files cannot be read.
+    public static func flatten(root: URL, main: URL, files: [URL], bbl: URL?, path: String) -> String? {
         let fm = FileManager.default
         let exe = path.split(separator: ":")
             .map { URL(fileURLWithPath: String($0)).appendingPathComponent("latexpand").path }
             .first { fm.isExecutableFile(atPath: $0) }
         guard let exe else { return nil }
 
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
+        let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+        guard mainStd.path.hasPrefix(rootPrefix) else { return nil }
+
+        var inRoot = files
+            .map { $0.resolvingSymlinksInPath().standardizedFileURL }
+            .filter { $0.path.hasPrefix(rootPrefix) }
+        if !inRoot.contains(mainStd) {
+            inRoot.append(mainStd)
+        }
+
+        var baseDir = mainStd.deletingLastPathComponent()
+        for url in inRoot {
+            while !isInside(url, directory: baseDir) {
+                let parent = baseDir.deletingLastPathComponent()
+                if !isInside(parent, directory: rootStd) && parent.path != rootStd.path {
+                    baseDir = rootStd
+                    break
+                }
+                baseDir = parent
+            }
+        }
+        let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
+
+        var stagedTex: [(rel: String, data: Data)] = []
+        for url in inRoot where url.pathExtension.lowercased() == "tex" {
+            guard url.path.hasPrefix(basePrefix) else { return nil }
+            let rel = String(url.path.dropFirst(basePrefix.count))
+            guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else { return nil }
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let text = String(decoding: data, as: UTF8.self)
+            let relDir = (rel as NSString).deletingLastPathComponent
+            guard includesStayWithinBase(text, fileRelativeDir: relDir) else { return nil }
+            stagedTex.append((rel, data))
+        }
+
+        guard mainStd.path.hasPrefix(basePrefix) else { return nil }
+        let mainRel = String(mainStd.path.dropFirst(basePrefix.count))
+        let mainRelDir = (mainRel as NSString).deletingLastPathComponent
+        let mainName = mainStd.lastPathComponent
+
+        let stage = fm.temporaryDirectory.appendingPathComponent("pitex-flatten-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(
+                at: stage,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            return nil
+        }
+        defer { try? fm.removeItem(at: stage) }
+
+        for (rel, data) in stagedTex {
+            let target = stage.appendingPathComponent(rel)
+            do {
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: target)
+            } catch {
+                return nil
+            }
+        }
+
+        var stagedBBL: URL?
+        if let bbl {
+            let bblStd = bbl.resolvingSymlinksInPath().standardizedFileURL
+            guard bblStd.path.hasPrefix(rootPrefix), let bblData = try? Data(contentsOf: bblStd) else {
+                return nil
+            }
+            let target = stage.appendingPathComponent("__pitex_staged.bbl")
+            do {
+                try bblData.write(to: target)
+                stagedBBL = target
+            } catch {
+                return nil
+            }
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: exe)
         var args = ["--keep-comments"]
-        if let bbl {
-            args.append(contentsOf: ["--expand-bbl", bbl.path])
+        if let stagedBBL {
+            args.append(contentsOf: ["--expand-bbl", stagedBBL.path])
         }
-        args.append(contentsOf: ["--", main.lastPathComponent])
+        args.append(contentsOf: ["--", mainName])
         process.arguments = args
-        process.currentDirectoryURL = main.deletingLastPathComponent()
+        process.currentDirectoryURL = mainRelDir.isEmpty ? stage : stage.appendingPathComponent(mainRelDir, isDirectory: true)
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = path
+        env["TEXINPUTS"] = "."
         process.environment = env
 
         let outPipe = Pipe()
@@ -379,7 +582,7 @@ public enum SubmissionBundle {
         path: String
     ) throws -> Report {
         let bbl = bblURL(main: main, root: root)
-        let flattened = flatten(main: main, bbl: bbl, path: path)
+        let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
         let entries = bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
 
         let fm = FileManager.default
