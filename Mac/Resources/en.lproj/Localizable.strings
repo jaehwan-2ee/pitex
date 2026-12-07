@@ -164,6 +164,17 @@
 "accessibility.send_message" = "Send assistant message";
 "accessibility.on" = "On";
 "accessibility.off" = "Off";
+"accessibility.gutter" = "Editor gutter";
+"accessibility.fold.expanded" = "Fold region at line %@";
+"accessibility.fold.collapsed" = "Unfold region at line %@";
+"accessibility.fold.chip" = "Unfold region at line %@ (%@ hidden lines)";
+"accessibility.issue.error" = "Error on line %@";
+"accessibility.issue.warning" = "Warning on line %@";
+"accessibility.folded" = "Folded line %@";
+"accessibility.unfolded" = "Unfolded line %@";
+"command.toggle_fold" = "Toggle Fold";
+"command.focus_next_pane" = "Focus Next Pane";
+"command.focus_previous_pane" = "Focus Previous Pane";
 
 "build.issues" = "Issues";
 

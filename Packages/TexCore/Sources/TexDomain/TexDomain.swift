@@ -135,3 +135,14 @@ public struct NormalizedRelativePath: Hashable, Codable, Sendable, Comparable {
         lhs.rawValue < rhs.rawValue
     }
 }
+
+/// Cyclic pane-focus index math for F6 / Shift+F6 across visible workspace panes.
+public enum PaneFocus {
+    public static func next(current: Int?, count: Int, forward: Bool) -> Int? {
+        guard count > 0 else { return nil }
+        guard let current, (0 ..< count).contains(current) else {
+            return forward ? 0 : count - 1
+        }
+        return (current + (forward ? 1 : count - 1)) % count
+    }
+}

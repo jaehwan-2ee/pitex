@@ -34,4 +34,15 @@ final class NavigationHistoryTests: XCTestCase {
         history.jump(from: 3)
         XCTAssertEqual(history.back, [3])
     }
+
+    func testPaneFocusCyclesForwardBackwardAndHandlesEmpty() {
+        XCTAssertNil(PaneFocus.next(current: nil, count: 0, forward: true))
+        XCTAssertEqual(PaneFocus.next(current: nil, count: 3, forward: true), 0)
+        XCTAssertEqual(PaneFocus.next(current: nil, count: 3, forward: false), 2)
+        XCTAssertEqual(PaneFocus.next(current: 0, count: 3, forward: true), 1)
+        XCTAssertEqual(PaneFocus.next(current: 2, count: 3, forward: true), 0)
+        XCTAssertEqual(PaneFocus.next(current: 0, count: 3, forward: false), 2)
+        XCTAssertEqual(PaneFocus.next(current: 1, count: 3, forward: false), 0)
+        XCTAssertEqual(PaneFocus.next(current: 0, count: 1, forward: true), 0)
+    }
 }

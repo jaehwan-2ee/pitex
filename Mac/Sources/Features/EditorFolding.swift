@@ -218,6 +218,34 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         onChange?()
     }
 
+    /// The fold header for a caret on `line`: a region starting there, else
+    /// the innermost region whose hidden lines contain it.
+    static func headerLine(forCaretLine line: Int, in regions: [FoldRegion]) -> Int? {
+        if regions.contains(where: { $0.headerLine == line }) { return line }
+        return regions.filter { $0.hiddenLineRange.contains(line) }.map(\.headerLine).max()
+    }
+
+    /// Edit ▸ Toggle Fold: folds or unfolds the region at the caret and
+    /// tells VoiceOver which way it went.
+    func toggleAtCaret() {
+        guard isEnabled, let textView else { return }
+        if let storage = textView.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
+            recompute()
+        }
+        let caret = textView.selectedRange().location
+        let line = max(0, (lineStarts.lastIndex { $0 <= caret }) ?? 0)
+        guard let header = Self.headerLine(forCaretLine: line, in: regions) else { return }
+        toggle(atLine: header)
+        let folded = region(atLine: header)?.folded ?? false
+        if folded {
+            textView.setSelectedRange(NSRange(location: lineStart(for: header), length: 0))
+        }
+        NSAccessibility.post(element: textView, notification: .announcementRequested, userInfo: [
+            .announcement: String(format: String(localized: folded ? "accessibility.folded" : "accessibility.unfolded"), "\(header + 1)"),
+            .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+    }
+
     /// Unfolds any folded region whose header line is `line` (chip click).
     func unfold(atLine line: Int) {
         guard let first = regionIndex(atLine: line) else { return }
@@ -528,6 +556,19 @@ final class FoldChipOverlayView: NSView {
         }
     }
 
+    /// Each "…" chip is a VoiceOver button that unfolds its region.
+    override func accessibilityChildren() -> [Any]? {
+        guard let engine else { return [] }
+        return chipRects.compactMap { chip in
+            guard let region = engine.region(atLine: chip.headerLine) else { return nil }
+            let count = region.hiddenLineRange.count
+            return OverlayAccessibilityElement.button(
+                in: self, rect: chip.rect,
+                label: String(format: String(localized: "accessibility.fold.chip"), "\(chip.headerLine + 1)", "\(count)")
+            ) { [weak engine] in engine?.unfold(atLine: chip.headerLine) }
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let engine, let textView,
               let layoutManager = textView.layoutManager,
@@ -586,5 +627,35 @@ final class FoldChipOverlayView: NSView {
                 withAttributes: attrs
             )
         }
+    }
+}
+
+/// A VoiceOver element standing in for something an overlay only draws:
+/// a fold triangle, an issue dot, a fold chip.
+final class OverlayAccessibilityElement: NSAccessibilityElement {
+    private var onPress: (() -> Void)?
+
+    static func button(in view: NSView, rect: NSRect, label: String, role: NSAccessibility.Role = .button,
+                       disclosed: Bool? = nil, onPress: (() -> Void)?) -> OverlayAccessibilityElement {
+        let element = OverlayAccessibilityElement()
+        element.setAccessibilityRole(role)
+        element.setAccessibilityLabel(label)
+        if role == .staticText { element.setAccessibilityValue(label) }
+        if let disclosed { element.setAccessibilityDisclosed(disclosed) }
+        element.setAccessibilityParent(view)
+        element.setAccessibilityFrame(NSAccessibility.screenRect(fromView: view, rect: rect))
+        element.onPress = onPress
+        return element
+    }
+
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        if selector == #selector(accessibilityPerformPress) { return onPress != nil }
+        return super.isAccessibilitySelectorAllowed(selector)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPress else { return false }
+        onPress()
+        return true
     }
 }

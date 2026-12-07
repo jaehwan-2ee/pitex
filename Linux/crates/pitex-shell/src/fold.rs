@@ -384,6 +384,23 @@ impl FoldEngine {
         self.on_change();
     }
 
+    /// `toggleAtCaret()` — keyboard path to fold/unfold the region containing
+    /// the insertion caret.
+    pub fn toggle_at_caret(&self) {
+        if !self.enabled.get() {
+            return;
+        }
+        let line = self.buffer.iter_at_mark(&self.buffer.get_insert()).line().max(0) as usize;
+        let header = editor_feature::fold::header_line_for_caret(line, &self.regions.borrow());
+        let Some(header) = header else { return };
+        self.toggle(header);
+        if self.is_folded(header) {
+            if let Some(iter) = self.buffer.iter_at_line(header as i32) {
+                self.buffer.place_cursor(&iter);
+            }
+        }
+    }
+
     /// `unfold(atLine:)` — the chip-click handler.
     pub fn unfold(&self, line: usize) {
         let found = {
