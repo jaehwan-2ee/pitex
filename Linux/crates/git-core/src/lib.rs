@@ -1625,6 +1625,11 @@ pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConfli
             }
         }
     }
+    if block.end_line + 1 == lines.len() && !lines[block.end_line].ends_with('\r') {
+        if let Some(last) = out.last_mut() {
+            *last = last.trim_end_matches('\r');
+        }
+    }
     out.extend_from_slice(&lines[block.end_line + 1..]);
     Some(out.join("\n"))
 }

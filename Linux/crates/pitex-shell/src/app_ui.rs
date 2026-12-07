@@ -2387,7 +2387,7 @@ impl AppState {
             .document_snapshot
             .as_ref()
             .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
-        if !clean && self.model.active_line_blame.is_some() {
+        if !clean {
             self.model.git_blame_request.set(self.model.git_blame_request.get().wrapping_add(1));
             self.model.active_line_blame = None;
         }

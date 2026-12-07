@@ -361,7 +361,7 @@ final class WorkspaceModel: ObservableObject {
     internal(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
-            if documentSnapshot?.saveState != .clean, activeLineBlame != nil { dismissLineBlame() }
+            if documentSnapshot?.saveState != .clean { dismissLineBlame() }
             let conflicts = documentSnapshot.map { GitSupport.findConflictBlocks($0.text).count } ?? 0
             if mergeConflictCount != conflicts { mergeConflictCount = conflicts }
             if let documentSnapshot { noteSaveState(documentSnapshot) }

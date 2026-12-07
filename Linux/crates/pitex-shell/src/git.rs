@@ -1649,22 +1649,28 @@ mod tests {
         project.init();
         std::fs::write(project.0.join("chapter[1].tex"), "base\n").unwrap();
         std::fs::write(project.0.join("chapter1.tex"), "base\n").unwrap();
-        std::fs::write(project.0.join(":colon.tex"), "base\n").unwrap();
+        if cfg!(unix) {
+            std::fs::write(project.0.join(":colon.tex"), "base\n").unwrap();
+        }
         project.commit("base");
 
         run_git(&project.0, ["checkout", "-b", "incoming"]).unwrap();
         std::fs::write(project.0.join("chapter[1].tex"), "incoming-bracket\n").unwrap();
         std::fs::write(project.0.join("chapter1.tex"), "incoming-plain\n").unwrap();
-        std::fs::write(project.0.join(":colon.tex"), "incoming-colon\n").unwrap();
+        if cfg!(unix) {
+            std::fs::write(project.0.join(":colon.tex"), "incoming-colon\n").unwrap();
+        }
         project.commit("incoming");
 
         run_git(&project.0, ["checkout", "-"]).unwrap();
         std::fs::write(project.0.join("chapter[1].tex"), "ours-bracket\n").unwrap();
         std::fs::write(project.0.join("chapter1.tex"), "ours-plain\n").unwrap();
-        std::fs::write(project.0.join(":colon.tex"), "ours-colon\n").unwrap();
+        if cfg!(unix) {
+            std::fs::write(project.0.join(":colon.tex"), "ours-colon\n").unwrap();
+        }
         project.commit("ours");
 
-        // Trigger real merge conflicts on all three files.
+        // Trigger real merge conflicts on all files.
         let _ = run_git(&project.0, ["merge", "incoming"]);
         // User starts hand-resolving chapter1.tex before accepting ours on chapter[1].tex.
         std::fs::write(project.0.join("chapter1.tex"), "hand-edited\n").unwrap();
@@ -1681,10 +1687,12 @@ mod tests {
         let status = run_git(&project.0, ["status", "--porcelain"]).unwrap();
         assert!(status.contains("UU chapter1.tex"), "chapter1.tex must remain conflicted, got:\n{status}");
 
-        // Leading colon filename must also resolve and stage cleanly.
-        run_git(&project.0, git_core::checkout_theirs_args(":colon.tex")).unwrap();
-        run_git(&project.0, git_core::stage_args(":colon.tex")).unwrap();
-        assert_eq!(std::fs::read_to_string(project.0.join(":colon.tex")).unwrap(), "incoming-colon\n");
+        // Leading colon filename must also resolve and stage cleanly on platforms allowing ':'.
+        if cfg!(unix) {
+            run_git(&project.0, git_core::checkout_theirs_args(":colon.tex")).unwrap();
+            run_git(&project.0, git_core::stage_args(":colon.tex")).unwrap();
+            assert_eq!(std::fs::read_to_string(project.0.join(":colon.tex")).unwrap(), "incoming-colon\n");
+        }
     }
 
     #[test]
@@ -1853,8 +1861,9 @@ mod tests {
             paper.join("main.tex"),
             "\\documentclass{article}\n\\usepackage{pitexcustomenv}\n\\begin{document}\nNew.\n\\end{document}\n",
         ).unwrap();
+        let sep = if cfg!(windows) { ";" } else { ":" };
         let prev = std::env::var_os("TEXINPUTS");
-        std::env::set_var("TEXINPUTS", format!("{}:", style_dir.display()));
+        std::env::set_var("TEXINPUTS", format!("{}{sep}", style_dir.display()));
         let res = run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex {file}");
         match prev {
             Some(v) => std::env::set_var("TEXINPUTS", v),
