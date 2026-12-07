@@ -17264,6 +17264,11 @@ mod split_editor_tests {
         });
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[cfg(test)]
+mod git_ui_tests {
+    use super::*;
 
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]

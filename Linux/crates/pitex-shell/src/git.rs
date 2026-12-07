@@ -1647,6 +1647,7 @@ mod tests {
     fn conflict_resolve_uses_literal_pathspec_for_globs_and_leading_colon() {
         let project = TestProject::new();
         project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
         std::fs::write(project.0.join("chapter[1].tex"), "base\n").unwrap();
         std::fs::write(project.0.join("chapter1.tex"), "base\n").unwrap();
         if cfg!(unix) {
@@ -1699,6 +1700,7 @@ mod tests {
     fn stash_drop_and_pop_refuse_stale_ordinal_when_stash_list_changes() {
         let project = TestProject::new();
         project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
         std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
         project.commit("base");
 
