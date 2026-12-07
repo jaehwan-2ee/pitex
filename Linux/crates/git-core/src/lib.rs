@@ -275,16 +275,33 @@ impl GitStatus {
     }
 }
 
-/// The Commit button: staged changes only; when nothing is staged, the
-/// tracked changes (`commit -a`). Untracked files need an explicit stage,
-/// so build output or stray files never slip into a commit. `None` when
-/// there is nothing to commit or no message.
+pub fn untrack_live_output_args() -> [&'static str; 7] {
+    [
+        "rm",
+        "-r",
+        "-f",
+        "--cached",
+        "--ignore-unmatch",
+        "--",
+        ":(glob)**/.pitex-live/**",
+    ]
+}
+
+/// The Commit button: untrack any `.pitex-live` files committed by an
+/// older Pitex without deleting them on disk, then commit staged changes
+/// only (or tracked changes via `commit -a` when nothing is staged).
+/// Untracked files need an explicit stage, so build output or stray files
+/// never slip into a commit. `None` when there is nothing to commit or no
+/// message.
 pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
     let message = message.trim();
     if message.is_empty() || !status.has_committable_changes() {
         return None;
     }
-    Some(vec![commit_args(message, status.staged.is_empty())])
+    Some(vec![
+        untrack_live_output_args().map(String::from).to_vec(),
+        commit_args(message, status.staged.is_empty()),
+    ])
 }
 pub fn fetch_args() -> [&'static str; 3] {
     ["fetch", "--all", "--prune"]
@@ -1094,15 +1111,16 @@ mod tests {
         };
         let edited = change("main.tex", GitChangeKind::Modified, false);
         let output = change(".pitex-live/", GitChangeKind::Untracked, false);
+        let untrack = untrack_live_output_args().map(String::from).to_vec();
         assert_eq!(
             commit_steps(&status(vec![], vec![edited, output.clone()]), " Fix "),
-            Some(vec![vec!["commit".to_string(), "-am".into(), "Fix".into()]])
+            Some(vec![untrack.clone(), vec!["commit".to_string(), "-am".into(), "Fix".into()]])
         );
         assert_eq!(commit_steps(&status(vec![], vec![output.clone()]), "Fix"), None);
         let staged = change("main.tex", GitChangeKind::Modified, true);
         assert_eq!(
             commit_steps(&status(vec![staged.clone()], vec![output]), "Fix"),
-            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+            Some(vec![untrack.clone(), vec!["commit".to_string(), "-m".into(), "Fix".into()]])
         );
         assert_eq!(commit_steps(&status(vec![staged.clone()], vec![]), "  "), None);
         // `commit -a` would commit an unmerged file with its conflict markers and call it resolved.
@@ -1111,7 +1129,7 @@ mod tests {
         assert_eq!(commit_steps(&status(vec![], vec![edited, unmerged.clone()]), "Fix"), None);
         assert_eq!(
             commit_steps(&status(vec![staged], vec![unmerged]), "Fix"),
-            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+            Some(vec![untrack, vec!["commit".to_string(), "-m".into(), "Fix".into()]])
         );
     }
 
@@ -1205,7 +1223,8 @@ mod tests {
             assert!(changes_worktree(&args.into_iter().map(String::from).collect::<Vec<_>>()));
         }
         for args in [vec!["restore", "--staged", "main.tex"], vec!["reset"], vec!["reset", "--soft"],
-            vec!["rm", "--cached", "main.tex"], vec!["add", "main.tex"], vec!["push"], vec!["fetch"], vec!["init"]] {
+            vec!["rm", "--cached", "main.tex"], untrack_live_output_args().to_vec(),
+            vec!["add", "main.tex"], vec!["push"], vec!["fetch"], vec!["init"]] {
             assert!(!changes_worktree(&args.into_iter().map(String::from).collect::<Vec<_>>()));
         }
     }

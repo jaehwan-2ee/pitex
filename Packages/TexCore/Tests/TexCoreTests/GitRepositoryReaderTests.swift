@@ -413,4 +413,59 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertEqual(optimizedCalls, polls * 3)
         print("GIT_REFRESH_BENCHMARK polls=\(polls) files=250 commits=22 baseline_commands=\(baselineCalls) optimized_commands=\(optimizedCalls) baseline=\(baselineTime) optimized=\(optimizedTime)")
     }
+
+    func testCommitStepsUntracksPreviouslyCommittedLiveOutputWithoutDeletingFiles() async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let commands = GitTestCommands()
+        try await initialize(commands, root: root)
+        let fm = FileManager.default
+        let livePDF = root.appendingPathComponent(".pitex-live/main/main.pdf")
+        let nestedPDF = root.appendingPathComponent("sub/.pitex-live/main/main.pdf")
+        let lookalike = root.appendingPathComponent(".pitex-live-notes/keep.tex")
+        let mainTex = root.appendingPathComponent("main.tex")
+        for url in [livePDF, nestedPDF, lookalike] {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try "v1\n".write(to: mainTex, atomically: true, encoding: .utf8)
+        try Data("old-pdf".utf8).write(to: livePDF)
+        try Data("sub-pdf".utf8).write(to: nestedPDF)
+        try "keep\n".write(to: lookalike, atomically: true, encoding: .utf8)
+        try await commands.checked(["add", "--all"], in: root)
+        try await commands.checked(["commit", "-m", "older pitex"], in: root)
+
+        try "*\n".write(to: root.appendingPathComponent(".pitex-live/.gitignore"), atomically: true, encoding: .utf8)
+        try Data("fresh-pdf".utf8).write(to: livePDF)
+        try "v2\n".write(to: mainTex, atomically: true, encoding: .utf8)
+
+        let reader = GitRepositoryReader()
+        let firstSnapshot = try await read(reader, commands: commands, root: root)
+        let firstSteps = try XCTUnwrap(GitSupport.commitSteps(status: firstSnapshot.status, message: "edit main"))
+        for step in firstSteps { try await commands.checked(step, in: root) }
+
+        let trackedAfterFirst = await commands.run(["ls-files"], in: root.path)
+        XCTAssertEqual(trackedAfterFirst.code, 0)
+        XCTAssertEqual(trackedAfterFirst.stdout.split(separator: "\n").map(String.init),
+                       [".pitex-live-notes/keep.tex", "main.tex"])
+        XCTAssertEqual(try Data(contentsOf: livePDF), Data("fresh-pdf".utf8))
+        XCTAssertEqual(try Data(contentsOf: nestedPDF), Data("sub-pdf".utf8))
+
+        try await commands.checked(["add", "-f", ".pitex-live/main/main.pdf"], in: root)
+        try await commands.checked(["commit", "-m", "retrack live"], in: root)
+        try Data("staged-pdf".utf8).write(to: livePDF)
+        try await commands.checked(["add", "-f", ".pitex-live/main/main.pdf"], in: root)
+        try Data("worktree-pdf".utf8).write(to: livePDF)
+        try "v3\n".write(to: mainTex, atomically: true, encoding: .utf8)
+        try await commands.checked(["add", "main.tex"], in: root)
+
+        let secondSnapshot = try await read(reader, commands: commands, root: root)
+        let secondSteps = try XCTUnwrap(GitSupport.commitSteps(status: secondSnapshot.status, message: "edit with mm live"))
+        for step in secondSteps { try await commands.checked(step, in: root) }
+
+        let trackedAfterSecond = await commands.run(["ls-files"], in: root.path)
+        XCTAssertEqual(trackedAfterSecond.code, 0)
+        XCTAssertEqual(trackedAfterSecond.stdout.split(separator: "\n").map(String.init),
+                       [".pitex-live-notes/keep.tex", "main.tex"])
+        XCTAssertEqual(try Data(contentsOf: livePDF), Data("worktree-pdf".utf8))
+    }
 }

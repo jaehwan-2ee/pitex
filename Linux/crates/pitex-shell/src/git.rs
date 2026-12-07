@@ -1557,4 +1557,76 @@ mod tests {
         assert!(prompt.contains("1012101 files total"));
         assert!(prompt.contains("[diff truncated]"));
     }
+
+    #[test]
+    fn commit_untracks_previously_committed_pitex_live_without_deleting_files() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "v1\n").unwrap();
+        std::fs::create_dir_all(project.0.join(".pitex-live/main")).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"old-pdf").unwrap();
+        std::fs::create_dir_all(project.0.join("sub/.pitex-live/main")).unwrap();
+        std::fs::write(project.0.join("sub/.pitex-live/main/main.pdf"), b"sub-pdf").unwrap();
+        std::fs::create_dir_all(project.0.join(".pitex-live-notes")).unwrap();
+        std::fs::write(project.0.join(".pitex-live-notes/keep.tex"), "keep\n").unwrap();
+        project.commit("older pitex committed live output");
+
+        std::fs::write(project.0.join(".pitex-live/.gitignore"), "*\n").unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"fresh-pdf").unwrap();
+        std::fs::write(project.0.join("main.tex"), "v2\n").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        let cache = Mutex::new(GitCache::default());
+        let ctx = model.git_context();
+        let refresh = collect_git(&project.0, &GitRunner::Local, &ctx, &cache).unwrap().unwrap();
+        model.git_status = Some(refresh.status);
+        model.git_commit_message = "edit main".into();
+        model.git_commit();
+        let error = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        };
+        assert_eq!(error, None);
+        model.git_busy = false;
+
+        let tracked: Vec<String> = run_git(&project.0, ["ls-files"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tracked, vec![".pitex-live-notes/keep.tex", "main.tex"]);
+        assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"fresh-pdf");
+        assert_eq!(std::fs::read(project.0.join("sub/.pitex-live/main/main.pdf")).unwrap(), b"sub-pdf");
+        assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v2\n");
+
+        run_git(&project.0, ["add", "-f", ".pitex-live/main/main.pdf"]).unwrap();
+        run_git(&project.0, ["commit", "-m", "retrack live"]).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"staged-pdf").unwrap();
+        run_git(&project.0, ["add", "-f", ".pitex-live/main/main.pdf"]).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"worktree-pdf").unwrap();
+        std::fs::write(project.0.join("main.tex"), "v3\n").unwrap();
+        run_git(&project.0, ["add", "main.tex"]).unwrap();
+
+        let refresh = collect_git(&project.0, &GitRunner::Local, &ctx, &cache).unwrap().unwrap();
+        model.git_status = Some(refresh.status);
+        model.git_commit_message = "edit with mm live".into();
+        model.git_commit();
+        let error = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        };
+        assert_eq!(error, None);
+
+        let tracked: Vec<String> = run_git(&project.0, ["ls-files"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tracked, vec![".pitex-live-notes/keep.tex", "main.tex"]);
+        assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"worktree-pdf");
+        assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v3\n");
+    }
 }

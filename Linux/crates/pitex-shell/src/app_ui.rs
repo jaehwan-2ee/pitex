@@ -14781,3 +14781,90 @@ mod resolver_gtk_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod git_commit_ui_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn commit_button_untracks_previously_committed_pitex_live() {
+        let root = std::env::temp_dir().join(format!("pitex-git-commit-ui-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        let project = root.join("paper");
+        std::fs::create_dir_all(project.join(".pitex-live/main")).unwrap();
+        std::fs::write(project.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nv1\n\\end{document}\n").unwrap();
+        std::fs::write(project.join(".pitex-live/main/main.pdf"), b"old-pdf").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&project).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        git(&["init", "-q", "--initial-branch=main"]);
+        git(&["config", "user.name", "Git UI Test"]);
+        git(&["config", "user.email", "git-ui@example.invalid"]);
+        git(&["add", "--all"]);
+        git(&["commit", "-qm", "older pitex"]);
+        std::fs::write(project.join(".pitex-live/.gitignore"), "*\n").unwrap();
+        std::fs::write(project.join(".pitex-live/main/main.pdf"), b"fresh-pdf").unwrap();
+        std::fs::write(project.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nv2\n\\end{document}\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.gitcommituitest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "git-commit-ui-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let drive_until = |label: &str, cond: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !cond() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                while context.pending() { context.iteration(false); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        state.borrow_mut().open_selected(project.clone());
+        drive_until("project opened", &|| matches!(state.borrow().model.phase, WorkspacePhase::Ready));
+        {
+            let mut s = state.borrow_mut();
+            s.model.console_section = ConsoleSection::Git;
+            s.model.bottom_panel_visible = true;
+            s.refresh_console_visibility();
+            s.refresh_git();
+        }
+        drive_until("git status shows tracked changes", &|| {
+            state.borrow().model.git_status.as_ref().is_some_and(|s| s.unstaged.len() == 2)
+        });
+
+        let view = UI.with(|ui| ui.git_commit_view.borrow().as_ref().unwrap().clone());
+        let button = UI.with(|ui| ui.git_commit_button.borrow().as_ref().unwrap().clone());
+        view.buffer().set_text("Update main");
+        drive_until("commit button enabled", &|| button.is_sensitive());
+        button.emit_clicked();
+        drive_until("commit finished and refreshed clean", &|| {
+            let s = state.borrow();
+            !s.model.git_busy
+                && s.model.git_commit_message.is_empty()
+                && s.model.git_status.as_ref().is_some_and(|st| st.staged.is_empty() && st.unstaged.is_empty())
+        });
+
+        assert_eq!(state.borrow().model.git_error, None);
+        assert_eq!(git(&["ls-files"]).lines().collect::<Vec<_>>(), vec!["main.tex"]);
+        assert_eq!(std::fs::read(project.join(".pitex-live/main/main.pdf")).unwrap(), b"fresh-pdf");
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+

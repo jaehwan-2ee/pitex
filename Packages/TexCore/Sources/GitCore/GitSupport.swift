@@ -250,14 +250,19 @@ public enum GitSupport {
     public static func commitArgs(_ message: String, all: Bool) -> [String] {
         all ? ["commit", "-am", message] : ["commit", "-m", message]
     }
-    /// The Commit button: staged changes only; when nothing is staged, the
-    /// tracked changes (`commit -a`). Untracked files need an explicit stage,
-    /// so build output or stray files never slip into a commit. Nil when
-    /// there is nothing to commit or no message.
+    public static let untrackLiveOutputArgs = [
+        "rm", "-r", "-f", "--cached", "--ignore-unmatch", "--", ":(glob)**/.pitex-live/**",
+    ]
+    /// The Commit button: untrack any `.pitex-live` files committed by an
+    /// older Pitex without deleting them on disk, then commit staged changes
+    /// only (or tracked changes via `commit -a` when nothing is staged).
+    /// Untracked files need an explicit stage, so build output or stray files
+    /// never slip into a commit. Nil when there is nothing to commit or no
+    /// message.
     public static func commitSteps(status: GitStatus, message: String) -> [[String]]? {
         let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty, status.hasCommittableChanges else { return nil }
-        return [commitArgs(message, all: status.staged.isEmpty)]
+        return [untrackLiveOutputArgs, commitArgs(message, all: status.staged.isEmpty)]
     }
     public static let fetchArgs = ["fetch", "--all", "--prune"]
     public static let pullArgs = ["pull"]
