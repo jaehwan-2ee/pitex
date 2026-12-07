@@ -761,7 +761,9 @@ impl BuildLogParser {
                 message,
                 file: self.normalized_display_path(Some(&file)),
                 line: Some(line_number),
-                column: column.filter(|c| *c > 0),
+                // TeX/latexmk `file:line:column:` diagnostics are 1-based;
+                // editor jumps and underline ranges use 0-based columns.
+                column: column.filter(|c| *c > 0).map(|c| c - 1),
             });
         }
     }

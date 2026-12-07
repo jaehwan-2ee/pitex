@@ -112,9 +112,24 @@ final class BuildOrchestratorTests: XCTestCase {
             XCTAssertEqual(issues[0].message, "warning: café 漢字")
             XCTAssertEqual(issues[0].file, "main.tex")
             XCTAssertEqual(issues[0].line, 12)
-            XCTAssertEqual(issues[0].column, 4)
+            XCTAssertEqual(issues[0].column, 3)
             XCTAssertTrue(issues[0].isClickable)
         }
+    }
+
+    func testFileLineColumnConvertsFromOneBasedToZeroBased() {
+        var parser = BuildLogParser(projectRoot: URL(fileURLWithPath: "/tmp/project"))
+        var issues = parser.consume(
+            "main.tex:1:1: Undefined control sequence.\nmain.tex:2:4: Undefined control sequence.\nmain.tex:3:0: warning: zero column\n",
+            channel: .standardOutput
+        )
+        issues += parser.finish()
+        XCTAssertEqual(issues.count, 3)
+        XCTAssertEqual(issues[0].column, 0)
+        XCTAssertEqual(issues[0].underlineRange(in: "\\badcmd ok"), 0..<7)
+        XCTAssertEqual(issues[1].column, 3)
+        XCTAssertEqual(issues[1].underlineRange(in: "ab \\badcmd ok"), 3..<10)
+        XCTAssertNil(issues[2].column)
     }
 
     /// consume() must produce identical records whether the log arrives

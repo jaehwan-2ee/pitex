@@ -476,9 +476,25 @@ fn parser_handles_every_utf8_and_line_boundary_split() {
         assert_eq!(issues[0].message, "warning: café 漢字");
         assert_eq!(issues[0].file.as_deref(), Some("main.tex"));
         assert_eq!(issues[0].line, Some(12));
-        assert_eq!(issues[0].column, Some(4));
+        assert_eq!(issues[0].column, Some(3));
         assert!(issues[0].is_clickable());
     }
+}
+
+#[test]
+fn file_line_column_converts_from_one_based_to_zero_based() {
+    let mut parser = BuildLogParser::new(Path::new("/tmp/project"));
+    let mut issues = parser.consume(
+        "main.tex:1:1: Undefined control sequence.\nmain.tex:2:4: Undefined control sequence.\nmain.tex:3:0: warning: zero column\n",
+        BuildLogChannel::StandardOutput,
+    );
+    issues.extend(parser.finish());
+    assert_eq!(issues.len(), 3);
+    assert_eq!(issues[0].column, Some(0));
+    assert_eq!(issues[0].underline_range("\\badcmd ok"), Some(0..7));
+    assert_eq!(issues[1].column, Some(3));
+    assert_eq!(issues[1].underline_range("ab \\badcmd ok"), Some(3..10));
+    assert_eq!(issues[2].column, None);
 }
 
 #[test]

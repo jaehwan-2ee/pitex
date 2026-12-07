@@ -222,7 +222,9 @@ public struct BuildLogParser: Sendable {
                 message: message,
                 file: normalizedDisplayPath(file),
                 line: lineNumber,
-                column: column.flatMap { $0 > 0 ? $0 : nil }
+                // TeX/latexmk `file:line:column:` diagnostics are 1-based;
+                // editor jumps and underline ranges use 0-based columns.
+                column: column.flatMap { $0 > 0 ? $0 - 1 : nil }
             )
         }
         return nil

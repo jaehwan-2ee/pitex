@@ -13935,6 +13935,25 @@ mod issue_navigation_tests {
         step("win.nextissue", "main.tex", 0, 0);
         step("win.previousissue", "chapters/a.tex", 1, 4);
 
+        // A 1-based column from TeX/latexmk build output lands the caret and
+        // error underline on the exact token (1-based column 7 = 0-based 6).
+        {
+            let mut parser = build_core::BuildLogParser::new(&project);
+            let mut parsed = parser.consume(
+                "main.tex:3:7: Undefined control sequence.\n",
+                build_core::BuildLogChannel::StandardOutput,
+            );
+            parsed.extend(parser.finish());
+            let mut s = state.borrow_mut();
+            s.model.build_issues = parsed;
+            s.refresh_issues();
+            s.jump_to_issue(0);
+        }
+        drive_until("parsed 1-based build issue lands caret on \\ref{alpha}", || {
+            caret() == ("main.tex".to_string(), 2, 6)
+        });
+        assert_eq!(tagged("pitex-issue-error"), ["\\ref{alpha}"]);
+
         state.borrow_mut().shutdown_agent();
         window.close();
         let _ = std::fs::remove_dir_all(&root);
