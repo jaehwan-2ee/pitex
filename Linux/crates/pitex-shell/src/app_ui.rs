@@ -13304,12 +13304,14 @@ for line in sys.stdin:
         // A patch with a long folded context run and a changed pair
         // exercising the intra-line highlight.
         let mut patch = String::from(
-            "diff --git a/main.tex b/main.tex\nindex 1111111..2222222 100644\n--- a/main.tex\n+++ b/main.tex\n@@ -1,21 +1,21 @@\n",
+            "diff --git a/main.tex b/main.tex\nindex 1111111..2222222 100644\n--- a/main.tex\n+++ b/main.tex\n@@ -1,22 +1,22 @@\n",
         );
         for n in 1..=20 {
             patch.push_str(&format!(" \\section{{Chapter {n}}} body text\n"));
         }
         patch.push_str("-the quick brown fox jumps over\n+the quick brown fox leaps over\n");
+        patch.push_str("-We train the model on clean data and report the mean accuracy over five seeds.\n");
+        patch.push_str("+We train the network on clean data and report the median accuracy over five seeds.\n");
         let section = git_core::GitDiffFileSection {
             file: git_core::GitCommitFile {
                 path: "main.tex".into(),
