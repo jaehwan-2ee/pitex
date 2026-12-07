@@ -624,6 +624,13 @@
 /* SSH remote projects */
 "command.open_via_ssh" = "Abrir mediante SSH…";
 "settings.tab.ssh" = "SSH";
+"settings.tab.shortcuts" = "Atajos de teclado";
+"settings.shortcuts.note" = "Haz clic en un atajo y pulsa las teclas nuevas. Esc cancela; Retroceso o Suprimir quita el atajo. Las teclas del editor, como Tab y Mayús+Retorno, son fijas.";
+"settings.shortcuts.record" = "Pulsa las teclas…";
+"settings.shortcuts.none" = "Ninguno";
+"settings.shortcuts.reset" = "Restablecer predeterminado";
+"settings.shortcuts.reset_all" = "Restablecer todo";
+"settings.shortcuts.moved" = "Tomado de %@, que ahora no tiene atajo";
 "settings.ssh.connections" = "Conexiones SSH";
 "settings.ssh.empty" = "Aún no hay dispositivos. Añade un host de tu configuración SSH o introdúcelo manualmente.";
 "settings.ssh.add" = "Añadir conexión SSH…";

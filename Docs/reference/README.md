@@ -2,6 +2,8 @@
 
 [Main README](../../README.md) · [SyncTeX](../features/live-compile/README.md#forward-and-inverse-synctex)
 
+App shortcuts can be changed or unbound in **Settings → Keyboard Shortcuts** (`⌘,` / `Ctrl+,`). Editor-local keys such as `Tab` and `Shift+Return` are fixed.
+
 | Action | macOS | Linux / Windows |
 |---|---|---|
 | Build / cancel build | `⌘B` or `⇧↩` (in editor) / `⌘.` | `Ctrl+B` or `Shift+Enter` (in editor) / `Ctrl+.` |

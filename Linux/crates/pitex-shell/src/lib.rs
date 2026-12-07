@@ -23,6 +23,7 @@ pub mod embedded_preview;
 
 pub mod fold;
 pub mod highlight;
+pub mod keybindings;
 pub mod ghost_completion;
 pub mod git;
 pub mod git_diff;

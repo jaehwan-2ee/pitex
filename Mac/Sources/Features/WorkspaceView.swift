@@ -624,7 +624,7 @@ struct WorkspaceView: View {
                 Label("editor.find", systemImage: "magnifyingglass")
             }
             .disabled(workspace.environment == nil)
-            .keyboardShortcut("f")
+            .keyboardShortcut(settingsStore.keymap.shortcut(for: "find"))
             .accessibilityIdentifier("pitex.toolbar.find")
         }
     }

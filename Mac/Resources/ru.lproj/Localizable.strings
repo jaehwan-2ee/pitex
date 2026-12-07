@@ -624,6 +624,13 @@
 /* SSH remote projects */
 "command.open_via_ssh" = "Открыть через SSH…";
 "settings.tab.ssh" = "SSH";
+"settings.tab.shortcuts" = "Сочетания клавиш";
+"settings.shortcuts.note" = "Нажмите на сочетание, затем нажмите новые клавиши. Esc — отмена, Backspace или Delete — удалить сочетание. Клавиши редактора, такие как Tab и Shift+Return, не меняются.";
+"settings.shortcuts.record" = "Нажмите клавиши…";
+"settings.shortcuts.none" = "Нет";
+"settings.shortcuts.reset" = "Сбросить по умолчанию";
+"settings.shortcuts.reset_all" = "Сбросить все";
+"settings.shortcuts.moved" = "Взято у «%@», теперь у этой команды нет сочетания";
 "settings.ssh.connections" = "Подключения SSH";
 "settings.ssh.empty" = "Устройств пока нет. Добавьте хост из конфигурации SSH или введите его вручную.";
 "settings.ssh.add" = "Добавить подключение SSH…";

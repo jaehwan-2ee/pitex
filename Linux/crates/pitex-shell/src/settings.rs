@@ -736,6 +736,17 @@ impl SettingsStore {
             }
         }
     }
+    /// `pitex.pref.keybindings.gtk` — the user's shortcut overrides, action
+    /// id → GTK accelerator (`""` = unbound). Non-string values are skipped.
+    pub fn keybinding_overrides(&self) -> BTreeMap<String, String> {
+        self.prefs
+            .dictionary("pitex.pref.keybindings.gtk")
+            .map(|map| map.iter().filter_map(|(id, v)| Some((id.clone(), v.as_str()?.to_owned()))).collect())
+            .unwrap_or_default()
+    }
+    pub fn set_keybinding_overrides(&mut self, v: &BTreeMap<String, String>) {
+        self.prefs.set("pitex.pref.keybindings.gtk", serde_json::json!(v));
+    }
     pub fn prefs(&self) -> &Preferences {
         &self.prefs
     }
@@ -1488,6 +1499,22 @@ mod tests {
         });
         assert!(store.inverse_sync_highlight());
         assert!(store.forward_sync_highlight());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keybinding_overrides_default_empty_skip_non_strings_and_persist() {
+        let path = std::env::temp_dir().join(format!("pitex-prefs-keys-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = SettingsStore::new(Preferences { values: BTreeMap::new(), path: path.clone(), ..Default::default() });
+        assert!(store.keybinding_overrides().is_empty());
+        let overrides = BTreeMap::from([("build".to_owned(), "<Control><Alt>k".to_owned()), ("save".to_owned(), String::new())]);
+        store.set_keybinding_overrides(&overrides);
+        let mut values: BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        values.get_mut("pitex.pref.keybindings.gtk").unwrap()["open"] = serde_json::json!(3);
+        let store = SettingsStore::new(Preferences { values, path: path.clone(), ..Default::default() });
+        assert_eq!(store.keybinding_overrides(), overrides);
         let _ = std::fs::remove_file(&path);
     }
 
