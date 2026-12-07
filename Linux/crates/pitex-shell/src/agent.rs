@@ -1409,6 +1409,8 @@ impl PiAgentProcess {
                     }
                 }
             }
+            drop(event_tx);
+            crate::app_ui::wake_agent();
         });
 
         let tail = stderr_tail.clone();
