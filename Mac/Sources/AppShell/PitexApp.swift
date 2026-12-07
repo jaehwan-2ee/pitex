@@ -590,6 +590,9 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var lintIssues: [BuildIssueRecord] = []
     private var lintTask: Task<Void, Never>?
     private var formatTask: Task<Void, Never>?
+    /// Optional LanguageTool grammar matches; replaced on each grammar check.
+    @Published private(set) var grammarIssues: [BuildIssueRecord] = []
+    private var grammarTask: Task<Void, Never>?
     private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
     /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
     private var structureGeneration: UInt64 = 0
@@ -602,9 +605,8 @@ final class WorkspaceModel: ObservableObject {
     /// context, kept for Go to Definition, Rename Label, completion and hover.
     private var languageIndex: (index: ProjectLanguageIndex, root: String, labelDetails: [String: String])?
 
-    /// Build issues followed by static ones and lint results — what the Issues
-    /// pane, the gutter and Next/Previous Issue show.
-    var allIssues: [BuildIssueRecord] { buildIssues + staticIssues + lintIssues }
+    /// Build issues followed by static ones, lint results, and grammar matches.
+    var allIssues: [BuildIssueRecord] { buildIssues + staticIssues + lintIssues + grammarIssues }
 
     /// The active document's issues that name a line, for the editor's
     /// gutter dots and underlines.
@@ -1264,6 +1266,84 @@ final class WorkspaceModel: ObservableObject {
         case let .failed(tool, detail):
             alert.alertStyle = .warning
             alert.messageText = String(format: String(localized: "tools.failed"), tool, detail)
+        }
+        alert.runModal()
+    }
+
+    var canCheckGrammar: Bool {
+        documentSaveState != nil && UserDefaults.standard.bool(forKey: LanguageTool.enabledKey)
+    }
+
+    /// Edit → Check Grammar: sends prose/markup annotations to the configured
+    /// LanguageTool server off the main actor and displays matches in Issues.
+    func checkGrammar() {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: LanguageTool.enabledKey) else {
+            presentGrammarAlert(.disabled)
+            return
+        }
+        guard let textView = environment?.editor.textView,
+              let url = activeDocumentURL,
+              let root = projectURL,
+              let relative = try? Self.relativePath(for: url, root: root).rawValue else { return }
+        let source = textView.string
+        let serverURL = defaults.string(forKey: LanguageTool.serverURLKey) ?? LanguageTool.defaultServerURL
+        let lang = LanguageTool.languageCode(from: defaults.string(forKey: "pitex.pref.editor.spellCheckLanguage") ?? "")
+        grammarTask?.cancel()
+        grammarTask = Task { @MainActor [weak self] in
+            do {
+                let endpoint = try LanguageTool.endpointURL(from: serverURL)
+                let body = try await Task.detached(priority: .userInitiated) {
+                    let tokens = DeterministicTeXLexer.tokenize(source)
+                    let ranges = ProseText.ranges(tokens: tokens, source: source).map { $0.utf8Offset..<$0.endUTF8Offset }
+                    let annotation = try LanguageTool.annotationJSON(source: source, proseRanges: ranges)
+                    return LanguageTool.formBody(language: lang, annotationJSON: annotation)
+                }.value
+                try Task.checkCancellation()
+                var request = URLRequest(url: endpoint)
+                request.httpMethod = "POST"
+                request.timeoutInterval = LanguageTool.timeoutSeconds
+                request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                request.httpBody = body
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                    let snippet = String(decoding: data, as: UTF8.self)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .prefix(160)
+                    throw LanguageTool.Failure.httpStatus(http.statusCode, String(snippet))
+                }
+                let issues = try LanguageTool.parseResponse(data, source: source, file: relative)
+                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                self.grammarIssues = issues
+                self.consoleSection = .issues
+                self.bottomPanelVisible = true
+            } catch is CancellationError {
+                return
+            } catch let failure as LanguageTool.Failure {
+                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                self.presentGrammarAlert(failure)
+            } catch {
+                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                self.presentGrammarAlert(.transport(error.localizedDescription))
+            }
+        }
+    }
+
+    private func presentGrammarAlert(_ failure: LanguageTool.Failure) {
+        let alert = NSAlert()
+        switch failure {
+        case .disabled:
+            alert.alertStyle = .informational
+            alert.messageText = String(localized: "tools.grammar_disabled")
+        case let .invalidURL(url):
+            alert.alertStyle = .warning
+            alert.messageText = String(format: String(localized: "tools.grammar_invalid_url"), url)
+        case let .httpStatus(code, detail):
+            alert.alertStyle = .warning
+            alert.messageText = String(format: String(localized: "tools.grammar_http"), String(code), detail)
+        case let .transport(detail), let .badResponse(detail):
+            alert.alertStyle = .warning
+            alert.messageText = String(format: String(localized: "tools.grammar_failed"), detail)
         }
         alert.runModal()
     }
@@ -2116,6 +2196,9 @@ final class WorkspaceModel: ObservableObject {
         lintTask = nil
         formatTask?.cancel()
         formatTask = nil
+        grammarIssues = []
+        grammarTask?.cancel()
+        grammarTask = nil
         bibtexSnapshotCache = [:]
         structureGeneration &+= 1
         todoGeneration &+= 1
@@ -5028,6 +5111,7 @@ struct AppCommands: Commands {
 private struct WorkspaceCommandContent: Commands {
     @ObservedObject var target: WorkspaceModel
     @ObservedObject var settings = SettingsStore.shared
+    @AppStorage(LanguageTool.enabledKey) private var languageToolEnabled = false
     private var workspace: WorkspaceModel {
         let key = NSApp.keyWindow
         return WorkspaceWindows.workspace(for: key?.sheetParent ?? key) ?? target
@@ -5119,6 +5203,8 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.format_document") { workspace.formatActiveDocument() }
                 .keyboardShortcut("f", modifiers: [.shift, .option])
                 .disabled(!workspace.canFormatActiveDocument)
+            Button("command.check_grammar") { workspace.checkGrammar() }
+                .disabled(workspace.documentSaveState == nil || !languageToolEnabled)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
                 .keyboardShortcut("l")

@@ -909,3 +909,11 @@
 "bibimport.zotero_waiting" = "Zotero での選択を待っています…";
 "bibimport.zotero_added" = "Zotero から %1$@ 件の文献を引用し、新しい項目を %2$@ に追加しました。";
 "bibimport.no_tex" = "引用を挿入するには .tex 文書を開いてください。";
+"command.check_grammar" = "文法をチェック";
+"settings.editor.languagetool" = "LanguageTool で文法チェック";
+"settings.editor.languagetool_url" = "サーバー URL";
+"settings.editor.languagetool_hint" = "既定ではローカルサーバー（http://localhost:8081）を使用します。https://api.languagetool.org などのリモートサーバーには文書テキストが送信されます。";
+"tools.grammar_disabled" = "文法チェックを行うには、設定 → エディタで LanguageTool を有効にしてください。";
+"tools.grammar_invalid_url" = "LanguageTool サーバー URL が無効です: %@";
+"tools.grammar_http" = "LanguageTool サーバーが HTTP %@ を返しました: %@";
+"tools.grammar_failed" = "LanguageTool のチェックに失敗しました: %@";
