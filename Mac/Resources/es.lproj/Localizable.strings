@@ -923,3 +923,8 @@
 "tools.grammar_invalid_url" = "URL de servidor de LanguageTool no válida: %@";
 "tools.grammar_http" = "El servidor de LanguageTool devolvió HTTP %@: %@";
 "tools.grammar_failed" = "Error al revisar con LanguageTool: %@";
+"command.export_submission_bundle" = "Exportar paquete de envío…";
+"submission.exported" = "Se exportaron %@ archivos a %@.";
+"submission.exported_flattened" = "Se exportaron %@ archivos a %@ (aplanado con latexpand).";
+"submission.missing_figures" = "Figuras faltantes: %@";
+"submission.failed" = "Error al exportar: %@";

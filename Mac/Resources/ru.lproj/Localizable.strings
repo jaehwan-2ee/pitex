@@ -923,3 +923,8 @@
 "tools.grammar_invalid_url" = "Некорректный URL сервера LanguageTool: %@";
 "tools.grammar_http" = "Сервер LanguageTool вернул HTTP %@: %@";
 "tools.grammar_failed" = "Ошибка проверки LanguageTool: %@";
+"command.export_submission_bundle" = "Экспортировать пакет для подачи…";
+"submission.exported" = "Экспортировано файлов: %@ в %@.";
+"submission.exported_flattened" = "Экспортировано файлов: %@ в %@ (объединено через latexpand).";
+"submission.missing_figures" = "Отсутствующие рисунки: %@";
+"submission.failed" = "Ошибка экспорта: %@";

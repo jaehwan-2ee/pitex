@@ -923,3 +923,8 @@
 "tools.grammar_invalid_url" = "URL máy chủ LanguageTool không hợp lệ: %@";
 "tools.grammar_http" = "Máy chủ LanguageTool trả về HTTP %@: %@";
 "tools.grammar_failed" = "Kiểm tra LanguageTool thất bại: %@";
+"command.export_submission_bundle" = "Xuất gói nộp bài…";
+"submission.exported" = "Đã xuất %@ tệp tới %@.";
+"submission.exported_flattened" = "Đã xuất %@ tệp tới %@ (đã gộp bằng latexpand).";
+"submission.missing_figures" = "Hình bị thiếu: %@";
+"submission.failed" = "Xuất thất bại: %@";

@@ -923,3 +923,8 @@
 "tools.grammar_invalid_url" = "无效的 LanguageTool 服务器 URL：%@";
 "tools.grammar_http" = "LanguageTool 服务器返回 HTTP %@：%@";
 "tools.grammar_failed" = "LanguageTool 检查失败：%@";
+"command.export_submission_bundle" = "导出投稿包…";
+"submission.exported" = "已将 %@ 个文件导出到 %@。";
+"submission.exported_flattened" = "已将 %@ 个文件导出到 %@（已用 latexpand 展开）。";
+"submission.missing_figures" = "缺少图片：%@";
+"submission.failed" = "导出失败：%@";

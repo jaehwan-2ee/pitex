@@ -1,0 +1,134 @@
+import Foundation
+import ProjectFeature
+import XCTest
+
+final class SubmissionBundleTests: XCTestCase {
+    /// (input, stripped) — the same table as submission_bundle.rs.
+    private let stripCases: [(String, String)] = [
+        ("a\n% whole line\nb\n", "a\nb\n"),
+        ("a\n   \t% indented\nb\n", "a\nb\n"),
+        ("a % trailing\n", "a %\n"),
+        ("a%\nb\n", "a%\nb\n"),
+        ("50\\% rise\n", "50\\% rise\n"),
+        ("50\\% rise % note\n", "50\\% rise %\n"),
+        ("a\\\\% even backslashes\n", "a\\\\%\n"),
+        ("a\\\\\\% odd backslashes\n", "a\\\\\\% odd backslashes\n"),
+        (
+            "\\begin{verbatim}\n% kept\nx % kept\n\\end{verbatim} % dropped\n",
+            "\\begin{verbatim}\n% kept\nx % kept\n\\end{verbatim} %\n"
+        ),
+        ("\\begin{verbatim*}\n% kept\n\\end{verbatim*}\n", "\\begin{verbatim*}\n% kept\n\\end{verbatim*}\n"),
+        ("\\begin{Verbatim}[numbers=left]\n% kept\n\\end{Verbatim}\n", "\\begin{Verbatim}[numbers=left]\n% kept\n\\end{Verbatim}\n"),
+        ("\\begin{lstlisting}[language=C]\nx %= 2;\n\\end{lstlisting}\n", "\\begin{lstlisting}[language=C]\nx %= 2;\n\\end{lstlisting}\n"),
+        ("\\begin{minted}{python}\nprint('%d' % 1)\n\\end{minted}\n", "\\begin{minted}{python}\nprint('%d' % 1)\n\\end{minted}\n"),
+        ("\\begin{comment}\n% kept\n\\end{comment}\n", "\\begin{comment}\n% kept\n\\end{comment}\n"),
+        ("\\begin {verbatim}\n% kept\n\\end{verbatim}\n", "\\begin {verbatim}\n% kept\n\\end{verbatim}\n"),
+        ("\\begin{verbatim}%x\\end{verbatim} % y\n", "\\begin{verbatim}%x\\end{verbatim} %\n"),
+        ("\\begin{itemize} % note\n\\item a\n", "\\begin{itemize} %\n\\item a\n"),
+        ("\\verb|a%b| c % d\n", "\\verb|a%b| c %\n"),
+        ("\\verb*+%+ % d\n", "\\verb*+%+ %\n"),
+        ("\\url{http://x.org/a%20b} % d\n", "\\url{http://x.org/a%20b} %\n"),
+        ("\\href{http://x.org/a%20b}{link} % d\n", "\\href{http://x.org/a%20b}{link} %\n"),
+        (
+            "% !TeX program = xelatex\n%!TEX root = main.tex\n% private\n\\documentclass{article}\n% !TeX not at the top\n",
+            "% !TeX program = xelatex\n%!TEX root = main.tex\n\\documentclass{article}\n"
+        ),
+        ("a % x\r\n% y\r\nb\r\n", "a %\r\nb\r\n"),
+        ("a % no newline", "a %"),
+        ("é % ü\n", "é %\n"),
+        ("", ""),
+    ]
+
+    func testStripCommentsHandlesTeXEdgeCasesAndIsIdempotent() {
+        for (input, expected) in stripCases {
+            let stripped = SubmissionBundle.stripComments(input)
+            XCTAssertEqual(stripped, expected, "input \(input.debugDescription)")
+            XCTAssertEqual(SubmissionBundle.stripComments(stripped), stripped, "not idempotent: \(input.debugDescription)")
+        }
+    }
+
+    private static let main = """
+    % !TeX program = pdflatex
+    \\documentclass{article}
+    \\usepackage{graphicx,localpkg} % local package
+    \\graphicspath{{figs/}}
+    \\begin{document}
+    \\input{sections/intro}
+    \\includegraphics{plot}
+    \\bibliography{refs}
+    \\end{document}
+
+    """
+
+    private func fixture() throws -> URL {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-submission-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("project", isDirectory: true)
+        for (path, text) in [
+            ("main.tex", Self.main),
+            ("sections/intro.tex", "Intro text % private note\n"),
+            ("figs/plot.pdf", "%PDF-1.4 plot"),
+            ("localpkg.sty", "% package comment\n"),
+            ("refs.bib", "@misc{k, title={K}}\n"),
+            ("main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{k} K.\n\\end{thebibliography}\n"),
+            ("../outside.tex", "outside\n"),
+        ] {
+            let url = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return root
+    }
+
+    private func entries(_ list: [(path: String, data: Data)]) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: list.map { ($0.path, String(decoding: $0.data, as: UTF8.self)) })
+    }
+
+    func testBundleEntriesStripEveryTeXFileAndKeepTheLayout() throws {
+        let root = try fixture()
+        let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf", "localpkg.sty", "refs.bib", "../outside.tex"]
+            .map { root.appendingPathComponent($0) }
+        let main = root.appendingPathComponent("main.tex")
+        let result = entries(SubmissionBundle.bundleEntries(
+            main: main, files: files, flattened: nil, bbl: SubmissionBundle.bblURL(main: main, root: root)
+        ))
+        XCTAssertEqual(
+            result.keys.sorted(),
+            ["figs/plot.pdf", "localpkg.sty", "main.bbl", "main.tex", "refs.bib", "sections/intro.tex"]
+        )
+        XCTAssertEqual(result["main.tex"], SubmissionBundle.stripComments(Self.main))
+        XCTAssertEqual(result["sections/intro.tex"], "Intro text %\n")
+        XCTAssertEqual(result["localpkg.sty"], "% package comment\n")
+    }
+
+    func testBBLComesFromTheBuildOutput() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        XCTAssertEqual(SubmissionBundle.bblURL(main: main, root: root)?.lastPathComponent, "main.bbl")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("main.bbl"))
+        XCTAssertNil(SubmissionBundle.bblURL(main: main, root: root))
+        let live = root.appendingPathComponent(".pitex-live/main/main.bbl")
+        try FileManager.default.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "live".write(to: live, atomically: true, encoding: .utf8)
+        XCTAssertEqual(SubmissionBundle.bblURL(main: main, root: root)?.path, live.path)
+    }
+
+    func testLatexpandFlattensIntoOneStrippedMainFile() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        guard let flattened = SubmissionBundle.flatten(
+            main: main, bbl: SubmissionBundle.bblURL(main: main, root: root), path: path
+        ) else { throw XCTSkip("latexpand is not installed") }
+        let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf"].map { root.appendingPathComponent($0) }
+        let result = entries(SubmissionBundle.bundleEntries(main: main, files: files, flattened: flattened, bbl: nil))
+        XCTAssertEqual(result.keys.sorted(), ["figs/plot.pdf", "main.tex"])
+        let text = try XCTUnwrap(result["main.tex"])
+        XCTAssertTrue(text.hasPrefix("% !TeX program = pdflatex\n"), text)
+        XCTAssertTrue(text.contains("Intro text %\n"), text)
+        XCTAssertTrue(text.contains("\\bibitem{k}"), text)
+        XCTAssertFalse(text.contains("private note") || text.contains("local package"), text)
+        XCTAssertNil(SubmissionBundle.flatten(main: main, bbl: nil, path: "/nonexistent"))
+    }
+}

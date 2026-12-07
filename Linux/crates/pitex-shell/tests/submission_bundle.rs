@@ -1,0 +1,239 @@
+//! Export Submission Bundle — TeX-aware comment stripping, the project
+//! files a build of the root reads (figures through \graphicspath, local
+//! .sty/.cls/.bst, .bib), the zip writer, and the whole export on a
+//! fixture project.
+
+use pitex_shell::model::TeXProjectResolver;
+use pitex_shell::submission::{bundle_entries, export, strip_comments, write_zip};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// (input, stripped) — the same table as SubmissionBundleTests.swift.
+const STRIP_CASES: &[(&str, &str)] = &[
+    ("a\n% whole line\nb\n", "a\nb\n"),
+    ("a\n   \t% indented\nb\n", "a\nb\n"),
+    ("a % trailing\n", "a %\n"),
+    ("a%\nb\n", "a%\nb\n"),
+    ("50\\% rise\n", "50\\% rise\n"),
+    ("50\\% rise % note\n", "50\\% rise %\n"),
+    ("a\\\\% even backslashes\n", "a\\\\%\n"),
+    ("a\\\\\\% odd backslashes\n", "a\\\\\\% odd backslashes\n"),
+    (
+        "\\begin{verbatim}\n% kept\nx % kept\n\\end{verbatim} % dropped\n",
+        "\\begin{verbatim}\n% kept\nx % kept\n\\end{verbatim} %\n",
+    ),
+    ("\\begin{verbatim*}\n% kept\n\\end{verbatim*}\n", "\\begin{verbatim*}\n% kept\n\\end{verbatim*}\n"),
+    ("\\begin{Verbatim}[numbers=left]\n% kept\n\\end{Verbatim}\n", "\\begin{Verbatim}[numbers=left]\n% kept\n\\end{Verbatim}\n"),
+    ("\\begin{lstlisting}[language=C]\nx %= 2;\n\\end{lstlisting}\n", "\\begin{lstlisting}[language=C]\nx %= 2;\n\\end{lstlisting}\n"),
+    ("\\begin{minted}{python}\nprint('%d' % 1)\n\\end{minted}\n", "\\begin{minted}{python}\nprint('%d' % 1)\n\\end{minted}\n"),
+    ("\\begin{comment}\n% kept\n\\end{comment}\n", "\\begin{comment}\n% kept\n\\end{comment}\n"),
+    ("\\begin {verbatim}\n% kept\n\\end{verbatim}\n", "\\begin {verbatim}\n% kept\n\\end{verbatim}\n"),
+    ("\\begin{verbatim}%x\\end{verbatim} % y\n", "\\begin{verbatim}%x\\end{verbatim} %\n"),
+    ("\\begin{itemize} % note\n\\item a\n", "\\begin{itemize} %\n\\item a\n"),
+    ("\\verb|a%b| c % d\n", "\\verb|a%b| c %\n"),
+    ("\\verb*+%+ % d\n", "\\verb*+%+ %\n"),
+    ("\\url{http://x.org/a%20b} % d\n", "\\url{http://x.org/a%20b} %\n"),
+    ("\\href{http://x.org/a%20b}{link} % d\n", "\\href{http://x.org/a%20b}{link} %\n"),
+    (
+        "% !TeX program = xelatex\n%!TEX root = main.tex\n% private\n\\documentclass{article}\n% !TeX not at the top\n",
+        "% !TeX program = xelatex\n%!TEX root = main.tex\n\\documentclass{article}\n",
+    ),
+    ("a % x\r\n% y\r\nb\r\n", "a %\r\nb\r\n"),
+    ("a % no newline", "a %"),
+    ("é % ü\n", "é %\n"),
+    ("", ""),
+];
+
+#[test]
+fn strip_comments_handles_tex_edge_cases_and_is_idempotent() {
+    for (input, expected) in STRIP_CASES {
+        let stripped = strip_comments(input);
+        assert_eq!(&stripped, expected, "input {input:?}");
+        assert_eq!(strip_comments(&stripped), stripped, "not idempotent for {input:?}");
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pitex-submission-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const MAIN: &str = "% !TeX program = pdflatex
+\\documentclass{article}
+\\usepackage{graphicx,localpkg} % local package
+\\graphicspath{{figs/}}
+\\begin{document}
+\\input{sections/intro}
+\\includegraphics{plot}
+\\includegraphics[width=1cm]{photo.jpg}
+\\includegraphics{missing-fig}
+% \\includegraphics{commented}
+\\bibliographystyle{custom}
+\\bibliography{refs}
+\\end{document}
+";
+
+/// A project with build output, an unused figure and a commented-out one.
+fn fixture(tag: &str) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(tag);
+    let write = |path: &str, text: &str| {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("main.tex", MAIN);
+    write("sections/intro.tex", "Intro text % private note\n\\includegraphics{diagram}\n");
+    write("figs/plot.pdf", "%PDF-1.4 plot");
+    write("figs/diagram.png", "PNG diagram");
+    write("photo.jpg", "JPG photo");
+    write("commented.png", "PNG commented");
+    write("unused.png", "PNG unused");
+    write("localpkg.sty", "\\ProvidesPackage{localpkg}\n");
+    write("custom.bst", "% custom style\n");
+    write("refs.bib", "@misc{k, title={K}}\n");
+    write("main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{k} K.\n\\end{thebibliography}\n");
+    for output in ["main.aux", "main.log", "main.pdf", ".pitex-live/main/main.pdf", ".git/HEAD"] {
+        write(output, "output");
+    }
+    let main = dir.0.join("main.tex");
+    (dir, main)
+}
+
+fn relative(root: &Path, files: &[PathBuf]) -> Vec<String> {
+    let root = std::fs::canonicalize(root).unwrap();
+    let mut out: Vec<String> = files
+        .iter()
+        .map(|f| f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn submission_inputs_follow_the_include_graph_figures_and_local_styles() {
+    let (dir, main) = fixture("inputs");
+    let (files, missing) = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(
+        relative(&dir.0, &files),
+        [
+            "custom.bst",
+            "figs/diagram.png",
+            "figs/plot.pdf",
+            "localpkg.sty",
+            "main.tex",
+            "photo.jpg",
+            "refs.bib",
+            "sections/intro.tex",
+        ]
+    );
+    assert_eq!(missing, ["missing-fig"]);
+}
+
+#[test]
+fn bundle_entries_strip_every_tex_file_without_latexpand() {
+    let (dir, main) = fixture("entries");
+    let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+    let entries: BTreeMap<String, Vec<u8>> =
+        bundle_entries(&main, &files, None, Some(&dir.0.join("main.bbl"))).into_iter().collect();
+    let names: Vec<&str> = entries.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "custom.bst",
+            "figs/diagram.png",
+            "figs/plot.pdf",
+            "localpkg.sty",
+            "main.bbl",
+            "main.tex",
+            "photo.jpg",
+            "refs.bib",
+            "sections/intro.tex",
+        ]
+    );
+    assert_eq!(entries["main.tex"], strip_comments(MAIN).into_bytes());
+    assert_eq!(entries["sections/intro.tex"], b"Intro text %\n\\includegraphics{diagram}\n");
+    // Non-TeX files travel byte for byte — a .bst's comments are its own.
+    assert_eq!(entries["custom.bst"], b"% custom style\n");
+}
+
+/// Unpacks with Python's zipfile (CRC-checked) — `None` when python3 is
+/// not installed.
+fn read_zip(path: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
+    let script = "import sys, zipfile, json\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\n\
+                  print(json.dumps({n: list(z.read(n)) for n in z.namelist()}))";
+    let output = Command::new("python3").args(["-c", script]).arg(path).output().ok()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let parsed: BTreeMap<String, Vec<u8>> = serde_json::from_slice(&output.stdout).unwrap();
+    Some(parsed)
+}
+
+#[test]
+fn zip_round_trips_through_a_standard_reader() {
+    let dir = TempDir::new("zip");
+    let binary: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    let entries = vec![
+        ("main.tex".to_string(), b"\\documentclass{article}\n".to_vec()),
+        ("figs/plot.pdf".to_string(), binary.clone()),
+        ("résumé.tex".to_string(), "é".as_bytes().to_vec()),
+        ("empty.bib".to_string(), Vec::new()),
+    ];
+    let path = dir.0.join("bundle.zip");
+    write_zip(&path, &entries).unwrap();
+    let Some(read) = read_zip(&path) else { return };
+    assert_eq!(read, entries.into_iter().collect::<BTreeMap<_, _>>());
+    if let Ok(status) = Command::new("unzip").arg("-tq").arg(&path).status() {
+        assert!(status.success(), "unzip -t rejected the archive");
+    }
+}
+
+#[test]
+fn export_writes_the_bundle_and_reports_missing_figures() {
+    let (dir, main) = fixture("export");
+    let zip = dir.0.join("out/main.zip");
+    std::fs::create_dir_all(zip.parent().unwrap()).unwrap();
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert_eq!(report.missing_figures, ["missing-fig"]);
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(report.files, read.len());
+    let mut expected = vec![
+        "custom.bst",
+        "figs/diagram.png",
+        "figs/plot.pdf",
+        "localpkg.sty",
+        "main.bbl",
+        "main.tex",
+        "photo.jpg",
+        "refs.bib",
+    ];
+    if !report.latexpand {
+        expected.push("sections/intro.tex");
+        expected.sort();
+    }
+    assert_eq!(read.keys().map(String::as_str).collect::<Vec<_>>(), expected);
+    let main_text = String::from_utf8(read["main.tex"].clone()).unwrap();
+    assert!(main_text.starts_with("% !TeX program = pdflatex\n"), "{main_text}");
+    for leaked in ["private note", "local package", "\\includegraphics{commented}"] {
+        assert!(!main_text.contains(leaked), "{leaked:?} leaked into {main_text}");
+    }
+    if report.latexpand {
+        // Flattened: the chapter and the bibliography are inline.
+        assert!(main_text.contains("Intro text %\n"), "{main_text}");
+        assert!(main_text.contains("\\bibitem{k}"), "{main_text}");
+    }
+}

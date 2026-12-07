@@ -1,0 +1,377 @@
+import Foundation
+
+/// Export Submission Bundle: TeX-aware comment stripping, optional `latexpand`
+/// flattening, bundle entry assembly, and zip creation via `/usr/bin/ditto`.
+public enum SubmissionBundle {
+    public struct Report: Equatable, Sendable {
+        public let files: Int
+        public let latexpand: Bool
+        public let missingFigures: [String]
+
+        public init(files: Int, latexpand: Bool, missingFigures: [String]) {
+            self.files = files
+            self.latexpand = latexpand
+            self.missingFigures = missingFigures
+        }
+    }
+
+    private static let verbatimEnvs: Set<String> = [
+        "verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment",
+    ]
+
+    /// TeX-aware, idempotent comment stripper:
+    /// - Keeps `%!TEX` / `% !TeX` magic comments at the top of the file.
+    /// - Drops whole-line comments (including their line ending).
+    /// - Replaces trailing `% text` with `%` (preserving end-of-line space suppression).
+    /// - Honours odd/even backslashes before `%`.
+    /// - Leaves verbatim/Verbatim/lstlisting/minted/comment environments, `\verb`,
+    ///   and the URL argument of `\url`/`\href` untouched.
+    public static func stripComments(_ source: String) -> String {
+        let bytes = Array(source.utf8)
+        let n = bytes.count
+        var out: [UInt8] = []
+        out.reserveCapacity(n)
+
+        var i = 0
+        var atTop = true
+        var verbatimEnd: [UInt8]? = nil
+
+        func matchEnvCommand(at pos: Int, keyword: [UInt8]) -> (name: String, end: Int)? {
+            var p = pos
+            guard p < n, bytes[p] == 0x5C else { return nil } // '\'
+            p += 1
+            guard p + keyword.count <= n else { return nil }
+            for k in 0..<keyword.count where bytes[p + k] != keyword[k] { return nil }
+            p += keyword.count
+            while p < n, bytes[p] == 0x20 || bytes[p] == 0x09 { p += 1 }
+            guard p < n, bytes[p] == 0x7B else { return nil } // '{'
+            p += 1
+            let nameStart = p
+            while p < n, bytes[p] != 0x7D, bytes[p] != 0x0A, bytes[p] != 0x0D { p += 1 }
+            guard p < n, bytes[p] == 0x7D else { return nil } // '}'
+            let name = String(decoding: bytes[nameStart..<p], as: UTF8.self)
+            return (name, p + 1)
+        }
+
+        func isMagicComment(_ line: ArraySlice<UInt8>) -> Bool {
+            var p = line.startIndex
+            while p < line.endIndex, line[p] == 0x20 || line[p] == 0x09 { p += 1 }
+            guard p < line.endIndex, line[p] == 0x25 else { return false } // '%'
+            p += 1
+            while p < line.endIndex, line[p] == 0x20 || line[p] == 0x09 { p += 1 }
+            let prefix = "!tex"
+            var q = p
+            for ch in prefix.utf8 {
+                guard q < line.endIndex else { return false }
+                let b = line[q]
+                let lower = (0x41...0x5A).contains(b) ? b + 32 : b
+                if lower != ch { return false }
+                q += 1
+            }
+            return true
+        }
+
+        let beginBytes = Array("begin".utf8)
+        let endBytes = Array("end".utf8)
+        let verbBytes = Array("verb".utf8)
+        let urlBytes = Array("url".utf8)
+        let hrefBytes = Array("href".utf8)
+
+        while i < n {
+            // Find current line bounds [lineStart, contentEnd) and line ending [contentEnd, lineEnd).
+            let lineStart = i
+            var contentEnd = i
+            while contentEnd < n, bytes[contentEnd] != 0x0A, bytes[contentEnd] != 0x0D {
+                contentEnd += 1
+            }
+            var lineEnd = contentEnd
+            if lineEnd < n, bytes[lineEnd] == 0x0D { lineEnd += 1 }
+            if lineEnd < n, bytes[lineEnd] == 0x0A { lineEnd += 1 }
+
+            if verbatimEnd == nil, atTop, isMagicComment(bytes[lineStart..<contentEnd]) {
+                out.append(contentsOf: bytes[lineStart..<lineEnd])
+                i = lineEnd
+                continue
+            }
+
+            // Scan line character by character.
+            var p = lineStart
+            var lineOut: [UInt8] = []
+            var onlyWhitespaceBeforeComment = true
+            var dropWholeLine = false
+
+            while p < contentEnd {
+                if let targetEnd = verbatimEnd {
+                    if let (name, nextPos) = matchEnvCommand(at: p, keyword: endBytes),
+                       Array(name.utf8) == targetEnd {
+                        lineOut.append(contentsOf: bytes[p..<nextPos])
+                        p = nextPos
+                        verbatimEnd = nil
+                        onlyWhitespaceBeforeComment = false
+                        continue
+                    }
+                    lineOut.append(bytes[p])
+                    p += 1
+                    onlyWhitespaceBeforeComment = false
+                    continue
+                }
+
+                let b = bytes[p]
+                if b == 0x5C { // '\'
+                    // Check \begin{verbatim...}
+                    if let (name, nextPos) = matchEnvCommand(at: p, keyword: beginBytes),
+                       verbatimEnvs.contains(name) {
+                        lineOut.append(contentsOf: bytes[p..<nextPos])
+                        p = nextPos
+                        verbatimEnd = Array(name.utf8)
+                        onlyWhitespaceBeforeComment = false
+                        atTop = false
+                        continue
+                    }
+                    // Check \verb or \verb*
+                    if p + 1 + verbBytes.count < contentEnd,
+                       bytes[(p + 1)..<(p + 1 + verbBytes.count)].elementsEqual(verbBytes) {
+                        var q = p + 1 + verbBytes.count
+                        if q < contentEnd, bytes[q] == 0x2A { q += 1 } // '*'
+                        if q < contentEnd, !((0x41...0x5A).contains(bytes[q]) || (0x61...0x7A).contains(bytes[q])) {
+                            let delim = bytes[q]
+                            q += 1
+                            while q < contentEnd, bytes[q] != delim { q += 1 }
+                            if q < contentEnd { q += 1 }
+                            lineOut.append(contentsOf: bytes[p..<q])
+                            p = q
+                            onlyWhitespaceBeforeComment = false
+                            atTop = false
+                            continue
+                        }
+                    }
+                    // Check \url{...} or \href{...}
+                    var matchedUrl = false
+                    for cmd in [urlBytes, hrefBytes] {
+                        if p + 1 + cmd.count < contentEnd,
+                           bytes[(p + 1)..<(p + 1 + cmd.count)].elementsEqual(cmd) {
+                            var q = p + 1 + cmd.count
+                            if q < contentEnd, bytes[q] == 0x7B { // '{'
+                                var depth = 0
+                                while q < contentEnd {
+                                    if bytes[q] == 0x5C, q + 1 < contentEnd {
+                                        q += 2
+                                        continue
+                                    }
+                                    if bytes[q] == 0x7B { depth += 1 }
+                                    else if bytes[q] == 0x7D {
+                                        depth -= 1
+                                        if depth == 0 { q += 1; break }
+                                    }
+                                    q += 1
+                                }
+                                lineOut.append(contentsOf: bytes[p..<q])
+                                p = q
+                                onlyWhitespaceBeforeComment = false
+                                atTop = false
+                                matchedUrl = true
+                                break
+                            }
+                        }
+                    }
+                    if matchedUrl { continue }
+                    // Count consecutive backslashes.
+                    var runEnd = p
+                    while runEnd < contentEnd, bytes[runEnd] == 0x5C { runEnd += 1 }
+                    let count = runEnd - p
+                    lineOut.append(contentsOf: bytes[p..<runEnd])
+                    p = runEnd
+                    onlyWhitespaceBeforeComment = false
+                    atTop = false
+                    // Odd backslash count escapes the following '%' (or any char).
+                    if count % 2 == 1, p < contentEnd, bytes[p] == 0x25 {
+                        lineOut.append(bytes[p])
+                        p += 1
+                    }
+                    continue
+                }
+
+                if b == 0x25 { // '%'
+                    if onlyWhitespaceBeforeComment {
+                        dropWholeLine = true
+                    } else {
+                        lineOut.append(0x25) // keep '%' to preserve space suppression
+                    }
+                    break
+                }
+
+                if b != 0x20 && b != 0x09 {
+                    onlyWhitespaceBeforeComment = false
+                    atTop = false
+                }
+                lineOut.append(b)
+                p += 1
+            }
+
+            if !dropWholeLine {
+                out.append(contentsOf: lineOut)
+                out.append(contentsOf: bytes[contentEnd..<lineEnd])
+            }
+            i = lineEnd
+        }
+
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`.
+    public static func bblURL(main: URL, root: URL) -> URL? {
+        let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+        func insideRoot(_ url: URL) -> Bool {
+            guard FileManager.default.isReadableFile(atPath: url.path) else { return false }
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+            return resolved.hasPrefix(rootPrefix)
+        }
+        let stem = mainStd.deletingPathExtension().lastPathComponent
+        let beside = mainStd.deletingLastPathComponent().appendingPathComponent("\(stem).bbl")
+        if insideRoot(beside) {
+            return beside
+        }
+        let mainDir = mainStd.deletingLastPathComponent().path
+        var live = rootStd.appendingPathComponent(".pitex-live", isDirectory: true)
+        if mainDir.hasPrefix(rootPrefix) {
+            let relDir = String(mainDir.dropFirst(rootPrefix.count))
+            if !relDir.isEmpty {
+                live = live.appendingPathComponent(relDir, isDirectory: true)
+            }
+        }
+        live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
+        if insideRoot(live) {
+            return live
+        }
+        return nil
+    }
+
+    /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` if `latexpand`
+    /// is executable on `path`, returning the flattened source or `nil`.
+    public static func flatten(main: URL, bbl: URL?, path: String) -> String? {
+        let fm = FileManager.default
+        let exe = path.split(separator: ":")
+            .map { URL(fileURLWithPath: String($0)).appendingPathComponent("latexpand").path }
+            .first { fm.isExecutableFile(atPath: $0) }
+        guard let exe else { return nil }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: exe)
+        var args = ["--keep-comments"]
+        if let bbl {
+            args.append(contentsOf: ["--expand-bbl", bbl.path])
+        }
+        args.append(contentsOf: ["--", main.lastPathComponent])
+        process.arguments = args
+        process.currentDirectoryURL = main.deletingLastPathComponent()
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = path
+        process.environment = env
+
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Assembles relative archive paths and contents for the bundle.
+    /// Files outside `main`'s directory are skipped. TeX files are comment-stripped;
+    /// when `flattened` is provided, only `main` is emitted as `.tex` (stripped).
+    public static func bundleEntries(
+        main: URL,
+        files: [URL],
+        flattened: String?,
+        bbl: URL?
+    ) -> [(path: String, data: Data)] {
+        let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
+        let baseDir = mainStd.deletingLastPathComponent()
+        let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
+
+        var map: [String: Data] = [:]
+        if let flattened {
+            let rel = mainStd.lastPathComponent
+            map[rel] = Data(stripComments(flattened).utf8)
+        }
+
+        for url in files {
+            let std = url.resolvingSymlinksInPath().standardizedFileURL
+            guard std.path.hasPrefix(basePrefix) else { continue }
+            let rel = String(std.path.dropFirst(basePrefix.count))
+            guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else { continue }
+            let ext = std.pathExtension.lowercased()
+            if flattened != nil && ext == "tex" {
+                continue
+            }
+            guard let raw = try? Data(contentsOf: std) else { continue }
+            if ext == "tex" {
+                let text = String(decoding: raw, as: UTF8.self)
+                map[rel] = Data(stripComments(text).utf8)
+            } else {
+                map[rel] = raw
+            }
+        }
+
+        if let bbl, let data = try? Data(contentsOf: bbl) {
+            let bblName = mainStd.deletingPathExtension().lastPathComponent + ".bbl"
+            map[bblName] = data
+        }
+
+        return map.keys.sorted().map { ($0, map[$0]!) }
+    }
+
+    /// Stages the bundle in a temp directory and creates a zip at `destination`
+    /// using `/usr/bin/ditto -c -k`.
+    public static func export(
+        root: URL,
+        main: URL,
+        files: [URL],
+        missingFigures: [String],
+        destination: URL,
+        path: String
+    ) throws -> Report {
+        let bbl = bblURL(main: main, root: root)
+        let flattened = flatten(main: main, bbl: bbl, path: path)
+        let entries = bundleEntries(main: main, files: files, flattened: flattened, bbl: bbl)
+
+        let fm = FileManager.default
+        let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bundle-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stage) }
+
+        for (rel, data) in entries {
+            let target = stage.appendingPathComponent(rel)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: target)
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        process.arguments = ["-c", "-k", "--norsrc", stage.path, destination.path]
+        let errPipe = Pipe()
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(
+                domain: "PitexSubmissionBundle",
+                code: Int(process.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "ditto exited with \(process.terminationStatus)" : msg]
+            )
+        }
+        return Report(files: entries.count, latexpand: flattened != nil, missingFigures: missingFigures)
+    }
+}
