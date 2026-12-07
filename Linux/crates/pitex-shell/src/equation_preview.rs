@@ -180,6 +180,7 @@ pub struct EquationPreviewHost {
     hooked_window: RefCell<glib::WeakRef<gtk4::Window>>,
     open_text: RefCell<OpenTextProvider>,
     self_weak: RefCell<Weak<EquationPreviewHost>>,
+    buffer_handlers: RefCell<(glib::WeakRef<sourceview5::Buffer>, Vec<glib::SignalHandlerId>)>,
 }
 
 impl EquationPreviewHost {
@@ -277,6 +278,7 @@ impl EquationPreviewHost {
             hooked_window: RefCell::new(glib::WeakRef::new()),
             open_text: RefCell::new(Box::new(|_| None)),
             self_weak: RefCell::new(Weak::new()),
+            buffer_handlers: RefCell::new((glib::WeakRef::new(), Vec::new())),
         });
         *host.self_weak.borrow_mut() = Rc::downgrade(&host);
         let pointer = gtk4::EventControllerMotion::new();
@@ -538,6 +540,16 @@ impl EquationPreviewHost {
 
     pub fn attach(self: &Rc<Self>, view: &sourceview5::View, buffer: &sourceview5::Buffer) {
         self.hide_popover();
+        {
+            let mut prev = self.buffer_handlers.borrow_mut();
+            if let Some(old_buf) = prev.0.upgrade() {
+                for id in prev.1.drain(..) {
+                    old_buf.disconnect(id);
+                }
+            } else {
+                prev.1.clear();
+            }
+        }
         if self.popover.parent().is_some() {
             self.popover.unparent();
         }
@@ -552,7 +564,7 @@ impl EquationPreviewHost {
         self.ensure_renderer();
 
         let weak = Rc::downgrade(self);
-        buffer.connect_changed(move |buffer| {
+        let changed_id = buffer.connect_changed(move |buffer| {
             let Some(host) = weak.upgrade() else { return };
             if !host.is_current_buffer(buffer) {
                 return;
@@ -569,7 +581,7 @@ impl EquationPreviewHost {
             });
         });
         let weak = Rc::downgrade(self);
-        buffer.connect_mark_set(move |buffer, _iter, mark| {
+        let mark_id = buffer.connect_mark_set(move |buffer, _iter, mark| {
             if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
                 return;
             }
@@ -581,6 +593,7 @@ impl EquationPreviewHost {
             let revision = host.revision.get();
             host.run(|engine, now| engine.selection_changed(location, length, revision, now));
         });
+        *self.buffer_handlers.borrow_mut() = (buffer.downgrade(), vec![changed_id, mark_id]);
         let weak = Rc::downgrade(self);
         view.connect_preedit_changed(move |_, text| {
             if let Some(host) = weak.upgrade() {

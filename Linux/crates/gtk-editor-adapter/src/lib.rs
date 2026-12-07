@@ -149,6 +149,7 @@ pub struct GtkEditorAdapter {
     buffer: sourceview5::Buffer,
     session: Rc<dyn SessionClient>,
     shared: Rc<Shared>,
+    buffer_handlers: Vec<gtk4::glib::SignalHandlerId>,
 }
 
 /// The adapter-facing half of `DocumentSessionPort`. GTK cannot block on a
@@ -194,7 +195,12 @@ impl GtkEditorAdapter {
     /// `EditorMacAdapter.make(session:)` — loads the snapshot, configures the
     /// native text view (plain text, undo enabled) and installs the delegates.
     pub fn make(session: Rc<dyn SessionClient>) -> Self {
-        let buffer = sourceview5::Buffer::new(None);
+        Self::make_with_buffer(session, sourceview5::Buffer::new(None))
+    }
+
+    /// Like `make`, reusing a retained `sourceview5::Buffer` so split-pane
+    /// focus switches preserve native undo/redo history when the text matches.
+    pub fn make_with_buffer(session: Rc<dyn SessionClient>, buffer: sourceview5::Buffer) -> Self {
         let view = sourceview5::View::with_buffer(&buffer);
         let snapshot = session.snapshot();
         let shared = Rc::new(Shared {
@@ -217,11 +223,15 @@ impl GtkEditorAdapter {
 
         view.set_monospace(true);
         view.set_wrap_mode(gtk4::WrapMode::Word);
-        // Not undoable — the initial fill must not land on the user's undo
-        // stack (`disableUndoRegistration` around `textView.string` on Mac).
-        buffer.begin_irreversible_action();
-        buffer.set_text(&snapshot.text);
-        buffer.end_irreversible_action();
+        let (start, end) = buffer.bounds();
+        let current_text = buffer.text(&start, &end, true);
+        if current_text.as_str() != snapshot.text.as_str() {
+            // Not undoable — the initial fill must not land on the user's undo
+            // stack (`disableUndoRegistration` around `textView.string` on Mac).
+            buffer.begin_irreversible_action();
+            buffer.set_text(&snapshot.text);
+            buffer.end_irreversible_action();
+        }
 
         // Track IM preedit so `has_marked_text` mirrors `hasMarkedText()`:
         // `preedit-changed` fires with the current preedit string, empty
@@ -240,13 +250,14 @@ impl GtkEditorAdapter {
 
         Self::follow(&shared, &view);
 
-        let adapter = Self {
+        let mut adapter = Self {
             view,
             buffer,
             session,
             shared: shared.clone(),
+            buffer_handlers: Vec::new(),
         };
-        adapter.install_change_hook();
+        adapter.buffer_handlers = adapter.install_change_hook();
         adapter
     }
 
@@ -460,7 +471,7 @@ impl GtkEditorAdapter {
         Self::apply_snapshot(&self.shared, &self.buffer, Some(&self.view), snapshot, None)
     }
 
-    fn install_change_hook(&self) {
+    fn install_change_hook(&self) -> Vec<gtk4::glib::SignalHandlerId> {
         let session = self.session.clone();
         let shared = self.shared.clone();
         // Weak: the buffer owns this handler and the view owns the buffer,
@@ -469,7 +480,7 @@ impl GtkEditorAdapter {
         // Runs before the default handler, so the iters are still valid and
         // the buffer has not changed yet.
         let pending = self.shared.clone();
-        self.buffer.connect_insert_text(move |buffer, at, text| {
+        let insert_id = self.buffer.connect_insert_text(move |buffer, at, text| {
             if has_astral(text) {
                 pending.has_astral.set(true);
             }
@@ -477,11 +488,11 @@ impl GtkEditorAdapter {
             pending.pending_edit.replace(Some((offset, offset, text.to_owned(), buffer.char_count())));
         });
         let pending = self.shared.clone();
-        self.buffer.connect_delete_range(move |buffer, start, end| {
+        let delete_id = self.buffer.connect_delete_range(move |buffer, start, end| {
             let (start, end) = (start.offset().min(end.offset()), start.offset().max(end.offset()));
             pending.pending_edit.replace(Some((start, end, String::new(), buffer.char_count())));
         });
-        self.buffer.connect_changed(move |buffer| {
+        let changed_id = self.buffer.connect_changed(move |buffer| {
             let edit = shared.pending_edit.take();
             if shared.suppress_change.get() {
                 return;
@@ -518,6 +529,7 @@ impl GtkEditorAdapter {
             }
             Self::submit_pending_change(session.as_ref(), shared.clone(), buffer, &view);
         });
+        vec![insert_id, delete_id, changed_id]
     }
 
     /// `submitPendingChangeIfNeeded` — submits what the buffer holds beyond
@@ -926,8 +938,13 @@ impl GtkEditorAdapter {
 }
 
 impl Drop for GtkEditorAdapter {
-    /// The minimap outlives the editor: its handlers go with the editor.
+    /// The minimap and retained split buffers outlive the adapter: disconnect
+    /// all handlers installed by this adapter so no stale callbacks or shared
+    /// state outlive it.
     fn drop(&mut self) {
+        for id in self.buffer_handlers.drain(..) {
+            self.buffer.disconnect(id);
+        }
         for (_, handlers) in self.shared.views.borrow().iter() {
             for (object, id) in handlers.borrow_mut().drain(..) {
                 if let Some(object) = object.upgrade() {

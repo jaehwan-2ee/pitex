@@ -131,11 +131,6 @@ struct EditorContainerView: NSViewRepresentable {
         let chips = FoldChipOverlayView(textView: textView, scrollView: scrollView, engine: foldEngine)
         scrollView.addSubview(chips)
         context.coordinator.chips = chips
-        foldEngine.onChange = { [weak gutter, weak chips, weak minimap] in
-            gutter?.needsDisplay = true
-            chips?.needsDisplay = true
-            minimap?.invalidateContent()
-        }
 
         // Bracket matching paints the translucent wash on caret movement.
         let bracketMatcher = BracketMatcher()
@@ -151,6 +146,14 @@ struct EditorContainerView: NSViewRepresentable {
         let multiCursor = MultiCursorController(textView: textView, scrollView: scrollView)
         scrollView.addSubview(multiCursor.overlay)
         context.coordinator.multiCursor = multiCursor
+        foldEngine.onChange = { [weak gutter, weak chips, weak minimap, weak foldEngine, weak multiCursor] in
+            gutter?.needsDisplay = true
+            chips?.needsDisplay = true
+            minimap?.invalidateContent()
+            if let foldEngine {
+                multiCursor?.clearIfHidden(in: foldEngine)
+            }
+        }
         // Showing/hiding the find bar (and its Replace-height growth)
         // retiles without moving the clip view's frame — re-anchor every
         // overlay so none of them covers the bar.
@@ -1931,6 +1934,13 @@ final class MultiCursorController {
         if carets != nil {
             carets = nil
             overlay.needsDisplay = true
+        }
+    }
+
+    func clearIfHidden(in foldEngine: FoldEngine) {
+        guard let carets, carets.isMulti else { return }
+        if carets.ranges.contains(where: { foldEngine.hidesRange($0) }) {
+            clear()
         }
     }
 

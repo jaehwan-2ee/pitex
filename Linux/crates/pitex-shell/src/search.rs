@@ -18,6 +18,15 @@ pub(crate) struct EditorSearch {
     context: sourceview5::SearchContext,
     view: sourceview5::View,
     current_tag: gtk4::TextTag,
+    mark_handler: Option<gtk4::glib::SignalHandlerId>,
+}
+
+impl Drop for EditorSearch {
+    fn drop(&mut self) {
+        if let Some(id) = self.mark_handler.take() {
+            self.context.buffer().disconnect(id);
+        }
+    }
 }
 
 fn update_count(context: &sourceview5::SearchContext, label: &gtk4::Label, tag: &gtk4::TextTag) {
@@ -87,7 +96,7 @@ impl EditorSearch {
         let tag_for_mark = current_tag.clone();
         // Only the caret and selection move the count; GtkTextView moves its
         // own marks while it lays out and scrolls a large file.
-        buffer.connect_mark_set(move |buffer, _, mark| {
+        let mark_handler = buffer.connect_mark_set(move |buffer, _, mark| {
             if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
                 return;
             }
@@ -96,7 +105,7 @@ impl EditorSearch {
             }
         });
         update_count(&context, label, &current_tag);
-        Self { context, view: view.clone(), current_tag }
+        Self { context, view: view.clone(), current_tag, mark_handler: Some(mark_handler) }
     }
 
     /// Selected-occurrence wash. Called when the theme changes; equal colors

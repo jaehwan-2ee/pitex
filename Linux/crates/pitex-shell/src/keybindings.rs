@@ -157,7 +157,9 @@ pub fn canonical(accel: &str) -> Option<String> {
     let (key, mods) = gtk4::accelerator_parse(accel)?;
     let chord = mods.intersects(M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::META_MASK);
     let function_key = (Key::F1.into_glib()..=Key::F35.into_glib()).contains(&key.into_glib());
-    (gtk4::accelerator_valid(key, mods) && (chord || function_key))
+    // GTK's accelerator_valid rejects Tab/ISO_Left_Tab; allow intentional modified Tab chords.
+    let modified_tab = chord && matches!(key, Key::Tab | Key::ISO_Left_Tab | Key::KP_Tab);
+    ((gtk4::accelerator_valid(key, mods) && (chord || function_key)) || modified_tab)
         .then(|| gtk4::accelerator_name(key, mods).to_string())
 }
 
@@ -312,5 +314,36 @@ mod tests {
         for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor"] {
             assert!(ids.contains(required), "missing keybinding row for {required}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn real_canonical_and_apply_keep_every_default_including_ctrl_tab() {
+        use gtk4::prelude::{ApplicationExt, GtkApplicationExt};
+        gtk4::init().unwrap();
+        let keys = Keymap::new(BTreeMap::new(), super::canonical);
+        for (id, _, defaults) in COMMANDS {
+            assert_eq!(
+                keys.accels(id).len(),
+                defaults.len(),
+                "default accelerator dropped for {id}: defaults={defaults:?}, kept={:?}",
+                keys.accels(id)
+            );
+        }
+        assert!(keys.accels("nexttab").iter().any(|a| a == "<Control>Tab"));
+        assert!(keys.accels("previoustab").iter().any(|a| a == "<Shift><Control>Tab"));
+        assert!(keys.accels("previoustab").iter().any(|a| a == "<Shift><Control>ISO_Left_Tab"));
+        assert_eq!(super::canonical("Tab"), None);
+        assert_eq!(super::canonical("<Shift>Tab"), None);
+
+        let app = gtk4::Application::builder().application_id("app.pitex.KeymapTest").build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        apply(&app, &keys);
+        let next: Vec<String> = app.accels_for_action("win.nexttab").into_iter().map(Into::into).collect();
+        let prev: Vec<String> = app.accels_for_action("win.previoustab").into_iter().map(Into::into).collect();
+        assert!(next.iter().any(|a| a == "<Control>Tab"), "nexttab accels: {next:?}");
+        assert!(next.iter().any(|a| a == "<Control>Page_Down"), "nexttab accels: {next:?}");
+        assert!(prev.iter().any(|a| a == "<Shift><Control>Tab"), "previoustab accels: {prev:?}");
+        assert!(prev.iter().any(|a| a == "<Control>Page_Up"), "previoustab accels: {prev:?}");
     }
 }

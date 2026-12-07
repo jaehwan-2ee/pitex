@@ -38,6 +38,7 @@ pub struct ReferenceHover {
     generation: Cell<u64>,
     /// The popover this preview yields to.
     rival: RefCell<glib::WeakRef<gtk4::Popover>>,
+    buffer_handler: RefCell<(glib::WeakRef<sourceview5::Buffer>, Option<glib::SignalHandlerId>)>,
 }
 
 impl ReferenceHover {
@@ -84,6 +85,7 @@ impl ReferenceHover {
             timer: RefCell::default(),
             generation: Cell::new(0),
             rival: RefCell::default(),
+            buffer_handler: RefCell::new((glib::WeakRef::new(), None)),
         })
     }
 
@@ -147,7 +149,14 @@ impl ReferenceHover {
         view.add_controller(focus);
         crate::app_ui::on_view_scroll(view, self.hider());
         let hide = self.hider();
-        buffer.connect_changed(move |_| hide());
+        {
+            let mut prev = self.buffer_handler.borrow_mut();
+            if let (Some(old_buf), Some(id)) = (prev.0.upgrade(), prev.1.take()) {
+                old_buf.disconnect(id);
+            }
+        }
+        let id = buffer.connect_changed(move |_| hide());
+        *self.buffer_handler.borrow_mut() = (buffer.downgrade(), Some(id));
     }
 
     fn hider(self: &Rc<Self>) -> impl Fn() + 'static {

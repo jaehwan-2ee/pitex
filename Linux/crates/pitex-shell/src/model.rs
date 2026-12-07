@@ -2547,6 +2547,10 @@ impl WorkspaceModel {
         self.phase = WorkspacePhase::Failed(error);
     }
 
+    pub fn is_activating(&self) -> bool {
+        self.activating.is_some()
+    }
+
     pub fn activate_document(&mut self, url: PathBuf, sink: Sender<WorkspaceMessage>) {
         self.activation_generation += 1;
         self.activating = None;

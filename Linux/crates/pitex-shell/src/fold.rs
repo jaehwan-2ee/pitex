@@ -48,6 +48,16 @@ pub struct FoldEngine {
     chip_area: gtk4::DrawingArea,
     renderer: sourceview5::GutterRendererText,
     self_weak: RefCell<Weak<FoldEngine>>,
+    on_change_hook: RefCell<Option<Box<dyn Fn()>>>,
+    buffer_handlers: RefCell<Vec<glib::SignalHandlerId>>,
+}
+
+impl Drop for FoldEngine {
+    fn drop(&mut self) {
+        for id in self.buffer_handlers.borrow_mut().drain(..) {
+            self.buffer.disconnect(id);
+        }
+    }
 }
 
 impl FoldEngine {
@@ -78,7 +88,7 @@ impl FoldEngine {
         // Folding, or a paste of hidden text, puts the tag on the buffer.
         let tagged = Rc::new(Cell::new(existed));
         let fold_tag = table.lookup(FOLD_TAG).unwrap();
-        buffer.connect_apply_tag({
+        let apply_tag_id = buffer.connect_apply_tag({
             let tagged = tagged.clone();
             move |_, tag, _, _| {
                 if *tag == fold_tag {
@@ -113,6 +123,8 @@ impl FoldEngine {
             chip_area,
             renderer,
             self_weak: RefCell::new(Weak::new()),
+            on_change_hook: RefCell::new(None),
+            buffer_handlers: RefCell::new(vec![apply_tag_id]),
         });
         *engine.self_weak.borrow_mut() = Rc::downgrade(&engine);
 
@@ -158,11 +170,12 @@ impl FoldEngine {
     fn install_hooks(self: &Rc<Self>) {
         // Re-scan on edits — the NSText.didChange observer equivalent.
         let weak = Rc::downgrade(self);
-        self.buffer.connect_changed(move |_| {
+        let changed_id = self.buffer.connect_changed(move |_| {
             if let Some(engine) = weak.upgrade() {
                 engine.schedule_recompute();
             }
         });
+        self.buffer_handlers.borrow_mut().push(changed_id);
 
         // Gutter text per line: ▾ on foldable headers, ▸ when folded.
         let weak = Rc::downgrade(self);
@@ -345,10 +358,17 @@ impl FoldEngine {
         *self.header_lines.borrow_mut() = header_lines;
     }
 
+    pub fn set_on_change(&self, hook: impl Fn() + 'static) {
+        *self.on_change_hook.borrow_mut() = Some(Box::new(hook));
+    }
+
     fn on_change(&self) {
         self.view.queue_draw();
         self.chip_area.queue_draw();
         self.renderer.queue_draw();
+        if let Some(hook) = self.on_change_hook.borrow().as_ref() {
+            hook();
+        }
     }
 
     /// The whole document, folded (invisible) ranges included — excluding

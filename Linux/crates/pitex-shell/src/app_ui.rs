@@ -359,6 +359,12 @@ enum PdfPointerDrag {
     Pan,
 }
 
+struct PendingSplitFocus {
+    target: PathBuf,
+    outgoing: PathBuf,
+    char_offset: Option<usize>,
+}
+
 /// Shared application state. Model callbacks queue effects for the GTK main loop.
 pub struct AppState {
     pub model: WorkspaceModel,
@@ -391,6 +397,16 @@ pub struct AppState {
     /// Passive side-by-side split pane state (focused pane always shows
     /// `model.active_document_url`).
     pub editor_split: Option<editor_feature::editor_split::EditorSplit>,
+    /// Standardized path currently attached to `self.editor`.
+    editor_path: Option<PathBuf>,
+    /// Retained `sourceview5::Buffer`s for mounted split panes so switching
+    /// focus between split panes preserves native undo/redo history.
+    split_buffers: HashMap<PathBuf, sourceview5::Buffer>,
+    /// In-flight passive-pane click awaiting async document activation.
+    pending_split_focus: Option<PendingSplitFocus>,
+    /// Selection-tracking `mark-set` handler on the current buffer; disconnected
+    /// before re-attaching a retained split buffer.
+    selection_mark_handler: RefCell<(glib::WeakRef<sourceview5::Buffer>, Option<glib::SignalHandlerId>)>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -650,6 +666,10 @@ impl AppState {
             git_gutter: None,
             git_gutter_generation: Cell::new(0),
             editor_split: None,
+            editor_path: None,
+            split_buffers: HashMap::new(),
+            pending_split_focus: None,
+            selection_mark_handler: RefCell::new((glib::WeakRef::new(), None)),
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -1350,8 +1370,12 @@ impl AppState {
         let other = crate::model::standardize(split.other.clone());
         for (old, new) in moves {
             let old_s = crate::model::standardize(old.clone());
+            let new_s = crate::model::standardize(new.clone());
+            if let Some(buf) = self.split_buffers.remove(&old_s) {
+                self.split_buffers.insert(new_s.clone(), buf);
+            }
             if other == old_s {
-                split.other = crate::model::standardize(new.clone());
+                split.other = new_s;
                 self.sync_split_pane();
                 return;
             }
@@ -1372,7 +1396,17 @@ impl AppState {
             other == s || other.starts_with(&s)
         }) {
             self.editor_split = None;
+            self.split_buffers.clear();
+            self.cancel_pending_split_focus();
             self.sync_split_pane();
+        }
+    }
+
+    fn cancel_pending_split_focus(&mut self) {
+        if self.pending_split_focus.take().is_some() {
+            if let Some(editor) = &self.editor {
+                editor.view().set_editable(true);
+            }
         }
     }
 
@@ -1397,26 +1431,59 @@ impl AppState {
             self.editor_split.as_ref(),
             self.model.active_document_url.as_deref(),
         );
+        if self.editor_split.is_none() {
+            self.split_buffers.clear();
+            self.cancel_pending_split_focus();
+        }
         self.sync_split_pane();
     }
 
     pub fn focus_passive_pane(&mut self) {
+        self.focus_passive_pane_at(None);
+    }
+
+    pub fn focus_passive_pane_at(&mut self, char_offset: Option<usize>) {
         let (Some(split), Some(active)) = (self.editor_split.clone(), self.model.active_document_url.clone()) else {
             return;
         };
         let target = split.other.clone();
-        self.editor_split = Some(split.swapped(&active));
-        if target != active {
-            if let Some(tx) = self.tx.clone() {
-                self.model.activate_document(target, tx);
+        let std_active = crate::model::standardize(active.clone());
+        let std_target = crate::model::standardize(target.clone());
+        if std_target == std_active {
+            self.pending_split_focus = None;
+            self.editor_split = Some(split.swapped(&active));
+            self.sync_split_pane();
+            if let Some(editor) = &self.editor {
+                if let Some(offset) = char_offset {
+                    let buf = editor.buffer();
+                    let clamped = (offset as i32).clamp(0, buf.char_count());
+                    let iter = buf.iter_at_offset(clamped);
+                    buf.place_cursor(&iter);
+                    editor.view().scroll_mark_onscreen(&buf.get_insert());
+                }
+                editor.view().grab_focus();
             }
-            self.drain_side_effects();
-            self.refresh_after_document_change();
+            return;
         }
-        self.sync_split_pane();
+        // Suspend editing on the outgoing document while the clicked document
+        // activates asynchronously, so typing before attachment cannot mutate it.
         if let Some(editor) = &self.editor {
-            editor.view().grab_focus();
+            self.split_buffers.insert(std_active.clone(), editor.buffer().clone());
+            editor.view().set_editable(false);
         }
+        self.pending_split_focus = Some(PendingSplitFocus {
+            target: std_target,
+            outgoing: active,
+            char_offset,
+        });
+        if let Some(tx) = self.tx.clone() {
+            self.model.activate_document(target, tx);
+        }
+        if !self.model.is_activating() {
+            self.cancel_pending_split_focus();
+        }
+        self.drain_side_effects();
+        self.refresh_after_document_change();
     }
 
     /// Synchronizes the passive split pane's visibility, side placement, header
@@ -1490,8 +1557,8 @@ impl AppState {
 
     fn detach_vim_mode(&self) {
         if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
-            im.set_client_widget(None::<&gtk4::Widget>);
             ctrl.set_im_context(None::<&gtk4::IMContext>);
+            im.set_client_widget(None::<&gtk4::Widget>);
             if let Some(editor) = &self.editor {
                 editor.view().remove_controller(&ctrl);
                 editor.view().set_overwrite(false);
@@ -1567,8 +1634,9 @@ impl AppState {
         });
         let ctrl = gtk4::EventControllerKey::new();
         ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        ctrl.set_im_context(Some(&im));
         view.add_controller(ctrl.clone());
+        ctrl.set_im_context(Some(&im));
+        im.set_client_widget(Some(view));
         *self.vim_status.borrow_mut() = "NORMAL".to_owned();
         *self.vim_im.borrow_mut() = Some((im, ctrl));
     }
@@ -1647,30 +1715,30 @@ impl AppState {
             let painter = Rc::new(crate::highlight::Highlighter { index: None, spell: None });
             editor.apply_highlight(revision, painter, None);
             self.apply_tag_colors();
-            return;
-        }
-        // `% !TEX spellcheck = en_GB` in the document's header picks its dictionary.
-        let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !snapshot.text.is_empty())
-            .then(|| {
-                crate::spell::document_language(
-                    build_core::TeXMagicComments::parse_header(&snapshot.text).spellcheck,
-                    self.store.spell_check_language(),
-                )
-            });
-        let mut highlight = self.highlight.borrow_mut();
-        let update = crate::highlight::Highlight::update(&mut highlight, &snapshot.text, dialect, spell_language);
-        highlight.as_mut().unwrap().set_revision(revision);
-        let current = highlight.as_ref().unwrap();
-        if let Some(fold) = &self.fold {
-            match &update {
-                Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
-                _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
+        } else {
+            // `% !TEX spellcheck = en_GB` in the document's header picks its dictionary.
+            let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !snapshot.text.is_empty())
+                .then(|| {
+                    crate::spell::document_language(
+                        build_core::TeXMagicComments::parse_header(&snapshot.text).spellcheck,
+                        self.store.spell_check_language(),
+                    )
+                });
+            let mut highlight = self.highlight.borrow_mut();
+            let update = crate::highlight::Highlight::update(&mut highlight, &snapshot.text, dialect, spell_language);
+            highlight.as_mut().unwrap().set_revision(revision);
+            let current = highlight.as_ref().unwrap();
+            if let Some(fold) = &self.fold {
+                match &update {
+                    Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
+                    _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
+                }
             }
+            editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
+            drop(highlight);
+            self.apply_tag_colors();
+            self.update_env_match();
         }
-        editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
-        drop(highlight);
-        self.apply_tag_colors();
-        self.update_env_match();
         self.refresh_merge_conflict_banner(snapshot.text.as_str());
         self.sync_split_pane();
     }
@@ -1845,7 +1913,35 @@ impl AppState {
                 });
             });
         });
-        let adapter = Rc::new(GtkEditorAdapter::make(client));
+        let active_std = self
+            .model
+            .active_document_url
+            .as_ref()
+            .map(|p| crate::model::standardize(p.clone()));
+        if self.editor_split.is_some() {
+            if let (Some(prev_path), Some(prev_editor)) = (self.editor_path.as_ref(), self.editor.as_ref()) {
+                if active_std.as_ref() != Some(prev_path) {
+                    self.split_buffers
+                        .insert(prev_path.clone(), prev_editor.buffer().clone());
+                }
+            }
+            let keep_other = self
+                .editor_split
+                .as_ref()
+                .map(|s| crate::model::standardize(s.other.clone()));
+            self.split_buffers
+                .retain(|path, _| active_std.as_ref() == Some(path) || keep_other.as_ref() == Some(path));
+        } else {
+            self.split_buffers.clear();
+        }
+        let retained_buffer = active_std
+            .as_ref()
+            .and_then(|path| self.split_buffers.remove(path));
+        let adapter = Rc::new(match retained_buffer {
+            Some(buffer) => GtkEditorAdapter::make_with_buffer(client, buffer),
+            None => GtkEditorAdapter::make(client),
+        });
+        self.editor_path = active_std;
         adapter.view().add_css_class("pitex-editor");
         a11y(adapter.view(), "pitex.editor.text", "editor.title");
         compat::unhide_pointer_on_typing(adapter.view());
@@ -1922,11 +2018,21 @@ impl AppState {
         }));
         self.detach_vim_mode();
         self.editor = Some(adapter.clone());
-        self.fold = Some(fold);
-        self.multi_cursor = Some(crate::multi_cursor::MultiCursorController::new(
+        let multi_cursor = crate::multi_cursor::MultiCursorController::new(
             adapter.view().clone(),
             adapter.buffer().clone(),
-        ));
+        );
+        {
+            let mc_weak = Rc::downgrade(&multi_cursor);
+            let fold_weak = Rc::downgrade(&fold);
+            fold.set_on_change(move || {
+                if let (Some(mc), Some(fold)) = (mc_weak.upgrade(), fold_weak.upgrade()) {
+                    mc.clear_if_hidden(|line| fold.is_line_hidden(line));
+                }
+            });
+        }
+        self.fold = Some(fold);
+        self.multi_cursor = Some(multi_cursor);
         self.highlight.replace(None);
         self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
@@ -1955,6 +2061,20 @@ impl AppState {
         self.sync_equation_preview();
         // Only for that document: a pick that failed to open must not pull
         // the keyboard to whatever attaches next.
+        if let Some(pending) = self.pending_split_focus.take() {
+            if self.model.is_active_document(&pending.target) {
+                if let Some(editor) = &self.editor {
+                    if let Some(offset) = pending.char_offset {
+                        let buf = editor.buffer();
+                        let clamped = (offset as i32).clamp(0, buf.char_count());
+                        let iter = buf.iter_at_offset(clamped);
+                        buf.place_cursor(&iter);
+                        editor.view().scroll_mark_onscreen(&buf.get_insert());
+                    }
+                    editor.view().grab_focus();
+                }
+            }
+        }
         if self.focus_next_editor.take().is_some_and(|url| self.model.is_active_document(&url)) {
             if let Some(editor) = &self.editor {
                 editor.view().grab_focus();
@@ -2146,7 +2266,13 @@ impl AppState {
 
         // Track selection → editor_selection + agent attachment chip.
         let buffer = editor.buffer().clone();
-        buffer.connect_mark_set(|buffer, _iter, mark| {
+        {
+            let mut prev = self.selection_mark_handler.borrow_mut();
+            if let (Some(old_buf), Some(id)) = (prev.0.upgrade(), prev.1.take()) {
+                old_buf.disconnect(id);
+            }
+        }
+        let mark_id = buffer.connect_mark_set(|buffer, _iter, mark| {
             if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
                 return;
             }
@@ -2171,6 +2297,7 @@ impl AppState {
                 });
             });
         });
+        *self.selection_mark_handler.borrow_mut() = (buffer.downgrade(), Some(mark_id));
 
         // Editor→preview scroll sync rides the view's scroll adjustments —
         // hooked through `on_view_scroll` so each document switch no longer
@@ -2556,6 +2683,9 @@ impl AppState {
         self.workspace_tree_cache.borrow_mut().clear();
         self.shutdown_agent();
         self.editor_split = None;
+        self.editor_path = None;
+        self.split_buffers.clear();
+        self.pending_split_focus = None;
         self.sync_split_pane();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
@@ -2823,6 +2953,9 @@ impl AppState {
         }
         if let Some(tx) = self.tx.clone() {
             self.model.activate_document(url, tx);
+        }
+        if !self.model.is_activating() {
+            self.cancel_pending_split_focus();
         }
         // `activateDocument` dismisses the diff overlay synchronously.
         self.refresh_git_diff();
@@ -4293,6 +4426,9 @@ impl AppState {
         self.fold = None;
         self.multi_cursor = None;
         self.editor_split = None;
+        self.editor_path = None;
+        self.split_buffers.clear();
+        self.pending_split_focus = None;
         self.sync_split_pane();
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
@@ -7784,6 +7920,16 @@ impl AppState {
                 match self.model.finish_activate(generation, root, result) {
                     None => {}
                     Some(Ok(session)) => {
+                        if let Some(pending) = &self.pending_split_focus {
+                            if self.model.is_active_document(&pending.target)
+                                && self.editor_split.as_ref().is_some_and(|s| {
+                                    crate::model::standardize(s.other.clone()) == pending.target
+                                })
+                            {
+                                let outgoing = pending.outgoing.clone();
+                                self.editor_split = self.editor_split.take().map(|s| s.swapped(&outgoing));
+                            }
+                        }
                         self.attach_session(session);
                         self.refresh_after_document_change();
                         self.arm_embedded_timer();
@@ -7796,6 +7942,7 @@ impl AppState {
                     // `activateDocument`'s catch publishes `.failed` — the
                     // workspace never went through a loading phase first.
                     Some(Err(e)) => {
+                        self.cancel_pending_split_focus();
                         if self.model.project_url.is_some() {
                             self.toast(&e);
                         } else {
@@ -13276,8 +13423,24 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     split_click.set_button(1);
     {
         let state = state.clone();
-        split_click.connect_pressed(move |_, _, _, _| {
-            with_state_mut(&state, |s| s.focus_passive_pane());
+        let split_view_for_click = split_view.clone();
+        split_click.connect_pressed(move |_, _, x, y| {
+            let (bx, by) = split_view_for_click.window_to_buffer_coords(
+                gtk4::TextWindowType::Widget,
+                x as i32,
+                y as i32,
+            );
+            let char_offset = split_view_for_click
+                .iter_at_location(bx, by)
+                .or_else(|| {
+                    let (mut iter, _) = split_view_for_click.line_at_y(by);
+                    if !iter.ends_line() {
+                        iter.forward_to_line_end();
+                    }
+                    Some(iter)
+                })
+                .map(|iter| iter.offset().max(0) as usize);
+            with_state_mut(&state, move |s| s.focus_passive_pane_at(char_offset));
         });
     }
     split_view.add_controller(split_click);
@@ -16859,7 +17022,7 @@ mod vim_mode_tests {
         app.register(None::<&gio::Cancellable>).unwrap();
         build_window(&app, "vim-mode-test");
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
-        state.borrow_mut().open_selected(main);
+        state.borrow_mut().open_selected(main.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let context = glib::MainContext::default();
         while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
@@ -16872,19 +17035,44 @@ mod vim_mode_tests {
 
         // Off by default
         assert!(state.borrow().vim_im.borrow().is_none());
-        // Enable Vim mode
+        // Enable Vim mode (disable auto-save and live compile so only :w can save).
         {
             let mut st = state.borrow_mut();
+            st.store.set_auto_save(false);
+            st.store.set_live_compile_enabled(false);
             st.store.set_vim_mode(true);
             st.apply_editor_preferences();
         }
         assert!(state.borrow().vim_im.borrow().is_some());
         assert_eq!(state.borrow().vim_status.borrow().as_str(), "NORMAL");
-        // Execute :w via VimIMContext
+        // Dirty the buffer, then trigger Vim :w via execute-command (note:
+        // GtkSourceVimIMContext::execute_command explicitly suppresses the
+        // execute-command signal; typing `:w<CR>` emits execute-command).
+        let edited = "hello vim\n";
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.set_text(edited);
+        }
+        while context.pending() {
+            context.iteration(false);
+        }
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "hello world\n");
         {
             let im = state.borrow().vim_im.borrow().as_ref().unwrap().0.clone();
-            im.execute_command(":w");
+            assert!(im.emit_by_name::<bool>("execute-command", &[&":w"]));
         }
+        let save_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&main).unwrap() != edited {
+            assert!(
+                std::time::Instant::now() < save_deadline,
+                "timed out waiting for :w to save edited buffer to disk"
+            );
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), edited);
         // Disable Vim mode
         {
             let mut st = state.borrow_mut();
@@ -16934,9 +17122,28 @@ mod split_editor_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Open split with main.tex in both panes, then open chapter.tex in focused pane.
+        // Open split with main.tex in both panes: edit main.tex so it has an undo entry,
+        // and verify same-document passive click places caret at the clicked offset.
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.begin_user_action();
+            let mut end = buf.end_iter();
+            buf.insert(&mut end, "first paragraph\n");
+            buf.end_user_action();
+            assert!(buf.can_undo(), "edit in main.tex should be undoable");
+        }
+        while context.pending() {
+            context.iteration(false);
+        }
         state.borrow_mut().toggle_split_editor();
         assert!(state.borrow().editor_split.is_some());
+        let same_doc_offset = 18usize;
+        state.borrow_mut().focus_passive_pane_at(Some(same_doc_offset));
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            let caret = buf.iter_at_mark(&buf.get_insert()).offset() as usize;
+            assert_eq!(caret, same_doc_offset, "same-document split click must place caret at clicked offset");
+        }
         state.borrow_mut().activate_document(b.clone());
         while state.borrow().model.active_document_url.as_deref() != Some(crate::model::standardize(b.clone()).as_path()) {
             assert!(std::time::Instant::now() < deadline, "timed out activating chapter.tex");
@@ -16949,8 +17156,14 @@ mod split_editor_tests {
             state.borrow().editor_split.as_ref().map(|s| s.other.clone()),
             Some(crate::model::standardize(a.clone()))
         );
-        // Focus passive pane -> swaps main.tex back to active and chapter.tex to passive.
-        state.borrow_mut().focus_passive_pane();
+        // Focus passive pane at offset 20 -> suspends outgoing editor immediately,
+        // then swaps main.tex back to active with its clicked caret and native undo intact.
+        let cross_doc_offset = 20usize;
+        state.borrow_mut().focus_passive_pane_at(Some(cross_doc_offset));
+        assert!(
+            !state.borrow().editor.as_ref().unwrap().view().is_editable(),
+            "outgoing editor must be non-editable while passive pane activation is in flight"
+        );
         while state.borrow().model.active_document_url.as_deref() != Some(crate::model::standardize(a.clone()).as_path()) {
             assert!(std::time::Instant::now() < deadline, "timed out swapping back to main.tex");
             while context.pending() {
@@ -16962,9 +17175,136 @@ mod split_editor_tests {
             state.borrow().editor_split.as_ref().map(|s| s.other.clone()),
             Some(crate::model::standardize(b.clone()))
         );
+        {
+            let editor = state.borrow().editor.clone().unwrap();
+            assert!(editor.view().is_editable(), "attached target editor must be editable");
+            let caret = editor.buffer().iter_at_mark(&editor.buffer().get_insert()).offset() as usize;
+            assert_eq!(caret, cross_doc_offset, "cross-document split click must restore clicked caret offset");
+            assert!(editor.buffer().can_undo(), "switching back to main.tex must preserve its native undo stack");
+            editor.buffer().undo();
+            let (s, e) = editor.buffer().bounds();
+            assert_eq!(editor.buffer().text(&s, &e, true).as_str(), "\\section{Main}\n");
+        }
         // Toggle off closes passive pane.
         state.borrow_mut().toggle_split_editor();
         assert!(state.borrow().editor_split.is_none());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod markdown_split_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn markdown_rehighlight_updates_conflict_banner_and_split_pane() {
+        let root = std::env::temp_dir().join(format!("pitex-md-split-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let md = root.join("notes.md");
+        let conflicted = "# Notes\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n";
+        std::fs::write(&md, conflicted).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.MarkdownSplitTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "md-split-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(md);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let banner_visible = || {
+            UI.with(|ui| ui.merge_conflict_banner.borrow().as_ref().unwrap().is_visible())
+        };
+        assert!(banner_visible(), "conflict banner should be visible for conflicted Markdown");
+
+        state.borrow_mut().toggle_split_editor();
+        let updated = "# Notes\nresolved\n";
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.set_text(updated);
+        }
+        state.borrow_mut().rehighlight();
+        let passive_text = UI.with(|ui| {
+            let view = ui.split_view.borrow().clone().unwrap();
+            let buf = view.buffer();
+            buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string()
+        });
+        assert_eq!(passive_text, updated, "passive split pane must sync after Markdown edit");
+        assert!(!banner_visible(), "conflict banner should hide once Markdown conflict is resolved");
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod fold_multi_cursor_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn fold_all_collapses_multi_cursor_carets_in_hidden_body() {
+        let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("main.tex");
+        let source = "\\section{A}\nalpha\nbeta\nalpha\n";
+        std::fs::write(&main, source).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.FoldMultiCursorTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "fold-mc-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        let start = buf.iter_at_line(1).unwrap();
+        let end = buf.iter_at_offset(start.offset() + 5);
+        buf.select_range(&start, &end);
+
+        let mc = state.borrow().multi_cursor.clone().unwrap();
+        mc.add_next_occurrence();
+        assert!(mc.is_multi(), "expected two carets on alpha occurrences");
+
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.set_all_folded(true);
+        assert!(!mc.is_multi(), "Fold All must collapse multi-cursor carets hidden by the fold");
+        assert!(
+            !mc.handle_key(gdk::Key::X, gdk::ModifierType::empty()),
+            "multi-cursor must not intercept typing after Fold All collapsed it"
+        );
+        let (b_start, b_end) = buf.bounds();
+        assert_eq!(buf.text(&b_start, &b_end, true).as_str(), source);
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {

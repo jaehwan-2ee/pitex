@@ -21,6 +21,15 @@ pub struct MultiCursorController {
     applying_edit: Cell<bool>,
     sel_rgba: RefCell<gdk::RGBA>,
     caret_rgba: RefCell<gdk::RGBA>,
+    changed_handler: RefCell<Option<gtk4::glib::SignalHandlerId>>,
+}
+
+impl Drop for MultiCursorController {
+    fn drop(&mut self) {
+        if let Some(id) = self.changed_handler.borrow_mut().take() {
+            self.buffer.disconnect(id);
+        }
+    }
 }
 
 impl MultiCursorController {
@@ -41,6 +50,7 @@ impl MultiCursorController {
             applying_edit: Cell::new(false),
             sel_rgba: RefCell::new(gdk::RGBA::new(0.24, 0.52, 0.96, 0.28)),
             caret_rgba: RefCell::new(gdk::RGBA::new(0.15, 0.15, 0.15, 0.9)),
+            changed_handler: RefCell::new(None),
         });
 
         let weak = Rc::downgrade(&controller);
@@ -52,12 +62,13 @@ impl MultiCursorController {
         // External buffer edits (Undo, Paste, Find/Replace, AI edits) invalidate
         // secondary offsets; drop back to a single caret when we aren't the writer.
         let weak_changed = Rc::downgrade(&controller);
-        buffer.connect_changed(move |_| {
+        let changed_id = buffer.connect_changed(move |_| {
             let Some(ctrl) = weak_changed.upgrade() else { return };
             if !ctrl.applying_edit.get() {
                 ctrl.clear();
             }
         });
+        *controller.changed_handler.borrow_mut() = Some(changed_id);
 
         controller
     }
@@ -83,6 +94,23 @@ impl MultiCursorController {
         if self.carets.borrow_mut().take().is_some() {
             self.clear_tags();
             self.overlay.queue_draw();
+        }
+    }
+
+    /// Drops multi-cursor state when any active caret or selection touches a
+    /// folded (hidden) line so subsequent edits never land in collapsed text.
+    pub fn clear_if_hidden(&self, is_line_hidden: impl Fn(usize) -> bool) {
+        let any_hidden = self.carets.borrow().as_ref().is_some_and(|set| {
+            set.is_multi()
+                && set.ranges().iter().any(|range| {
+                    let first = self.buffer.iter_at_offset(range.start as i32).line().max(0) as usize;
+                    let last_offset = if range.end > range.start { range.end - 1 } else { range.start };
+                    let last = self.buffer.iter_at_offset(last_offset as i32).line().max(0) as usize;
+                    (first..=last).any(&is_line_hidden)
+                })
+        });
+        if any_hidden {
+            self.clear();
         }
     }
 
