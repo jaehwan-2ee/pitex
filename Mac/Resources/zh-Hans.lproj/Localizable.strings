@@ -673,9 +673,12 @@
 "git.stash_push" = "\U50A8\U85CF\U66F4\U6539";
 "git.stash_pop" = "\U5F39\U51FA\U50A8\U85CF";
 "git.stash_drop" = "\U4E22\U5F03\U50A8\U85CF";
+"git.stash_drop_confirm" = "\U4E22\U5F03\U50A8\U85CF\U201C%@\U201D\UFF1F\U6B64\U64CD\U4F5C\U65E0\U6CD5\U64A4\U9500\U3002";
+"git.stash_stale" = "\U50A8\U85CF\U5217\U8868\U5DF2\U66F4\U6539\U5E76\U5237\U65B0\UFF0C\U8BF7\U91CD\U65B0\U9009\U62E9\U50A8\U85CF\U3002";
 "git.stash_empty" = "\U6682\U65E0\U50A8\U85CF";
 "git.blame" = "\U884C\U8FFD\U6EAF (Blame)";
 "git.blame_uncommitted" = "\U5C1A\U672A\U63D0\U4EA4";
+"git.blame_unsaved" = "\U8BF7\U4FDD\U5B58\U6587\U4EF6\U4EE5\U67E5\U770B Git Blame";
 "git.resolve_ours" = "\U91C7\U7528\U5F53\U524D\U7248\U672C";
 "git.resolve_theirs" = "\U91C7\U7528\U4F20\U5165\U7248\U672C";
 "git.conflict.banner" = "\U5408\U5E76\U51B2\U7A81 (%@)";

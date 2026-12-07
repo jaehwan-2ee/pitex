@@ -247,11 +247,26 @@ public enum GitSupport {
          "--pretty=tformat:%h%x1f%an%x1f%ar%x1f%D%x1f%s%x1f%H%x1f%B%x1e"]
     }
 
+    /// Rejects `rev` or `main` values that `latexdiff-vc` would misparse as flags
+    /// or interpolate unsafely into its Perl `system(...)` shell commands.
+    public static func validateLatexdiffInputs(rev: String, main: String) -> String? {
+        if rev.isEmpty || rev.hasPrefix("-")
+            || !rev.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 46 || $0 == 95 || $0 == 45 }) {
+            return "Cannot run latexdiff: unsupported revision '\(rev)'."
+        }
+        let shellMeta = Set<UnicodeScalar>("\"'`$;|&<>()!*?[]{}".unicodeScalars)
+        if main.isEmpty || main.hasPrefix("-") || main.contains("/") || main.contains("\\")
+            || main.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || shellMeta.contains($0) }) {
+            return "Cannot run latexdiff on '\(main)': filename cannot start with '-' or contain shell metacharacters."
+        }
+        return nil
+    }
+
     /// `latexdiff-vc` argv marking up `main` (a file name in the working
-    /// directory) against `rev`, with `\input`/`\include` files flattened
-    /// in. It writes `latexdiffOutput(main, rev:)` beside `main`.
-    public static func latexdiffArgs(_ rev: String, _ main: String) -> [String] {
-        ["--git", "--flatten", "--force", "-r", rev, main]
+    /// directory) against `rev`, with `\input`/`\include` files flattened in.
+    /// Writes the marked-up source into `outdir` instead of the project directory.
+    public static func latexdiffArgs(_ rev: String, _ main: String, outdir: String) -> [String] {
+        ["--git", "--flatten", "--dir=\(outdir)", "-r", rev, main]
     }
 
     public static func latexdiffOutput(_ main: String, rev: String) -> String {
@@ -260,14 +275,19 @@ public enum GitSupport {
     }
 
     /// `latexmk` argv typesetting the marked-up source into `outdir` with
-    /// the engine the build command uses.
+    /// the engine the build command uses. `-norc` prevents project-local
+    /// `latexmkrc` files from executing during an automatic comparison.
     public static func latexdiffCompileArgs(_ buildCommand: String, _ diffFile: String, _ outdir: String) -> [String] {
         let engine = (buildCommand.contains("xelatex") || buildCommand.contains("-pdfxe")) ? "-pdfxe"
             : (buildCommand.contains("lualatex") || buildCommand.contains("-pdflua")) ? "-pdflua" : "-pdf"
-        return [engine, "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
+        return [engine, "-norc", "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
     }
 
-    public static func stageArgs(_ path: String) -> [String] { ["add", "--", path] }
+    /// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
+    /// and leading colons (`:foo.tex`) match only that exact file.
+    public static func literalPathspec(_ path: String) -> String { ":(literal)\(path)" }
+
+    public static func stageArgs(_ path: String) -> [String] { ["add", "--", literalPathspec(path)] }
     /// `restore --staged` fails on repositories with no commits — callers
     /// retry with `reset HEAD --` (see `unstageFallbackArgs`).
     public static func unstageArgs(_ path: String) -> [String] { ["restore", "--staged", "--", path] }
@@ -1054,12 +1074,20 @@ public enum GitSupport {
     }
 
     public static func stashListArgs() -> [String] {
-        ["stash", "list", "--format=%gd%x1f%s%x1f%cr"]
+        ["stash", "list", "--format=%H%x1f%gd%x1f%cr%x1f%s"]
     }
 
     public static func stashPushArgs(_ message: String = "") -> [String] {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? ["stash", "push", "-u"] : ["stash", "push", "-u", "-m", trimmed]
+    }
+
+    public static func stashApplyArgs(_ oid: String) -> [String] {
+        ["stash", "apply", oid]
+    }
+
+    public static func stashRevParseArgs(_ reference: String) -> [String] {
+        ["rev-parse", "--verify", "--quiet", reference]
     }
 
     public static func stashPopArgs(_ reference: String) -> [String] {
@@ -1072,12 +1100,14 @@ public enum GitSupport {
 
     public static func parseStashList(_ raw: String) -> [GitStashEntry] {
         raw.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: "\u{1f}", maxSplits: 2, omittingEmptySubsequences: false)
-            let ref = parts.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-            guard !ref.isEmpty else { return nil }
-            let message = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+            let parts = line.split(separator: "\u{1f}", maxSplits: 3, omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { return nil }
+            let oid = parts[0].trimmingCharacters(in: .whitespaces)
+            let ref = parts[1].trimmingCharacters(in: .whitespaces)
+            guard !oid.isEmpty, !ref.isEmpty else { return nil }
             let date = parts.count > 2 ? parts[2].trimmingCharacters(in: .whitespaces) : ""
-            return GitStashEntry(reference: ref, message: message, relativeDate: date)
+            let message = parts.count > 3 ? parts[3].trimmingCharacters(in: .whitespaces) : ""
+            return GitStashEntry(reference: ref, oid: oid, message: message, relativeDate: date)
         }
     }
 
@@ -1117,27 +1147,51 @@ public enum GitSupport {
     }
 
     public static func checkoutOursArgs(_ path: String) -> [String] {
-        ["checkout", "--ours", "--", path]
+        ["checkout", "--ours", "--", literalPathspec(path)]
     }
 
     public static func checkoutTheirsArgs(_ path: String) -> [String] {
-        ["checkout", "--theirs", "--", path]
+        ["checkout", "--theirs", "--", literalPathspec(path)]
+    }
+
+    private static func splitLinesPreservingEndings(_ text: String) -> [(content: Substring, raw: Substring)] {
+        var result: [(content: Substring, raw: Substring)] = []
+        let scalars = text.unicodeScalars
+        var lineStart = scalars.startIndex
+        var idx = lineStart
+        while idx < scalars.endIndex {
+            if scalars[idx] == "\n" {
+                let contentEnd = (idx > lineStart && scalars[scalars.index(before: idx)] == "\r")
+                    ? scalars.index(before: idx)
+                    : idx
+                let next = scalars.index(after: idx)
+                result.append((content: text[lineStart..<contentEnd], raw: text[lineStart..<next]))
+                lineStart = next
+                idx = next
+            } else {
+                idx = scalars.index(after: idx)
+            }
+        }
+        if lineStart < scalars.endIndex {
+            result.append((content: text[lineStart..<scalars.endIndex], raw: text[lineStart..<scalars.endIndex]))
+        }
+        return result
     }
 
     public static func findConflictBlocks(_ text: String) -> [GitConflictBlock] {
         guard text.contains("<<<<<<<") else { return [] }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lines = splitLinesPreservingEndings(text)
         var blocks: [GitConflictBlock] = []
         var i = 0
         while i < lines.count {
-            if lines[i].hasPrefix("<<<<<<<") {
+            if lines[i].content.hasPrefix("<<<<<<<") {
                 let start = i
                 var base: Int?
                 var sep: Int?
                 var end: Int?
                 var j = i + 1
                 while j < lines.count {
-                    let raw = lines[j].hasSuffix("\r") ? String(lines[j].dropLast()) : lines[j]
+                    let raw = lines[j].content
                     if raw.hasPrefix("<<<<<<<") { break }
                     if sep == nil, base == nil, raw.hasPrefix("|||||||") {
                         base = j
@@ -1151,8 +1205,8 @@ public enum GitSupport {
                 }
                 if let sepLine = sep, let endLine = end {
                     let currentEnd = base ?? sepLine
-                    let current = lines[(start + 1) ..< currentEnd].joined(separator: "\n")
-                    let incoming = lines[(sepLine + 1) ..< endLine].joined(separator: "\n")
+                    let current = lines[(start + 1) ..< currentEnd].map { String($0.content) }.joined(separator: "\n")
+                    let incoming = lines[(sepLine + 1) ..< endLine].map { String($0.content) }.joined(separator: "\n")
                     blocks.append(GitConflictBlock(
                         startLine: start, currentEnd: currentEnd, sepLine: sepLine, endLine: endLine,
                         current: current, incoming: incoming
@@ -1171,21 +1225,37 @@ public enum GitSupport {
         guard let block = blocks.first(where: { caretLine >= $0.startLine && caretLine <= $0.endLine }) ?? blocks.first else {
             return nil
         }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var out: [String] = Array(lines[0 ..< block.startLine])
-        let hasCurrent = block.startLine + 1 < block.currentEnd
-        let hasIncoming = block.sepLine + 1 < block.endLine
+        let lines = splitLinesPreservingEndings(text)
+        var out = ""
+        out.reserveCapacity(text.utf8.count)
+        for line in lines[0 ..< block.startLine] {
+            out.append(contentsOf: line.raw)
+        }
+        var replacement: [(content: Substring, raw: Substring)] = []
         switch choice {
         case .current:
-            if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            replacement.append(contentsOf: lines[(block.startLine + 1) ..< block.currentEnd])
         case .incoming:
-            if hasIncoming { out.append(contentsOf: block.incoming.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            replacement.append(contentsOf: lines[(block.sepLine + 1) ..< block.endLine])
         case .both:
-            if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
-            if hasIncoming { out.append(contentsOf: block.incoming.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            replacement.append(contentsOf: lines[(block.startLine + 1) ..< block.currentEnd])
+            replacement.append(contentsOf: lines[(block.sepLine + 1) ..< block.endLine])
         }
-        out.append(contentsOf: lines[(block.endLine + 1)...])
-        return out.joined(separator: "\n")
+        let endHasNoNewline = block.endLine == lines.count - 1
+            && lines[block.endLine].raw.endIndex == lines[block.endLine].content.endIndex
+        for (idx, line) in replacement.enumerated() {
+            if endHasNoNewline && idx == replacement.count - 1 {
+                out.append(contentsOf: line.content)
+            } else {
+                out.append(contentsOf: line.raw)
+            }
+        }
+        if block.endLine + 1 < lines.count {
+            for line in lines[(block.endLine + 1)...] {
+                out.append(contentsOf: line.raw)
+            }
+        }
+        return out
     }
 }
 
@@ -1197,12 +1267,14 @@ public enum GitGutterMark: Equatable, Sendable {
 }
 
 public struct GitStashEntry: Equatable, Hashable, Sendable, Identifiable {
-    public var id: String { reference }
+    public var id: String { oid.isEmpty ? reference : "\(reference):\(oid)" }
     public let reference: String
+    public let oid: String
     public let message: String
     public let relativeDate: String
-    public init(reference: String, message: String, relativeDate: String) {
+    public init(reference: String, oid: String = "", message: String, relativeDate: String) {
         self.reference = reference
+        self.oid = oid
         self.message = message
         self.relativeDate = relativeDate
     }

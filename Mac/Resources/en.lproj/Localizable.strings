@@ -673,9 +673,12 @@
 "git.stash_push" = "Stash Changes";
 "git.stash_pop" = "Pop Stash";
 "git.stash_drop" = "Drop Stash";
+"git.stash_drop_confirm" = "Drop stash '%@'? This cannot be undone.";
+"git.stash_stale" = "Stash list changed; refreshed. Select the stash again.";
 "git.stash_empty" = "No stashes";
 "git.blame" = "Blame Line";
 "git.blame_uncommitted" = "Not Committed Yet";
+"git.blame_unsaved" = "Save file to view Git blame";
 "git.resolve_ours" = "Accept Ours";
 "git.resolve_theirs" = "Accept Theirs";
 "git.conflict.banner" = "Merge conflict (%@)";

@@ -301,12 +301,38 @@ extension WorkspaceModel {
         gitOperation([GitSupport.stashPushArgs(gitCommitMessage)])
     }
 
-    func stashPopGit(_ reference: String) {
-        gitOperation([GitSupport.stashPopArgs(reference)])
+    func stashPopGit(_ entry: GitStashEntry) {
+        let remoteSync = remote?.sync
+        let staleMessage = String(localized: "git.stash_stale")
+        runGit(pullRemoteChanges: true) { root in
+            guard !entry.oid.isEmpty else { return staleMessage }
+            let check = await GitRunner.run(GitSupport.stashRevParseArgs(entry.reference), in: root, remote: remoteSync)
+            guard check.code == 0, check.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == entry.oid else {
+                return staleMessage
+            }
+            let applied = await GitRunner.run(GitSupport.stashApplyArgs(entry.oid), in: root, remote: remoteSync)
+            guard applied.code == 0 else { return applied.errorText }
+            let recheck = await GitRunner.run(GitSupport.stashRevParseArgs(entry.reference), in: root, remote: remoteSync)
+            guard recheck.code == 0, recheck.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == entry.oid else {
+                return staleMessage
+            }
+            let dropped = await GitRunner.run(GitSupport.stashDropArgs(entry.reference), in: root, remote: remoteSync)
+            return dropped.code == 0 ? nil : dropped.errorText
+        }
     }
 
-    func stashDropGit(_ reference: String) {
-        gitOperation([GitSupport.stashDropArgs(reference)])
+    func stashDropGit(_ entry: GitStashEntry) {
+        let remoteSync = remote?.sync
+        let staleMessage = String(localized: "git.stash_stale")
+        runGit(pullRemoteChanges: false) { root in
+            guard !entry.oid.isEmpty else { return staleMessage }
+            let check = await GitRunner.run(GitSupport.stashRevParseArgs(entry.reference), in: root, remote: remoteSync)
+            guard check.code == 0, check.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == entry.oid else {
+                return staleMessage
+            }
+            let dropped = await GitRunner.run(GitSupport.stashDropArgs(entry.reference), in: root, remote: remoteSync)
+            return dropped.code == 0 ? nil : dropped.errorText
+        }
     }
 
     func resolveGitConflict(_ change: GitChange, ours: Bool) {
@@ -339,6 +365,10 @@ extension WorkspaceModel {
             activeLineBlame = nil
             return
         }
+        guard documentSaveState == .clean else {
+            activeLineBlame = String(localized: "git.blame_unsaved")
+            return
+        }
         let line = max(1, caret.status?.line ?? 1)
         let dir = docURL.deletingLastPathComponent()
         let relPath = "./" + docURL.lastPathComponent
@@ -347,7 +377,7 @@ extension WorkspaceModel {
         let remoteSync = remote?.sync
         gitRuntime.blameTask = Task { [weak self] in
             let out = await GitRunner.run(GitSupport.blameLineArgs(relPath, line: line), in: dir, remote: remoteSync)
-            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL else { return }
+            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL, self.documentSaveState == .clean else { return }
             guard out.code == 0, let info = GitSupport.parseBlamePorcelain(out.stdout) else {
                 self.activeLineBlame = nil
                 return
@@ -665,25 +695,41 @@ extension WorkspaceModel {
         case failed(String)
     }
 
-    /// `latexdiff-vc` writes the marked-up source beside `main`; latexmk
-    /// typesets it into a fresh temp folder, and the source is removed from
-    /// the project either way. A PDF counts as success even when latexmk
-    /// reports errors, since latexdiff markup often trips harmless ones.
+    /// `latexdiff-vc` writes the marked-up source into a fresh private temp folder
+    /// (`--dir=<outdir>`) so the project directory is never written or deleted;
+    /// latexmk typesets it with `directory` as working directory so project inputs resolve.
+    /// A PDF counts as success even when latexmk reports errors, since latexdiff
+    /// markup often trips harmless ones.
     nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String) async -> Result<URL, LatexdiffFailure> {
+        if let invalid = GitSupport.validateLatexdiffInputs(rev: rev, main: main) {
+            return .failure(.failed(invalid))
+        }
         let files = FileManager.default
         let outdir = files.temporaryDirectory
-            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))-\(rev)")
+            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)-\(rev)")
         do {
-            try files.createDirectory(at: outdir, withIntermediateDirectories: true)
+            try files.createDirectory(
+                at: outdir,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
         } catch {
             return .failure(.failed(error.localizedDescription))
         }
         let diffFile = GitSupport.latexdiffOutput(main, rev: rev)
-        var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main))
+        let generated = outdir.appendingPathComponent(main)
+        let diffPath = outdir.appendingPathComponent(diffFile)
+        var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main, outdir: outdir.path))
         if failure == nil {
-            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(buildCommand, diffFile, outdir.path))
+            do {
+                try files.moveItem(at: generated, to: diffPath)
+            } catch {
+                failure = .failed("latexdiff-vc: \(error.localizedDescription)")
+            }
         }
-        try? files.removeItem(at: directory.appendingPathComponent(diffFile))
+        if failure == nil {
+            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(buildCommand, diffPath.path, outdir.path))
+        }
         let pdf = outdir.appendingPathComponent((diffFile as NSString).deletingPathExtension + ".pdf")
         if files.fileExists(atPath: pdf.path) { return .success(pdf) }
         try? files.removeItem(at: outdir)
@@ -853,6 +899,7 @@ struct GitIntegrationView: View {
     /// Observed so Appearance → Editor Font Size resizes the pane live.
     @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var discardTarget: GitChange?
+    @State private var dropStashTarget: GitStashEntry?
     @State private var showNewBranch = false
     @State private var newBranchName = ""
     /// Set when "New Branch…" came from a commit's context menu — the
@@ -923,6 +970,23 @@ struct GitIntegrationView: View {
                         : "git.discard_confirm"),
                     target.path
                 ))
+            }
+        }
+        .confirmationDialog(
+            "git.stash_drop",
+            isPresented: Binding(
+                get: { dropStashTarget != nil },
+                set: { if !$0 { dropStashTarget = nil } }
+            )
+        ) {
+            Button("git.stash_drop", role: .destructive) {
+                if let target = dropStashTarget { workspace.stashDropGit(target) }
+            }
+            Button("git.cancel", role: .cancel) {}
+        } message: {
+            if let target = dropStashTarget {
+                let label = target.message.isEmpty ? target.reference : "\(target.reference): \(target.message)"
+                Text(String(format: String(localized: "git.stash_drop_confirm"), label))
             }
         }
         .sheet(isPresented: $showNewBranch) { newBranchSheet }
@@ -1017,8 +1081,8 @@ struct GitIntegrationView: View {
                 } else {
                     ForEach(workspace.gitStashes) { entry in
                         Menu("\(entry.reference): \(entry.message)") {
-                            Button("git.stash_pop") { workspace.stashPopGit(entry.reference) }
-                            Button("git.stash_drop", role: .destructive) { workspace.stashDropGit(entry.reference) }
+                            Button("git.stash_pop") { workspace.stashPopGit(entry) }
+                            Button("git.stash_drop", role: .destructive) { dropStashTarget = entry }
                         }
                     }
                 }

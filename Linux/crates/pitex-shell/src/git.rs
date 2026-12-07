@@ -727,12 +727,40 @@ impl WorkspaceModel {
         self.git_operation(vec![git_core::stash_push_args(&msg)], false);
     }
 
-    pub fn git_stash_pop(&mut self, reference: &str) {
-        self.git_operation(vec![git_core::stash_pop_args(reference).to_vec()], false);
+    pub fn git_stash_pop(&mut self, entry: &git_core::GitStashEntry) {
+        self.git_stash_verified(entry.clone(), true);
     }
 
-    pub fn git_stash_drop(&mut self, reference: &str) {
-        self.git_operation(vec![git_core::stash_drop_args(reference).to_vec()], false);
+    pub fn git_stash_drop(&mut self, entry: &git_core::GitStashEntry) {
+        self.git_stash_verified(entry.clone(), false);
+    }
+
+    fn git_stash_verified(&mut self, entry: git_core::GitStashEntry, pop: bool) {
+        if self.git_busy { return; }
+        let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
+            return;
+        };
+        let Some(tx) = self.sink() else { return };
+        self.git_busy = true;
+        self.git_error = None;
+        self.git_refresh_seq.set(self.git_refresh_seq.get().wrapping_add(1));
+        self.git_refresh_pending.set(false);
+        let context = self.git_context();
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        let stale_msg = crate::l10n::tr(self.language, "git.stash_stale");
+        std::thread::spawn(move || {
+            let result = if pop {
+                run_verified_stash_pop(&root, &runner, &entry, &stale_msg)
+            } else {
+                run_verified_stash_drop(&root, &runner, &entry, &stale_msg)
+            };
+            if pop { report_pull(&tx, &runner); }
+            let _ = tx.send(WorkspaceMessage::GitOpFinished {
+                context,
+                error: result.err(),
+                clear_commit: false,
+            });
+        });
     }
 
     pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
@@ -752,6 +780,14 @@ impl WorkspaceModel {
             self.active_line_blame = None;
             return;
         };
+        let is_clean = self
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
+        if !is_clean {
+            self.active_line_blame = Some(crate::l10n::tr(self.language, "git.blame_unsaved"));
+            return;
+        }
         let Some(tx) = self.sink() else { return };
         let (dir, rel_path) = if let Some(remote) = self.remote.as_ref() {
             let Some(local_root) = self.project_url.as_ref() else { return };
@@ -782,12 +818,66 @@ impl WorkspaceModel {
     }
 
     pub fn apply_git_blame_loaded(&mut self, path: PathBuf, request: u64, text: Option<String>) -> bool {
-        if request != self.git_blame_request.get() || self.active_document_url.as_ref() != Some(&path) {
+        let is_clean = self
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
+        if !is_clean
+            || request != self.git_blame_request.get()
+            || self.active_document_url.as_ref() != Some(&path)
+        {
             return false;
         }
         self.active_line_blame = text;
         true
     }
+}
+
+/// Verify `entry.reference` still resolves to `entry.oid` before dropping so a
+/// newly pushed stash in another terminal can never be dropped by stale ordinal.
+fn verify_stash_selector(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    if entry.oid.is_empty() {
+        return Err(stale_msg.to_string());
+    }
+    let actual = runner
+        .run(root, &git_core::stash_rev_parse_args(&entry.reference))
+        .map_err(|_| stale_msg.to_string())?;
+    if actual.trim() != entry.oid {
+        return Err(stale_msg.to_string());
+    }
+    Ok(())
+}
+
+fn run_verified_stash_drop(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    verify_stash_selector(root, runner, entry, stale_msg)?;
+    runner
+        .run(root, &git_core::stash_drop_args(&entry.reference))
+        .map(|_| ())
+}
+
+fn run_verified_stash_pop(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    verify_stash_selector(root, runner, entry, stale_msg)?;
+    runner.run(root, &git_core::stash_apply_args(&entry.oid))?;
+    // Re-verify before dropping in case another stash was pushed during apply.
+    verify_stash_selector(root, runner, entry, stale_msg)?;
+    runner
+        .run(root, &git_core::stash_drop_args(&entry.reference))
+        .map(|_| ())
 }
 
 /// Convert Unix seconds to `YYYY-MM-DD` (Howard Hinnant's civil-from-days).
@@ -1133,12 +1223,12 @@ impl AppState {
         self.model.git_stash_push();
         self.refresh_git_panel();
     }
-    pub fn git_stash_pop(&mut self, reference: &str) {
-        self.model.git_stash_pop(reference);
+    pub fn git_stash_pop(&mut self, entry: &git_core::GitStashEntry) {
+        self.model.git_stash_pop(entry);
         self.refresh_git_panel();
     }
-    pub fn git_stash_drop(&mut self, reference: &str) {
-        self.model.git_stash_drop(reference);
+    pub fn git_stash_drop(&mut self, entry: &git_core::GitStashEntry) {
+        self.model.git_stash_drop(entry);
         self.refresh_git_panel();
     }
     pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
@@ -1152,6 +1242,7 @@ impl AppState {
             (buf.iter_at_mark(&buf.get_insert()).line().max(0) + 1) as usize
         }).unwrap_or(1);
         self.model.blame_line(line);
+        self.refresh_blame_footer();
     }
     pub fn git_switch(&mut self, branch: &str) {
         self.model.git_switch(branch);
@@ -1245,20 +1336,31 @@ pub enum LatexdiffError {
     Failed(String),
 }
 
-/// `latexdiff-vc` writes the marked-up source beside `main` in `dir`;
-/// latexmk typesets it into a fresh temp folder, and the source is removed
-/// from the project either way. A PDF counts as success even when latexmk
-/// reports errors, since latexdiff markup often trips harmless ones.
+/// `latexdiff-vc` writes the marked-up source into a fresh private temp folder
+/// (`--dir=<outdir>`) so the project directory is never written or deleted;
+/// latexmk typesets it with `dir` as working directory so project inputs resolve.
+/// A PDF counts as success even when latexmk reports errors, since latexdiff
+/// markup often trips harmless ones.
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let outdir = std::env::temp_dir().join(format!("pitex-latexdiff-{}-{seq}-{rev}", std::process::id()));
-    std::fs::create_dir_all(&outdir).map_err(|e| LatexdiffError::Failed(e.to_string()))?;
+    git_core::validate_latexdiff_inputs(rev, main).map_err(LatexdiffError::Failed)?;
+    let outdir = create_private_latexdiff_dir(rev)?;
+    let outdir_str = outdir.to_string_lossy().into_owned();
     let diff_file = git_core::latexdiff_output(main, rev);
-    let compile = git_core::latexdiff_compile_args(build_command, &diff_file, &outdir.to_string_lossy());
-    let result = run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main))
-        .and_then(|()| run_tex_tool(dir, "latexmk", compile));
-    let _ = std::fs::remove_file(dir.join(&diff_file));
+    let generated = outdir.join(main);
+    let diff_path = outdir.join(&diff_file);
+    let result = run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main, &outdir_str))
+        .and_then(|()| {
+            std::fs::rename(&generated, &diff_path)
+                .map_err(|e| LatexdiffError::Failed(format!("latexdiff-vc: {e}")))
+        })
+        .and_then(|()| {
+            let compile = git_core::latexdiff_compile_args(
+                build_command,
+                &diff_path.to_string_lossy(),
+                &outdir_str,
+            );
+            run_tex_tool(dir, "latexmk", compile)
+        });
     let pdf = outdir.join(Path::new(&diff_file).with_extension("pdf"));
     if pdf.is_file() {
         return Ok(pdf);
@@ -1270,6 +1372,28 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &s
     }
 }
 
+fn create_private_latexdiff_dir(rev: &str) -> Result<PathBuf, LatexdiffError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = base.join(format!("pitex-latexdiff-{pid}-{seq}-{rev}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(LatexdiffError::Failed(e.to_string())),
+        }
+    }
+    Err(LatexdiffError::Failed("Could not create temporary directory for latexdiff".into()))
+}
+
 /// A runaway TeX run (an endless rerun loop) must not hold the Git pane busy forever.
 const LATEXDIFF_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -1278,7 +1402,9 @@ fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(),
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
         build_core::WorkingDirectoryPolicy::Explicit(dir.to_string_lossy().into_owned()),
-        build_core::EnvironmentPolicy::Replace(build_core::augmented_environment(&Default::default())),
+        build_core::EnvironmentPolicy::Inherit {
+            overrides: build_core::augmented_environment(&Default::default()),
+        },
     ).map_err(|e| failed(e.to_string()))?;
     let result = match build_core::ProcessRunner::default().run(&plan, dir, None, Some(LATEXDIFF_TIMEOUT), None, None) {
         Err(build_core::ProcessRunnerError::SpawnFailed { .. }) => return Err(LatexdiffError::Missing(tool)),
@@ -1515,6 +1641,244 @@ mod tests {
 
         assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n M paper/main.tex\n");
+    }
+
+    #[test]
+    fn conflict_resolve_uses_literal_pathspec_for_globs_and_leading_colon() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(project.0.join("chapter[1].tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("chapter1.tex"), "base\n").unwrap();
+        if cfg!(unix) {
+            std::fs::write(project.0.join(":colon.tex"), "base\n").unwrap();
+        }
+        project.commit("base");
+
+        run_git(&project.0, ["checkout", "-b", "incoming"]).unwrap();
+        std::fs::write(project.0.join("chapter[1].tex"), "incoming-bracket\n").unwrap();
+        std::fs::write(project.0.join("chapter1.tex"), "incoming-plain\n").unwrap();
+        if cfg!(unix) {
+            std::fs::write(project.0.join(":colon.tex"), "incoming-colon\n").unwrap();
+        }
+        project.commit("incoming");
+
+        run_git(&project.0, ["checkout", "-"]).unwrap();
+        std::fs::write(project.0.join("chapter[1].tex"), "ours-bracket\n").unwrap();
+        std::fs::write(project.0.join("chapter1.tex"), "ours-plain\n").unwrap();
+        if cfg!(unix) {
+            std::fs::write(project.0.join(":colon.tex"), "ours-colon\n").unwrap();
+        }
+        project.commit("ours");
+
+        // Trigger real merge conflicts on all files.
+        let _ = run_git(&project.0, ["merge", "incoming"]);
+        // User starts hand-resolving chapter1.tex before accepting ours on chapter[1].tex.
+        std::fs::write(project.0.join("chapter1.tex"), "hand-edited\n").unwrap();
+
+        run_git(&project.0, git_core::checkout_ours_args("chapter[1].tex")).unwrap();
+        run_git(&project.0, git_core::stage_args("chapter[1].tex")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(project.0.join("chapter[1].tex")).unwrap(), "ours-bracket\n");
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("chapter1.tex")).unwrap(),
+            "hand-edited\n",
+            "resolving chapter[1].tex must not overwrite chapter1.tex"
+        );
+        let status = run_git(&project.0, ["status", "--porcelain"]).unwrap();
+        assert!(status.contains("UU chapter1.tex"), "chapter1.tex must remain conflicted, got:\n{status}");
+
+        // Leading colon filename must also resolve and stage cleanly on platforms allowing ':'.
+        if cfg!(unix) {
+            run_git(&project.0, git_core::checkout_theirs_args(":colon.tex")).unwrap();
+            run_git(&project.0, git_core::stage_args(":colon.tex")).unwrap();
+            assert_eq!(std::fs::read_to_string(project.0.join(":colon.tex")).unwrap(), "incoming-colon\n");
+        }
+    }
+
+    #[test]
+    fn stash_drop_and_pop_refuse_stale_ordinal_when_stash_list_changes() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        // Push stash A.
+        std::fs::write(project.0.join("main.tex"), "stash-a\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash A")).unwrap();
+        let raw_a = run_git(&project.0, git_core::stash_list_args()).unwrap();
+        let list_a = git_core::parse_stash_list(&raw_a);
+        assert_eq!(list_a.len(), 1);
+        let stale_a = list_a[0].clone();
+        assert_eq!(stale_a.reference, "stash@{0}");
+        assert!(!stale_a.oid.is_empty());
+
+        // Another terminal pushes stash B — stash@{0} now points to B, not A.
+        std::fs::write(project.0.join("main.tex"), "stash-b\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash B")).unwrap();
+
+        let root = project.0.to_string_lossy().into_owned();
+        let runner = GitRunner::Local;
+
+        // Stale drop must refuse and preserve both B and A.
+        assert_eq!(
+            run_verified_stash_drop(&root, &runner, &stale_a, "stale").unwrap_err(),
+            "stale"
+        );
+        let after_drop = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
+        assert_eq!(after_drop.len(), 2);
+        assert!(after_drop[0].message.contains("stash B"));
+        assert!(after_drop[1].message.contains("stash A"));
+
+        // Stale pop must refuse and leave working tree untouched.
+        assert_eq!(
+            run_verified_stash_pop(&root, &runner, &stale_a, "stale").unwrap_err(),
+            "stale"
+        );
+        assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "base\n");
+
+        // Refreshed entry for A (now stash@{1}) pops A and leaves B intact.
+        let fresh_a = after_drop[1].clone();
+        run_verified_stash_pop(&root, &runner, &fresh_a, "stale").unwrap();
+        assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "stash-a\n");
+        let after_pop = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
+        assert_eq!(after_pop.len(), 1);
+        assert!(after_pop[0].message.contains("stash B"));
+
+        // Refreshed entry for B drops cleanly.
+        run_verified_stash_drop(&root, &runner, &after_pop[0], "stale").unwrap();
+        let empty = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn blame_line_refuses_unsaved_buffer_and_discards_stale_reply() {
+        let project = TestProject::new();
+        project.init();
+        let main = project.0.join("main.tex");
+        std::fs::write(&main, "line 1\nline 2\n").unwrap();
+        project.commit("initial");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.active_document_url = Some(main.clone());
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = document_session_core::DocumentSession::new(&file, "line 1\nline 2\n".into(), None);
+        let mut dirty_snap = session.snapshot();
+        dirty_snap.save_state = document_session_core::DocumentSaveState::Dirty;
+        model.document_snapshot = Some(dirty_snap);
+        assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, document_session_core::DocumentSaveState::Dirty);
+
+        // #22: blaming an unsaved buffer must not run git blame against the stale disk file.
+        model.blame_line(2);
+        assert_eq!(
+            model.active_line_blame.as_deref(),
+            Some(crate::l10n::tr(model.language, "git.blame_unsaved").as_str())
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "must not spawn git blame for dirty buffer");
+
+        // An in-flight reply arriving after the buffer became dirty must be discarded.
+        let req = model.git_blame_request.get();
+        assert!(!model.apply_git_blame_loaded(main.clone(), req, Some("Wrong Author".into())));
+        assert_ne!(model.active_line_blame.as_deref(), Some("Wrong Author"));
+
+        // Once clean, blame runs normally and populates the committed author.
+        let clean_session = document_session_core::DocumentSession::new(&file, "line 1\nline 2\n".into(), None);
+        model.document_snapshot = Some(clean_session.snapshot());
+        model.blame_line(1);
+        let msg = rx.recv_timeout(Duration::from_secs(5)).expect("clean blame should send reply");
+        match msg {
+            WorkspaceMessage::GitBlameLoaded { path, request, text } => {
+                assert!(model.apply_git_blame_loaded(path, request, text));
+                assert!(model.active_line_blame.as_deref().unwrap_or("").contains("Git Service Test"));
+            }
+            other => panic!("expected GitBlameLoaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn latexdiff_preserves_existing_diff_file_blocks_latexmkrc_and_rejects_unsafe_names() {
+        let project = TestProject::new();
+        project.init();
+        let paper = project.0.join("paper");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::write(paper.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nOld.\n\\end{document}\n").unwrap();
+        let rev = project.commit("first");
+        let short_rev = &rev[..8];
+        std::fs::write(paper.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nNew.\n\\end{document}\n").unwrap();
+
+        // #1: pre-existing file at the legacy diff output path must survive both failed and successful runs.
+        let existing = paper.join(format!("main-diff{short_rev}.tex"));
+        let existing_fail = paper.join("main-diffnosuchrev.tex");
+        std::fs::write(&existing, "author's annotated copy").unwrap();
+        std::fs::write(&existing_fail, "keep on failure").unwrap();
+        let _ = run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "author's annotated copy");
+        assert_eq!(std::fs::read_to_string(&existing_fail).unwrap(), "keep on failure");
+
+        // #2: project-local latexmkrc must not execute during comparison.
+        let rc_marker = paper.join("latexmkrc-ran");
+        std::fs::write(
+            paper.join("latexmkrc"),
+            format!("open my $f, '>', '{}'; print $f 'ran'; close $f;\n", rc_marker.display()),
+        ).unwrap();
+
+        // #3: shell-metacharacter and leading-dash filenames must be rejected before spawning.
+        let inject_marker = paper.join("injected");
+        let unsafe_name = format!("a\"$(touch {}).tex", inject_marker.display());
+        assert!(matches!(run_latexdiff(&paper, &unsafe_name, short_rev, "pdflatex"), Err(LatexdiffError::Failed(_))));
+        assert!(!inject_marker.exists(), "unsafe filename must never reach a shell");
+        assert!(matches!(run_latexdiff(&paper, "-evil.tex", short_rev, "pdflatex"), Err(LatexdiffError::Failed(_))));
+
+        // Successful run must still preserve `existing` and skip `latexmkrc`.
+        if let Ok(pdf) = run_latexdiff(&paper, "main.tex", short_rev, "pdflatex {file}") {
+            assert!(pdf.is_file());
+            let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "author's annotated copy");
+        assert!(!rc_marker.exists(), "project latexmkrc must not execute during latexdiff comparison");
+    }
+
+    #[test]
+    fn latexdiff_inherits_texinputs_environment() {
+        let project = TestProject::new();
+        project.init();
+        let paper = project.0.join("paper");
+        let style_dir = project.0.join("custom-sty");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::create_dir_all(&style_dir).unwrap();
+        std::fs::write(style_dir.join("pitexcustomenv.sty"), "\\ProvidesPackage{pitexcustomenv}\n").unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{pitexcustomenv}\n\\begin{document}\nOld.\n\\end{document}\n",
+        ).unwrap();
+        let rev = project.commit("first");
+        std::fs::write(
+            paper.join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{pitexcustomenv}\n\\begin{document}\nNew.\n\\end{document}\n",
+        ).unwrap();
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let prev = std::env::var_os("TEXINPUTS");
+        std::env::set_var("TEXINPUTS", format!("{}{sep}", style_dir.display()));
+        let res = run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex {file}");
+        match prev {
+            Some(v) => std::env::set_var("TEXINPUTS", v),
+            None => std::env::remove_var("TEXINPUTS"),
+        }
+        match res {
+            Err(LatexdiffError::Missing(tool)) => eprintln!("skipped: {tool} is not installed"),
+            Ok(pdf) => {
+                assert!(pdf.is_file());
+                let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
+            }
+            Err(other) => panic!("expected latexdiff to inherit TEXINPUTS, got: {other:?}"),
+        }
     }
 
     #[test]

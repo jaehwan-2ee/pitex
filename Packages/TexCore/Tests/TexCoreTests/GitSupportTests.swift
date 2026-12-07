@@ -354,15 +354,22 @@ final class GitSupportTests: XCTestCase {
     }
 
     func testLatexdiffPlanFlattensAndFollowsTheBuildEngine() {
-        XCTAssertEqual(GitSupport.latexdiffArgs("abc123", "main.tex"), ["--git", "--flatten", "--force", "-r", "abc123", "main.tex"])
+        XCTAssertEqual(GitSupport.latexdiffArgs("abc123", "main.tex", outdir: "/tmp/o"), ["--git", "--flatten", "--dir=/tmp/o", "-r", "abc123", "main.tex"])
         XCTAssertEqual(GitSupport.latexdiffOutput("main.tex", rev: "abc123"), "main-diffabc123.tex")
         XCTAssertEqual(
-            GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "m-diffa.tex", "/tmp/o"),
-            ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"])
+            GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "/tmp/o/m-diffa.tex", "/tmp/o"),
+            ["-pdfxe", "-norc", "-interaction=nonstopmode", "-outdir=/tmp/o", "/tmp/o/m-diffa.tex"])
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("", "x.tex", "o")[0], "-pdf")
+        XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "main.tex"))
+        XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "my paper.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "a\"b.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "-evil.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "sub/main.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "-bad", main: "main.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc;id", main: "main.tex"))
     }
 
     func testDisplayItemsFoldLongContext() {
@@ -444,10 +451,13 @@ final class GitSupportTests: XCTestCase {
     func testStashBlameAndConflictHelpers() {
         XCTAssertEqual(GitSupport.stashPushArgs(""), ["stash", "push", "-u"])
         XCTAssertEqual(GitSupport.stashPushArgs("wip"), ["stash", "push", "-u", "-m", "wip"])
+        XCTAssertEqual(GitSupport.stashApplyArgs("deadbeef"), ["stash", "apply", "deadbeef"])
+        XCTAssertEqual(GitSupport.stashRevParseArgs("stash@{0}"), ["rev-parse", "--verify", "--quiet", "stash@{0}"])
         XCTAssertEqual(GitSupport.stashPopArgs("stash@{0}"), ["stash", "pop", "stash@{0}"])
         XCTAssertEqual(GitSupport.stashDropArgs("stash@{1}"), ["stash", "drop", "stash@{1}"])
-        let stashes = GitSupport.parseStashList("stash@{0}\u{1f}WIP on main: intro\u{1f}2 hours ago\n")
+        let stashes = GitSupport.parseStashList("0123456789abcdef0123456789abcdef01234567\u{1f}stash@{0}\u{1f}2 hours ago\u{1f}WIP on main: intro\n")
         XCTAssertEqual(stashes.count, 1)
+        XCTAssertEqual(stashes[0].oid, "0123456789abcdef0123456789abcdef01234567")
         XCTAssertEqual(stashes[0].reference, "stash@{0}")
         XCTAssertEqual(stashes[0].message, "WIP on main: intro")
         XCTAssertEqual(stashes[0].relativeDate, "2 hours ago")
@@ -465,8 +475,10 @@ final class GitSupportTests: XCTestCase {
         let uncomm = GitSupport.parseBlamePorcelain("0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n")
         XCTAssertEqual(uncomm?.uncommitted, true)
 
-        XCTAssertEqual(GitSupport.checkoutOursArgs("main.tex"), ["checkout", "--ours", "--", "main.tex"])
-        XCTAssertEqual(GitSupport.checkoutTheirsArgs("main.tex"), ["checkout", "--theirs", "--", "main.tex"])
+        XCTAssertEqual(GitSupport.checkoutOursArgs("main.tex"), ["checkout", "--ours", "--", ":(literal)main.tex"])
+        XCTAssertEqual(GitSupport.checkoutTheirsArgs("main.tex"), ["checkout", "--theirs", "--", ":(literal)main.tex"])
+        XCTAssertEqual(GitSupport.stageArgs("chapter[1].tex"), ["add", "--", ":(literal)chapter[1].tex"])
+        XCTAssertEqual(GitSupport.stageArgs(":colon.tex"), ["add", "--", ":(literal):colon.tex"])
 
         let conflicted = "before\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> branch\nafter\n"
         XCTAssertEqual(GitSupport.findConflictBlocks(conflicted).count, 1)
@@ -487,5 +499,12 @@ final class GitSupportTests: XCTestCase {
 
         let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n"
         XCTAssertTrue(GitSupport.findConflictBlocks(banner).isEmpty)
+
+        // #18: CRLF merge conflicts must be detected and resolved while preserving CRLF endings.
+        let crlf = "before\r\n<<<<<<< HEAD\r\nours line\r\n||||||| base\r\nbase line\r\n=======\r\ntheirs line\r\n>>>>>>> branch\r\nafter\r\n"
+        XCTAssertEqual(GitSupport.findConflictBlocks(crlf).count, 1)
+        XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 2, choice: .current), "before\r\nours line\r\nafter\r\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 2, choice: .incoming), "before\r\ntheirs line\r\nafter\r\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 0, choice: .both), "before\r\nours line\r\ntheirs line\r\nafter\r\n")
     }
 }

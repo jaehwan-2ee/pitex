@@ -229,8 +229,14 @@ pub fn log_args(limit: usize) -> [String; 8] {
     ]
 }
 
+/// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
+/// and leading colons (`:foo.tex`) match only that exact file.
+pub fn literal_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
 pub fn stage_args(path: &str) -> [String; 3] {
-    ["add".into(), "--".into(), path.into()]
+    ["add".into(), "--".into(), literal_pathspec(path)]
 }
 /// `restore --staged` fails on repositories with no commits — callers
 /// retry with `reset HEAD --` (see `unstage_fallback_args`).
@@ -258,11 +264,41 @@ pub fn unstage_all_args() -> [&'static str; 1] {
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
     ["rm", "-r", "--cached", "."]
 }
+/// Rejects `rev` or `main` values that `latexdiff-vc` would misparse as flags
+/// or interpolate unsafely into its Perl `system(...)` shell commands.
+pub fn validate_latexdiff_inputs(rev: &str, main: &str) -> Result<(), String> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || !rev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Cannot run latexdiff: unsupported revision '{rev}'."));
+    }
+    const SHELL_META: &str = "\"'`$;|&<>()!*?[]{}";
+    if main.is_empty()
+        || main.starts_with('-')
+        || main.contains('/')
+        || main.contains('\\')
+        || main.chars().any(|c| c.is_control() || SHELL_META.contains(c))
+    {
+        return Err(format!(
+            "Cannot run latexdiff on '{main}': filename cannot start with '-' or contain shell metacharacters."
+        ));
+    }
+    Ok(())
+}
+
 /// `latexdiff-vc` argv marking up `main` (a file name in the working
 /// directory) against `rev`, with `\input`/`\include` files flattened in.
-/// It writes `latexdiff_output(main, rev)` beside `main`.
-pub fn latexdiff_args(rev: &str, main: &str) -> Vec<String> {
-    ["--git", "--flatten", "--force", "-r", rev, main].map(String::from).to_vec()
+/// Writes the marked-up source into `outdir` instead of the project directory.
+pub fn latexdiff_args(rev: &str, main: &str, outdir: &str) -> Vec<String> {
+    vec![
+        "--git".into(),
+        "--flatten".into(),
+        format!("--dir={outdir}"),
+        "-r".into(),
+        rev.into(),
+        main.into(),
+    ]
 }
 
 pub fn latexdiff_output(main: &str, rev: &str) -> String {
@@ -270,7 +306,8 @@ pub fn latexdiff_output(main: &str, rev: &str) -> String {
 }
 
 /// `latexmk` argv typesetting the marked-up source into `outdir` with the
-/// engine the build command uses.
+/// engine the build command uses. `-norc` prevents project-local `latexmkrc`
+/// files from executing during an automatic comparison.
 pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str) -> Vec<String> {
     let engine = if build_command.contains("xelatex") || build_command.contains("-pdfxe") {
         "-pdfxe"
@@ -279,7 +316,13 @@ pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str
     } else {
         "-pdf"
     };
-    vec![engine.into(), "-interaction=nonstopmode".into(), format!("-outdir={outdir}"), diff_file.into()]
+    vec![
+        engine.into(),
+        "-norc".into(),
+        "-interaction=nonstopmode".into(),
+        format!("-outdir={outdir}"),
+        diff_file.into(),
+    ]
 }
 
 /// `commit -a` stages tracked files only; untracked rows need an
@@ -1367,12 +1410,13 @@ fn myers_line_matches(am: &[&str], bm: &[&str], max_edits: usize) -> Option<Vec<
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStashEntry {
     pub reference: String,
+    pub oid: String,
     pub message: String,
     pub relative_date: String,
 }
 
 pub fn stash_list_args() -> [&'static str; 3] {
-    ["stash", "list", "--format=%gd%x1f%s%x1f%cr"]
+    ["stash", "list", "--format=%H%x1f%gd%x1f%cr%x1f%s"]
 }
 
 pub fn stash_push_args(message: &str) -> Vec<String> {
@@ -1382,6 +1426,14 @@ pub fn stash_push_args(message: &str) -> Vec<String> {
     } else {
         vec!["stash".into(), "push".into(), "-u".into(), "-m".into(), trimmed.into()]
     }
+}
+
+pub fn stash_apply_args(oid: &str) -> [String; 3] {
+    ["stash".into(), "apply".into(), oid.into()]
+}
+
+pub fn stash_rev_parse_args(reference: &str) -> [String; 4] {
+    ["rev-parse".into(), "--verify".into(), "--quiet".into(), reference.into()]
 }
 
 pub fn stash_pop_args(reference: &str) -> [String; 3] {
@@ -1395,14 +1447,20 @@ pub fn stash_drop_args(reference: &str) -> [String; 3] {
 pub fn parse_stash_list(raw: &str) -> Vec<GitStashEntry> {
     raw.lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\x1f');
+            let mut parts = line.splitn(4, '\x1f');
+            let oid = parts.next()?.trim();
             let reference = parts.next()?.trim();
-            if reference.is_empty() {
+            if oid.is_empty() || reference.is_empty() {
                 return None;
             }
-            let message = parts.next().unwrap_or("").trim().to_string();
             let relative_date = parts.next().unwrap_or("").trim().to_string();
-            Some(GitStashEntry { reference: reference.to_string(), message, relative_date })
+            let message = parts.next().unwrap_or("").trim().to_string();
+            Some(GitStashEntry {
+                reference: reference.to_string(),
+                oid: oid.to_string(),
+                message,
+                relative_date,
+            })
         })
         .collect()
 }
@@ -1459,11 +1517,11 @@ pub fn parse_blame_porcelain(raw: &str) -> Option<GitBlameLine> {
 }
 
 pub fn checkout_ours_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "--ours".into(), "--".into(), path.into()]
+    ["checkout".into(), "--ours".into(), "--".into(), literal_pathspec(path)]
 }
 
 pub fn checkout_theirs_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "--theirs".into(), "--".into(), path.into()]
+    ["checkout".into(), "--theirs".into(), "--".into(), literal_pathspec(path)]
 }
 
 /// One Git merge-conflict marker block (`<<<<<<<` ... `=======` ... `>>>>>>>`).
@@ -1565,6 +1623,11 @@ pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConfli
             if has_incoming {
                 out.extend(block.incoming.split('\n'));
             }
+        }
+    }
+    if block.end_line + 1 == lines.len() && !lines[block.end_line].ends_with('\r') {
+        if let Some(last) = out.last_mut() {
+            *last = last.trim_end_matches('\r');
         }
     }
     out.extend_from_slice(&lines[block.end_line + 1..]);
@@ -2025,16 +2088,26 @@ mod tests {
 
     #[test]
     fn latexdiff_plan_flattens_and_follows_the_build_engine() {
-        assert_eq!(latexdiff_args("abc123", "main.tex"), ["--git", "--flatten", "--force", "-r", "abc123", "main.tex"]);
+        assert_eq!(
+            latexdiff_args("abc123", "main.tex", "/tmp/o"),
+            ["--git", "--flatten", "--dir=/tmp/o", "-r", "abc123", "main.tex"]
+        );
         assert_eq!(latexdiff_output("main.tex", "abc123"), "main-diffabc123.tex");
         assert_eq!(
-            latexdiff_compile_args("xelatex -interaction=nonstopmode -synctex=1 {file}", "m-diffa.tex", "/tmp/o"),
-            ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"]
+            latexdiff_compile_args("xelatex -interaction=nonstopmode -synctex=1 {file}", "/tmp/o/m-diffa.tex", "/tmp/o"),
+            ["-pdfxe", "-norc", "-interaction=nonstopmode", "-outdir=/tmp/o", "/tmp/o/m-diffa.tex"]
         );
         assert_eq!(latexdiff_compile_args("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua");
         assert_eq!(latexdiff_compile_args("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe");
         assert_eq!(latexdiff_compile_args("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua");
         assert_eq!(latexdiff_compile_args("", "x.tex", "o")[0], "-pdf");
+        assert!(validate_latexdiff_inputs("abc123", "main.tex").is_ok());
+        assert!(validate_latexdiff_inputs("abc123", "my paper.tex").is_ok());
+        assert!(validate_latexdiff_inputs("abc123", "a\"b.tex").is_err());
+        assert!(validate_latexdiff_inputs("abc123", "-evil.tex").is_err());
+        assert!(validate_latexdiff_inputs("abc123", "sub/main.tex").is_err());
+        assert!(validate_latexdiff_inputs("-bad", "main.tex").is_err());
+        assert!(validate_latexdiff_inputs("abc;id", "main.tex").is_err());
     }
 
     #[test]
@@ -2135,10 +2208,13 @@ mod tests {
     fn stash_blame_and_conflict_helpers() {
         assert_eq!(stash_push_args(""), ["stash", "push", "-u"]);
         assert_eq!(stash_push_args("wip"), ["stash", "push", "-u", "-m", "wip"]);
+        assert_eq!(stash_apply_args("deadbeef"), ["stash", "apply", "deadbeef"]);
+        assert_eq!(stash_rev_parse_args("stash@{0}"), ["rev-parse", "--verify", "--quiet", "stash@{0}"]);
         assert_eq!(stash_pop_args("stash@{0}"), ["stash", "pop", "stash@{0}"]);
         assert_eq!(stash_drop_args("stash@{1}"), ["stash", "drop", "stash@{1}"]);
-        let stashes = parse_stash_list("stash@{0}\x1fWIP on main: intro\x1f2 hours ago\n");
+        let stashes = parse_stash_list("0123456789abcdef0123456789abcdef01234567\x1fstash@{0}\x1f2 hours ago\x1fWIP on main: intro\n");
         assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].oid, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(stashes[0].reference, "stash@{0}");
         assert_eq!(stashes[0].message, "WIP on main: intro");
         assert_eq!(stashes[0].relative_date, "2 hours ago");
@@ -2160,8 +2236,10 @@ mod tests {
         let uncomm = parse_blame_porcelain("0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n").unwrap();
         assert!(uncomm.uncommitted);
 
-        assert_eq!(checkout_ours_args("main.tex"), ["checkout", "--ours", "--", "main.tex"]);
-        assert_eq!(checkout_theirs_args("main.tex"), ["checkout", "--theirs", "--", "main.tex"]);
+        assert_eq!(checkout_ours_args("main.tex"), ["checkout", "--ours", "--", ":(literal)main.tex"]);
+        assert_eq!(checkout_theirs_args("main.tex"), ["checkout", "--theirs", "--", ":(literal)main.tex"]);
+        assert_eq!(stage_args("chapter[1].tex"), ["add", "--", ":(literal)chapter[1].tex"]);
+        assert_eq!(stage_args(":colon.tex"), ["add", "--", ":(literal):colon.tex"]);
 
         let conflicted = "before\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> branch\nafter\n";
         let blocks = find_conflict_blocks(conflicted);
@@ -2187,5 +2265,12 @@ mod tests {
         // Banner "========" is not a conflict separator.
         let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n";
         assert!(find_conflict_blocks(banner).is_empty());
+
+        // CRLF merge conflicts must be detected and resolved while preserving CRLF endings.
+        let crlf = "before\r\n<<<<<<< HEAD\r\nours line\r\n||||||| base\r\nbase line\r\n=======\r\ntheirs line\r\n>>>>>>> branch\r\nafter\r\n";
+        assert_eq!(find_conflict_blocks(crlf).len(), 1);
+        assert_eq!(resolve_conflict_at_line(crlf, 2, GitConflictChoice::Current).unwrap(), "before\r\nours line\r\nafter\r\n");
+        assert_eq!(resolve_conflict_at_line(crlf, 2, GitConflictChoice::Incoming).unwrap(), "before\r\ntheirs line\r\nafter\r\n");
+        assert_eq!(resolve_conflict_at_line(crlf, 0, GitConflictChoice::Both).unwrap(), "before\r\nours line\r\ntheirs line\r\nafter\r\n");
     }
 }

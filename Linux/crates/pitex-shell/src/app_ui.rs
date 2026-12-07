@@ -567,6 +567,8 @@ pub struct AppState {
     pub tx: Option<Sender<WorkspaceMessage>>,
     /// Change awaiting the discard confirmation dialog (`discardTarget`).
     pub git_pending_discard: Option<GitChange>,
+    /// Stash awaiting the drop confirmation dialog (`dropStashTarget`).
+    pub git_pending_stash_drop: Option<git_core::GitStashEntry>,
     /// Guards the branch dropdown's `selected` notify while a refresh
     /// re-splices the model — otherwise the programmatic selection would
     /// read as a user branch switch.
@@ -759,6 +761,7 @@ impl AppState {
             autosave_flag: Rc::new(Cell::new(false)),
             tx: Some(tx),
             git_pending_discard: None,
+            git_pending_stash_drop: None,
             git_branch_updating: Cell::new(false),
             pending_remote_save: None,
             queued_remote_save: None,
@@ -2379,7 +2382,17 @@ impl AppState {
     pub fn refresh_after_document_change(&mut self) {
         // The resolved main document may have changed with the edit.
         self.sync_equation_preview();
+        let clean = self
+            .model
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
+        if !clean {
+            self.model.git_blame_request.set(self.model.git_blame_request.get().wrapping_add(1));
+            self.model.active_line_blame = None;
+        }
         self.refresh_footer();
+        self.refresh_blame_footer();
         self.refresh_tabs();
         self.refresh_sidebar();
         self.refresh_conflict_banner();
@@ -6443,9 +6456,19 @@ impl AppState {
 
     pub fn refresh_blame_footer(&self) {
         let has_doc = self.model.active_document_url.is_some();
+        let clean = self
+            .model
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
         UI.with(|ui| {
             if let Some(btn) = ui.footer_blame_btn.borrow().as_ref() {
                 btn.set_visible(has_doc);
+                btn.set_sensitive(has_doc && clean);
+                btn.set_tooltip_text(Some(&tr(
+                    self.language,
+                    if clean { "git.blame" } else { "git.blame_unsaved" },
+                )));
             }
             if let Some(btn) = ui.footer_blame_text.borrow().as_ref() {
                 if has_doc {
@@ -6824,12 +6847,12 @@ impl AppState {
                         pop_btn.add_css_class("flat");
                         pop_btn.set_sensitive(!busy);
                         {
-                            let r = entry.reference.clone();
+                            let entry = entry.clone();
                             let pop_ref = pop_ref.clone();
                             pop_btn.connect_clicked(move |_| {
                                 if let Some(p) = &pop_ref { p.popdown(); }
-                                let r = r.clone();
-                                with_app_state_mut(move |s| s.git_stash_pop(&r));
+                                let entry = entry.clone();
+                                with_app_state_mut(move |s| s.git_stash_pop(&entry));
                             });
                         }
                         row.append(&pop_btn);
@@ -6838,12 +6861,15 @@ impl AppState {
                         drop_btn.add_css_class("destructive-action");
                         drop_btn.set_sensitive(!busy);
                         {
-                            let r = entry.reference.clone();
+                            let entry = entry.clone();
                             let pop_ref = pop_ref.clone();
                             drop_btn.connect_clicked(move |_| {
                                 if let Some(p) = &pop_ref { p.popdown(); }
-                                let r = r.clone();
-                                with_app_state_mut(move |s| s.git_stash_drop(&r));
+                                let entry = entry.clone();
+                                with_app_state_mut(move |s| {
+                                    s.git_pending_stash_drop = Some(entry);
+                                    s.git_stash_drop_dialog();
+                                });
                             });
                         }
                         row.append(&drop_btn);
@@ -6971,6 +6997,47 @@ impl AppState {
                     if let Some(change) = st.git_pending_discard.take() {
                         st.git_discard(&change);
                     }
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    /// Drop Stash confirmation — consistent with `git_discard_dialog`.
+    #[allow(deprecated)]
+    pub fn git_stash_drop_dialog(&mut self) {
+        let Some(entry) = self.git_pending_stash_drop.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let label = if entry.message.is_empty() {
+            entry.reference.clone()
+        } else {
+            format!("{}: {}", entry.reference, entry.message)
+        };
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &tr1(lang, "git.stash_drop_confirm", &label),
+        );
+        dialog.add_button(&tr(lang, "git.cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "git.stash_drop"), gtk4::ResponseType::Accept)
+            .add_css_class("destructive-action");
+        dialog.connect_response(|d, response| {
+            if response == gtk4::ResponseType::Accept {
+                with_app_state_mut(|st| {
+                    if let Some(entry) = st.git_pending_stash_drop.take() {
+                        st.git_stash_drop(&entry);
+                    }
+                });
+            } else {
+                with_app_state_mut(|st| {
+                    st.git_pending_stash_drop = None;
                 });
             }
             d.close();
@@ -17188,6 +17255,123 @@ mod split_editor_tests {
         // Toggle off closes passive pane.
         state.borrow_mut().toggle_split_editor();
         assert!(state.borrow().editor_split.is_none());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod git_ui_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    #[allow(deprecated)]
+    fn git_stash_drop_dialog_and_dirty_blame_ui() {
+        let root = std::env::temp_dir().join(format!(
+            "pitex-git-ui-proof-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("main.tex");
+        std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nBase.\n\\end{document}\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&root).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@pitex.local"]);
+        git(&["config", "user.name", "Pitex GTK Test"]);
+        git(&["add", "main.tex"]);
+        git(&["commit", "-m", "initial"]);
+        std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nStashed.\n\\end{document}\n").unwrap();
+        git(&["stash", "push", "-u", "-m", "my wip"]);
+
+        let app = libadwaita::Application::builder()
+            .application_id("org.pitex.test.gituiproof")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        connect_workspace_open_events(&app, "git-ui-proof");
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let drive = |label: &str, timeout: Duration, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                while context.pending() { context.iteration(false); }
+                if condition() { break; }
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        state.borrow_mut().open_selected(main.clone());
+        drive("project ready", Duration::from_secs(15), &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready)
+                && state.borrow().editor.is_some()
+        });
+        {
+            let mut st = state.borrow_mut();
+            st.model.console_section = crate::model::ConsoleSection::Git;
+            st.model.bottom_panel_visible = true;
+            st.model.refresh_git();
+        }
+        drive("stash list loaded", Duration::from_secs(10), &|| {
+            !state.borrow().model.git_stashes.is_empty()
+        });
+
+        // #22: blame button is enabled when clean, disabled with explanation when dirty.
+        let blame_sensitive = || {
+            UI.with(|ui| ui.footer_blame_btn.borrow().as_ref().map(|b| b.is_sensitive()))
+        };
+        let blame_tooltip = || {
+            UI.with(|ui| ui.footer_blame_btn.borrow().as_ref().and_then(|b| b.tooltip_text()).map(|s| s.to_string()))
+        };
+        assert_eq!(blame_sensitive(), Some(true));
+        {
+            let editor = state.borrow().editor.as_ref().unwrap().clone();
+            let buf = editor.buffer();
+            buf.begin_user_action();
+            buf.insert(&mut buf.start_iter(), "% unsaved edit\n");
+            buf.end_user_action();
+        }
+        drive("blame disabled when dirty", Duration::from_secs(5), &|| blame_sensitive() == Some(false));
+        assert_eq!(
+            blame_tooltip().as_deref(),
+            Some(tr(state.borrow().language, "git.blame_unsaved").as_str())
+        );
+
+        // #7 + Drop Stash confirmation dialog: Cancel keeps stash, Accept drops it.
+        let dialogs = || {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::MessageDialog>().ok())
+                .collect::<Vec<_>>()
+        };
+        let entry = state.borrow().model.git_stashes[0].clone();
+        state.borrow_mut().git_pending_stash_drop = Some(entry.clone());
+        state.borrow_mut().git_stash_drop_dialog();
+        drive("cancel dialog shown", Duration::from_secs(5), &|| !dialogs().is_empty());
+        dialogs()[0].response(gtk4::ResponseType::Cancel);
+        drive("cancel dialog closed", Duration::from_secs(5), &|| dialogs().is_empty());
+        assert!(!git(&["stash", "list"]).trim().is_empty(), "Cancel must not drop the stash");
+
+        state.borrow_mut().git_pending_stash_drop = Some(entry);
+        state.borrow_mut().git_stash_drop_dialog();
+        drive("accept dialog shown", Duration::from_secs(5), &|| !dialogs().is_empty());
+        dialogs()[0].response(gtk4::ResponseType::Accept);
+        drive("stash dropped after Accept", Duration::from_secs(10), &|| {
+            !state.borrow().model.git_busy && git(&["stash", "list"]).trim().is_empty()
+        });
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
