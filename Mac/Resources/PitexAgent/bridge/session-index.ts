@@ -149,7 +149,10 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWork
         // Taken over as stale: the update finishes unlocked, as before the lock.
       }
     };
-    if (change(index, stillWorking)) saveIndex(sessionDir, index);
+    if (change(index, stillWorking)) {
+      stillWorking();
+      saveIndex(sessionDir, index);
+    }
   } finally {
     if (locked) {
       try {

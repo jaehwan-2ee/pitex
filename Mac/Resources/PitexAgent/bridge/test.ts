@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -65,27 +65,37 @@ test("bridges writing one session index at once keep every entry", async () => {
     const perWriter = 15;
     const start = Date.now() + 1_000;
     const readerScript = `import { loadIndex } from ${JSON.stringify(module)};
-Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${start} - Date.now()));
+const pause = new Int32Array(new SharedArrayBuffer(4));
+Atomics.wait(pause, 0, 0, Math.max(0, ${start} - Date.now()));
 const stop = Date.now() + 20_000;
-while (Date.now() < stop) loadIndex(${JSON.stringify(dir)});`;
-    const readers = Array.from({ length: 2 }, () =>
-      spawn(process.execPath, ["--input-type=module", "-e", readerScript], { stdio: "inherit" })
-    );
-    try {
-      await Promise.all(
-        Array.from({ length: writers }, (_, writer) => {
-          const script = `import { rememberSession } from ${JSON.stringify(module)};
+while (Date.now() < stop) { loadIndex(${JSON.stringify(dir)}); Atomics.wait(pause, 0, 0, 1); }`;
+    const reader = spawn(process.execPath, ["--input-type=module", "-e", readerScript], { stdio: "inherit" });
+    const writerChildren = Array.from({ length: writers }, (_, writer) => {
+      const script = `import { rememberSession } from ${JSON.stringify(module)};
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${start} - Date.now()));
 for (let i = 0; i < ${perWriter}; i++) rememberSession(${JSON.stringify(dir)}, ${JSON.stringify(dir)} + "/w${writer}-" + i + ".jsonl", "t${writer}-" + i);`;
-          const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
-          return new Promise<void>((resolve, reject) =>
-            child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${writer} exited ${code}`))))
-          );
-        })
+      return spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
+    });
+    const waitExit = (child: ReturnType<typeof spawn>) =>
+      new Promise<void>((resolve) =>
+        child.exitCode !== null || child.signalCode !== null ? resolve() : child.once("exit", () => resolve())
       );
+    try {
+      await Promise.all(
+        writerChildren.map(
+          (child, writer) =>
+            new Promise<void>((resolve, reject) =>
+              child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${writer} exited ${code}`))))
+            )
+        )
+      );
+      assert.equal(reader.exitCode, null, "concurrent reader should still be running");
     } finally {
-      for (const reader of readers) reader.kill();
-      await Promise.all(readers.map((reader) => new Promise<void>((resolve) => (reader.exitCode !== null || reader.signalCode !== null ? resolve() : reader.once("exit", () => resolve())))));
+      reader.kill();
+      for (const child of writerChildren) {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+      }
+      await Promise.all([waitExit(reader), ...writerChildren.map(waitExit)]);
     }
     assert.equal(Object.keys(loadIndex(dir).sessions).length, writers * perWriter);
   } finally {
@@ -103,8 +113,7 @@ test("saveIndex retries transient EPERM/EBUSY/EACCES renames and removes its tem
     saveIndex(dir, index, (from, to) => {
       const code = transient[calls++];
       if (code) throw fsError(code);
-      writeFileSync(to, readFileSync(from));
-      rmSync(from, { force: true });
+      renameSync(from, to);
     });
     assert.equal(calls, 4);
     assert.equal(loadIndex(dir).sessions["/a.jsonl"]?.threadId, "t1");
