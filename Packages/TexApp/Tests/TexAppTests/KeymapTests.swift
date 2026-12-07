@@ -106,4 +106,12 @@ final class KeymapTests: XCTestCase {
         XCTAssertFalse(defaults.contains(nil))
         XCTAssertEqual(Set(defaults).count, defaults.count)
     }
+
+    /// Every E command with a default shortcut lives in `Keymap.commands`.
+    func testEveryDefaultShortcutCommandIsInTable() {
+        let ids = Set(Keymap.commands.map(\.id))
+        for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor"] {
+            XCTAssertTrue(ids.contains(required), "Missing keybinding row for \(required)")
+        }
+    }
 }

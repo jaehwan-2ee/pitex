@@ -65,6 +65,7 @@ struct EditorContainerView: NSViewRepresentable {
     var onImagePaste: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)?
     /// Modal Vim keybindings (`EditorFeature.VimState`), off by default.
     var vimMode: Bool = false
+    var isFocusedPane: Bool = true
     var onVimStatusChange: (@MainActor (String?) -> Void)?
     var onVimSave: (@MainActor () -> Void)?
     var onVimClose: (@MainActor () -> Void)?
@@ -329,7 +330,11 @@ struct EditorContainerView: NSViewRepresentable {
             context.coordinator.vimState = VimState()
             let status = vimMode ? context.coordinator.vimState.status : nil
             DispatchQueue.main.async { onVimStatusChange?(status) }
+        } else if vimMode && isFocusedPane && !context.coordinator.wasFocusedPane {
+            let status = context.coordinator.vimState.status
+            DispatchQueue.main.async { onVimStatusChange?(status) }
         }
+        context.coordinator.wasFocusedPane = isFocusedPane
         adapter.onFileDrop = onFileDrop
         adapter.onImagePaste = onImagePaste
         context.coordinator.scrollSync = scrollSync
@@ -350,18 +355,15 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.gutter?.issues = issues
         context.coordinator.gutter?.gitHeadText = gitHeadText
         context.coordinator.underline(issues)
-        // `completion` is a value input — if it arrived after makeNSView
-        // ran (e.g. a body re-eval mid-open), bind it on the update pass
-        // rather than leaving the overlay orphaned for the session.
-        if let completion, context.coordinator.completion !== completion {
-            context.coordinator.completion = completion
+        // `completion` and `equationPreview` are value inputs: they can arrive
+        // after makeNSView ran (a body re-eval mid-open), and in a split editor
+        // they follow focus between panes that stay mounted. Bind on every pass.
+        context.coordinator.completion = completion
+        if let completion, completion.overlay !== context.coordinator.ghost {
             completion.overlay = context.coordinator.ghost
         }
-        // Same late-binding rule for the equation preview.
-        if let equationPreview, context.coordinator.equationPreview !== equationPreview {
-            context.coordinator.equationPreview = equationPreview
-            equationPreview.attach(textView: adapter.textView, scrollView: scrollView)
-        }
+        context.coordinator.equationPreview = equationPreview
+        equationPreview?.attach(textView: adapter.textView, scrollView: scrollView)
         // Re-applying fonts/colors and repainting every overlay on each
         // SwiftUI pass costs an O(document) minimap draw per keystroke; only
         // re-apply when an appearance input actually changed.
@@ -415,6 +417,7 @@ struct EditorContainerView: NSViewRepresentable {
         var multiCursorCommandObservers: [NSObjectProtocol] = []
         var vimMonitor: Any?
         var vimEnabled = false
+        var wasFocusedPane = true
         var vimState = VimState()
         var onVimStatusChange: (@MainActor (String?) -> Void)?
         var onVimSave: (@MainActor () -> Void)?

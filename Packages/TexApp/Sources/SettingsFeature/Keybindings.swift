@@ -149,6 +149,7 @@ public struct Keymap: Equatable, Sendable {
         KeyCommand("sidebar", "command.toggle_sidebar", "cmd+t"),
         KeyCommand("foldall", "command.fold_all", "cmd+opt+shift+left"),
         KeyCommand("unfoldall", "command.unfold_all", "cmd+opt+shift+right"),
+        KeyCommand("spliteditor", "command.split_editor", "cmd+\\"),
         KeyCommand("find", "editor.find", "cmd+f"),
         KeyCommand("projectfind", "command.find_in_project", "cmd+shift+f"),
         KeyCommand("settings", "command.settings", "cmd+,"),

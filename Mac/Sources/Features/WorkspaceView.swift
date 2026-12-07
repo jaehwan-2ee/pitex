@@ -1,5 +1,6 @@
 import AppKit
 import GitCore
+import EditorMacAdapter
 import LanguageCore
 import ProjectFeature
 import SwiftUI
@@ -488,56 +489,14 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private var editor: some View {
-        if let environment = workspace.environment {
-            EditorContainerView(
-                adapter: environment.editor,
-                minimapVisible: settingsStore.minimap,
-                foldingEnabled: settingsStore.codeFolding,
-                tabWidth: Int(settingsStore.settings.editor.tabWidth),
-                insertsSpaces: settingsStore.settings.editor.insertsSpaces,
-                wrapsLines: settingsStore.settings.editor.wrapsLines,
-                spellCheckEnabled: settingsStore.spellCheck,
-                completesDelimiters: settingsStore.settings.editor.completesDelimiters,
-                spellCheckLanguage: settingsStore.spellCheckLanguage,
-                applySpellCheckLanguage: SettingsStore.applySpellCheckLanguage,
-                snippetLibrary: settingsStore.snippets,
-                completion: workspace.completion,
-                onSyncRequest: { line, column in
-                    Task { await workspace.syncForward(line: line, column: column) }
-                },
-                onBuildRequest: {
-                    Task { await workspace.startBuild() }
-                },
-                scrollSync: workspace.activeDocumentIsMarkdown ? workspace.markdownScrollSync : nil,
-                equationPreview: workspace.equationPreview,
-                issues: workspace.activeIssues,
-                gitHeadText: workspace.activeGitHeadText,
-                onFileDrop: { [weak workspace] urls, option in
-                    workspace?.dropSnippetForEditor(urls: urls, optionPressed: option)
-                },
-                onImagePaste: { [weak workspace] png, selection in
-                    workspace?.pasteImageForEditor(png, replacing: selection) ?? false
-                },
-                vimMode: settingsStore.vimMode,
-                onVimStatusChange: { workspace.vimStatus = $0 },
-                onVimSave: { Task { await workspace.save() } },
-                onVimClose: {
-                    if let url = workspace.activeDocumentURL {
-                        Task { await workspace.closeDocument(url) }
-                    }
-                },
-                onVimSaveAndClose: {
-                    if let url = workspace.activeDocumentURL {
-                        Task {
-                            await workspace.save()
-                            await workspace.closeDocument(url)
-                        }
-                    }
-                }
-            )
-                .id(ObjectIdentifier(environment.editor))
+        if workspace.environment != nil {
+            // Keyed by editor, each pane keeps its NSView through focus swaps
+            // and when the split closes: folds, scroll and undo survive.
+            HStack(spacing: 1) {
+                ForEach(workspace.editorPanes, id: \.self) { editorPane($0) }
+            }
+                .background(Color(nsColor: .separatorColor))
                 .disabled(workspace.fileOperationsInFlight > 0)
-                .accessibilityIdentifier("pitex.editor")
                 // Appearance edits (theme/font/colors) re-apply through
                 // updateNSView and a fresh highlight pass.
                 .onChange(of: appearance.colorRevision) { workspace.rehighlight() }
@@ -546,6 +505,73 @@ struct WorkspaceView: View {
             ContentUnavailableView("editor.no_document", systemImage: "doc")
                 .accessibilityIdentifier("pitex.editor.empty")
         }
+    }
+
+    /// One editor pane. Only the focused one drives completion, the equation
+    /// preview and Markdown scroll sync.
+    private func editorPane(_ adapter: EditorMacAdapter) -> some View {
+        let focused = adapter === workspace.environment?.editor
+        return EditorContainerView(
+            adapter: adapter,
+            minimapVisible: settingsStore.minimap,
+            foldingEnabled: settingsStore.codeFolding,
+            tabWidth: Int(settingsStore.settings.editor.tabWidth),
+            insertsSpaces: settingsStore.settings.editor.insertsSpaces,
+            wrapsLines: settingsStore.settings.editor.wrapsLines,
+            spellCheckEnabled: settingsStore.spellCheck,
+            completesDelimiters: settingsStore.settings.editor.completesDelimiters,
+            spellCheckLanguage: settingsStore.spellCheckLanguage,
+            applySpellCheckLanguage: SettingsStore.applySpellCheckLanguage,
+            snippetLibrary: settingsStore.snippets,
+            completion: focused ? workspace.completion : nil,
+            onSyncRequest: { line, column in
+                Task {
+                    // ⌘-click in the passive pane focuses it; SyncTeX reads the focused document.
+                    if adapter !== workspace.environment?.editor { await workspace.focusPassivePane() }
+                    await workspace.syncForward(line: line, column: column)
+                }
+            },
+            onBuildRequest: {
+                Task { await workspace.startBuild() }
+            },
+            scrollSync: focused && workspace.activeDocumentIsMarkdown ? workspace.markdownScrollSync : nil,
+            equationPreview: focused ? workspace.equationPreview : nil,
+            issues: workspace.issues(for: focused ? workspace.activeDocumentURL : workspace.splitPane?.split.other),
+            gitHeadText: focused ? workspace.activeGitHeadText : nil,
+            onFileDrop: { [weak workspace] urls, option in
+                workspace?.dropSnippetForEditor(urls: urls, optionPressed: option)
+            },
+            onImagePaste: { [weak workspace] png, selection in
+                workspace?.pasteImageForEditor(png, replacing: selection) ?? false
+            },
+            vimMode: settingsStore.vimMode,
+            isFocusedPane: focused,
+            onVimStatusChange: { [weak workspace] status in
+                if adapter === workspace?.environment?.editor {
+                    workspace?.vimStatus = status
+                }
+            },
+            onVimSave: { Task { await workspace.save() } },
+            onVimClose: {
+                if let url = workspace.activeDocumentURL {
+                    Task { await workspace.closeDocument(url) }
+                }
+            },
+            onVimSaveAndClose: {
+                if let url = workspace.activeDocumentURL {
+                    Task {
+                        await workspace.save()
+                        await workspace.closeDocument(url)
+                    }
+                }
+            }
+        )
+            .accessibilityIdentifier(focused ? "pitex.editor" : "pitex.editor.secondary")
+            .overlay(alignment: .top) {
+                if focused, workspace.splitPane != nil {
+                    Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
+                }
+            }
     }
 
     /// Bottom icon row under the editor: panel toggles on the left, word

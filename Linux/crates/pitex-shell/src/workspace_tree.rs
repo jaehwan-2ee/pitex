@@ -1543,6 +1543,7 @@ impl AppState {
 
     fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
         let active_moved = self.model.adopt_moved_paths(moves);
+        self.adopt_split_after_moves(moves);
         self.model.rescan_project();
         if active_moved {
             self.mount_active_session_after_rebind();
@@ -1864,6 +1865,7 @@ impl AppState {
             move |st, (trashed, error)| {
                 if !trashed.is_empty() {
                     st.model.close_documents_under(&trashed);
+                    st.drop_split_under(&trashed);
                     st.model.rescan_project();
                     st.restart_embedded_preview();
                     st.refresh_after_document_change();
@@ -2270,6 +2272,7 @@ impl AppState {
                     .collect();
                 if !replaced.is_empty() {
                     st.model.close_documents_under(&replaced);
+                    st.drop_split_under(&replaced);
                 }
                 if !created.is_empty() {
                     st.model.rescan_project();
@@ -2371,6 +2374,7 @@ impl AppState {
                     .collect();
                 if !replaced.is_empty() {
                     st.model.close_documents_under(&replaced);
+                    st.drop_split_under(&replaced);
                 }
                 if !moved.is_empty() {
                     st.finish_after_moves(&moved, offer_ref_update);

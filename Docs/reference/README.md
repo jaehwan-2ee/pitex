@@ -36,6 +36,7 @@ App shortcuts can be changed or unbound in **Settings → Keyboard Shortcuts** (
 | Left Sidebar | `⌘T` | `Ctrl+T` |
 | Right Sidebar | `⌘⌥P` | `Ctrl+Alt+P` |
 | Bottom panel | — | `Ctrl+Shift+Y` |
+| Split editor | `⌘\` | `Ctrl+\` |
 | Exact equation preview | `⌥⌘E` | `Ctrl+Alt+E` |
 
 ## Delimiters

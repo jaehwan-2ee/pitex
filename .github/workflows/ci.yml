@@ -535,6 +535,9 @@ jobs:
       - name: Vim mode attaches GtkSourceVimIMContext and detaches cleanly
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib vim_mode_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Split editor shows two files side by side and swaps focus
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib split_editor_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Issue gutter marks and Next/Previous Issue
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib issue_navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

@@ -41,6 +41,7 @@ pub const COMMANDS: &[(&str, &str, &[&str])] = &[
     ("sidebar", "command.toggle_sidebar", &["<Control>t"]),
     ("foldall", "command.fold_all", &["<Control><Alt><Shift>Left"]),
     ("unfoldall", "command.unfold_all", &["<Control><Alt><Shift>Right"]),
+    ("spliteditor", "command.split_editor", &["<Control>backslash"]),
     ("find", "editor.find", &["<Control>f"]),
     ("projectfind", "command.find_in_project", &["<Control><Shift>f"]),
     ("settings", "command.settings", &["<Control>comma"]),
@@ -301,6 +302,15 @@ mod tests {
             for accel in *defaults {
                 assert!(accels.insert(accel), "duplicate default {accel}");
             }
+        }
+    }
+
+    /// Every E command with a default shortcut lives in `COMMANDS`.
+    #[test]
+    fn every_default_shortcut_command_is_in_table() {
+        let ids: std::collections::HashSet<&str> = COMMANDS.iter().map(|(id, _, _)| *id).collect();
+        for required in ["foldall", "unfoldall", "addnextoccurrence", "selectalloccurrences", "spliteditor"] {
+            assert!(ids.contains(required), "missing keybinding row for {required}");
         }
     }
 }

@@ -5,6 +5,7 @@ pub mod editor_text;
 pub mod fold;
 pub mod snippets;
 pub mod multi_cursor;
+pub mod editor_split;
 pub mod equation_preview;
 
 use app_ports::{DocumentMutation, DocumentTextRange};
