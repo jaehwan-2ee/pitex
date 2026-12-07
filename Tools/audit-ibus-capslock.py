@@ -34,8 +34,8 @@ app = Gtk.Application(application_id='app.pitex.InputAudit')
 app.register()
 window = Gtk.ApplicationWindow(application=app, title='Pitex Caps Lock toolkit audit', default_width=600, default_height=300)
 actions = {}
-source = (Path(__file__).resolve().parents[1] / 'Linux/crates/pitex-shell/src/app_ui.rs').read_text()
-accelerators = re.findall(r'app\.set_accels_for_action\("win\.([^\"]+)", &\["([^\"]+)"\]\);', source)
+source = (Path(__file__).resolve().parents[1] / 'Linux/crates/pitex-shell/src/keybindings.rs').read_text()
+accelerators = re.findall(r'\("(\w+)", "[^"]+", &\["([^"]+)"\]\),', source)
 assert len(accelerators) >= 18
 def activated(action, parameter):
     actions[action.get_name()] += 1

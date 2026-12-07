@@ -296,6 +296,10 @@ final class SettingsStore: ObservableObject {
     @Published var lastSSHConnectionID: UUID? {
         didSet { UserDefaults.standard.set(lastSSHConnectionID?.uuidString, forKey: "pitex.pref.ssh.lastConnection") }
     }
+    /// Settings → Keyboard Shortcuts; the menus read it live.
+    @Published var keymap: Keymap {
+        didSet { UserDefaults.standard.set(keymap.overrides, forKey: Keymap.preferenceKey) }
+    }
     private static let settingsKey = "dev.pitex.settings"
 
     init() {
@@ -341,6 +345,7 @@ final class SettingsStore: ObservableObject {
         referenceHoverEnabled = true
         sshConnections = []
         lastSSHConnectionID = nil
+        keymap = Keymap()
         reload()
     }
 
@@ -410,6 +415,7 @@ final class SettingsStore: ObservableObject {
         sshConnections = defaults.data(forKey: "pitex.pref.ssh.connections")
             .flatMap { try? JSONDecoder().decode([SSHConnection].self, from: $0) } ?? []
         lastSSHConnectionID = defaults.string(forKey: "pitex.pref.ssh.lastConnection").flatMap(UUID.init(uuidString:))
+        keymap = Keymap(overrides: defaults.dictionary(forKey: Keymap.preferenceKey)?.compactMapValues { $0 as? String } ?? [:])
     }
 
     /// Missing or unknown `pitex.pref.markdown.theme` resolves to `system`.
@@ -510,6 +516,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
     case compile
     case markdown
     case editor
+    case shortcuts
     case appearance
     case ai
     case ssh
@@ -522,6 +529,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .compile: "settings.tab.compile"
         case .markdown: "settings.tab.markdown"
         case .editor: "settings.tab.editor"
+        case .shortcuts: "settings.tab.shortcuts"
         case .appearance: "settings.tab.appearance"
         case .ai: "settings.tab.ai"
         case .ssh: "settings.tab.ssh"
@@ -534,6 +542,7 @@ private enum SettingsTab: String, CaseIterable, Identifiable {
         case .compile: "hammer"
         case .markdown: "doc.richtext"
         case .editor: "textformat"
+        case .shortcuts: "keyboard"
         case .appearance: "paintpalette"
         case .ai: "wand.and.stars"
         case .ssh: "network"
@@ -572,6 +581,7 @@ struct SettingsView: View {
                 case .compile: compileTab
                 case .markdown: markdownTab
                 case .editor: editorTab
+                case .shortcuts: ShortcutsSettingsPane(store: store)
                 case .appearance: appearanceTab
                 case .ai: aiTab
                 case .ssh: SSHSettingsPane(store: store)
@@ -587,9 +597,9 @@ struct SettingsView: View {
             }
             .padding(12)
         }
-        // Wide enough for all seven tabs on one line in every locale
+        // Wide enough for all eight tabs on one line in every locale
         // (Russian and Vietnamese titles are the longest).
-        .frame(minWidth: 900, minHeight: 560)
+        .frame(minWidth: 1020, minHeight: 560)
     }
 
     /// Segmented capsule strip matching the reference settings window.
@@ -601,9 +611,9 @@ struct SettingsView: View {
                 } label: {
                     Label(tab.titleKey, systemImage: tab.systemImage)
                         .font(.callout)
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .frame(minWidth: 86)
+                        .frame(minWidth: 76)
                         .background(
                             selectedTab == tab
                                 ? AnyShapeStyle(.selection)
@@ -1776,6 +1786,177 @@ enum DefaultEditorRegistration {
             NSWorkspace.shared.setDefaultApplication(
                 at: Bundle.main.bundleURL, toOpen: type
             ) { _ in }
+        }
+    }
+}
+
+extension KeyShortcut {
+    var swiftUI: KeyboardShortcut {
+        var mods: EventModifiers = []
+        if modifiers.contains(.command) { mods.insert(.command) }
+        if modifiers.contains(.control) { mods.insert(.control) }
+        if modifiers.contains(.option) { mods.insert(.option) }
+        if modifiers.contains(.shift) { mods.insert(.shift) }
+        return KeyboardShortcut(KeyEquivalent(character), modifiers: mods)
+    }
+}
+
+extension View {
+    func keyboardShortcut(_ shortcut: KeyShortcut?) -> some View {
+        self.keyboardShortcut(shortcut?.swiftUI)
+    }
+}
+
+/// Settings → Keyboard Shortcuts: one row per `Keymap.commands` entry.
+/// Clicking a shortcut records the next chord (Esc cancels, Backspace or
+/// Delete unbinds); every change updates `store.keymap` and the menus live.
+private struct ShortcutsSettingsPane: View {
+    @ObservedObject var store: SettingsStore
+    @State private var recordingID: String?
+    @State private var movedNote: (id: String, text: String)?
+    @State private var keyMonitor: Any?
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(Keymap.commands, id: \.id) { command in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(LocalizedStringKey(command.titleKey))
+                            if movedNote?.id == command.id, let note = movedNote?.text {
+                                Text(note)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            toggleRecording(command.id)
+                        } label: {
+                            Text(buttonLabel(for: command.id))
+                                .monospacedDigit()
+                                .frame(minWidth: 84)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(recordingID == command.id ? .accentColor : nil)
+                        .accessibilityIdentifier("pitex.settings.shortcuts.row.\(command.id)")
+
+                        let overridden = store.keymap.isOverridden(command.id)
+                        Button {
+                            stopRecording()
+                            let lost = store.keymap.reset(command.id)
+                            updateMovedNote(for: command.id, displaced: lost)
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("settings.shortcuts.reset")
+                        .opacity(overridden ? 1 : 0)
+                        .disabled(!overridden)
+                    }
+                }
+            } header: {
+                Text("settings.tab.shortcuts")
+            } footer: {
+                Text("settings.shortcuts.note")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                HStack {
+                    Spacer()
+                    Button("settings.shortcuts.reset_all") {
+                        stopRecording()
+                        store.keymap.resetAll()
+                        movedNote = nil
+                    }
+                    .disabled(store.keymap.overrides.isEmpty)
+                    .accessibilityIdentifier("pitex.settings.shortcuts.resetAll")
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .padding(8)
+        .onDisappear { stopRecording() }
+    }
+
+    private func buttonLabel(for id: String) -> String {
+        if recordingID == id {
+            return NSLocalizedString("settings.shortcuts.record", comment: "")
+        }
+        if let shortcut = store.keymap.shortcut(for: id) {
+            return shortcut.symbols
+        }
+        return NSLocalizedString("settings.shortcuts.none", comment: "")
+    }
+
+    private func toggleRecording(_ id: String) {
+        if recordingID == id {
+            stopRecording()
+            return
+        }
+        stopRecording()
+        recordingID = id
+        movedNote = nil
+        let targetWindow = NSApp.keyWindow
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if let targetWindow, event.window !== targetWindow {
+                stopRecording()
+                return event
+            }
+            handleRecordedKey(event, for: id)
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        recordingID = nil
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+
+    private func handleRecordedKey(_ event: NSEvent, for id: String) {
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        // Esc cancels; Backspace (51) or Forward Delete (117) unbinds.
+        if flags.isEmpty && event.keyCode == 53 {
+            stopRecording()
+            return
+        }
+        if flags.isEmpty && (event.keyCode == 51 || event.keyCode == 117) {
+            stopRecording()
+            store.keymap.unbind(id)
+            movedNote = nil
+            return
+        }
+        var mods: KeyShortcut.Modifiers = []
+        if flags.contains(.command) { mods.insert(.command) }
+        if flags.contains(.control) { mods.insert(.control) }
+        if flags.contains(.option) { mods.insert(.option) }
+        if flags.contains(.shift) { mods.insert(.shift) }
+        // characters(byApplyingModifiers: []) strips Shift too, so Cmd+Shift+]
+        // records as cmd+shift+] instead of cmd+shift+}.
+        guard let character = event.characters(byApplyingModifiers: [])?.first
+                ?? event.charactersIgnoringModifiers?.first,
+              let shortcut = KeyShortcut(modifiers: mods, character: character) else {
+            return
+        }
+        stopRecording()
+        let lost = store.keymap.assign(shortcut, to: id)
+        updateMovedNote(for: id, displaced: lost)
+    }
+
+    private func updateMovedNote(for id: String, displaced: [String]) {
+        let titles = displaced.compactMap { lostID in
+            Keymap.commands.first { $0.id == lostID }.map { NSLocalizedString($0.titleKey, comment: "") }
+        }
+        if titles.isEmpty {
+            movedNote = nil
+        } else {
+            let format = NSLocalizedString("settings.shortcuts.moved", comment: "")
+            movedNote = (id, String(format: format, titles.joined(separator: ", ")))
         }
     }
 }
