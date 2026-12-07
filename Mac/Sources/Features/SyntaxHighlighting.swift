@@ -90,6 +90,13 @@ final class EditorAnalysis {
         return entry.index
     }
 
+    /// Returns the already-built index for `dialect` when it is up to date,
+    /// without forcing a re-lex on non-LaTeX files or mid-typing.
+    func cachedSyntax(_ dialect: TeXDialect) -> TeXSyntaxIndex? {
+        guard let entry = syntaxes[dialect], entry.edits == nil else { return nil }
+        return entry.index
+    }
+
     /// The text the highlighter has not recolored since it last asked, or
     /// nil. Read after `syntax(_:)` so it covers that call's re-lex.
     func takeStale() -> Range<Int>? {

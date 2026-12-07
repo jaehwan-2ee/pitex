@@ -526,6 +526,9 @@ jobs:
       - name: Fold All and Unfold All keep the caret visible
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib fold::tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Matching begin and end environments highlight together
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib env_match_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Issue gutter marks and Next/Previous Issue
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib issue_navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

@@ -550,4 +550,184 @@ impl SyntaxIndex {
         }
         None
     }
+
+    /// If `byte_offset` lies on or adjacent to a `\begin{name}` or `\end{name}`
+    /// outside comments and verbatim text, returns the byte spans of the
+    /// `(begin, end)` pair.
+    pub fn matching_environment_pair(
+        &self,
+        text: &str,
+        byte_offset: usize,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        let bytes = text.as_bytes();
+        // Fast path: binary-search the chunk containing `byte_offset` so caret
+        // moves outside `\begin`/`\end` do O(log chunks) work with zero clones.
+        let chunk_idx = self.chunks.partition_point(|c| c.start <= byte_offset).checked_sub(1)?;
+        let chunk = &self.chunks[chunk_idx];
+        let rel = byte_offset - chunk.start;
+        let mark_pos = chunk.marks.partition_point(|(at, _)| *at <= rel).checked_sub(1)?;
+        let (rel_at, ref mark) = chunk.marks[mark_pos];
+        if !matches!(mark, Mark::Begin(_) | Mark::End(_)) {
+            return None;
+        }
+        let anchor_at = chunk.start + rel_at;
+        let anchor_span = environment_command_span(bytes, anchor_at)?;
+        if byte_offset > anchor_span.end {
+            return None;
+        }
+
+        let mut envs: Vec<(Range<usize>, bool, String)> = Vec::new();
+        let mut in_verbatim: Option<String> = None;
+        for m in self.marks() {
+            let (is_begin, name) = match m.mark {
+                Mark::Begin(name) => (true, name),
+                Mark::End(name) => (false, name),
+                Mark::Section(_, _) => continue,
+            };
+            let Some(span) = environment_command_span(bytes, m.at) else {
+                continue;
+            };
+            if let Some(ref verb) = in_verbatim {
+                if !is_begin && &name == verb {
+                    in_verbatim = None;
+                } else {
+                    continue;
+                }
+            } else if is_begin
+                && matches!(
+                    name.as_str(),
+                    "verbatim" | "verbatim*" | "Verbatim" | "Verbatim*" | "lstlisting" | "minted" | "comment"
+                )
+            {
+                in_verbatim = Some(name.clone());
+            }
+            envs.push((span, is_begin, name));
+        }
+        let idx = envs
+            .iter()
+            .position(|(span, _, _)| span.start <= byte_offset && byte_offset <= span.end)?;
+        let (ref anchor_span, is_begin, ref target_name) = envs[idx];
+        let mut depth = 1usize;
+        if is_begin {
+            for (span, open, name) in &envs[idx + 1..] {
+                if name != target_name {
+                    continue;
+                }
+                if *open {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((anchor_span.clone(), span.clone()));
+                    }
+                }
+            }
+        } else {
+            for (span, open, name) in envs[..idx].iter().rev() {
+                if name != target_name {
+                    continue;
+                }
+                if !*open {
+                    depth += 1;
+                } else {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((span.clone(), anchor_span.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Byte span of `\begin{name}` or `\end{name}` starting at `start` (through the
+/// closing `}`), returning `None` if the closing brace is absent.
+fn environment_command_span(bytes: &[u8], start: usize) -> Option<Range<usize>> {
+    let rest = bytes.get(start..)?;
+    let cmd_len = if rest.starts_with(b"\\begin") {
+        6
+    } else if rest.starts_with(b"\\end") {
+        4
+    } else {
+        return None;
+    };
+    let mut i = start + cmd_len;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i] != b'}' {
+        if bytes[i] == b'\n' {
+            return None;
+        }
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'}')).then_some(start..i + 1)
+}
+
+#[cfg(test)]
+mod env_match_tests {
+    use super::*;
+
+    #[test]
+    fn matches_simple_nested_and_skips_comments_and_verbatim() {
+        let text = concat!(
+            "\\begin{itemize}\n",
+            "  % \\begin{itemize}\n",
+            "  \\begin{itemize}\n",
+            "    \\item inner\n",
+            "  \\end{itemize}\n",
+            "  \\begin{verbatim}\n",
+            "    \\end{itemize}\n",
+            "  \\end{verbatim}\n",
+            "\\end{itemize}\n",
+            "\\begin {align}\n",
+            "  x = 1\n",
+            "\\end{align}\n",
+            "\\begin{orphan}\n",
+        );
+        let index = SyntaxIndex::new(text, TeXDialect::Latex);
+
+        let outer_begin = 0.."\\begin{itemize}".len();
+        let outer_end_start = text.rfind("\\end{itemize}").unwrap();
+        let outer_end = outer_end_start..outer_end_start + "\\end{itemize}".len();
+
+        // Cursor at start, middle, and right after outer \begin{itemize}
+        assert_eq!(index.matching_environment_pair(text, outer_begin.start), Some((outer_begin.clone(), outer_end.clone())));
+        assert_eq!(index.matching_environment_pair(text, outer_begin.start + 7), Some((outer_begin.clone(), outer_end.clone())));
+        assert_eq!(index.matching_environment_pair(text, outer_begin.end), Some((outer_begin.clone(), outer_end.clone())));
+        // Cursor on outer \end{itemize}
+        assert_eq!(index.matching_environment_pair(text, outer_end.start + 4), Some((outer_begin.clone(), outer_end.clone())));
+
+        // Inner nested itemize matches inner pair, not outer
+        let inner_begin_start = text.find("  \\begin{itemize}").unwrap() + 2;
+        let inner_begin = inner_begin_start..inner_begin_start + "\\begin{itemize}".len();
+        let inner_end_start = text.find("  \\end{itemize}").unwrap() + 2;
+        let inner_end = inner_end_start..inner_end_start + "\\end{itemize}".len();
+        assert_eq!(index.matching_environment_pair(text, inner_begin.start + 3), Some((inner_begin.clone(), inner_end.clone())));
+        assert_eq!(index.matching_environment_pair(text, inner_end.end), Some((inner_begin, inner_end)));
+
+        // Commented \begin{itemize} and verbatim \end{itemize} do not match
+        let comment_pos = text.find("% \\begin{itemize}").unwrap() + 4;
+        assert_eq!(index.matching_environment_pair(text, comment_pos), None);
+        let verb_inner_end = text.find("    \\end{itemize}").unwrap() + 6;
+        assert_eq!(index.matching_environment_pair(text, verb_inner_end), None);
+
+        // Whitespace between \begin and {align}
+        let align_begin_start = text.find("\\begin {align}").unwrap();
+        let align_begin = align_begin_start..align_begin_start + "\\begin {align}".len();
+        let align_end_start = text.find("\\end{align}").unwrap();
+        let align_end = align_end_start..align_end_start + "\\end{align}".len();
+        assert_eq!(index.matching_environment_pair(text, align_begin.start + 2), Some((align_begin, align_end)));
+
+        // Orphan \begin{orphan} and plain text return None
+        let orphan_pos = text.find("\\begin{orphan}").unwrap() + 3;
+        assert_eq!(index.matching_environment_pair(text, orphan_pos), None);
+        let plain_pos = text.find("inner").unwrap();
+        assert_eq!(index.matching_environment_pair(text, plain_pos), None);
+    }
 }
