@@ -387,6 +387,7 @@ pub struct AppState {
     vim_status: RefCell<String>,
     /// Git gutter diff renderer + shared 0-based line marks for the active editor.
     git_gutter: Option<(sourceview5::GutterRendererText, Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>>)>,
+    git_gutter_generation: Cell<u64>,
     /// Passive side-by-side split pane state (focused pane always shows
     /// `model.active_document_url`).
     pub editor_split: Option<editor_feature::editor_split::EditorSplit>,
@@ -647,6 +648,7 @@ impl AppState {
             vim_im: RefCell::new(None),
             vim_status: RefCell::new(String::new()),
             git_gutter: None,
+            git_gutter_generation: Cell::new(0),
             editor_split: None,
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
@@ -2259,7 +2261,7 @@ impl AppState {
         // Also restores the inspector after a dismissed diff — it owns
         // the editor-stack child and inspector visibility updates.
         self.refresh_git_diff();
-        self.refresh_git_gutter_marks();
+        self.schedule_git_gutter_marks();
         // `restoreBuiltPreview` may have swapped the bound PDF alongside the
         // document change (main document vs. chapter/bibliography target).
         self.refresh_pdf_ui();
@@ -2267,14 +2269,63 @@ impl AppState {
         self.present_save_failure();
     }
 
+    pub fn schedule_git_gutter_marks(&self) {
+        if self.git_gutter.is_none() {
+            return;
+        }
+        if self.model.git_head_text.is_none() {
+            self.refresh_git_gutter_marks();
+            return;
+        }
+        self.git_gutter_generation
+            .set(self.git_gutter_generation.get().wrapping_add(1));
+        restart_timer(&GIT_GUTTER_SOURCE, ANALYSIS_DEBOUNCE, || {
+            with_app_state_mut(|st| st.refresh_git_gutter_marks());
+        });
+    }
+
     pub fn refresh_git_gutter_marks(&self) {
+        GIT_GUTTER_SOURCE.with(|s| {
+            if let Some(id) = s.borrow_mut().take() {
+                id.remove();
+            }
+        });
+        let generation = self.git_gutter_generation.get().wrapping_add(1);
+        self.git_gutter_generation.set(generation);
         let Some((renderer, marks)) = self.git_gutter.as_ref() else { return };
-        let next = match (self.model.git_head_text.as_deref(), self.editor.as_ref()) {
-            (Some(head), Some(editor)) => git_core::gutter_diff(head, &editor.text()),
-            _ => std::collections::BTreeMap::new(),
+        let Some(head) = self.model.git_head_text.clone() else {
+            if !marks.borrow().is_empty() {
+                marks.borrow_mut().clear();
+                renderer.queue_draw();
+            }
+            return;
         };
-        let changed = *marks.borrow() != next;
-        if changed {
+        let Some(current) = self
+            .model
+            .document_snapshot
+            .as_ref()
+            .map(|s| s.text.clone())
+            .or_else(|| self.editor.as_ref().map(|e| document_session_core::DocumentText::from(e.text())))
+        else {
+            return;
+        };
+        let Some(tx) = self.tx.clone() else { return };
+        std::thread::spawn(move || {
+            let marks = git_core::gutter_diff(&head, current.as_str());
+            let _ = tx.send(WorkspaceMessage::GitGutterDiffComputed { generation, marks });
+        });
+    }
+
+    fn apply_git_gutter_marks(
+        &self,
+        generation: u64,
+        next: std::collections::BTreeMap<usize, git_core::GitGutterMark>,
+    ) {
+        if generation != self.git_gutter_generation.get() || self.model.git_head_text.is_none() {
+            return;
+        }
+        let Some((renderer, marks)) = self.git_gutter.as_ref() else { return };
+        if *marks.borrow() != next {
             *marks.borrow_mut() = next;
             renderer.queue_draw();
         }
@@ -8006,6 +8057,9 @@ impl AppState {
                     self.refresh_git_gutter_marks();
                 }
             }
+            WorkspaceMessage::GitGutterDiffComputed { generation, marks } => {
+                self.apply_git_gutter_marks(generation, marks);
+            }
             WorkspaceMessage::GitBlameLoaded { path, request, text } => {
                 if self.model.apply_git_blame_loaded(path, request, text) {
                     self.refresh_blame_footer();
@@ -8203,6 +8257,7 @@ thread_local! {
     /// Pending post-edit re-highlight / structure-refresh sources.
     static HIGHLIGHT_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     static STRUCTURE_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+    static GIT_GUTTER_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
     /// The footer's selection word count, keyed by the selection's bounds and
     /// recounted after the selection settles.
     static SELECTION_WORDS: RefCell<Option<((i32, i32), usize)>> = const { RefCell::new(None) };
@@ -16856,6 +16911,173 @@ mod split_editor_tests {
         // Toggle off closes passive pane.
         state.borrow_mut().toggle_split_editor();
         assert!(state.borrow().editor_split.is_none());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod git_gutter_perf_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn git_gutter_diff_is_debounced_off_ui_thread_and_drops_stale_results() {
+        let root = std::env::temp_dir().join(format!("pitex-gutter-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let line = format!("{}\n", "x".repeat(66));
+        let head = line.repeat(65_000);
+        let mut edited = head.clone();
+        edited.replace_range(0..1, "Y");
+        let file = root.join("main.tex");
+        std::fs::write(&file, &edited).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.GitGutterPerfTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "git-gutter-perf-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(file.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Seed HEAD text and clear any prior marks, then time 5 document-change refreshes.
+        {
+            let mut s = state.borrow_mut();
+            s.model.git_head_text = Some(head.clone());
+            if let Some((_, marks)) = s.git_gutter.as_ref() {
+                marks.borrow_mut().clear();
+            }
+        }
+        let mut edit_times_ms = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            state.borrow_mut().refresh_after_document_change();
+            edit_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        edit_times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "GTK refresh_after_document_change (65k lines, 5 runs): median={:.3} ms, min={:.3} ms, max={:.3} ms",
+            edit_times_ms[2], edit_times_ms[0], edit_times_ms[4]
+        );
+
+        // Must NOT have synchronously computed gutter marks on the UI thread during typing.
+        let marks_immediately = state
+            .borrow()
+            .git_gutter
+            .as_ref()
+            .map(|(_, m)| m.borrow().clone())
+            .unwrap_or_default();
+        assert!(
+            marks_immediately.is_empty(),
+            "gutter diff ran synchronously on the UI thread during refresh_after_document_change"
+        );
+
+        // Wait for debounce + background worker to deliver the marks for line 0.
+        let settle_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = state
+                .borrow()
+                .git_gutter
+                .as_ref()
+                .and_then(|(_, m)| m.borrow().get(&0).copied());
+            if got == Some(git_core::GitGutterMark::Modified) {
+                break;
+            }
+            assert!(std::time::Instant::now() < settle_deadline, "timed out waiting for async gutter marks");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // A stale background result from an older generation must be dropped.
+        let stale_gen = state.borrow().git_gutter_generation.get().wrapping_sub(1);
+        let mut stale_marks = std::collections::BTreeMap::new();
+        stale_marks.insert(999, git_core::GitGutterMark::Added);
+        state.borrow().apply_git_gutter_marks(stale_gen, stale_marks);
+        let after_stale = state
+            .borrow()
+            .git_gutter
+            .as_ref()
+            .map(|(_, m)| m.borrow().clone())
+            .unwrap_or_default();
+        assert_eq!(after_stale.get(&0), Some(&git_core::GitGutterMark::Modified));
+        assert_eq!(after_stale.get(&999), None);
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod languagetool_gtk_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn languagetool_emoji_underline_tags_exact_word_in_gtk_buffer() {
+        let root = std::env::temp_dir().join(format!("pitex-lt-gtk-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = "😀 teh\n";
+        let file = root.join("main.tex");
+        std::fs::write(&file, source).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.LanguageToolGtkTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "lt-gtk-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(file.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let payload = serde_json::json!({
+            "matches": [{ "message": "Typo", "offset": 3, "length": 3, "replacements": [{"value": "the"}] }]
+        })
+        .to_string();
+        let issues = build_core::language_tool::parse_response(payload.as_bytes(), source, "main.tex").unwrap();
+        {
+            let mut s = state.borrow_mut();
+            s.model.grammar_issues = issues;
+            s.refresh_issue_marks();
+        }
+        let tagged = {
+            let s = state.borrow();
+            let buffer = s.editor.as_ref().unwrap().buffer();
+            let tag = buffer.tag_table().lookup("pitex-issue-warning").unwrap();
+            let mut start = buffer.start_iter();
+            assert!(start.forward_to_tag_toggle(Some(&tag)));
+            let mut end = start;
+            assert!(end.forward_to_tag_toggle(Some(&tag)));
+            buffer.text(&start, &end, true).to_string()
+        };
+        assert_eq!(tagged, "teh");
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {

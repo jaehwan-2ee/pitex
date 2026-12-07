@@ -182,7 +182,7 @@ struct LtReplacement {
 }
 
 /// Parses a LanguageTool `/v2/check` JSON response into `BuildIssueRecord`
-/// warnings with 1-based line and 0-based UTF-16 column in `source`.
+/// warnings with 1-based line and 0-based `char` column in `source`.
 pub fn parse_response(
     data: &[u8],
     source: &str,
@@ -190,12 +190,13 @@ pub fn parse_response(
 ) -> Result<Vec<BuildIssueRecord>, LanguageToolFailure> {
     let decoded: LtResponse = serde_json::from_slice(data)
         .map_err(|e| LanguageToolFailure::BadResponse(e.to_string()))?;
+    let line_index = Utf16LineIndex::new(source);
     Ok(decoded
         .matches
         .into_iter()
         .enumerate()
         .map(|(index, m)| {
-            let (line, column) = line_and_column(m.offset, source);
+            let (line, column) = line_index.line_and_column(m.offset, source);
             let suggestions: Vec<&str> = m
                 .replacements
                 .iter()
@@ -220,22 +221,66 @@ pub fn parse_response(
         .collect())
 }
 
-/// 1-based line and 0-based UTF-16 column for `utf16_offset` in `source`.
+/// 1-based line and 0-based `char` column for `utf16_offset` in `source`.
 pub fn line_and_column(utf16_offset: usize, source: &str) -> (i64, i64) {
     let mut line = 1i64;
     let mut column = 0i64;
-    for (count, unit) in source.encode_utf16().enumerate() {
-        if count == utf16_offset {
+    let mut utf16 = 0usize;
+    for ch in source.chars() {
+        let len = ch.len_utf16();
+        if utf16 + len > utf16_offset {
             break;
         }
-        if unit == 0x0A {
+        if ch == '\n' {
             line += 1;
             column = 0;
         } else {
             column += 1;
         }
+        utf16 += len;
     }
     (line, column)
+}
+
+struct Utf16LineIndex {
+    /// `(utf16_offset, byte_offset)` of the first character on each 0-based line.
+    line_starts: Vec<(usize, usize)>,
+}
+
+impl Utf16LineIndex {
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![(0usize, 0usize)];
+        let mut utf16 = 0usize;
+        for (byte_idx, ch) in source.char_indices() {
+            utf16 += ch.len_utf16();
+            if ch == '\n' {
+                line_starts.push((utf16, byte_idx + 1));
+            }
+        }
+        Self { line_starts }
+    }
+
+    fn line_and_column(&self, utf16_offset: usize, source: &str) -> (i64, i64) {
+        let line_idx = self
+            .line_starts
+            .partition_point(|&(start_utf16, _)| start_utf16 <= utf16_offset)
+            .saturating_sub(1);
+        let (mut utf16, byte_start) = self.line_starts[line_idx];
+        let byte_end = self
+            .line_starts
+            .get(line_idx + 1)
+            .map_or(source.len(), |&(_, b)| b);
+        let mut column = 0i64;
+        for ch in source[byte_start..byte_end].chars() {
+            let len = ch.len_utf16();
+            if utf16 + len > utf16_offset || ch == '\n' {
+                break;
+            }
+            column += 1;
+            utf16 += len;
+        }
+        (line_idx as i64 + 1, column)
+    }
 }
 
 fn percent_encode(input: &str) -> String {

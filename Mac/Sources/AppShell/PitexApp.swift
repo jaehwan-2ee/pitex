@@ -1362,7 +1362,9 @@ final class WorkspaceModel: ObservableObject {
                         .prefix(160)
                     throw LanguageTool.Failure.httpStatus(http.statusCode, String(snippet))
                 }
-                let issues = try LanguageTool.parseResponse(data, source: source, file: relative)
+                let issues = try await Task.detached(priority: .userInitiated) {
+                    try LanguageTool.parseResponse(data, source: source, file: relative)
+                }.value
                 guard let self, !Task.isCancelled, self.projectURL == root else { return }
                 self.grammarIssues = issues
                 self.consoleSection = .issues

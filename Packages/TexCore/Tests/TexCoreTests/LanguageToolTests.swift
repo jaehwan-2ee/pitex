@@ -40,6 +40,33 @@ final class LanguageToolTests: XCTestCase {
         XCTAssertEqual(issues[0].message, "LanguageTool: Possible spelling mistake found. → world, wild, weld")
     }
 
+    func testParseResponseMatchesLineAndColumnAcrossEdgeCasesAndLargeDocument() throws {
+        let edgeSource = "😀 teh\nSecond line\n"
+        let edgeOffsets = [-5, 0, 3, 6, 7, 19, 999]
+        let edgeMatches = edgeOffsets.map { ["message": "m", "offset": $0, "length": 1] as [String: Any] }
+        let edgeData = try JSONSerialization.data(withJSONObject: ["matches": edgeMatches], options: [])
+        let edgeIssues = try LanguageTool.parseResponse(edgeData, source: edgeSource, file: "edge.tex")
+        for (offset, issue) in zip(edgeOffsets, edgeIssues) {
+            let expected = LanguageTool.lineAndColumn(utf16Offset: offset, in: edgeSource)
+            XCTAssertEqual(issue.line, expected.line, "offset \(offset)")
+            XCTAssertEqual(issue.column, expected.column, "offset \(offset)")
+        }
+
+        let line = String(repeating: "a", count: 79) + "\n"
+        let largeSource = String(repeating: line, count: 5000)
+        let total = largeSource.utf16.count
+        let largeMatches: [[String: Any]] = (0..<400).map { i in
+            ["message": "Typo", "offset": (i * total) / 400 + 5, "length": 4]
+        }
+        let largeData = try JSONSerialization.data(withJSONObject: ["matches": largeMatches], options: [])
+        let largeIssues = try LanguageTool.parseResponse(largeData, source: largeSource, file: "large.tex")
+        XCTAssertEqual(largeIssues.count, 400)
+        XCTAssertEqual(largeIssues[0].line, 1)
+        XCTAssertEqual(largeIssues[0].column, 5)
+        XCTAssertEqual(largeIssues[399].line, 4988)
+        XCTAssertEqual(largeIssues[399].column, 45)
+    }
+
     func testEndpointAndLanguageCodeValidation() throws {
         XCTAssertEqual(LanguageTool.languageCode(from: ""), "auto")
         XCTAssertEqual(LanguageTool.languageCode(from: "en_US"), "en-US")
