@@ -3718,7 +3718,8 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Insert → Figure…: an image chosen inside the project, linked
-    /// relative to the active document's folder.
+    /// relative to the resolved build target's folder (or the active
+    /// document's folder for standalone files).
     func insertFigure() {
         guard gitDiff == nil,
               let textView = environment?.editor.textView,
@@ -3726,7 +3727,9 @@ final class WorkspaceModel: ObservableObject {
               !textView.hasMarkedText(),
               let root = projectURL, let document = activeDocumentURL,
               let documentPath = try? Self.relativePath(for: document, root: root) else { return }
-        let documentDirectory = WorkspacePathRules.parentDirectory(of: documentPath.rawValue)
+        let baseDocument = buildSourceURL() ?? document
+        let basePath = (try? Self.relativePath(for: baseDocument, root: root)) ?? documentPath
+        let baseDirectory = WorkspacePathRules.parentDirectory(of: basePath.rawValue)
         let form = InsertFigureForm()
         let choose: @MainActor () -> Void = {
             let panel = NSOpenPanel()
@@ -3734,7 +3737,7 @@ final class WorkspaceModel: ObservableObject {
             panel.allowedContentTypes = [.image, .pdf]
             guard panel.runModal() == .OK, let url = panel.url else { return }
             guard let image = try? Self.relativePath(for: url.standardizedFileURL, root: root) else { return NSSound.beep() }
-            form.path = WorkspacePathRules.relativePath(fromDirectory: documentDirectory, to: image.rawValue)
+            form.path = WorkspacePathRules.relativePath(fromDirectory: baseDirectory, to: image.rawValue)
         }
         guard Self.runInsertForm(title: "command.insert_figure", InsertFigureView(form: form, choose: choose)),
               !form.path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -4920,14 +4923,39 @@ final class WorkspaceModel: ObservableObject {
     /// File → Export Submission Bundle…: flattens (when `latexpand` is installed),
     /// strips comments, collects figures/styles/bbl, and writes a zip archive.
     func exportSubmissionBundle() {
-        guard let root = projectURL, let main = buildSourceURL() else { return }
-        let panel = NSSavePanel()
-        panel.title = String(localized: "command.export_submission_bundle")
-        panel.allowedContentTypes = [.zip]
-        panel.nameFieldStringValue = main.deletingPathExtension().lastPathComponent + ".zip"
-        panel.directoryURL = root
-        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        guard projectURL != nil, buildSourceURL() != nil else { return }
         Task { @MainActor in
+            var hasUnsaved = false
+            for session in registeredSessions {
+                if await session.snapshot().saveState != .clean {
+                    hasUnsaved = true
+                    break
+                }
+            }
+            if hasUnsaved {
+                let prompt = NSAlert()
+                prompt.alertStyle = .informational
+                prompt.messageText = String(localized: "submission.unsaved_title")
+                prompt.informativeText = String(localized: "submission.unsaved_detail")
+                prompt.addButton(withTitle: String(localized: "submission.save_and_export"))
+                prompt.addButton(withTitle: String(localized: "workspace.prompt_cancel"))
+                guard prompt.runModal() == .alertFirstButtonReturn else { return }
+                if let problem = await persistDirtySessions() {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = String(format: String(localized: "submission.failed"), problem)
+                    alert.runModal()
+                    return
+                }
+                refreshBuildTarget()
+            }
+            guard let root = projectURL, let main = buildSourceURL() else { return }
+            let panel = NSSavePanel()
+            panel.title = String(localized: "command.export_submission_bundle")
+            panel.allowedContentTypes = [.zip]
+            panel.nameFieldStringValue = main.deletingPathExtension().lastPathComponent + ".zip"
+            panel.directoryURL = root
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
             let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:]))
             let pathEnv: String
             if case let .inherit(overrides) = env, let p = overrides["PATH"] {

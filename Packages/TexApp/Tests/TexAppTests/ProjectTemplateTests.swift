@@ -78,4 +78,58 @@ final class ProjectTemplateTests: XCTestCase {
         XCTAssertEqual(try text(root.appendingPathComponent("refs.bib")), "% my references\n")
         XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("chapters/introduction.tex").path))
     }
+
+    func testTemplateRejectsSymlinkedParentOutsideProject() throws {
+        let base = try temporaryDirectory()
+        let shared = base.appendingPathComponent("shared", isDirectory: true)
+        try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+
+        let projectAdd = base.appendingPathComponent("project-add", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectAdd, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: projectAdd.appendingPathComponent("chapters"),
+            withDestinationURL: shared
+        )
+        XCTAssertThrowsError(try ProjectTemplate.thesis.addDocument(templatesRoot: templatesRoot, into: projectAdd))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shared.path), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: projectAdd.appendingPathComponent("untitled.tex").path))
+
+        let projectCreate = base.appendingPathComponent("project-create", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectCreate, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: projectCreate.appendingPathComponent("chapters"),
+            withDestinationURL: shared
+        )
+        XCTAssertThrowsError(try ProjectTemplate.thesis.createProject(templatesRoot: templatesRoot, at: projectCreate))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: shared.path), [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: projectCreate.appendingPathComponent("main.tex").path))
+    }
+
+    func testFailedCreateProjectLeavesNoPartialFiles() throws {
+        let base = try temporaryDirectory()
+        let folder = base.appendingPathComponent("obstructed", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try "ordinary file\n".write(to: folder.appendingPathComponent("chapters"), atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try ProjectTemplate.thesis.createProject(templatesRoot: templatesRoot, at: folder))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("main.tex").path))
+        XCTAssertEqual(try text(folder.appendingPathComponent("chapters")), "ordinary file\n")
+
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("chapters"))
+        let main = try ProjectTemplate.thesis.createProject(templatesRoot: templatesRoot, at: folder)
+        XCTAssertEqual(main.standardizedFileURL, folder.appendingPathComponent("main.tex").standardizedFileURL)
+    }
+
+    func testCreateProjectRollsBackCreatedFilesOnMidwayWriteError() throws {
+        let base = try temporaryDirectory()
+        let folder = base.appendingPathComponent("readonly-subdir", isDirectory: true)
+        let chapters = folder.appendingPathComponent("chapters", isDirectory: true)
+        try FileManager.default.createDirectory(at: chapters, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: chapters.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: chapters.path) }
+
+        XCTAssertThrowsError(try ProjectTemplate.thesis.createProject(templatesRoot: templatesRoot, at: folder))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("main.tex").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("refs.bib").path))
+    }
 }

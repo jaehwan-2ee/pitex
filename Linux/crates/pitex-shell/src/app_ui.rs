@@ -4006,7 +4006,8 @@ impl AppState {
         let (Some(root), Some(document)) = (self.model.project_url.clone(), self.model.active_document_url.clone()) else {
             return;
         };
-        let doc_dir = document.parent().unwrap_or(&root).to_path_buf();
+        let base_doc = self.model.figure_reference_base(&document);
+        let doc_dir = base_doc.parent().unwrap_or(&root).to_path_buf();
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
         let dialog = gtk4::MessageDialog::new(
@@ -4146,6 +4147,59 @@ impl AppState {
 
     /// File → Export Submission Bundle… — `exportSubmissionBundle()`.
     pub fn export_submission_bundle_action(&mut self) {
+        if self.model.project_url.is_none()
+            || self.model.pinned_build_target.is_none() && self.model.automatic_build_target.is_none()
+            || self.tx.is_none()
+        {
+            return;
+        }
+        self.publish_session_snapshot();
+        if !self.local_unsaved(None).is_empty() {
+            self.present_export_unsaved_dialog();
+            return;
+        }
+        self.begin_submission_bundle_export();
+    }
+
+    #[allow(deprecated)]
+    fn present_export_unsaved_dialog(&self) {
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            &tr(lang, "submission.unsaved_title"),
+        );
+        dialog.set_secondary_text(Some(&tr(lang, "submission.unsaved_detail")));
+        dialog.add_button(&tr(lang, "workspace.prompt_cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "submission.save_and_export"), gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        dialog.connect_response(move |d, response| {
+            d.close();
+            if response == gtk4::ResponseType::Accept {
+                with_app_state_mut(|st| st.save_and_begin_submission_export());
+            }
+        });
+        dialog.present();
+    }
+
+    fn save_and_begin_submission_export(&mut self) {
+        self.publish_session_snapshot();
+        if let Some(error) = self.model.persist_dirty_sessions() {
+            self.toast(&error);
+            self.refresh_after_document_change();
+            return;
+        }
+        self.refresh_after_document_change();
+        self.refresh_git();
+        self.begin_submission_bundle_export();
+    }
+
+    fn begin_submission_bundle_export(&mut self) {
         let (Some(root), Some(main), Some(tx)) = (
             self.model.project_url.clone(),
             self.model.pinned_build_target.clone().or_else(|| self.model.automatic_build_target.clone()),

@@ -150,7 +150,7 @@ fn bundle_entries_strip_every_tex_file_without_latexpand() {
     let (dir, main) = fixture("entries");
     let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
     let entries: BTreeMap<String, Vec<u8>> =
-        bundle_entries(&main, &files, None, Some(&dir.0.join("main.bbl"))).into_iter().collect();
+        bundle_entries(&dir.0, &main, &files, None, Some(&dir.0.join("main.bbl"))).into_iter().collect();
     let names: Vec<&str> = entries.keys().map(String::as_str).collect();
     assert_eq!(
         names,
@@ -235,5 +235,212 @@ fn export_writes_the_bundle_and_reports_missing_figures() {
         // Flattened: the chapter and the bibliography are inline.
         assert!(main_text.contains("Intro text %\n"), "{main_text}");
         assert!(main_text.contains("\\bibitem{k}"), "{main_text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn write_zip_replaces_existing_archive_atomically() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDir::new("atomic-zip");
+    let dest = dir.0.join("submission.zip");
+    let backup = dir.0.join("hardlink-to-old.zip");
+    write_zip(&dest, &[("old.tex".to_string(), b"old archive\n".to_vec())]).unwrap();
+    std::fs::hard_link(&dest, &backup).unwrap();
+    let old_ino = std::fs::metadata(&dest).unwrap().ino();
+
+    write_zip(&dest, &[("new.tex".to_string(), b"new archive\n".to_vec())]).unwrap();
+    let new_ino = std::fs::metadata(&dest).unwrap().ino();
+    assert_ne!(new_ino, old_ino, "write_zip must atomically rename a temp file instead of truncating in place");
+    let Some(old_read) = read_zip(&backup) else { return };
+    assert_eq!(old_read["old.tex"], b"old archive\n");
+    let Some(new_read) = read_zip(&dest) else { return };
+    assert_eq!(new_read["new.tex"], b"new archive\n");
+}
+
+#[test]
+fn nested_manuscript_keeps_parent_project_graphics() {
+    let dir = TempDir::new("nested-graphics");
+    let write = |path: &str, text: &str| {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "paper/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{../plot.pdf}\n\\end{document}\n",
+    );
+    write("plot.pdf", "%PDF-1.4 root plot");
+    let main = dir.0.join("paper/main.tex");
+    let zip = dir.0.join("out.zip");
+
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty(), "unexpected missing: {:?}", report.missing_figures);
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read.keys().map(String::as_str).collect::<Vec<_>>(), ["paper/main.tex", "plot.pdf"]);
+    assert_eq!(read["plot.pdf"], b"%PDF-1.4 root plot");
+}
+
+#[test]
+fn export_never_flattens_files_outside_project_root() {
+    let dir = TempDir::new("outside-flatten");
+    let secret = dir.0.join("secret_notes.tex");
+    std::fs::write(&secret, "TOP SECRET PRIVATE NOTES\n").unwrap();
+
+    // Case 1: relative ../ include outside project root.
+    let proj_rel = dir.0.join("proj-rel");
+    std::fs::create_dir_all(&proj_rel).unwrap();
+    let main_rel = proj_rel.join("main.tex");
+    std::fs::write(
+        &main_rel,
+        "\\documentclass{article}\n\\begin{document}\n\\input{../secret_notes}\n\\end{document}\n",
+    )
+    .unwrap();
+    let zip_rel = dir.0.join("rel.zip");
+    export(&proj_rel, &main_rel, &zip_rel).unwrap();
+    if let Some(read) = read_zip(&zip_rel) {
+        for (name, bytes) in &read {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("TOP SECRET"), "outside relative file leaked into {name}: {text}");
+        }
+    }
+
+    // Case 2: absolute include outside project root.
+    let proj_abs = dir.0.join("proj-abs");
+    std::fs::create_dir_all(&proj_abs).unwrap();
+    let main_abs = proj_abs.join("main.tex");
+    let secret_str = secret.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        &main_abs,
+        format!("\\documentclass{{article}}\n\\begin{{document}}\n\\input{{{secret_str}}}\n\\end{{document}}\n"),
+    )
+    .unwrap();
+    let zip_abs = dir.0.join("abs.zip");
+    export(&proj_abs, &main_abs, &zip_abs).unwrap();
+    if let Some(read) = read_zip(&zip_abs) {
+        for (name, bytes) in &read {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("TOP SECRET"), "outside absolute file leaked into {name}: {text}");
+        }
+    }
+
+    // Case 3 (Unix): symlink inside project pointing outside project root.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let proj_sym = dir.0.join("proj-sym");
+        std::fs::create_dir_all(&proj_sym).unwrap();
+        symlink(&secret, proj_sym.join("notes.tex")).unwrap();
+        let main_sym = proj_sym.join("main.tex");
+        std::fs::write(
+            &main_sym,
+            "\\documentclass{article}\n\\begin{document}\n\\input{notes}\n\\end{document}\n",
+        )
+        .unwrap();
+        let zip_sym = dir.0.join("sym.zip");
+        export(&proj_sym, &main_sym, &zip_sym).unwrap();
+        if let Some(read) = read_zip(&zip_sym) {
+            for (name, bytes) in &read {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(!text.contains("TOP SECRET"), "symlinked outside file leaked into {name}: {text}");
+            }
+        }
+    }
+
+    // Case 4: nested chapter attempting ../ traversal relative to main.tex's cwd,
+    // and quoted absolute path.
+    let proj_nested = dir.0.join("proj-nested");
+    std::fs::create_dir_all(proj_nested.join("a/b")).unwrap();
+    let main_nested = proj_nested.join("main.tex");
+    std::fs::write(
+        &main_nested,
+        "\\documentclass{article}\n\\begin{document}\n\\input{a/b/ch}\n\\end{document}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj_nested.join("a/b/ch.tex"),
+        format!("\\input{{../secret_notes}}\n\\input{{\"{secret_str}\"}}\n"),
+    )
+    .unwrap();
+    let zip_nested = dir.0.join("nested.zip");
+    let report = export(&proj_nested, &main_nested, &zip_nested).unwrap();
+    assert!(!report.latexpand, "nested traversal and quoted path must refuse flattening");
+    if let Some(read) = read_zip(&zip_nested) {
+        for (name, bytes) in &read {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("TOP SECRET"), "nested/quoted outside file leaked into {name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn unsaved_session_detection_and_flush_updates_exported_bundle() {
+    use document_session_core::DocumentMutation;
+    use pitex_shell::l10n::tr;
+    use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
+    use std::time::Duration;
+
+    for lang in ["en", "ko", "ja", "vi", "es", "ru", "zh-Hans"] {
+        for key in ["submission.unsaved_title", "submission.unsaved_detail", "submission.save_and_export"] {
+            assert_ne!(tr(lang, key), key, "{lang}: {key} unlocalized");
+        }
+    }
+
+    let dir = TempDir::new("dirty-export");
+    let main = dir.0.join("main.tex");
+    let chapter = dir.0.join("chapter.tex");
+    std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n").unwrap();
+    std::fs::write(&chapter, "OLD IDENTIFYING TEXT\n").unwrap();
+
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), chapter.clone()];
+    let (tx, rx) = std::sync::mpsc::channel();
+    for doc in [&main, &chapter] {
+        model.activate_document(doc.clone(), tx.clone());
+        match rx.recv_timeout(Duration::from_secs(10)).expect("activation") {
+            WorkspaceMessage::ActivateFinished { generation, root, result: Ok(activated) } => {
+                assert!(model.finish_activate(generation, root, Ok(activated)).is_some());
+            }
+            other => panic!("expected ActivateFinished(Ok), got {other:?}"),
+        }
+    }
+    assert!(!model.has_unsaved_sessions());
+
+    // Simulate an unsaved edit in a second open tab / split pane.
+    let chapter_session = model
+        .registered_sessions
+        .iter()
+        .find(|s| s.path().raw_value() == "chapter.tex")
+        .expect("chapter session")
+        .clone();
+    let snap = chapter_session.snapshot();
+    chapter_session
+        .apply(
+            DocumentMutation::ReplaceRange {
+                utf16_offset: 0,
+                utf16_length: "OLD IDENTIFYING TEXT\n".len(),
+                text: "ANONYMIZED RESULT\n".into(),
+            },
+            snap.revision,
+        )
+        .unwrap();
+    assert!(model.has_unsaved_sessions(), "dirty chapter session must be detected before export");
+
+    // Flushing dirty sessions before export writes the updated chapter to disk.
+    assert!(model.persist_dirty_sessions().is_none());
+    assert!(!model.has_unsaved_sessions());
+
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    if let Some(read) = read_zip(&zip) {
+        let joined: String = read
+            .values()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("ANONYMIZED RESULT"), "exported bundle missed flushed edit: {joined}");
+        assert!(!joined.contains("OLD IDENTIFYING TEXT"), "stale saved text leaked: {joined}");
     }
 }

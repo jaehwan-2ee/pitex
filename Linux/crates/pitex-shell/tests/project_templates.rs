@@ -199,3 +199,91 @@ fn new_document_menu_offers_every_template() {
     assert_eq!(actions(&link), expected("win.newtemplate"));
     assert_eq!(actions(template_submenu("en", "win.newproject").upcast_ref()), expected("win.newproject"));
 }
+
+#[cfg(unix)]
+#[test]
+fn template_rejects_symlinked_parent_outside_project() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("symlink-parent");
+    let shared = dir.0.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+
+    // add_document must not write companion files into a redirected directory outside root.
+    let project_add = dir.0.join("project-add");
+    std::fs::create_dir_all(&project_add).unwrap();
+    symlink(&shared, project_add.join("chapters")).unwrap();
+    assert!(template("thesis").add_document(&project_add).is_err());
+    assert!(std::fs::read_dir(&shared).unwrap().next().is_none(), "shared dir must stay empty");
+    assert!(!project_add.join("untitled.tex").exists(), "untitled.tex must not be left behind");
+
+    // create_project must also reject a redirected parent outside folder.
+    let project_create = dir.0.join("project-create");
+    std::fs::create_dir_all(&project_create).unwrap();
+    symlink(&shared, project_create.join("chapters")).unwrap();
+    assert!(template("thesis").create_project(&project_create).is_err());
+    assert!(std::fs::read_dir(&shared).unwrap().next().is_none(), "shared dir must stay empty");
+    assert!(!project_create.join("main.tex").exists(), "main.tex must not be left behind");
+}
+
+#[test]
+fn failed_create_project_leaves_no_partial_files() {
+    let dir = TempDir::new("partial-rollback");
+    let folder = dir.0.join("obstructed");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("chapters"), "ordinary file\n").unwrap();
+
+    assert!(template("thesis").create_project(&folder).is_err());
+    assert!(!folder.join("main.tex").exists(), "main.tex must not be left behind");
+    assert_eq!(std::fs::read_to_string(folder.join("chapters")).unwrap(), "ordinary file\n");
+
+    // Removing the obstruction allows a clean retry without main.tex blocking it.
+    std::fs::remove_file(folder.join("chapters")).unwrap();
+    assert_eq!(template("thesis").create_project(&folder).unwrap(), folder.join("main.tex"));
+}
+
+#[test]
+fn create_project_rolls_back_created_files_and_dirs_on_midway_error() {
+    let dir = TempDir::new("midway-rollback-portable");
+    let folder = dir.0.join("fresh");
+    // Second "main.tex" collides with the first via create_new(true), forcing
+    // a midway write failure even as root or on Windows.
+    let colliding = ProjectTemplate {
+        id: "colliding",
+        label_key: "template.article",
+        files: &[
+            ("main.tex", "first\n"),
+            ("chapters/intro.tex", "chapter\n"),
+            ("main.tex", "duplicate\n"),
+        ],
+    };
+    assert!(colliding.create_project(&folder).is_err());
+    assert!(!folder.exists(), "rollback must remove newly created files and directories");
+}
+
+#[cfg(unix)]
+#[test]
+fn create_project_rolls_back_created_files_on_midway_write_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("midway-rollback");
+    let folder = dir.0.join("readonly-subdir");
+    let chapters = folder.join("chapters");
+    std::fs::create_dir_all(&chapters).unwrap();
+    std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Containers running as root ignore 0500 directory permissions.
+    let probe = chapters.join(".write-probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    let result = template("thesis").create_project(&folder);
+    // Restore permissions before asserting so TempDir cleanup succeeds even on failure.
+    std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(result.is_err());
+    assert!(!folder.join("main.tex").exists(), "main.tex must be rolled back on failure");
+    assert!(!folder.join("refs.bib").exists(), "refs.bib must not remain on failure");
+}

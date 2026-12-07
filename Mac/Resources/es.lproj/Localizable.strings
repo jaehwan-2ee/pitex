@@ -929,3 +929,6 @@
 "submission.exported_flattened" = "Se exportaron %@ archivos a %@ (aplanado con latexpand).";
 "submission.missing_figures" = "Figuras faltantes: %@";
 "submission.failed" = "Error al exportar: %@";
+"submission.unsaved_title" = "¿Guardar cambios antes de exportar?";
+"submission.unsaved_detail" = "Algunos documentos abiertos tienen cambios sin guardar. Guárdalos para que el paquete de envío incluya tus últimos cambios.";
+"submission.save_and_export" = "Guardar y exportar";

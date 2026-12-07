@@ -3547,6 +3547,33 @@ impl WorkspaceModel {
         self.persist_dirty_sessions_matching(|_| true)
     }
 
+    /// True when any open session in the project has unsaved or conflicted edits.
+    pub fn has_unsaved_sessions(&self) -> bool {
+        self.registered_sessions
+            .iter()
+            .any(|session| session.snapshot().save_state != DocumentSaveState::Clean)
+    }
+
+    /// Document whose directory TeX resolves `\includegraphics` paths from:
+    /// the resolved build target (pinned or automatic), falling back to the
+    /// active document for standalone files.
+    pub fn figure_reference_base(&self, active_document: &Path) -> PathBuf {
+        self.pinned_build_target
+            .clone()
+            .or_else(|| self.automatic_build_target.clone())
+            .unwrap_or_else(|| active_document.to_path_buf())
+    }
+
+    /// Relative path to insert in `\includegraphics{...}` for `chosen_image`
+    /// while editing `active_document`.
+    pub fn figure_reference_path(&self, active_document: &Path, chosen_image: &Path) -> Option<String> {
+        let root = self.project_url.as_ref()?;
+        WorkspaceModel::relative_path(chosen_image, root).ok()?;
+        let base_doc = self.figure_reference_base(active_document);
+        let base_dir = base_doc.parent().unwrap_or(root);
+        crate::workspace_ops::relative_path_between(base_dir, chosen_image)
+    }
+
     pub fn persist_dirty_sessions_matching(
         &mut self,
         keep: impl Fn(&Path) -> bool,
@@ -8304,6 +8331,36 @@ mod build_log_cap {
             let (got_docclass_only, _) = super::scan_tex_directives(source, false);
             assert_eq!(got_docclass_only, expected_docclass, "docclass-only mismatch on: {source:?}");
         }
+    }
+
+    #[test]
+    fn figure_reference_path_uses_build_target_directory_for_included_chapters() {
+        let root = std::path::PathBuf::from("/tmp/pitex-fig-test");
+        let chapter = root.join("chapters/results.tex");
+        let plot = root.join("figs/plot.pdf");
+
+        let mut model = super::WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.automatic_build_target = Some(root.join("main.tex"));
+        assert_eq!(
+            model.figure_reference_path(&chapter, &plot).as_deref(),
+            Some("figs/plot.pdf")
+        );
+
+        // Pinned build target overrides automatic target.
+        model.pinned_build_target = Some(root.join("paper/main.tex"));
+        assert_eq!(
+            model.figure_reference_path(&root.join("paper/chapters/results.tex"), &plot).as_deref(),
+            Some("../figs/plot.pdf")
+        );
+
+        // Standalone document falls back to the active file's directory.
+        model.pinned_build_target = None;
+        model.automatic_build_target = None;
+        assert_eq!(
+            model.figure_reference_path(&chapter, &plot).as_deref(),
+            Some("../figs/plot.pdf")
+        );
     }
 }
 

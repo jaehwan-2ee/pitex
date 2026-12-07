@@ -930,3 +930,6 @@
 "submission.exported_flattened" = "%@ 個のファイルを %@ に書き出しました（latexpand で展開済み）。";
 "submission.missing_figures" = "見つからない図: %@";
 "submission.failed" = "書き出しに失敗しました: %@";
+"submission.unsaved_title" = "書き出す前に変更を保存しますか？";
+"submission.unsaved_detail" = "未保存の編集があるドキュメントが開いています。最新の変更を提出バンドルに含めるために保存してください。";
+"submission.save_and_export" = "保存して書き出す";

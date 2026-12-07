@@ -91,7 +91,7 @@ final class SubmissionBundleTests: XCTestCase {
             .map { root.appendingPathComponent($0) }
         let main = root.appendingPathComponent("main.tex")
         let result = entries(SubmissionBundle.bundleEntries(
-            main: main, files: files, flattened: nil, bbl: SubmissionBundle.bblURL(main: main, root: root)
+            root: root, main: main, files: files, flattened: nil, bbl: SubmissionBundle.bblURL(main: main, root: root)
         ))
         XCTAssertEqual(
             result.keys.sorted(),
@@ -118,17 +118,55 @@ final class SubmissionBundleTests: XCTestCase {
         let root = try fixture()
         let main = root.appendingPathComponent("main.tex")
         let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
-        guard let flattened = SubmissionBundle.flatten(
-            main: main, bbl: SubmissionBundle.bblURL(main: main, root: root), path: path
-        ) else { throw XCTSkip("latexpand is not installed") }
         let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf"].map { root.appendingPathComponent($0) }
-        let result = entries(SubmissionBundle.bundleEntries(main: main, files: files, flattened: flattened, bbl: nil))
+        guard let flattened = SubmissionBundle.flatten(
+            root: root, main: main, files: files, bbl: SubmissionBundle.bblURL(main: main, root: root), path: path
+        ) else { throw XCTSkip("latexpand is not installed") }
+        let result = entries(SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil))
         XCTAssertEqual(result.keys.sorted(), ["figs/plot.pdf", "main.tex"])
         let text = try XCTUnwrap(result["main.tex"])
         XCTAssertTrue(text.hasPrefix("% !TeX program = pdflatex\n"), text)
         XCTAssertTrue(text.contains("Intro text %\n"), text)
         XCTAssertTrue(text.contains("\\bibitem{k}"), text)
         XCTAssertFalse(text.contains("private note") || text.contains("local package"), text)
-        XCTAssertNil(SubmissionBundle.flatten(main: main, bbl: nil, path: "/nonexistent"))
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil, path: "/nonexistent"))
+    }
+
+    func testFlattenRefusesOutsideIncludes() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-outside-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("project", isDirectory: true)
+        let secret = base.appendingPathComponent("secret.tex")
+        let main = root.appendingPathComponent("main.tex")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try "TOP SECRET\n".write(to: secret, atomically: true, encoding: .utf8)
+        try "\\documentclass{article}\n\\begin{document}\n\\input{../secret}\n\\end{document}\n"
+            .write(to: main, atomically: true, encoding: .utf8)
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: [main], bbl: nil, path: path))
+    }
+
+    func testNestedManuscriptKeepsParentProjectGraphics() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-nested-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let root = base.appendingPathComponent("project", isDirectory: true)
+        let main = root.appendingPathComponent("paper/main.tex")
+        let plot = root.appendingPathComponent("plot.pdf")
+        let outside = base.appendingPathComponent("outside.pdf")
+        for (url, body) in [
+            (main, "\\documentclass{article}\n\\begin{document}\n\\includegraphics{../plot.pdf}\n\\end{document}\n"),
+            (plot, "%PDF-1.4 root plot"),
+            (outside, "outside"),
+        ] {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try body.write(to: url, atomically: true, encoding: .utf8)
+        }
+        let result = entries(SubmissionBundle.bundleEntries(
+            root: root, main: main, files: [main, plot, outside], flattened: nil, bbl: nil
+        ))
+        XCTAssertEqual(result.keys.sorted(), ["paper/main.tex", "plot.pdf"])
+        XCTAssertEqual(result["plot.pdf"], "%PDF-1.4 root plot")
     }
 }
