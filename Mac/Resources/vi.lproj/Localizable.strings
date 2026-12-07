@@ -673,9 +673,12 @@
 "git.stash_push" = "L\U01B0u thay \U0111\U1ED5i v\U00E0o stash";
 "git.stash_pop" = "\U00C1p d\U1EE5ng v\U00E0 x\U00F3a stash";
 "git.stash_drop" = "X\U00F3a stash";
+"git.stash_drop_confirm" = "X\U00F3a stash '%@'? Kh\U00F4ng th\U1EC3 ho\U00E0n t\U00E1c.";
+"git.stash_stale" = "Danh s\U00E1ch stash \U0111\U00E3 thay \U0111\U1ED5i v\U00E0 \U0111\U01B0\U1EE3c l\U00E0m m\U1EDBi. H\U00E3y ch\U1ECDn l\U1EA1i stash.";
 "git.stash_empty" = "Kh\U00F4ng c\U00F3 stash";
 "git.blame" = "Xem Blame d\U00F2ng";
 "git.blame_uncommitted" = "Ch\U01B0a commit";
+"git.blame_unsaved" = "L\U01B0u t\U1EC7p \U0111\U1EC3 xem Git blame";
 "git.resolve_ours" = "Ch\U1EA5p nh\U1EADn b\U1EA3n c\U1EE7a m\U00ECnh";
 "git.resolve_theirs" = "Ch\U1EA5p nh\U1EADn b\U1EA3n c\U1EE7a h\U1ECD";
 "git.conflict.banner" = "Xung \U0111\U1ED9t h\U1EE3p nh\U1EA5t (%@)";

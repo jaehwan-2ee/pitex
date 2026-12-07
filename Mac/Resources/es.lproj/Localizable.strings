@@ -673,9 +673,12 @@
 "git.stash_push" = "Guardar cambios en stash";
 "git.stash_pop" = "Aplicar y eliminar stash";
 "git.stash_drop" = "Descartar stash";
+"git.stash_drop_confirm" = "\U00BFDescartar el stash '%@'? No se puede deshacer.";
+"git.stash_stale" = "La lista de stashes cambi\U00F3 y se actualiz\U00F3. Selecciona el stash de nuevo.";
 "git.stash_empty" = "Sin stashes";
 "git.blame" = "Blame de l\U00EDnea";
 "git.blame_uncommitted" = "Sin confirmar a\U00FAn";
+"git.blame_unsaved" = "Guarda el archivo para ver Git blame";
 "git.resolve_ours" = "Aceptar nuestra versi\U00F3n";
 "git.resolve_theirs" = "Aceptar su versi\U00F3n";
 "git.conflict.banner" = "Conflicto de fusi\U00F3n (%@)";

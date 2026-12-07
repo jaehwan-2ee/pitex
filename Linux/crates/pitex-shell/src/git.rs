@@ -727,12 +727,40 @@ impl WorkspaceModel {
         self.git_operation(vec![git_core::stash_push_args(&msg)], false);
     }
 
-    pub fn git_stash_pop(&mut self, reference: &str) {
-        self.git_operation(vec![git_core::stash_pop_args(reference).to_vec()], false);
+    pub fn git_stash_pop(&mut self, entry: &git_core::GitStashEntry) {
+        self.git_stash_verified(entry.clone(), true);
     }
 
-    pub fn git_stash_drop(&mut self, reference: &str) {
-        self.git_operation(vec![git_core::stash_drop_args(reference).to_vec()], false);
+    pub fn git_stash_drop(&mut self, entry: &git_core::GitStashEntry) {
+        self.git_stash_verified(entry.clone(), false);
+    }
+
+    fn git_stash_verified(&mut self, entry: git_core::GitStashEntry, pop: bool) {
+        if self.git_busy { return; }
+        let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
+            return;
+        };
+        let Some(tx) = self.sink() else { return };
+        self.git_busy = true;
+        self.git_error = None;
+        self.git_refresh_seq.set(self.git_refresh_seq.get().wrapping_add(1));
+        self.git_refresh_pending.set(false);
+        let context = self.git_context();
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        let stale_msg = crate::l10n::tr(self.language, "git.stash_stale");
+        std::thread::spawn(move || {
+            let result = if pop {
+                run_verified_stash_pop(&root, &runner, &entry, &stale_msg)
+            } else {
+                run_verified_stash_drop(&root, &runner, &entry, &stale_msg)
+            };
+            if pop { report_pull(&tx, &runner); }
+            let _ = tx.send(WorkspaceMessage::GitOpFinished {
+                context,
+                error: result.err(),
+                clear_commit: false,
+            });
+        });
     }
 
     pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
@@ -788,6 +816,53 @@ impl WorkspaceModel {
         self.active_line_blame = text;
         true
     }
+}
+
+/// Verify `entry.reference` still resolves to `entry.oid` before dropping so a
+/// newly pushed stash in another terminal can never be dropped by stale ordinal.
+fn verify_stash_selector(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    if entry.oid.is_empty() {
+        return Err(stale_msg.to_string());
+    }
+    let actual = runner
+        .run(root, &git_core::stash_rev_parse_args(&entry.reference))
+        .map_err(|_| stale_msg.to_string())?;
+    if actual.trim() != entry.oid {
+        return Err(stale_msg.to_string());
+    }
+    Ok(())
+}
+
+fn run_verified_stash_drop(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    verify_stash_selector(root, runner, entry, stale_msg)?;
+    runner
+        .run(root, &git_core::stash_drop_args(&entry.reference))
+        .map(|_| ())
+}
+
+fn run_verified_stash_pop(
+    root: &str,
+    runner: &GitRunner,
+    entry: &git_core::GitStashEntry,
+    stale_msg: &str,
+) -> Result<(), String> {
+    verify_stash_selector(root, runner, entry, stale_msg)?;
+    runner.run(root, &git_core::stash_apply_args(&entry.oid))?;
+    // Re-verify before dropping in case another stash was pushed during apply.
+    verify_stash_selector(root, runner, entry, stale_msg)?;
+    runner
+        .run(root, &git_core::stash_drop_args(&entry.reference))
+        .map(|_| ())
 }
 
 /// Convert Unix seconds to `YYYY-MM-DD` (Howard Hinnant's civil-from-days).
@@ -1133,12 +1208,12 @@ impl AppState {
         self.model.git_stash_push();
         self.refresh_git_panel();
     }
-    pub fn git_stash_pop(&mut self, reference: &str) {
-        self.model.git_stash_pop(reference);
+    pub fn git_stash_pop(&mut self, entry: &git_core::GitStashEntry) {
+        self.model.git_stash_pop(entry);
         self.refresh_git_panel();
     }
-    pub fn git_stash_drop(&mut self, reference: &str) {
-        self.model.git_stash_drop(reference);
+    pub fn git_stash_drop(&mut self, entry: &git_core::GitStashEntry) {
+        self.model.git_stash_drop(entry);
         self.refresh_git_panel();
     }
     pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
@@ -1594,6 +1669,61 @@ mod tests {
         run_git(&project.0, git_core::checkout_theirs_args(":colon.tex")).unwrap();
         run_git(&project.0, git_core::stage_args(":colon.tex")).unwrap();
         assert_eq!(std::fs::read_to_string(project.0.join(":colon.tex")).unwrap(), "incoming-colon\n");
+    }
+
+    #[test]
+    fn stash_drop_and_pop_refuse_stale_ordinal_when_stash_list_changes() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        // Push stash A.
+        std::fs::write(project.0.join("main.tex"), "stash-a\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash A")).unwrap();
+        let raw_a = run_git(&project.0, git_core::stash_list_args()).unwrap();
+        let list_a = git_core::parse_stash_list(&raw_a);
+        assert_eq!(list_a.len(), 1);
+        let stale_a = list_a[0].clone();
+        assert_eq!(stale_a.reference, "stash@{0}");
+        assert!(!stale_a.oid.is_empty());
+
+        // Another terminal pushes stash B — stash@{0} now points to B, not A.
+        std::fs::write(project.0.join("main.tex"), "stash-b\n").unwrap();
+        run_git(&project.0, git_core::stash_push_args("stash B")).unwrap();
+
+        let root = project.0.to_string_lossy().into_owned();
+        let runner = GitRunner::Local;
+
+        // Stale drop must refuse and preserve both B and A.
+        assert_eq!(
+            run_verified_stash_drop(&root, &runner, &stale_a, "stale").unwrap_err(),
+            "stale"
+        );
+        let after_drop = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
+        assert_eq!(after_drop.len(), 2);
+        assert!(after_drop[0].message.contains("stash B"));
+        assert!(after_drop[1].message.contains("stash A"));
+
+        // Stale pop must refuse and leave working tree untouched.
+        assert_eq!(
+            run_verified_stash_pop(&root, &runner, &stale_a, "stale").unwrap_err(),
+            "stale"
+        );
+        assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "base\n");
+
+        // Refreshed entry for A (now stash@{1}) pops A and leaves B intact.
+        let fresh_a = after_drop[1].clone();
+        run_verified_stash_pop(&root, &runner, &fresh_a, "stale").unwrap();
+        assert_eq!(std::fs::read_to_string(project.0.join("main.tex")).unwrap(), "stash-a\n");
+        let after_pop = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
+        assert_eq!(after_pop.len(), 1);
+        assert!(after_pop[0].message.contains("stash B"));
+
+        // Refreshed entry for B drops cleanly.
+        run_verified_stash_drop(&root, &runner, &after_pop[0], "stale").unwrap();
+        let empty = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
+        assert!(empty.is_empty());
     }
 
     #[test]

@@ -301,12 +301,38 @@ extension WorkspaceModel {
         gitOperation([GitSupport.stashPushArgs(gitCommitMessage)])
     }
 
-    func stashPopGit(_ reference: String) {
-        gitOperation([GitSupport.stashPopArgs(reference)])
+    func stashPopGit(_ entry: GitStashEntry) {
+        let remoteSync = remote?.sync
+        let staleMessage = String(localized: "git.stash_stale")
+        runGit(pullRemoteChanges: true) { root in
+            guard !entry.oid.isEmpty else { return staleMessage }
+            let check = await GitRunner.run(GitSupport.stashRevParseArgs(entry.reference), in: root, remote: remoteSync)
+            guard check.code == 0, check.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == entry.oid else {
+                return staleMessage
+            }
+            let applied = await GitRunner.run(GitSupport.stashApplyArgs(entry.oid), in: root, remote: remoteSync)
+            guard applied.code == 0 else { return applied.errorText }
+            let recheck = await GitRunner.run(GitSupport.stashRevParseArgs(entry.reference), in: root, remote: remoteSync)
+            guard recheck.code == 0, recheck.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == entry.oid else {
+                return staleMessage
+            }
+            let dropped = await GitRunner.run(GitSupport.stashDropArgs(entry.reference), in: root, remote: remoteSync)
+            return dropped.code == 0 ? nil : dropped.errorText
+        }
     }
 
-    func stashDropGit(_ reference: String) {
-        gitOperation([GitSupport.stashDropArgs(reference)])
+    func stashDropGit(_ entry: GitStashEntry) {
+        let remoteSync = remote?.sync
+        let staleMessage = String(localized: "git.stash_stale")
+        runGit(pullRemoteChanges: false) { root in
+            guard !entry.oid.isEmpty else { return staleMessage }
+            let check = await GitRunner.run(GitSupport.stashRevParseArgs(entry.reference), in: root, remote: remoteSync)
+            guard check.code == 0, check.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == entry.oid else {
+                return staleMessage
+            }
+            let dropped = await GitRunner.run(GitSupport.stashDropArgs(entry.reference), in: root, remote: remoteSync)
+            return dropped.code == 0 ? nil : dropped.errorText
+        }
     }
 
     func resolveGitConflict(_ change: GitChange, ours: Bool) {
@@ -869,6 +895,7 @@ struct GitIntegrationView: View {
     /// Observed so Appearance → Editor Font Size resizes the pane live.
     @ObservedObject private var appearance = AppearanceSettings.shared
     @State private var discardTarget: GitChange?
+    @State private var dropStashTarget: GitStashEntry?
     @State private var showNewBranch = false
     @State private var newBranchName = ""
     /// Set when "New Branch…" came from a commit's context menu — the
@@ -939,6 +966,23 @@ struct GitIntegrationView: View {
                         : "git.discard_confirm"),
                     target.path
                 ))
+            }
+        }
+        .confirmationDialog(
+            "git.stash_drop",
+            isPresented: Binding(
+                get: { dropStashTarget != nil },
+                set: { if !$0 { dropStashTarget = nil } }
+            )
+        ) {
+            Button("git.stash_drop", role: .destructive) {
+                if let target = dropStashTarget { workspace.stashDropGit(target) }
+            }
+            Button("git.cancel", role: .cancel) {}
+        } message: {
+            if let target = dropStashTarget {
+                let label = target.message.isEmpty ? target.reference : "\(target.reference): \(target.message)"
+                Text(String(format: String(localized: "git.stash_drop_confirm"), label))
             }
         }
         .sheet(isPresented: $showNewBranch) { newBranchSheet }
@@ -1033,8 +1077,8 @@ struct GitIntegrationView: View {
                 } else {
                     ForEach(workspace.gitStashes) { entry in
                         Menu("\(entry.reference): \(entry.message)") {
-                            Button("git.stash_pop") { workspace.stashPopGit(entry.reference) }
-                            Button("git.stash_drop", role: .destructive) { workspace.stashDropGit(entry.reference) }
+                            Button("git.stash_pop") { workspace.stashPopGit(entry) }
+                            Button("git.stash_drop", role: .destructive) { dropStashTarget = entry }
                         }
                     }
                 }

@@ -567,6 +567,8 @@ pub struct AppState {
     pub tx: Option<Sender<WorkspaceMessage>>,
     /// Change awaiting the discard confirmation dialog (`discardTarget`).
     pub git_pending_discard: Option<GitChange>,
+    /// Stash awaiting the drop confirmation dialog (`dropStashTarget`).
+    pub git_pending_stash_drop: Option<git_core::GitStashEntry>,
     /// Guards the branch dropdown's `selected` notify while a refresh
     /// re-splices the model — otherwise the programmatic selection would
     /// read as a user branch switch.
@@ -759,6 +761,7 @@ impl AppState {
             autosave_flag: Rc::new(Cell::new(false)),
             tx: Some(tx),
             git_pending_discard: None,
+            git_pending_stash_drop: None,
             git_branch_updating: Cell::new(false),
             pending_remote_save: None,
             queued_remote_save: None,
@@ -6824,12 +6827,12 @@ impl AppState {
                         pop_btn.add_css_class("flat");
                         pop_btn.set_sensitive(!busy);
                         {
-                            let r = entry.reference.clone();
+                            let entry = entry.clone();
                             let pop_ref = pop_ref.clone();
                             pop_btn.connect_clicked(move |_| {
                                 if let Some(p) = &pop_ref { p.popdown(); }
-                                let r = r.clone();
-                                with_app_state_mut(move |s| s.git_stash_pop(&r));
+                                let entry = entry.clone();
+                                with_app_state_mut(move |s| s.git_stash_pop(&entry));
                             });
                         }
                         row.append(&pop_btn);
@@ -6838,12 +6841,15 @@ impl AppState {
                         drop_btn.add_css_class("destructive-action");
                         drop_btn.set_sensitive(!busy);
                         {
-                            let r = entry.reference.clone();
+                            let entry = entry.clone();
                             let pop_ref = pop_ref.clone();
                             drop_btn.connect_clicked(move |_| {
                                 if let Some(p) = &pop_ref { p.popdown(); }
-                                let r = r.clone();
-                                with_app_state_mut(move |s| s.git_stash_drop(&r));
+                                let entry = entry.clone();
+                                with_app_state_mut(move |s| {
+                                    s.git_pending_stash_drop = Some(entry);
+                                    s.git_stash_drop_dialog();
+                                });
                             });
                         }
                         row.append(&drop_btn);
@@ -6971,6 +6977,47 @@ impl AppState {
                     if let Some(change) = st.git_pending_discard.take() {
                         st.git_discard(&change);
                     }
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    /// Drop Stash confirmation — consistent with `git_discard_dialog`.
+    #[allow(deprecated)]
+    pub fn git_stash_drop_dialog(&mut self) {
+        let Some(entry) = self.git_pending_stash_drop.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let label = if entry.message.is_empty() {
+            entry.reference.clone()
+        } else {
+            format!("{}: {}", entry.reference, entry.message)
+        };
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Warning,
+            gtk4::ButtonsType::None,
+            &tr1(lang, "git.stash_drop_confirm", &label),
+        );
+        dialog.add_button(&tr(lang, "git.cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "git.stash_drop"), gtk4::ResponseType::Accept)
+            .add_css_class("destructive-action");
+        dialog.connect_response(|d, response| {
+            if response == gtk4::ResponseType::Accept {
+                with_app_state_mut(|st| {
+                    if let Some(entry) = st.git_pending_stash_drop.take() {
+                        st.git_stash_drop(&entry);
+                    }
+                });
+            } else {
+                with_app_state_mut(|st| {
+                    st.git_pending_stash_drop = None;
                 });
             }
             d.close();

@@ -1074,12 +1074,20 @@ public enum GitSupport {
     }
 
     public static func stashListArgs() -> [String] {
-        ["stash", "list", "--format=%gd%x1f%s%x1f%cr"]
+        ["stash", "list", "--format=%H%x1f%gd%x1f%cr%x1f%s"]
     }
 
     public static func stashPushArgs(_ message: String = "") -> [String] {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? ["stash", "push", "-u"] : ["stash", "push", "-u", "-m", trimmed]
+    }
+
+    public static func stashApplyArgs(_ oid: String) -> [String] {
+        ["stash", "apply", oid]
+    }
+
+    public static func stashRevParseArgs(_ reference: String) -> [String] {
+        ["rev-parse", "--verify", "--quiet", reference]
     }
 
     public static func stashPopArgs(_ reference: String) -> [String] {
@@ -1092,12 +1100,14 @@ public enum GitSupport {
 
     public static func parseStashList(_ raw: String) -> [GitStashEntry] {
         raw.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: "\u{1f}", maxSplits: 2, omittingEmptySubsequences: false)
-            let ref = parts.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-            guard !ref.isEmpty else { return nil }
-            let message = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+            let parts = line.split(separator: "\u{1f}", maxSplits: 3, omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { return nil }
+            let oid = parts[0].trimmingCharacters(in: .whitespaces)
+            let ref = parts[1].trimmingCharacters(in: .whitespaces)
+            guard !oid.isEmpty, !ref.isEmpty else { return nil }
             let date = parts.count > 2 ? parts[2].trimmingCharacters(in: .whitespaces) : ""
-            return GitStashEntry(reference: ref, message: message, relativeDate: date)
+            let message = parts.count > 3 ? parts[3].trimmingCharacters(in: .whitespaces) : ""
+            return GitStashEntry(reference: ref, oid: oid, message: message, relativeDate: date)
         }
     }
 
@@ -1257,12 +1267,14 @@ public enum GitGutterMark: Equatable, Sendable {
 }
 
 public struct GitStashEntry: Equatable, Hashable, Sendable, Identifiable {
-    public var id: String { reference }
+    public var id: String { oid.isEmpty ? reference : "\(reference):\(oid)" }
     public let reference: String
+    public let oid: String
     public let message: String
     public let relativeDate: String
-    public init(reference: String, message: String, relativeDate: String) {
+    public init(reference: String, oid: String = "", message: String, relativeDate: String) {
         self.reference = reference
+        self.oid = oid
         self.message = message
         self.relativeDate = relativeDate
     }

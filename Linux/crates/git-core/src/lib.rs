@@ -1410,12 +1410,13 @@ fn myers_line_matches(am: &[&str], bm: &[&str], max_edits: usize) -> Option<Vec<
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStashEntry {
     pub reference: String,
+    pub oid: String,
     pub message: String,
     pub relative_date: String,
 }
 
 pub fn stash_list_args() -> [&'static str; 3] {
-    ["stash", "list", "--format=%gd%x1f%s%x1f%cr"]
+    ["stash", "list", "--format=%H%x1f%gd%x1f%cr%x1f%s"]
 }
 
 pub fn stash_push_args(message: &str) -> Vec<String> {
@@ -1425,6 +1426,14 @@ pub fn stash_push_args(message: &str) -> Vec<String> {
     } else {
         vec!["stash".into(), "push".into(), "-u".into(), "-m".into(), trimmed.into()]
     }
+}
+
+pub fn stash_apply_args(oid: &str) -> [String; 3] {
+    ["stash".into(), "apply".into(), oid.into()]
+}
+
+pub fn stash_rev_parse_args(reference: &str) -> [String; 4] {
+    ["rev-parse".into(), "--verify".into(), "--quiet".into(), reference.into()]
 }
 
 pub fn stash_pop_args(reference: &str) -> [String; 3] {
@@ -1438,14 +1447,20 @@ pub fn stash_drop_args(reference: &str) -> [String; 3] {
 pub fn parse_stash_list(raw: &str) -> Vec<GitStashEntry> {
     raw.lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\x1f');
+            let mut parts = line.splitn(4, '\x1f');
+            let oid = parts.next()?.trim();
             let reference = parts.next()?.trim();
-            if reference.is_empty() {
+            if oid.is_empty() || reference.is_empty() {
                 return None;
             }
-            let message = parts.next().unwrap_or("").trim().to_string();
             let relative_date = parts.next().unwrap_or("").trim().to_string();
-            Some(GitStashEntry { reference: reference.to_string(), message, relative_date })
+            let message = parts.next().unwrap_or("").trim().to_string();
+            Some(GitStashEntry {
+                reference: reference.to_string(),
+                oid: oid.to_string(),
+                message,
+                relative_date,
+            })
         })
         .collect()
 }
@@ -2188,10 +2203,13 @@ mod tests {
     fn stash_blame_and_conflict_helpers() {
         assert_eq!(stash_push_args(""), ["stash", "push", "-u"]);
         assert_eq!(stash_push_args("wip"), ["stash", "push", "-u", "-m", "wip"]);
+        assert_eq!(stash_apply_args("deadbeef"), ["stash", "apply", "deadbeef"]);
+        assert_eq!(stash_rev_parse_args("stash@{0}"), ["rev-parse", "--verify", "--quiet", "stash@{0}"]);
         assert_eq!(stash_pop_args("stash@{0}"), ["stash", "pop", "stash@{0}"]);
         assert_eq!(stash_drop_args("stash@{1}"), ["stash", "drop", "stash@{1}"]);
-        let stashes = parse_stash_list("stash@{0}\x1fWIP on main: intro\x1f2 hours ago\n");
+        let stashes = parse_stash_list("0123456789abcdef0123456789abcdef01234567\x1fstash@{0}\x1f2 hours ago\x1fWIP on main: intro\n");
         assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].oid, "0123456789abcdef0123456789abcdef01234567");
         assert_eq!(stashes[0].reference, "stash@{0}");
         assert_eq!(stashes[0].message, "WIP on main: intro");
         assert_eq!(stashes[0].relative_date, "2 hours ago");
