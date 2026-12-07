@@ -14791,6 +14791,11 @@ mod git_commit_ui_tests {
         let root = std::env::temp_dir().join(format!("pitex-git-commit-ui-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
         for (name, directory) in [
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_DATA_HOME", "data"),
@@ -14864,7 +14869,7 @@ mod git_commit_ui_tests {
         assert_eq!(std::fs::read(project.join(".pitex-live/main/main.pdf")).unwrap(), b"fresh-pdf");
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
-        let _ = std::fs::remove_dir_all(&root);
+        app.quit();
     }
 }
 

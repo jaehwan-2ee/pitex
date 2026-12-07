@@ -183,12 +183,24 @@ public struct GitStatus: Sendable, Equatable {
     }
 }
 
+private func isLiveOutputPath(_ path: String) -> Bool {
+    path.hasPrefix(".pitex-live/") || path.contains("/.pitex-live/")
+}
+
 extension GitStatus {
-    /// Something the Commit button can commit: staged changes, or tracked
-    /// changes it commits with `commit -a` when nothing is staged. Not while
-    /// a file is unmerged: `commit -a` would commit its conflict markers.
+    /// Staged entries that survive `GitSupport.untrackLiveOutputArgs`: newly
+    /// added or copied `.pitex-live` files disappear from the index instead
+    /// of becoming a staged deletion.
+    public var hasCommittableStagedChanges: Bool {
+        staged.contains { !(isLiveOutputPath($0.path) && ($0.kind == .added || $0.kind == .copied)) }
+    }
+
+    /// Something the Commit button can commit: staged changes that survive
+    /// untracking `.pitex-live`, or tracked unstaged changes it commits with
+    /// `commit -a` when nothing else is staged. Not while a file is unmerged:
+    /// `commit -a` would commit its conflict markers.
     public var hasCommittableChanges: Bool {
-        !staged.isEmpty
+        hasCommittableStagedChanges
             || (unstaged.contains { $0.kind != .untracked } && !unstaged.contains { $0.kind == .conflicted })
     }
 }
@@ -253,16 +265,23 @@ public enum GitSupport {
     public static let untrackLiveOutputArgs = [
         "rm", "-r", "-f", "--cached", "--ignore-unmatch", "--", ":(glob)**/.pitex-live/**",
     ]
+    /// If `commit -am` fails after `untrackLiveOutputArgs` staged a deletion,
+    /// restore `.pitex-live` index entries from `HEAD` without touching the
+    /// worktree so retrying Commit still runs `commit -am` instead of dropping
+    /// unstaged source edits.
+    public static func commitFailureRollbackArgs(status: GitStatus) -> [String]? {
+        status.hasCommittableStagedChanges ? nil : ["reset", "-q", "HEAD", "--", ":(glob)**/.pitex-live/**"]
+    }
     /// The Commit button: untrack any `.pitex-live` files committed by an
     /// older Pitex without deleting them on disk, then commit staged changes
-    /// only (or tracked changes via `commit -a` when nothing is staged).
+    /// only (or tracked changes via `commit -a` when nothing else is staged).
     /// Untracked files need an explicit stage, so build output or stray files
     /// never slip into a commit. Nil when there is nothing to commit or no
     /// message.
     public static func commitSteps(status: GitStatus, message: String) -> [[String]]? {
         let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty, status.hasCommittableChanges else { return nil }
-        return [untrackLiveOutputArgs, commitArgs(message, all: status.staged.isEmpty)]
+        return [untrackLiveOutputArgs, commitArgs(message, all: !status.hasCommittableStagedChanges)]
     }
     public static let fetchArgs = ["fetch", "--all", "--prune"]
     public static let pullArgs = ["pull"]

@@ -467,5 +467,23 @@ final class GitRepositoryReaderTests: XCTestCase {
         XCTAssertEqual(trackedAfterSecond.stdout.split(separator: "\n").map(String.init),
                        [".pitex-live-notes/keep.tex", "main.tex"])
         XCTAssertEqual(try Data(contentsOf: livePDF), Data("worktree-pdf".utf8))
+
+        // Failed commit -am rolls back the staged deletion so retrying commits main.tex too.
+        try await commands.checked(["add", "-f", ".pitex-live/main/main.pdf"], in: root)
+        try await commands.checked(["commit", "-m", "track live again"], in: root)
+        try Data("after-hook-pdf".utf8).write(to: livePDF)
+        try "v4\n".write(to: mainTex, atomically: true, encoding: .utf8)
+        let thirdSnapshot = try await read(reader, commands: commands, root: root)
+        let thirdSteps = try XCTUnwrap(GitSupport.commitSteps(status: thirdSnapshot.status, message: "edit v4"))
+        let rollback = try XCTUnwrap(GitSupport.commitFailureRollbackArgs(status: thirdSnapshot.status))
+        try await commands.checked(thirdSteps[0], in: root)
+        try await commands.checked(rollback, in: root)
+        let afterRollback = try await read(reader, commands: commands, root: root)
+        XCTAssertTrue(afterRollback.status.staged.isEmpty)
+        let retrySteps = try XCTUnwrap(GitSupport.commitSteps(status: afterRollback.status, message: "edit v4"))
+        for step in retrySteps { try await commands.checked(step, in: root) }
+        let showMain = await commands.run(["show", "HEAD:main.tex"], in: root.path)
+        XCTAssertEqual(showMain.stdout, "v4\n")
+        XCTAssertEqual(try Data(contentsOf: livePDF), Data("after-hook-pdf".utf8))
     }
 }
