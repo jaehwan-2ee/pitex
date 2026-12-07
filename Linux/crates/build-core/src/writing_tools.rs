@@ -131,15 +131,54 @@ fn run(
     document: &Path,
     environment: &EnvironmentPolicy,
 ) -> Result<(&'static str, String, String), WritingToolFailure> {
-    static SCRATCH: AtomicU64 = AtomicU64::new(0);
-    let scratch = std::env::temp_dir().join(format!(
-        "pitex-tool-{}-{}",
-        std::process::id(),
-        SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
+    let scratch = create_private_scratch_dir()
+        .map_err(|e| WritingToolFailure::Failed { tool: tools[0].name.to_string(), detail: e.to_string() })?;
     let result = run_in(tools, text, document, environment, &scratch);
     let _ = std::fs::remove_dir_all(&scratch); // Swift `defer`
     result
+}
+
+/// Creates a fresh private scratch directory exclusively (mode 0700 on Unix),
+/// never reusing or removing a pre-existing directory.
+fn create_private_scratch_dir() -> std::io::Result<std::path::PathBuf> {
+    static SCRATCH: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for _ in 0..64 {
+        let seq = SCRATCH.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("pitex-tool-{pid}-{nanos:x}-{seq}"));
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a private temporary directory",
+    ))
+}
+
+fn write_private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 fn run_in(
@@ -150,10 +189,12 @@ fn run_in(
     scratch: &Path,
 ) -> Result<(&'static str, String, String), WritingToolFailure> {
     let failed = |tool: &str, detail: String| WritingToolFailure::Failed { tool: tool.to_string(), detail };
-    let file = scratch.join(document.file_name().unwrap_or_default());
-    std::fs::create_dir_all(scratch)
-        .and_then(|_| std::fs::write(&file, text))
-        .map_err(|e| failed(tools[0].name, e.to_string()))?;
+    let file_name = document
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| std::ffi::OsStr::new("document.tex"));
+    let file = scratch.join(file_name);
+    write_private_file(&file, text).map_err(|e| failed(tools[0].name, e.to_string()))?;
     let (file, scratch) = (file.to_string_lossy().into_owned(), scratch.to_string_lossy().into_owned());
     let folder = document.parent().unwrap_or(Path::new("."));
     for tool in tools {

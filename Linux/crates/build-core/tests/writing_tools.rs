@@ -126,4 +126,41 @@ mod fake_tools {
         let entries: Vec<_> = std::fs::read_dir(document.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(entries, ["main.tex"]);
     }
+
+    #[test]
+    fn scratch_directory_is_private_and_never_deletes_existing_dirs() {
+        let (bin, document, environment) = fixture("private");
+        // Inspect the scratch directory and file modes from inside the tool.
+        tool(
+            &bin,
+            "lacheck",
+            "dir=$(dirname \"$1\"); \
+             dmode=$(stat -c '%a' \"$dir\" 2>/dev/null || stat -f '%Lp' \"$dir\"); \
+             fmode=$(stat -c '%a' \"$1\" 2>/dev/null || stat -f '%Lp' \"$1\"); \
+             printf '\"%s\", line 1: %s %s\\n' \"$1\" \"$dmode\" \"$fmode\"",
+        );
+        // Pre-populate predictable pitex-tool-<pid>-<n> directories to verify
+        // writing tools neither reuse nor recursively delete existing dirs.
+        let pid = std::process::id();
+        let precreated: Vec<PathBuf> = (0..16)
+            .map(|n| {
+                let dir = std::env::temp_dir().join(format!("pitex-tool-{pid}-{n}"));
+                let _ = std::fs::create_dir_all(&dir);
+                std::fs::write(dir.join("sentinel.txt"), "keep").unwrap();
+                dir
+            })
+            .collect();
+
+        let issues = lint("secret draft\n", &document, "main.tex", &environment).unwrap();
+
+        let kept_all = precreated.iter().all(|d| d.join("sentinel.txt").exists());
+        for dir in &precreated {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert!(kept_all, "writing tool deleted a pre-existing directory");
+        assert_eq!(
+            issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>(),
+            ["lacheck: 700 600"]
+        );
+    }
 }

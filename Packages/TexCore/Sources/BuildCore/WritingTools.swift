@@ -96,7 +96,11 @@ public enum WritingTools {
     private static func run(_ tools: [Tool], text: String, document: URL, environment: EnvironmentPolicy) async throws -> (tool: String, output: String, file: String) {
         let files = FileManager.default
         let scratch = files.temporaryDirectory.appendingPathComponent("pitex-tool-\(UUID().uuidString)", isDirectory: true)
-        try files.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try files.createDirectory(
+            at: scratch,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
         defer { try? files.removeItem(at: scratch) }
         let file = scratch.appendingPathComponent(document.lastPathComponent)
         try Data(text.utf8).write(to: file)
