@@ -310,9 +310,19 @@ private final class SessionTextView: NSTextView {
                    replacementRange: selectedRange())
     }
 
-    /// Return keeps the line's indentation.
+    /// Return on an `\item` line continues (or, when empty, ends) the list;
+    /// otherwise keeps the line's indentation.
     override func insertNewline(_ sender: Any?) {
         guard !hasMarkedText(), selectedRanges.count == 1 else { return super.insertNewline(sender) }
+        if !isCompleting, selectedRange().length == 0,
+           let edit = EditorText.listItemNewline(text: string, caret: selectedRange().location),
+           shouldChangeText(in: edit.range, replacementString: edit.replacement) {
+            replaceCharacters(in: edit.range, with: edit.replacement)
+            didChangeText()
+            setSelectedRange(edit.selection)
+            scrollRangeToVisible(edit.selection)
+            return
+        }
         insertText(EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret()), replacementRange: selectedRange())
     }
 
@@ -1413,6 +1423,11 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
 
     public nonisolated static func newlineInsertion(lineBeforeCaret: String) -> String {
         EditorText.newlineInsertion(lineBeforeCaret: lineBeforeCaret)
+    }
+
+    /// Format menu: wraps or unwraps the selection; see `EditorText.surroundEdit`.
+    public nonisolated static func surroundEdit(text: String, selection: NSRange, prefix: String, suffix: String) -> SelectionEdit {
+        EditorText.surroundEdit(text: text, selection: selection, prefix: prefix, suffix: suffix)
     }
 
     public nonisolated static func clampedCharacterRange(start: Int, end: Int, limit: Int) -> NSRange? {

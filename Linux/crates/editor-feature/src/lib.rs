@@ -1,6 +1,7 @@
 //! Rust port of `Packages/TexApp/Sources/EditorFeature`.
 
 pub mod auto_pair;
+pub mod editor_text;
 pub mod fold;
 pub mod equation_preview;
 

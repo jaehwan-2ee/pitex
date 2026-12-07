@@ -1838,6 +1838,13 @@ impl AppState {
                 }
             }),
         );
+        install_list_item_key(
+            editor.view(),
+            Rc::new({
+                let editor = Rc::downgrade(editor);
+                move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+            }),
+        );
     }
 
     /// After any text-affecting change: footer, save button, structure lists.
@@ -3263,6 +3270,78 @@ impl AppState {
                 panes[index].1.grab_focus();
             }
         });
+    }
+
+    /// Format menu — `surroundSelection(prefix:suffix:)`: wraps (or unwraps)
+    /// the selection as one user action and keeps the text selected.
+    pub fn surround_action(&mut self, prefix: &str, suffix: &str) {
+        if self.editor_stack_child() != "editor" {
+            return;
+        }
+        let Some(editor) = self.editor.clone() else { return };
+        if !editor.view().is_editable() || editor.has_marked_text() {
+            return;
+        }
+        let range = editor.selected_range();
+        let start = range.location.max(0) as usize;
+        let edit = editor_feature::editor_text::surround_edit(
+            &editor.text(),
+            start..start + range.length.max(0) as usize,
+            prefix,
+            suffix,
+        );
+        apply_selection_edit(editor.buffer(), &edit);
+        editor.view().scroll_mark_onscreen(&editor.buffer().get_insert());
+        self.refresh_after_document_change();
+        editor.view().grab_focus();
+    }
+
+    /// Format → Wrap in Environment… — `wrapInEnvironment()`: the name
+    /// prompt (default `itemize`), then `surround_action`.
+    #[allow(deprecated)]
+    pub fn wrap_environment_dialog(&mut self) {
+        if self.editor_stack_child() != "editor" {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else { return };
+        if !editor.view().is_editable() || editor.has_marked_text() {
+            return;
+        }
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            &tr(lang, "command.format_environment_name"),
+        );
+        let entry = gtk4::Entry::new();
+        entry.set_text("itemize");
+        entry.set_activates_default(true);
+        dialog
+            .message_area()
+            .downcast::<gtk4::Box>()
+            .unwrap()
+            .append(&entry);
+        dialog.add_button(&tr(lang, "workspace.prompt_cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "command.format_wrap"), gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        let entry_cb = entry.clone();
+        dialog.connect_response(move |d, response| {
+            let name = entry_cb.text().trim().to_string();
+            if response == gtk4::ResponseType::Accept && !name.is_empty() {
+                with_app_state_mut(move |st| {
+                    st.surround_action(&format!("\\begin{{{name}}}\n"), &format!("\n\\end{{{name}}}"))
+                });
+            }
+            d.close();
+        });
+        dialog.present();
+        entry.grab_focus();
+        entry.select_region(0, -1);
     }
 
     /// Edit → Send Selection to AI — `sendSelectionToAssistant()`: reveal the
@@ -8303,15 +8382,7 @@ pub fn install_build_key(
     has_marked_text: Rc<dyn Fn() -> bool>,
     build: Rc<dyn Fn()>,
 ) -> gtk4::EventControllerKey {
-    let popup_visible = Rc::new(Cell::new(false));
-    {
-        let flag = popup_visible.clone();
-        view.completion().connect_show(move |_| flag.set(true));
-    }
-    {
-        let flag = popup_visible.clone();
-        view.completion().connect_hide(move |_| flag.set(false));
-    }
+    let popup_visible = completion_popup_flag(view);
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     keys.connect_key_pressed(move |_, key, _code, state| {
@@ -8369,6 +8440,73 @@ pub fn install_auto_pair_key(view: &sourceview5::View, enabled: Rc<dyn Fn() -> b
             return glib::Propagation::Proceed;
         }
         glib::Propagation::Proceed
+    });
+    view.add_controller(keys.clone().upcast::<gtk4::EventController>());
+    keys
+}
+
+/// Tracks whether the completion popup is showing, which owns Return.
+fn completion_popup_flag(view: &sourceview5::View) -> Rc<Cell<bool>> {
+    let popup_visible = Rc::new(Cell::new(false));
+    {
+        let flag = popup_visible.clone();
+        view.completion().connect_show(move |_| flag.set(true));
+    }
+    {
+        let flag = popup_visible.clone();
+        view.completion().connect_hide(move |_| flag.set(false));
+    }
+    popup_visible
+}
+
+/// Plain Return on an `\item` line continues (or, when empty, ends) the
+/// list — `listItemNewline`, as one user action. Same guards as
+/// `install_build_key`; every other Return keeps GtkSourceView's newline.
+pub fn install_list_item_key(
+    view: &sourceview5::View,
+    has_marked_text: Rc<dyn Fn() -> bool>,
+) -> gtk4::EventControllerKey {
+    let popup_visible = completion_popup_flag(view);
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    keys.connect_key_pressed(move |keys, key, _code, state| {
+        let chord = state
+            & (gdk::ModifierType::SHIFT_MASK
+                | gdk::ModifierType::CONTROL_MASK
+                | gdk::ModifierType::ALT_MASK
+                | gdk::ModifierType::SUPER_MASK
+                | gdk::ModifierType::HYPER_MASK
+                | gdk::ModifierType::META_MASK);
+        let Ok(view) = keys.widget().downcast::<sourceview5::View>() else {
+            return glib::Propagation::Proceed;
+        };
+        let Some(buffer) = view.buffer().downcast::<sourceview5::Buffer>().ok() else {
+            return glib::Propagation::Proceed;
+        };
+        if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+            || !chord.is_empty()
+            || has_marked_text()
+            || popup_visible.get()
+            || buffer.has_selection()
+            || !view.is_editable()
+        {
+            return glib::Propagation::Proceed;
+        }
+        let caret = buffer.iter_at_mark(&buffer.get_insert());
+        let mut line_start = caret;
+        line_start.set_line_offset(0);
+        // Most lines have no `\item`; skip copying the whole buffer for them.
+        if !buffer.text(&line_start, &caret, true).trim_start().starts_with("\\item") {
+            return glib::Propagation::Proceed;
+        }
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        let caret16 = gtk_editor_adapter::char_offset_to_utf16(&text, caret.offset() as usize);
+        let Some(edit) = editor_feature::editor_text::list_item_newline(&text, caret16) else {
+            return glib::Propagation::Proceed;
+        };
+        apply_selection_edit(&buffer, &edit);
+        view.scroll_mark_onscreen(&buffer.get_insert());
+        glib::Propagation::Stop
     });
     view.add_controller(keys.clone().upcast::<gtk4::EventController>());
     keys
@@ -8547,6 +8685,15 @@ mod auto_pair_tests {
         while glib::MainContext::default().iteration(false) {}
         assert_eq!(caret_text(buffer), "（‸");
     }
+}
+
+/// Applies a UTF-16 `SelectionEdit` as one user action (one undo step),
+/// then selects `edit.selection`.
+fn apply_selection_edit(buffer: &sourceview5::Buffer, edit: &editor_feature::editor_text::SelectionEdit) {
+    crate::search::apply_utf16_edits(buffer, &[(edit.range.clone(), edit.replacement.clone())]);
+    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let at = |utf16| buffer.iter_at_offset(gtk_editor_adapter::utf16_offset_to_char_offset(&text, utf16) as i32);
+    buffer.select_range(&at(edit.selection.start), &at(edit.selection.end));
 }
 
 fn token_kinds() -> Vec<language_core::LanguageTokenKind> {
@@ -10272,6 +10419,14 @@ fn build_chrome(
     );
     edit_section.append(Some(&tr(lang, "command.zotero_cite")), Some("win.zoterocite"));
     edit_section.append(Some(&tr(lang, "command.add_reference")), Some("win.addreference"));
+    let format_menu = gio::Menu::new();
+    for command in editor_feature::editor_text::SURROUND_COMMANDS {
+        format_menu.append(Some(&tr(lang, command.title)), Some(&format!("win.surround::{}", command.title)));
+    }
+    let environment_section = gio::Menu::new();
+    environment_section.append(Some(&tr(lang, "command.format_environment")), Some("win.wrapenv"));
+    format_menu.append_section(None, &environment_section);
+    edit_section.append_submenu(Some(&tr(lang, "command.format_menu")), &format_menu);
     primary.append_section(Some(&tr(lang, "command.project")), &edit_section);
     let navigation_section = gio::Menu::new();
     for (key, action) in [
@@ -10450,6 +10605,12 @@ fn build_chrome(
     app.set_accels_for_action("win.togglefold", &["<Control><Shift>bracketleft", "<Control><Shift>braceleft"]);
     app.set_accels_for_action("win.focusnextpane", &["F6"]);
     app.set_accels_for_action("win.focusprevpane", &["<Shift>F6"]);
+    // ⌘⇧B/I/E/M on macOS: Ctrl+B is Build, so formatting takes Ctrl+Shift.
+    for command in editor_feature::editor_text::SURROUND_COMMANDS {
+        if let Some(key) = command.key {
+            app.set_accels_for_action(&format!("win.surround::{}", command.title), &[&format!("<Control><Shift>{key}")]);
+        }
+    }
 
     let save_action = gio::SimpleAction::new("save", None);
     {
@@ -10511,6 +10672,23 @@ fn build_chrome(
         });
         window.add_action(&action);
     }
+    let surround_action = gio::SimpleAction::new("surround", Some(glib::VariantTy::STRING));
+    {
+        let state = state.clone();
+        surround_action.connect_activate(move |_, title| {
+            let title = title.and_then(|t| t.str());
+            if let Some(command) = editor_feature::editor_text::SURROUND_COMMANDS.iter().find(|c| Some(c.title) == title) {
+                state.borrow_mut().surround_action(command.prefix, command.suffix);
+            }
+        });
+    }
+    window.add_action(&surround_action);
+    let wrapenv_action = gio::SimpleAction::new("wrapenv", None);
+    {
+        let state = state.clone();
+        wrapenv_action.connect_activate(move |_, _| state.borrow_mut().wrap_environment_dialog());
+    }
+    window.add_action(&wrapenv_action);
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();

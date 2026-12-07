@@ -259,6 +259,17 @@
 "command.save_all" = "모두 저장";
 "command.toggle_comment" = "행 주석 토글";
 "command.send_selection_ai" = "선택 영역을 AI 어시스턴트로 보내기";
+"command.format_menu" = "서식";
+"command.format_bold" = "굵게";
+"command.format_italic" = "기울임꼴";
+"command.format_emphasis" = "강조";
+"command.format_typewriter" = "고정폭";
+"command.format_underline" = "밑줄";
+"command.format_inline_math" = "인라인 수식";
+"command.format_display_math" = "별행 수식";
+"command.format_environment" = "환경으로 감싸기…";
+"command.format_environment_name" = "환경 이름";
+"command.format_wrap" = "감싸기";
 "command.build_menu" = "빌드";
 "command.clean" = "생성된 파일 정리";
 "command.run_custom" = "커스텀 명령 실행";
