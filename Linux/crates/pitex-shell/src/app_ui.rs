@@ -3165,6 +3165,9 @@ impl AppState {
     /// View → Focus Next/Previous Pane (F6 / Shift+F6): sidebar, editor,
     /// console, PDF preview, in screen order, skipping hidden panes.
     pub fn focus_pane_action(&mut self, forward: bool) {
+        if self.model.project_url.is_none() {
+            return;
+        }
         let editor_widget = self.editor.as_ref().map(|e| e.view().clone().upcast::<gtk4::Widget>());
         UI.with(|ui| {
             let Some(window) = ui.window.borrow().as_ref().cloned() else { return };
@@ -3172,20 +3175,20 @@ impl AppState {
             let console = ui.console_paned.borrow().as_ref().and_then(|p| p.end_child());
             let preview = ui.inner_paned.borrow().as_ref().and_then(|p| p.end_child());
             let mut panes: Vec<(gtk4::Widget, gtk4::Widget)> = Vec::new();
-            if let Some(root) = sidebar.filter(|w| w.is_visible()) {
+            if let Some(root) = sidebar.filter(|w| w.is_mapped()) {
                 if let Some(target) = first_focusable_widget(&root) {
                     panes.push((root, target));
                 }
             }
-            if let Some(ed) = editor_widget.filter(|w| w.is_visible() && w.is_sensitive()) {
+            if let Some(ed) = editor_widget.filter(|w| w.is_mapped() && w.is_sensitive()) {
                 panes.push((ed.clone(), ed));
             }
-            if let Some(root) = console.filter(|w| w.is_visible()) {
+            if let Some(root) = console.filter(|w| w.is_mapped()) {
                 if let Some(target) = first_focusable_widget(&root) {
                     panes.push((root, target));
                 }
             }
-            if let Some(root) = preview.filter(|w| w.is_visible()) {
+            if let Some(root) = preview.filter(|w| w.is_mapped()) {
                 if let Some(target) = first_focusable_widget(&root) {
                     panes.push((root, target));
                 }
@@ -4924,8 +4927,10 @@ impl AppState {
                 chip.add_controller(gesture);
                 let key_ctrl = gtk4::EventControllerKey::new();
                 let url_key = url.clone();
-                key_ctrl.connect_key_pressed(move |_, key, _, _| {
-                    if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space) {
+                key_ctrl.connect_key_pressed(move |ctrl, key, _, _| {
+                    if ctrl.widget().is_focus()
+                        && matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter | gtk4::gdk::Key::space)
+                    {
                         let url = url_key.clone();
                         with_app_state_mut(move |s| s.activate_document(url));
                         return glib::Propagation::Stop;
@@ -14990,7 +14995,7 @@ pub(crate) fn next_pane_index(current: Option<usize>, count: usize, forward: boo
 }
 
 fn first_focusable_widget(root: &gtk4::Widget) -> Option<gtk4::Widget> {
-    if !root.is_visible() || !root.is_sensitive() {
+    if !root.is_mapped() || !root.is_sensitive() {
         return None;
     }
     if root.is_focusable() && root.can_focus() {

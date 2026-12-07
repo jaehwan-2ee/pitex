@@ -1104,7 +1104,7 @@ final class WorkspaceModel: ObservableObject {
             editor.map { ($0, $0) },
             find("pitex.pane.console", in: root).map { ($0, firstFocusable(in: $0)) },
             find("pitex.pane.inspector", in: root).map { ($0, firstFocusable(in: $0)) },
-        ].compactMap { $0 }.filter { $0.target != nil && !$0.root.isHiddenOrHasHiddenAncestor }
+        ].compactMap { $0 }.filter { $0.target != nil && $0.root.window === window && !$0.root.isHiddenOrHasHiddenAncestor }
         let responder = window.firstResponder as? NSView
         let current = panes.firstIndex { pane in responder.map { $0 === pane.root || $0.isDescendant(of: pane.root) } ?? false }
         guard let index = PaneFocus.next(current: current, count: panes.count, forward: forward),

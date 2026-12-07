@@ -639,7 +639,7 @@ final class LineNumberGutterView: NSView {
                 in: self, rect: triangle.rect, label: String(
                     format: String(localized: folded ? "accessibility.fold.collapsed" : "accessibility.fold.expanded"),
                     "\(triangle.line + 1)"),
-                role: .disclosureTriangle
+                role: .disclosureTriangle, disclosed: !folded
             ) { [weak foldEngine] in foldEngine?.toggle(atLine: triangle.line) }
         }
         let issues = dotRects.compactMap { dot -> OverlayAccessibilityElement? in

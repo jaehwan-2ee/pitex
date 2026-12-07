@@ -228,7 +228,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     /// Edit ▸ Toggle Fold: folds or unfolds the region at the caret and
     /// tells VoiceOver which way it went.
     func toggleAtCaret() {
-        guard let textView else { return }
+        guard isEnabled, let textView else { return }
         if let storage = textView.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
             recompute()
         }
@@ -636,14 +636,21 @@ final class OverlayAccessibilityElement: NSAccessibilityElement {
     private var onPress: (() -> Void)?
 
     static func button(in view: NSView, rect: NSRect, label: String, role: NSAccessibility.Role = .button,
-                       onPress: (() -> Void)?) -> OverlayAccessibilityElement {
+                       disclosed: Bool? = nil, onPress: (() -> Void)?) -> OverlayAccessibilityElement {
         let element = OverlayAccessibilityElement()
         element.setAccessibilityRole(role)
         element.setAccessibilityLabel(label)
+        if role == .staticText { element.setAccessibilityValue(label) }
+        if let disclosed { element.setAccessibilityDisclosed(disclosed) }
         element.setAccessibilityParent(view)
         element.setAccessibilityFrame(NSAccessibility.screenRect(fromView: view, rect: rect))
         element.onPress = onPress
         return element
+    }
+
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        if selector == #selector(accessibilityPerformPress) { return onPress != nil }
+        return super.isAccessibilitySelectorAllowed(selector)
     }
 
     override func accessibilityPerformPress() -> Bool {
