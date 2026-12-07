@@ -258,11 +258,41 @@ pub fn unstage_all_args() -> [&'static str; 1] {
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
     ["rm", "-r", "--cached", "."]
 }
+/// Rejects `rev` or `main` values that `latexdiff-vc` would misparse as flags
+/// or interpolate unsafely into its Perl `system(...)` shell commands.
+pub fn validate_latexdiff_inputs(rev: &str, main: &str) -> Result<(), String> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || !rev.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!("Cannot run latexdiff: unsupported revision '{rev}'."));
+    }
+    const SHELL_META: &str = "\"'`$;|&<>()!*?[]{}";
+    if main.is_empty()
+        || main.starts_with('-')
+        || main.contains('/')
+        || main.contains('\\')
+        || main.chars().any(|c| c.is_control() || SHELL_META.contains(c))
+    {
+        return Err(format!(
+            "Cannot run latexdiff on '{main}': filename cannot start with '-' or contain shell metacharacters."
+        ));
+    }
+    Ok(())
+}
+
 /// `latexdiff-vc` argv marking up `main` (a file name in the working
 /// directory) against `rev`, with `\input`/`\include` files flattened in.
-/// It writes `latexdiff_output(main, rev)` beside `main`.
-pub fn latexdiff_args(rev: &str, main: &str) -> Vec<String> {
-    ["--git", "--flatten", "--force", "-r", rev, main].map(String::from).to_vec()
+/// Writes the marked-up source into `outdir` instead of the project directory.
+pub fn latexdiff_args(rev: &str, main: &str, outdir: &str) -> Vec<String> {
+    vec![
+        "--git".into(),
+        "--flatten".into(),
+        format!("--dir={outdir}"),
+        "-r".into(),
+        rev.into(),
+        main.into(),
+    ]
 }
 
 pub fn latexdiff_output(main: &str, rev: &str) -> String {
@@ -270,7 +300,8 @@ pub fn latexdiff_output(main: &str, rev: &str) -> String {
 }
 
 /// `latexmk` argv typesetting the marked-up source into `outdir` with the
-/// engine the build command uses.
+/// engine the build command uses. `-norc` prevents project-local `latexmkrc`
+/// files from executing during an automatic comparison.
 pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str) -> Vec<String> {
     let engine = if build_command.contains("xelatex") || build_command.contains("-pdfxe") {
         "-pdfxe"
@@ -279,7 +310,13 @@ pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str
     } else {
         "-pdf"
     };
-    vec![engine.into(), "-interaction=nonstopmode".into(), format!("-outdir={outdir}"), diff_file.into()]
+    vec![
+        engine.into(),
+        "-norc".into(),
+        "-interaction=nonstopmode".into(),
+        format!("-outdir={outdir}"),
+        diff_file.into(),
+    ]
 }
 
 /// `commit -a` stages tracked files only; untracked rows need an
@@ -2025,16 +2062,26 @@ mod tests {
 
     #[test]
     fn latexdiff_plan_flattens_and_follows_the_build_engine() {
-        assert_eq!(latexdiff_args("abc123", "main.tex"), ["--git", "--flatten", "--force", "-r", "abc123", "main.tex"]);
+        assert_eq!(
+            latexdiff_args("abc123", "main.tex", "/tmp/o"),
+            ["--git", "--flatten", "--dir=/tmp/o", "-r", "abc123", "main.tex"]
+        );
         assert_eq!(latexdiff_output("main.tex", "abc123"), "main-diffabc123.tex");
         assert_eq!(
-            latexdiff_compile_args("xelatex -interaction=nonstopmode -synctex=1 {file}", "m-diffa.tex", "/tmp/o"),
-            ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"]
+            latexdiff_compile_args("xelatex -interaction=nonstopmode -synctex=1 {file}", "/tmp/o/m-diffa.tex", "/tmp/o"),
+            ["-pdfxe", "-norc", "-interaction=nonstopmode", "-outdir=/tmp/o", "/tmp/o/m-diffa.tex"]
         );
         assert_eq!(latexdiff_compile_args("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua");
         assert_eq!(latexdiff_compile_args("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe");
         assert_eq!(latexdiff_compile_args("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua");
         assert_eq!(latexdiff_compile_args("", "x.tex", "o")[0], "-pdf");
+        assert!(validate_latexdiff_inputs("abc123", "main.tex").is_ok());
+        assert!(validate_latexdiff_inputs("abc123", "my paper.tex").is_ok());
+        assert!(validate_latexdiff_inputs("abc123", "a\"b.tex").is_err());
+        assert!(validate_latexdiff_inputs("abc123", "-evil.tex").is_err());
+        assert!(validate_latexdiff_inputs("abc123", "sub/main.tex").is_err());
+        assert!(validate_latexdiff_inputs("-bad", "main.tex").is_err());
+        assert!(validate_latexdiff_inputs("abc;id", "main.tex").is_err());
     }
 
     #[test]

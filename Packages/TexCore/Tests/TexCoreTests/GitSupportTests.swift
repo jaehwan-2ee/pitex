@@ -354,15 +354,22 @@ final class GitSupportTests: XCTestCase {
     }
 
     func testLatexdiffPlanFlattensAndFollowsTheBuildEngine() {
-        XCTAssertEqual(GitSupport.latexdiffArgs("abc123", "main.tex"), ["--git", "--flatten", "--force", "-r", "abc123", "main.tex"])
+        XCTAssertEqual(GitSupport.latexdiffArgs("abc123", "main.tex", outdir: "/tmp/o"), ["--git", "--flatten", "--dir=/tmp/o", "-r", "abc123", "main.tex"])
         XCTAssertEqual(GitSupport.latexdiffOutput("main.tex", rev: "abc123"), "main-diffabc123.tex")
         XCTAssertEqual(
-            GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "m-diffa.tex", "/tmp/o"),
-            ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"])
+            GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "/tmp/o/m-diffa.tex", "/tmp/o"),
+            ["-pdfxe", "-norc", "-interaction=nonstopmode", "-outdir=/tmp/o", "/tmp/o/m-diffa.tex"])
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("", "x.tex", "o")[0], "-pdf")
+        XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "main.tex"))
+        XCTAssertNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "my paper.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "a\"b.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "-evil.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc123", main: "sub/main.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "-bad", main: "main.tex"))
+        XCTAssertNotNil(GitSupport.validateLatexdiffInputs(rev: "abc;id", main: "main.tex"))
     }
 
     func testDisplayItemsFoldLongContext() {

@@ -665,25 +665,41 @@ extension WorkspaceModel {
         case failed(String)
     }
 
-    /// `latexdiff-vc` writes the marked-up source beside `main`; latexmk
-    /// typesets it into a fresh temp folder, and the source is removed from
-    /// the project either way. A PDF counts as success even when latexmk
-    /// reports errors, since latexdiff markup often trips harmless ones.
+    /// `latexdiff-vc` writes the marked-up source into a fresh private temp folder
+    /// (`--dir=<outdir>`) so the project directory is never written or deleted;
+    /// latexmk typesets it with `directory` as working directory so project inputs resolve.
+    /// A PDF counts as success even when latexmk reports errors, since latexdiff
+    /// markup often trips harmless ones.
     nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String) async -> Result<URL, LatexdiffFailure> {
+        if let invalid = GitSupport.validateLatexdiffInputs(rev: rev, main: main) {
+            return .failure(.failed(invalid))
+        }
         let files = FileManager.default
         let outdir = files.temporaryDirectory
-            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))-\(rev)")
+            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)-\(rev)")
         do {
-            try files.createDirectory(at: outdir, withIntermediateDirectories: true)
+            try files.createDirectory(
+                at: outdir,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
         } catch {
             return .failure(.failed(error.localizedDescription))
         }
         let diffFile = GitSupport.latexdiffOutput(main, rev: rev)
-        var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main))
+        let generated = outdir.appendingPathComponent(main)
+        let diffPath = outdir.appendingPathComponent(diffFile)
+        var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main, outdir: outdir.path))
         if failure == nil {
-            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(buildCommand, diffFile, outdir.path))
+            do {
+                try files.moveItem(at: generated, to: diffPath)
+            } catch {
+                failure = .failed("latexdiff-vc: \(error.localizedDescription)")
+            }
         }
-        try? files.removeItem(at: directory.appendingPathComponent(diffFile))
+        if failure == nil {
+            failure = await runTeXTool(directory, "latexmk", GitSupport.latexdiffCompileArgs(buildCommand, diffPath.path, outdir.path))
+        }
         let pdf = outdir.appendingPathComponent((diffFile as NSString).deletingPathExtension + ".pdf")
         if files.fileExists(atPath: pdf.path) { return .success(pdf) }
         try? files.removeItem(at: outdir)

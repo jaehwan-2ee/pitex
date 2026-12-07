@@ -247,11 +247,26 @@ public enum GitSupport {
          "--pretty=tformat:%h%x1f%an%x1f%ar%x1f%D%x1f%s%x1f%H%x1f%B%x1e"]
     }
 
+    /// Rejects `rev` or `main` values that `latexdiff-vc` would misparse as flags
+    /// or interpolate unsafely into its Perl `system(...)` shell commands.
+    public static func validateLatexdiffInputs(rev: String, main: String) -> String? {
+        if rev.isEmpty || rev.hasPrefix("-")
+            || !rev.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 46 || $0 == 95 || $0 == 45 }) {
+            return "Cannot run latexdiff: unsupported revision '\(rev)'."
+        }
+        let shellMeta = Set<UnicodeScalar>("\"'`$;|&<>()!*?[]{}".unicodeScalars)
+        if main.isEmpty || main.hasPrefix("-") || main.contains("/") || main.contains("\\")
+            || main.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F || shellMeta.contains($0) }) {
+            return "Cannot run latexdiff on '\(main)': filename cannot start with '-' or contain shell metacharacters."
+        }
+        return nil
+    }
+
     /// `latexdiff-vc` argv marking up `main` (a file name in the working
-    /// directory) against `rev`, with `\input`/`\include` files flattened
-    /// in. It writes `latexdiffOutput(main, rev:)` beside `main`.
-    public static func latexdiffArgs(_ rev: String, _ main: String) -> [String] {
-        ["--git", "--flatten", "--force", "-r", rev, main]
+    /// directory) against `rev`, with `\input`/`\include` files flattened in.
+    /// Writes the marked-up source into `outdir` instead of the project directory.
+    public static func latexdiffArgs(_ rev: String, _ main: String, outdir: String) -> [String] {
+        ["--git", "--flatten", "--dir=\(outdir)", "-r", rev, main]
     }
 
     public static func latexdiffOutput(_ main: String, rev: String) -> String {
@@ -260,11 +275,12 @@ public enum GitSupport {
     }
 
     /// `latexmk` argv typesetting the marked-up source into `outdir` with
-    /// the engine the build command uses.
+    /// the engine the build command uses. `-norc` prevents project-local
+    /// `latexmkrc` files from executing during an automatic comparison.
     public static func latexdiffCompileArgs(_ buildCommand: String, _ diffFile: String, _ outdir: String) -> [String] {
         let engine = (buildCommand.contains("xelatex") || buildCommand.contains("-pdfxe")) ? "-pdfxe"
             : (buildCommand.contains("lualatex") || buildCommand.contains("-pdflua")) ? "-pdflua" : "-pdf"
-        return [engine, "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
+        return [engine, "-norc", "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
     }
 
     public static func stageArgs(_ path: String) -> [String] { ["add", "--", path] }

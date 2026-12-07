@@ -1245,20 +1245,31 @@ pub enum LatexdiffError {
     Failed(String),
 }
 
-/// `latexdiff-vc` writes the marked-up source beside `main` in `dir`;
-/// latexmk typesets it into a fresh temp folder, and the source is removed
-/// from the project either way. A PDF counts as success even when latexmk
-/// reports errors, since latexdiff markup often trips harmless ones.
+/// `latexdiff-vc` writes the marked-up source into a fresh private temp folder
+/// (`--dir=<outdir>`) so the project directory is never written or deleted;
+/// latexmk typesets it with `dir` as working directory so project inputs resolve.
+/// A PDF counts as success even when latexmk reports errors, since latexdiff
+/// markup often trips harmless ones.
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let outdir = std::env::temp_dir().join(format!("pitex-latexdiff-{}-{seq}-{rev}", std::process::id()));
-    std::fs::create_dir_all(&outdir).map_err(|e| LatexdiffError::Failed(e.to_string()))?;
+    git_core::validate_latexdiff_inputs(rev, main).map_err(LatexdiffError::Failed)?;
+    let outdir = create_private_latexdiff_dir(rev)?;
+    let outdir_str = outdir.to_string_lossy().into_owned();
     let diff_file = git_core::latexdiff_output(main, rev);
-    let compile = git_core::latexdiff_compile_args(build_command, &diff_file, &outdir.to_string_lossy());
-    let result = run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main))
-        .and_then(|()| run_tex_tool(dir, "latexmk", compile));
-    let _ = std::fs::remove_file(dir.join(&diff_file));
+    let generated = outdir.join(main);
+    let diff_path = outdir.join(&diff_file);
+    let result = run_tex_tool(dir, "latexdiff-vc", git_core::latexdiff_args(rev, main, &outdir_str))
+        .and_then(|()| {
+            std::fs::rename(&generated, &diff_path)
+                .map_err(|e| LatexdiffError::Failed(format!("latexdiff-vc: {e}")))
+        })
+        .and_then(|()| {
+            let compile = git_core::latexdiff_compile_args(
+                build_command,
+                &diff_path.to_string_lossy(),
+                &outdir_str,
+            );
+            run_tex_tool(dir, "latexmk", compile)
+        });
     let pdf = outdir.join(Path::new(&diff_file).with_extension("pdf"));
     if pdf.is_file() {
         return Ok(pdf);
@@ -1270,6 +1281,28 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &s
     }
 }
 
+fn create_private_latexdiff_dir(rev: &str) -> Result<PathBuf, LatexdiffError> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = base.join(format!("pitex-latexdiff-{pid}-{seq}-{rev}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(LatexdiffError::Failed(e.to_string())),
+        }
+    }
+    Err(LatexdiffError::Failed("Could not create temporary directory for latexdiff".into()))
+}
+
 /// A runaway TeX run (an endless rerun loop) must not hold the Git pane busy forever.
 const LATEXDIFF_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -1278,7 +1311,9 @@ fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(),
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
         build_core::WorkingDirectoryPolicy::Explicit(dir.to_string_lossy().into_owned()),
-        build_core::EnvironmentPolicy::Replace(build_core::augmented_environment(&Default::default())),
+        build_core::EnvironmentPolicy::Inherit {
+            overrides: build_core::augmented_environment(&Default::default()),
+        },
     ).map_err(|e| failed(e.to_string()))?;
     let result = match build_core::ProcessRunner::default().run(&plan, dir, None, Some(LATEXDIFF_TIMEOUT), None, None) {
         Err(build_core::ProcessRunnerError::SpawnFailed { .. }) => return Err(LatexdiffError::Missing(tool)),
@@ -1515,6 +1550,84 @@ mod tests {
 
         assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n M paper/main.tex\n");
+    }
+
+    #[test]
+    fn latexdiff_preserves_existing_diff_file_blocks_latexmkrc_and_rejects_unsafe_names() {
+        let project = TestProject::new();
+        project.init();
+        let paper = project.0.join("paper");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::write(paper.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nOld.\n\\end{document}\n").unwrap();
+        let rev = project.commit("first");
+        let short_rev = &rev[..8];
+        std::fs::write(paper.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nNew.\n\\end{document}\n").unwrap();
+
+        // #1: pre-existing file at the legacy diff output path must survive both failed and successful runs.
+        let existing = paper.join(format!("main-diff{short_rev}.tex"));
+        let existing_fail = paper.join("main-diffnosuchrev.tex");
+        std::fs::write(&existing, "author's annotated copy").unwrap();
+        std::fs::write(&existing_fail, "keep on failure").unwrap();
+        let _ = run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "author's annotated copy");
+        assert_eq!(std::fs::read_to_string(&existing_fail).unwrap(), "keep on failure");
+
+        // #2: project-local latexmkrc must not execute during comparison.
+        let rc_marker = paper.join("latexmkrc-ran");
+        std::fs::write(
+            paper.join("latexmkrc"),
+            format!("open my $f, '>', '{}'; print $f 'ran'; close $f;\n", rc_marker.display()),
+        ).unwrap();
+
+        // #3: shell-metacharacter and leading-dash filenames must be rejected before spawning.
+        let inject_marker = paper.join("injected");
+        let unsafe_name = format!("a\"$(touch {}).tex", inject_marker.display());
+        assert!(matches!(run_latexdiff(&paper, &unsafe_name, short_rev, "pdflatex"), Err(LatexdiffError::Failed(_))));
+        assert!(!inject_marker.exists(), "unsafe filename must never reach a shell");
+        assert!(matches!(run_latexdiff(&paper, "-evil.tex", short_rev, "pdflatex"), Err(LatexdiffError::Failed(_))));
+
+        // Successful run must still preserve `existing` and skip `latexmkrc`.
+        if let Ok(pdf) = run_latexdiff(&paper, "main.tex", short_rev, "pdflatex {file}") {
+            assert!(pdf.is_file());
+            let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "author's annotated copy");
+        assert!(!rc_marker.exists(), "project latexmkrc must not execute during latexdiff comparison");
+    }
+
+    #[test]
+    fn latexdiff_inherits_texinputs_environment() {
+        let project = TestProject::new();
+        project.init();
+        let paper = project.0.join("paper");
+        let style_dir = project.0.join("custom-sty");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::create_dir_all(&style_dir).unwrap();
+        std::fs::write(style_dir.join("pitexcustomenv.sty"), "\\ProvidesPackage{pitexcustomenv}\n").unwrap();
+        std::fs::write(
+            paper.join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{pitexcustomenv}\n\\begin{document}\nOld.\n\\end{document}\n",
+        ).unwrap();
+        let rev = project.commit("first");
+        std::fs::write(
+            paper.join("main.tex"),
+            "\\documentclass{article}\n\\usepackage{pitexcustomenv}\n\\begin{document}\nNew.\n\\end{document}\n",
+        ).unwrap();
+        let prev = std::env::var_os("TEXINPUTS");
+        std::env::set_var("TEXINPUTS", format!("{}:", style_dir.display()));
+        let res = run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex {file}");
+        match prev {
+            Some(v) => std::env::set_var("TEXINPUTS", v),
+            None => std::env::remove_var("TEXINPUTS"),
+        }
+        match res {
+            Err(LatexdiffError::Missing(tool)) => eprintln!("skipped: {tool} is not installed"),
+            Ok(pdf) => {
+                assert!(pdf.is_file());
+                let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
+            }
+            Err(other) => panic!("expected latexdiff to inherit TEXINPUTS, got: {other:?}"),
+        }
     }
 
     #[test]
