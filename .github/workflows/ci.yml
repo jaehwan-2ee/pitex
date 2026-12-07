@@ -173,15 +173,19 @@ jobs:
         run: swift Tools/check-editor-performance.swift
       - name: Fold layout checks
         run: swift Tools/check-fold-layout.swift
-      # BasicTeX puts xelatex at the harness's hardcoded
+      # BasicTeX puts xelatex and lualatex at the harness's hardcoded
       # /Library/TeX/texbin path; texbin joins PATH because xelatex execs
-      # xdvipdfmx through it. The article-class fixture needs no tlmgr.
+      # xdvipdfmx through it.
       - name: Install BasicTeX
         id: tex
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          # The virtual Mac has BasicTeX installed.
-          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then brew install --cask basictex; fi
+          # The virtual Mac has BasicTeX and its multifile TeX packages installed.
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            brew install --cask basictex
+            sudo /Library/TeX/texbin/tlmgr update --self
+            sudo /Library/TeX/texbin/tlmgr install latexmk biblatex biber logreq csquotes etoolbox
+          fi
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Native SyncTeX harness
         run: python3 Tools/check-macos-synctex.py build/Build/Products/Release
@@ -191,6 +195,9 @@ jobs:
       - name: Workspace navigation and detached preview checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' }}
         run: python3 Tools/check-workspace-navigation.py build/Build/Products/Release
+      - name: Multifile project, BibTeX/Biber and SyncTeX checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' }}
+        run: python3 Tools/check-multifile-project.py build/Build/Products/Release
       - name: Find bar overlay checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 Tools/check-find-bar.py build/Build/Products/Release
@@ -386,18 +393,23 @@ jobs:
           name: sidebar-ui-screenshots-golden-gate
           path: /tmp/pitex-sidebar-*.png
           if-no-files-found: warn
-      # BasicTeX puts xelatex at the harness's hardcoded
+      # BasicTeX puts xelatex and lualatex at the harness's hardcoded
       # /Library/TeX/texbin path; texbin joins PATH because xelatex execs
-      # xdvipdfmx through it. The article-class fixture needs no tlmgr.
+      # xdvipdfmx through it.
       - name: Install BasicTeX
         id: tex
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: |
           brew install --cask basictex
+          sudo /Library/TeX/texbin/tlmgr update --self
+          sudo /Library/TeX/texbin/tlmgr install latexmk biblatex biber logreq csquotes etoolbox
           echo "/Library/TeX/texbin" >> "$GITHUB_PATH"
       - name: Workspace navigation and detached preview checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-workspace-navigation.py build/Build/Products/Release
+      - name: Multifile project, BibTeX/Biber and SyncTeX checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' && runner.environment == 'github-hosted' }}
+        run: python3 Tools/check-multifile-project.py build/Build/Products/Release
       - name: Find bar overlay checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' && runner.environment == 'github-hosted' }}
         run: python3 Tools/check-find-bar.py build/Build/Products/Release
