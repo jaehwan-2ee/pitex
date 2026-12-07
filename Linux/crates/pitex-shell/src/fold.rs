@@ -412,17 +412,24 @@ impl FoldEngine {
         if !self.enabled.get() {
             return;
         }
+        if self.recompute_source.borrow().is_some() {
+            self.recompute();
+        }
         for region in self.regions.borrow_mut().iter_mut() {
             region.folded = folded;
         }
         self.apply_folds();
         self.on_change();
         let insert = self.buffer.get_insert();
-        let caret_line = self.buffer.iter_at_mark(&insert).line() as usize;
-        if !self.is_line_hidden(caret_line) {
+        let (start, end) = self.buffer.selection_bounds().unwrap_or_else(|| {
+            let it = self.buffer.iter_at_mark(&insert);
+            (it, it)
+        });
+        let (first, last) = (start.line() as usize, end.line() as usize);
+        if !(first..=last).any(|line| self.is_line_hidden(line)) {
             return;
         }
-        let line = (0..caret_line).rev().find(|line| !self.is_line_hidden(*line)).unwrap_or(0);
+        let line = (0..=first).rev().find(|line| !self.is_line_hidden(*line)).unwrap_or(0);
         if let Some(iter) = self.buffer.iter_at_line(line as i32) {
             self.buffer.place_cursor(&iter);
             self.view.scroll_mark_onscreen(&insert);

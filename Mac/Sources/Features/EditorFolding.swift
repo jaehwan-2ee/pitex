@@ -208,7 +208,10 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
     /// A fold command inside the recompute debounce: signature reads need
     /// regions and line starts that match the current text.
     private func recomputeIfStale() {
-        if let storage = textView?.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
+        if recomputeTask != nil
+            || (textView?.textStorage.map { EditorAnalysis.shared(for: $0).lineStarts != lineStarts } ?? false) {
+            recomputeTask?.cancel()
+            recomputeTask = nil
             recompute()
         }
     }
@@ -222,9 +225,9 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         onChange?()
     }
 
-    /// Fold All / Unfold All, nested regions included. A caret that folding
-    /// hides moves to the nearest visible line above it, which is always a
-    /// folded header, so typing never lands in collapsed text.
+    /// Fold All / Unfold All, nested regions included. A caret or selection
+    /// that touches hidden text collapses to the nearest visible line at or
+    /// above the selection start, so typing never lands in collapsed text.
     func setAllFolded(_ folded: Bool) {
         guard isEnabled, let textView else { return }
         recomputeIfStale()
@@ -234,9 +237,12 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         }
         applyFolds()
         onChange?()
-        let caret = textView.selectedRange().location
-        var line = lineStarts.partitioningIndex { $0 > caret } - 1
-        guard hiddenLines.contains(line) else { return }
+        let selection = textView.selectedRange()
+        let first = lineStarts.partitioningIndex { $0 > selection.location } - 1
+        let lastOffset = selection.length > 0 ? max(selection.location, NSMaxRange(selection) - 1) : selection.location
+        let last = lineStarts.partitioningIndex { $0 > lastOffset } - 1
+        guard first >= 0, (first...max(first, last)).contains(where: { hiddenLines.contains($0) }) else { return }
+        var line = first
         while line > 0 && hiddenLines.contains(line) { line -= 1 }
         textView.setSelectedRange(NSRange(location: lineStarts[line], length: 0))
         textView.scrollRangeToVisible(textView.selectedRange())
