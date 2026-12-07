@@ -1255,6 +1255,54 @@ impl AppState {
         self.sync_split_pane();
     }
 
+    /// Updates or drops `editor_split` when files or folders are moved/renamed.
+    pub fn adopt_split_after_moves(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let Some(split) = self.editor_split.as_mut() else { return };
+        let other = crate::model::standardize(split.other.clone());
+        for (old, new) in moves {
+            let old_s = crate::model::standardize(old.clone());
+            if other == old_s {
+                split.other = crate::model::standardize(new.clone());
+                self.sync_split_pane();
+                return;
+            }
+            if let Ok(rel) = other.strip_prefix(&old_s) {
+                split.other = crate::model::standardize(new.join(rel));
+                self.sync_split_pane();
+                return;
+            }
+        }
+    }
+
+    /// Drops `editor_split` when its passive file (or a parent folder) is removed.
+    pub fn drop_split_under(&mut self, paths: &[PathBuf]) {
+        let Some(split) = &self.editor_split else { return };
+        let other = crate::model::standardize(split.other.clone());
+        if paths.iter().any(|p| {
+            let s = crate::model::standardize(p.clone());
+            other == s || other.starts_with(&s)
+        }) {
+            self.editor_split = None;
+            self.sync_split_pane();
+        }
+    }
+
+    /// Swaps `editor_split` when `path` is already shown in the passive pane,
+    /// so jump-to-line navigation focuses it instead of duplicating it.
+    pub fn swap_split_if_passive(&mut self, path: &Path) {
+        let std_path = crate::model::standardize(path.to_path_buf());
+        if editor_feature::editor_split::EditorSplit::activation(
+            &std_path,
+            self.model.active_document_url.as_deref(),
+            self.editor_split.as_ref(),
+        ) == editor_feature::editor_split::SplitActivation::Swap
+        {
+            if let (Some(split), Some(active)) = (self.editor_split.clone(), self.model.active_document_url.clone()) {
+                self.editor_split = Some(split.swapped(&active));
+            }
+        }
+    }
+
     pub fn toggle_split_editor(&mut self) {
         self.editor_split = editor_feature::editor_split::EditorSplit::toggled(
             self.editor_split.as_ref(),
@@ -2138,6 +2186,8 @@ impl AppState {
         self.workspace_dir_set.clear();
         self.workspace_tree_cache.borrow_mut().clear();
         self.shutdown_agent();
+        self.editor_split = None;
+        self.sync_split_pane();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
         }
@@ -2194,6 +2244,7 @@ impl AppState {
         let Some(url) = self.model.project_files.iter().find(|f| canonical(f) == file).cloned() else { return };
         match (line, self.tx.clone()) {
             (Some(line), Some(tx)) => {
+                self.swap_split_if_passive(&url);
                 self.model.activate_document_at_line(url, line, 0, tx);
                 self.refresh_git_diff();
             }
@@ -2603,6 +2654,7 @@ impl AppState {
     /// first when another document is active.
     fn open_at(&mut self, path: PathBuf, line: usize, column: usize) {
         if let Some(tx) = self.tx.clone() {
+            self.swap_split_if_passive(&path);
             self.model.activate_document_at_line(path, line, column, tx);
         }
         self.refresh_git_diff();
@@ -2991,6 +3043,7 @@ impl AppState {
             return;
         }
         if let Some(tx) = self.tx.clone() {
+            self.swap_split_if_passive(&item.url);
             self.model.activate_document_at_line(item.url, item.line, 0, tx);
         }
         self.drain_side_effects();
@@ -3370,6 +3423,8 @@ impl AppState {
         self.search = None;
         UI.with(|ui| { if let Some(label) = ui.search_count.borrow().as_ref() { label.set_text("0 / 0"); } });
         self.fold = None;
+        self.editor_split = None;
+        self.sync_split_pane();
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
         self.shutdown_agent();
@@ -12162,6 +12217,7 @@ impl AppState {
         if let Some(tx) = self.tx.clone() {
             // `jump_to` counts characters; the match column is UTF-16.
             let column = gtk_editor_adapter::utf16_offset_to_char_offset(&hit.preview, hit.column);
+            self.swap_split_if_passive(&url);
             self.model.activate_document_at_line(url, hit.line, column, tx);
         }
         self.drain_side_effects();

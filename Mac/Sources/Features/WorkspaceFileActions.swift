@@ -1044,7 +1044,10 @@ extension WorkspaceModel {
         }
         // The sessions stay registered through the move, so a quit, a close, the recovery timer and
         // text typed during a slow (SSH) move still see every draft. restore moves them.
-        if let other = splitPane?.split.other, affected.contains(other) { dropSplitPane() }
+        if let other = splitPane?.split.other,
+           affected.contains(where: { $0.standardizedFileURL == other.standardizedFileURL }) {
+            dropSplitPane()
+        }
         for url in affected {
             stopWatcher(for: url)
             lastOwnWrite[url.standardizedFileURL] = nil
@@ -1177,8 +1180,13 @@ extension WorkspaceModel {
             } else {
                 openDocuments.removeAll { $0.standardizedFileURL == target.standardizedFileURL }
                 if let next = openDocuments.first(where: { projectFiles.contains($0) && Self.isSourceFile($0) }) {
+                    if let other = splitPane?.split.other,
+                       other.standardizedFileURL == next.standardizedFileURL {
+                        dropSplitPane()
+                    }
                     await activateDocument(next)
                 } else {
+                    dropSplitPane()
                     environment = nil
                     documentSnapshot = nil
                     documentProject = DocumentProject()
