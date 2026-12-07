@@ -1170,8 +1170,7 @@ mod tests {
     #[test]
     fn unchanged_refresh_reuses_snapshot_but_staging_updates_it() {
         let _environment = crate::TEST_ENV_LOCK.lock().unwrap();
-        let root = std::env::temp_dir().join(format!("pitex-git-refresh-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!("pitex-git-refresh-{}-{}", std::process::id(), crate::model::uuid_v4()));
         std::fs::create_dir(&root).unwrap();
         run_git(&root, ["init", "-q"]).unwrap();
         let path = "한글 file.tex";
@@ -1198,8 +1197,14 @@ mod tests {
     struct TestProject(PathBuf);
     impl TestProject {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("pitex-git-service-{}-{}", std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "pitex-git-service-{}-{seq}-{}",
+                std::process::id(),
+                crate::model::uuid_v4(),
+            ));
             std::fs::create_dir_all(&root).unwrap();
             Self(root)
         }

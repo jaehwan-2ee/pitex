@@ -817,16 +817,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejected_model_reports_why_until_the_model_changes() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("pitex-ghost-model-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pitex-ghost-model-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let pi = dir.join("pi");
-        std::fs::write(
+        // Write through a helper process so parallel test forks never inherit a
+        // write descriptor to `pi` and fail spawn with ETXTBSY.
+        crate::write_test_executable(
             &pi,
             "#!/bin/sh\necho 'Error: Model \"zzz\" not found. Use --list-models to see available models.' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let coordinator = GhostCompletionCoordinator::new();
         coordinator.follow_model("zzz");
         let tools = PiToolchain {
@@ -835,13 +835,16 @@ mod tests {
             node: None,
             npm: None,
         };
+        let wait_exit = |label: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !coordinator.poll_exit() {
+                assert!(std::time::Instant::now() < deadline, "{label}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         coordinator.spawn_with_tools(&pi, &dir, &tools);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !coordinator.poll_exit() {
-            assert!(std::time::Instant::now() < deadline, "fake pi never exited");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(coordinator.unavailable(), None, "fake pi failed to start");
+        wait_exit("fake pi never exited");
         coordinator.process_did_exit();
         assert_eq!(
             coordinator.unavailable(),
@@ -856,12 +859,10 @@ mod tests {
 
         // A crash after pi answered once is no start failure: it respawns.
         coordinator.spawn_with_tools(&pi, &dir, &tools);
+        assert_eq!(coordinator.unavailable(), None, "fake pi failed to restart");
         let ack = serde_json::json!({"type": "response", "command": "abort", "success": true});
         coordinator.handle(&PiRPCEvent::new(ack.as_object().unwrap().clone()).unwrap());
-        while !coordinator.poll_exit() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        wait_exit("restarted fake pi never exited");
         coordinator.process_did_exit();
         assert_eq!(coordinator.unavailable(), None);
         let _ = std::fs::remove_dir_all(&dir);
