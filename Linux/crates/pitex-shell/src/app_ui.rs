@@ -14715,3 +14715,69 @@ mod dotted_outline_gtk_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod resolver_gtk_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn open_document_with_absolute_links_keeps_its_folder_as_workspace_root() {
+        let root = std::env::temp_dir().join(format!("pitex-abs-open-{}", std::process::id()));
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let paper = root.join("paper");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&paper).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ext_bib = outside.join("library.bib");
+        let ext_tex = outside.join("defs.tex");
+        std::fs::write(&ext_bib, "@book{k, title={K}}\n").unwrap();
+        std::fs::write(&ext_tex, "\\newcommand{\\foo}{bar}\n").unwrap();
+        let main = paper.join("main.tex");
+        std::fs::write(
+            &main,
+            format!(
+                "\\documentclass{{article}}\n\\addbibresource{{{}}}\n\\input{{{}}}\n\\begin{{document}}\nHi.\n\\end{{document}}\n",
+                ext_bib.display(),
+                ext_tex.display(),
+            ),
+        )
+        .unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.AbsRootOpen").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "abs-root-open-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for workspace open");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let expected_root = crate::model::standardize(paper.clone());
+        assert_eq!(state.borrow().model.project_url.as_ref(), Some(&expected_root));
+        assert_eq!(state.borrow().model.project_files, vec![crate::model::standardize(main)]);
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
