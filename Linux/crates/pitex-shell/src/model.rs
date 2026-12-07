@@ -1401,7 +1401,15 @@ impl TeXProjectResolver {
     /// resolves. TeX resolves nested \input paths from the main document's
     /// working directory `base`; subfiles can also use local paths.
     fn link_target(file: &Path, base: &Path, name: &str, ext: &str) -> Option<PathBuf> {
-        let has_ext = Path::new(name)
+        let raw = Path::new(name);
+        if name.is_empty()
+            || raw.is_absolute()
+            || raw.has_root()
+            || matches!(raw.components().next(), Some(std::path::Component::Prefix(_)))
+        {
+            return None;
+        }
+        let has_ext = raw
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| {

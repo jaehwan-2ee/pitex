@@ -215,6 +215,36 @@ fn project_root_expands_to_cover_dependencies() {
 }
 
 #[test]
+fn project_root_ignores_absolute_bib_and_input_paths_outside_folder() {
+    let base = temp_dir("abslink");
+    let paper = base.join("paper");
+    let external_bib = write(&base.join("outside/library.bib"), "@book{a, title={A}}\n");
+    let external_tex = write(&base.join("outside/defs.tex"), "\\newcommand{\\foo}{bar}\n");
+    let _decoy = write(&paper.join("sub/local.tex"), "\\section{Local}\n");
+    let main = write(
+        &paper.join("main.tex"),
+        &format!(
+            "\\documentclass{{article}}\n\\addbibresource{{{}}}\n\\input{{{}}}\n\\input{{/sub/local.tex}}\n\\begin{{document}}\n\\end{{document}}\n",
+            external_bib.display(),
+            external_tex.display(),
+        ),
+    );
+    let mut resolver = TeXProjectResolver::new();
+    assert_eq!(resolver.project_root(&main), standardize(paper.clone()));
+    assert!(resolver.direct_dependencies(&main).is_empty());
+
+    #[cfg(unix)]
+    if Path::new("/etc/hosts").is_file() && !standardize(paper.clone()).starts_with("/etc") {
+        let root_main = write(
+            &paper.join("root_escape.tex"),
+            "\\documentclass{article}\n\\input{/etc/hosts}\n\\begin{document}\n\\end{document}\n",
+        );
+        assert_eq!(resolver.project_root(&root_main), standardize(paper.clone()));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn direct_dependencies_returns_one_level_only() {
     let root = temp_dir("directdeps");
     let main = write(

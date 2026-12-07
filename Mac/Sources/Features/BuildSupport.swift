@@ -325,6 +325,7 @@ struct TeXProjectResolver {
     }
 
     private mutating func linkTarget(of name: String, ext: String, in file: URL, base: URL) -> URL? {
+        guard !name.isEmpty, !(name as NSString).isAbsolutePath else { return nil }
         let pathExt = (name as NSString).pathExtension.lowercased()
         let hasExt = ext.lowercased() == "tex" ? Self.texSuffixes.contains(pathExt) : pathExt == ext.lowercased()
         let names = hasExt ? [name] : [name + "." + ext, name]
