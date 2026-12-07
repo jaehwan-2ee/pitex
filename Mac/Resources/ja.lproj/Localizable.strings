@@ -260,6 +260,12 @@
 "command.toggle_comment" = "行コメントを切り替え";
 "command.add_next_occurrence" = "次の出現箇所を追加";
 "command.select_all_occurrences" = "すべての出現箇所を選択";
+"command.format_document" = "ドキュメントを整形";
+"command.check_chktex" = "ChkTeXでチェック";
+"tools.lint_missing" = "ChkTeX も lacheck も見つかりません。TeX ディストリビューションでインストールしてください。";
+"tools.format_missing" = "tex-fmt も latexindent も見つかりません。TeX ディストリビューションでインストールしてください。";
+"tools.failed" = "%@ が失敗しました: %@";
+"tools.timed_out" = "%@ が20秒以内に終了しませんでした。";
 "command.send_selection_ai" = "選択範囲を AI アシスタントへ送信";
 "command.format_menu" = "書式";
 "command.format_bold" = "太字";

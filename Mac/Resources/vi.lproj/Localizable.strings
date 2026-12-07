@@ -260,6 +260,12 @@
 "command.toggle_comment" = "Bật/tắt chú thích dòng";
 "command.add_next_occurrence" = "Thêm vị trí khớp tiếp theo";
 "command.select_all_occurrences" = "Chọn tất cả vị trí khớp";
+"command.format_document" = "Định dạng tài liệu";
+"command.check_chktex" = "Kiểm tra bằng ChkTeX";
+"tools.lint_missing" = "Không tìm thấy ChkTeX hoặc lacheck — hãy cài đặt bằng bản phân phối TeX của bạn.";
+"tools.format_missing" = "Không tìm thấy tex-fmt hoặc latexindent — hãy cài đặt bằng bản phân phối TeX của bạn.";
+"tools.failed" = "%@ thất bại: %@";
+"tools.timed_out" = "%@ không hoàn tất trong 20 giây.";
 "command.send_selection_ai" = "Gửi vùng chọn tới trợ lý AI";
 "command.format_menu" = "Định dạng";
 "command.format_bold" = "Đậm";
