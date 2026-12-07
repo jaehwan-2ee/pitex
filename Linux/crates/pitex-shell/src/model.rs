@@ -3260,13 +3260,7 @@ impl WorkspaceModel {
         // its own later.
         let written = {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            let ext = format.extension();
-            let mut index = 1;
-            let mut url = root.join(format!("untitled.{ext}"));
-            while url.exists() {
-                index += 1;
-                url = root.join(format!("untitled-{index}.{ext}"));
-            }
+            let url = crate::templates::untitled_path(&root, format.extension());
             std::fs::write(&url, format.initial_text()).map(|()| url)
         };
         match written {
@@ -3277,6 +3271,30 @@ impl WorkspaceModel {
                     self.files_revision += 1;
                 }
                 self.activate_document(url, sink);
+                None
+            }
+            // The open project and its unsaved tabs stay on screen.
+            Err(e) => Some(e.to_string()),
+        }
+    }
+
+    /// File → New Document → From Template: the template's main file as
+    /// the next untitled .tex plus the companions the project lacks; the
+    /// rescan lists new folders such as `chapters/`.
+    pub fn create_document_from_template(
+        &mut self,
+        template: &crate::templates::ProjectTemplate,
+        sink: Sender<WorkspaceMessage>,
+    ) -> Option<String> {
+        let root = self.project_url.clone()?;
+        let written = {
+            let _write_gate = remote_core::MirrorWrites::shared().ticket();
+            template.add_document(&root)
+        };
+        match written {
+            Ok(urls) => {
+                self.rescan_project();
+                self.activate_document(urls[0].clone(), sink);
                 None
             }
             // The open project and its unsaved tabs stay on screen.

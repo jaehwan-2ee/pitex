@@ -79,13 +79,14 @@ enum LaunchFlag {
         let (newDocItem, newDocSubmenu) = newDocumentSubmenu()
         require(newDocItem != nil && newDocSubmenu != nil,
                 "the File menu must carry a New Document submenu — \(diagnostics())")
-        require(newDocSubmenu!.items.count == 3,
-                "New Document must offer three formats — \(newDocSubmenu!.items.map(\.title))")
+        let formatItems = newDocSubmenu!.items.filter { !$0.isSeparatorItem && !$0.hasSubmenu }
+        require(formatItems.count == 3,
+                "New Document must offer three formats — \(formatItems.map(\.title))")
         print("[diag] new-document parent enabled=\(newDocItem!.isEnabled) "
-                + "leaves=\(newDocSubmenu!.items.map { "\($0.title):\($0.isEnabled)" }.joined(separator: ","))")
-        require(newDocSubmenu!.items.allSatisfy { !$0.isEnabled },
+                + "leaves=\(formatItems.map { "\($0.title):\($0.isEnabled)" }.joined(separator: ","))")
+        require(formatItems.allSatisfy { !$0.isEnabled },
                 "all three format items must be disabled without a project "
-                + "— leaves=\(newDocSubmenu!.items.map { "\($0.title):\($0.isEnabled)" }.joined(separator: ","))")
+                + "— leaves=\(formatItems.map { "\($0.title):\($0.isEnabled)" }.joined(separator: ","))")
         let cmdNItems = commandKeyItems("n")
         require(cmdNItems.count == 1 && cmdNItems[0].menu === newDocSubmenu,
                 "⌘N must appear exactly once — inside the New Document submenu")
@@ -282,8 +283,9 @@ enum LaunchFlag {
         }
         print("[diag] new-document parent enabled=\(newDocPair.item?.isEnabled ?? false) "
                 + "leaves=\(submenu.items.map { "\($0.title):\($0.isEnabled)" }.joined(separator: ","))")
-        require(submenu.items.count == 3 && submenu.items.allSatisfy { $0.isEnabled },
-                "all three format items must be enabled with a project — \(submenu.items.map(\.title))")
+        let openFormatItems = submenu.items.filter { !$0.isSeparatorItem && !$0.hasSubmenu }
+        require(openFormatItems.count == 3 && openFormatItems.allSatisfy { $0.isEnabled },
+                "all three format items must be enabled with a project — \(openFormatItems.map(\.title))")
         submenu.performActionForItem(at: 1)
         let bibPath = rootA.appendingPathComponent("untitled.bib")
         require(await until {

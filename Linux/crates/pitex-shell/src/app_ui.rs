@@ -2560,6 +2560,37 @@ impl AppState {
         self.refresh_after_document_change();
     }
 
+    /// File → New Document → From Template — `createDocument(from:)`.
+    pub fn create_template_document_action(&mut self, id: &str) {
+        if let (Some(template), Some(tx)) = (crate::templates::ProjectTemplate::named(id), self.tx.clone()) {
+            if let Some(error) = self.model.create_document_from_template(template, tx) {
+                self.toast(&error);
+            }
+        }
+        self.refresh_after_document_change();
+    }
+
+    /// File → New Project from Template: the save dialog names the new
+    /// folder; the template is written there and opened as the project,
+    /// `main.tex` active — `presentNewProject(from:)`.
+    pub fn new_project_from_template_action(&self, id: &str) {
+        let Some(template) = crate::templates::ProjectTemplate::named(id) else { return };
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let title = tr(self.language, "command.new_project_from_template");
+        compat::save_file(window.as_ref().map(|w| w.upcast_ref()), &title, Some(template.id), move |folder| {
+            with_app_state_mut(move |st| match template.create_project(&folder) {
+                Ok(_) => {
+                    if st.model.project_url.is_none() {
+                        st.open_selected(folder);
+                    } else if let Err(e) = open_in_new_window(&folder) {
+                        st.toast(&e.to_string());
+                    }
+                }
+                Err(error) => st.toast(&error.to_string()),
+            });
+        });
+    }
+
     pub fn activate_document(&mut self, url: PathBuf) {
         if let Some(tx) = self.tx.clone() {
             self.model.activate_document(url, tx);
@@ -5394,6 +5425,10 @@ impl AppState {
                 menu.append_submenu(
                     Some(&tr(self.language, "command.new")),
                     &new_document_submenu(self.language),
+                );
+                menu.append_submenu(
+                    Some(&tr(self.language, "command.new_project_from_template")),
+                    &template_submenu(self.language, "win.newproject"),
                 );
                 menu.append(Some(&tr(self.language, "command.open")), Some("win.open"));
                 if !self.model.recent_documents.is_empty() {
@@ -12415,6 +12450,20 @@ pub fn new_document_submenu(lang: &str) -> gio::Menu {
             Some(&format!("win.{}", format.action_name())),
         );
     }
+    menu.append_submenu(
+        Some(&tr(lang, "command.new_from_template")),
+        &template_submenu(lang, "win.newtemplate"),
+    );
+    menu
+}
+
+/// One item per built-in template, each firing `action` with the
+/// template id as its string target.
+pub fn template_submenu(lang: &str, action: &str) -> gio::Menu {
+    let menu = gio::Menu::new();
+    for template in &crate::templates::TEMPLATES {
+        menu.append(Some(&tr(lang, template.label_key)), Some(&format!("{action}::{}", template.id)));
+    }
     menu
 }
 
@@ -12452,6 +12501,10 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     add_menu.append_submenu(
         Some(&tr(lang, "command.new")),
         &new_document_submenu(lang),
+    );
+    add_menu.append_submenu(
+        Some(&tr(lang, "command.new_project_from_template")),
+        &template_submenu(lang, "win.newproject"),
     );
     add_menu.append(Some(&tr(lang, "command.open")), Some("win.open"));
     let add = gtk4::MenuButton::new();
@@ -12934,6 +12987,20 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
             action
         })
         .collect();
+    let st = state.clone();
+    let new_template = gio::SimpleAction::new("newtemplate", Some(glib::VariantTy::STRING));
+    new_template.connect_activate(move |_, id| {
+        if let Some(id) = id.and_then(|v| v.get::<String>()) {
+            st.borrow_mut().create_template_document_action(&id);
+        }
+    });
+    let st = state.clone();
+    let new_project = gio::SimpleAction::new("newproject", Some(glib::VariantTy::STRING));
+    new_project.connect_activate(move |_, id| {
+        if let Some(id) = id.and_then(|v| v.get::<String>()) {
+            st.borrow().new_project_from_template_action(&id);
+        }
+    });
     let state3 = state.clone();
     let open_action = gio::SimpleAction::new("open", None);
     open_action.connect_activate(move |_, _| state3.borrow().present_open(None));
@@ -12948,6 +13015,8 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
             for action in &format_actions {
                 w.add_action(action);
             }
+            w.add_action(&new_template);
+            w.add_action(&new_project);
             w.add_action(&open_action);
             w.add_action(&saveas);
             w.add_action(&saveall);

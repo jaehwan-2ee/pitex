@@ -251,6 +251,13 @@
 "command.new_latex" = "LaTeX Document";
 "command.new_bibtex" = "BibTeX Document";
 "command.new_markdown" = "Markdown Document";
+"command.new_from_template" = "From Template";
+"command.new_project_from_template" = "New Project from Template";
+"template.article" = "Article";
+"template.ieee" = "IEEE Conference Paper";
+"template.acm" = "ACM Paper (sigconf)";
+"template.beamer" = "Beamer Presentation";
+"template.thesis" = "Thesis";
 "command.open_recent" = "Open Recent";
 "command.clear_recents" = "Clear Menu";
 "command.pin_build_target" = "Pin as Build Target";
