@@ -15,6 +15,7 @@ pub struct Highlight {
     pub index: Rc<RefCell<SyntaxIndex>>,
     text: DocumentText,
     spell: Option<String>,
+    revision: u64,
 }
 
 impl Highlight {
@@ -32,7 +33,7 @@ impl Highlight {
             highlight.spell = spell;
             return same_spell.then_some(update);
         }
-        *state = Some(Highlight { index: Rc::new(RefCell::new(SyntaxIndex::new(text, dialect))), text: text.clone(), spell });
+        *state = Some(Highlight { index: Rc::new(RefCell::new(SyntaxIndex::new(text, dialect))), text: text.clone(), spell, revision: 0 });
         None
     }
 
@@ -44,6 +45,18 @@ impl Highlight {
 
     pub fn painter(&self) -> Rc<dyn SpanPainter> {
         Rc::new(Highlighter { index: Some(self.index.clone()), spell: self.spell.clone() })
+    }
+
+    pub fn text(&self) -> &DocumentText {
+        &self.text
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn set_revision(&mut self, revision: u64) {
+        self.revision = revision;
     }
 
     /// Prose word count from the incremental index when it holds `text` in

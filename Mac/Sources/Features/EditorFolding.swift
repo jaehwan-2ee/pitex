@@ -424,6 +424,16 @@ final class BracketMatcher {
         guard let textView = adapter?.textView else { return }
         let text = textView.string as NSString
         let cursor = textView.selectedRange().location
+        if let storage = textView.textStorage,
+           let (open, close) = EditorAnalysis.shared(for: storage)
+               .cachedSyntax(.latex)?
+               .matchingEnvironmentPair(in: textView.string, at: cursor) {
+            paint([
+                NSRange(location: open.lowerBound, length: open.count),
+                NSRange(location: close.lowerBound, length: close.count),
+            ])
+            return
+        }
         // UTF-16 code units: { } [ ] ( )
         let openers: Set<unichar> = [0x7B, 0x5B, 0x28]
         let closers: Set<unichar> = [0x7D, 0x5D, 0x29]
