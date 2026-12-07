@@ -227,7 +227,7 @@ extension WorkspaceModel {
             await self.activeBuildTask?.value
             // Before the build target is read: a rename under way may be changing it.
             await self.waitForFileOperations()
-            await self.environment?.editor.flushPendingChanges()
+            await self.flushEditors()
             let savedRevision = self.embeddedPreview.ledger.editRevision
             self.refreshBuildTarget()
             let savedTarget = self.buildSourceURL()
@@ -237,7 +237,7 @@ extension WorkspaceModel {
                 // An editor acknowledgement may have arrived during a disk
                 // write. Preserve it before releasing the closing session.
                 for _ in 0..<4 {
-                    await self.environment?.editor.flushPendingChanges()
+                    await self.flushEditors()
                     if let problem = await self.persistDirtySessions() { return problem }
                     await self.waitForPendingWrites()
                     var dirty = false

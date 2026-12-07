@@ -312,6 +312,7 @@
 "command.toggle_inspector" = "Alternar barra lateral derecha";
 "command.toggle_bottom" = "Alternar panel inferior";
 "command.toggle_sidebar" = "Alternar barra lateral izquierda";
+"command.split_editor" = "Dividir editor";
 "command.find_in_project" = "Buscar en el proyecto…";
 "command.fold_all" = "Plegar todo";
 "command.unfold_all" = "Desplegar todo";

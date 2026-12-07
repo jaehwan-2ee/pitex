@@ -27,6 +27,14 @@ final class AccessibilityContractTests: XCTestCase {
             in: source,
             pattern: #"(?:accessibilityIdentifier|setAccessibilityIdentifier)\s*\(\s*"(pitex\.[^"\\]+)"\s*\)"#,
             capture: 1
+        ) + matches(
+            in: source,
+            pattern: #"accessibilityIdentifier\s*\([^()\n]*\?\s*"(pitex\.[^"\\]+)"\s*:\s*"(pitex\.[^"\\]+)"\s*\)"#,
+            capture: 1
+        ) + matches(
+            in: source,
+            pattern: #"accessibilityIdentifier\s*\([^()\n]*\?\s*"(pitex\.[^"\\]+)"\s*:\s*"(pitex\.[^"\\]+)"\s*\)"#,
+            capture: 2
         )
         XCTAssertEqual(declared.count, Set(declared).count, "Native source declares a duplicate accessibility identifier")
         XCTAssertTrue(Set(contract.identifiers).isSubset(of: Set(declared)))

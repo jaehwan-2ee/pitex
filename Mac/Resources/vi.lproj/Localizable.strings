@@ -293,6 +293,7 @@
 "command.toggle_inspector" = "Bật/tắt thanh bên phải";
 "command.toggle_bottom" = "Bật/tắt bảng dưới";
 "command.toggle_sidebar" = "Bật/tắt thanh bên trái";
+"command.split_editor" = "Chia đôi trình soạn thảo";
 "command.find_in_project" = "Tìm trong dự án…";
 "command.fold_all" = "Thu gọn tất cả";
 "command.unfold_all" = "Mở rộng tất cả";

@@ -6,6 +6,7 @@ import BuildFeature
 import Combine
 import Darwin
 import DocumentSessionCore
+import EditorFeature
 import EditorMacAdapter
 import Foundation
 import GitCore
@@ -341,6 +342,20 @@ final class WorkspaceModel: ObservableObject {
     @Published internal(set) var environment: AppEnvironment? {
         didSet { observeEditorSelection() }
     }
+    /// The split editor's passive pane: which document it shows (rules in
+    /// `EditorSplit`), its editor and its highlighter. Nil while unsplit.
+    struct SplitPane {
+        var split: EditorSplit
+        var environment: AppEnvironment
+        var highlighter: SyntaxHighlighter
+    }
+    @Published private(set) var splitPane: SplitPane?
+    /// Editors left to right: the focused one and, while split, the passive one.
+    var editorPanes: [EditorMacAdapter] {
+        guard let focused = environment?.editor else { return [] }
+        guard let pane = splitPane else { return [focused] }
+        return pane.split.focusRight ? [pane.environment.editor, focused] : [focused, pane.environment.editor]
+    }
     /// Replaced on every acknowledged keystroke, so not @Published: views
     /// observe `documentSaveState`, and the Markdown preview `liveText`.
     internal(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
@@ -464,7 +479,8 @@ final class WorkspaceModel: ObservableObject {
     /// Settings/import → scheduler sync (enable flag and delay changes).
     private var liveSettingsObserver: AnyCancellable?
     let syncTeXRunner = SyncTeXRunner()
-    let highlighter = SyntaxHighlighter()
+    /// The focused pane's highlighter; it trades places with the passive pane's on a focus swap.
+    private(set) var highlighter = SyntaxHighlighter()
     private(set) var agent: AgentCoordinator?
     /// The Copilot-style inline completion session — a dedicated pi
     /// subprocess that never touches the chat transcript. Created per
@@ -608,10 +624,9 @@ final class WorkspaceModel: ObservableObject {
     /// Build issues followed by static ones, lint results, and grammar matches.
     var allIssues: [BuildIssueRecord] { buildIssues + staticIssues + lintIssues + grammarIssues }
 
-    /// The active document's issues that name a line, for the editor's
-    /// gutter dots and underlines.
-    var activeIssues: [BuildIssueRecord] {
-        guard let url = activeDocumentURL, let root = projectURL,
+    /// A document's issues that name a line, for the editor's gutter dots and underlines.
+    func issues(for url: URL?) -> [BuildIssueRecord] {
+        guard let url, let root = projectURL,
               let path = try? Self.relativePath(for: url, root: root).rawValue else { return [] }
         return allIssues.filter { $0.file == path && ($0.line ?? 0) > 0 }
     }
@@ -793,7 +808,7 @@ final class WorkspaceModel: ObservableObject {
                 expectedRevision: current.revision
             ) else { continue }
             documentSnapshot = updated
-            await environment?.editor.refreshFromSession()
+            await refreshEditors(showing: url)
             restored.append(buffer)
         }
         return restored
@@ -1434,11 +1449,7 @@ final class WorkspaceModel: ObservableObject {
             registeredSessions = [session]
             loadProjectCommands(root: root)
             refreshGit()
-            let port = NativeDocumentSessionPort(session: session) { [weak self] snapshot in
-                guard let self, activeDocumentURL == initialURL else { return }
-                documentSnapshot = snapshot
-            }
-            let appEnvironment = try await AppShell.make(documentSession: port)
+            let appEnvironment = try await AppShell.make(documentSession: sessionPort(session, url: initialURL))
             guard documentLoadGeneration == generation else { return }
             let capability: FileCapability
             do {
@@ -1546,12 +1557,13 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func activateDocument(_ url: URL) async {
-        guard url != activeDocumentURL,
-              let root = projectURL,
-              projectFiles.contains(url) else { return }
+        guard let root = projectURL, projectFiles.contains(url) else { return }
+        let activation = EditorSplit.activation(of: url, active: activeDocumentURL, split: splitPane?.split)
+        guard activation != .none else { return }
         // Activating a real document dismisses a commit-diff overlay —
         // the user asked to see the document, not the diff.
         gitDiff = nil
+        if activation == .swap { return await focusPassivePane() }
         // Keep the workspace mounted when switching sources: a loading phase
         // destroys the split view and PDF view, losing their size and position.
         let generation = UUID()
@@ -1582,11 +1594,7 @@ final class WorkspaceModel: ObservableObject {
                 // not an edit and must never lift the final-build floor.
                 requestEmbeddedPreviewFlush()
             }
-            let port = NativeDocumentSessionPort(session: session) { [weak self] snapshot in
-                guard let self, activeDocumentURL == url else { return }
-                documentSnapshot = snapshot
-            }
-            let appEnvironment = try await AppShell.make(documentSession: port)
+            let appEnvironment = try await AppShell.make(documentSession: sessionPort(session, url: url))
             let snapshot = await session.snapshot()
             guard documentLoadGeneration == generation, projectURL == root else { return }
             // Snapshot the outgoing editor before the swap — its adapter is
@@ -1618,6 +1626,120 @@ final class WorkspaceModel: ObservableObject {
             guard documentLoadGeneration == generation, projectURL == root else { return }
             phase = .failed(error.localizedDescription)
         }
+    }
+
+    /// The port of an editor showing `url`, in either pane: its edits publish
+    /// the snapshot while `url` is focused and reach the other pane when both
+    /// panes show `url`.
+    private func sessionPort(_ session: DocumentSessionCore.DocumentSession, url: URL) -> NativeDocumentSessionPort {
+        NativeDocumentSessionPort(session: session) { [weak self] snapshot in
+            guard let self, activeDocumentURL == url else { return }
+            documentSnapshot = snapshot
+            if splitPane?.split.other == url { Task { await self.refreshEditors(showing: url) } }
+        }
+    }
+
+    /// Every pane showing `url` re-reads its session; the pane whose own edit
+    /// made the change finds nothing new.
+    func refreshEditors(showing url: URL) async {
+        let url = url.standardizedFileURL
+        var editors: [EditorMacAdapter] = []
+        if activeDocumentURL?.standardizedFileURL == url, let editor = environment?.editor { editors.append(editor) }
+        if let pane = splitPane, pane.split.other.standardizedFileURL == url { editors.append(pane.environment.editor) }
+        for editor in editors { await editor.refreshFromSession() }
+    }
+
+    func flushEditors() async {
+        for editor in editorPanes { await editor.flushPendingChanges() }
+    }
+
+    /// View → Split Editor: the focused document opens in a second pane on
+    /// the right with its own editor, focus staying left; again closes it.
+    func toggleSplitEditor() async {
+        guard let split = EditorSplit.toggled(splitPane?.split, active: activeDocumentURL) else {
+            return dropSplitPane()
+        }
+        guard let root = projectURL,
+              let path = try? Self.relativePath(for: split.other, root: root),
+              let session = registeredSessions.first(where: { $0.path == path }),
+              let pane = try? await AppShell.make(documentSession: sessionPort(session, url: split.other)),
+              projectURL == root, splitPane == nil, activeDocumentURL == split.other else { return }
+        if let focused = environment?.editor { pane.editor.applyViewState(focused.viewState) }
+        let highlighter = SyntaxHighlighter()
+        highlighter.attach(to: pane.editor, fileExtension: split.other.pathExtension)
+        focusOnClick(pane.editor)
+        splitPane = SplitPane(split: split, environment: pane, highlighter: highlighter)
+    }
+
+    /// Ends the split; the focused pane stays as the single pane.
+    func dropSplitPane() {
+        guard let pane = splitPane else { return }
+        editorViewStates[pane.split.other.standardizedFileURL] = pane.environment.editor.viewState
+        pane.highlighter.detach()
+        splitPane = nil
+    }
+
+    /// Closing `url` closes every pane that shows it.
+    func closePanes(showing url: URL) async {
+        switch EditorSplit.closing(url, active: activeDocumentURL, split: splitPane?.split) {
+        case .keep: break
+        case .dropPassive: dropSplitPane()
+        case .promotePassive: await takePassivePane(leaving: nil)
+        }
+    }
+
+    /// A click into the passive pane's text view moves focus there.
+    private func focusOnClick(_ editor: EditorMacAdapter) {
+        editor.onBecomeFirstResponder = { [weak self, weak editor] in
+            Task { @MainActor in
+                guard let self, let editor, self.splitPane?.environment.editor === editor else { return }
+                await self.focusPassivePane()
+            }
+        }
+    }
+
+    /// Focus moves to the passive pane and the focused editor takes its place.
+    /// Both stay mounted, so neither loses folds, scroll or undo.
+    func focusPassivePane() async {
+        guard let pane = splitPane, let active = activeDocumentURL, let focused = environment else { return }
+        await takePassivePane(leaving: SplitPane(
+            split: pane.split.swapped(active: active), environment: focused, highlighter: highlighter
+        ))
+    }
+
+    /// Makes the passive pane's editor the focused one. `next` becomes the
+    /// passive pane; nil ends the split and drops the focused editor.
+    private func takePassivePane(leaving next: SplitPane?) async {
+        guard let pane = splitPane, let root = projectURL,
+              let path = try? Self.relativePath(for: pane.split.other, root: root),
+              let session = registeredSessions.first(where: { $0.path == path }) else { return }
+        let generation = UUID()
+        documentLoadGeneration = generation
+        let snapshot = await session.snapshot()
+        guard documentLoadGeneration == generation,
+              splitPane?.environment.editor === pane.environment.editor else { return }
+        let outgoing = environment?.editor
+        let incoming = pane.environment.editor
+        if next == nil { highlighter.detach() }
+        highlighter = pane.highlighter
+        environment = pane.environment
+        // Both panes sit in one layout: keep it instead of restoring the incoming document's widths.
+        paneLayout.remove(pane.split.other)
+        activeDocumentURL = pane.split.other
+        splitPane = next
+        refreshActiveGitHead()
+        incoming.onBecomeFirstResponder = nil
+        if let next { focusOnClick(next.environment.editor) }
+        // Typing must never land in the passive pane.
+        if let outgoing, let window = outgoing.textView.window, window.firstResponder === outgoing.textView {
+            window.makeFirstResponder(incoming.textView)
+        }
+        documentSnapshot = snapshot
+        refreshBuildTarget()
+        completion?.attach(to: incoming)
+        equationPreview?.setDocument(pane.split.other)
+        attachCompletion(to: incoming)
+        await restoreBuiltPreview()
     }
 
     /// Debounced auto-save: when enabled in Settings → Editor, a dirty
@@ -1774,6 +1896,7 @@ final class WorkspaceModel: ObservableObject {
 
     func saveAll() async {
         guard !isClosing else { return }
+        await flushEditors()
         if remote != nil {
             if let problem = await saveRemoteSources(build: await saveStartsBuild()) {
                 showRemoteSaveFailure(problem)
@@ -1879,11 +2002,11 @@ final class WorkspaceModel: ObservableObject {
                 // own-write record no longer describes the file.
                 lastOwnWrite[url.standardizedFileURL] = nil
                 noteSaveState(updated)
-                guard documentLoadGeneration == generation,
-                      updated.path == documentSnapshot?.path,
-                      updated.revision >= documentSnapshot?.revision ?? 0 else { return }
-                documentSnapshot = updated
-                await environment?.editor.refreshFromSession()
+                guard documentLoadGeneration == generation else { return }
+                if updated.path == documentSnapshot?.path, updated.revision >= documentSnapshot?.revision ?? 0 {
+                    documentSnapshot = updated
+                }
+                await refreshEditors(showing: url)
             } else {
                 let result = await enqueueSessionWrite(
                     url: url,
@@ -1919,7 +2042,7 @@ final class WorkspaceModel: ObservableObject {
         if !insideFileOperation { await waitForFileOperations() }
         guard let root = projectURL else { return true }
         let generation = documentLoadGeneration
-        await environment?.editor.flushPendingChanges()
+        await flushEditors()
         var states: [DocumentSaveState] = []
         var conflicted: [URL] = []
         for session in registeredSessions {
@@ -1976,7 +2099,7 @@ final class WorkspaceModel: ObservableObject {
         if !insideFileOperation { await waitForFileOperations() }
         guard remote == nil, let root = projectURL else { return true }
         let generation = documentLoadGeneration
-        await environment?.editor.flushPendingChanges()
+        await flushEditors()
         guard projectURL == root, documentLoadGeneration == generation else { return false }
         var unsaved: [(path: String, name: String, state: DocumentSaveState)] = []
         for session in registeredSessions {
@@ -2000,14 +2123,14 @@ final class WorkspaceModel: ObservableObject {
             // suspension in between, so nothing typed after the save can be torn down unsaved.
             isClosing = true
             defer { isClosing = false }
-            await environment?.editor.flushPendingChanges()
+            await flushEditors()
             let paths = Set(unsaved.map(\.path))
             if let problem = await persistDirtySessions(onlyPaths: paths, insideFileOperation: insideFileOperation) {
                 if projectURL == root { showSaveFailure(problem) }
                 return false
             }
             // Text that reached the editor while the write ran is newer than the disk: keep it open.
-            await environment?.editor.flushPendingChanges()
+            await flushEditors()
             for session in registeredSessions where paths.contains(session.path.rawValue) {
                 if await session.snapshot().saveState != .clean { return false }
             }
@@ -2057,6 +2180,7 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         guard projectGeneration == context, projectURL == root else { return }
+        await closePanes(showing: url)
         stopWatcher(for: url)
         // Writes queued for this file land before its session goes away.
         _ = await pendingWrites[url.standardizedFileURL]?.value
@@ -2187,6 +2311,7 @@ final class WorkspaceModel: ObservableObject {
         equationPreview?.shutdown()
         equationPreview = nil
         highlighter.detach()
+        dropSplitPane()
         let brokerToClose = capabilityBroker
         let leaseToClose = capabilityLease
         let root = projectURL
@@ -2828,10 +2953,8 @@ final class WorkspaceModel: ObservableObject {
             ) {
                 // Background tabs have no documentSnapshot; their dot follows here.
                 noteSaveState(updated)
-                if updated.path == documentSnapshot?.path {
-                    documentSnapshot = updated
-                    await environment?.editor.refreshFromSession()
-                }
+                if updated.path == documentSnapshot?.path { documentSnapshot = updated }
+                await refreshEditors(showing: url)
             }
         } else if let updated = try? await session.applyTextNeutral(
             .recordExternalChange(observedDiskHash: observedHash)
@@ -4743,6 +4866,7 @@ final class WorkspaceModel: ObservableObject {
     /// Re-runs the syntax highlighter after appearance changes.
     func rehighlight() {
         highlighter.highlightNow()
+        splitPane?.highlighter.highlightNow()
     }
 
     /// Runs the configured custom command (⌃⌘B) in the console's interactive
@@ -5407,6 +5531,9 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.unfold_all") { workspace.setAllFolded(false) }
                 .keyboardShortcut(shortcut("unfoldall"))
                 .disabled(workspace.environment == nil)
+            Button("command.split_editor") { Task { await workspace.toggleSplitEditor() } }
+                .keyboardShortcut(shortcut("spliteditor"))
+                .disabled(workspace.activeDocumentURL == nil)
         }
         CommandGroup(replacing: .appSettings) {
             Button("command.settings") { WorkspaceWindows.presentSettings(from: workspace) }
