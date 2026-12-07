@@ -517,6 +517,9 @@ jobs:
       - name: Project search caps its result rows
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib project_search_rows_are_capped_with_a_truncation_status -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Git Commit untracks previously committed .pitex-live output
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_commit_ui_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

@@ -10,7 +10,7 @@ final class GitSupportTests: XCTestCase {
 
     func testOnlyWorktreeRewritesRequireMirrorPull() {
         for args in [GitSupport.stageAllArgs(), GitSupport.unstageAllArgs(), GitSupport.unstageNoHeadArgs("a"),
-                     GitSupport.fetchArgs, GitSupport.pushArgs, GitSupport.initArgs] {
+                     GitSupport.untrackLiveOutputArgs, GitSupport.fetchArgs, GitSupport.pushArgs, GitSupport.initArgs] {
             XCTAssertFalse(GitSupport.changesWorktree(args), "\(args)")
         }
         for args in [GitSupport.pullArgs, GitSupport.switchArgs("main"), GitSupport.createBranchArgs("new"),
@@ -29,17 +29,29 @@ final class GitSupportTests: XCTestCase {
         let edited = GitChange(path: "main.tex", originalPath: nil, kind: .modified, staged: false)
         let output = GitChange(path: ".pitex-live/", originalPath: nil, kind: .untracked, staged: false)
         XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [], unstaged: [edited, output]), message: " Fix "),
-                       [["commit", "-am", "Fix"]])
+                       [GitSupport.untrackLiveOutputArgs, ["commit", "-am", "Fix"]])
         XCTAssertNil(GitSupport.commitSteps(status: status(staged: [], unstaged: [output]), message: "Fix"))
         let staged = GitChange(path: "main.tex", originalPath: nil, kind: .modified, staged: true)
         XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [staged], unstaged: [output]), message: "Fix"),
-                       [["commit", "-m", "Fix"]])
+                       [GitSupport.untrackLiveOutputArgs, ["commit", "-m", "Fix"]])
         XCTAssertNil(GitSupport.commitSteps(status: status(staged: [staged], unstaged: []), message: "  "))
         // `commit -a` would commit an unmerged file with its conflict markers and call it resolved.
         let unmerged = GitChange(path: "intro.tex", originalPath: nil, kind: .conflicted, staged: false)
         XCTAssertNil(GitSupport.commitSteps(status: status(staged: [], unstaged: [edited, unmerged]), message: "Fix"))
         XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [staged], unstaged: [unmerged]), message: "Fix"),
-                       [["commit", "-m", "Fix"]])
+                       [GitSupport.untrackLiveOutputArgs, ["commit", "-m", "Fix"]])
+        // Newly added/copied .pitex-live paths vanish on rm --cached, so they do not count as staged.
+        let addedLive = GitChange(path: ".pitex-live/main/main.pdf", originalPath: nil, kind: .added, staged: true)
+        let copiedLive = GitChange(path: "sub/.pitex-live/main/main.pdf", originalPath: nil, kind: .copied, staged: true)
+        XCTAssertNil(GitSupport.commitSteps(status: status(staged: [addedLive], unstaged: []), message: "Fix"))
+        XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [addedLive, copiedLive], unstaged: [edited]), message: "Fix"),
+                       [GitSupport.untrackLiveOutputArgs, ["commit", "-am", "Fix"]])
+        XCTAssertNil(GitSupport.commitSteps(status: status(staged: [addedLive], unstaged: [edited, unmerged]), message: "Fix"))
+        XCTAssertNotNil(GitSupport.commitFailureRollbackArgs(status: status(staged: [addedLive], unstaged: [edited])))
+        let modifiedLive = GitChange(path: ".pitex-live/main/main.pdf", originalPath: nil, kind: .modified, staged: true)
+        XCTAssertEqual(GitSupport.commitSteps(status: status(staged: [modifiedLive], unstaged: []), message: "Fix"),
+                       [GitSupport.untrackLiveOutputArgs, ["commit", "-m", "Fix"]])
+        XCTAssertNil(GitSupport.commitFailureRollbackArgs(status: status(staged: [modifiedLive], unstaged: [])))
     }
 
     func testCommitFilesPreserveNULDelimitedControlCharacters() {

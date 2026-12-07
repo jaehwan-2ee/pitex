@@ -530,6 +530,15 @@ impl WorkspaceModel {
     /// wins. Remote ops pull afterward, so device-side writes
     /// (checkout, switch, pull) reach the mirror and open editors.
     fn git_operation(&mut self, steps: Vec<Vec<String>>, clear_commit: bool) {
+        self.git_operation_with_rollback(steps, None, clear_commit);
+    }
+
+    fn git_operation_with_rollback(
+        &mut self,
+        steps: Vec<Vec<String>>,
+        rollback: Option<Vec<String>>,
+        clear_commit: bool,
+    ) {
         if self.git_busy { return; }
         let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
             return;
@@ -545,8 +554,13 @@ impl WorkspaceModel {
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
             let mut error = None;
-            for args in &steps {
+            for (index, args) in steps.iter().enumerate() {
                 if let Err(e) = runner.run(&root, args) {
+                    if index > 0 {
+                        if let Some(rollback) = &rollback {
+                            let _ = runner.run(&root, rollback);
+                        }
+                    }
                     error = Some(e);
                     break;
                 }
@@ -622,14 +636,13 @@ impl WorkspaceModel {
     }
 
     pub fn git_commit(&mut self) {
-        let Some(steps) = self
-            .git_status
-            .as_ref()
-            .and_then(|status| git_core::commit_steps(status, &self.git_commit_message))
-        else {
+        let Some((steps, rollback)) = self.git_status.as_ref().and_then(|status| {
+            let steps = git_core::commit_steps(status, &self.git_commit_message)?;
+            Some((steps, git_core::commit_failure_rollback_args(status)))
+        }) else {
             return;
         };
-        self.git_operation(steps, true);
+        self.git_operation_with_rollback(steps, rollback, true);
     }
 
     pub fn git_pull(&mut self) {
@@ -1046,7 +1059,7 @@ fn suggest_commit_message(
     } else {
         PathBuf::from(&status.root)
     };
-    let staged = !status.staged.is_empty();
+    let staged = status.has_committable_staged_changes();
     let diff = runner
         .run(&status.root, git_core::diff_args(staged).map(String::from).as_slice())
         .unwrap_or_default();
@@ -1556,5 +1569,139 @@ mod tests {
         assert!(prompt.len() < 50_000);
         assert!(prompt.contains("1012101 files total"));
         assert!(prompt.contains("[diff truncated]"));
+    }
+
+    #[test]
+    fn commit_untracks_previously_committed_pitex_live_without_deleting_files() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "v1\n").unwrap();
+        std::fs::create_dir_all(project.0.join(".pitex-live/main")).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"old-pdf").unwrap();
+        std::fs::create_dir_all(project.0.join("sub/.pitex-live/main")).unwrap();
+        std::fs::write(project.0.join("sub/.pitex-live/main/main.pdf"), b"sub-pdf").unwrap();
+        std::fs::create_dir_all(project.0.join(".pitex-live-notes")).unwrap();
+        std::fs::write(project.0.join(".pitex-live-notes/keep.tex"), "keep\n").unwrap();
+        project.commit("older pitex committed live output");
+
+        std::fs::write(project.0.join(".pitex-live/.gitignore"), "*\n").unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"fresh-pdf").unwrap();
+        std::fs::write(project.0.join("main.tex"), "v2\n").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        let cache = Mutex::new(GitCache::default());
+        let ctx = model.git_context();
+        let refresh = collect_git(&project.0, &GitRunner::Local, &ctx, &cache).unwrap().unwrap();
+        model.git_status = Some(refresh.status);
+        model.git_commit_message = "edit main".into();
+        model.git_commit();
+        let error = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        };
+        assert_eq!(error, None);
+        model.git_busy = false;
+
+        let tracked: Vec<String> = run_git(&project.0, ["ls-files"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tracked, vec![".pitex-live-notes/keep.tex", "main.tex"]);
+        assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"fresh-pdf");
+        assert_eq!(std::fs::read(project.0.join("sub/.pitex-live/main/main.pdf")).unwrap(), b"sub-pdf");
+        assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v2\n");
+
+        run_git(&project.0, ["add", "-f", ".pitex-live/main/main.pdf"]).unwrap();
+        run_git(&project.0, ["commit", "-m", "retrack live"]).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"staged-pdf").unwrap();
+        run_git(&project.0, ["add", "-f", ".pitex-live/main/main.pdf"]).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"worktree-pdf").unwrap();
+        std::fs::write(project.0.join("main.tex"), "v3\n").unwrap();
+        run_git(&project.0, ["add", "main.tex"]).unwrap();
+
+        let refresh = collect_git(&project.0, &GitRunner::Local, &ctx, &cache).unwrap().unwrap();
+        model.git_status = Some(refresh.status);
+        model.git_commit_message = "edit with mm live".into();
+        model.git_commit();
+        let error = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        };
+        assert_eq!(error, None);
+
+        let tracked: Vec<String> = run_git(&project.0, ["ls-files"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tracked, vec![".pitex-live-notes/keep.tex", "main.tex"]);
+        assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"worktree-pdf");
+        assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v3\n");
+    }
+
+    #[test]
+    fn commit_handles_staged_added_live_output_unborn_head_and_failed_commit_rollback() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("main.tex"), "v1\n").unwrap();
+        std::fs::create_dir_all(project.0.join(".pitex-live/main")).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"pdf1").unwrap();
+        run_git(&project.0, ["add", "--all"]).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        let cache = Mutex::new(GitCache::default());
+        let ctx = model.git_context();
+        let run_commit = |model: &mut WorkspaceModel, message: &str| {
+            let refresh = collect_git(&project.0, &GitRunner::Local, &ctx, &cache).unwrap().unwrap();
+            model.git_status = Some(refresh.status);
+            model.git_commit_message = message.into();
+            model.git_commit();
+            let error = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitOpFinished { error, .. } => error,
+                other => panic!("expected GitOpFinished, got {other:?}"),
+            };
+            model.git_busy = false;
+            error
+        };
+
+        // Unborn HEAD with main.tex + .pitex-live staged drops .pitex-live and commits main.tex.
+        assert_eq!(run_commit(&mut model, "initial"), None);
+        assert_eq!(run_git(&project.0, ["ls-files"]).unwrap().lines().collect::<Vec<_>>(), vec!["main.tex"]);
+        assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"pdf1");
+
+        // Newly added .pitex-live staged alone + unstaged main.tex edit still commits main.tex.
+        run_git(&project.0, ["add", "-f", ".pitex-live/main/main.pdf"]).unwrap();
+        std::fs::write(project.0.join("main.tex"), "v2\n").unwrap();
+        assert_eq!(run_commit(&mut model, "edit v2"), None);
+        assert_eq!(run_git(&project.0, ["ls-files"]).unwrap().lines().collect::<Vec<_>>(), vec!["main.tex"]);
+        assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v2\n");
+
+        // Failed commit -am rolls back the .pitex-live index deletion so retry commits main.tex too.
+        run_git(&project.0, ["add", "-f", ".pitex-live/main/main.pdf"]).unwrap();
+        run_git(&project.0, ["commit", "-m", "track live"]).unwrap();
+        std::fs::write(project.0.join(".pitex-live/main/main.pdf"), b"pdf2").unwrap();
+        std::fs::write(project.0.join("main.tex"), "v3\n").unwrap();
+        #[cfg(unix)]
+        {
+            let missing_hooks = project.0.join("hooks-fail");
+            std::fs::create_dir(&missing_hooks).unwrap();
+            crate::write_test_executable(&missing_hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n", 0o755);
+            run_git(&project.0, ["config", "core.hooksPath", &missing_hooks.to_string_lossy()]).unwrap();
+            assert!(run_commit(&mut model, "edit v3").is_some(), "hook must reject first commit");
+            let after_fail = collect_git(&project.0, &GitRunner::Local, &ctx, &cache).unwrap().unwrap().status;
+            assert!(after_fail.staged.is_empty(), "failed commit -am must not leave D .pitex-live staged");
+            run_git(&project.0, ["config", "--unset", "core.hooksPath"]).unwrap();
+            assert_eq!(run_commit(&mut model, "edit v3"), None);
+            assert_eq!(run_git(&project.0, ["ls-files"]).unwrap().lines().collect::<Vec<_>>(), vec!["main.tex"]);
+            assert_eq!(run_git(&project.0, ["show", "HEAD:main.tex"]).unwrap(), "v3\n");
+            assert_eq!(std::fs::read(project.0.join(".pitex-live/main/main.pdf")).unwrap(), b"pdf2");
+        }
     }
 }

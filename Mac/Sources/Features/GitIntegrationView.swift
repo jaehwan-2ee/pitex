@@ -259,13 +259,18 @@ extension WorkspaceModel {
     }
 
     /// Sequential git steps inside the repository; first failure wins.
-    func gitOperation(_ steps: [[String]], onSuccess: (@MainActor () -> Void)? = nil) {
+    func gitOperation(_ steps: [[String]], rollback: [String]? = nil, onSuccess: (@MainActor () -> Void)? = nil) {
         let remoteSync = remote?.sync
         runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree), onSuccess: onSuccess) { root in
-            for args in steps {
+            for (index, args) in steps.enumerated() {
                 guard !Task.isCancelled else { return "Git request cancelled" }
                 let result = await GitRunner.run(args, in: root, remote: remoteSync)
-                if result.code != 0 { return result.errorText }
+                if result.code != 0 {
+                    if index > 0, let rollback {
+                        _ = await GitRunner.run(rollback, in: root, remote: remoteSync)
+                    }
+                    return result.errorText
+                }
             }
             return nil
         }
@@ -340,9 +345,10 @@ extension WorkspaceModel {
     func commitGit() {
         guard let status = gitStatus,
               let steps = GitSupport.commitSteps(status: status, message: gitCommitMessage) else { return }
+        let rollback = GitSupport.commitFailureRollbackArgs(status: status)
         // Cleared only once the commit went through, as on GTK: a busy or failed commit keeps the text.
         let committed = gitCommitMessage
-        gitOperation(steps) { [weak self] in
+        gitOperation(steps, rollback: rollback) { [weak self] in
             if self?.gitCommitMessage == committed { self?.gitCommitMessage = "" }
         }
     }
@@ -573,7 +579,7 @@ extension WorkspaceModel {
                 }
             }
             let root = URL(fileURLWithPath: status.root)
-            let staged = !status.staged.isEmpty
+            let staged = status.hasCommittableStagedChanges
             // Remote diffs read the last explicitly saved device state.
             let diff = await GitRunner.run(GitSupport.diffArgs(staged: staged), in: root, remote: remoteSync)
             guard !Task.isCancelled, projectGeneration == generation, gitRuntime.suggestID == request else { return }

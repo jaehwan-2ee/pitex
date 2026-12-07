@@ -264,27 +264,70 @@ pub fn commit_args(message: &str, all: bool) -> Vec<String> {
         vec!["commit".into(), "-m".into(), message.into()]
     }
 }
+fn is_live_output_path(path: &str) -> bool {
+    path.starts_with(".pitex-live/") || path.contains("/.pitex-live/")
+}
+
 impl GitStatus {
-    /// Something the Commit button can commit: staged changes, or tracked
-    /// changes it commits with `commit -a` when nothing is staged. Not while
-    /// a file is unmerged: `commit -a` would commit its conflict markers.
+    /// Staged entries that survive `untrack_live_output_args`: newly added or
+    /// copied `.pitex-live` files disappear from the index instead of becoming
+    /// a staged deletion.
+    pub fn has_committable_staged_changes(&self) -> bool {
+        self.staged.iter().any(|c| {
+            !(is_live_output_path(&c.path)
+                && matches!(c.kind, GitChangeKind::Added | GitChangeKind::Copied))
+        })
+    }
+
+    /// Something the Commit button can commit: staged changes that survive
+    /// untracking `.pitex-live`, or tracked unstaged changes it commits with
+    /// `commit -a` when nothing else is staged. Not while a file is unmerged:
+    /// `commit -a` would commit its conflict markers.
     pub fn has_committable_changes(&self) -> bool {
-        !self.staged.is_empty()
+        self.has_committable_staged_changes()
             || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
                 && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
 }
 
-/// The Commit button: staged changes only; when nothing is staged, the
-/// tracked changes (`commit -a`). Untracked files need an explicit stage,
-/// so build output or stray files never slip into a commit. `None` when
-/// there is nothing to commit or no message.
+pub fn untrack_live_output_args() -> [&'static str; 7] {
+    [
+        "rm",
+        "-r",
+        "-f",
+        "--cached",
+        "--ignore-unmatch",
+        "--",
+        ":(glob)**/.pitex-live/**",
+    ]
+}
+
+/// If `commit -am` fails after `untrack_live_output_args` staged a deletion,
+/// restore `.pitex-live` index entries from `HEAD` without touching the worktree
+/// so retrying Commit still runs `commit -am` instead of dropping unstaged edits.
+pub fn commit_failure_rollback_args(status: &GitStatus) -> Option<Vec<String>> {
+    (!status.has_committable_staged_changes()).then(|| {
+        ["reset", "-q", "HEAD", "--", ":(glob)**/.pitex-live/**"]
+            .map(String::from)
+            .to_vec()
+    })
+}
+
+/// The Commit button: untrack any `.pitex-live` files committed by an
+/// older Pitex without deleting them on disk, then commit staged changes
+/// only (or tracked changes via `commit -a` when nothing else is staged).
+/// Untracked files need an explicit stage, so build output or stray files
+/// never slip into a commit. `None` when there is nothing to commit or no
+/// message.
 pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
     let message = message.trim();
     if message.is_empty() || !status.has_committable_changes() {
         return None;
     }
-    Some(vec![commit_args(message, status.staged.is_empty())])
+    Some(vec![
+        untrack_live_output_args().map(String::from).to_vec(),
+        commit_args(message, !status.has_committable_staged_changes()),
+    ])
 }
 pub fn fetch_args() -> [&'static str; 3] {
     ["fetch", "--all", "--prune"]
@@ -1094,25 +1137,42 @@ mod tests {
         };
         let edited = change("main.tex", GitChangeKind::Modified, false);
         let output = change(".pitex-live/", GitChangeKind::Untracked, false);
+        let untrack = untrack_live_output_args().map(String::from).to_vec();
         assert_eq!(
             commit_steps(&status(vec![], vec![edited, output.clone()]), " Fix "),
-            Some(vec![vec!["commit".to_string(), "-am".into(), "Fix".into()]])
+            Some(vec![untrack.clone(), vec!["commit".to_string(), "-am".into(), "Fix".into()]])
         );
         assert_eq!(commit_steps(&status(vec![], vec![output.clone()]), "Fix"), None);
         let staged = change("main.tex", GitChangeKind::Modified, true);
         assert_eq!(
             commit_steps(&status(vec![staged.clone()], vec![output]), "Fix"),
-            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+            Some(vec![untrack.clone(), vec!["commit".to_string(), "-m".into(), "Fix".into()]])
         );
         assert_eq!(commit_steps(&status(vec![staged.clone()], vec![]), "  "), None);
         // `commit -a` would commit an unmerged file with its conflict markers and call it resolved.
         let unmerged = change("intro.tex", GitChangeKind::Conflicted, false);
         let edited = change("main.tex", GitChangeKind::Modified, false);
-        assert_eq!(commit_steps(&status(vec![], vec![edited, unmerged.clone()]), "Fix"), None);
+        assert_eq!(commit_steps(&status(vec![], vec![edited.clone(), unmerged.clone()]), "Fix"), None);
         assert_eq!(
-            commit_steps(&status(vec![staged], vec![unmerged]), "Fix"),
-            Some(vec![vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+            commit_steps(&status(vec![staged], vec![unmerged.clone()]), "Fix"),
+            Some(vec![untrack.clone(), vec!["commit".to_string(), "-m".into(), "Fix".into()]])
         );
+        // Newly added/copied .pitex-live paths vanish on rm --cached, so they do not count as staged.
+        let added_live = change(".pitex-live/main/main.pdf", GitChangeKind::Added, true);
+        let nested_copied_live = change("sub/.pitex-live/main/main.pdf", GitChangeKind::Copied, true);
+        assert_eq!(commit_steps(&status(vec![added_live.clone()], vec![]), "Fix"), None);
+        assert_eq!(
+            commit_steps(&status(vec![added_live.clone(), nested_copied_live], vec![edited.clone()]), "Fix"),
+            Some(vec![untrack.clone(), vec!["commit".to_string(), "-am".into(), "Fix".into()]])
+        );
+        assert_eq!(commit_steps(&status(vec![added_live.clone()], vec![edited.clone(), unmerged]), "Fix"), None);
+        assert!(commit_failure_rollback_args(&status(vec![added_live], vec![edited])).is_some());
+        let modified_live = change(".pitex-live/main/main.pdf", GitChangeKind::Modified, true);
+        assert_eq!(
+            commit_steps(&status(vec![modified_live.clone()], vec![]), "Fix"),
+            Some(vec![untrack, vec!["commit".to_string(), "-m".into(), "Fix".into()]])
+        );
+        assert!(commit_failure_rollback_args(&status(vec![modified_live], vec![])).is_none());
     }
 
     #[test]
@@ -1205,7 +1265,8 @@ mod tests {
             assert!(changes_worktree(&args.into_iter().map(String::from).collect::<Vec<_>>()));
         }
         for args in [vec!["restore", "--staged", "main.tex"], vec!["reset"], vec!["reset", "--soft"],
-            vec!["rm", "--cached", "main.tex"], vec!["add", "main.tex"], vec!["push"], vec!["fetch"], vec!["init"]] {
+            vec!["rm", "--cached", "main.tex"], untrack_live_output_args().to_vec(),
+            vec!["add", "main.tex"], vec!["push"], vec!["fetch"], vec!["init"]] {
             assert!(!changes_worktree(&args.into_iter().map(String::from).collect::<Vec<_>>()));
         }
     }
