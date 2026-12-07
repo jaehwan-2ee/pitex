@@ -501,6 +501,8 @@
 "settings.editor.confirm_overwrite" = "覆盖外部更改前确认";
 "settings.editor.autocomplete" = "自动补全";
 "settings.editor.folding" = "代码折叠";
+"settings.editor.vim_mode" = "Vim 模式";
+"settings.editor.vim_mode_d" = "在源码编辑器中使用 Normal、Insert 和 Visual 模式编辑";
 "settings.editor.spellcheck" = "拼写检查";
 "settings.editor.spellcheck_language" = "拼写检查语言";
 "settings.editor.spellcheck_automatic" = "自动";

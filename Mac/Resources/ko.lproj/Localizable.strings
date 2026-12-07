@@ -501,6 +501,8 @@
 "settings.editor.confirm_overwrite" = "외부 변경 사항을 덮어쓰기 전에 확인";
 "settings.editor.autocomplete" = "자동 완성";
 "settings.editor.folding" = "코드 접기";
+"settings.editor.vim_mode" = "Vim 모드";
+"settings.editor.vim_mode_d" = "소스 편집기에서 Normal, Insert, Visual 모달 편집 사용";
 "settings.editor.spellcheck" = "맞춤법 검사";
 "settings.editor.spellcheck_language" = "맞춤법 검사 언어";
 "settings.editor.spellcheck_automatic" = "자동";

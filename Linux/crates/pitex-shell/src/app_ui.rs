@@ -370,6 +370,10 @@ pub struct AppState {
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
     pub multi_cursor: Option<Rc<crate::multi_cursor::MultiCursorController>>,
+    /// GTK Vim mode controller (`GtkSourceVimIMContext` + key controller),
+    /// active only when `pitex.pref.editor.vimMode` is enabled.
+    vim_im: RefCell<Option<(sourceview5::VimIMContext, gtk4::EventControllerKey)>>,
+    vim_status: RefCell<String>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -624,6 +628,8 @@ impl AppState {
             project_search: ProjectSearchState::default(),
             fold: None,
             multi_cursor: None,
+            vim_im: RefCell::new(None),
+            vim_status: RefCell::new(String::new()),
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -1292,6 +1298,7 @@ impl AppState {
         if let Some(fold) = &self.fold {
             fold.set_enabled(self.store.code_folding());
         }
+        self.sync_vim_mode();
         let font = self.terminal_font_desc();
         UI.with(|ui| {
             if let Some(map) = ui.minimap.borrow().as_ref() {
@@ -1305,6 +1312,91 @@ impl AppState {
         // document text share family and size.
         self.completion.refresh_font(&self.editor_font_desc());
         self.sync_equation_preview();
+    }
+
+    fn detach_vim_mode(&self) {
+        if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
+            im.set_client_widget(None::<&gtk4::Widget>);
+            ctrl.set_im_context(None::<&gtk4::IMContext>);
+            if let Some(editor) = &self.editor {
+                editor.view().remove_controller(&ctrl);
+                editor.view().set_overwrite(false);
+            }
+        }
+        self.vim_status.borrow_mut().clear();
+    }
+
+    /// Attaches or detaches `sourceview5::VimIMContext` on the active editor
+    /// view to match `settings.vim_mode()`. When disabled, no IM controller
+    /// sits on the view so system IME / IBus runs untouched.
+    pub fn sync_vim_mode(&self) {
+        let Some(editor) = &self.editor else {
+            self.detach_vim_mode();
+            return;
+        };
+        let want = self.store.vim_mode();
+        let has = self.vim_im.borrow().is_some();
+        if want == has {
+            return;
+        }
+        let view = editor.view();
+        if !want {
+            self.detach_vim_mode();
+            return;
+        }
+        let im = sourceview5::VimIMContext::new();
+        im.set_client_widget(Some(view));
+        let update_status = |ctx: &sourceview5::VimIMContext| {
+            // Use GObject properties (Option<String>) instead of the C getters:
+            // sourceview5 0.8's getters assume non-null and abort on NULL.
+            let bar = ctx.get_property_command_bar_text().unwrap_or_default();
+            let cmd: String = ctx.property::<Option<String>>("command-text").unwrap_or_default();
+            let label = if !bar.is_empty() {
+                bar.to_string()
+            } else if !cmd.is_empty() {
+                format!("NORMAL  {}", cmd)
+            } else {
+                "NORMAL".to_owned()
+            };
+            with_app_state_mut(move |st| {
+                if st.vim_im.borrow().is_some() {
+                    *st.vim_status.borrow_mut() = label;
+                    st.refresh_footer();
+                }
+            });
+        };
+        im.connect_command_bar_text_notify(update_status);
+        im.connect_command_text_notify(update_status);
+        im.connect_write(|_, _, _| {
+            with_app_state_mut(|st| st.save_action());
+        });
+        im.connect_execute_command(|_, command| {
+            let cmd = command.trim().trim_start_matches(':');
+            match cmd {
+                "w" | "write" => {
+                    with_app_state_mut(|st| st.save_action());
+                    true
+                }
+                "q" | "q!" | "quit" => {
+                    with_app_state_mut(|st| st.close_tab_action());
+                    true
+                }
+                "wq" | "x" => {
+                    with_app_state_mut(|st| {
+                        st.save_action();
+                        st.close_tab_action();
+                    });
+                    true
+                }
+                _ => false,
+            }
+        });
+        let ctrl = gtk4::EventControllerKey::new();
+        ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        ctrl.set_im_context(Some(&im));
+        view.add_controller(ctrl.clone());
+        *self.vim_status.borrow_mut() = "NORMAL".to_owned();
+        *self.vim_im.borrow_mut() = Some((im, ctrl));
     }
 
     /// Unsaved text of an open document — the equation preview reads
@@ -1628,6 +1720,7 @@ impl AppState {
             }
             search
         }));
+        self.detach_vim_mode();
         self.editor = Some(adapter.clone());
         self.fold = Some(fold);
         self.multi_cursor = Some(crate::multi_cursor::MultiCursorController::new(
@@ -3729,6 +3822,7 @@ impl AppState {
         self.active_session = None;
         self.search = None;
         UI.with(|ui| { if let Some(label) = ui.search_count.borrow().as_ref() { label.set_text("0 / 0"); } });
+        self.detach_vim_mode();
         self.fold = None;
         self.multi_cursor = None;
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
@@ -5618,6 +5712,10 @@ impl AppState {
             }
             if let Some(words) = ui.footer_words.borrow().as_ref() {
                 let mut parts = Vec::new();
+                let vim = self.vim_status.borrow().clone();
+                if !vim.is_empty() {
+                    parts.push(vim);
+                }
                 if let (Some(editor), Some(_)) = (&self.editor, &self.model.document_snapshot) {
                     let buffer = editor.buffer();
                     let caret = buffer.iter_at_mark(&buffer.get_insert());
@@ -15819,6 +15917,68 @@ mod env_match_tests {
         state.borrow().update_env_match();
         assert!(!buffer.iter_at_offset(0).has_tag(&tag), "tag cleared when caret leaves");
         assert!(!buffer.iter_at_offset(end_start).has_tag(&tag), "end tag cleared");
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod vim_mode_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn vim_im_context_attaches_executes_write_and_detaches_cleanly() {
+        let root = std::env::temp_dir().join(format!("pitex-vim-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("main.tex");
+        std::fs::write(&main, "hello world\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.VimModeTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "vim-mode-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Off by default
+        assert!(state.borrow().vim_im.borrow().is_none());
+        // Enable Vim mode
+        {
+            let mut st = state.borrow_mut();
+            st.store.set_vim_mode(true);
+            st.apply_editor_preferences();
+        }
+        assert!(state.borrow().vim_im.borrow().is_some());
+        assert_eq!(state.borrow().vim_status.borrow().as_str(), "NORMAL");
+        // Execute :w via VimIMContext
+        {
+            let im = state.borrow().vim_im.borrow().as_ref().unwrap().0.clone();
+            im.execute_command(":w");
+        }
+        // Disable Vim mode
+        {
+            let mut st = state.borrow_mut();
+            st.store.set_vim_mode(false);
+            st.apply_editor_preferences();
+        }
+        assert!(state.borrow().vim_im.borrow().is_none());
+        assert!(state.borrow().vim_status.borrow().is_empty());
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {

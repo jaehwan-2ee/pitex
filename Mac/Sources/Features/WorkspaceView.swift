@@ -474,6 +474,22 @@ struct WorkspaceView: View {
                 },
                 onImagePaste: { [weak workspace] png, selection in
                     workspace?.pasteImageForEditor(png, replacing: selection) ?? false
+                },
+                vimMode: settingsStore.vimMode,
+                onVimStatusChange: { workspace.vimStatus = $0 },
+                onVimSave: { Task { await workspace.save() } },
+                onVimClose: {
+                    if let url = workspace.activeDocumentURL {
+                        Task { await workspace.closeDocument(url) }
+                    }
+                },
+                onVimSaveAndClose: {
+                    if let url = workspace.activeDocumentURL {
+                        Task {
+                            await workspace.save()
+                            await workspace.closeDocument(url)
+                        }
+                    }
                 }
             )
                 .id(ObjectIdentifier(environment.editor))
@@ -531,6 +547,11 @@ struct WorkspaceView: View {
             }
             if workspace.documentSaveState != nil {
                 CaretStatusText(model: workspace.caret)
+            }
+            if let vimStatus = workspace.vimStatus, !vimStatus.isEmpty, workspace.documentSaveState != nil {
+                Text(verbatim: vimStatus)
+                    .font(.caption.monospaced())
+                    .accessibilityIdentifier("pitex.editor.vimStatus")
             }
             Text(verbatim: workspace.documentSaveState == nil
                  ? "— \(String(localized: "editor.words_unit"))"

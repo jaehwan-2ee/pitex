@@ -297,6 +297,8 @@ final class WorkspaceModel: ObservableObject {
     }
     /// Non-fatal status or unavailability notice from Workspace file actions.
     @Published var workspaceOperationNotice: String?
+    /// Current Vim mode / command-line status when Vim mode is enabled.
+    @Published var vimStatus: String?
     /// Progress or result of a reference import, shown in the BibTeX pane.
     @Published var bibliographyNote: String?
     @Published var showingAddReference = false
