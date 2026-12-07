@@ -24,6 +24,8 @@ pub const COMMANDS: &[(&str, &str, &[&str])] = &[
     ("saveas", "command.save_as", &["<Control><Shift>s"]),
     ("saveall", "command.save_all", &["<Control><Alt>s"]),
     ("comment", "command.toggle_comment", &["<Control>slash"]),
+    ("addnextoccurrence", "command.add_next_occurrence", &["<Control>d"]),
+    ("selectalloccurrences", "command.select_all_occurrences", &["<Control><Shift>l"]),
     ("sendsel", "command.send_selection_ai", &["<Control><Shift>a"]),
     ("build", "command.build", &["<Control>b"]),
     ("cancelbuild", "command.cancel_build", &["<Control>period"]),

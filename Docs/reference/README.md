@@ -18,6 +18,9 @@ App shortcuts can be changed or unbound in **Settings → Keyboard Shortcuts** (
 | Send assistant message | `⌘⏎` | — |
 | Toggle line comment | `⌘/` | `Ctrl+/` |
 | Bold / italic / emphasis / inline math (Format menu) | `⌘⇧B` / `⌘⇧I` / `⌘⇧E` / `⌘⇧M` | `Ctrl+Shift+B` / `Ctrl+Shift+I` / `Ctrl+Shift+E` / `Ctrl+Shift+M` |
+| Add next occurrence | `⌘D` | `Ctrl+D` |
+| Select all occurrences | `⌘⇧L` | `Ctrl+Shift+L` |
+| Add / remove cursor at click | `⌥+Click` | `Alt+Click` |
 | Indent / outdent selected lines | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` |
 | Type tab characters instead of spaces | **Settings → Editor → Insert spaces for Tab** off | same |
 | Fold all / unfold all | `⌘⌥⇧←` / `⌘⌥⇧→` | `Ctrl+Alt+Shift+Left` / `Ctrl+Alt+Shift+Right` |

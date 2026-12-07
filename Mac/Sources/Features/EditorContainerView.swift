@@ -1,6 +1,7 @@
 import AppKit
 import AppPorts
 import BuildCore
+import EditorFeature
 import EditorMacAdapter
 import LanguageCore
 import SwiftUI
@@ -136,14 +137,18 @@ struct EditorContainerView: NSViewRepresentable {
         let ghost = GhostCompletionOverlayView(textView: textView, scrollView: scrollView)
         scrollView.addSubview(ghost)
         context.coordinator.ghost = ghost
+        let multiCursor = MultiCursorController(textView: textView, scrollView: scrollView)
+        scrollView.addSubview(multiCursor.overlay)
+        context.coordinator.multiCursor = multiCursor
         // Showing/hiding the find bar (and its Replace-height growth)
         // retiles without moving the clip view's frame — re-anchor every
         // overlay so none of them covers the bar.
-        scrollView.onTile = { [weak gutter, weak minimap, weak chips, weak ghost] in
+        scrollView.onTile = { [weak gutter, weak minimap, weak chips, weak ghost, weak mcOverlay = multiCursor.overlay] in
             gutter?.reposition()
             minimap?.reposition()
             chips?.reposition()
             ghost?.reposition()
+            mcOverlay?.reposition()
         }
         completion?.overlay = ghost
         context.coordinator.completion = completion
@@ -182,6 +187,38 @@ struct EditorContainerView: NSViewRepresentable {
             }
             return consumed ? nil : event
         }
+        context.coordinator.multiCursorMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown
+        ) { [weak coordinator = context.coordinator] event in
+            let consumed = MainActor.assumeIsolated {
+                coordinator?.handleMultiCursorKey(event) ?? false
+            }
+            return consumed ? nil : event
+        }
+        context.coordinator.multiCursorCommandObservers = [
+            NotificationCenter.default.addObserver(
+                forName: .pitexAddNextOccurrence,
+                object: nil,
+                queue: .main
+            ) { [weak coordinator = context.coordinator] _ in
+                MainActor.assumeIsolated {
+                    guard let textView = coordinator?.textView,
+                          textView.window?.firstResponder === textView else { return }
+                    coordinator?.multiCursor?.addNextOccurrence()
+                }
+            },
+            NotificationCenter.default.addObserver(
+                forName: .pitexSelectAllOccurrences,
+                object: nil,
+                queue: .main
+            ) { [weak coordinator = context.coordinator] _ in
+                MainActor.assumeIsolated {
+                    guard let textView = coordinator?.textView,
+                          textView.window?.firstResponder === textView else { return }
+                    coordinator?.multiCursor?.selectAllOccurrences()
+                }
+            },
+        ]
 
         // Editor→preview scroll sync rides the same bounds notification the
         // gutter and minimap already observe — no second scroll hook.
@@ -221,6 +258,14 @@ struct EditorContainerView: NSViewRepresentable {
         if let monitor = coordinator.buildMonitor {
             NSEvent.removeMonitor(monitor)
         }
+        if let monitor = coordinator.multiCursorMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        for observer in coordinator.multiCursorCommandObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        coordinator.multiCursorCommandObservers = []
+        coordinator.multiCursor?.detach()
         if let observer = coordinator.scrollObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -250,6 +295,8 @@ struct EditorContainerView: NSViewRepresentable {
             adapter?.scrollToLine(line)
         }
         adapter.setInsertsSpaces(insertsSpaces)
+        context.coordinator.multiCursor?.insertsSpaces = insertsSpaces
+        context.coordinator.multiCursor?.tabWidth = tabWidth
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
         adapter.setSpellChecking(spellCheckEnabled)
         adapter.setCompletesDelimiters(completesDelimiters)
@@ -317,9 +364,12 @@ struct EditorContainerView: NSViewRepresentable {
         weak var adapter: EditorMacAdapter?
         var foldEngine: FoldEngine?
         var bracketMatcher: BracketMatcher?
+        var multiCursor: MultiCursorController?
         var syncMonitor: Any?
         var ghostMonitor: Any?
         var buildMonitor: Any?
+        var multiCursorMonitor: Any?
+        var multiCursorCommandObservers: [NSObjectProtocol] = []
         var scrollSync: MarkdownScrollSync?
         var scrollObserver: NSObjectProtocol?
         var completion: GhostCompletionCoordinator?
@@ -438,13 +488,41 @@ struct EditorContainerView: NSViewRepresentable {
             scrollSync.editorScrolled(to: line - 1)
         }
 
-        /// Cmd+click inside this editor fires forward SyncTeX and reports the
-        /// event as consumed so the caret and selection are left alone; every
-        /// other click passes through to the text view untouched, keeping
-        /// double/triple-click word and line selection intact.
-        func handleSyncClick(_ event: NSEvent) -> Bool {
-            guard event.modifierFlags.contains(.command),
+        func handleMultiCursorKey(_ event: NSEvent) -> Bool {
+            guard let multiCursor, multiCursor.isMulti,
                   let textView, !textView.hasMarkedText(),
+                  event.window === textView.window,
+                  textView.window?.firstResponder === textView,
+                  completion?.suggestion == nil else { return false }
+            return multiCursor.handleKey(event)
+        }
+
+        /// Cmd+click inside this editor fires forward SyncTeX and reports the
+        /// event as consumed so the caret and selection are left alone; Option+click
+        /// toggles a secondary caret; every other click clears multi-cursor and
+        /// passes through to the text view untouched.
+        func handleSyncClick(_ event: NSEvent) -> Bool {
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if flags == .option,
+               let textView, !textView.hasMarkedText(),
+               event.window === textView.window {
+                let point = textView.convert(event.locationInWindow, from: nil)
+                if textView.bounds.contains(point) {
+                    let index = textView.characterIndexForInsertion(at: point)
+                    multiCursor?.toggleCaret(at: index)
+                    return true
+                }
+            }
+            if !flags.contains(.command) {
+                if let textView, event.window === textView.window {
+                    let point = textView.convert(event.locationInWindow, from: nil)
+                    if textView.bounds.contains(point) {
+                        multiCursor?.clear()
+                    }
+                }
+                return false
+            }
+            guard let textView, !textView.hasMarkedText(),
                   event.window === textView.window,
                   let onSyncRequest
             else { return false }
@@ -1593,5 +1671,274 @@ extension LineNumberGutterView: NSViewToolTipOwner {
     ) -> String {
         guard let dot = dotRects.first(where: { $0.rect.contains(point) }) else { return "" }
         return issueLines[dot.line]?.messages.joined(separator: "\n") ?? ""
+    }
+}
+
+extension Notification.Name {
+    static let pitexAddNextOccurrence = Notification.Name("pitex.multiCursor.addNextOccurrence")
+    static let pitexSelectAllOccurrences = Notification.Name("pitex.multiCursor.selectAllOccurrences")
+}
+
+/// AppKit multi-cursor controller backed by `EditorFeature.CaretSet`.
+/// The primary range mirrors `textView.selectedRange()`; secondary non-empty
+/// selections paint via temporary background attributes (zero storage edits)
+/// and secondary 0-length carets draw in `MultiCursorOverlayView`.
+@MainActor
+final class MultiCursorController {
+    private weak var textView: NSTextView?
+    let overlay: MultiCursorOverlayView
+    private(set) var carets: CaretSet?
+    private var paintedRanges: [NSRange] = []
+    private var applyingEdit = false
+    nonisolated(unsafe) private var storageObserver: NSObjectProtocol?
+
+    var isMulti: Bool { carets?.isMulti ?? false }
+    var insertsSpaces = true
+    var tabWidth = 4
+
+    init(textView: NSTextView, scrollView: NSScrollView) {
+        self.textView = textView
+        self.overlay = MultiCursorOverlayView(textView: textView, scrollView: scrollView)
+        self.overlay.controller = self
+        if let storage = textView.textStorage {
+            storageObserver = NotificationCenter.default.addObserver(
+                forName: NSTextStorage.didProcessEditingNotification,
+                object: storage,
+                queue: .main
+            ) { [weak self] note in
+                let edited = (note.object as? NSTextStorage)?.editedMask.contains(.editedCharacters) ?? false
+                guard edited else { return }
+                MainActor.assumeIsolated {
+                    guard let self, !self.applyingEdit else { return }
+                    self.clear()
+                }
+            }
+        }
+    }
+
+    func detach() {
+        if let storageObserver { NotificationCenter.default.removeObserver(storageObserver) }
+        storageObserver = nil
+        clear()
+        overlay.detach()
+        textView = nil
+    }
+
+    func clear() {
+        clearHighlights()
+        if carets != nil {
+            carets = nil
+            overlay.needsDisplay = true
+        }
+    }
+
+    func addNextOccurrence() {
+        guard let textView else { return }
+        let current = currentOrTextViewCarets(in: textView)
+        apply(current.addingNextOccurrence(in: textView.string as NSString))
+    }
+
+    func selectAllOccurrences() {
+        guard let textView else { return }
+        let current = currentOrTextViewCarets(in: textView)
+        apply(current.selectingAllOccurrences(in: textView.string as NSString))
+    }
+
+    func toggleCaret(at offset: Int) {
+        guard let textView else { return }
+        let bounded = min(max(offset, 0), (textView.string as NSString).length)
+        let current = currentOrTextViewCarets(in: textView)
+        apply(current.togglingCaret(at: bounded))
+    }
+
+    func handleKey(_ event: NSEvent) -> Bool {
+        guard let textView, let current = carets, current.isMulti else { return false }
+        let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if !flags.isDisjoint(with: [.command, .control, .option]) {
+            return false
+        }
+        switch event.keyCode {
+        case 53: // Escape
+            clear()
+            return true
+        case 51: // Backspace
+            let (edits, next) = current.deletingBackward(in: textView.string as NSString)
+            applyEdits(edits, next: next, in: textView)
+            return true
+        case 117: // Forward Delete
+            let (edits, next) = current.deletingForward(in: textView.string as NSString)
+            applyEdits(edits, next: next, in: textView)
+            return true
+        case 123 where flags.isEmpty: // Left
+            apply(current.moving(.left, in: textView.string as NSString))
+            return true
+        case 124 where flags.isEmpty: // Right
+            apply(current.moving(.right, in: textView.string as NSString))
+            return true
+        case 36, 76: // Return / Enter
+            let (edits, next) = current.inserting("\n")
+            applyEdits(edits, next: next, in: textView)
+            return true
+        case 48: // Tab
+            let indent = insertsSpaces ? String(repeating: " ", count: max(tabWidth, 1)) : "\t"
+            let (edits, next) = current.inserting(indent)
+            applyEdits(edits, next: next, in: textView)
+            return true
+        case 125, 126, 115, 119, 116, 121: // Up/Down/Home/End/PgUp/PgDn
+            clear()
+            return false
+        default:
+            guard let chars = event.characters, !chars.isEmpty,
+                  let scalar = chars.unicodeScalars.first,
+                  scalar.value >= 0x20 && scalar.value != 0x7F && !(0xF700...0xF8FF).contains(scalar.value) else {
+                return false
+            }
+            let (edits, next) = current.inserting(chars)
+            applyEdits(edits, next: next, in: textView)
+            return true
+        }
+    }
+
+    private func currentOrTextViewCarets(in textView: NSTextView) -> CaretSet {
+        if let carets { return carets }
+        return CaretSet(textView.selectedRange())
+    }
+
+    private func applyEdits(_ edits: [CaretSet.Edit], next: CaretSet, in textView: NSTextView) {
+        guard textView.isEditable else { return }
+        guard !edits.isEmpty else {
+            apply(next)
+            return
+        }
+        clearHighlights()
+        applyingEdit = true
+        let undo = textView.undoManager
+        undo?.beginUndoGrouping()
+        var appliedAll = true
+        for edit in edits {
+            if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
+                textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
+                textView.didChangeText()
+            } else {
+                appliedAll = false
+                break
+            }
+        }
+        undo?.endUndoGrouping()
+        applyingEdit = false
+        if appliedAll {
+            apply(next)
+        } else {
+            clear()
+        }
+    }
+
+    private func apply(_ next: CaretSet) {
+        guard let textView else { return }
+        textView.setSelectedRange(next.primary)
+        textView.scrollRangeToVisible(next.primary)
+        clearHighlights()
+        if next.isMulti {
+            carets = next
+            if let layoutManager = textView.layoutManager {
+                let color = NSColor.selectedTextBackgroundColor
+                var painted: [NSRange] = []
+                for (idx, range) in next.ranges.enumerated() where idx != next.primaryIndex && range.length > 0 {
+                    layoutManager.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+                    painted.append(range)
+                }
+                paintedRanges = painted
+            }
+        } else {
+            carets = nil
+        }
+        overlay.needsDisplay = true
+    }
+
+    private func clearHighlights() {
+        guard let textView, let layoutManager = textView.layoutManager, !paintedRanges.isEmpty else { return }
+        let len = (textView.string as NSString).length
+        for range in paintedRanges where NSMaxRange(range) <= len {
+            layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
+        }
+        paintedRanges = []
+    }
+}
+
+/// Pass-through overlay drawing 1.5pt vertical bars for secondary 0-length carets.
+final class MultiCursorOverlayView: NSView {
+    weak var controller: MultiCursorController?
+    private weak var textView: NSTextView?
+    private weak var scrollView: NSScrollView?
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(textView: NSTextView, scrollView: NSScrollView) {
+        self.textView = textView
+        self.scrollView = scrollView
+        super.init(frame: scrollView.contentView.frame)
+        autoresizingMask = [.width, .height]
+        let center = NotificationCenter.default
+        observers = [
+            center.addObserver(forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.needsDisplay = true }
+            },
+            center.addObserver(forName: NSView.frameDidChangeNotification, object: scrollView.contentView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reposition() }
+            },
+        ]
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func detach() {
+        for obs in observers { NotificationCenter.default.removeObserver(obs) }
+        observers = []
+    }
+
+    func reposition() {
+        guard let scrollView else { return }
+        frame = scrollView.contentView.frame
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let controller, let carets = controller.carets, carets.isMulti,
+              let textView, let layoutManager = textView.layoutManager,
+              let textContainer = textView.textContainer else { return }
+        let color = textView.insertionPointColor ?? .labelColor
+        color.setFill()
+        let origin = textView.textContainerOrigin
+        let len = (textView.string as NSString).length
+        guard layoutManager.numberOfGlyphs > 0 else { return }
+        for (idx, range) in carets.ranges.enumerated() where idx != carets.primaryIndex && range.length == 0 {
+            let loc = min(range.location, len)
+            var rect: NSRect
+            if loc < len {
+                let glyph = layoutManager.glyphIndexForCharacter(at: loc)
+                rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
+                rect.size.width = 1.5
+            } else {
+                rect = layoutManager.extraLineFragmentRect
+                if rect.isEmpty {
+                    let glyph = max(0, layoutManager.numberOfGlyphs - 1)
+                    rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer)
+                    rect.origin.x = rect.maxX
+                }
+                rect.size.width = 1.5
+            }
+            let inTextView = NSRect(
+                x: rect.origin.x + origin.x,
+                y: rect.origin.y + origin.y,
+                width: 1.5,
+                height: max(rect.height, 14)
+            )
+            let inSelf = convert(inTextView, from: textView)
+            if inSelf.intersects(bounds) {
+                inSelf.fill()
+            }
+        }
     }
 }

@@ -134,6 +134,8 @@ public struct Keymap: Equatable, Sendable {
         KeyCommand("saveas", "command.save_as", "cmd+shift+s"),
         KeyCommand("saveall", "command.save_all", "cmd+opt+s"),
         KeyCommand("comment", "command.toggle_comment", "cmd+/"),
+        KeyCommand("addnextoccurrence", "command.add_next_occurrence", "cmd+d"),
+        KeyCommand("selectalloccurrences", "command.select_all_occurrences", "cmd+shift+l"),
         KeyCommand("sendsel", "command.send_selection_ai", "cmd+shift+a"),
         KeyCommand("build", "command.build", "cmd+b"),
         KeyCommand("cancelbuild", "command.cancel_build", "cmd+."),

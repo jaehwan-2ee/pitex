@@ -293,7 +293,7 @@ with tempfile.TemporaryDirectory(prefix="pitex-synctex-", dir="/tmp") as directo
     # covers the four members the editor Coordinator touches.
     preview = (features / "Preview.swift").read_text()
     editor = (features / "EditorContainerView.swift").read_text()
-    editor = editor[:editor.index("/// Copilot-style inline LaTeX completion")]
+    editor = editor[:editor.index("/// Copilot-style inline LaTeX completion")] + "\n" + editor[editor.index("extension Notification.Name"):]
     ghost_stub = '''
 /// Harness stand-in for the sliced-out agent coordinator — only the
 /// members EditorContainerView.Coordinator reads exist here.
