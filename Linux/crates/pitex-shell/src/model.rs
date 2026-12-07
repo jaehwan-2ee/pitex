@@ -536,6 +536,12 @@ pub enum WorkspaceMessage {
     LintFinished { root: PathBuf, generation: u64, result: Result<Vec<BuildIssueRecord>, WritingToolFailure> },
     /// Format Document finished for `url`, whose buffer held `source`.
     FormatFinished { url: PathBuf, source: String, result: Result<String, WritingToolFailure> },
+    /// Optional LanguageTool grammar check finished for the project at `root`.
+    GrammarFinished {
+        root: PathBuf,
+        generation: u64,
+        result: Result<Vec<BuildIssueRecord>, build_core::language_tool::LanguageToolFailure>,
+    },
     /// Output of the embedded editing-preview helper for session
     /// `session` (stale sessions are ignored on apply).
     EmbeddedPreview {
@@ -792,6 +798,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
             Self::LintFinished { result, .. } => write!(f, "LintFinished({result:?})"),
             Self::FormatFinished { result, .. } => write!(f, "FormatFinished({result:?})"),
+            Self::GrammarFinished { result, .. } => write!(f, "GrammarFinished({result:?})"),
             Self::EmbeddedPreview { session, event } => write!(f, "EmbeddedPreview({session}, {event:?})"),
         }
     }
@@ -1838,6 +1845,9 @@ pub struct WorkspaceModel {
     /// ChkTeX/lacheck results, listed last; the next lint run replaces them.
     pub lint_issues: Vec<BuildIssueRecord>,
     lint_generation: u64,
+    /// Optional LanguageTool grammar matches, listed last; replaced on each run.
+    pub grammar_issues: Vec<BuildIssueRecord>,
+    grammar_generation: u64,
     pub build_state: WorkspaceBuildState,
     pub synctex_state: WorkspaceSyncTeXState,
     pub showing_settings: bool,
@@ -2078,6 +2088,8 @@ impl WorkspaceModel {
             static_issues: Vec::new(),
             lint_issues: Vec::new(),
             lint_generation: 0,
+            grammar_issues: Vec::new(),
+            grammar_generation: 0,
             build_state: WorkspaceBuildState::Unavailable(
                 WorkspaceBuildError::NoActiveDocument.to_string(),
             ),
@@ -3194,6 +3206,8 @@ impl WorkspaceModel {
         self.static_issues.clear();
         self.lint_issues.clear();
         self.lint_generation = self.lint_generation.wrapping_add(1);
+        self.grammar_issues.clear();
+        self.grammar_generation = self.grammar_generation.wrapping_add(1);
         self.project_resolver = TeXProjectResolver::new();
         self.bibliography_items.clear();
         self.bibliography_disk.clear();
@@ -3797,9 +3811,9 @@ impl WorkspaceModel {
         self.language_index = Some(RetainedIndex { index, files: paths, root: index_source_id(&root), label_details });
     }
 
-    /// The Issues pane list: build issues, then static diagnostics, then lint.
+    /// The Issues pane list: build issues, static diagnostics, lint, and grammar.
     pub fn issues(&self) -> impl Iterator<Item = &BuildIssueRecord> {
-        self.build_issues.iter().chain(&self.static_issues).chain(&self.lint_issues)
+        self.build_issues.iter().chain(&self.static_issues).chain(&self.lint_issues).chain(&self.grammar_issues)
     }
 
     /// Build → Check with ChkTeX — `lintActiveDocument()`: lints `text`, the
@@ -3850,6 +3864,48 @@ impl WorkspaceModel {
             let result = build_core::writing_tools::format(&text, &url, &environment);
             let _ = tx.send(WorkspaceMessage::FormatFinished { url, source: text, result });
         });
+    }
+
+    /// Edit → Check Grammar — `checkGrammar()`: posts prose/markup annotations
+    /// to LanguageTool off the main thread; `finish_grammar` applies the result.
+    pub fn check_grammar_active_document(
+        &mut self,
+        text: String,
+        server_url: String,
+        spell_check_language: String,
+        tx: Sender<WorkspaceMessage>,
+    ) {
+        let (Some(url), Some(root)) = (self.active_document_url.clone(), self.project_url.clone()) else { return };
+        let Ok(relative) = Self::relative_path(&url, &root) else { return };
+        self.grammar_generation = self.grammar_generation.wrapping_add(1);
+        let generation = self.grammar_generation;
+        std::thread::spawn(move || {
+            let tokens = language_core::DeterministicTeXLexer::tokenize(&text, language_core::TeXDialect::Latex);
+            let ranges: Vec<std::ops::Range<usize>> = language_core::ProseText::ranges(&tokens, &text)
+                .into_iter()
+                .map(|r| (r.utf8_offset.max(0) as usize)..(r.end_utf8_offset().max(0) as usize))
+                .collect();
+            let lang = build_core::language_tool::language_code(&spell_check_language);
+            let result = build_core::language_tool::check(&server_url, &lang, &text, &ranges, relative.raw_value());
+            let _ = tx.send(WorkspaceMessage::GrammarFinished { root, generation, result });
+        });
+    }
+
+    /// Replaces the grammar issues and reveals the Issues pane. A result for a
+    /// stale run or a closed project is dropped (`Ok(false)`).
+    pub fn finish_grammar(
+        &mut self,
+        root: PathBuf,
+        generation: u64,
+        result: Result<Vec<BuildIssueRecord>, build_core::language_tool::LanguageToolFailure>,
+    ) -> Result<bool, build_core::language_tool::LanguageToolFailure> {
+        if self.project_url.as_ref() != Some(&root) || self.grammar_generation != generation {
+            return Ok(false);
+        }
+        self.grammar_issues = result?;
+        self.console_section = ConsoleSection::Issues;
+        self.bottom_panel_visible = true;
+        Ok(true)
     }
 
     /// The file an issue opens: its path under the project root.

@@ -1,5 +1,6 @@
 import AppKit
 import AppPorts
+import BuildCore
 import CoreServices
 import EditorMacAdapter
 import RemoteCore
@@ -122,6 +123,14 @@ final class SettingsStore: ObservableObject {
     }
     @Published var minimap: Bool {
         didSet { UserDefaults.standard.set(minimap, forKey: "pitex.pref.editor.minimap") }
+    }
+    /// Optional LanguageTool grammar check, off by default.
+    @Published var languageToolEnabled: Bool {
+        didSet { UserDefaults.standard.set(languageToolEnabled, forKey: LanguageTool.enabledKey) }
+    }
+    /// LanguageTool server base URL (defaults to http://localhost:8081).
+    @Published var languageToolURL: String {
+        didSet { UserDefaults.standard.set(languageToolURL, forKey: LanguageTool.serverURLKey) }
     }
     @Published var spellCheck: Bool {
         didSet { UserDefaults.standard.set(spellCheck, forKey: "pitex.pref.editor.spellCheck") }
@@ -331,6 +340,8 @@ final class SettingsStore: ObservableObject {
         codeFolding = true
         vimMode = false
         minimap = true
+        languageToolEnabled = false
+        languageToolURL = LanguageTool.defaultServerURL
         spellCheck = true
         spellCheckLanguage = ""
         snippets = SnippetLibrary.defaultText
@@ -395,6 +406,8 @@ final class SettingsStore: ObservableObject {
         codeFolding = defaults.object(forKey: "pitex.pref.editor.codeFolding") as? Bool ?? true
         vimMode = defaults.object(forKey: "pitex.pref.editor.vimMode") as? Bool ?? false
         minimap = defaults.object(forKey: "pitex.pref.editor.minimap") as? Bool ?? true
+        languageToolEnabled = defaults.bool(forKey: LanguageTool.enabledKey)
+        languageToolURL = defaults.string(forKey: LanguageTool.serverURLKey) ?? LanguageTool.defaultServerURL
         spellCheck = defaults.object(forKey: "pitex.pref.editor.spellCheck") as? Bool ?? true
         spellCheckLanguage = defaults.string(forKey: "pitex.pref.editor.spellCheckLanguage") ?? ""
         snippets = defaults.string(forKey: SnippetLibrary.preferenceKey) ?? SnippetLibrary.defaultText
@@ -840,6 +853,14 @@ struct SettingsView: View {
                 }
                 .disabled(!store.spellCheck)
                 Toggle("settings.editor.minimap", isOn: $store.minimap)
+                Toggle("settings.editor.languagetool", isOn: $store.languageToolEnabled)
+                    .accessibilityIdentifier("pitex.settings.languageTool.enabled")
+                TextField("settings.editor.languagetool_url", text: $store.languageToolURL)
+                    .disabled(!store.languageToolEnabled)
+                    .accessibilityIdentifier("pitex.settings.languageTool.url")
+                Text("settings.editor.languagetool_hint")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Section("settings.editor.snippets") {
                 TextEditor(text: $store.snippets)

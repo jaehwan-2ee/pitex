@@ -3140,6 +3140,31 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         });
     }
     editing.add(&minimap_row);
+    let (lt_row, lt_switch) = compat::switch_row(&tr(lang, "settings.editor.languagetool"));
+    let lt_on = state.borrow().store.language_tool_enabled();
+    lt_switch.set_active(lt_on);
+    let (lt_url_row, lt_url_entry) = compat::entry_row(&tr(lang, "settings.editor.languagetool_url"));
+    lt_url_entry.set_text(&state.borrow().store.language_tool_url());
+    lt_url_row.set_sensitive(lt_on);
+    lt_url_row.set_subtitle(&tr(lang, "settings.editor.languagetool_hint"));
+    {
+        let state = state.clone();
+        let lt_url_row = lt_url_row.clone();
+        lt_switch.connect_active_notify(move |r| {
+            let on = r.is_active();
+            lt_url_row.set_sensitive(on);
+            with_state_mut(&state, move |s| s.store.set_language_tool_enabled(on));
+        });
+    }
+    {
+        let state = state.clone();
+        lt_url_entry.connect_changed(move |e| {
+            let url = e.text().to_string();
+            with_state_mut(&state, move |s| s.store.set_language_tool_url(&url));
+        });
+    }
+    editing.add(&lt_row);
+    editing.add(&lt_url_row);
     editor.add(&editing);
 
     let snippets_group = adw::PreferencesGroup::new();

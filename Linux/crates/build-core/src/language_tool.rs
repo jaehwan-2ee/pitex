@@ -1,0 +1,252 @@
+//! Port of `LanguageTool.swift` — optional LanguageTool grammar checker
+//! (`/v2/check`). Off by default; defaults to a local server
+//! (`http://localhost:8081`).
+
+use crate::{BuildIssueRecord, BuildIssueSeverity};
+use serde::Deserialize;
+use std::io::Write;
+use std::ops::Range;
+use std::process::{Command, Stdio};
+
+pub const ENABLED_KEY: &str = "pitex.pref.editor.languageToolEnabled";
+pub const SERVER_URL_KEY: &str = "pitex.pref.editor.languageToolURL";
+pub const DEFAULT_SERVER_URL: &str = "http://localhost:8081";
+pub const TIMEOUT_SECONDS: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanguageToolFailure {
+    Disabled,
+    InvalidUrl(String),
+    HttpStatus(u16, String),
+    Transport(String),
+    BadResponse(String),
+}
+
+/// Maps the spell-check language preference ("" or e.g. `en_US`) to a
+/// LanguageTool `language` parameter (`auto` or `en-US`).
+pub fn language_code(spell_check_language: &str) -> String {
+    let trimmed = spell_check_language.trim();
+    if trimmed.is_empty() {
+        "auto".to_string()
+    } else {
+        trimmed.replace('_', "-")
+    }
+}
+
+/// Builds `<server_url>/v2/check`, rejecting non-http(s), malformed, or
+/// query/fragment-bearing URLs.
+pub fn endpoint_url(server_url: &str) -> Result<String, LanguageToolFailure> {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(LanguageToolFailure::InvalidUrl(server_url.to_string()));
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err(LanguageToolFailure::InvalidUrl(server_url.to_string()));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    if host.is_empty()
+        || rest.chars().any(char::is_whitespace)
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(LanguageToolFailure::InvalidUrl(server_url.to_string()));
+    }
+    Ok(format!("{trimmed}/v2/check"))
+}
+
+/// Builds LanguageTool's `data` JSON annotation partitioning `source` into
+/// `{"text": ...}` for each UTF-8 byte range in `prose_ranges` and
+/// `{"markup": ...}` for everything else. Concatenating every fragment
+/// reproduces `source` byte-for-byte, so match UTF-16 offsets map directly
+/// back to `source`.
+pub fn annotation_json(source: &str, prose_ranges: &[Range<usize>]) -> String {
+    let total = source.len();
+    let mut items: Vec<serde_json::Value> = Vec::new();
+    let mut cursor = 0usize;
+    for range in prose_ranges {
+        let start = range.start.clamp(cursor, total);
+        let end = range.end.clamp(start, total);
+        if start > cursor {
+            items.push(serde_json::json!({ "markup": &source[cursor..start] }));
+        }
+        if end > start {
+            items.push(serde_json::json!({ "text": &source[start..end] }));
+        }
+        cursor = end;
+    }
+    if cursor < total {
+        items.push(serde_json::json!({ "markup": &source[cursor..total] }));
+    }
+    serde_json::json!({ "annotation": items }).to_string()
+}
+
+/// Builds the `application/x-www-form-urlencoded` POST body.
+pub fn form_body(language: &str, annotation_json: &str) -> Vec<u8> {
+    format!(
+        "language={}&data={}",
+        percent_encode(language),
+        percent_encode(annotation_json)
+    )
+    .into_bytes()
+}
+
+/// Sends a POST request to `<server_url>/v2/check` via `curl` reading the
+/// form body from stdin (`--data-binary @-`) so document text never appears
+/// in argv.
+pub fn check(
+    server_url: &str,
+    language: &str,
+    source: &str,
+    prose_ranges: &[Range<usize>],
+    relative_path: &str,
+) -> Result<Vec<BuildIssueRecord>, LanguageToolFailure> {
+    let url = endpoint_url(server_url)?;
+    let body = form_body(language, &annotation_json(source, prose_ranges));
+    let mut command = Command::new("curl");
+    command
+        .args([
+            "-sS",
+            "--noproxy",
+            "localhost,127.0.0.1,[::1]",
+            "--max-time",
+            &TIMEOUT_SECONDS.to_string(),
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "--data-binary",
+            "@-",
+            "-w",
+            "\n%{http_code}",
+            &url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| LanguageToolFailure::Transport(format!("curl could not be started: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body);
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| LanguageToolFailure::Transport(e.to_string()))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(LanguageToolFailure::Transport(if err.is_empty() {
+            format!("curl exited with {}", output.status)
+        } else {
+            err
+        }));
+    }
+    let stdout = output.stdout;
+    let split = stdout
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .ok_or_else(|| LanguageToolFailure::BadResponse("missing HTTP status".into()))?;
+    let payload = &stdout[..split];
+    let status_str = std::str::from_utf8(&stdout[split + 1..]).unwrap_or("").trim();
+    let status: u16 = status_str
+        .parse()
+        .map_err(|_| LanguageToolFailure::BadResponse(format!("invalid HTTP status: {status_str}")))?;
+    if status != 200 {
+        let snippet = String::from_utf8_lossy(payload).trim().chars().take(160).collect();
+        return Err(LanguageToolFailure::HttpStatus(status, snippet));
+    }
+    parse_response(payload, source, relative_path)
+}
+
+#[derive(Deserialize)]
+struct LtResponse {
+    matches: Vec<LtMatch>,
+}
+
+#[derive(Deserialize)]
+struct LtMatch {
+    message: String,
+    offset: usize,
+    #[serde(default)]
+    replacements: Vec<LtReplacement>,
+}
+
+#[derive(Deserialize)]
+struct LtReplacement {
+    value: String,
+}
+
+/// Parses a LanguageTool `/v2/check` JSON response into `BuildIssueRecord`
+/// warnings with 1-based line and 0-based UTF-16 column in `source`.
+pub fn parse_response(
+    data: &[u8],
+    source: &str,
+    file: &str,
+) -> Result<Vec<BuildIssueRecord>, LanguageToolFailure> {
+    let decoded: LtResponse = serde_json::from_slice(data)
+        .map_err(|e| LanguageToolFailure::BadResponse(e.to_string()))?;
+    Ok(decoded
+        .matches
+        .into_iter()
+        .enumerate()
+        .map(|(index, m)| {
+            let (line, column) = line_and_column(m.offset, source);
+            let suggestions: Vec<&str> = m
+                .replacements
+                .iter()
+                .map(|r| r.value.as_str())
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            let detail = if suggestions.is_empty() {
+                m.message
+            } else {
+                format!("{} → {}", m.message, suggestions.join(", "))
+            };
+            BuildIssueRecord {
+                sequence: index as u64,
+                severity: BuildIssueSeverity::Warning,
+                message: format!("LanguageTool: {detail}"),
+                file: Some(file.to_string()),
+                line: Some(line),
+                column: Some(column),
+            }
+        })
+        .collect())
+}
+
+/// 1-based line and 0-based UTF-16 column for `utf16_offset` in `source`.
+pub fn line_and_column(utf16_offset: usize, source: &str) -> (i64, i64) {
+    let mut line = 1i64;
+    let mut column = 0i64;
+    for (count, unit) in source.encode_utf16().enumerate() {
+        if count == utf16_offset {
+            break;
+        }
+        if unit == 0x0A {
+            line += 1;
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}

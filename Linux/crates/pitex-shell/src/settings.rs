@@ -531,6 +531,26 @@ impl SettingsStore {
             self.prefs.set(editor_feature::snippets::PREFERENCE_KEY, v);
         }
     }
+
+    /// `pitex.pref.editor.languageToolEnabled` — optional LanguageTool grammar
+    /// check, default off.
+    pub fn language_tool_enabled(&self) -> bool {
+        self.prefs
+            .bool(build_core::language_tool::ENABLED_KEY)
+            .unwrap_or(false)
+    }
+    pub fn set_language_tool_enabled(&mut self, v: bool) {
+        self.prefs.set(build_core::language_tool::ENABLED_KEY, v);
+    }
+    /// `pitex.pref.editor.languageToolURL` — LanguageTool server base URL.
+    pub fn language_tool_url(&self) -> String {
+        self.prefs
+            .string(build_core::language_tool::SERVER_URL_KEY)
+            .unwrap_or_else(|| build_core::language_tool::DEFAULT_SERVER_URL.to_string())
+    }
+    pub fn set_language_tool_url(&mut self, v: &str) {
+        self.prefs.set(build_core::language_tool::SERVER_URL_KEY, v);
+    }
     /// `inverseSyncHighlight`/`forwardSyncHighlight` — persisted separately,
     /// default off; navigation still works with highlights disabled.
     pub fn inverse_sync_highlight(&self) -> bool {

@@ -908,3 +908,11 @@
 "bibimport.zotero_waiting" = "Waiting for your pick in Zotero…";
 "bibimport.zotero_added" = "Cited %1$@ references from Zotero; new entries were added to %2$@.";
 "bibimport.no_tex" = "Open a .tex document to insert the citation.";
+"command.check_grammar" = "Check Grammar";
+"settings.editor.languagetool" = "Grammar check with LanguageTool";
+"settings.editor.languagetool_url" = "Server URL";
+"settings.editor.languagetool_hint" = "Defaults to a local server (http://localhost:8081). A remote server such as https://api.languagetool.org receives your document text.";
+"tools.grammar_disabled" = "Enable LanguageTool in Settings → Editor to check grammar.";
+"tools.grammar_invalid_url" = "Invalid LanguageTool server URL: %@";
+"tools.grammar_http" = "LanguageTool server returned HTTP %@: %@";
+"tools.grammar_failed" = "LanguageTool check failed: %@";
