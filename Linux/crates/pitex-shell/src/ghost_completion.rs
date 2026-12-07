@@ -70,6 +70,7 @@ pub struct GhostCompletionCoordinator {
     /// against each new `EditorMacAdapter`.
     view: RefCell<Option<sourceview5::View>>,
     buffer: RefCell<Option<sourceview5::Buffer>>,
+    buffer_handlers: RefCell<(glib::WeakRef<sourceview5::Buffer>, Vec<glib::SignalHandlerId>)>,
     label: RefCell<Option<gtk4::Label>>,
     /// `contextProvider` — reads the workspace through `STATE` so no Rc
     /// cycle forms between the coordinator and `AppState`.
@@ -118,6 +119,7 @@ impl GhostCompletionCoordinator {
         let engine = Rc::new(Self {
             view: RefCell::new(None),
             buffer: RefCell::new(None),
+            buffer_handlers: RefCell::new((glib::WeakRef::new(), Vec::new())),
             label: RefCell::new(None),
             context_provider: RefCell::new(Box::new(CompletionContext::default)),
             self_weak: RefCell::new(Weak::new()),
@@ -155,6 +157,16 @@ impl GhostCompletionCoordinator {
         label: &gtk4::Label,
     ) {
         self.has_preedit.set(false);
+        {
+            let mut prev = self.buffer_handlers.borrow_mut();
+            if let Some(old_buf) = prev.0.upgrade() {
+                for id in prev.1.drain(..) {
+                    old_buf.disconnect(id);
+                }
+            } else {
+                prev.1.clear();
+            }
+        }
         *self.view.borrow_mut() = Some(view.clone());
         *self.buffer.borrow_mut() = Some(buffer.clone());
         *self.label.borrow_mut() = Some(label.clone());
@@ -195,14 +207,14 @@ impl GhostCompletionCoordinator {
 
         // NSText.didChangeNotification — every edit supersedes the ghost.
         let weak = Rc::downgrade(self);
-        buffer.connect_changed(move |_| {
+        let changed_id = buffer.connect_changed(move |_| {
             if let Some(engine) = weak.upgrade() {
                 engine.editor_activity();
             }
         });
         // NSTextView.didChangeSelectionNotification — caret moves too.
         let weak = Rc::downgrade(self);
-        buffer.connect_mark_set(move |buffer, _iter, mark| {
+        let mark_id = buffer.connect_mark_set(move |buffer, _iter, mark| {
             if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
                 return;
             }
@@ -210,6 +222,7 @@ impl GhostCompletionCoordinator {
                 engine.editor_activity();
             }
         });
+        *self.buffer_handlers.borrow_mut() = (buffer.downgrade(), vec![changed_id, mark_id]);
 
         // Tab/Esc in the Capture phase, before the source view consumes
         // them — the `textView(_:doCommandBy:)` insertTab/cancelOperation

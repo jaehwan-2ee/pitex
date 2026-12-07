@@ -404,6 +404,9 @@ pub struct AppState {
     split_buffers: HashMap<PathBuf, sourceview5::Buffer>,
     /// In-flight passive-pane click awaiting async document activation.
     pending_split_focus: Option<PendingSplitFocus>,
+    /// Selection-tracking `mark-set` handler on the current buffer; disconnected
+    /// before re-attaching a retained split buffer.
+    selection_mark_handler: RefCell<(glib::WeakRef<sourceview5::Buffer>, Option<glib::SignalHandlerId>)>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -666,6 +669,7 @@ impl AppState {
             editor_path: None,
             split_buffers: HashMap::new(),
             pending_split_focus: None,
+            selection_mark_handler: RefCell::new((glib::WeakRef::new(), None)),
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -1393,8 +1397,16 @@ impl AppState {
         }) {
             self.editor_split = None;
             self.split_buffers.clear();
-            self.pending_split_focus = None;
+            self.cancel_pending_split_focus();
             self.sync_split_pane();
+        }
+    }
+
+    fn cancel_pending_split_focus(&mut self) {
+        if self.pending_split_focus.take().is_some() {
+            if let Some(editor) = &self.editor {
+                editor.view().set_editable(true);
+            }
         }
     }
 
@@ -1421,7 +1433,7 @@ impl AppState {
         );
         if self.editor_split.is_none() {
             self.split_buffers.clear();
-            self.pending_split_focus = None;
+            self.cancel_pending_split_focus();
         }
         self.sync_split_pane();
     }
@@ -1466,6 +1478,9 @@ impl AppState {
         });
         if let Some(tx) = self.tx.clone() {
             self.model.activate_document(target, tx);
+        }
+        if !self.model.is_activating() {
+            self.cancel_pending_split_focus();
         }
         self.drain_side_effects();
         self.refresh_after_document_change();
@@ -2250,7 +2265,13 @@ impl AppState {
 
         // Track selection → editor_selection + agent attachment chip.
         let buffer = editor.buffer().clone();
-        buffer.connect_mark_set(|buffer, _iter, mark| {
+        {
+            let mut prev = self.selection_mark_handler.borrow_mut();
+            if let (Some(old_buf), Some(id)) = (prev.0.upgrade(), prev.1.take()) {
+                old_buf.disconnect(id);
+            }
+        }
+        let mark_id = buffer.connect_mark_set(|buffer, _iter, mark| {
             if mark != &buffer.get_insert() && mark != &buffer.selection_bound() {
                 return;
             }
@@ -2275,6 +2296,7 @@ impl AppState {
                 });
             });
         });
+        *self.selection_mark_handler.borrow_mut() = (buffer.downgrade(), Some(mark_id));
 
         // Editor→preview scroll sync rides the view's scroll adjustments —
         // hooked through `on_view_scroll` so each document switch no longer
@@ -2930,6 +2952,9 @@ impl AppState {
         }
         if let Some(tx) = self.tx.clone() {
             self.model.activate_document(url, tx);
+        }
+        if !self.model.is_activating() {
+            self.cancel_pending_split_focus();
         }
         // `activateDocument` dismisses the diff overlay synchronously.
         self.refresh_git_diff();
@@ -7916,11 +7941,7 @@ impl AppState {
                     // `activateDocument`'s catch publishes `.failed` — the
                     // workspace never went through a loading phase first.
                     Some(Err(e)) => {
-                        if self.pending_split_focus.take().is_some() {
-                            if let Some(editor) = &self.editor {
-                                editor.view().set_editable(true);
-                            }
-                        }
+                        self.cancel_pending_split_focus();
                         if self.model.project_url.is_some() {
                             self.toast(&e);
                         } else {
@@ -13410,6 +13431,13 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
             );
             let char_offset = split_view_for_click
                 .iter_at_location(bx, by)
+                .or_else(|| {
+                    let (mut iter, _) = split_view_for_click.line_at_y(by);
+                    if !iter.ends_line() {
+                        iter.forward_to_line_end();
+                    }
+                    Some(iter)
+                })
                 .map(|iter| iter.offset().max(0) as usize);
             with_state_mut(&state, move |s| s.focus_passive_pane_at(char_offset));
         });
@@ -17006,9 +17034,10 @@ mod vim_mode_tests {
 
         // Off by default
         assert!(state.borrow().vim_im.borrow().is_none());
-        // Enable Vim mode
+        // Enable Vim mode (explicitly disable auto-save so :w performs the save).
         {
             let mut st = state.borrow_mut();
+            st.store.set_auto_save(false);
             st.store.set_vim_mode(true);
             st.apply_editor_preferences();
         }

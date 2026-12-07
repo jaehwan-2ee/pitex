@@ -49,6 +49,15 @@ pub struct FoldEngine {
     renderer: sourceview5::GutterRendererText,
     self_weak: RefCell<Weak<FoldEngine>>,
     on_change_hook: RefCell<Option<Box<dyn Fn()>>>,
+    buffer_handlers: RefCell<Vec<glib::SignalHandlerId>>,
+}
+
+impl Drop for FoldEngine {
+    fn drop(&mut self) {
+        for id in self.buffer_handlers.borrow_mut().drain(..) {
+            self.buffer.disconnect(id);
+        }
+    }
 }
 
 impl FoldEngine {
@@ -79,7 +88,7 @@ impl FoldEngine {
         // Folding, or a paste of hidden text, puts the tag on the buffer.
         let tagged = Rc::new(Cell::new(existed));
         let fold_tag = table.lookup(FOLD_TAG).unwrap();
-        buffer.connect_apply_tag({
+        let apply_tag_id = buffer.connect_apply_tag({
             let tagged = tagged.clone();
             move |_, tag, _, _| {
                 if *tag == fold_tag {
@@ -115,6 +124,7 @@ impl FoldEngine {
             renderer,
             self_weak: RefCell::new(Weak::new()),
             on_change_hook: RefCell::new(None),
+            buffer_handlers: RefCell::new(vec![apply_tag_id]),
         });
         *engine.self_weak.borrow_mut() = Rc::downgrade(&engine);
 
@@ -160,11 +170,12 @@ impl FoldEngine {
     fn install_hooks(self: &Rc<Self>) {
         // Re-scan on edits — the NSText.didChange observer equivalent.
         let weak = Rc::downgrade(self);
-        self.buffer.connect_changed(move |_| {
+        let changed_id = self.buffer.connect_changed(move |_| {
             if let Some(engine) = weak.upgrade() {
                 engine.schedule_recompute();
             }
         });
+        self.buffer_handlers.borrow_mut().push(changed_id);
 
         // Gutter text per line: ▾ on foldable headers, ▸ when folded.
         let weak = Rc::downgrade(self);
