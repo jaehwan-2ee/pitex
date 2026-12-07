@@ -416,6 +416,19 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         staleEngine.toggle(atLine: 3)
         staleEngine.recompute()
         check(staleEngine.regions.first { $0.headerLine == 3 }?.folded == true, "a fold made inside the debounce was lost")
+        // Fold All folds nested regions too and moves a caret it hides to the
+        // outermost folded header; Unfold All shows every line again.
+        let nested = makeView("\\section{A}\n\\begin{itemize}\n\\begin{enumerate}\n\\item x\n\\end{enumerate}\n\\end{itemize}\n\\section{B}\ny\n")
+        let nestedEngine = FoldEngine()
+        nestedEngine.attach(to: nested)
+        nested.setSelectedRange(NSRange(location: nestedEngine.lineStart(for: 3), length: 0))
+        nestedEngine.setAllFolded(true)
+        check(nestedEngine.regions.count == 4 && nestedEngine.regions.allSatisfy(\.folded), "fold all left a region open")
+        check([1, 2, 3, 4, 5, 7, 8].allSatisfy { nestedEngine.isLineHidden($0) }, "fold all left a body line visible")
+        check(nested.selectedRange() == NSRange(location: 0, length: 0), "fold all left the caret in hidden text")
+        nestedEngine.setAllFolded(false)
+        check(nestedEngine.regions.allSatisfy { !$0.folded }, "unfold all left a region folded")
+        check(!(0...8).contains { nestedEngine.isLineHidden($0) }, "unfold all left a line hidden")
         func median(_ action: () -> Void) -> Double {
             var times: [Double] = []
             for _ in 0..<5 {

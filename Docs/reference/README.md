@@ -19,6 +19,7 @@ App shortcuts can be changed or unbound in **Settings → Keyboard Shortcuts** (
 | Toggle line comment | `⌘/` | `Ctrl+/` |
 | Indent / outdent selected lines | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` |
 | Type tab characters instead of spaces | **Settings → Editor → Insert spaces for Tab** off | same |
+| Fold all / unfold all | `⌘⌥⇧←` / `⌘⌥⇧→` | `Ctrl+Alt+Shift+Left` / `Ctrl+Alt+Shift+Right` |
 | Save / Save As / Save All | `⌘S` / `⌘⇧S` / `⌘⌥S` | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` |
 | New / Open | `⌘N` / `⌘O` | `Ctrl+N` / `Ctrl+O` |
 | Close tab (the project when no tab is open) | `⌘W` | `Ctrl+W` |

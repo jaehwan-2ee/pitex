@@ -10271,6 +10271,8 @@ fn build_chrome(
         Some(&tr(lang, "command.focus_previous_pane")),
         Some("win.focusprevpane"),
     );
+    view_section.append(Some(&tr(lang, "command.fold_all")), Some("win.foldall"));
+    view_section.append(Some(&tr(lang, "command.unfold_all")), Some("win.unfoldall"));
     primary.append_section(Some(&tr(lang, "command.view")), &view_section);
     let tail_section = gio::Menu::new();
     tail_section.append(
@@ -10434,6 +10436,17 @@ fn build_chrome(
         let action = gio::SimpleAction::new(name, None);
         let state = state.clone();
         action.connect_activate(move |_, _| state.borrow_mut().focus_pane_action(forward));
+        window.add_action(&action);
+    }
+    for (name, folded) in [("foldall", true), ("unfoldall", false)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| {
+            let fold = state.borrow().fold.clone();
+            if let Some(fold) = fold {
+                fold.set_all_folded(folded);
+            }
+        });
         window.add_action(&action);
     }
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
