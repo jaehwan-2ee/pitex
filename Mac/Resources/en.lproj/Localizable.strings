@@ -260,6 +260,12 @@
 "command.toggle_comment" = "Toggle Line Comment";
 "command.add_next_occurrence" = "Add Next Occurrence";
 "command.select_all_occurrences" = "Select All Occurrences";
+"command.format_document" = "Format Document";
+"command.check_chktex" = "Check with ChkTeX";
+"tools.lint_missing" = "ChkTeX or lacheck not found — install it with your TeX distribution.";
+"tools.format_missing" = "tex-fmt or latexindent not found — install it with your TeX distribution.";
+"tools.failed" = "%@ failed: %@";
+"tools.timed_out" = "%@ did not finish within 20 seconds.";
 "command.send_selection_ai" = "Send Selection to AI Assistant";
 "command.format_menu" = "Format";
 "command.format_bold" = "Bold";

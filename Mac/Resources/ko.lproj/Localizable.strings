@@ -260,6 +260,12 @@
 "command.toggle_comment" = "행 주석 토글";
 "command.add_next_occurrence" = "다음 일치 항목 추가";
 "command.select_all_occurrences" = "모든 일치 항목 선택";
+"command.format_document" = "문서 서식 지정";
+"command.check_chktex" = "ChkTeX로 검사";
+"tools.lint_missing" = "ChkTeX 또는 lacheck를 찾을 수 없습니다. TeX 배포판으로 설치하세요.";
+"tools.format_missing" = "tex-fmt 또는 latexindent를 찾을 수 없습니다. TeX 배포판으로 설치하세요.";
+"tools.failed" = "%@ 실패: %@";
+"tools.timed_out" = "%@이(가) 20초 안에 끝나지 않았습니다.";
 "command.send_selection_ai" = "선택 영역을 AI 어시스턴트로 보내기";
 "command.format_menu" = "서식";
 "command.format_bold" = "굵게";

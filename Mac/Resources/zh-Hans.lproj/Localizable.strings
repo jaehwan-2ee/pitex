@@ -279,6 +279,12 @@
 "command.toggle_comment" = "切换行注释";
 "command.add_next_occurrence" = "添加下一个匹配项";
 "command.select_all_occurrences" = "选择所有匹配项";
+"command.format_document" = "格式化文档";
+"command.check_chktex" = "使用 ChkTeX 检查";
+"tools.lint_missing" = "未找到 ChkTeX 或 lacheck — 请通过 TeX 发行版安装。";
+"tools.format_missing" = "未找到 tex-fmt 或 latexindent — 请通过 TeX 发行版安装。";
+"tools.failed" = "%@ 失败：%@";
+"tools.timed_out" = "%@ 未在 20 秒内完成。";
 "command.send_selection_ai" = "发送所选内容给 AI 助手";
 "command.format_menu" = "格式";
 "command.format_bold" = "粗体";

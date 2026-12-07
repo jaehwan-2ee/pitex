@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub mod equation_exact;
+pub mod writing_tools;
 #[cfg(windows)]
 mod windows_job;
 /// A child owned by a kill-on-close job: it dies with the app.

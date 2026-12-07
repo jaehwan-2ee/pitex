@@ -279,6 +279,12 @@
 "command.toggle_comment" = "Alternar comentario de línea";
 "command.add_next_occurrence" = "Añadir siguiente coincidencia";
 "command.select_all_occurrences" = "Seleccionar todas las coincidencias";
+"command.format_document" = "Formatear documento";
+"command.check_chktex" = "Comprobar con ChkTeX";
+"tools.lint_missing" = "No se encontró ChkTeX ni lacheck: instálelo con su distribución de TeX.";
+"tools.format_missing" = "No se encontró tex-fmt ni latexindent: instálelo con su distribución de TeX.";
+"tools.failed" = "%@ falló: %@";
+"tools.timed_out" = "%@ no terminó en 20 segundos.";
 "command.send_selection_ai" = "Enviar selección al asistente de AI";
 "command.format_menu" = "Formato";
 "command.format_bold" = "Negrita";
