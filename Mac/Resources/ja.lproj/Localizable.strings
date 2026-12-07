@@ -924,3 +924,8 @@
 "tools.grammar_invalid_url" = "LanguageTool サーバー URL が無効です: %@";
 "tools.grammar_http" = "LanguageTool サーバーが HTTP %@ を返しました: %@";
 "tools.grammar_failed" = "LanguageTool のチェックに失敗しました: %@";
+"command.export_submission_bundle" = "提出用バンドルを書き出す…";
+"submission.exported" = "%@ 個のファイルを %@ に書き出しました。";
+"submission.exported_flattened" = "%@ 個のファイルを %@ に書き出しました（latexpand で展開済み）。";
+"submission.missing_figures" = "見つからない図: %@";
+"submission.failed" = "書き出しに失敗しました: %@";

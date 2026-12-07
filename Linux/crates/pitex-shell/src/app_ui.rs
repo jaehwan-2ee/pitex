@@ -3889,6 +3889,32 @@ impl AppState {
         }
     }
 
+    /// File → Export Submission Bundle… — `exportSubmissionBundle()`.
+    pub fn export_submission_bundle_action(&mut self) {
+        let (Some(root), Some(main), Some(tx)) = (
+            self.model.project_url.clone(),
+            self.model.pinned_build_target.clone().or_else(|| self.model.automatic_build_target.clone()),
+            self.tx.clone(),
+        ) else {
+            return;
+        };
+        let suggested = format!(
+            "{}.zip",
+            main.file_stem().and_then(|s| s.to_str()).unwrap_or("submission")
+        );
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let title = tr(self.language, "command.export_submission_bundle");
+        compat::save_file(window.as_ref().map(|w| w.upcast_ref()), &title, Some(&suggested), move |destination| {
+            let root = root.clone();
+            let main = main.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = crate::submission::export(&root, &main, &destination);
+                let _ = tx.send(WorkspaceMessage::SubmissionExportFinished { destination, result });
+            });
+        });
+    }
+
     /// Edit → Send Selection to AI — `sendSelectionToAssistant()`: reveal the
     /// assistant and insert the fenced selection into the composer.
     pub fn send_selection_action(&mut self) {
@@ -7882,6 +7908,30 @@ impl AppState {
                     Err(failure) => self.toast(&grammar_error_message(self.language, &failure)),
                 }
             }
+            WorkspaceMessage::SubmissionExportFinished { destination, result } => match result {
+                Ok(report) => {
+                    let key = if report.latexpand {
+                        "submission.exported_flattened"
+                    } else {
+                        "submission.exported"
+                    };
+                    let name = destination
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| destination.display().to_string());
+                    let mut msg = trn(self.language, key, &[&report.files.to_string(), &name]);
+                    if !report.missing_figures.is_empty() {
+                        msg.push(' ');
+                        msg.push_str(&tr1(
+                            self.language,
+                            "submission.missing_figures",
+                            &report.missing_figures.join(", "),
+                        ));
+                    }
+                    self.toast(&msg);
+                }
+                Err(err) => self.toast(&tr1(self.language, "submission.failed", &err)),
+            },
             WorkspaceMessage::EmbeddedPreview { session, event } => {
                 if self.model.apply_embedded_event(session, event) {
                     self.refresh_pdf_ui();
@@ -11704,6 +11754,12 @@ fn build_chrome(
         grammar_action.connect_activate(move |_, _| state.borrow_mut().check_grammar_action());
     }
     window.add_action(&grammar_action);
+    let export_bundle_action = gio::SimpleAction::new("exportbundle", None);
+    {
+        let state = state.clone();
+        export_bundle_action.connect_activate(move |_, _| state.borrow_mut().export_submission_bundle_action());
+    }
+    window.add_action(&export_bundle_action);
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();
@@ -12519,6 +12575,10 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     save_menu.append(Some(&tr(lang, "editor.save")), Some("win.save"));
     save_menu.append(Some(&tr(lang, "command.save_as")), Some("win.saveas"));
     save_menu.append(Some(&tr(lang, "command.save_all")), Some("win.saveall"));
+    save_menu.append(
+        Some(&tr(lang, "command.export_submission_bundle")),
+        Some("win.exportbundle"),
+    );
     let save = gtk4::MenuButton::new();
     save.set_icon_name("document-save-symbolic");
     save.set_menu_model(Some(&save_menu));

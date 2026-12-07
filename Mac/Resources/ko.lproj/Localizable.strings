@@ -924,3 +924,8 @@
 "tools.grammar_invalid_url" = "올바르지 않은 LanguageTool 서버 URL입니다: %@";
 "tools.grammar_http" = "LanguageTool 서버가 HTTP %@을(를) 반환했습니다: %@";
 "tools.grammar_failed" = "LanguageTool 검사에 실패했습니다: %@";
+"command.export_submission_bundle" = "제출용 번들 내보내기…";
+"submission.exported" = "%@개 파일을 %@에 내보냈습니다.";
+"submission.exported_flattened" = "%@개 파일을 %@에 내보냈습니다(latexpand로 통합).";
+"submission.missing_figures" = "누락된 그림: %@";
+"submission.failed" = "내보내기 실패: %@";
