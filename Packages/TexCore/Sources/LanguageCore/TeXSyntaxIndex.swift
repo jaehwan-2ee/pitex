@@ -306,7 +306,28 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         in text: String,
         at utf16Offset: Int
     ) -> (Range<Int>, Range<Int>)? {
-        let units = Array(text.utf16)
+        guard !outline.isEmpty else { return nil }
+        // Fast path: binary-search the outline mark at or immediately before
+        // `utf16Offset` without copying the document.
+        var lo = 0, hi = outline.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if outline[mid].start <= utf16Offset { lo = mid + 1 } else { hi = mid }
+        }
+        guard lo > 0 else { return nil }
+        let candidate = outline[lo - 1]
+        let candidateIsBegin: Bool
+        switch candidate.kind {
+        case .begin: candidateIsBegin = true
+        case .end: candidateIsBegin = false
+        case .section: return nil
+        }
+        let utf16 = text.utf16
+        guard let candidateSpan = Self.environmentCommandSpan(in: utf16, from: candidate.start, isBegin: candidateIsBegin),
+              utf16Offset <= candidateSpan.upperBound else {
+            return nil
+        }
+
         var envs: [(span: Range<Int>, isBegin: Bool, name: String)] = []
         var inVerbatim: String?
         for mark in outline {
@@ -317,18 +338,22 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
             case .end(let n): isBegin = false; name = n
             case .section: continue
             }
+            guard let span = Self.environmentCommandSpan(in: utf16, from: mark.start, isBegin: isBegin) else {
+                continue
+            }
             if let verb = inVerbatim {
                 if !isBegin && name == verb {
                     inVerbatim = nil
                 } else {
                     continue
                 }
-            } else if isBegin && (name == "verbatim" || name == "verbatim*" || name == "lstlisting" || name == "minted") {
+            } else if isBegin && (
+                name == "verbatim" || name == "verbatim*" || name == "Verbatim" || name == "Verbatim*"
+                    || name == "lstlisting" || name == "minted" || name == "comment"
+            ) {
                 inVerbatim = name
             }
-            if let span = Self.environmentCommandSpan(in: units, from: mark.start, isBegin: isBegin) {
-                envs.append((span, isBegin, name))
-            }
+            envs.append((span, isBegin, name))
         }
         guard let idx = envs.firstIndex(where: { $0.span.lowerBound <= utf16Offset && utf16Offset <= $0.span.upperBound }) else {
             return nil
@@ -350,23 +375,35 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
     }
 
     private static func environmentCommandSpan(
-        in units: [UInt16],
+        in utf16: String.UTF16View,
         from start: Int,
         isBegin: Bool
     ) -> Range<Int>? {
-        var i = start + (isBegin ? 6 : 4)
-        while i < units.count {
-            let u = units[i]
-            if u == 0x20 || u == 0x09 || u == 0x0D || u == 0x0A { i += 1 } else { break }
+        let cmdEnd = start + (isBegin ? 6 : 4)
+        guard let idxStart = utf16.index(utf16.startIndex, offsetBy: cmdEnd, limitedBy: utf16.endIndex) else {
+            return nil
         }
-        guard i < units.count, units[i] == 0x7B else { return nil } // '{'
-        i += 1
-        while i < units.count, units[i] != 0x7D { // '}'
-            if units[i] == 0x0A { return nil }
-            i += 1
+        var idx = idxStart
+        var offset = cmdEnd
+        while idx < utf16.endIndex {
+            let u = utf16[idx]
+            if u == 0x20 || u == 0x09 || u == 0x0D || u == 0x0A {
+                idx = utf16.index(after: idx)
+                offset += 1
+            } else {
+                break
+            }
         }
-        guard i < units.count, units[i] == 0x7D else { return nil }
-        return start..<(i + 1)
+        guard idx < utf16.endIndex, utf16[idx] == 0x7B else { return nil } // '{'
+        idx = utf16.index(after: idx)
+        offset += 1
+        while idx < utf16.endIndex, utf16[idx] != 0x7D { // '}'
+            if utf16[idx] == 0x0A { return nil }
+            idx = utf16.index(after: idx)
+            offset += 1
+        }
+        guard idx < utf16.endIndex, utf16[idx] == 0x7D else { return nil }
+        return start..<(offset + 1)
     }
 }
 

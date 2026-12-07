@@ -368,7 +368,7 @@ final class BracketMatcher {
         let cursor = textView.selectedRange().location
         if let storage = textView.textStorage,
            let (open, close) = EditorAnalysis.shared(for: storage)
-               .syntax(.latex)
+               .cachedSyntax(.latex)?
                .matchingEnvironmentPair(in: textView.string, at: cursor) {
             paint([
                 NSRange(location: open.lowerBound, length: open.count),

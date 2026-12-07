@@ -560,6 +560,22 @@ impl SyntaxIndex {
         byte_offset: usize,
     ) -> Option<(Range<usize>, Range<usize>)> {
         let bytes = text.as_bytes();
+        // Fast path: binary-search the chunk containing `byte_offset` so caret
+        // moves outside `\begin`/`\end` do O(log chunks) work with zero clones.
+        let chunk_idx = self.chunks.partition_point(|c| c.start <= byte_offset).checked_sub(1)?;
+        let chunk = &self.chunks[chunk_idx];
+        let rel = byte_offset - chunk.start;
+        let mark_pos = chunk.marks.partition_point(|(at, _)| *at <= rel).checked_sub(1)?;
+        let (rel_at, ref mark) = chunk.marks[mark_pos];
+        if !matches!(mark, Mark::Begin(_) | Mark::End(_)) {
+            return None;
+        }
+        let anchor_at = chunk.start + rel_at;
+        let anchor_span = environment_command_span(bytes, anchor_at)?;
+        if byte_offset > anchor_span.end {
+            return None;
+        }
+
         let mut envs: Vec<(Range<usize>, bool, String)> = Vec::new();
         let mut in_verbatim: Option<String> = None;
         for m in self.marks() {
@@ -568,18 +584,24 @@ impl SyntaxIndex {
                 Mark::End(name) => (false, name),
                 Mark::Section(_, _) => continue,
             };
+            let Some(span) = environment_command_span(bytes, m.at) else {
+                continue;
+            };
             if let Some(ref verb) = in_verbatim {
                 if !is_begin && &name == verb {
                     in_verbatim = None;
                 } else {
                     continue;
                 }
-            } else if is_begin && matches!(name.as_str(), "verbatim" | "verbatim*" | "lstlisting" | "minted") {
+            } else if is_begin
+                && matches!(
+                    name.as_str(),
+                    "verbatim" | "verbatim*" | "Verbatim" | "Verbatim*" | "lstlisting" | "minted" | "comment"
+                )
+            {
                 in_verbatim = Some(name.clone());
             }
-            if let Some(span) = environment_command_span(bytes, m.at) {
-                envs.push((span, is_begin, name));
-            }
+            envs.push((span, is_begin, name));
         }
         let idx = envs
             .iter()

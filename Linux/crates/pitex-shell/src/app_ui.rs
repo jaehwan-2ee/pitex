@@ -1222,14 +1222,26 @@ impl AppState {
         }
         let highlight = self.highlight.borrow();
         let Some(current) = highlight.as_ref() else { return };
+        let index = current.index.borrow();
+        if index.dialect() != TeXDialect::Latex {
+            return;
+        }
+        // Skip while the live buffer is ahead of the debounced syntax index;
+        // `rehighlight()` repaints once the index catches up.
         let text = current.text().as_str();
+        if editor.committed_text() != *current.text() {
+            return;
+        }
         let insert = buffer.iter_at_mark(&buffer.get_insert());
-        let cursor_char = insert.offset().max(0) as usize;
-        let cursor_byte = text
-            .char_indices()
-            .nth(cursor_char)
-            .map_or(text.len(), |(idx, _)| idx);
-        let Some((open, close)) = current.index.borrow().matching_environment_pair(text, cursor_byte) else {
+        let line = insert.line().max(0) as usize;
+        let col = insert.line_offset().max(0) as usize;
+        let Some(line_start) = index.line_start(line) else { return };
+        let cursor_byte = line_start
+            + text[line_start..]
+                .char_indices()
+                .nth(col)
+                .map_or(text.len() - line_start, |(idx, _)| idx);
+        let Some((open, close)) = index.matching_environment_pair(text, cursor_byte) else {
             return;
         };
         let tag = table.lookup(ENV_MATCH_TAG).unwrap_or_else(|| {
