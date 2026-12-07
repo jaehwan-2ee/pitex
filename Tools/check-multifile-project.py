@@ -26,8 +26,18 @@ import SyncTeXCore
         func require(_ condition: Bool, _ message: String) {
             guard condition else { print("FAIL", message); fflush(nil); exit(1) }
         }
-        func build(_ expected: String) async {
+        func startAndWaitForBuild() async {
+            let previous = workspace.activeBuildTask
             await workspace.startBuild()
+            while let task = workspace.activeBuildTask {
+                await task.value
+                if workspace.activeBuildTask == task { break }
+            }
+            require(workspace.activeBuildTask != nil && workspace.activeBuildTask != previous,
+                    "startBuild did not schedule a new build")
+        }
+        func build(_ expected: String) async {
+            await startAndWaitForBuild()
             guard case let .succeeded(data, _) = workspace.buildState else {
                 print("FAIL build", workspace.buildState, workspace.buildLogText.suffix(5000)); fflush(nil); exit(1)
             }
@@ -136,7 +146,7 @@ import SyncTeXCore
             let intro = actual.appendingPathComponent("Body/01-Introduction.tex")
             await workspace.open(intro)
             require(workspace.buildSourceURL()?.lastPathComponent == "icp_manuscript.tex", "Real manuscript ownership")
-            await workspace.startBuild()
+            await startAndWaitForBuild()
             guard case let .succeeded(data, _) = workspace.buildState else {
                 print("FAIL real manuscript", workspace.buildState, workspace.buildLogText.suffix(5000)); fflush(nil); exit(1)
             }
@@ -148,7 +158,7 @@ import SyncTeXCore
             let response = actual.appendingPathComponent("response/revised_appendix_a1.tex")
             await workspace.activateDocument(response)
             require(workspace.buildSourceURL()?.lastPathComponent == "response_letter.tex", "Response chapter must use response main")
-            await workspace.startBuild()
+            await startAndWaitForBuild()
             guard case let .succeeded(responseData, _) = workspace.buildState else {
                 print("FAIL real response", workspace.buildState, workspace.buildLogText.suffix(5000)); fflush(nil); exit(1)
             }
