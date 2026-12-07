@@ -258,6 +258,8 @@
 "command.save_as" = "다른 이름으로 저장…";
 "command.save_all" = "모두 저장";
 "command.toggle_comment" = "행 주석 토글";
+"command.add_next_occurrence" = "다음 일치 항목 추가";
+"command.select_all_occurrences" = "모든 일치 항목 선택";
 "command.send_selection_ai" = "선택 영역을 AI 어시스턴트로 보내기";
 "command.format_menu" = "서식";
 "command.format_bold" = "굵게";

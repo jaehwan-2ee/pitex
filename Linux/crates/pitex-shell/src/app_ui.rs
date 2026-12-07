@@ -369,6 +369,7 @@ pub struct AppState {
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
+    pub multi_cursor: Option<Rc<crate::multi_cursor::MultiCursorController>>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -392,6 +393,7 @@ pub struct AppState {
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
+    pub multi_cursor_overlay: RefCell<Option<gtk4::DrawingArea>>,
     /// Last `AgentCoordinator::ui_revision` rendered by `refresh_assistant`
     /// — the transcript/picker rebuild is skipped while it matches.
     pub rendered_agent_revision: Cell<u64>,
@@ -621,6 +623,7 @@ impl AppState {
             search: None,
             project_search: ProjectSearchState::default(),
             fold: None,
+            multi_cursor: None,
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -630,6 +633,7 @@ impl AppState {
             rename_scans: 0,
             reference_hover: crate::reference_hover::ReferenceHover::new(),
             fold_chip: RefCell::new(None),
+            multi_cursor_overlay: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
             transcript_render_pending: Cell::new(false),
@@ -1209,6 +1213,14 @@ impl AppState {
                 tag.set_background_rgba(Some(&color));
             }
         }
+        if let Some(mc) = &self.multi_cursor {
+            let (sr, sg, sb, sa) = self.appearance.color(prefs, AppearanceColorRole::BracketMatch);
+            let (cr, cg, cb, ca) = self.appearance.color(prefs, AppearanceColorRole::BodyText);
+            mc.set_colors(
+                gdk::RGBA::new(sr as f32, sg as f32, sb as f32, sa as f32),
+                gdk::RGBA::new(cr as f32, cg as f32, cb as f32, ca as f32),
+            );
+        }
     }
 
     /// Highlights the matching `\begin{...}` / `\end{...}` pair when the caret
@@ -1618,6 +1630,10 @@ impl AppState {
         }));
         self.editor = Some(adapter.clone());
         self.fold = Some(fold);
+        self.multi_cursor = Some(crate::multi_cursor::MultiCursorController::new(
+            adapter.view().clone(),
+            adapter.buffer().clone(),
+        ));
         self.highlight.replace(None);
         self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
@@ -1701,6 +1717,13 @@ impl AppState {
                     overlay.add_overlay(fold.chip_area());
                     *self.fold_chip.borrow_mut() = Some(fold.chip_area().clone());
                 }
+                if let Some(old) = self.multi_cursor_overlay.borrow_mut().take() {
+                    overlay.remove_overlay(&old);
+                }
+                if let Some(mc) = &self.multi_cursor {
+                    overlay.add_overlay(mc.overlay());
+                    *self.multi_cursor_overlay.borrow_mut() = Some(mc.overlay().clone());
+                }
             }
         });
     }
@@ -1723,9 +1746,15 @@ impl AppState {
         // Weak: the view owns this controller — a strong capture kept every
         // replaced editor view (buffer, tags, undo history) alive.
         let view = editor.view().downgrade();
+        let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
         click.connect_pressed(move |gesture, _, x, y| {
             let state = gesture.current_event_state();
             if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+                if !state.contains(gdk::ModifierType::ALT_MASK) {
+                    if let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) {
+                        mc.clear();
+                    }
+                }
                 return;
             }
             let Some(view) = view.upgrade() else { return };
@@ -1751,6 +1780,66 @@ impl AppState {
             }
         });
         editor.view().add_controller(click);
+        // Capture-phase Alt+Click adds/removes a secondary caret before
+        // GtkTextView moves the primary cursor to the clicked position.
+        if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
+            let view_weak = editor.view().downgrade();
+            let alt_click = gtk4::GestureClick::new();
+            alt_click.set_button(1);
+            alt_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            alt_click.connect_pressed(move |gesture, _, x, y| {
+                let mods = gesture.current_event_state() & gtk4::accelerator_get_default_mod_mask();
+                if mods != gdk::ModifierType::ALT_MASK {
+                    return;
+                }
+                let Some(view) = view_weak.upgrade() else { return };
+                let Some(mc) = mc.upgrade() else { return };
+                let (bx, by) = view.window_to_buffer_coords(
+                    gtk4::TextWindowType::Widget,
+                    x as i32,
+                    y as i32,
+                );
+                if let Some(iter) = view.iter_at_location(bx, by).or_else(|| {
+                    let (mut iter, _top) = view.line_at_y(by);
+                    if !iter.ends_line() {
+                        iter.forward_to_line_end();
+                    }
+                    Some(iter)
+                }) {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    mc.toggle_caret_at(iter.offset().max(0) as usize);
+                }
+            });
+            editor.view().add_controller(alt_click);
+        }
+        // Capture-phase key controller for multi-cursor editing (stands aside
+        // during IME composition or while the completion popover is open).
+        if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
+            let editor_weak = Rc::downgrade(editor);
+            let mc_keys = gtk4::EventControllerKey::new();
+            mc_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            mc_keys.connect_key_pressed(move |_, key, _, mods| {
+                let Some(mc) = mc.upgrade() else { return glib::Propagation::Proceed };
+                if !mc.is_multi() {
+                    return glib::Propagation::Proceed;
+                }
+                if editor_weak.upgrade().is_some_and(|e| e.has_marked_text()) {
+                    return glib::Propagation::Proceed;
+                }
+                let completion_open = UI.with(|ui| {
+                    ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible())
+                });
+                if completion_open {
+                    return glib::Propagation::Proceed;
+                }
+                if mc.handle_key(key, mods) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            editor.view().add_controller(mc_keys);
+        }
         crate::spell::install_context_menu(editor.view(), self.language, || {
             with_app_state_mut(|st| {
                 if let Some(highlight) = st.highlight.borrow_mut().as_mut() {
@@ -1798,6 +1887,9 @@ impl AppState {
                 if let Some(state) = s.borrow().as_ref() {
                     if let Ok(st) = state.try_borrow() {
                         st.markdown_editor_scrolled();
+                        if let Some(mc) = &st.multi_cursor {
+                            mc.overlay().queue_draw();
+                        }
                     }
                 }
             });
@@ -3638,6 +3730,7 @@ impl AppState {
         self.search = None;
         UI.with(|ui| { if let Some(label) = ui.search_count.borrow().as_ref() { label.set_text("0 / 0"); } });
         self.fold = None;
+        self.multi_cursor = None;
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
         self.shutdown_agent();
@@ -9222,8 +9315,11 @@ fn utf16_to_line_col(text: &str, utf16_offset: usize) -> (usize, usize) {
 /// Go to Line, Go to Definition and Rename Label act on the editor only
 /// (Ctrl+G is cancel in nano and emacs, F2 renames in the Workspace tree),
 /// so they are shortcuts of the source view, not window accelerators.
-const EDITOR_SHORTCUTS: [(&str, &str); 3] =
-    [("<Control>g", "win.gotoline"), ("F12", "win.gotodefinition"), ("F2", "win.renamelabel")];
+const EDITOR_SHORTCUTS: [(&str, &str); 3] = [
+    ("<Control>g", "win.gotoline"),
+    ("F12", "win.gotodefinition"),
+    ("F2", "win.renamelabel"),
+];
 
 /// (0-based line, 0-based column in characters) → UTF-16 offset.
 fn line_col_to_utf16(text: &str, line: usize, column: usize) -> usize {
@@ -10852,6 +10948,8 @@ fn build_chrome(
         ("command.go_to_symbol", "win.gotosymbol"),
         ("command.go_to_definition", "win.gotodefinition"),
         ("command.rename_label", "win.renamelabel"),
+        ("command.add_next_occurrence", "win.addnextoccurrence"),
+        ("command.select_all_occurrences", "win.selectalloccurrences"),
     ] {
         let item = gio::MenuItem::new(Some(&tr(lang, key)), Some(action));
         // Editor keys are no window accelerator, so the item names its key itself.
@@ -11085,6 +11183,21 @@ fn build_chrome(
             let fold = state.borrow().fold.clone();
             if let Some(fold) = fold {
                 fold.set_all_folded(folded);
+            }
+        });
+        window.add_action(&action);
+    }
+    for (name, all) in [("addnextoccurrence", false), ("selectalloccurrences", true)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| {
+            let mc = state.borrow().multi_cursor.clone();
+            if let Some(mc) = mc {
+                if all {
+                    mc.select_all_occurrences();
+                } else {
+                    mc.add_next_occurrence();
+                }
             }
         });
         window.add_action(&action);

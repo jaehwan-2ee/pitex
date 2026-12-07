@@ -4982,6 +4982,16 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.toggle_fold") { workspace.toggleFoldAtCaret() }
                 .keyboardShortcut("[", modifiers: [.command, .option])
                 .disabled(workspace.documentSaveState == nil)
+            Button("command.add_next_occurrence") {
+                NotificationCenter.default.post(name: .pitexAddNextOccurrence, object: nil)
+            }
+            .keyboardShortcut(shortcut("addnextoccurrence"))
+            .disabled(workspace.documentSaveState == nil)
+            Button("command.select_all_occurrences") {
+                NotificationCenter.default.post(name: .pitexSelectAllOccurrences, object: nil)
+            }
+            .keyboardShortcut(shortcut("selectalloccurrences"))
+            .disabled(workspace.documentSaveState == nil)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
                 .keyboardShortcut("l")

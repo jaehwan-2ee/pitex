@@ -277,6 +277,8 @@
 "command.save_as" = "Сохранить как…";
 "command.save_all" = "Сохранить все";
 "command.toggle_comment" = "Переключить комментарий строки";
+"command.add_next_occurrence" = "Добавить следующее совпадение";
+"command.select_all_occurrences" = "Выделить все совпадения";
 "command.send_selection_ai" = "Отправить выделение AI-ассистенту";
 "command.format_menu" = "Формат";
 "command.format_bold" = "Полужирный";
