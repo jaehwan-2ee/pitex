@@ -139,6 +139,30 @@ fn large_document_memory_stays_bounded_and_colors_follow_the_view() {
     let lines = buffer.line_count();
     assert_visible_tokens_tagged(&view, &text, &tokens, "top");
     for (what, line) in [("middle", lines / 2), ("end", lines - 5), ("start", 3), ("three quarters", lines * 3 / 4)] {
+        if what == "start" {
+            // Stop on the first main-loop iteration where the minimap reaches line 0
+            // (before any later idle runs): tags must already cover the minimap's viewport.
+            buffer.place_cursor(&buffer.iter_at_line(line).unwrap());
+            let context = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut next_scroll = Instant::now();
+            loop {
+                if Instant::now() >= next_scroll {
+                    view.scroll_to_mark(&buffer.get_insert(), 0.0, true, 0.0, 0.5);
+                    next_scroll = Instant::now() + Duration::from_millis(200);
+                }
+                if !context.iteration(false) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mr = minimap.visible_rect();
+                let (mt, _) = minimap.line_at_y(mr.y());
+                if mt.line() == 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "minimap never returned to line 0");
+            }
+            assert_visible_tokens_tagged(&minimap, &text, &tokens, "start (minimap, immediate)");
+        }
         // What a jump, a search hit or a minimap click does: scroll the view.
         scroll_to_line(&view, line);
         assert_visible_tokens_tagged(&view, &text, &tokens, what);
