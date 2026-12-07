@@ -46,6 +46,10 @@ impl Highlight {
         Rc::new(Highlighter { index: Some(self.index.clone()), spell: self.spell.clone() })
     }
 
+    pub fn text(&self) -> &DocumentText {
+        &self.text
+    }
+
     /// Prose word count from the incremental index when it holds `text` in
     /// LaTeX dialect, avoiding a full re-lex on every typing pause.
     pub fn word_count(&self, text: &DocumentText) -> Option<usize> {

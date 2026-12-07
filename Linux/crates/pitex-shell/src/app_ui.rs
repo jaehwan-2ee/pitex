@@ -1202,6 +1202,53 @@ impl AppState {
                 }
             }
         }
+        if let Some(tag) = table.lookup(ENV_MATCH_TAG) {
+            let (r, g, b, a) = self.appearance.color(prefs, AppearanceColorRole::BracketMatch);
+            let color = gdk::RGBA::new(r as f32, g as f32, b as f32, a as f32);
+            if !tag.is_background_set() || tag.background_rgba().as_ref() != Some(&color) {
+                tag.set_background_rgba(Some(&color));
+            }
+        }
+    }
+
+    /// Highlights the matching `\begin{...}` / `\end{...}` pair when the caret
+    /// sits on either command, using the Bracket Match appearance color.
+    pub fn update_env_match(&self) {
+        let Some(editor) = &self.editor else { return };
+        let buffer = editor.buffer();
+        let table = buffer.tag_table();
+        if let Some(tag) = table.lookup(ENV_MATCH_TAG) {
+            buffer.remove_tag(&tag, &buffer.start_iter(), &buffer.end_iter());
+        }
+        let highlight = self.highlight.borrow();
+        let Some(current) = highlight.as_ref() else { return };
+        let text = current.text().as_str();
+        let insert = buffer.iter_at_mark(&buffer.get_insert());
+        let cursor_char = insert.offset().max(0) as usize;
+        let cursor_byte = text
+            .char_indices()
+            .nth(cursor_char)
+            .map_or(text.len(), |(idx, _)| idx);
+        let Some((open, close)) = current.index.borrow().matching_environment_pair(text, cursor_byte) else {
+            return;
+        };
+        let tag = table.lookup(ENV_MATCH_TAG).unwrap_or_else(|| {
+            let tag = gtk4::TextTag::new(Some(ENV_MATCH_TAG));
+            let (r, g, b, a) = self.appearance.color(self.store.prefs(), AppearanceColorRole::BracketMatch);
+            tag.set_background_rgba(Some(&gdk::RGBA::new(r as f32, g as f32, b as f32, a as f32)));
+            table.add(&tag);
+            tag
+        });
+        for span in [open, close] {
+            if span.end > text.len() {
+                continue;
+            }
+            let start_off = text[..span.start].chars().count() as i32;
+            let end_off = start_off + text[span.clone()].chars().count() as i32;
+            let s = buffer.iter_at_offset(start_off);
+            let e = buffer.iter_at_offset(end_off);
+            buffer.apply_tag(&tag, &s, &e);
+        }
     }
 
     pub fn apply_editor_preferences(&self) {
@@ -1332,6 +1379,7 @@ impl AppState {
         editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
         drop(highlight);
         self.apply_tag_colors();
+        self.update_env_match();
     }
 
     /// Debounced variant — Swift's `scheduleHighlight` (`ANALYSIS_DEBOUNCE`),
@@ -1724,6 +1772,7 @@ impl AppState {
                     st.model.sync_selection_attachment();
                     st.drain_side_effects();
                     st.refresh_footer();
+                    st.update_env_match();
                 });
             });
         });
@@ -14870,6 +14919,63 @@ mod git_commit_ui_tests {
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| ui.window.borrow().as_ref().unwrap().close());
         app.quit();
+    }
+}
+
+const ENV_MATCH_TAG: &str = "pitex-env-match";
+
+#[cfg(test)]
+mod env_match_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn highlights_matching_begin_and_end_environments() {
+        let root = std::env::temp_dir().join(format!("pitex-env-match-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tex = "\\begin{equation}\n  E = mc^2\n\\end{equation}\n";
+        let main = root.join("main.tex");
+        std::fs::write(&main, tex).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.EnvMatchTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "env-match-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        let begin_pos = buffer.iter_at_offset(3);
+        buffer.place_cursor(&begin_pos);
+        state.borrow().update_env_match();
+        let tag = buffer.tag_table().lookup(ENV_MATCH_TAG).expect("env match tag created");
+        assert!(buffer.iter_at_offset(0).has_tag(&tag), "\\begin start tagged");
+        let end_start = tex.find("\\end{equation}").unwrap() as i32;
+        assert!(buffer.iter_at_offset(end_start).has_tag(&tag), "\\end start tagged");
+        assert!(!buffer.iter_at_offset(tex.find("E = mc^2").unwrap() as i32).has_tag(&tag), "body not tagged");
+
+        let body_pos = buffer.iter_at_offset(tex.find("E = mc^2").unwrap() as i32);
+        buffer.place_cursor(&body_pos);
+        state.borrow().update_env_match();
+        assert!(!buffer.iter_at_offset(0).has_tag(&tag), "tag cleared when caret leaves");
+        assert!(!buffer.iter_at_offset(end_start).has_tag(&tag), "end tag cleared");
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

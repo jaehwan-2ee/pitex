@@ -269,4 +269,56 @@ final class TeXSyntaxIndexTests: XCTestCase {
             XCTAssertEqual(runs.runs[runs.runIndex(containing: 8)].role, .math, opener)
         }
     }
+
+    func testMatchingEnvironmentPairHandlesNestingCommentsVerbatimAndOrphans() {
+        let text = [
+            "\\begin{itemize}",
+            "  % \\begin{itemize}",
+            "  \\begin{itemize}",
+            "    \\item inner",
+            "  \\end{itemize}",
+            "  \\begin{verbatim}",
+            "    \\end{itemize}",
+            "  \\end{verbatim}",
+            "\\end{itemize}",
+            "\\begin {align}",
+            "  x = 1",
+            "\\end{align}",
+            "\\begin{orphan}",
+        ].joined(separator: "\n") + "\n"
+        let index = lexed(Array(text.utf16), .latex)
+        let ns = text as NSString
+
+        let outerBegin = 0..<"\\begin{itemize}".utf16.count
+        let outerEndStart = ns.range(of: "\\end{itemize}", options: .backwards).location
+        let outerEnd = outerEndStart..<(outerEndStart + "\\end{itemize}".utf16.count)
+
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: outerBegin.lowerBound)?.0, outerBegin)
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: outerBegin.lowerBound)?.1, outerEnd)
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: outerBegin.upperBound)?.1, outerEnd)
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: outerEnd.lowerBound + 3)?.0, outerBegin)
+
+        let innerBeginStart = ns.range(of: "  \\begin{itemize}").location + 2
+        let innerBegin = innerBeginStart..<(innerBeginStart + "\\begin{itemize}".utf16.count)
+        let innerEndStart = ns.range(of: "  \\end{itemize}").location + 2
+        let innerEnd = innerEndStart..<(innerEndStart + "\\end{itemize}".utf16.count)
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: innerBegin.lowerBound + 2)?.1, innerEnd)
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: innerEnd.upperBound)?.0, innerBegin)
+
+        let commentPos = ns.range(of: "% \\begin{itemize}").location + 4
+        XCTAssertNil(index.matchingEnvironmentPair(in: text, at: commentPos))
+        let verbEndPos = ns.range(of: "    \\end{itemize}").location + 6
+        XCTAssertNil(index.matchingEnvironmentPair(in: text, at: verbEndPos))
+
+        let alignBeginStart = ns.range(of: "\\begin {align}").location
+        let alignBegin = alignBeginStart..<(alignBeginStart + "\\begin {align}".utf16.count)
+        let alignEndStart = ns.range(of: "\\end{align}").location
+        let alignEnd = alignEndStart..<(alignEndStart + "\\end{align}".utf16.count)
+        XCTAssertEqual(index.matchingEnvironmentPair(in: text, at: alignBegin.lowerBound + 2)?.1, alignEnd)
+
+        let orphanPos = ns.range(of: "\\begin{orphan}").location + 2
+        XCTAssertNil(index.matchingEnvironmentPair(in: text, at: orphanPos))
+        let plainPos = ns.range(of: "inner").location
+        XCTAssertNil(index.matchingEnvironmentPair(in: text, at: plainPos))
+    }
 }

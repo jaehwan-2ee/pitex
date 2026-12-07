@@ -299,6 +299,75 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         }
         return out
     }
+    /// If `utf16Offset` lies on or adjacent to a `\begin{name}` or `\end{name}`
+    /// outside comments and verbatim text, returns the UTF-16 spans of the
+    /// `(begin, end)` pair.
+    public func matchingEnvironmentPair(
+        in text: String,
+        at utf16Offset: Int
+    ) -> (Range<Int>, Range<Int>)? {
+        let units = Array(text.utf16)
+        var envs: [(span: Range<Int>, isBegin: Bool, name: String)] = []
+        var inVerbatim: String?
+        for mark in outline {
+            let isBegin: Bool
+            let name: String
+            switch mark.kind {
+            case .begin(let n): isBegin = true; name = n
+            case .end(let n): isBegin = false; name = n
+            case .section: continue
+            }
+            if let verb = inVerbatim {
+                if !isBegin && name == verb {
+                    inVerbatim = nil
+                } else {
+                    continue
+                }
+            } else if isBegin && (name == "verbatim" || name == "verbatim*" || name == "lstlisting" || name == "minted") {
+                inVerbatim = name
+            }
+            if let span = Self.environmentCommandSpan(in: units, from: mark.start, isBegin: isBegin) {
+                envs.append((span, isBegin, name))
+            }
+        }
+        guard let idx = envs.firstIndex(where: { $0.span.lowerBound <= utf16Offset && utf16Offset <= $0.span.upperBound }) else {
+            return nil
+        }
+        let anchor = envs[idx]
+        var depth = 1
+        if anchor.isBegin {
+            for entry in envs[(idx + 1)...] where entry.name == anchor.name {
+                depth += entry.isBegin ? 1 : -1
+                if depth == 0 { return (anchor.span, entry.span) }
+            }
+        } else {
+            for entry in envs[..<idx].reversed() where entry.name == anchor.name {
+                depth += entry.isBegin ? -1 : 1
+                if depth == 0 { return (entry.span, anchor.span) }
+            }
+        }
+        return nil
+    }
+
+    private static func environmentCommandSpan(
+        in units: [UInt16],
+        from start: Int,
+        isBegin: Bool
+    ) -> Range<Int>? {
+        var i = start + (isBegin ? 6 : 4)
+        while i < units.count {
+            let u = units[i]
+            if u == 0x20 || u == 0x09 || u == 0x0D || u == 0x0A { i += 1 } else { break }
+        }
+        guard i < units.count, units[i] == 0x7B else { return nil } // '{'
+        i += 1
+        while i < units.count, units[i] != 0x7D { // '}'
+            if units[i] == 0x0A { return nil }
+            i += 1
+        }
+        guard i < units.count, units[i] == 0x7D else { return nil }
+        return start..<(i + 1)
+    }
 }
 
 /// An anchor and the prose state there, with `skipUntil` stored relative
