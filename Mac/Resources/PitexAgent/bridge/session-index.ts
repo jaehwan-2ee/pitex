@@ -44,7 +44,7 @@ export function loadIndex(sessionDir: string): SessionIndex {
 /** Null when the file is missing, unreadable or not an index. */
 function readIndex(path: string): SessionIndex | null {
   try {
-    return parseIndex(readFileSync(path, "utf8"));
+    return parseIndex(retryTransientFs(() => readFileSync(path, "utf8")));
   } catch {
     return null;
   }
@@ -59,20 +59,48 @@ function parseIndex(text: string): SessionIndex | null {
   }
 }
 
-export function saveIndex(sessionDir: string, index: SessionIndex): void {
+const PAUSE = new Int32Array(new SharedArrayBuffer(4));
+/** Longer than any real update: a lock this old, or dated in the future, was left by a killed bridge. */
+const STALE_LOCK_MS = 3_000;
+/** Windows returns EPERM/EACCES/EBUSY when another process (a reader, antivirus, or a lock being unlinked) briefly holds the target open. */
+const LOCK_DENIED = new Set(["EPERM", "EACCES", "EBUSY"]);
+/** Tries (5 ms apart) before a denied create is taken for a folder that cannot be written. */
+const DENIED_TRIES = 40;
+/** Bounded backoff (< STALE_LOCK_MS) for Windows transient sharing errors on rename/read. */
+const FS_RETRY_DELAYS_MS = [1, 2, 4, 8, 16, 32, 50, 50, 50, 50, 50, 50, 100, 100, 100, 100];
+
+function retryTransientFs<T>(action: () => T): T {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return action();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (!LOCK_DENIED.has(code) || attempt >= FS_RETRY_DELAYS_MS.length) throw error;
+      Atomics.wait(PAUSE, 0, 0, FS_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+
+export function saveIndex(
+  sessionDir: string,
+  index: SessionIndex,
+  rename: (from: string, to: string) => void = renameSync
+): void {
   mkdirSync(sessionDir, { recursive: true });
   const target = indexPath(sessionDir);
   const tmp = `${target}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(index, null, 2)}\n`, "utf8");
-  renameSync(tmp, target);
+  try {
+    retryTransientFs(() => rename(tmp, target));
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Already removed or unreachable.
+    }
+    throw error;
+  }
 }
-
-/** Longer than any real update: a lock this old, or dated in the future, was left by a killed bridge. */
-const STALE_LOCK_MS = 3_000;
-/** What an exclusive create reports while Windows is still deleting the lock. A folder that cannot be written reports the same. */
-const LOCK_DENIED = new Set(["EPERM", "EACCES", "EBUSY"]);
-/** Tries (5 ms apart) before a denied create is taken for a folder that cannot be written. */
-const DENIED_TRIES = 40;
 
 /**
  * Load, change and save the index while holding `<index>.lock`, so two bridges on one project
@@ -86,7 +114,6 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWork
   mkdirSync(sessionDir, { recursive: true });
   const target = indexPath(sessionDir);
   const lock = `${target}.lock`;
-  const pause = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + 2 * STALE_LOCK_MS;
   let locked = false;
   let denied = 0;
@@ -102,18 +129,18 @@ function updateIndex(sessionDir: string, change: (index: SessionIndex, stillWork
       } catch {
         // Released, or still being deleted: retry.
       }
-      Atomics.wait(pause, 0, 0, 5);
+      Atomics.wait(PAUSE, 0, 0, 5);
     }
   }
   try {
     let text: string | null = null;
     try {
-      text = readFileSync(target, "utf8");
+      text = retryTransientFs(() => readFileSync(target, "utf8"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
     }
     const parsed = text === null ? null : parseIndex(text);
-    if (text !== null && !parsed) renameSync(target, `${target}.${Date.now()}.bad`);
+    if (text !== null && !parsed) retryTransientFs(() => renameSync(target, `${target}.${Date.now()}.bad`));
     const index = parsed ?? emptyIndex();
     const stillWorking = () => {
       try {

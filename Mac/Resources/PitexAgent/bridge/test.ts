@@ -24,6 +24,7 @@ import {
   appendUserMessage,
   loadIndex,
   rememberSession,
+  saveIndex,
   threadIdFor,
   writeSessionPrelude,
 } from "./session-index.ts";
@@ -63,18 +64,75 @@ test("bridges writing one session index at once keep every entry", async () => {
     // Few enough that the last writer's wait stays far inside the lock's bound on a slow runner.
     const perWriter = 15;
     const start = Date.now() + 1_000;
-    await Promise.all(
-      Array.from({ length: writers }, (_, writer) => {
-        const script = `import { rememberSession } from ${JSON.stringify(module)};
+    const readerScript = `import { loadIndex } from ${JSON.stringify(module)};
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${start} - Date.now()));
+const stop = Date.now() + 20_000;
+while (Date.now() < stop) loadIndex(${JSON.stringify(dir)});`;
+    const readers = Array.from({ length: 2 }, () =>
+      spawn(process.execPath, ["--input-type=module", "-e", readerScript], { stdio: "inherit" })
+    );
+    try {
+      await Promise.all(
+        Array.from({ length: writers }, (_, writer) => {
+          const script = `import { rememberSession } from ${JSON.stringify(module)};
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ${start} - Date.now()));
 for (let i = 0; i < ${perWriter}; i++) rememberSession(${JSON.stringify(dir)}, ${JSON.stringify(dir)} + "/w${writer}-" + i + ".jsonl", "t${writer}-" + i);`;
-        const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
-        return new Promise<void>((resolve, reject) =>
-          child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${writer} exited ${code}`))))
-        );
-      })
-    );
+          const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "inherit" });
+          return new Promise<void>((resolve, reject) =>
+            child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer ${writer} exited ${code}`))))
+          );
+        })
+      );
+    } finally {
+      for (const reader of readers) reader.kill();
+      await Promise.all(readers.map((reader) => new Promise<void>((resolve) => (reader.exitCode !== null || reader.signalCode !== null ? resolve() : reader.once("exit", () => resolve())))));
+    }
     assert.equal(Object.keys(loadIndex(dir).sessions).length, writers * perWriter);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("saveIndex retries transient EPERM/EBUSY/EACCES renames and removes its temp file on failure", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pitex-bridge-rename-"));
+  const fsError = (code: string) => Object.assign(new Error(code), { code });
+  try {
+    const index = { version: 1 as const, sessions: { "/a.jsonl": { threadId: "t1", updatedAt: "2026-12-07T00:00:00Z" } } };
+    const transient = ["EPERM", "EBUSY", "EACCES"];
+    let calls = 0;
+    saveIndex(dir, index, (from, to) => {
+      const code = transient[calls++];
+      if (code) throw fsError(code);
+      writeFileSync(to, readFileSync(from));
+      rmSync(from, { force: true });
+    });
+    assert.equal(calls, 4);
+    assert.equal(loadIndex(dir).sessions["/a.jsonl"]?.threadId, "t1");
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+
+    let nonTransientCalls = 0;
+    assert.throws(
+      () =>
+        saveIndex(dir, index, () => {
+          nonTransientCalls++;
+          throw fsError("ENOENT");
+        }),
+      { code: "ENOENT" }
+    );
+    assert.equal(nonTransientCalls, 1);
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+
+    let persistentCalls = 0;
+    assert.throws(
+      () =>
+        saveIndex(dir, index, () => {
+          persistentCalls++;
+          throw fsError("EPERM");
+        }),
+      { code: "EPERM" }
+    );
+    assert.ok(persistentCalls > 1);
+    assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
