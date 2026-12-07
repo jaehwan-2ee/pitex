@@ -840,8 +840,9 @@ public enum GitSupport {
     public static func gutterDiff(head: String, current: String) -> [Int: GitGutterMark] {
         var marks: [Int: GitGutterMark] = [:]
         if head == current { return marks }
-        let oldLines = head.split(separator: "\n", omittingEmptySubsequences: false)
-        let newLines = current.split(separator: "\n", omittingEmptySubsequences: false)
+        let oldLines = head.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+        let newLines = current.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+        if oldLines == newLines { return marks }
         var prefix = 0
         while prefix < oldLines.count, prefix < newLines.count, oldLines[prefix] == newLines[prefix] {
             prefix += 1
@@ -875,6 +876,7 @@ public enum GitSupport {
     }
 
     private static func myersLineMatches(_ am: [Substring], _ bm: [Substring], maxEdits: Int) -> [(Int, Int)]? {
+        if am.isEmpty || bm.isEmpty { return [] }
         let n = am.count
         let m = bm.count
         let limit = min(n + m, maxEdits)

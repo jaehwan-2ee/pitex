@@ -586,6 +586,15 @@ final class LineNumberGutterView: NSView {
             self?.refreshGitMarks()
             self?.needsDisplay = true
         })
+        if let storage = textView.textStorage {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSTextStorage.didProcessEditingNotification,
+                object: storage,
+                queue: .main
+            ) { [weak self] _ in
+                self?.refreshGitMarks()
+            })
+        }
         scrollView.contentView.postsBoundsChangedNotifications = true
         observers.append(NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,

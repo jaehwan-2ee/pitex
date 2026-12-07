@@ -1139,8 +1139,11 @@ pub fn gutter_diff(head: &str, current: &str) -> std::collections::BTreeMap<usiz
     if head == current {
         return marks;
     }
-    let old_lines: Vec<&str> = head.split('\n').collect();
-    let new_lines: Vec<&str> = current.split('\n').collect();
+    let old_lines: Vec<&str> = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let new_lines: Vec<&str> = current.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if old_lines == new_lines {
+        return marks;
+    }
     let prefix = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count();
     let old_rem = &old_lines[prefix..];
     let new_rem = &new_lines[prefix..];
@@ -1177,6 +1180,9 @@ pub fn gutter_diff(head: &str, current: &str) -> std::collections::BTreeMap<usiz
 }
 
 fn myers_line_matches(am: &[&str], bm: &[&str], max_edits: usize) -> Option<Vec<(usize, usize)>> {
+    if am.is_empty() || bm.is_empty() {
+        return Some(Vec::new());
+    }
     let (n, m) = (am.len() as isize, bm.len() as isize);
     let limit = ((n + m) as usize).min(max_edits) as isize;
     let offset = limit + 1;
@@ -1729,5 +1735,14 @@ mod tests {
 
         let del_top = gutter_diff("drop\nkeep\n", "keep\n");
         assert_eq!(del_top.get(&0), Some(&GitGutterMark::Deleted));
+
+        // CRLF vs LF must compare equal (Windows core.autocrlf=true).
+        assert!(gutter_diff("a\nb\nc\n", "a\r\nb\r\nc\r\n").is_empty());
+
+        // Pure large insert (>1024 lines) must not hit the Myers edit cap.
+        let big = "line\n".repeat(1200);
+        let big_marks = gutter_diff("", &big);
+        assert_eq!(big_marks.get(&0), Some(&GitGutterMark::Added));
+        assert_eq!(big_marks.get(&1199), Some(&GitGutterMark::Added));
     }
 }

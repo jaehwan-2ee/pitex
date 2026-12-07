@@ -1545,6 +1545,7 @@ impl AppState {
             Rc::new(RefCell::new(std::collections::BTreeMap::new()));
         let git_renderer = sourceview5::GutterRendererText::new();
         git_renderer.set_xalign(1.0);
+        git_renderer.set_width_request(6);
         {
             let marks = git_marks.clone();
             git_renderer.connect_query_data(move |renderer, _line_obj, line| {
@@ -6903,7 +6904,12 @@ impl AppState {
                     self.refresh_git_diff();
                 }
                 self.refresh_git_panel();
-                self.model.refresh_active_git_head();
+                if self.model.git_status.is_some() {
+                    self.model.refresh_active_git_head();
+                } else {
+                    self.model.git_head_text = None;
+                    self.refresh_git_gutter_marks();
+                }
             }
             WorkspaceMessage::GitHeadLoaded { path, request, text } => {
                 if self.model.apply_git_head_loaded(path, request, text) {

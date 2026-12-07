@@ -271,30 +271,15 @@ extension WorkspaceModel {
     func refreshActiveGitHead() {
         gitRuntime.headTask?.cancel()
         gitRuntime.headTask = nil
-        guard let docURL = activeDocumentURL else {
-            activeGitHeadText = nil
-            return
-        }
-        let dir: String
-        let relPath: String
-        if let remoteSync, let localRoot = projectURL {
-            let localBase = localRoot.standardizedFileURL.path
-            let docPath = docURL.standardizedFileURL.path
-            guard docPath.hasPrefix(localBase + "/") else {
-                activeGitHeadText = nil
-                return
-            }
-            dir = remoteSync.remoteRoot
-            relPath = "./" + String(docPath.dropFirst(localBase.count + 1))
-        } else {
-            dir = docURL.deletingLastPathComponent().path
-            relPath = "./" + docURL.lastPathComponent
-        }
+        activeGitHeadText = nil
+        guard let docURL = activeDocumentURL else { return }
+        let dir = docURL.deletingLastPathComponent()
+        let relPath = "./" + docURL.lastPathComponent
         let id = UUID()
         gitRuntime.headID = id
-        let remote = remoteSync
+        let remoteSync = remote?.sync
         gitRuntime.headTask = Task { [weak self] in
-            let output = await GitRunner.run(in: dir, remote: remote, args: GitSupport.headFileArgs(relPath))
+            let output = await GitRunner.run(GitSupport.headFileArgs(relPath), in: dir, remote: remoteSync)
             guard let self, self.gitRuntime.headID == id, self.activeDocumentURL == docURL else { return }
             let text: String? = (output.code == 0) ? output.stdout : nil
             if self.activeGitHeadText != text { self.activeGitHeadText = text }

@@ -531,8 +531,8 @@ impl WorkspaceModel {
     pub fn refresh_active_git_head(&mut self) {
         let request = self.git_head_request.get().wrapping_add(1);
         self.git_head_request.set(request);
+        self.git_head_text = None;
         let Some(doc) = self.active_document_url.clone() else {
-            self.git_head_text = None;
             return;
         };
         let Some(tx) = self.sink() else { return };

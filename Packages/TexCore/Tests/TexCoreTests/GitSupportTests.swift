@@ -384,5 +384,11 @@ final class GitSupportTests: XCTestCase {
 
         let delTop = GitSupport.gutterDiff(head: "drop\nkeep\n", current: "keep\n")
         XCTAssertEqual(delTop, [0: .deleted])
+
+        XCTAssertTrue(GitSupport.gutterDiff(head: "a\nb\nc\n", current: "a\r\nb\r\nc\r\n").isEmpty)
+        let big = String(repeating: "line\n", count: 1200)
+        let bigMarks = GitSupport.gutterDiff(head: "", current: big)
+        XCTAssertEqual(bigMarks[0], .added)
+        XCTAssertEqual(bigMarks[1199], .added)
     }
 }
