@@ -1166,9 +1166,9 @@ final class WorkspaceModel: ObservableObject {
             return nil
         }
         let centerPane: (root: NSView, target: NSView?)? = if gitDiff != nil {
-            find("pitex.pane.diff", in: root).map { ($0, firstFocusable(in: $0) ?? $0) }
+            find("pitex.pane.diff", in: root).map { (root: $0, target: firstFocusable(in: $0) ?? $0) }
         } else {
-            environment?.editor.textView.map { ($0, $0) }
+            environment?.editor.textView.map { (root: $0, target: $0) }
         }
         let panes: [(root: NSView, target: NSView?)] = [
             find("pitex.pane.sidebar", in: root).map { ($0, firstFocusable(in: $0)) },
