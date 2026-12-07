@@ -1,6 +1,7 @@
 import AppKit
 import AppPorts
 import CoreServices
+import EditorMacAdapter
 import RemoteCore
 import SettingsFeature
 import SwiftUI
@@ -121,6 +122,16 @@ final class SettingsStore: ObservableObject {
     }
     @Published var spellCheck: Bool {
         didSet { UserDefaults.standard.set(spellCheck, forKey: "pitex.pref.editor.spellCheck") }
+    }
+    /// The user snippet library; only a changed library is stored.
+    @Published var snippets: String {
+        didSet {
+            if snippets == SnippetLibrary.defaultText {
+                UserDefaults.standard.removeObject(forKey: SnippetLibrary.preferenceKey)
+            } else {
+                UserDefaults.standard.set(snippets, forKey: SnippetLibrary.preferenceKey)
+            }
+        }
     }
     /// A spell-checker language code, or "" to identify the language automatically.
     @Published var spellCheckLanguage: String {
@@ -318,6 +329,7 @@ final class SettingsStore: ObservableObject {
         minimap = true
         spellCheck = true
         spellCheckLanguage = ""
+        snippets = SnippetLibrary.defaultText
         inverseSyncHighlight = false
         forwardSyncHighlight = false
         autoSave = false
@@ -380,6 +392,7 @@ final class SettingsStore: ObservableObject {
         minimap = defaults.object(forKey: "pitex.pref.editor.minimap") as? Bool ?? true
         spellCheck = defaults.object(forKey: "pitex.pref.editor.spellCheck") as? Bool ?? true
         spellCheckLanguage = defaults.string(forKey: "pitex.pref.editor.spellCheckLanguage") ?? ""
+        snippets = defaults.string(forKey: SnippetLibrary.preferenceKey) ?? SnippetLibrary.defaultText
         Self.applySpellCheckLanguage(spellCheckLanguage)
         inverseSyncHighlight = defaults.bool(forKey: "pitex.pref.synctex.inverseHighlight")
         forwardSyncHighlight = defaults.bool(forKey: "pitex.pref.synctex.forwardHighlight")
@@ -820,6 +833,20 @@ struct SettingsView: View {
                 }
                 .disabled(!store.spellCheck)
                 Toggle("settings.editor.minimap", isOn: $store.minimap)
+            }
+            Section("settings.editor.snippets") {
+                TextEditor(text: $store.snippets)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(minHeight: 180)
+                    .accessibilityIdentifier("pitex.settings.snippets")
+                Text("settings.editor.snippets_hint")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(Array(SnippetLibrary.parse(store.snippets).errors.enumerated()), id: \.offset) { _, error in
+                    Text(Self.snippetErrorText(error))
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
             Section("settings.editor.session") {
                 Stepper(
@@ -1478,6 +1505,17 @@ struct SettingsView: View {
                 }
             }
         )
+    }
+
+    static func snippetErrorText(_ error: SnippetLibraryError) -> String {
+        let reason = switch error.kind {
+        case .missingTrigger: String(localized: "settings.editor.snippet_error.missing_trigger")
+        case .invalidTrigger: String(localized: "settings.editor.snippet_error.invalid_trigger")
+        case .duplicateTrigger: String(localized: "settings.editor.snippet_error.duplicate_trigger")
+        case .unterminated: String(localized: "settings.editor.snippet_error.unterminated")
+        case .strayText: String(localized: "settings.editor.snippet_error.stray_text")
+        }
+        return String(format: String(localized: "settings.editor.snippet_error"), String(error.line), reason)
     }
 
     /// The stored code stays selectable when its dictionary is gone, like Linux.

@@ -86,6 +86,55 @@ pub fn dynamic_tooltip(widget: &impl IsA<gtk4::Widget>, text: impl Fn() -> Optio
 // to do nothing.
 
 /// Single file picker filtered to TeX/BibTeX sources.
+pub fn pick_image_file(
+    window: Option<&gtk4::Window>,
+    title: &str,
+    initial_folder: &Path,
+    on_path: impl Fn(PathBuf) + 'static,
+) {
+    let filter = gtk4::FileFilter::new();
+    for ext in ["png", "jpg", "jpeg", "pdf", "eps", "svg", "gif", "webp"] {
+        #[cfg(feature = "modern-gtk")]
+        filter.add_suffix(ext);
+        #[cfg(not(feature = "modern-gtk"))]
+        filter.add_pattern(&format!("*.{ext}"));
+    }
+    #[cfg(feature = "modern-gtk")]
+    {
+        let dialog = gtk4::FileDialog::new();
+        dialog.set_title(title);
+        dialog.set_modal(true);
+        dialog.set_initial_folder(Some(&gtk4::gio::File::for_path(initial_folder)));
+        let filters = gtk4::gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+        dialog.set_filters(Some(&filters));
+        dialog.set_default_filter(Some(&filter));
+        dialog.open(window, gtk4::gio::Cancellable::NONE, move |result| {
+            if let Ok(file) = result {
+                if let Some(path) = file.path() {
+                    on_path(path);
+                }
+            }
+        });
+        return;
+    }
+    #[cfg(not(feature = "modern-gtk"))]
+    {
+        let dialog = chooser_dialog(window, title, gtk4::FileChooserAction::Open, "Open");
+        let _ = dialog.set_current_folder(Some(&gtk4::gio::File::for_path(initial_folder)));
+        dialog.add_filter(&filter);
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                if let Some(path) = d.file().and_then(|f| f.path()) {
+                    on_path(path);
+                }
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+}
+
 pub fn pick_source_file(
     window: Option<&gtk4::Window>,
     title: &str,
