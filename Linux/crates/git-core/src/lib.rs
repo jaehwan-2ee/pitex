@@ -229,8 +229,14 @@ pub fn log_args(limit: usize) -> [String; 8] {
     ]
 }
 
+/// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
+/// and leading colons (`:foo.tex`) match only that exact file.
+pub fn literal_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
 pub fn stage_args(path: &str) -> [String; 3] {
-    ["add".into(), "--".into(), path.into()]
+    ["add".into(), "--".into(), literal_pathspec(path)]
 }
 /// `restore --staged` fails on repositories with no commits — callers
 /// retry with `reset HEAD --` (see `unstage_fallback_args`).
@@ -1496,11 +1502,11 @@ pub fn parse_blame_porcelain(raw: &str) -> Option<GitBlameLine> {
 }
 
 pub fn checkout_ours_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "--ours".into(), "--".into(), path.into()]
+    ["checkout".into(), "--ours".into(), "--".into(), literal_pathspec(path)]
 }
 
 pub fn checkout_theirs_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "--theirs".into(), "--".into(), path.into()]
+    ["checkout".into(), "--theirs".into(), "--".into(), literal_pathspec(path)]
 }
 
 /// One Git merge-conflict marker block (`<<<<<<<` ... `=======` ... `>>>>>>>`).
@@ -2207,8 +2213,10 @@ mod tests {
         let uncomm = parse_blame_porcelain("0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n").unwrap();
         assert!(uncomm.uncommitted);
 
-        assert_eq!(checkout_ours_args("main.tex"), ["checkout", "--ours", "--", "main.tex"]);
-        assert_eq!(checkout_theirs_args("main.tex"), ["checkout", "--theirs", "--", "main.tex"]);
+        assert_eq!(checkout_ours_args("main.tex"), ["checkout", "--ours", "--", ":(literal)main.tex"]);
+        assert_eq!(checkout_theirs_args("main.tex"), ["checkout", "--theirs", "--", ":(literal)main.tex"]);
+        assert_eq!(stage_args("chapter[1].tex"), ["add", "--", ":(literal)chapter[1].tex"]);
+        assert_eq!(stage_args(":colon.tex"), ["add", "--", ":(literal):colon.tex"]);
 
         let conflicted = "before\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> branch\nafter\n";
         let blocks = find_conflict_blocks(conflicted);
@@ -2234,5 +2242,12 @@ mod tests {
         // Banner "========" is not a conflict separator.
         let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n";
         assert!(find_conflict_blocks(banner).is_empty());
+
+        // CRLF merge conflicts must be detected and resolved while preserving CRLF endings.
+        let crlf = "before\r\n<<<<<<< HEAD\r\nours line\r\n||||||| base\r\nbase line\r\n=======\r\ntheirs line\r\n>>>>>>> branch\r\nafter\r\n";
+        assert_eq!(find_conflict_blocks(crlf).len(), 1);
+        assert_eq!(resolve_conflict_at_line(crlf, 2, GitConflictChoice::Current).unwrap(), "before\r\nours line\r\nafter\r\n");
+        assert_eq!(resolve_conflict_at_line(crlf, 2, GitConflictChoice::Incoming).unwrap(), "before\r\ntheirs line\r\nafter\r\n");
+        assert_eq!(resolve_conflict_at_line(crlf, 0, GitConflictChoice::Both).unwrap(), "before\r\nours line\r\ntheirs line\r\nafter\r\n");
     }
 }

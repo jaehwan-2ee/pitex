@@ -472,8 +472,10 @@ final class GitSupportTests: XCTestCase {
         let uncomm = GitSupport.parseBlamePorcelain("0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n")
         XCTAssertEqual(uncomm?.uncommitted, true)
 
-        XCTAssertEqual(GitSupport.checkoutOursArgs("main.tex"), ["checkout", "--ours", "--", "main.tex"])
-        XCTAssertEqual(GitSupport.checkoutTheirsArgs("main.tex"), ["checkout", "--theirs", "--", "main.tex"])
+        XCTAssertEqual(GitSupport.checkoutOursArgs("main.tex"), ["checkout", "--ours", "--", ":(literal)main.tex"])
+        XCTAssertEqual(GitSupport.checkoutTheirsArgs("main.tex"), ["checkout", "--theirs", "--", ":(literal)main.tex"])
+        XCTAssertEqual(GitSupport.stageArgs("chapter[1].tex"), ["add", "--", ":(literal)chapter[1].tex"])
+        XCTAssertEqual(GitSupport.stageArgs(":colon.tex"), ["add", "--", ":(literal):colon.tex"])
 
         let conflicted = "before\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> branch\nafter\n"
         XCTAssertEqual(GitSupport.findConflictBlocks(conflicted).count, 1)
@@ -494,5 +496,12 @@ final class GitSupportTests: XCTestCase {
 
         let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n"
         XCTAssertTrue(GitSupport.findConflictBlocks(banner).isEmpty)
+
+        // #18: CRLF merge conflicts must be detected and resolved while preserving CRLF endings.
+        let crlf = "before\r\n<<<<<<< HEAD\r\nours line\r\n||||||| base\r\nbase line\r\n=======\r\ntheirs line\r\n>>>>>>> branch\r\nafter\r\n"
+        XCTAssertEqual(GitSupport.findConflictBlocks(crlf).count, 1)
+        XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 2, choice: .current), "before\r\nours line\r\nafter\r\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 2, choice: .incoming), "before\r\ntheirs line\r\nafter\r\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: crlf, caretLine: 0, choice: .both), "before\r\nours line\r\ntheirs line\r\nafter\r\n")
     }
 }

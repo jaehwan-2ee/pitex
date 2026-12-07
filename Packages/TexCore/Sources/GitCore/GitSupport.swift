@@ -283,7 +283,11 @@ public enum GitSupport {
         return [engine, "-norc", "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
     }
 
-    public static func stageArgs(_ path: String) -> [String] { ["add", "--", path] }
+    /// Encodes `path` as a Git literal pathspec so glob characters (`[1]`, `*`, `?`)
+    /// and leading colons (`:foo.tex`) match only that exact file.
+    public static func literalPathspec(_ path: String) -> String { ":(literal)\(path)" }
+
+    public static func stageArgs(_ path: String) -> [String] { ["add", "--", literalPathspec(path)] }
     /// `restore --staged` fails on repositories with no commits — callers
     /// retry with `reset HEAD --` (see `unstageFallbackArgs`).
     public static func unstageArgs(_ path: String) -> [String] { ["restore", "--staged", "--", path] }
@@ -1133,27 +1137,51 @@ public enum GitSupport {
     }
 
     public static func checkoutOursArgs(_ path: String) -> [String] {
-        ["checkout", "--ours", "--", path]
+        ["checkout", "--ours", "--", literalPathspec(path)]
     }
 
     public static func checkoutTheirsArgs(_ path: String) -> [String] {
-        ["checkout", "--theirs", "--", path]
+        ["checkout", "--theirs", "--", literalPathspec(path)]
+    }
+
+    private static func splitLinesPreservingEndings(_ text: String) -> [(content: Substring, raw: Substring)] {
+        var result: [(content: Substring, raw: Substring)] = []
+        let scalars = text.unicodeScalars
+        var lineStart = scalars.startIndex
+        var idx = lineStart
+        while idx < scalars.endIndex {
+            if scalars[idx] == "\n" {
+                let contentEnd = (idx > lineStart && scalars[scalars.index(before: idx)] == "\r")
+                    ? scalars.index(before: idx)
+                    : idx
+                let next = scalars.index(after: idx)
+                result.append((content: text[lineStart..<contentEnd], raw: text[lineStart..<next]))
+                lineStart = next
+                idx = next
+            } else {
+                idx = scalars.index(after: idx)
+            }
+        }
+        if lineStart < scalars.endIndex {
+            result.append((content: text[lineStart..<scalars.endIndex], raw: text[lineStart..<scalars.endIndex]))
+        }
+        return result
     }
 
     public static func findConflictBlocks(_ text: String) -> [GitConflictBlock] {
         guard text.contains("<<<<<<<") else { return [] }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let lines = splitLinesPreservingEndings(text)
         var blocks: [GitConflictBlock] = []
         var i = 0
         while i < lines.count {
-            if lines[i].hasPrefix("<<<<<<<") {
+            if lines[i].content.hasPrefix("<<<<<<<") {
                 let start = i
                 var base: Int?
                 var sep: Int?
                 var end: Int?
                 var j = i + 1
                 while j < lines.count {
-                    let raw = lines[j].hasSuffix("\r") ? String(lines[j].dropLast()) : lines[j]
+                    let raw = lines[j].content
                     if raw.hasPrefix("<<<<<<<") { break }
                     if sep == nil, base == nil, raw.hasPrefix("|||||||") {
                         base = j
@@ -1167,8 +1195,8 @@ public enum GitSupport {
                 }
                 if let sepLine = sep, let endLine = end {
                     let currentEnd = base ?? sepLine
-                    let current = lines[(start + 1) ..< currentEnd].joined(separator: "\n")
-                    let incoming = lines[(sepLine + 1) ..< endLine].joined(separator: "\n")
+                    let current = lines[(start + 1) ..< currentEnd].map { String($0.content) }.joined(separator: "\n")
+                    let incoming = lines[(sepLine + 1) ..< endLine].map { String($0.content) }.joined(separator: "\n")
                     blocks.append(GitConflictBlock(
                         startLine: start, currentEnd: currentEnd, sepLine: sepLine, endLine: endLine,
                         current: current, incoming: incoming
@@ -1187,21 +1215,37 @@ public enum GitSupport {
         guard let block = blocks.first(where: { caretLine >= $0.startLine && caretLine <= $0.endLine }) ?? blocks.first else {
             return nil
         }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        var out: [String] = Array(lines[0 ..< block.startLine])
-        let hasCurrent = block.startLine + 1 < block.currentEnd
-        let hasIncoming = block.sepLine + 1 < block.endLine
+        let lines = splitLinesPreservingEndings(text)
+        var out = ""
+        out.reserveCapacity(text.utf8.count)
+        for line in lines[0 ..< block.startLine] {
+            out.append(contentsOf: line.raw)
+        }
+        var replacement: [(content: Substring, raw: Substring)] = []
         switch choice {
         case .current:
-            if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            replacement.append(contentsOf: lines[(block.startLine + 1) ..< block.currentEnd])
         case .incoming:
-            if hasIncoming { out.append(contentsOf: block.incoming.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            replacement.append(contentsOf: lines[(block.sepLine + 1) ..< block.endLine])
         case .both:
-            if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
-            if hasIncoming { out.append(contentsOf: block.incoming.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            replacement.append(contentsOf: lines[(block.startLine + 1) ..< block.currentEnd])
+            replacement.append(contentsOf: lines[(block.sepLine + 1) ..< block.endLine])
         }
-        out.append(contentsOf: lines[(block.endLine + 1)...])
-        return out.joined(separator: "\n")
+        let endHasNoNewline = block.endLine == lines.count - 1
+            && lines[block.endLine].raw.endIndex == lines[block.endLine].content.endIndex
+        for (idx, line) in replacement.enumerated() {
+            if endHasNoNewline && idx == replacement.count - 1 {
+                out.append(contentsOf: line.content)
+            } else {
+                out.append(contentsOf: line.raw)
+            }
+        }
+        if block.endLine + 1 < lines.count {
+            for line in lines[(block.endLine + 1)...] {
+                out.append(contentsOf: line.raw)
+            }
+        }
+        return out
     }
 }
 

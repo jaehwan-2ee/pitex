@@ -1553,6 +1553,50 @@ mod tests {
     }
 
     #[test]
+    fn conflict_resolve_uses_literal_pathspec_for_globs_and_leading_colon() {
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("chapter[1].tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("chapter1.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join(":colon.tex"), "base\n").unwrap();
+        project.commit("base");
+
+        run_git(&project.0, ["checkout", "-b", "incoming"]).unwrap();
+        std::fs::write(project.0.join("chapter[1].tex"), "incoming-bracket\n").unwrap();
+        std::fs::write(project.0.join("chapter1.tex"), "incoming-plain\n").unwrap();
+        std::fs::write(project.0.join(":colon.tex"), "incoming-colon\n").unwrap();
+        project.commit("incoming");
+
+        run_git(&project.0, ["checkout", "-"]).unwrap();
+        std::fs::write(project.0.join("chapter[1].tex"), "ours-bracket\n").unwrap();
+        std::fs::write(project.0.join("chapter1.tex"), "ours-plain\n").unwrap();
+        std::fs::write(project.0.join(":colon.tex"), "ours-colon\n").unwrap();
+        project.commit("ours");
+
+        // Trigger real merge conflicts on all three files.
+        let _ = run_git(&project.0, ["merge", "incoming"]);
+        // User starts hand-resolving chapter1.tex before accepting ours on chapter[1].tex.
+        std::fs::write(project.0.join("chapter1.tex"), "hand-edited\n").unwrap();
+
+        run_git(&project.0, git_core::checkout_ours_args("chapter[1].tex")).unwrap();
+        run_git(&project.0, git_core::stage_args("chapter[1].tex")).unwrap();
+
+        assert_eq!(std::fs::read_to_string(project.0.join("chapter[1].tex")).unwrap(), "ours-bracket\n");
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("chapter1.tex")).unwrap(),
+            "hand-edited\n",
+            "resolving chapter[1].tex must not overwrite chapter1.tex"
+        );
+        let status = run_git(&project.0, ["status", "--porcelain"]).unwrap();
+        assert!(status.contains("UU chapter1.tex"), "chapter1.tex must remain conflicted, got:\n{status}");
+
+        // Leading colon filename must also resolve and stage cleanly.
+        run_git(&project.0, git_core::checkout_theirs_args(":colon.tex")).unwrap();
+        run_git(&project.0, git_core::stage_args(":colon.tex")).unwrap();
+        assert_eq!(std::fs::read_to_string(project.0.join(":colon.tex")).unwrap(), "incoming-colon\n");
+    }
+
+    #[test]
     fn latexdiff_preserves_existing_diff_file_blocks_latexmkrc_and_rejects_unsafe_names() {
         let project = TestProject::new();
         project.init();
