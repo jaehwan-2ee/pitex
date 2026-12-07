@@ -183,6 +183,17 @@
 "accessibility.send_message" = "Enviar mensaje al asistente";
 "accessibility.on" = "Activado";
 "accessibility.off" = "Desactivado";
+"accessibility.gutter" = "Margen del editor";
+"accessibility.fold.expanded" = "Plegar regi\U00F3n en la l\U00EDnea %@";
+"accessibility.fold.collapsed" = "Desplegar regi\U00F3n en la l\U00EDnea %@";
+"accessibility.fold.chip" = "Desplegar regi\U00F3n en la l\U00EDnea %@ (%@ l\U00EDneas ocultas)";
+"accessibility.issue.error" = "Error en la l\U00EDnea %@";
+"accessibility.issue.warning" = "Advertencia en la l\U00EDnea %@";
+"accessibility.folded" = "L\U00EDnea %@ plegada";
+"accessibility.unfolded" = "L\U00EDnea %@ desplegada";
+"command.toggle_fold" = "Alternar plegado";
+"command.focus_next_pane" = "Enfocar panel siguiente";
+"command.focus_previous_pane" = "Enfocar panel anterior";
 
 "build.issues" = "Problemas";
 

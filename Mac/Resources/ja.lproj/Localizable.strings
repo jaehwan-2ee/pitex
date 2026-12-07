@@ -164,6 +164,17 @@
 "accessibility.send_message" = "アシスタントメッセージを送信";
 "accessibility.on" = "オン";
 "accessibility.off" = "オフ";
+"accessibility.gutter" = "\U30A8\U30C7\U30A3\U30BF\U4F59\U767D";
+"accessibility.fold.expanded" = "%@\U884C\U76EE\U306E\U9818\U57DF\U3092\U6298\U308A\U305F\U305F\U3080";
+"accessibility.fold.collapsed" = "%@\U884C\U76EE\U306E\U9818\U57DF\U3092\U5C55\U958B";
+"accessibility.fold.chip" = "%@\U884C\U76EE\U306E\U9818\U57DF\U3092\U5C55\U958B\UFF08%@\U884C\U975E\U8868\U793A\UFF09";
+"accessibility.issue.error" = "%@\U884C\U76EE\U306E\U30A8\U30E9\U30FC";
+"accessibility.issue.warning" = "%@\U884C\U76EE\U306E\U8B66\U544A";
+"accessibility.folded" = "%@\U884C\U76EE\U3092\U6298\U308A\U305F\U305F\U307F\U307E\U3057\U305F";
+"accessibility.unfolded" = "%@\U884C\U76EE\U3092\U5C55\U958B\U3057\U307E\U3057\U305F";
+"command.toggle_fold" = "\U6298\U308A\U305F\U305F\U307F\U3092\U5207\U308A\U66FF\U3048";
+"command.focus_next_pane" = "\U6B21\U306E\U30DA\U30A4\U30F3\U306B\U30D5\U30A9\U30FC\U30AB\U30B9";
+"command.focus_previous_pane" = "\U524D\U306E\U30DA\U30A4\U30F3\U306B\U30D5\U30A9\U30FC\U30AB\U30B9";
 
 "build.issues" = "問題";
 

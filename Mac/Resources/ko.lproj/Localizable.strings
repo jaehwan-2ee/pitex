@@ -164,6 +164,17 @@
 "accessibility.send_message" = "어시스턴트 메시지 보내기";
 "accessibility.on" = "켜짐";
 "accessibility.off" = "꺼짐";
+"accessibility.gutter" = "\UD3B8\UC9D1\UAE30 \UC5EC\UBC31";
+"accessibility.fold.expanded" = "%@\UBC88 \UC904 \UC601\UC5ED \UC811\UAE30";
+"accessibility.fold.collapsed" = "%@\UBC88 \UC904 \UC601\UC5ED \UD3BC\UCE58\UAE30";
+"accessibility.fold.chip" = "%@\UBC88 \UC904 \UC601\UC5ED \UD3BC\UCE58\UAE30 (%@\UC904 \UC228\UAE40)";
+"accessibility.issue.error" = "%@\UBC88 \UC904 \UC624\UB958";
+"accessibility.issue.warning" = "%@\UBC88 \UC904 \UACBD\UACE0";
+"accessibility.folded" = "%@\UBC88 \UC904 \UC811\UD798";
+"accessibility.unfolded" = "%@\UBC88 \UC904 \UD3BC\UCCD0\UC9D0";
+"command.toggle_fold" = "\UC811\UAE30 \UD1A0\UAE00";
+"command.focus_next_pane" = "\UB2E4\UC74C \UCC3D\UC73C\UB85C \UD3EC\UCEE4\UC2A4 \UC774\UB3D9";
+"command.focus_previous_pane" = "\UC774\UC804 \UCC3D\UC73C\UB85C \UD3EC\UCEE4\UC2A4 \UC774\UB3D9";
 
 "build.issues" = "문제";
 

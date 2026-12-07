@@ -183,6 +183,17 @@
 "accessibility.send_message" = "发送助手消息";
 "accessibility.on" = "开";
 "accessibility.off" = "关";
+"accessibility.gutter" = "\U7F16\U8F91\U5668\U8FB9\U680F";
+"accessibility.fold.expanded" = "\U6298\U53E0\U7B2C %@ \U884C\U533A\U57DF";
+"accessibility.fold.collapsed" = "\U5C55\U5F00\U7B2C %@ \U884C\U533A\U57DF";
+"accessibility.fold.chip" = "\U5C55\U5F00\U7B2C %@ \U884C\U533A\U57DF\UFF08\U9690\U85CF %@ \U884C\UFF09";
+"accessibility.issue.error" = "\U7B2C %@ \U884C\U9519\U8BEF";
+"accessibility.issue.warning" = "\U7B2C %@ \U884C\U8B66\U544A";
+"accessibility.folded" = "\U5DF2\U6298\U53E0\U7B2C %@ \U884C";
+"accessibility.unfolded" = "\U5DF2\U5C55\U5F00\U7B2C %@ \U884C";
+"command.toggle_fold" = "\U5207\U6362\U6298\U53E0";
+"command.focus_next_pane" = "\U805A\U7126\U4E0B\U4E00\U4E2A\U7A97\U683C";
+"command.focus_previous_pane" = "\U805A\U7126\U4E0A\U4E00\U4E2A\U7A97\U683C";
 
 "build.issues" = "问题";
 

@@ -1080,6 +1080,39 @@ final class WorkspaceModel: ObservableObject {
         textView.didChangeText()
     }
 
+    /// Edit ▸ Toggle Fold — the keyboard path to the gutter's triangles.
+    func toggleFoldAtCaret() {
+        (environment?.editor.textView.layoutManager?.delegate as? FoldEngine)?.toggleAtCaret()
+    }
+
+    /// View ▸ Focus Next/Previous Pane (F6/⇧F6): sidebar, editor, console,
+    /// PDF, in screen order, skipping hidden panes.
+    func focusPane(forward: Bool) {
+        guard let window, let root = window.contentView else { return }
+        func find(_ id: String, in view: NSView) -> NSView? {
+            if view.identifier?.rawValue == id { return view }
+            for child in view.subviews { if let hit = find(id, in: child) { return hit } }
+            return nil
+        }
+        func firstFocusable(in view: NSView) -> NSView? {
+            if view.acceptsFirstResponder, !view.isHiddenOrHasHiddenAncestor, view.canBecomeKeyView { return view }
+            for child in view.subviews { if let hit = firstFocusable(in: child) { return hit } }
+            return nil
+        }
+        let editor = environment?.editor.textView
+        let panes: [(root: NSView, target: NSView?)] = [
+            find("pitex.pane.sidebar", in: root).map { ($0, firstFocusable(in: $0)) },
+            editor.map { ($0, $0) },
+            find("pitex.pane.console", in: root).map { ($0, firstFocusable(in: $0)) },
+            find("pitex.pane.inspector", in: root).map { ($0, firstFocusable(in: $0)) },
+        ].compactMap { $0 }.filter { $0.target != nil && $0.root.window === window && !$0.root.isHiddenOrHasHiddenAncestor }
+        let responder = window.firstResponder as? NSView
+        let current = panes.firstIndex { pane in responder.map { $0 === pane.root || $0.isDescendant(of: pane.root) } ?? false }
+        guard let index = PaneFocus.next(current: current, count: panes.count, forward: forward),
+              let target = panes[index].target else { return }
+        window.makeFirstResponder(target)
+    }
+
     func open(_ selectedURL: URL) async {
         guard let generation = await close(), documentLoadGeneration == generation else { return }
         phase = .loading(selectedURL)
@@ -4850,6 +4883,9 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut(shortcut("comment"))
                 .disabled(workspace.documentSaveState == nil)
+            Button("command.toggle_fold") { workspace.toggleFoldAtCaret() }
+                .keyboardShortcut("[", modifiers: [.command, .option])
+                .disabled(workspace.documentSaveState == nil)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
                 .keyboardShortcut("l")
@@ -4918,6 +4954,13 @@ private struct WorkspaceCommandContent: Commands {
                 .disabled(!workspace.hasProject)
             Button("command.find_in_project") { workspace.showProjectSearch() }
                 .keyboardShortcut(shortcut("projectfind"))
+                .disabled(!workspace.hasProject)
+            Divider()
+            Button("command.focus_next_pane") { workspace.focusPane(forward: true) }
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [])
+                .disabled(!workspace.hasProject)
+            Button("command.focus_previous_pane") { workspace.focusPane(forward: false) }
+                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(NSF6FunctionKey)!)), modifiers: [.shift])
                 .disabled(!workspace.hasProject)
         }
         CommandGroup(replacing: .appSettings) {

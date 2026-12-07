@@ -823,6 +823,7 @@ private final class WorkspaceNativeSplitView: NSSplitView {
                 host.rootView = content
             } else {
                 let host = NSHostingView(rootView: content)
+                host.identifier = NSUserInterfaceItemIdentifier("pitex.pane.\(pane)")
                 host.sizingOptions = []
                 host.autoresizingMask = []
                 hosts[pane] = host
@@ -1015,6 +1016,7 @@ private final class EditorConsoleNativeSplitView: NSSplitView {
                 consoleHost.rootView = console
             } else {
                 let host = Self.makeHost()
+                host.identifier = NSUserInterfaceItemIdentifier("pitex.pane.console")
                 host.rootView = console
                 consoleHost = host
                 addArrangedSubview(host)
