@@ -2382,7 +2382,17 @@ impl AppState {
     pub fn refresh_after_document_change(&mut self) {
         // The resolved main document may have changed with the edit.
         self.sync_equation_preview();
+        let clean = self
+            .model
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
+        if !clean && self.model.active_line_blame.is_some() {
+            self.model.git_blame_request.set(self.model.git_blame_request.get().wrapping_add(1));
+            self.model.active_line_blame = None;
+        }
         self.refresh_footer();
+        self.refresh_blame_footer();
         self.refresh_tabs();
         self.refresh_sidebar();
         self.refresh_conflict_banner();
@@ -6446,9 +6456,19 @@ impl AppState {
 
     pub fn refresh_blame_footer(&self) {
         let has_doc = self.model.active_document_url.is_some();
+        let clean = self
+            .model
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
         UI.with(|ui| {
             if let Some(btn) = ui.footer_blame_btn.borrow().as_ref() {
                 btn.set_visible(has_doc);
+                btn.set_sensitive(has_doc && clean);
+                btn.set_tooltip_text(Some(&tr(
+                    self.language,
+                    if clean { "git.blame" } else { "git.blame_unsaved" },
+                )));
             }
             if let Some(btn) = ui.footer_blame_text.borrow().as_ref() {
                 if has_doc {

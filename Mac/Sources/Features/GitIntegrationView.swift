@@ -365,6 +365,10 @@ extension WorkspaceModel {
             activeLineBlame = nil
             return
         }
+        guard documentSaveState == .clean else {
+            activeLineBlame = String(localized: "git.blame_unsaved")
+            return
+        }
         let line = max(1, caret.status?.line ?? 1)
         let dir = docURL.deletingLastPathComponent()
         let relPath = "./" + docURL.lastPathComponent
@@ -373,7 +377,7 @@ extension WorkspaceModel {
         let remoteSync = remote?.sync
         gitRuntime.blameTask = Task { [weak self] in
             let out = await GitRunner.run(GitSupport.blameLineArgs(relPath, line: line), in: dir, remote: remoteSync)
-            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL else { return }
+            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL, self.documentSaveState == .clean else { return }
             guard out.code == 0, let info = GitSupport.parseBlamePorcelain(out.stdout) else {
                 self.activeLineBlame = nil
                 return

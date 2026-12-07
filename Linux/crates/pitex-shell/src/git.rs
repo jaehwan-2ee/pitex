@@ -780,6 +780,14 @@ impl WorkspaceModel {
             self.active_line_blame = None;
             return;
         };
+        let is_clean = self
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
+        if !is_clean {
+            self.active_line_blame = Some(crate::l10n::tr(self.language, "git.blame_unsaved"));
+            return;
+        }
         let Some(tx) = self.sink() else { return };
         let (dir, rel_path) = if let Some(remote) = self.remote.as_ref() {
             let Some(local_root) = self.project_url.as_ref() else { return };
@@ -810,7 +818,14 @@ impl WorkspaceModel {
     }
 
     pub fn apply_git_blame_loaded(&mut self, path: PathBuf, request: u64, text: Option<String>) -> bool {
-        if request != self.git_blame_request.get() || self.active_document_url.as_ref() != Some(&path) {
+        let is_clean = self
+            .document_snapshot
+            .as_ref()
+            .is_some_and(|s| s.save_state == document_session_core::DocumentSaveState::Clean);
+        if !is_clean
+            || request != self.git_blame_request.get()
+            || self.active_document_url.as_ref() != Some(&path)
+        {
             return false;
         }
         self.active_line_blame = text;
@@ -1227,6 +1242,7 @@ impl AppState {
             (buf.iter_at_mark(&buf.get_insert()).line().max(0) + 1) as usize
         }).unwrap_or(1);
         self.model.blame_line(line);
+        self.refresh_blame_footer();
     }
     pub fn git_switch(&mut self, branch: &str) {
         self.model.git_switch(branch);
@@ -1724,6 +1740,56 @@ mod tests {
         run_verified_stash_drop(&root, &runner, &after_pop[0], "stale").unwrap();
         let empty = git_core::parse_stash_list(&run_git(&project.0, git_core::stash_list_args()).unwrap());
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn blame_line_refuses_unsaved_buffer_and_discards_stale_reply() {
+        let project = TestProject::new();
+        project.init();
+        let main = project.0.join("main.tex");
+        std::fs::write(&main, "line 1\nline 2\n").unwrap();
+        project.commit("initial");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.active_document_url = Some(main.clone());
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let session = document_session_core::DocumentSession::new(&file, "line 1\nline 2\n".into(), None);
+        let mut dirty_snap = session.snapshot();
+        dirty_snap.save_state = document_session_core::DocumentSaveState::Dirty;
+        model.document_snapshot = Some(dirty_snap);
+        assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, document_session_core::DocumentSaveState::Dirty);
+
+        // #22: blaming an unsaved buffer must not run git blame against the stale disk file.
+        model.blame_line(2);
+        assert_eq!(
+            model.active_line_blame.as_deref(),
+            Some(crate::l10n::tr(model.language, "git.blame_unsaved").as_str())
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "must not spawn git blame for dirty buffer");
+
+        // An in-flight reply arriving after the buffer became dirty must be discarded.
+        let req = model.git_blame_request.get();
+        assert!(!model.apply_git_blame_loaded(main.clone(), req, Some("Wrong Author".into())));
+        assert_ne!(model.active_line_blame.as_deref(), Some("Wrong Author"));
+
+        // Once clean, blame runs normally and populates the committed author.
+        let clean_session = document_session_core::DocumentSession::new(&file, "line 1\nline 2\n".into(), None);
+        model.document_snapshot = Some(clean_session.snapshot());
+        model.blame_line(1);
+        let msg = rx.recv_timeout(Duration::from_secs(5)).expect("clean blame should send reply");
+        match msg {
+            WorkspaceMessage::GitBlameLoaded { path, request, text } => {
+                assert!(model.apply_git_blame_loaded(path, request, text));
+                assert!(model.active_line_blame.as_deref().unwrap_or("").contains("Git Service Test"));
+            }
+            other => panic!("expected GitBlameLoaded, got {other:?}"),
+        }
     }
 
     #[test]

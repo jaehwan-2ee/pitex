@@ -615,10 +615,12 @@ struct WorkspaceView: View {
                     .accessibilityIdentifier("pitex.editor.inlineCompletionNotice")
             }
             if workspace.documentSaveState != nil {
+                let blameDirty = workspace.documentSaveState != .clean
                 Button { workspace.blameCurrentLine() } label: {
                     Image(systemName: "person.text.rectangle")
                 }
-                .help(String(localized: "git.blame"))
+                .disabled(blameDirty)
+                .help(String(localized: blameDirty ? "git.blame_unsaved" : "git.blame"))
                 .accessibilityIdentifier("pitex.editor.blame")
                 if let blame = workspace.activeLineBlame {
                     Button { workspace.dismissLineBlame() } label: {
