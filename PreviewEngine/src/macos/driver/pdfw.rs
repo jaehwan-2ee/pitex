@@ -360,6 +360,7 @@ pub unsafe extern "C" fn pdfw_end(mut w: *mut pdfw) {
         (*w).out,
         b"\nendobj\n\0" as *const u8 as *const ::core::ffi::c_char,
     );
+    pdf_objects::ObjectStreams::end(w, (*(*w).out).len);
 }
 #[no_mangle]
 pub unsafe extern "C" fn pdfw_stream_deflated(
