@@ -829,4 +829,177 @@ public enum GitSupport {
     public static func parseBranches(_ raw: String) -> [String] {
         raw.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
+
+    public static func stashListArgs() -> [String] {
+        ["stash", "list", "--format=%gd%x1f%s%x1f%cr"]
+    }
+
+    public static func stashPushArgs(_ message: String = "") -> [String] {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? ["stash", "push", "-u"] : ["stash", "push", "-u", "-m", trimmed]
+    }
+
+    public static func stashPopArgs(_ reference: String) -> [String] {
+        ["stash", "pop", reference]
+    }
+
+    public static func stashDropArgs(_ reference: String) -> [String] {
+        ["stash", "drop", reference]
+    }
+
+    public static func parseStashList(_ raw: String) -> [GitStashEntry] {
+        raw.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: "\u{1f}", maxSplits: 2, omittingEmptySubsequences: false)
+            let ref = parts.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            guard !ref.isEmpty else { return nil }
+            let message = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+            let date = parts.count > 2 ? parts[2].trimmingCharacters(in: .whitespaces) : ""
+            return GitStashEntry(reference: ref, message: message, relativeDate: date)
+        }
+    }
+
+    public static func blameLineArgs(_ relPath: String, line: Int) -> [String] {
+        let clamped = max(1, line)
+        return ["blame", "-L", "\(clamped),\(clamped)", "--porcelain", "--", relPath]
+    }
+
+    public static func parseBlamePorcelain(_ raw: String) -> GitBlameLine? {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        guard let header = lines.first,
+              let fullHash = header.split(whereSeparator: \.isWhitespace).first,
+              fullHash.count >= 7,
+              fullHash.allSatisfy({ $0.isHexDigit }) else {
+            return nil
+        }
+        let uncommitted = fullHash.allSatisfy { $0 == "0" }
+        var author = ""
+        var timestamp: Int64 = 0
+        var summary = ""
+        for line in lines.dropFirst() {
+            if line.hasPrefix("author ") {
+                author = String(line.dropFirst(7))
+            } else if line.hasPrefix("author-time ") {
+                timestamp = Int64(line.dropFirst(12).trimmingCharacters(in: .whitespaces)) ?? 0
+            } else if line.hasPrefix("summary ") {
+                summary = String(line.dropFirst(8))
+            }
+        }
+        return GitBlameLine(
+            hash: String(fullHash.prefix(7)),
+            author: author,
+            timestamp: timestamp,
+            summary: summary,
+            uncommitted: uncommitted
+        )
+    }
+
+    public static func checkoutOursArgs(_ path: String) -> [String] {
+        ["checkout", "--ours", "--", path]
+    }
+
+    public static func checkoutTheirsArgs(_ path: String) -> [String] {
+        ["checkout", "--theirs", "--", path]
+    }
+
+    public static func findConflictBlocks(_ text: String) -> [GitConflictBlock] {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var blocks: [GitConflictBlock] = []
+        var i = 0
+        while i < lines.count {
+            if lines[i].hasPrefix("<<<<<<<") {
+                let start = i
+                var base: Int?
+                var sep: Int?
+                var end: Int?
+                var j = i + 1
+                while j < lines.count {
+                    if sep == nil, lines[j].hasPrefix("|||||||") {
+                        base = j
+                    } else if sep == nil, lines[j].hasPrefix("=======") {
+                        sep = j
+                    } else if sep != nil, lines[j].hasPrefix(">>>>>>>") {
+                        end = j
+                        break
+                    }
+                    j += 1
+                }
+                if let sepLine = sep, let endLine = end {
+                    let currentEnd = base ?? sepLine
+                    let current = lines[(start + 1) ..< currentEnd].joined(separator: "\n")
+                    let incoming = lines[(sepLine + 1) ..< endLine].joined(separator: "\n")
+                    blocks.append(GitConflictBlock(
+                        startLine: start, sepLine: sepLine, endLine: endLine,
+                        current: current, incoming: incoming
+                    ))
+                    i = endLine + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+        return blocks
+    }
+
+    public static func resolveConflict(in text: String, caretLine: Int, choice: GitConflictChoice) -> String? {
+        let blocks = findConflictBlocks(text)
+        guard let block = blocks.first(where: { caretLine >= $0.startLine && caretLine <= $0.endLine }) ?? blocks.first else {
+            return nil
+        }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var out: [String] = Array(lines[0 ..< block.startLine])
+        let hasCurrent = !(block.current.isEmpty && block.startLine + 1 == block.sepLine)
+        let hasIncoming = !(block.incoming.isEmpty && block.sepLine + 1 == block.endLine)
+        switch choice {
+        case .current:
+            if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+        case .incoming:
+            if hasIncoming { out.append(contentsOf: block.incoming.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+        case .both:
+            if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+            if hasIncoming { out.append(contentsOf: block.incoming.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
+        }
+        out.append(contentsOf: lines[(block.endLine + 1)...])
+        return out.joined(separator: "\n")
+    }
+}
+
+public struct GitStashEntry: Equatable, Hashable, Sendable, Identifiable {
+    public var id: String { reference }
+    public let reference: String
+    public let message: String
+    public let relativeDate: String
+    public init(reference: String, message: String, relativeDate: String) {
+        self.reference = reference
+        self.message = message
+        self.relativeDate = relativeDate
+    }
+}
+
+public struct GitBlameLine: Equatable, Sendable {
+    public let hash: String
+    public let author: String
+    public let timestamp: Int64
+    public let summary: String
+    public let uncommitted: Bool
+    public init(hash: String, author: String, timestamp: Int64, summary: String, uncommitted: Bool) {
+        self.hash = hash
+        self.author = author
+        self.timestamp = timestamp
+        self.summary = summary
+        self.uncommitted = uncommitted
+    }
+}
+
+public struct GitConflictBlock: Equatable, Sendable {
+    public let startLine: Int
+    public let sepLine: Int
+    public let endLine: Int
+    public let current: String
+    public let incoming: String
+}
+
+public enum GitConflictChoice: Equatable, Sendable {
+    case current
+    case incoming
+    case both
 }

@@ -478,6 +478,11 @@ fn collect_git(
         Some(git_core::parse_log(&raw))
     } else { None };
     let branches = refs_changed.then(|| git_core::branches_from_refs(&refs_raw));
+    let stashes = runner
+        .run(&root, git_core::stash_list_args().map(String::from).as_slice())
+        .ok()
+        .map(|raw| git_core::parse_stash_list(&raw))
+        .unwrap_or_default();
     cache.refs = Some(refs);
     cache.branch = status.branch.clone();
     // Compare on the worker; an unchanged poll keeps the model and scroll position.
@@ -490,6 +495,7 @@ fn collect_git(
         status,
         commits,
         branches,
+        stashes,
     }))
 }
 
@@ -666,6 +672,91 @@ impl WorkspaceModel {
             false,
         );
     }
+
+    pub fn git_stash_push(&mut self) {
+        let msg = self.git_commit_message.clone();
+        self.git_operation(vec![git_core::stash_push_args(&msg)], true);
+    }
+
+    pub fn git_stash_pop(&mut self, reference: &str) {
+        self.git_operation(vec![git_core::stash_pop_args(reference).to_vec()], false);
+    }
+
+    pub fn git_stash_drop(&mut self, reference: &str) {
+        self.git_operation(vec![git_core::stash_drop_args(reference).to_vec()], false);
+    }
+
+    pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
+        let checkout = if ours {
+            git_core::checkout_ours_args(&change.path).to_vec()
+        } else {
+            git_core::checkout_theirs_args(&change.path).to_vec()
+        };
+        let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
+        self.git_operation(vec![checkout, stage], false);
+    }
+
+    pub fn blame_line(&mut self, line_1based: usize) {
+        let request = self.git_blame_request.get().wrapping_add(1);
+        self.git_blame_request.set(request);
+        let Some(doc) = self.active_document_url.clone() else {
+            self.active_line_blame = None;
+            return;
+        };
+        let Some(tx) = self.sink() else { return };
+        let (dir, rel_path) = if let Some(remote) = self.remote.as_ref() {
+            let Some(local_root) = self.project_url.as_ref() else { return };
+            let Ok(rel) = doc.strip_prefix(local_root) else { return };
+            (remote.project.remote_root.clone(), format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+        } else {
+            let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else { return };
+            (parent.to_string_lossy().into_owned(), format!("./{}", name.to_string_lossy()))
+        };
+        let lang = self.language;
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        std::thread::spawn(move || {
+            let args = git_core::blame_line_args(&rel_path, line_1based);
+            let text = runner
+                .run(&dir, &args)
+                .ok()
+                .and_then(|raw| git_core::parse_blame_porcelain(&raw))
+                .map(|info| {
+                    if info.uncommitted {
+                        crate::l10n::tr(lang, "git.blame_uncommitted")
+                    } else {
+                        let date = format_unix_date(info.timestamp);
+                        format!("{} ({}, {}) — {}", info.author, info.hash, date, info.summary)
+                    }
+                });
+            let _ = tx.send(WorkspaceMessage::GitBlameLoaded { path: doc, request, text });
+        });
+    }
+
+    pub fn apply_git_blame_loaded(&mut self, path: PathBuf, request: u64, text: Option<String>) -> bool {
+        if request != self.git_blame_request.get() || self.active_document_url.as_ref() != Some(&path) {
+            return false;
+        }
+        self.active_line_blame = text;
+        true
+    }
+}
+
+/// Convert Unix seconds to `YYYY-MM-DD` (Howard Hinnant's civil-from-days).
+fn format_unix_date(ts: i64) -> String {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+impl WorkspaceModel {
     pub fn git_switch(&mut self, branch: &str) {
         self.git_operation(vec![git_core::switch_args(branch).to_vec()], false);
     }
@@ -964,6 +1055,30 @@ impl AppState {
     pub fn git_sync(&mut self) {
         self.model.git_sync();
         self.refresh_git_panel();
+    }
+    pub fn git_stash_push(&mut self) {
+        self.model.git_stash_push();
+        self.refresh_git_panel();
+    }
+    pub fn git_stash_pop(&mut self, reference: &str) {
+        self.model.git_stash_pop(reference);
+        self.refresh_git_panel();
+    }
+    pub fn git_stash_drop(&mut self, reference: &str) {
+        self.model.git_stash_drop(reference);
+        self.refresh_git_panel();
+    }
+    pub fn git_resolve_conflict(&mut self, change: &GitChange, ours: bool) {
+        self.model.git_resolve_conflict(change, ours);
+        self.refresh_git_panel();
+    }
+    pub fn blame_current_line(&mut self) {
+        use gtk4::prelude::TextBufferExt;
+        let line = self.editor.as_ref().map(|e| {
+            let buf = e.buffer();
+            (buf.iter_at_mark(&buf.get_insert()).line().max(0) + 1) as usize
+        }).unwrap_or(1);
+        self.model.blame_line(line);
     }
     pub fn git_switch(&mut self, branch: &str) {
         self.model.git_switch(branch);

@@ -1118,6 +1118,210 @@ pub fn parse_branches(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// One stash entry parsed from `git stash list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStashEntry {
+    pub reference: String,
+    pub message: String,
+    pub relative_date: String,
+}
+
+pub fn stash_list_args() -> [&'static str; 3] {
+    ["stash", "list", "--format=%gd%x1f%s%x1f%cr"]
+}
+
+pub fn stash_push_args(message: &str) -> Vec<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        vec!["stash".into(), "push".into(), "-u".into()]
+    } else {
+        vec!["stash".into(), "push".into(), "-u".into(), "-m".into(), trimmed.into()]
+    }
+}
+
+pub fn stash_pop_args(reference: &str) -> [String; 3] {
+    ["stash".into(), "pop".into(), reference.into()]
+}
+
+pub fn stash_drop_args(reference: &str) -> [String; 3] {
+    ["stash".into(), "drop".into(), reference.into()]
+}
+
+pub fn parse_stash_list(raw: &str) -> Vec<GitStashEntry> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\x1f');
+            let reference = parts.next()?.trim();
+            if reference.is_empty() {
+                return None;
+            }
+            let message = parts.next().unwrap_or("").trim().to_string();
+            let relative_date = parts.next().unwrap_or("").trim().to_string();
+            Some(GitStashEntry { reference: reference.to_string(), message, relative_date })
+        })
+        .collect()
+}
+
+/// Blame metadata for a single source line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBlameLine {
+    pub hash: String,
+    pub author: String,
+    pub timestamp: i64,
+    pub summary: String,
+    pub uncommitted: bool,
+}
+
+pub fn blame_line_args(rel_path: &str, line_1based: usize) -> Vec<String> {
+    let line = line_1based.max(1);
+    vec![
+        "blame".into(),
+        "-L".into(),
+        format!("{line},{line}"),
+        "--porcelain".into(),
+        "--".into(),
+        rel_path.into(),
+    ]
+}
+
+pub fn parse_blame_porcelain(raw: &str) -> Option<GitBlameLine> {
+    let mut lines = raw.lines();
+    let header = lines.next()?;
+    let full_hash = header.split_whitespace().next()?;
+    if full_hash.len() < 7 || !full_hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let uncommitted = full_hash.chars().all(|c| c == '0');
+    let mut author = String::new();
+    let mut timestamp = 0i64;
+    let mut summary = String::new();
+    for line in lines {
+        if let Some(v) = line.strip_prefix("author ") {
+            author = v.to_string();
+        } else if let Some(v) = line.strip_prefix("author-time ") {
+            timestamp = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("summary ") {
+            summary = v.to_string();
+        }
+    }
+    Some(GitBlameLine {
+        hash: full_hash[..7].to_string(),
+        author,
+        timestamp,
+        summary,
+        uncommitted,
+    })
+}
+
+pub fn checkout_ours_args(path: &str) -> [String; 4] {
+    ["checkout".into(), "--ours".into(), "--".into(), path.into()]
+}
+
+pub fn checkout_theirs_args(path: &str) -> [String; 4] {
+    ["checkout".into(), "--theirs".into(), "--".into(), path.into()]
+}
+
+/// One Git merge-conflict marker block (`<<<<<<<` ... `=======` ... `>>>>>>>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitConflictBlock {
+    pub start_line: usize,
+    pub sep_line: usize,
+    pub end_line: usize,
+    pub current: String,
+    pub incoming: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitConflictChoice {
+    Current,
+    Incoming,
+    Both,
+}
+
+pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].starts_with("<<<<<<<") {
+            let start = i;
+            let mut base: Option<usize> = None;
+            let mut sep: Option<usize> = None;
+            let mut end: Option<usize> = None;
+            let mut j = i + 1;
+            while j < lines.len() {
+                if sep.is_none() && lines[j].starts_with("|||||||") {
+                    base = Some(j);
+                } else if sep.is_none() && lines[j].starts_with("=======") {
+                    sep = Some(j);
+                } else if sep.is_some() && lines[j].starts_with(">>>>>>>") {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let (Some(sep_line), Some(end_line)) = (sep, end) {
+                let current_end = base.unwrap_or(sep_line);
+                let current = lines[start + 1..current_end].join("\n");
+                let incoming = lines[sep_line + 1..end_line].join("\n");
+                blocks.push(GitConflictBlock {
+                    start_line: start,
+                    sep_line,
+                    end_line,
+                    current,
+                    incoming,
+                });
+                i = end_line + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    blocks
+}
+
+/// Resolve the conflict block containing `caret_line` (or the first block if
+/// `caret_line` is outside all blocks). Returns the updated document text.
+pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConflictChoice) -> Option<String> {
+    let blocks = find_conflict_blocks(text);
+    let block = blocks
+        .iter()
+        .find(|b| caret_line >= b.start_line && caret_line <= b.end_line)
+        .or_else(|| blocks.first())?;
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    out.extend_from_slice(&lines[..block.start_line]);
+    let replacement: Vec<&str> = match choice {
+        GitConflictChoice::Current => {
+            if block.current.is_empty() && block.start_line + 1 == block.sep_line {
+                Vec::new()
+            } else {
+                block.current.split('\n').collect()
+            }
+        }
+        GitConflictChoice::Incoming => {
+            if block.incoming.is_empty() && block.sep_line + 1 == block.end_line {
+                Vec::new()
+            } else {
+                block.incoming.split('\n').collect()
+            }
+        }
+        GitConflictChoice::Both => {
+            let mut v = Vec::new();
+            if !(block.current.is_empty() && block.start_line + 1 == block.sep_line) {
+                v.extend(block.current.split('\n'));
+            }
+            if !(block.incoming.is_empty() && block.sep_line + 1 == block.end_line) {
+                v.extend(block.incoming.split('\n'));
+            }
+            v
+        }
+    };
+    out.extend(replacement);
+    out.extend_from_slice(&lines[block.end_line + 1..]);
+    Some(out.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1593,5 +1797,45 @@ mod tests {
             panic!("hunk header should become a gap")
         };
         assert_eq!(old_lines, 99); // old lines 11...109 hidden
+    }
+
+    #[test]
+    fn stash_blame_and_conflict_helpers() {
+        assert_eq!(stash_push_args(""), ["stash", "push", "-u"]);
+        assert_eq!(stash_push_args("wip"), ["stash", "push", "-u", "-m", "wip"]);
+        assert_eq!(stash_pop_args("stash@{0}"), ["stash", "pop", "stash@{0}"]);
+        assert_eq!(stash_drop_args("stash@{1}"), ["stash", "drop", "stash@{1}"]);
+        let stashes = parse_stash_list("stash@{0}\x1fWIP on main: intro\x1f2 hours ago\n");
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].reference, "stash@{0}");
+        assert_eq!(stashes[0].message, "WIP on main: intro");
+        assert_eq!(stashes[0].relative_date, "2 hours ago");
+
+        assert_eq!(blame_line_args("main.tex", 12), ["blame", "-L", "12,12", "--porcelain", "--", "main.tex"]);
+        let blame = parse_blame_porcelain(
+            "abcdef1234567890abcdef1234567890abcdef12 12 12 1\n\
+             author Ada Lovelace\n\
+             author-time 1700000000\n\
+             summary Clarify proof\n",
+        )
+        .unwrap();
+        assert_eq!(blame.hash, "abcdef1");
+        assert_eq!(blame.author, "Ada Lovelace");
+        assert_eq!(blame.timestamp, 1700000000);
+        assert_eq!(blame.summary, "Clarify proof");
+        assert!(!blame.uncommitted);
+
+        let uncomm = parse_blame_porcelain("0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n").unwrap();
+        assert!(uncomm.uncommitted);
+
+        assert_eq!(checkout_ours_args("main.tex"), ["checkout", "--ours", "--", "main.tex"]);
+        assert_eq!(checkout_theirs_args("main.tex"), ["checkout", "--theirs", "--", "main.tex"]);
+
+        let conflicted = "before\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> branch\nafter\n";
+        let blocks = find_conflict_blocks(conflicted);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(resolve_conflict_at_line(conflicted, 2, GitConflictChoice::Current).unwrap(), "before\nours line\nafter\n");
+        assert_eq!(resolve_conflict_at_line(conflicted, 2, GitConflictChoice::Incoming).unwrap(), "before\ntheirs line\nafter\n");
+        assert_eq!(resolve_conflict_at_line(conflicted, 0, GitConflictChoice::Both).unwrap(), "before\nours line\ntheirs line\nafter\n");
     }
 }

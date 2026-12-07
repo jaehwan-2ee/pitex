@@ -315,6 +315,22 @@ fn build_git_pane(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::Widget
     let sync = git_tool_button(lang, "emblem-synchronizing-symbolic", "git.sync", state, git_sync);
     a11y(&sync, "pitex.git.sync", "git.sync");
     header.append(&sync);
+    let stash_btn = gtk4::MenuButton::new();
+    stash_btn.set_icon_name("folder-download-symbolic");
+    stash_btn.add_css_class("flat");
+    compat::initial_tooltip(&stash_btn, &tr(lang, "git.stash"));
+    a11y(&stash_btn, "pitex.git.stash", "git.stash");
+    let stash_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    stash_box.set_margin_top(6);
+    stash_box.set_margin_bottom(6);
+    stash_box.set_margin_start(6);
+    stash_box.set_margin_end(6);
+    let stash_popover = gtk4::Popover::new();
+    stash_popover.set_child(Some(&stash_box));
+    stash_btn.set_popover(Some(&stash_popover));
+    ui.git_stash_box.replace(Some(stash_box));
+    ui.git_stash_popover.replace(Some(stash_popover));
+    header.append(&stash_btn);
     let refresh = git_tool_button(lang, "view-refresh-symbolic", "git.refresh", state, git_refresh);
     a11y(&refresh, "pitex.git.refresh", "git.refresh");
     header.append(&refresh);
@@ -660,6 +676,19 @@ pub(crate) fn git_change_row(change: &GitChange, lang: &str) -> gtk4::Box {
             with_app_state_mut(move |st| st.git_open_change(&change));
         });
         hbox.append(&open);
+    }
+    if change.kind == GitChangeKind::Conflicted {
+        for (ours, key) in [(true, "git.resolve_ours"), (false, "git.resolve_theirs")] {
+            let change = change.clone();
+            let btn = gtk4::Button::with_label(&tr(lang, key));
+            btn.add_css_class("flat");
+            btn.add_css_class("caption");
+            btn.connect_clicked(move |_| {
+                let change = change.clone();
+                with_app_state_mut(move |st| st.git_resolve_conflict(&change, ours));
+            });
+            hbox.append(&btn);
+        }
     }
     {
         let toggle = gtk4::Button::from_icon_name(if change.staged {
