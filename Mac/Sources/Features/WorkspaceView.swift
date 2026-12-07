@@ -202,7 +202,7 @@ struct WorkspaceView: View {
                     // it mounted underneath, so scroll/undo state survives.
                     .overlay {
                         if let diff = workspace.gitDiff {
-                            CommitDiffView(workspace: workspace, session: diff)
+                            DiffPaneHost(content: CommitDiffView(workspace: workspace, session: diff))
                         }
                     }
                 ),
@@ -1416,4 +1416,25 @@ struct NavigationSheet: View {
             }
         }
     }
+}
+
+/// Hosts `CommitDiffView` inside an identified, focusable `NSHostingView` so
+/// F6 pane cycling targets the visible diff instead of the covered text view.
+private struct DiffPaneHost<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    func makeNSView(context: Context) -> FocusableDiffHostingView<Content> {
+        let host = FocusableDiffHostingView(rootView: content)
+        host.identifier = NSUserInterfaceItemIdentifier("pitex.pane.diff")
+        host.sceneBridgingOptions = []
+        return host
+    }
+
+    func updateNSView(_ host: FocusableDiffHostingView<Content>, context: Context) {
+        host.rootView = content
+    }
+}
+
+private final class FocusableDiffHostingView<Content: View>: NSHostingView<Content> {
+    override var acceptsFirstResponder: Bool { true }
 }
