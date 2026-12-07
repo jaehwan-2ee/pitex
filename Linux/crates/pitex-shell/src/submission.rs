@@ -284,35 +284,65 @@ pub fn flatten(main: &Path, bbl: Option<&Path>, path_env: &str) -> Option<String
 }
 
 /// Assembles relative archive paths and contents for the bundle.
+/// All entries are confined within `root`; when a nested manuscript references
+/// project assets in parent directories (e.g. `../plot.pdf`), the archive base
+/// widens to their common ancestor inside `root` so relative paths stay intact.
 pub fn bundle_entries(
+    root: &Path,
     main: &Path,
     files: &[PathBuf],
     flattened: Option<&str>,
     bbl: Option<&Path>,
 ) -> Vec<(String, Vec<u8>)> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root_canon = canonical(root);
     let main_canon = canonical(main);
-    let base_dir = main_canon.parent().unwrap_or(Path::new(".")).to_path_buf();
+    if !main_canon.starts_with(&root_canon) {
+        return Vec::new();
+    }
+    let main_dir = main_canon.parent().unwrap_or(&root_canon).to_path_buf();
 
-    let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    if let Some(flat) = flattened {
-        if let Some(name) = main_canon.file_name() {
-            map.insert(name.to_string_lossy().into_owned(), strip_comments(flat).into_bytes());
+    let in_root: Vec<PathBuf> = files
+        .iter()
+        .map(|p| canonical(p))
+        .filter(|canon| canon.starts_with(&root_canon))
+        .collect();
+
+    let mut base_dir = main_dir;
+    for canon in &in_root {
+        while !canon.starts_with(&base_dir) {
+            let Some(parent) = base_dir.parent() else { break };
+            if !parent.starts_with(&root_canon) {
+                base_dir = root_canon.clone();
+                break;
+            }
+            base_dir = parent.to_path_buf();
         }
     }
 
-    for path in files {
-        let canon = canonical(path);
-        let Ok(rel_path) = canon.strip_prefix(&base_dir) else { continue };
-        let rel = rel_path.to_string_lossy().replace('\\', "/");
-        if rel.is_empty() || rel.split('/').any(|c| c == "..") {
-            continue;
+    let rel_string = |canon: &Path| -> Option<String> {
+        let rel = canon.strip_prefix(&base_dir).ok()?;
+        let text = rel.to_string_lossy().replace('\\', "/");
+        if text.is_empty() || text.split('/').any(|c| c == "..") {
+            return None;
         }
+        Some(text)
+    };
+
+    let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if let Some(flat) = flattened {
+        if let Some(rel) = rel_string(&main_canon) {
+            map.insert(rel, strip_comments(flat).into_bytes());
+        }
+    }
+
+    for canon in &in_root {
+        let Some(rel) = rel_string(canon) else { continue };
         let is_tex = canon.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex"));
         if flattened.is_some() && is_tex {
             continue;
         }
-        let Ok(raw) = std::fs::read(&canon) else { continue };
+        let Ok(raw) = std::fs::read(canon) else { continue };
         if is_tex {
             let text = String::from_utf8_lossy(&raw);
             map.insert(rel, strip_comments(&text).into_bytes());
@@ -322,8 +352,14 @@ pub fn bundle_entries(
     }
 
     if let Some(bbl) = bbl {
-        if let (Some(stem), Ok(data)) = (main_canon.file_stem(), std::fs::read(bbl)) {
-            map.insert(format!("{}.bbl", stem.to_string_lossy()), data);
+        let bbl_canon = canonical(bbl);
+        if bbl_canon.starts_with(&root_canon) {
+            if let (Some(stem), Ok(data)) = (main_canon.file_stem(), std::fs::read(&bbl_canon)) {
+                let bbl_target = main_canon.with_file_name(format!("{}.bbl", stem.to_string_lossy()));
+                if let Some(rel) = rel_string(&bbl_target) {
+                    map.insert(rel, data);
+                }
+            }
         }
     }
 
@@ -404,7 +440,8 @@ pub fn write_zip(destination: &Path, entries: &[(String, Vec<u8>)]) -> std::io::
     buf.extend_from_slice(&cd_offset.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
 
-    std::fs::write(destination, &buf)
+    document_session_core::AtomicDocumentStore::replace_bytes(&buf, destination)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::Other, msg))
 }
 
 /// Full submission bundle export for `main` in `root` to `destination`.
@@ -419,7 +456,7 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     let flattened = flatten(main, bbl.as_deref(), &path_env);
-    let entries = bundle_entries(main, &files, flattened.as_deref(), bbl.as_deref());
+    let entries = bundle_entries(root, main, &files, flattened.as_deref(), bbl.as_deref());
     write_zip(destination, &entries).map_err(|e| e.to_string())?;
     Ok(ExportReport {
         files: entries.len(),

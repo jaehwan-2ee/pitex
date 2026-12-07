@@ -286,29 +286,54 @@ public enum SubmissionBundle {
     }
 
     /// Assembles relative archive paths and contents for the bundle.
-    /// Files outside `main`'s directory are skipped. TeX files are comment-stripped;
-    /// when `flattened` is provided, only `main` is emitted as `.tex` (stripped).
+    /// Files outside `root` are skipped; when a nested manuscript references
+    /// project assets in parent directories (e.g. `../plot.pdf`), the archive
+    /// base widens to their common ancestor inside `root`. TeX files are
+    /// comment-stripped; when `flattened` is provided, only `main` is emitted
+    /// as `.tex` (stripped).
     public static func bundleEntries(
+        root: URL,
         main: URL,
         files: [URL],
         flattened: String?,
         bbl: URL?
     ) -> [(path: String, data: Data)] {
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
-        let baseDir = mainStd.deletingLastPathComponent()
+        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+        guard mainStd.path.hasPrefix(rootPrefix) else { return [] }
+
+        let inRoot = files
+            .map { $0.resolvingSymlinksInPath().standardizedFileURL }
+            .filter { $0.path.hasPrefix(rootPrefix) }
+
+        var baseDir = mainStd.deletingLastPathComponent()
+        for url in inRoot {
+            while !isInside(url, directory: baseDir) {
+                let parent = baseDir.deletingLastPathComponent()
+                if !isInside(parent, directory: rootStd) && parent.path != rootStd.path {
+                    baseDir = rootStd
+                    break
+                }
+                baseDir = parent
+            }
+        }
         let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
 
+        func relativePath(for url: URL) -> String? {
+            guard url.path.hasPrefix(basePrefix) else { return nil }
+            let rel = String(url.path.dropFirst(basePrefix.count))
+            guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else { return nil }
+            return rel
+        }
+
         var map: [String: Data] = [:]
-        if let flattened {
-            let rel = mainStd.lastPathComponent
+        if let flattened, let rel = relativePath(for: mainStd) {
             map[rel] = Data(stripComments(flattened).utf8)
         }
 
-        for url in files {
-            let std = url.resolvingSymlinksInPath().standardizedFileURL
-            guard std.path.hasPrefix(basePrefix) else { continue }
-            let rel = String(std.path.dropFirst(basePrefix.count))
-            guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else { continue }
+        for std in inRoot {
+            guard let rel = relativePath(for: std) else { continue }
             let ext = std.pathExtension.lowercased()
             if flattened != nil && ext == "tex" {
                 continue
@@ -322,12 +347,25 @@ public enum SubmissionBundle {
             }
         }
 
-        if let bbl, let data = try? Data(contentsOf: bbl) {
-            let bblName = mainStd.deletingPathExtension().lastPathComponent + ".bbl"
-            map[bblName] = data
+        if let bbl {
+            let bblStd = bbl.resolvingSymlinksInPath().standardizedFileURL
+            if bblStd.path.hasPrefix(rootPrefix), let data = try? Data(contentsOf: bblStd) {
+                let bblTarget = mainStd
+                    .deletingLastPathComponent()
+                    .appendingPathComponent(mainStd.deletingPathExtension().lastPathComponent + ".bbl")
+                if let rel = relativePath(for: bblTarget) {
+                    map[rel] = data
+                }
+            }
         }
 
         return map.keys.sorted().map { ($0, map[$0]!) }
+    }
+
+    private static func isInside(_ url: URL, directory: URL) -> Bool {
+        let dir = directory.standardizedFileURL.path
+        let prefix = dir.hasSuffix("/") ? dir : dir + "/"
+        return url.standardizedFileURL.path.hasPrefix(prefix)
     }
 
     /// Stages the bundle in a temp directory and creates a zip at `destination`
@@ -342,7 +380,7 @@ public enum SubmissionBundle {
     ) throws -> Report {
         let bbl = bblURL(main: main, root: root)
         let flattened = flatten(main: main, bbl: bbl, path: path)
-        let entries = bundleEntries(main: main, files: files, flattened: flattened, bbl: bbl)
+        let entries = bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
 
         let fm = FileManager.default
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bundle-\(UUID().uuidString)", isDirectory: true)
@@ -355,9 +393,14 @@ public enum SubmissionBundle {
             try data.write(to: target)
         }
 
+        let tempZip = destination
+            .deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).pitex-\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tempZip) }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-c", "-k", "--norsrc", stage.path, destination.path]
+        process.arguments = ["-c", "-k", "--norsrc", stage.path, tempZip.path]
         let errPipe = Pipe()
         process.standardError = errPipe
         process.standardInput = FileHandle.nullDevice
@@ -370,6 +413,14 @@ public enum SubmissionBundle {
                 domain: "PitexSubmissionBundle",
                 code: Int(process.terminationStatus),
                 userInfo: [NSLocalizedDescriptionKey: msg.isEmpty ? "ditto exited with \(process.terminationStatus)" : msg]
+            )
+        }
+        guard rename(tempZip.path, destination.path) == 0 else {
+            let code = errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(code),
+                userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(code))]
             )
         }
         return Report(files: entries.count, latexpand: flattened != nil, missingFigures: missingFigures)

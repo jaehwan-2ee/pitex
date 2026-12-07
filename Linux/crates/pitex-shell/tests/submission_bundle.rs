@@ -150,7 +150,7 @@ fn bundle_entries_strip_every_tex_file_without_latexpand() {
     let (dir, main) = fixture("entries");
     let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
     let entries: BTreeMap<String, Vec<u8>> =
-        bundle_entries(&main, &files, None, Some(&dir.0.join("main.bbl"))).into_iter().collect();
+        bundle_entries(&dir.0, &main, &files, None, Some(&dir.0.join("main.bbl"))).into_iter().collect();
     let names: Vec<&str> = entries.keys().map(String::as_str).collect();
     assert_eq!(
         names,
@@ -236,4 +236,48 @@ fn export_writes_the_bundle_and_reports_missing_figures() {
         assert!(main_text.contains("Intro text %\n"), "{main_text}");
         assert!(main_text.contains("\\bibitem{k}"), "{main_text}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn write_zip_replaces_existing_archive_atomically() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = TempDir::new("atomic-zip");
+    let dest = dir.0.join("submission.zip");
+    let backup = dir.0.join("hardlink-to-old.zip");
+    write_zip(&dest, &[("old.tex".to_string(), b"old archive\n".to_vec())]).unwrap();
+    std::fs::hard_link(&dest, &backup).unwrap();
+    let old_ino = std::fs::metadata(&dest).unwrap().ino();
+
+    write_zip(&dest, &[("new.tex".to_string(), b"new archive\n".to_vec())]).unwrap();
+    let new_ino = std::fs::metadata(&dest).unwrap().ino();
+    assert_ne!(new_ino, old_ino, "write_zip must atomically rename a temp file instead of truncating in place");
+    let Some(old_read) = read_zip(&backup) else { return };
+    assert_eq!(old_read["old.tex"], b"old archive\n");
+    let Some(new_read) = read_zip(&dest) else { return };
+    assert_eq!(new_read["new.tex"], b"new archive\n");
+}
+
+#[test]
+fn nested_manuscript_keeps_parent_project_graphics() {
+    let dir = TempDir::new("nested-graphics");
+    let write = |path: &str, text: &str| {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "paper/main.tex",
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{../plot.pdf}\n\\end{document}\n",
+    );
+    write("plot.pdf", "%PDF-1.4 root plot");
+    let main = dir.0.join("paper/main.tex");
+    let zip = dir.0.join("out.zip");
+
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty(), "unexpected missing: {:?}", report.missing_figures);
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read.keys().map(String::as_str).collect::<Vec<_>>(), ["paper/main.tex", "plot.pdf"]);
+    assert_eq!(read["plot.pdf"], b"%PDF-1.4 root plot");
 }
