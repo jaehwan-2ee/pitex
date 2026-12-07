@@ -203,10 +203,6 @@ fn exercise(
             expected_probes,
         )?;
     }
-    // macOS intentionally defers its first checkpoint until xdv_index_output_started(),
-    // so page-1 edits before the first shipped page respawn there; Linux keeps the
-    // \begin{document} checkpoint across all repeated body edits.
-    #[cfg(target_os = "linux")]
     {
         let log = fs::read_to_string(out.join("driver.log"))?;
         let launches = log.matches("[process] launched").count();

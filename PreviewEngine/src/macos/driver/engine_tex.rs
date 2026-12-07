@@ -1119,7 +1119,7 @@ unsafe extern "C" fn need_snapshot(
         }
         last_time = (*self_0).processes[(process - 1 as ::core::ffi::c_int) as usize].fork_time;
     } else {
-        if !xdv_index_output_started((*self_0).dvi) {
+        if !eager && !xdv_index_output_started((*self_0).dvi) {
             return 0 as ::core::ffi::c_int != 0;
         }
         last_time = 0 as ::core::ffi::c_int;
@@ -1852,7 +1852,7 @@ unsafe extern "C" fn compute_fences(
     mut offset: ::core::ffi::c_int,
 ) -> ::core::ffi::c_int {
     (*self_0).fence_pos = -(1 as ::core::ffi::c_int);
-    if trace <= 0 as ::core::ffi::c_int {
+    if trace <= 0 as ::core::ffi::c_int || trace <= (*self_0).snapshot_barrier {
         return trace;
     }
     if (*get_process(self_0)).trace_len <= trace {
@@ -1890,7 +1890,8 @@ unsafe extern "C" fn compute_fences(
         -(1 as ::core::ffi::c_int)
     };
     while trace > target_trace && (*self_0).fence_pos < 15 as ::core::ffi::c_int {
-        if (*(*self_0).trace.offset(trace as isize)).time <= time
+        if trace > (*self_0).snapshot_barrier
+            && (*(*self_0).trace.offset(trace as isize)).time <= time
             && possible_fence((*self_0).trace.offset(trace as isize) as *mut trace_entry_t)
                 as ::core::ffi::c_int
                 != 0

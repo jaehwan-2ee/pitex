@@ -1,7 +1,7 @@
 //! Session start cost through the long-lived preview protocol. A cold build
 //! whose AUX and TOC files appear in the first pass must still rerun to resolve
 //! references, but the rerun resumes the running engine at `\begin{document}`
-//! instead of launching a new one (Linux), and the parsed TeX Live `ls-R` index
+//! instead of launching a new one, and the parsed TeX Live `ls-R` index
 //! is cached in `--cache` so subsequent sessions make zero `kpsewhich` calls.
 use pitex_native_tools::{
     preview_regression::{self, Session},
@@ -116,10 +116,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     if !log.contains("[rerun]") {
         return Err(format!("no auxiliary rerun: {log}").into());
     }
-    // macOS takes no checkpoint before the first page is output (platform
-    // fonts are not fork-safe there), so its AUX rerun still starts afresh.
     let launches = log.matches("[process] launched").count();
-    if launches != if cfg!(target_os = "macos") { 2 } else { 1 } {
+    if launches != 1 {
         return Err(format!("the AUX rerun launched {launches} engine processes").into());
     }
     if calls != 0 {

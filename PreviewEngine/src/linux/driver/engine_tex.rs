@@ -166,6 +166,7 @@ extern "C" {
         data: *const ::core::ffi::c_uchar,
         len: size_t,
     );
+    fn xdv_index_output_started(x: *const xdv_index) -> bool;
 }
 pub type size_t = usize;
 pub type __uint32_t = u32;
@@ -1116,6 +1117,9 @@ unsafe extern "C" fn need_snapshot(
             .processes[(process - 1 as ::core::ffi::c_int) as usize]
             .fork_time;
     } else {
+        if !eager && !xdv_index_output_started((*self_0).dvi) {
+            return 0 as ::core::ffi::c_int != 0;
+        }
         last_time = 0 as ::core::ffi::c_int;
     }
     return eager || time.saturating_sub(last_time) > SNAPSHOT_TOKEN_INTERVAL;
@@ -1862,7 +1866,7 @@ unsafe extern "C" fn compute_fences(
     mut offset: ::core::ffi::c_int,
 ) -> ::core::ffi::c_int {
     (*self_0).fence_pos = -(1 as ::core::ffi::c_int);
-    if trace <= 0 as ::core::ffi::c_int {
+    if trace <= 0 as ::core::ffi::c_int || trace <= (*self_0).snapshot_barrier {
         return trace;
     }
     if (*get_process(self_0)).trace_len <= trace {
@@ -1906,7 +1910,8 @@ unsafe extern "C" fn compute_fences(
         -(1 as ::core::ffi::c_int)
     };
     while trace > target_trace && (*self_0).fence_pos < 15 as ::core::ffi::c_int {
-        if (*(*self_0).trace.offset(trace as isize)).time <= time
+        if trace > (*self_0).snapshot_barrier
+            && (*(*self_0).trace.offset(trace as isize)).time <= time
             && possible_fence(
                 (*self_0).trace.offset(trace as isize) as *mut trace_entry_t,
             ) as ::core::ffi::c_int != 0
