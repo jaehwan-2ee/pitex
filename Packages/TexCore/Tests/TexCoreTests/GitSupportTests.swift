@@ -440,4 +440,52 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(bigMarks[0], .added)
         XCTAssertEqual(bigMarks[1199], .added)
     }
+
+    func testStashBlameAndConflictHelpers() {
+        XCTAssertEqual(GitSupport.stashPushArgs(""), ["stash", "push", "-u"])
+        XCTAssertEqual(GitSupport.stashPushArgs("wip"), ["stash", "push", "-u", "-m", "wip"])
+        XCTAssertEqual(GitSupport.stashPopArgs("stash@{0}"), ["stash", "pop", "stash@{0}"])
+        XCTAssertEqual(GitSupport.stashDropArgs("stash@{1}"), ["stash", "drop", "stash@{1}"])
+        let stashes = GitSupport.parseStashList("stash@{0}\u{1f}WIP on main: intro\u{1f}2 hours ago\n")
+        XCTAssertEqual(stashes.count, 1)
+        XCTAssertEqual(stashes[0].reference, "stash@{0}")
+        XCTAssertEqual(stashes[0].message, "WIP on main: intro")
+        XCTAssertEqual(stashes[0].relativeDate, "2 hours ago")
+
+        XCTAssertEqual(GitSupport.blameLineArgs("main.tex", line: 12), ["blame", "-L", "12,12", "--porcelain", "--", "main.tex"])
+        let blame = GitSupport.parseBlamePorcelain(
+            "abcdef1234567890abcdef1234567890abcdef12 12 12 1\nauthor Ada Lovelace\nauthor-time 1700000000\nsummary Clarify proof\n"
+        )
+        XCTAssertEqual(blame?.hash, "abcdef1")
+        XCTAssertEqual(blame?.author, "Ada Lovelace")
+        XCTAssertEqual(blame?.timestamp, 1700000000)
+        XCTAssertEqual(blame?.summary, "Clarify proof")
+        XCTAssertEqual(blame?.uncommitted, false)
+
+        let uncomm = GitSupport.parseBlamePorcelain("0000000000000000000000000000000000000000 1 1 1\nauthor Not Committed Yet\n")
+        XCTAssertEqual(uncomm?.uncommitted, true)
+
+        XCTAssertEqual(GitSupport.checkoutOursArgs("main.tex"), ["checkout", "--ours", "--", "main.tex"])
+        XCTAssertEqual(GitSupport.checkoutTheirsArgs("main.tex"), ["checkout", "--theirs", "--", "main.tex"])
+
+        let conflicted = "before\n<<<<<<< HEAD\nours line\n||||||| base\nbase line\n=======\ntheirs line\n>>>>>>> branch\nafter\n"
+        XCTAssertEqual(GitSupport.findConflictBlocks(conflicted).count, 1)
+        XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 2, choice: .current), "before\nours line\nafter\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 2, choice: .incoming), "before\ntheirs line\nafter\n")
+        XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 0, choice: .both), "before\nours line\ntheirs line\nafter\n")
+
+        XCTAssertTrue(GitSupport.changesWorktree(GitSupport.stashPushArgs("")))
+        XCTAssertTrue(GitSupport.changesWorktree(GitSupport.stashPopArgs("stash@{0}")))
+        XCTAssertFalse(GitSupport.changesWorktree(GitSupport.stashDropArgs("stash@{0}")))
+
+        let emptyOurs = "top\n<<<<<<< HEAD\n||||||| base\nold\n=======\nnew\n>>>>>>> b\nend\n"
+        XCTAssertEqual(GitSupport.resolveConflict(in: emptyOurs, caretLine: 2, choice: .current), "top\nend\n")
+
+        let unclosed = "<<<<<<< stray\nkeep me\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n"
+        XCTAssertEqual(GitSupport.findConflictBlocks(unclosed).count, 1)
+        XCTAssertEqual(GitSupport.resolveConflict(in: unclosed, caretLine: 4, choice: .incoming), "<<<<<<< stray\nkeep me\nb\n")
+
+        let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n"
+        XCTAssertTrue(GitSupport.findConflictBlocks(banner).isEmpty)
+    }
 }

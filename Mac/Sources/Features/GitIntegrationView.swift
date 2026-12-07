@@ -94,6 +94,8 @@ final class GitPanelRuntime {
     var diffID = UUID()
     var headTask: Task<Void, Never>?
     var headID = UUID()
+    var blameTask: Task<Void, Never>?
+    var blameID = UUID()
     var fileTasks: [String: Task<Void, Never>] = [:]
     var fileIDs: [String: UUID] = [:]
     struct CachedDiff {
@@ -222,6 +224,7 @@ extension WorkspaceModel {
                 activeGitHeadText = nil
                 gitCommits = []
                 gitBranches = []
+                gitStashes = []
                 clearGitHistoryState()
                 return
             case let .snapshot(snapshot):
@@ -236,6 +239,10 @@ extension WorkspaceModel {
                 if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
                 refreshActiveGitHead()
+                let stashOut = await GitRunner.run(GitSupport.stashListArgs(), in: URL(fileURLWithPath: snapshot.status.root), remote: remoteSync)
+                guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
+                let stashes = stashOut.code == 0 ? GitSupport.parseStashList(stashOut.stdout) : []
+                if gitStashes != stashes { gitStashes = stashes }
             }
         }
     }
@@ -264,6 +271,10 @@ extension WorkspaceModel {
         gitRuntime.headTask = nil
         gitRuntime.headID = UUID()
         activeGitHeadText = nil
+        gitRuntime.blameTask?.cancel()
+        gitRuntime.blameTask = nil
+        gitRuntime.blameID = UUID()
+        activeLineBlame = nil
     }
 
     /// Loads `HEAD` text for the active document so the editor gutter
@@ -283,6 +294,71 @@ extension WorkspaceModel {
             guard let self, self.gitRuntime.headID == id, self.activeDocumentURL == docURL else { return }
             let text: String? = (output.code == 0) ? output.stdout : nil
             if self.activeGitHeadText != text { self.activeGitHeadText = text }
+        }
+    }
+
+    func stashPushGit() {
+        gitOperation([GitSupport.stashPushArgs(gitCommitMessage)])
+    }
+
+    func stashPopGit(_ reference: String) {
+        gitOperation([GitSupport.stashPopArgs(reference)])
+    }
+
+    func stashDropGit(_ reference: String) {
+        gitOperation([GitSupport.stashDropArgs(reference)])
+    }
+
+    func resolveGitConflict(_ change: GitChange, ours: Bool) {
+        let checkout = ours ? GitSupport.checkoutOursArgs(change.path) : GitSupport.checkoutTheirsArgs(change.path)
+        gitOperation([checkout, GitSupport.stageArgs(change.path)])
+    }
+
+    func dismissLineBlame() {
+        gitRuntime.blameTask?.cancel()
+        gitRuntime.blameTask = nil
+        gitRuntime.blameID = UUID()
+        activeLineBlame = nil
+    }
+
+    func resolveEditorConflict(_ choice: GitConflictChoice) {
+        guard let textView = environment?.editor.textView else { return }
+        let current = textView.string
+        let caretLine = max(0, (caret.status?.line ?? 1) - 1)
+        guard let resolved = GitSupport.resolveConflict(in: current, caretLine: caretLine, choice: choice) else { return }
+        let fullRange = NSRange(location: 0, length: (current as NSString).length)
+        guard textView.shouldChangeText(in: fullRange, replacementString: resolved) else { return }
+        textView.replaceCharacters(in: fullRange, with: resolved)
+        textView.didChangeText()
+    }
+
+    func blameCurrentLine() {
+        gitRuntime.blameTask?.cancel()
+        gitRuntime.blameTask = nil
+        guard let docURL = activeDocumentURL else {
+            activeLineBlame = nil
+            return
+        }
+        let line = max(1, caret.status?.line ?? 1)
+        let dir = docURL.deletingLastPathComponent()
+        let relPath = "./" + docURL.lastPathComponent
+        let id = UUID()
+        gitRuntime.blameID = id
+        let remoteSync = remote?.sync
+        gitRuntime.blameTask = Task { [weak self] in
+            let out = await GitRunner.run(GitSupport.blameLineArgs(relPath, line: line), in: dir, remote: remoteSync)
+            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL else { return }
+            guard out.code == 0, let info = GitSupport.parseBlamePorcelain(out.stdout) else {
+                self.activeLineBlame = nil
+                return
+            }
+            if info.uncommitted {
+                self.activeLineBlame = String(localized: "git.blame_uncommitted")
+            } else {
+                let date = Date(timeIntervalSince1970: TimeInterval(info.timestamp))
+                    .formatted(.iso8601.year().month().day())
+                self.activeLineBlame = "\(info.author) (\(info.hash), \(date)) — \(info.summary)"
+            }
         }
     }
 
@@ -933,6 +1009,28 @@ struct GitIntegrationView: View {
                 workspace.syncGit()
             }
             .accessibilityIdentifier("pitex.git.sync")
+            Menu {
+                Button("git.stash_push") { workspace.stashPushGit() }
+                Divider()
+                if workspace.gitStashes.isEmpty {
+                    Text("git.stash_empty")
+                } else {
+                    ForEach(workspace.gitStashes) { entry in
+                        Menu("\(entry.reference): \(entry.message)") {
+                            Button("git.stash_pop") { workspace.stashPopGit(entry.reference) }
+                            Button("git.stash_drop", role: .destructive) { workspace.stashDropGit(entry.reference) }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(gitFont())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("git.stash")
+            .disabled(workspace.gitBusy)
+            .accessibilityIdentifier("pitex.git.stash")
             toolbarButton("arrow.clockwise", help: "git.refresh") {
                 workspace.refreshGit()
             }
@@ -1077,6 +1175,16 @@ struct GitIntegrationView: View {
             }
             .buttonStyle(.borderless)
             .help(String(localized: "git.open_file"))
+            if change.kind == .conflicted {
+                Button("git.resolve_ours") { workspace.resolveGitConflict(change, ours: true) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(workspace.gitBusy)
+                Button("git.resolve_theirs") { workspace.resolveGitConflict(change, ours: false) }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(workspace.gitBusy)
+            }
             if change.staged {
                 actionButton("minus", help: "git.unstage") { workspace.unstageGit(change) }
             } else {

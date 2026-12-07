@@ -525,6 +525,12 @@ pub enum WorkspaceMessage {
         request: u64,
         text: Option<String>,
     },
+    /// `blame_line` — blame annotation for the active caret line.
+    GitBlameLoaded {
+        path: PathBuf,
+        request: u64,
+        text: Option<String>,
+    },
     /// Output of the embedded editing-preview helper for session
     /// `session` (stale sessions are ignored on apply).
     EmbeddedPreview {
@@ -539,6 +545,7 @@ pub struct GitRefresh {
     /// None preserves the history already displayed on an unchanged poll.
     pub commits: Option<Vec<GitCommit>>,
     pub branches: Option<Vec<String>>,
+    pub stashes: Vec<git_core::GitStashEntry>,
 }
 
 /// `GitDiffSession` — a diff covering the editor area. `sections` stays
@@ -776,6 +783,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
             Self::GitHeadLoaded { .. } => write!(f, "GitHeadLoaded"),
+            Self::GitBlameLoaded { .. } => write!(f, "GitBlameLoaded"),
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
             Self::EmbeddedPreview { session, event } => write!(f, "EmbeddedPreview({session}, {event:?})"),
         }
@@ -1920,6 +1928,9 @@ pub struct WorkspaceModel {
     pub git_status: Option<Arc<GitStatus>>,
     pub git_commits: Vec<GitCommit>,
     pub git_branches: Vec<String>,
+    pub git_stashes: Vec<git_core::GitStashEntry>,
+    pub active_line_blame: Option<String>,
+    pub git_blame_request: std::cell::Cell<u64>,
     pub git_commit_message: String,
     pub git_busy: bool,
     /// `gitSuggestBusy` — a pi subprocess, not a git op, so pull/push stay
@@ -2111,6 +2122,9 @@ impl WorkspaceModel {
             git_status: None,
             git_commits: Vec::new(),
             git_branches: Vec::new(),
+            git_stashes: Vec::new(),
+            active_line_blame: None,
+            git_blame_request: std::cell::Cell::new(0),
             git_commit_message: String::new(),
             git_busy: false,
             git_suggest_busy: false,
@@ -2970,6 +2984,7 @@ impl WorkspaceModel {
             model.git_status = None;
             model.git_commits.clear();
             model.git_branches.clear();
+            model.git_stashes.clear();
             // `clearGitHistoryState` — expanded rows and an open diff
             // refer to a repo that may be gone.
             model.git_expanded_commits.clear();
@@ -2984,6 +2999,7 @@ impl WorkspaceModel {
                 status,
                 commits,
                 branches,
+                stashes,
             })) => {
                 let old = self.git_status.replace(status.clone());
                 let repo_changed = old.as_ref().map_or(false, |old| old.root != status.root);
@@ -2993,6 +3009,9 @@ impl WorkspaceModel {
                     self.git_commit_files_busy.clear();
         self.git_head_text = None;
         self.git_head_request.set(self.git_head_request.get().wrapping_add(1));
+        self.git_stashes.clear();
+        self.active_line_blame = None;
+        self.git_blame_request.set(self.git_blame_request.get().wrapping_add(1));
                     let old_diff = self.git_diff.take();
                     if let Some(cancel) = self.git_diff_cancel.borrow_mut().take() { cancel.cancel(); }
                     if old_diff.is_some() { std::thread::spawn(move || drop(old_diff)); }
@@ -3008,6 +3027,7 @@ impl WorkspaceModel {
                     self.git_expanded_commits.retain(|hash| hashes.contains(hash.as_str()));
                 }
                 if let Some(branches) = branches { self.git_branches = branches.clone(); }
+                self.git_stashes = stashes.clone();
                 if self.remote.is_some() {
                     // A reachable device clears a stale SSH error.
                     self.git_error = None;
