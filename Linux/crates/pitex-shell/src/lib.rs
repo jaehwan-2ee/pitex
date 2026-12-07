@@ -41,6 +41,7 @@ mod ssh_ui;
 pub mod settings;
 pub mod spell;
 pub mod synctex;
+pub mod templates;
 #[cfg(not(feature = "vte"))]
 pub mod terminal;
 pub mod turn_state;

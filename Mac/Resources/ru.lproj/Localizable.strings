@@ -270,6 +270,13 @@
 "command.new_latex" = "Документ LaTeX";
 "command.new_bibtex" = "Документ BibTeX";
 "command.new_markdown" = "Документ Markdown";
+"command.new_from_template" = "Из шаблона";
+"command.new_project_from_template" = "Новый проект из шаблона";
+"template.article" = "Статья";
+"template.ieee" = "Доклад конференции IEEE";
+"template.acm" = "Статья ACM (sigconf)";
+"template.beamer" = "Презентация Beamer";
+"template.thesis" = "Диссертация";
 "command.open_recent" = "Открыть недавний";
 "command.clear_recents" = "Очистить меню";
 "command.pin_build_target" = "Закрепить как цель сборки";

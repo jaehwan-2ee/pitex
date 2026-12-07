@@ -1026,12 +1026,7 @@ final class WorkspaceModel: ObservableObject {
         guard !isClosing, let root = projectURL else { return }
         // Name choice and write as one step against a remote sync commit.
         await MirrorWrites.shared.enter()
-        var index = 1
-        var url = root.appendingPathComponent("untitled.\(format.fileExtension)")
-        while FileManager.default.fileExists(atPath: url.path) {
-            index += 1
-            url = root.appendingPathComponent("untitled-\(index).\(format.fileExtension)")
-        }
+        let url = ProjectTemplate.untitledURL(in: root, fileExtension: format.fileExtension)
         let written = Result {
             try format.initialText.write(to: url, atomically: true, encoding: .utf8)
         }
@@ -1045,6 +1040,46 @@ final class WorkspaceModel: ObservableObject {
             await activateDocument(url)
         } catch {
             phase = .failed(error.localizedDescription)
+        }
+    }
+
+    /// The bundled `Templates` folder resource (one folder per template).
+    private static var templatesRoot: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("Templates", isDirectory: true)
+    }
+
+    /// File → New Document → From Template: the template's main file as the
+    /// next untitled .tex plus the companions the project lacks; the rescan
+    /// lists new folders such as `chapters/`.
+    func createDocument(from template: ProjectTemplate) async {
+        guard !isClosing, let root = projectURL, let templates = Self.templatesRoot else { return }
+        await MirrorWrites.shared.enter()
+        let written = Result { try template.addDocument(templatesRoot: templates, into: root) }
+        MirrorWrites.shared.leave()
+        do {
+            let urls = try written.get()
+            await rescanProjectNow()
+            await activateDocument(urls[0])
+        } catch {
+            phase = .failed(error.localizedDescription)
+        }
+    }
+
+    /// File → New Project from Template: a save panel names the new folder;
+    /// the template is written there and opened as the project, `main.tex`
+    /// active.
+    func presentNewProject(from template: ProjectTemplate) {
+        guard let templates = Self.templatesRoot else { return }
+        let panel = NSSavePanel()
+        panel.title = String(localized: "command.new_project_from_template")
+        panel.nameFieldStringValue = template.rawValue
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        do {
+            _ = try template.createProject(templatesRoot: templates, at: folder)
+            WorkspaceWindows.route(folder, from: self, asNewProject: true)
+        } catch {
+            NSAlert(error: error).runModal()
         }
     }
 
@@ -5125,8 +5160,14 @@ private struct WorkspaceCommandContent: Commands {
             // once. `workspace` resolves the key window's model when the
             // item fires, not when this body is built.
             NewDocumentMenu(latexShortcut: shortcut("newdoc")?.swiftUI,
-                            creationEnabled: workspace.hasProject) { format in
+                            creationEnabled: workspace.hasProject,
+                            onTemplate: { template in Task { await workspace.createDocument(from: template) } }) { format in
                 Task { await workspace.createDocument(format) }
+            }
+            Menu("command.new_project_from_template") {
+                ForEach(ProjectTemplate.allCases, id: \.self) { template in
+                    Button(LocalizedStringKey(template.titleKey)) { workspace.presentNewProject(from: template) }
+                }
             }
             Button("command.open") { workspace.presentOpenPanel() }
                 .keyboardShortcut(shortcut("open"))
@@ -5658,12 +5699,12 @@ enum WorkspaceWindows {
     /// The window whose project contains `url` shows it; otherwise the
     /// requesting window if it is empty, then any empty window, then a new
     /// window.
-    static func route(_ url: URL, from origin: WorkspaceModel? = nil) {
+    static func route(_ url: URL, from origin: WorkspaceModel? = nil, asNewProject: Bool = false) {
         let url = url.standardizedFileURL
         let windows = live
         // The requesting window first; `unfocused` is not a window.
         let candidates = (origin.map { [$0] } ?? []) + windows
-        if let owner = windows.first(where: { $0.owns(url) }) {
+        if !asNewProject, let owner = windows.first(where: { $0.owns(url) }) {
             owner.reveal(url)
         } else if let empty = candidates.first(where: { candidate in
             candidate.acceptsNewProject && windows.contains { $0 === candidate }

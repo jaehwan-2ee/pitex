@@ -3,7 +3,8 @@
 //! the project root in its own naming sequence with its own initial
 //! contents, registers and activates the file, never overwrites, and a
 //! fresh .bib/.md never takes over the TeX build target. The "+" menu's
-//! New Document submenu keeps all three formats on every build.
+//! New Document submenu keeps all three formats first on every build
+//! (the From Template submenu follows, see project_templates.rs).
 
 use gtk4::prelude::*;
 use pitex_shell::app_ui::new_document_submenu;
@@ -158,8 +159,8 @@ fn create_without_a_project_is_a_noop() {
 #[test]
 fn new_document_menu_keeps_all_formats() {
     let menu = new_document_submenu("en");
-    assert_eq!(menu.n_items(), 3);
-    let actions: Vec<String> = (0..menu.n_items())
+    assert_eq!(menu.n_items(), 4);
+    let actions: Vec<String> = (0..3)
         .map(|i| {
             menu.item_attribute_value(i, "action", None)
                 .and_then(|v| v.get::<String>())
@@ -180,7 +181,7 @@ fn new_document_menu_keeps_all_formats() {
 fn new_document_menu_labels_are_localized() {
     for lang in ["en", "ko", "ja", "vi", "es", "ru", "zh-Hans"] {
         let menu = new_document_submenu(lang);
-        let labels: Vec<String> = (0..menu.n_items())
+        let labels: Vec<String> = (0..3)
             .map(|i| {
                 menu.item_attribute_value(i, "label", None)
                     .and_then(|v| v.get::<String>())

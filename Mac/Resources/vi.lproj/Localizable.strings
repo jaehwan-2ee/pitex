@@ -251,6 +251,13 @@
 "command.new_latex" = "Tài liệu LaTeX";
 "command.new_bibtex" = "Tài liệu BibTeX";
 "command.new_markdown" = "Tài liệu Markdown";
+"command.new_from_template" = "Từ mẫu";
+"command.new_project_from_template" = "Dự án mới từ mẫu";
+"template.article" = "Bài báo";
+"template.ieee" = "Bài báo hội nghị IEEE";
+"template.acm" = "Bài báo ACM (sigconf)";
+"template.beamer" = "Bài trình chiếu Beamer";
+"template.thesis" = "Luận văn";
 "command.open_recent" = "Mở gần đây";
 "command.clear_recents" = "Xóa menu";
 "command.pin_build_target" = "Ghim làm mục tiêu biên dịch";

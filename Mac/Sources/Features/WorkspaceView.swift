@@ -1,6 +1,7 @@
 import AppKit
 import GitCore
 import LanguageCore
+import ProjectFeature
 import SwiftUI
 
 /// The File → New Document submenu, shared by the app's File commands
@@ -15,6 +16,7 @@ struct NewDocumentMenu: View {
     /// item: a submenu's NSMenuItem stays enabled as a container on
     /// macOS, so the without-a-project contract must live on the leaves.
     var creationEnabled: Bool = true
+    let onTemplate: (ProjectTemplate) -> Void
     let onCreate: (NewDocumentFormat) -> Void
 
     var body: some View {
@@ -22,6 +24,14 @@ struct NewDocumentMenu: View {
             formatItem(.latex, shortcut: latexShortcut)
             formatItem(.bibtex)
             formatItem(.markdown)
+            Divider()
+            Menu("command.new_from_template") {
+                ForEach(ProjectTemplate.allCases, id: \.self) { template in
+                    Button(LocalizedStringKey(template.titleKey)) { onTemplate(template) }
+                        .disabled(!creationEnabled)
+                }
+            }
+            .disabled(!creationEnabled)
         }
         .accessibilityIdentifier("pitex.command.new")
         .disabled(!creationEnabled)
@@ -229,8 +239,16 @@ struct WorkspaceView: View {
             }
 
             Menu {
-                NewDocumentMenu(creationEnabled: workspace.hasProject) { format in
+                NewDocumentMenu(
+                    creationEnabled: workspace.hasProject,
+                    onTemplate: { template in Task { await workspace.createDocument(from: template) } }
+                ) { format in
                     Task { await workspace.createDocument(format) }
+                }
+                Menu("command.new_project_from_template") {
+                    ForEach(ProjectTemplate.allCases, id: \.self) { template in
+                        Button(LocalizedStringKey(template.titleKey)) { workspace.presentNewProject(from: template) }
+                    }
                 }
                 Button("command.open") { workspace.presentOpenPanel() }
                 if !workspace.recentDocuments.isEmpty {
