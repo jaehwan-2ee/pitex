@@ -1294,7 +1294,11 @@ impl TeXProjectResolver {
             hint = hint[1..hint.len() - 1].to_string();
         }
         let parent = url.parent()?;
-        if Path::new(&hint).extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+        let has_tex_suffix = Path::new(&hint)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| TEX_SUFFIXES.iter().any(|s| e.eq_ignore_ascii_case(s)));
+        if has_tex_suffix {
             return Some(Self::canonical(&parent.join(&hint)));
         }
         let with_tex = parent.join(format!("{hint}.tex"));
@@ -1377,25 +1381,36 @@ impl TeXProjectResolver {
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)));
-        let mut names = vec![name.to_string()];
-        if !known {
-            names.extend(EXTS.iter().map(|ext| format!("{name}.{ext}")));
-        }
+        let names: Vec<String> = if known {
+            vec![name.to_string()]
+        } else {
+            EXTS.iter()
+                .map(|ext| format!("{name}.{ext}"))
+                .chain(std::iter::once(name.to_string()))
+                .collect()
+        };
         directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
             .find(|p| is_readable_file(p))
             .map(|p| Self::canonical(&p))
     }
 
     /// The canonical file `name` in `file` names. Unless `name` already ends
-    /// in `.ext`, tries `name.ext` before `name` so dotted stems like
-    /// `sections/3.1` find `sections/3.1.tex` while explicit extensions like
-    /// `figs/plot.tikz` still resolve. TeX resolves nested \input paths from
-    /// the main document's working directory `base`; subfiles can also use
-    /// local paths.
+    /// in a known suffix for `ext` (kpathsea's TeX suffixes for `"tex"`, or
+    /// `.ext` otherwise), tries `name.ext` before `name` so dotted stems like
+    /// `sections/3.1` find `sections/3.1.tex` while `figs/plot.tikz` still
+    /// resolves. TeX resolves nested \input paths from the main document's
+    /// working directory `base`; subfiles can also use local paths.
     fn link_target(file: &Path, base: &Path, name: &str, ext: &str) -> Option<PathBuf> {
         let has_ext = Path::new(name)
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                if ext.eq_ignore_ascii_case("tex") {
+                    TEX_SUFFIXES.iter().any(|s| e.eq_ignore_ascii_case(s))
+                } else {
+                    e.eq_ignore_ascii_case(ext)
+                }
+            });
         let names: Vec<String> = if has_ext {
             vec![name.to_string()]
         } else {
@@ -1497,8 +1512,8 @@ impl TeXProjectResolver {
     }
 
     /// The first `\bibliography`/`\addbibresource` file `main` or its
-    /// includes name, where the build looks for it first (`.bib` added when
-    /// it has no extension), whether or not it exists yet.
+    /// includes name, where the build looks for it first (`.bib` added unless
+    /// it already ends in `.bib`), whether or not it exists yet.
     fn first_declared_bibliography(&mut self, main: &Path) -> Option<PathBuf> {
         let main = Self::canonical(main);
         let base = main.parent()?.to_path_buf();

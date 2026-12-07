@@ -284,6 +284,8 @@ struct TeXProjectResolver {
         }
     }
 
+    private static let texSuffixes: Set<String> = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"]
+
     private static func isReadableFile(_ url: URL) -> Bool {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
@@ -295,7 +297,7 @@ struct TeXProjectResolver {
         guard var hint = fileInfo(url)?.rootHint else { return nil }
         if hint.hasPrefix("\""), hint.hasSuffix("\"") { hint = String(hint.dropFirst().dropLast()) }
         let parent = url.deletingLastPathComponent()
-        if (hint as NSString).pathExtension.lowercased() == "tex" {
+        if Self.texSuffixes.contains((hint as NSString).pathExtension.lowercased()) {
             return canonical(parent.appendingPathComponent(hint))
         }
         let withTeX = parent.appendingPathComponent(hint + ".tex")
@@ -309,7 +311,7 @@ struct TeXProjectResolver {
         var hasHint = false
         while let next = rootHint(file) {
             hasHint = true
-            guard seen.insert(next).inserted, FileManager.default.isReadableFile(atPath: next.path) else {
+            guard seen.insert(next).inserted, Self.isReadableFile(next) else {
                 throw ResolutionError.invalidRoot
             }
             file = next
@@ -323,7 +325,8 @@ struct TeXProjectResolver {
     }
 
     private mutating func linkTarget(of name: String, ext: String, in file: URL, base: URL) -> URL? {
-        let hasExt = (name as NSString).pathExtension.lowercased() == ext.lowercased()
+        let pathExt = (name as NSString).pathExtension.lowercased()
+        let hasExt = ext.lowercased() == "tex" ? Self.texSuffixes.contains(pathExt) : pathExt == ext.lowercased()
         let names = hasExt ? [name] : [name + "." + ext, name]
         let fileDirectory = file.deletingLastPathComponent()
         // TeX resolves nested \input paths from the main document's
@@ -372,7 +375,7 @@ struct TeXProjectResolver {
             + (fileInfo(file)?.graphicsPaths ?? []).map { base.appendingPathComponent($0) }
         let extensions = ["pdf", "png", "jpg", "jpeg", "eps", "svg"]
         let known = extensions.contains((name as NSString).pathExtension.lowercased())
-        let names = known ? [name] : [name] + extensions.map { name + "." + $0 }
+        let names = known ? [name] : extensions.map { name + "." + $0 } + [name]
         let candidates = searchDirectories.flatMap { directory in names.map { directory.appendingPathComponent($0) } }
         return candidates.first { Self.isReadableFile($0) }.map { canonical($0) }
     }
@@ -494,8 +497,8 @@ struct TeXProjectResolver {
     }
 
     /// The first `\bibliography`/`\addbibresource` file `main` or its
-    /// includes name, where the build looks for it first (`.bib` added when
-    /// it has no extension), whether or not it exists yet.
+    /// includes name, where the build looks for it first (`.bib` added unless
+    /// it already ends in `.bib`), whether or not it exists yet.
     mutating func firstDeclaredBibliography(of main: URL) -> URL? {
         let main = canonical(main)
         let base = main.deletingLastPathComponent()

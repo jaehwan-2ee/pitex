@@ -975,7 +975,12 @@ final class EquationPreviewController {
             for request in requests {
                 let candidates = request.candidates
                 let found: String? = await Task.detached(priority: .utility) {
-                    candidates.first { FileManager.default.isReadableFile(atPath: $0) }
+                    candidates.first { path in
+                        var isDirectory: ObjCBool = false
+                        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+                            && !isDirectory.boolValue
+                            && FileManager.default.isReadableFile(atPath: path)
+                    }
                 }.value
                 results.append((request.key, found))
                 if let found, scans[found] == nil, found != documentURL?.path,
