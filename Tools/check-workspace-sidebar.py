@@ -408,13 +408,18 @@ import SwiftUI
             print("PASS moving two same-named items into one folder keeps both")
         }
 
-        // 5c. Redo of a replacing move: Cancel on the destination's unsaved changes stops the redo.
+        // 5c. Redo of a replacing move: Cancel on the destination's unsaved changes stops the redo
+        // and removes the Undo Move entry registered for that cancelled redo.
         if !skipSteps.contains("5c") {
             for (folder, text) in [("redo/a", "A\n"), ("redo/b", "B\n")] {
                 try fm.createDirectory(at: projectDir.appendingPathComponent(folder), withIntermediateDirectories: true)
                 try text.write(to: projectDir.appendingPathComponent("\(folder)/note.tex"), atomically: true, encoding: .utf8)
             }
             await workspace.rescanProjectNow()
+            workspace.workspaceUndoManager.removeAllActions()
+            let earlier = await workspace.createWorkspaceFile(named: "earlier.tex", inDirectory: "redo")
+            require(earlier, "Setup file for prior undo entry failed")
+            let priorUndoName = workspace.workspaceUndoManager.undoActionName
             let replaced = await workspace.moveWorkspaceItems(
                 ["redo/a/note.tex"],
                 intoDirectory: "redo/b",
@@ -439,6 +444,32 @@ import SwiftUI
                     "Redo went ahead after Cancel and replaced \(destination.lastPathComponent)")
             require(workspace.documentSnapshot?.text == "B draft\n" && workspace.documentSnapshot?.saveState == .dirty,
                     "Cancel must keep the destination's draft in the editor")
+            require(workspace.workspaceUndoManager.canUndo
+                        && workspace.workspaceUndoManager.undoActionName == priorUndoName,
+                    "Cancelled Redo must remove its Undo Move entry while preserving prior undo history, got '\(workspace.workspaceUndoManager.undoActionName)'")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            require(!fm.fileExists(atPath: projectDir.appendingPathComponent("redo/earlier.tex").path),
+                    "Preserved prior undo entry must still undo earlier.tex")
+            await replaceEditorText("B\n")
+            workspace.workspaceUndoManager.removeAllActions()
+            let replacedAlone = await workspace.moveWorkspaceItems(
+                ["redo/a/note.tex"],
+                intoDirectory: "redo/b",
+                resolveConflict: { _, _ in (.replace, false) },
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            require(replacedAlone, "Second replacing move failed")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            await workspace.activateDocument(destination)
+            await replaceEditorText("B draft 2\n")
+            workspace.saveChangesChoice = { _ in .cancel }
+            workspace.workspaceUndoManager.redo()
+            await workspace.waitForWorkspaceUndo()
+            workspace.saveChangesChoice = nil
+            require(!workspace.workspaceUndoManager.canUndo,
+                    "Cancelled Redo must leave no Undo Move entry when it was the only action, got '\(workspace.workspaceUndoManager.undoActionName)'")
             await replaceEditorText("B\n")
             print("PASS redo of a replacing move stops when the save prompt is cancelled")
         }

@@ -51,6 +51,13 @@ private final class UndoMovedItemsBox {
     }
 }
 
+@MainActor
+private final class WorkspaceUndoStep {
+    private let action: @MainActor (WorkspaceModel) -> Void
+    init(_ action: @escaping @MainActor (WorkspaceModel) -> Void) { self.action = action }
+    func run(_ workspace: WorkspaceModel) { action(workspace) }
+}
+
 extension WorkspaceModel {
     // MARK: - Serialization & writability guard
 
@@ -1366,42 +1373,60 @@ extension WorkspaceModel {
 
     // MARK: - Synchronous Undo/Redo registration (local projects)
 
+    @discardableResult
     private func registerWorkspaceUndoStep(
         actionName: String,
         _ handler: @escaping @MainActor (WorkspaceModel) -> Void
-    ) {
+    ) -> WorkspaceUndoStep {
+        let step = WorkspaceUndoStep(handler)
         let ownGroup = !workspaceUndoManager.isUndoing && !workspaceUndoManager.isRedoing
         if ownGroup { workspaceUndoManager.beginUndoGrouping() }
-        workspaceUndoManager.registerUndo(withTarget: self, handler: handler)
+        // `step` is captured strongly by the closure because UndoManager holds its target unretained.
+        workspaceUndoManager.registerUndo(withTarget: step) { [weak self, step] _ in
+            guard let self else { return }
+            step.run(self)
+        }
         workspaceUndoManager.setActionName(actionName)
         if ownGroup { workspaceUndoManager.endUndoGrouping() }
+        return step
     }
 
-    private func registerUndoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) {
+    private func enqueueWorkspaceUndo(
+        cancelling step: WorkspaceUndoStep,
+        _ work: @escaping @MainActor () async -> Bool
+    ) {
+        enqueueWorkspaceUndo { [weak self] in
+            guard let self else { return }
+            if !(await work()) {
+                self.workspaceUndoManager.removeAllActions(withTarget: step)
+            }
+        }
+    }
+
+    @discardableResult
+    private func registerUndoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) -> WorkspaceUndoStep {
         registerWorkspaceUndoStep(actionName: actionName) { target in
-            // Register Redo synchronously while UndoManager.isUndoing is true.
-            target.registerRedoForCreatedItems(box, actionName: actionName)
-            target.enqueueWorkspaceUndo {
+            let redoStep = target.registerRedoForCreatedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo(cancelling: redoStep) {
                 await target.performUndoCreatedItems(box)
             }
         }
     }
 
-    private func registerRedoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) {
+    @discardableResult
+    private func registerRedoForCreatedItems(_ box: UndoCreatedItemsBox, actionName: String) -> WorkspaceUndoStep {
         registerWorkspaceUndoStep(actionName: actionName) { target in
-            // Register Undo synchronously while UndoManager.isRedoing is true.
-            target.registerUndoForCreatedItems(box, actionName: actionName)
-            target.enqueueWorkspaceUndo {
+            let undoStep = target.registerUndoForCreatedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo(cancelling: undoStep) {
                 await target.performRedoCreatedItems(box)
             }
         }
     }
 
-    private func performUndoCreatedItems(_ box: UndoCreatedItemsBox) async {
-        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+    private func performUndoCreatedItems(_ box: UndoCreatedItemsBox) async -> Bool {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let rels = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
-        // Never discard unsaved typing in a newly created/copied file on Undo.
-        guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return }
+        guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return false }
         box.trashedCreatedPairs = []
         await MirrorWrites.shared.enter()
         for url in box.createdURLs where FileManager.default.fileExists(atPath: url.path) {
@@ -1418,13 +1443,13 @@ extension WorkspaceModel {
         MirrorWrites.shared.leave()
         await rescanProjectNow()
         refreshGit()
+        return true
     }
 
-    private func performRedoCreatedItems(_ box: UndoCreatedItemsBox) async {
-        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
-        // As for a replacing move: Cancel on a replaced file's unsaved changes stops the redo.
+    private func performRedoCreatedItems(_ box: UndoCreatedItemsBox) async -> Bool {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
-        guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root) else { return }
+        guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root) else { return false }
         var restoredReplaced: [(original: URL, trashed: URL)] = []
         await MirrorWrites.shared.enter()
         for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
@@ -1445,28 +1470,31 @@ extension WorkspaceModel {
         await rescanProjectNow()
         workspaceSelectRequest = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
         refreshGit()
+        return true
     }
 
-    private func registerUndoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) {
+    @discardableResult
+    private func registerUndoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) -> WorkspaceUndoStep {
         registerWorkspaceUndoStep(actionName: actionName) { target in
-            target.registerRedoForTrashedItems(box, actionName: actionName)
-            target.enqueueWorkspaceUndo {
+            let redoStep = target.registerRedoForTrashedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo(cancelling: redoStep) {
                 await target.performRestoreFromTrash(box)
             }
         }
     }
 
-    private func registerRedoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) {
+    @discardableResult
+    private func registerRedoForTrashedItems(_ box: UndoTrashedItemsBox, actionName: String) -> WorkspaceUndoStep {
         registerWorkspaceUndoStep(actionName: actionName) { target in
-            target.registerUndoForTrashedItems(box, actionName: actionName)
-            target.enqueueWorkspaceUndo {
+            let undoStep = target.registerUndoForTrashedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo(cancelling: undoStep) {
                 await target.performReTrash(box)
             }
         }
     }
 
-    private func performRestoreFromTrash(_ box: UndoTrashedItemsBox) async {
-        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+    private func performRestoreFromTrash(_ box: UndoTrashedItemsBox) async -> Bool {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         var restored: [String] = []
         await MirrorWrites.shared.enter()
         for pair in box.pairs {
@@ -1491,12 +1519,13 @@ extension WorkspaceModel {
         await rescanProjectNow()
         if !restored.isEmpty { workspaceSelectRequest = restored }
         refreshGit()
+        return true
     }
 
-    private func performReTrash(_ box: UndoTrashedItemsBox) async {
-        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+    private func performReTrash(_ box: UndoTrashedItemsBox) async -> Bool {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let rels = box.pairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
-        guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return }
+        guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return false }
         var updatedPairs: [(original: URL, trashed: URL)] = []
         await MirrorWrites.shared.enter()
         for pair in box.pairs where FileManager.default.fileExists(atPath: pair.original.path) {
@@ -1510,32 +1539,35 @@ extension WorkspaceModel {
         if !updatedPairs.isEmpty { box.pairs = updatedPairs }
         await rescanProjectNow()
         refreshGit()
+        return true
     }
 
-    private func registerUndoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) {
+    @discardableResult
+    private func registerUndoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) -> WorkspaceUndoStep {
         registerWorkspaceUndoStep(actionName: actionName) { target in
-            target.registerRedoForMovedItems(box, actionName: actionName)
-            target.enqueueWorkspaceUndo {
+            let redoStep = target.registerRedoForMovedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo(cancelling: redoStep) {
                 await target.performReverseMove(box, forward: false)
             }
         }
     }
 
-    private func registerRedoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) {
+    @discardableResult
+    private func registerRedoForMovedItems(_ box: UndoMovedItemsBox, actionName: String) -> WorkspaceUndoStep {
         registerWorkspaceUndoStep(actionName: actionName) { target in
-            target.registerUndoForMovedItems(box, actionName: actionName)
-            target.enqueueWorkspaceUndo {
+            let undoStep = target.registerUndoForMovedItems(box, actionName: actionName)
+            target.enqueueWorkspaceUndo(cancelling: undoStep) {
                 await target.performReverseMove(box, forward: true)
             }
         }
     }
 
-    private func performReverseMove(_ box: UndoMovedItemsBox, forward: Bool) async {
+    private func performReverseMove(_ box: UndoMovedItemsBox, forward: Bool) async -> Bool {
         await withFileOperation { await performReverseMoveNow(box, forward: forward) }
     }
 
-    private func performReverseMoveNow(_ box: UndoMovedItemsBox, forward: Bool) async {
-        guard let root = projectURL, remote == nil, ensureWritableProject() else { return }
+    private func performReverseMoveNow(_ box: UndoMovedItemsBox, forward: Bool) async -> Bool {
+        guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         let steps: [(from: String, to: String, isDirectory: Bool)] = forward
             ? box.moves.map { ($0.oldPath, $0.newPath, $0.isDirectory) }
             : box.moves.reversed().map { ($0.newPath, $0.oldPath, $0.isDirectory) }
@@ -1544,9 +1576,8 @@ extension WorkspaceModel {
         var newlyTrashedReplaced: [(original: URL, trashed: URL)] = []
 
         if forward {
-            // Cancel on a replaced file's unsaved changes stops the redo before anything moves.
             let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
-            guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root, insideFileOperation: true) else { return }
+            guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root, insideFileOperation: true) else { return false }
             await MirrorWrites.shared.enter()
             for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
                 var res: NSURL?
@@ -1624,6 +1655,7 @@ extension WorkspaceModel {
             workspaceSelectRequest = executed.map(\.newPath)
         }
         refreshGit()
+        return true
     }
 
     // MARK: - Native modal prompts
