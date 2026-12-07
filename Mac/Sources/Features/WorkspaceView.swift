@@ -481,6 +481,14 @@ struct WorkspaceView: View {
                     if let url = workspace.activeDocumentURL {
                         Task { await workspace.closeDocument(url) }
                     }
+                },
+                onVimSaveAndClose: {
+                    if let url = workspace.activeDocumentURL {
+                        Task {
+                            await workspace.save()
+                            await workspace.closeDocument(url)
+                        }
+                    }
                 }
             )
                 .id(ObjectIdentifier(environment.editor))

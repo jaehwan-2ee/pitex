@@ -1243,13 +1243,24 @@ impl AppState {
         self.sync_equation_preview();
     }
 
+    fn detach_vim_mode(&self) {
+        if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
+            im.set_client_widget(None::<&gtk4::Widget>);
+            ctrl.set_im_context(None::<&gtk4::IMContext>);
+            if let Some(editor) = &self.editor {
+                editor.view().remove_controller(&ctrl);
+                editor.view().set_overwrite(false);
+            }
+        }
+        self.vim_status.borrow_mut().clear();
+    }
+
     /// Attaches or detaches `sourceview5::VimIMContext` on the active editor
     /// view to match `settings.vim_mode()`. When disabled, no IM controller
     /// sits on the view so system IME / IBus runs untouched.
     pub fn sync_vim_mode(&self) {
         let Some(editor) = &self.editor else {
-            *self.vim_im.borrow_mut() = None;
-            self.vim_status.borrow_mut().clear();
+            self.detach_vim_mode();
             return;
         };
         let want = self.store.vim_mode();
@@ -1259,12 +1270,7 @@ impl AppState {
         }
         let view = editor.view();
         if !want {
-            if let Some((im, ctrl)) = self.vim_im.borrow_mut().take() {
-                im.set_client_widget(None::<&gtk4::Widget>);
-                ctrl.set_im_context(None::<&gtk4::IMContext>);
-                view.remove_controller(&ctrl);
-            }
-            self.vim_status.borrow_mut().clear();
+            self.detach_vim_mode();
             return;
         }
         let im = sourceview5::VimIMContext::new();
@@ -1282,8 +1288,10 @@ impl AppState {
                 "NORMAL".to_owned()
             };
             with_app_state_mut(move |st| {
-                *st.vim_status.borrow_mut() = label;
-                st.refresh_footer();
+                if st.vim_im.borrow().is_some() {
+                    *st.vim_status.borrow_mut() = label;
+                    st.refresh_footer();
+                }
             });
         };
         im.connect_command_bar_text_notify(update_status);
@@ -1292,20 +1300,20 @@ impl AppState {
             with_app_state_mut(|st| st.save_action());
         });
         im.connect_execute_command(|_, command| {
-            let cmd = command.trim();
+            let cmd = command.trim().trim_start_matches(':');
             match cmd {
                 "w" | "write" => {
                     with_app_state_mut(|st| st.save_action());
                     true
                 }
-                "q" | "quit" => {
-                    with_app_state_mut(|st| st.close_action());
+                "q" | "q!" | "quit" => {
+                    with_app_state_mut(|st| st.close_tab_action());
                     true
                 }
                 "wq" | "x" => {
                     with_app_state_mut(|st| {
                         st.save_action();
-                        st.close_action();
+                        st.close_tab_action();
                     });
                     true
                 }
@@ -1639,10 +1647,9 @@ impl AppState {
             }
             search
         }));
+        self.detach_vim_mode();
         self.editor = Some(adapter.clone());
         self.fold = Some(fold);
-        *self.vim_im.borrow_mut() = None;
-        self.vim_status.borrow_mut().clear();
         self.highlight.replace(None);
         self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
@@ -3306,9 +3313,8 @@ impl AppState {
         self.active_session = None;
         self.search = None;
         UI.with(|ui| { if let Some(label) = ui.search_count.borrow().as_ref() { label.set_text("0 / 0"); } });
+        self.detach_vim_mode();
         self.fold = None;
-        *self.vim_im.borrow_mut() = None;
-        self.vim_status.borrow_mut().clear();
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
         self.shutdown_agent();

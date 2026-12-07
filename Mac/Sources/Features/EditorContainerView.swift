@@ -63,6 +63,7 @@ struct EditorContainerView: NSViewRepresentable {
     var onVimStatusChange: (@MainActor (String?) -> Void)?
     var onVimSave: (@MainActor () -> Void)?
     var onVimClose: (@MainActor () -> Void)?
+    var onVimSaveAndClose: (@MainActor () -> Void)?
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = adapter.textView
@@ -191,6 +192,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.onVimStatusChange = onVimStatusChange
         context.coordinator.onVimSave = onVimSave
         context.coordinator.onVimClose = onVimClose
+        context.coordinator.onVimSaveAndClose = onVimSaveAndClose
         context.coordinator.vimMonitor = NSEvent.addLocalMonitorForEvents(
             matching: .keyDown
         ) { [weak coordinator = context.coordinator] event in
@@ -245,7 +247,8 @@ struct EditorContainerView: NSViewRepresentable {
         if let monitor = coordinator.vimMonitor {
             NSEvent.removeMonitor(monitor)
         }
-        coordinator.onVimStatusChange?(nil)
+        let clearStatus = coordinator.onVimStatusChange
+        DispatchQueue.main.async { clearStatus?(nil) }
         if let observer = coordinator.scrollObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -271,6 +274,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.onVimStatusChange = onVimStatusChange
         context.coordinator.onVimSave = onVimSave
         context.coordinator.onVimClose = onVimClose
+        context.coordinator.onVimSaveAndClose = onVimSaveAndClose
         if context.coordinator.vimEnabled != vimMode {
             context.coordinator.vimEnabled = vimMode
             context.coordinator.vimState = VimState()
@@ -359,6 +363,7 @@ struct EditorContainerView: NSViewRepresentable {
         var onVimStatusChange: (@MainActor (String?) -> Void)?
         var onVimSave: (@MainActor () -> Void)?
         var onVimClose: (@MainActor () -> Void)?
+        var onVimSaveAndClose: (@MainActor () -> Void)?
         var scrollSync: MarkdownScrollSync?
         var scrollObserver: NSObjectProtocol?
         var completion: GhostCompletionCoordinator?
@@ -479,10 +484,10 @@ struct EditorContainerView: NSViewRepresentable {
 
         func handleVimKey(_ event: NSEvent) -> Bool {
             guard vimEnabled,
-                  let textView, !textView.hasMarkedText(),
+                  let textView, textView.isEditable, !textView.hasMarkedText(),
                   event.window === textView.window,
                   textView.window?.firstResponder === textView,
-                  completion?.suggestion == nil else { return false }
+                  (vimState.mode != .insert || completion?.suggestion == nil) else { return false }
             let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if flags.contains(.command) || flags.contains(.option) {
                 return false
@@ -521,21 +526,28 @@ struct EditorContainerView: NSViewRepresentable {
                 if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
                     textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
                     textView.didChangeText()
+                    textView.setSelectedRange(outcome.selection)
+                    textView.scrollRangeToVisible(outcome.selection)
                 }
+            } else {
+                textView.setSelectedRange(outcome.selection)
+                textView.scrollRangeToVisible(outcome.selection)
             }
-            textView.setSelectedRange(outcome.selection)
-            textView.scrollRangeToVisible(outcome.selection)
             if let command = outcome.command {
                 switch command {
                 case .save: onVimSave?()
                 case .close: onVimClose?()
-                case .saveAndClose:
-                    onVimSave?()
-                    onVimClose?()
+                case .saveAndClose: onVimSaveAndClose?()
                 case .undo(let count):
                     for _ in 0..<count { textView.undoManager?.undo() }
+                    let loc = VimState.normalCaret(in: textView.string as NSString, at: textView.selectedRange().location)
+                    textView.setSelectedRange(NSRange(location: loc, length: 0))
+                    textView.scrollRangeToVisible(textView.selectedRange())
                 case .redo(let count):
                     for _ in 0..<count { textView.undoManager?.redo() }
+                    let loc = VimState.normalCaret(in: textView.string as NSString, at: textView.selectedRange().location)
+                    textView.setSelectedRange(NSRange(location: loc, length: 0))
+                    textView.scrollRangeToVisible(textView.selectedRange())
                 }
             }
             onVimStatusChange?(vimState.status)
