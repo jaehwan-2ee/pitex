@@ -3,6 +3,7 @@ import AppPorts
 import BuildCore
 import EditorFeature
 import EditorMacAdapter
+import GitCore
 import LanguageCore
 import SwiftUI
 
@@ -55,6 +56,9 @@ struct EditorContainerView: NSViewRepresentable {
     /// Build and static issues of this document: a gutter dot with the
     /// message as its tooltip, and an underline under the text.
     var issues: [BuildIssueRecord] = []
+    /// Committed HEAD blob for the active document (nil when untracked or
+    /// outside a Git repo), used to draw live gutter diff bars.
+    var gitHeadText: String?
     /// Formats files dragged into the editor into a LaTeX/Markdown include snippet.
     var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
     /// Saves a pasted clipboard image into the project and inserts its reference.
@@ -344,6 +348,7 @@ struct EditorContainerView: NSViewRepresentable {
         adapter.textView.isEditable = context.environment.isEnabled
         context.coordinator.minimap?.isHidden = !minimapVisible
         context.coordinator.gutter?.issues = issues
+        context.coordinator.gutter?.gitHeadText = gitHeadText
         context.coordinator.underline(issues)
         // `completion` is a value input — if it arrived after makeNSView
         // ran (e.g. a body re-eval mid-open), bind it on the update pass
@@ -743,6 +748,13 @@ final class LineNumberGutterView: NSView {
         }
     }
     private var issueLines: [Int: (severity: BuildIssueSeverity, messages: [String])] = [:]
+    var gitHeadText: String? {
+        didSet {
+            guard gitHeadText != oldValue else { return }
+            refreshGitMarks()
+        }
+    }
+    private var gitMarks: [Int: GitGutterMark] = [:]
     /// Triangle rects in view coordinates, rebuilt each draw for hit-testing.
     private var triangleRects: [(rect: NSRect, line: Int)] = []
     /// Issue dot hover areas in view coordinates, rebuilt each draw.
@@ -773,8 +785,18 @@ final class LineNumberGutterView: NSView {
             object: textView,
             queue: .main
         ) { [weak self] _ in
+            self?.refreshGitMarks()
             self?.needsDisplay = true
         })
+        if let storage = textView.textStorage {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSTextStorage.didProcessEditingNotification,
+                object: storage,
+                queue: .main
+            ) { [weak self] _ in
+                self?.refreshGitMarks()
+            })
+        }
         scrollView.contentView.postsBoundsChangedNotifications = true
         observers.append(NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
@@ -942,6 +964,9 @@ final class LineNumberGutterView: NSView {
                         accent: foldAccent
                     )
                 }
+                if let mark = gitMarks[lineIndex] {
+                    drawGitMark(mark, y: yPos, height: lineRect.height)
+                }
             }
             lineNumber += 1
             let next = NSMaxRange(lineRange)
@@ -987,6 +1012,39 @@ final class LineNumberGutterView: NSView {
         path.close()
         accent.setFill()
         path.fill()
+    }
+
+    private func refreshGitMarks() {
+        let next: [Int: GitGutterMark]
+        if let head = gitHeadText, let text = textView?.string {
+            next = GitSupport.gutterDiff(head: head, current: text)
+        } else {
+            next = [:]
+        }
+        if next != gitMarks {
+            gitMarks = next
+            needsDisplay = true
+        }
+    }
+
+    private func drawGitMark(_ mark: GitGutterMark, y: CGFloat, height: CGFloat) {
+        switch mark {
+        case .added:
+            NSColor.systemGreen.setFill()
+            NSRect(x: Self.width - 3.5, y: y + 1, width: 2.5, height: max(2, height - 2)).fill()
+        case .modified:
+            NSColor.systemBlue.setFill()
+            NSRect(x: Self.width - 3.5, y: y + 1, width: 2.5, height: max(2, height - 2)).fill()
+        case .deleted:
+            NSColor.systemRed.setFill()
+            let bottom = y + height
+            let path = NSBezierPath()
+            path.move(to: NSPoint(x: Self.width - 5, y: bottom - 4))
+            path.line(to: NSPoint(x: Self.width - 1, y: bottom))
+            path.line(to: NSPoint(x: Self.width - 5, y: bottom + 4))
+            path.close()
+            path.fill()
+        }
     }
 }
 

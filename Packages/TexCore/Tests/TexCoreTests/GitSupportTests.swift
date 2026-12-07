@@ -416,4 +416,28 @@ final class GitSupportTests: XCTestCase {
         }
         XCTAssertEqual(hidden, 99) // old lines 11...109 hidden
     }
+
+    func testGutterDiffMarksAddedModifiedAndDeletedLines() {
+        XCTAssertTrue(GitSupport.gutterDiff(head: "a\nb\nc\n", current: "a\nb\nc\n").isEmpty)
+        XCTAssertEqual(GitSupport.headFileArgs("sec/intro.tex"), ["show", "HEAD:sec/intro.tex"])
+
+        let marks = GitSupport.gutterDiff(head: "a\nb\nc\nd\n", current: "a\nB\nc\nNEW\nd\n")
+        XCTAssertNil(marks[0])
+        XCTAssertEqual(marks[1], .modified)
+        XCTAssertNil(marks[2])
+        XCTAssertEqual(marks[3], .added)
+        XCTAssertNil(marks[4])
+
+        let del = GitSupport.gutterDiff(head: "a\nb\nc\n", current: "a\nc\n")
+        XCTAssertEqual(del, [0: .deleted])
+
+        let delTop = GitSupport.gutterDiff(head: "drop\nkeep\n", current: "keep\n")
+        XCTAssertEqual(delTop, [0: .deleted])
+
+        XCTAssertTrue(GitSupport.gutterDiff(head: "a\nb\nc\n", current: "a\r\nb\r\nc\r\n").isEmpty)
+        let big = String(repeating: "line\n", count: 1200)
+        let bigMarks = GitSupport.gutterDiff(head: "", current: big)
+        XCTAssertEqual(bigMarks[0], .added)
+        XCTAssertEqual(bigMarks[1199], .added)
+    }
 }

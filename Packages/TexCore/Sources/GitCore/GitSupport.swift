@@ -958,4 +958,104 @@ public enum GitSupport {
     public static func parseBranches(_ raw: String) -> [String] {
         raw.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
+
+    /// `git show HEAD:<relPath>` argv to fetch the committed blob for gutter diffing.
+    public static func headFileArgs(_ relPath: String) -> [String] {
+        ["show", "HEAD:\(relPath)"]
+    }
+
+    /// Compute 0-based line gutter markers comparing `head` against `current`.
+    /// Uses Myers LCS with prefix/suffix trimming and an edit cap (1024).
+    public static func gutterDiff(head: String, current: String) -> [Int: GitGutterMark] {
+        var marks: [Int: GitGutterMark] = [:]
+        if head == current { return marks }
+        let oldLines = head.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+        let newLines = current.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r\n" })
+        if oldLines == newLines { return marks }
+        var prefix = 0
+        while prefix < oldLines.count, prefix < newLines.count, oldLines[prefix] == newLines[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < oldLines.count - prefix, suffix < newLines.count - prefix,
+              oldLines[oldLines.count - 1 - suffix] == newLines[newLines.count - 1 - suffix] {
+            suffix += 1
+        }
+        let am = Array(oldLines[prefix ..< (oldLines.count - suffix)])
+        let bm = Array(newLines[prefix ..< (newLines.count - suffix)])
+        guard let matches = myersLineMatches(am, bm, maxEdits: 1024) else { return marks }
+
+        var oa = 0
+        var ob = 0
+        for (ma, mb) in matches + [(am.count, bm.count)] {
+            let oldLen = ma - oa
+            let newLen = mb - ob
+            if oldLen == 0, newLen > 0 {
+                for idx in ob ..< mb { marks[prefix + idx] = .added }
+            } else if oldLen > 0, newLen == 0 {
+                let line = max(0, prefix + ob - 1)
+                if marks[line] == nil { marks[line] = .deleted }
+            } else if oldLen > 0, newLen > 0 {
+                for idx in ob ..< mb { marks[prefix + idx] = .modified }
+            }
+            oa = ma + 1
+            ob = mb + 1
+        }
+        return marks
+    }
+
+    private static func myersLineMatches(_ am: [Substring], _ bm: [Substring], maxEdits: Int) -> [(Int, Int)]? {
+        if am.isEmpty || bm.isEmpty { return [] }
+        let n = am.count
+        let m = bm.count
+        let limit = min(n + m, maxEdits)
+        let offset = limit + 1
+        var v = [Int](repeating: 0, count: 2 * offset + 1)
+        var trace: [[Int]] = []
+        var done = false
+        var d = 0
+        while d <= limit, !done {
+            trace.append(Array(v[(offset - d) ... (offset + d)]))
+            for k in stride(from: -d, through: d, by: 2) {
+                let i = k + offset
+                var x = (k == -d || (k != d && v[i - 1] < v[i + 1])) ? v[i + 1] : v[i - 1] + 1
+                var y = x - k
+                while x < n, y < m, am[x] == bm[y] { x += 1; y += 1 }
+                v[i] = x
+                if x >= n, y >= m { done = true; break }
+            }
+            d += 1
+        }
+        guard done else { return nil }
+        var pairs: [(Int, Int)] = []
+        var x = n
+        var y = m
+        for step in stride(from: trace.count - 1, through: 0, by: -1) {
+            let snap = trace[step]
+            let k = x - y
+            let prevX: Int
+            let prevY: Int
+            if step == 0 {
+                prevX = 0; prevY = 0
+            } else {
+                let at: (Int) -> Int = { snap[$0 + step] }
+                let prevK = (k == -step || (k != step && at(k - 1) < at(k + 1))) ? k + 1 : k - 1
+                prevX = at(prevK)
+                prevY = prevX - prevK
+            }
+            while x > prevX, y > prevY {
+                x -= 1; y -= 1
+                pairs.append((x, y))
+            }
+            if step > 0 { x = prevX; y = prevY }
+        }
+        return pairs.reversed()
+    }
+}
+
+/// Line-level working-tree change marker for the editor gutter.
+public enum GitGutterMark: Equatable, Sendable {
+    case added
+    case modified
+    case deleted
 }

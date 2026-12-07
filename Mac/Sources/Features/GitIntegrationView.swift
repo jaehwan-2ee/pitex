@@ -92,6 +92,8 @@ final class GitPanelRuntime {
     var suggestID = UUID()
     var diffTask: Task<Void, Never>?
     var diffID = UUID()
+    var headTask: Task<Void, Never>?
+    var headID = UUID()
     var fileTasks: [String: Task<Void, Never>] = [:]
     var fileIDs: [String: UUID] = [:]
     struct CachedDiff {
@@ -217,6 +219,7 @@ extension WorkspaceModel {
                 }
                 gitError = nil
                 gitStatus = nil
+                activeGitHeadText = nil
                 gitCommits = []
                 gitBranches = []
                 clearGitHistoryState()
@@ -232,6 +235,7 @@ extension WorkspaceModel {
                 if gitStatus != snapshot.status { gitStatus = snapshot.status }
                 if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
+                refreshActiveGitHead()
             }
         }
     }
@@ -256,6 +260,30 @@ extension WorkspaceModel {
         gitRuntime.suggestTask = nil
         gitRuntime.suggestID = UUID()
         gitSuggestBusy = false
+        gitRuntime.headTask?.cancel()
+        gitRuntime.headTask = nil
+        gitRuntime.headID = UUID()
+        activeGitHeadText = nil
+    }
+
+    /// Loads `HEAD` text for the active document so the editor gutter
+    /// can show live added/modified/deleted bars even before the Git panel opens.
+    func refreshActiveGitHead() {
+        gitRuntime.headTask?.cancel()
+        gitRuntime.headTask = nil
+        activeGitHeadText = nil
+        guard let docURL = activeDocumentURL else { return }
+        let dir = docURL.deletingLastPathComponent()
+        let relPath = "./" + docURL.lastPathComponent
+        let id = UUID()
+        gitRuntime.headID = id
+        let remoteSync = remote?.sync
+        gitRuntime.headTask = Task { [weak self] in
+            let output = await GitRunner.run(GitSupport.headFileArgs(relPath), in: dir, remote: remoteSync)
+            guard let self, self.gitRuntime.headID == id, self.activeDocumentURL == docURL else { return }
+            let text: String? = (output.code == 0) ? output.stdout : nil
+            if self.activeGitHeadText != text { self.activeGitHeadText = text }
+        }
     }
 
     /// Sequential git steps inside the repository; first failure wins.
