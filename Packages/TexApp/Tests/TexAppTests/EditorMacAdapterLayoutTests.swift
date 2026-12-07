@@ -435,6 +435,135 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testClickOnEmptyLastLinePlacesCaretAtEndOfDocument() async throws {
+        _ = NSApplication.shared
+        let previousPolicy = NSApp.activationPolicy()
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        defer { NSApp.setActivationPolicy(previousPolicy) }
+
+        let text = "\\documentclass{article}\n\\begin{document}\nHello world.\n\\end{document}\n"
+        let session = LayoutDocumentSession(text: text)
+        let adapter = try await EditorMacAdapter.make(session: session)
+        let view = adapter.textView
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 320))
+        view.frame = scroll.bounds
+        view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.textContainerInset = NSSize(width: 66, height: 12)
+        view.isVerticallyResizable = true
+        view.isHorizontallyResizable = false
+        view.autoresizingMask = [.width]
+        view.textContainer?.widthTracksTextView = true
+        scroll.documentView = view
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 200, y: 200, width: 600, height: 320),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = scroll
+        func drainEvents(for duration: TimeInterval = 0.05) {
+            let deadline = Date(timeIntervalSinceNow: duration)
+            for _ in 0..<256 {
+                guard let event = NSApp.nextEvent(
+                    matching: .any,
+                    until: deadline,
+                    inMode: .default,
+                    dequeue: true
+                ) else { break }
+                NSApp.sendEvent(event)
+            }
+        }
+
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(view)
+        defer { window.orderOut(nil) }
+        drainEvents()
+
+        scroll.layoutSubtreeIfNeeded()
+        let layout = try XCTUnwrap(view.layoutManager)
+        let container = try XCTUnwrap(view.textContainer)
+        layout.ensureLayout(for: container)
+        let extra = layout.extraLineFragmentRect
+        XCTAssertGreaterThan(extra.height, 0)
+
+        var nextEventNumber = 1
+        func click(at viewPoint: NSPoint, modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1) throws {
+            let winPoint = view.convert(viewPoint, to: nil)
+            let baseTime = ProcessInfo.processInfo.systemUptime
+            for count in 1...clickCount {
+                let eventNumber = nextEventNumber
+                nextEventNumber += 1
+                let offset = Double(count - 1) * 0.04
+                let down = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: .leftMouseDown,
+                    location: winPoint,
+                    modifierFlags: modifiers,
+                    timestamp: baseTime + offset,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: eventNumber,
+                    clickCount: count,
+                    pressure: 1
+                ))
+                let up = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: winPoint,
+                    modifierFlags: modifiers,
+                    timestamp: baseTime + offset + 0.02,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: eventNumber,
+                    clickCount: count,
+                    pressure: 0
+                ))
+                NSApp.postEvent(down, atStart: false)
+                NSApp.postEvent(up, atStart: false)
+            }
+            drainEvents()
+        }
+
+        let ns = text as NSString
+        let eof = ns.length
+        let line5 = NSPoint(x: view.textContainerOrigin.x + 60, y: extra.midY + view.textContainerOrigin.y)
+        let belowLine5 = NSPoint(x: view.textContainerOrigin.x + 60, y: extra.maxY + 40 + view.textContainerOrigin.y)
+
+        for point in [line5, belowLine5] {
+            view.setSelectedRange(NSRange(location: 0, length: 0))
+            try click(at: point)
+            XCTAssertEqual(
+                view.selectedRange(),
+                NSRange(location: eof, length: 0),
+                "Click at \(point) placed caret at \(view.selectedRange()) instead of empty last line (\(eof))"
+            )
+        }
+
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        try click(at: line5, modifiers: .shift)
+        XCTAssertEqual(view.selectedRange(), NSRange(location: 0, length: eof))
+
+        let helloRange = ns.range(of: "Hello")
+        let helloGlyphRange = layout.glyphRange(forCharacterRange: helloRange, actualCharacterRange: nil)
+        let helloRect = layout.boundingRect(forGlyphRange: helloGlyphRange, in: container)
+        let helloPoint = NSPoint(
+            x: helloRect.midX + view.textContainerOrigin.x,
+            y: helloRect.midY + view.textContainerOrigin.y
+        )
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        try click(at: helloPoint)
+        XCTAssertTrue(
+            helloRange.location <= view.selectedRange().location
+                && view.selectedRange().location <= NSMaxRange(helloRange),
+            "Click on Hello landed at \(view.selectedRange())"
+        )
+        XCTAssertEqual(view.selectedRange().length, 0)
+
+        try click(at: helloPoint, clickCount: 2)
+        XCTAssertEqual(view.selectedRange(), helloRange)
+    }
 }
 
 /// Stale-base-revision regressions: commitSave/recordExternalChange/
