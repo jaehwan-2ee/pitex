@@ -1412,6 +1412,8 @@ impl PiAgentProcess {
         });
 
         let tail = stderr_tail.clone();
+        let stderr_done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stderr_done_writer = stderr_done.clone();
         let stderr_thread = std::thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
             let mut chunk = [0u8; 4096];
@@ -1426,6 +1428,9 @@ impl PiAgentProcess {
                     guard.drain(..drop);
                 }
             }
+            let (done, notify) = &*stderr_done_writer;
+            *done.lock().unwrap() = true;
+            notify.notify_all();
         });
 
         let child_arc = Arc::new(Mutex::new(child));
@@ -1462,6 +1467,11 @@ impl PiAgentProcess {
                 unsafe { WaitForSingleObject(handle, u32::MAX); }
             }
             let _ = exit_child.lock().unwrap().try_wait();
+            // Let stderr_thread drain buffered error output before signaling exit
+            // (bounded so a lingering descendant holding stderr cannot stall shutdown).
+            let (done, notify) = &*stderr_done;
+            let guard = done.lock().unwrap();
+            let _ = notify.wait_timeout_while(guard, std::time::Duration::from_millis(200), |d| !*d);
             let _ = exit_tx.send(());
             crate::app_ui::wake_agent();
         });
@@ -1534,8 +1544,7 @@ mod process_group_tests {
     #[test]
     fn terminating_agent_stops_descendant_file_writes() {
         let directory = std::env::temp_dir().join(format!(
-            "pitex-agent-group-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            "pitex-agent-group-{}-{}", std::process::id(), uuid_v4()
         ));
         std::fs::create_dir(&directory).unwrap();
         let ready = directory.join("ready");
@@ -3074,27 +3083,34 @@ impl AgentCoordinator {
                 continue;
             }
             let mut outcome = None;
+            let mut stdout_closed = false;
             {
                 let events = probe.process.events.lock().unwrap();
-                while let Ok(event) = events.try_recv() {
-                    if event.event_type == "extension_error" && probe.error.is_none() {
-                        probe.error = event.string("error");
-                    }
-                    if let Some(report) = catalog_models_from_event(&event) {
-                        // An empty but successful reply was not refused: a notice
-                        // printed before it (agy's permission warning) is not the reason.
-                        let earlier = probe.error.clone().filter(|_| !event.response_succeeded());
-                        outcome = Some(report.map_err(|reason| reason.or(earlier)));
-                        break;
+                loop {
+                    match events.try_recv() {
+                        Ok(event) => {
+                            if event.event_type == "extension_error" && probe.error.is_none() {
+                                probe.error = event.string("error");
+                            }
+                            if let Some(report) = catalog_models_from_event(&event) {
+                                // An empty but successful reply was not refused: a notice
+                                // printed before it (agy's permission warning) is not the reason.
+                                let earlier = probe.error.clone().filter(|_| !event.response_succeeded());
+                                outcome = Some(report.map_err(|reason| reason.or(earlier)));
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            stdout_closed = true;
+                            break;
+                        }
                     }
                 }
             }
-            // A process can exit before its stdout thread delivers the line.
-            // Wait briefly so a fast catalog reply is not recorded as a failure.
-            if outcome.is_none()
-                && (probe.started.elapsed() > CATALOG_PROBE_LIMIT
-                    || (!probe.process.is_running()
-                        && probe.started.elapsed() > std::time::Duration::from_millis(200)))
+            // stdout_thread drops the sender only after draining stdout to EOF, so
+            // Disconnected is race-free even when a slow probe exits past 200 ms.
+            if outcome.is_none() && (stdout_closed || probe.started.elapsed() > CATALOG_PROBE_LIMIT)
             {
                 outcome = Some(Err(probe.error.clone()));
             }
@@ -6010,9 +6026,7 @@ pub mod pi_installer {
             std::env::set_var("PI_CODING_AGENT_DIR", &generated);
             std::fs::create_dir_all(pi_paths::runtime_directory().join("bin")).unwrap();
             let exe = pi_paths::runtime_executable();
-            std::fs::write(&exe, "#!/bin/sh\necho ok\n").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_test_executable(&exe, "#!/bin/sh\necho ok\n", 0o755);
             let path = authentication_script(false).unwrap();
             let body = std::fs::read_to_string(path).unwrap();
             assert!(body.contains("script -q -c "));
@@ -8684,6 +8698,45 @@ now please"), "the envelope wraps the text");
             agent.handle(&PiRPCEvent::new(reply.as_object().unwrap().clone()).unwrap());
             assert_eq!(agent.catalog_notes("en"), vec![format!("{title}: {reason}")]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_probe_reply_after_200ms_is_not_dropped_before_stdout_eof() {
+        let dir = std::env::temp_dir().join(format!("pitex-catalog-slow-{}", uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("slow-reply.sh");
+        std::fs::write(
+            &script,
+            "sleep 0.25\nprintf '%s\\n' '{\"type\":\"response\",\"command\":\"get_available_models\",\"success\":true,\"data\":{\"models\":[{\"id\":\"claude-sonnet\",\"provider\":\"claude\",\"name\":\"Claude Sonnet\"}]}}'\n",
+        )
+        .unwrap();
+        let mut dropped = 0usize;
+        for i in 0..5 {
+            let mut agent =
+                AgentCoordinator::new(&crate::settings::SettingsStore::new(Default::default()));
+            let process = start_script(&script, &dir);
+            agent.probes.push(CatalogProbe {
+                backend: "claude".into(),
+                generation: agent.probe_generation,
+                process,
+                started: std::time::Instant::now(),
+                sessions: dir.join(format!("s-{i}")),
+                error: None,
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !agent.probes.is_empty() && std::time::Instant::now() < deadline {
+                agent.poll_catalog_probes();
+                std::thread::yield_now();
+            }
+            assert!(agent.probes.is_empty(), "the slow probe did not finish");
+            let menu = agent.catalog_menu("en");
+            if !menu.rows.iter().any(|row| row.id.backend == "claude" && row.id.model_id == "claude-sonnet") {
+                dropped += 1;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dropped, 0, "poll_catalog_probes dropped {dropped}/5 valid replies after 200ms");
     }
 
     #[cfg(unix)]
