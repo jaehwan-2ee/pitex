@@ -568,8 +568,12 @@ extension WorkspaceModel {
     nonisolated static func runLatexdiff(directory: URL, main: String, rev: String, buildCommand: String) async -> Result<URL, LatexdiffFailure> {
         let files = FileManager.default
         let outdir = files.temporaryDirectory
-            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(rev)")
-        try? files.createDirectory(at: outdir, withIntermediateDirectories: true)
+            .appendingPathComponent("pitex-latexdiff-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString.prefix(8))-\(rev)")
+        do {
+            try files.createDirectory(at: outdir, withIntermediateDirectories: true)
+        } catch {
+            return .failure(.failed(error.localizedDescription))
+        }
         let diffFile = GitSupport.latexdiffOutput(main, rev: rev)
         var failure = await runTeXTool(directory, "latexdiff-vc", GitSupport.latexdiffArgs(rev, main))
         if failure == nil {
@@ -578,6 +582,7 @@ extension WorkspaceModel {
         try? files.removeItem(at: directory.appendingPathComponent(diffFile))
         let pdf = outdir.appendingPathComponent((diffFile as NSString).deletingPathExtension + ".pdf")
         if files.fileExists(atPath: pdf.path) { return .success(pdf) }
+        try? files.removeItem(at: outdir)
         return .failure(failure ?? .failed("latexmk wrote no \(pdf.path)"))
     }
 

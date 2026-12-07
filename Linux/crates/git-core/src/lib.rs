@@ -255,8 +255,6 @@ pub fn unstage_all_args() -> [&'static str; 1] {
 pub fn unstage_all_no_head_args() -> [&'static str; 4] {
     ["rm", "-r", "--cached", "."]
 }
-/// `commit -a` stages tracked files only; untracked rows need an
-/// explicit `add` first (same as VSCode's "Commit All").
 /// `latexdiff-vc` argv marking up `main` (a file name in the working
 /// directory) against `rev`, with `\input`/`\include` files flattened in.
 /// It writes `latexdiff_output(main, rev)` beside `main`.
@@ -271,9 +269,9 @@ pub fn latexdiff_output(main: &str, rev: &str) -> String {
 /// `latexmk` argv typesetting the marked-up source into `outdir` with the
 /// engine the build command uses.
 pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str) -> Vec<String> {
-    let engine = if build_command.contains("xelatex") {
+    let engine = if build_command.contains("xelatex") || build_command.contains("-pdfxe") {
         "-pdfxe"
-    } else if build_command.contains("lualatex") {
+    } else if build_command.contains("lualatex") || build_command.contains("-pdflua") {
         "-pdflua"
     } else {
         "-pdf"
@@ -281,6 +279,8 @@ pub fn latexdiff_compile_args(build_command: &str, diff_file: &str, outdir: &str
     vec![engine.into(), "-interaction=nonstopmode".into(), format!("-outdir={outdir}"), diff_file.into()]
 }
 
+/// `commit -a` stages tracked files only; untracked rows need an
+/// explicit `add` first (same as VSCode's "Commit All").
 pub fn commit_args(message: &str, all: bool) -> Vec<String> {
     if all {
         vec!["commit".into(), "-am".into(), message.into()]
@@ -1564,6 +1564,8 @@ mod tests {
             ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"]
         );
         assert_eq!(latexdiff_compile_args("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua");
+        assert_eq!(latexdiff_compile_args("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe");
+        assert_eq!(latexdiff_compile_args("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua");
         assert_eq!(latexdiff_compile_args("", "x.tex", "o")[0], "-pdf");
     }
 

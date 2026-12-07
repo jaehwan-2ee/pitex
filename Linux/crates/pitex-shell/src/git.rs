@@ -1030,8 +1030,6 @@ impl AppState {
         self.refresh_git_diff();
     }
 
-    /// `toggleGitCommit` — a graph row's disclosure: the first expansion
-    /// fetches the commit's `--name-status` list on a worker.
     pub fn git_latexdiff(&mut self, commit: &git_core::GitCommit) {
         if let Err(key) = self.model.git_latexdiff(commit) {
             self.model.git_error = Some(crate::l10n::tr(self.language, key));
@@ -1039,6 +1037,8 @@ impl AppState {
         self.refresh_git_panel();
     }
 
+    /// `toggleGitCommit` — a graph row's disclosure: the first expansion
+    /// fetches the commit's `--name-status` list on a worker.
     pub fn git_toggle_commit(&mut self, commit: &git_core::GitCommit) {
         self.model.git_toggle_commit(commit);
     }
@@ -1086,7 +1086,9 @@ pub enum LatexdiffError {
 /// from the project either way. A PDF counts as success even when latexmk
 /// reports errors, since latexdiff markup often trips harmless ones.
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
-    let outdir = std::env::temp_dir().join(format!("pitex-latexdiff-{}-{rev}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let outdir = std::env::temp_dir().join(format!("pitex-latexdiff-{}-{seq}-{rev}", std::process::id()));
     std::fs::create_dir_all(&outdir).map_err(|e| LatexdiffError::Failed(e.to_string()))?;
     let diff_file = git_core::latexdiff_output(main, rev);
     let compile = git_core::latexdiff_compile_args(build_command, &diff_file, &outdir.to_string_lossy());
@@ -1094,8 +1096,11 @@ pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &s
         .and_then(|()| run_tex_tool(dir, "latexmk", compile));
     let _ = std::fs::remove_file(dir.join(&diff_file));
     let pdf = outdir.join(Path::new(&diff_file).with_extension("pdf"));
+    if pdf.is_file() {
+        return Ok(pdf);
+    }
+    let _ = std::fs::remove_dir_all(&outdir);
     match result {
-        _ if pdf.is_file() => Ok(pdf),
         Err(error) => Err(error),
         Ok(()) => Err(LatexdiffError::Failed(format!("latexmk wrote no {}", pdf.display()))),
     }
@@ -1109,7 +1114,7 @@ fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(),
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
         build_core::WorkingDirectoryPolicy::Explicit(dir.to_string_lossy().into_owned()),
-        build_core::EnvironmentPolicy::Inherit { overrides: Default::default() },
+        build_core::EnvironmentPolicy::Replace(build_core::augmented_environment(&Default::default())),
     ).map_err(|e| failed(e.to_string()))?;
     let result = match build_core::ProcessRunner::default().run(&plan, dir, None, Some(LATEXDIFF_TIMEOUT), None, None) {
         Err(build_core::ProcessRunnerError::SpawnFailed { .. }) => return Err(LatexdiffError::Missing(tool)),
@@ -1337,12 +1342,15 @@ mod tests {
         assert!(pdf.is_file());
         assert_eq!(pdf.file_name().unwrap().to_string_lossy(), format!("main-diff{}.pdf", &rev[..8]));
         assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n");
+
+        // Repeat run on the same rev after a fatal LaTeX break must fail,
+        // never silently return the previous run's still-open PDF.
+        std::fs::write(paper.join("main.tex"), "\\documentclass{nonexistentclass12345}\n\\begin{document}\nHi\n\\end{document}\n").unwrap();
+        assert!(matches!(run_latexdiff(&paper, "main.tex", &rev[..8], "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexmk:")));
         let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
 
-        std::fs::write(paper.join("main.tex"), "\\documentclass{article}\n\\begin{document}\n\\undefinedmacro\n").unwrap();
-        let rev = project.commit("broken");
         assert!(matches!(run_latexdiff(&paper, "main.tex", "nosuchrev", "pdflatex"), Err(LatexdiffError::Failed(e)) if e.starts_with("latexdiff-vc:")));
-        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), "", "{rev}");
+        assert_eq!(run_git(&project.0, ["status", "--porcelain"]).unwrap(), " M paper/ch/one.tex\n M paper/main.tex\n");
     }
 
     #[test]

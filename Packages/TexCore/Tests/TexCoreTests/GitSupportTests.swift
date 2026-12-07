@@ -323,6 +323,8 @@ final class GitSupportTests: XCTestCase {
             GitSupport.latexdiffCompileArgs("xelatex -interaction=nonstopmode -synctex=1 {file}", "m-diffa.tex", "/tmp/o"),
             ["-pdfxe", "-interaction=nonstopmode", "-outdir=/tmp/o", "m-diffa.tex"])
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -lualatex {file}", "x.tex", "o")[0], "-pdflua")
+        XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdfxe {file}", "x.tex", "o")[0], "-pdfxe")
+        XCTAssertEqual(GitSupport.latexdiffCompileArgs("latexmk -pdflua {file}", "x.tex", "o")[0], "-pdflua")
         XCTAssertEqual(GitSupport.latexdiffCompileArgs("", "x.tex", "o")[0], "-pdf")
     }
 

@@ -262,8 +262,8 @@ public enum GitSupport {
     /// `latexmk` argv typesetting the marked-up source into `outdir` with
     /// the engine the build command uses.
     public static func latexdiffCompileArgs(_ buildCommand: String, _ diffFile: String, _ outdir: String) -> [String] {
-        let engine = buildCommand.contains("xelatex") ? "-pdfxe"
-            : buildCommand.contains("lualatex") ? "-pdflua" : "-pdf"
+        let engine = (buildCommand.contains("xelatex") || buildCommand.contains("-pdfxe")) ? "-pdfxe"
+            : (buildCommand.contains("lualatex") || buildCommand.contains("-pdflua")) ? "-pdflua" : "-pdf"
         return [engine, "-interaction=nonstopmode", "-outdir=\(outdir)", diffFile]
     }
 
