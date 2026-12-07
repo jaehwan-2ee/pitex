@@ -369,6 +369,8 @@ pub struct AppState {
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
+    /// Git gutter diff renderer + shared 0-based line marks for the active editor.
+    git_gutter: Option<(sourceview5::GutterRendererText, Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>>)>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -621,6 +623,7 @@ impl AppState {
             search: None,
             project_search: ProjectSearchState::default(),
             fold: None,
+            git_gutter: None,
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -1538,6 +1541,26 @@ impl AppState {
             dialect,
             self.store.code_folding(),
         );
+        let git_marks: Rc<RefCell<std::collections::BTreeMap<usize, git_core::GitGutterMark>>> =
+            Rc::new(RefCell::new(std::collections::BTreeMap::new()));
+        let git_renderer = sourceview5::GutterRendererText::new();
+        git_renderer.set_xalign(1.0);
+        {
+            let marks = git_marks.clone();
+            git_renderer.connect_query_data(move |renderer, _line_obj, line| {
+                let markup = match marks.borrow().get(&(line as usize)) {
+                    Some(git_core::GitGutterMark::Added) => "<span foreground=\"#2ea043\">▎</span>",
+                    Some(git_core::GitGutterMark::Modified) => "<span foreground=\"#388bfd\">▎</span>",
+                    Some(git_core::GitGutterMark::Deleted) => "<span size=\"small\" foreground=\"#f85149\">▸</span>",
+                    None => "",
+                };
+                renderer.set_markup(markup);
+            });
+        }
+        sourceview5::prelude::ViewExt::gutter(adapter.view(), gtk4::TextWindowType::Left)
+            .insert(&git_renderer, 50);
+        self.git_gutter = Some((git_renderer, git_marks));
+        self.model.refresh_active_git_head();
         adapter.view().set_show_line_marks(true);
         for (category, icon, priority) in ISSUE_MARKS {
             let attributes = sourceview5::MarkAttributes::new();
@@ -1791,11 +1814,25 @@ impl AppState {
         // Also restores the inspector after a dismissed diff — it owns
         // the editor-stack child and inspector visibility updates.
         self.refresh_git_diff();
+        self.refresh_git_gutter_marks();
         // `restoreBuiltPreview` may have swapped the bound PDF alongside the
         // document change (main document vs. chapter/bibliography target).
         self.refresh_pdf_ui();
         self.schedule_markdown_render();
         self.present_save_failure();
+    }
+
+    pub fn refresh_git_gutter_marks(&self) {
+        let Some((renderer, marks)) = self.git_gutter.as_ref() else { return };
+        let next = match (self.model.git_head_text.as_deref(), self.editor.as_ref()) {
+            (Some(head), Some(editor)) => git_core::gutter_diff(head, &editor.text()),
+            _ => std::collections::BTreeMap::new(),
+        };
+        let changed = *marks.borrow() != next;
+        if changed {
+            *marks.borrow_mut() = next;
+            renderer.queue_draw();
+        }
     }
 
     /// `showSaveFailure`: a failed save keeps the editor and its unsaved
@@ -6866,6 +6903,12 @@ impl AppState {
                     self.refresh_git_diff();
                 }
                 self.refresh_git_panel();
+                self.model.refresh_active_git_head();
+            }
+            WorkspaceMessage::GitHeadLoaded { path, request, text } => {
+                if self.model.apply_git_head_loaded(path, request, text) {
+                    self.refresh_git_gutter_marks();
+                }
             }
             WorkspaceMessage::GitOpFinished {
                 context,

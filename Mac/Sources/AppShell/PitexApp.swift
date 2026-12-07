@@ -566,6 +566,8 @@ final class WorkspaceModel: ObservableObject {
     /// Commit diff covering the editor area (VSCode Source Control style).
     /// While set, the PDF inspector is hidden and its toggles disabled.
     @Published internal(set) var gitDiff: GitDiffSession?
+    /// Committed HEAD text for the active document (for editor gutter markers).
+    @Published internal(set) var activeGitHeadText: String?
     /// Project-wide \label keys and .bib citation keys feeding the editor's
     /// native completion. Rebuilt on the structure-refresh cadence through
     /// mtime-keyed caches — never reparsed per keystroke.
@@ -1186,6 +1188,7 @@ final class WorkspaceModel: ObservableObject {
 
             environment = appEnvironment
             activeDocumentURL = initialURL
+            refreshActiveGitHead()
             openDocuments = [initialURL]
             documentSnapshot = snapshot
             equationPreview.setDocument(initialURL)
@@ -1295,6 +1298,7 @@ final class WorkspaceModel: ObservableObject {
             }
             environment = appEnvironment
             activeDocumentURL = url
+            refreshActiveGitHead()
             if !openDocuments.contains(url) { openDocuments.append(url) }
             if let state = editorViewStates[url.standardizedFileURL] {
                 appEnvironment.editor.applyViewState(state)
@@ -1926,6 +1930,7 @@ final class WorkspaceModel: ObservableObject {
         bibliographyItems = []
         todoItems = []
         gitStatus = nil
+        activeGitHeadText = nil
         gitCommits = []
         gitBranches = []
         gitCommitMessage = ""
