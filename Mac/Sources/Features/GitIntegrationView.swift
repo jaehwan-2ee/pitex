@@ -1498,23 +1498,29 @@ struct CommitDiffView: View {
     /// A paired removed+added line gets its changed character range
     /// shaded darker — VSCode's intra-line highlight.
     private func pairRow(left: GitDiffLine?, right: GitDiffLine?, columnWidth: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            diffCell(left, other: right, width: columnWidth)
+        let ranges: (old: [Range<Int>], new: [Range<Int>])
+        if let left, let right, left.kind == .removed, right.kind == .added {
+            ranges = GitSupport.changedWordRanges(left.text, right.text)
+        } else {
+            ranges = ([], [])
+        }
+        return HStack(spacing: 0) {
+            diffCell(left, ranges: ranges.old, width: columnWidth)
             Rectangle()
                 .fill(Color.secondary.opacity(0.25))
                 .frame(width: 1)
-            diffCell(right, other: left, width: columnWidth)
+            diffCell(right, ranges: ranges.new, width: columnWidth)
         }
     }
 
-    private func diffCell(_ line: GitDiffLine?, other: GitDiffLine?, width: CGFloat) -> some View {
+    private func diffCell(_ line: GitDiffLine?, ranges: [Range<Int>], width: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 0) {
             Text(verbatim: line.map { "\($0.number)" } ?? "")
                 .foregroundStyle(.secondary)
                 .frame(width: 44, alignment: .trailing)
                 .padding(.trailing, 8)
             if let line {
-                Text(highlighted(line, other: other))
+                Text(highlighted(line, ranges: ranges))
             }
             Spacer(minLength: 0)
         }
@@ -1529,23 +1535,22 @@ struct CommitDiffView: View {
     /// `changedWordRanges` diffs the pair word by word. NSAttributedString
     /// because the range math rides UTF-16, which the Character ranges
     /// convert into here.
-    private func highlighted(_ line: GitDiffLine, other: GitDiffLine?) -> AttributedString {
+    private func highlighted(_ line: GitDiffLine, ranges: [Range<Int>]) -> AttributedString {
         let text = NSMutableAttributedString(string: line.text)
-        guard let other,
-              (line.kind == .removed && other.kind == .added)
-              || (line.kind == .added && other.kind == .removed)
-        else { return AttributedString(text) }
-        let removed = line.kind == .removed
-        let ranges = removed
-            ? GitSupport.changedWordRanges(line.text, other.text).old
-            : GitSupport.changedWordRanges(other.text, line.text).new
-        let chars = Array(line.text)
-        let color = removed
+        guard !ranges.isEmpty, line.kind == .removed || line.kind == .added else {
+            return AttributedString(text)
+        }
+        var utf16Offsets = [0]
+        utf16Offsets.reserveCapacity(line.text.count + 1)
+        for ch in line.text {
+            utf16Offsets.append(utf16Offsets.last! + ch.utf16.count)
+        }
+        let color = line.kind == .removed
             ? NSColor.systemRed.withAlphaComponent(0.38)
             : NSColor.systemGreen.withAlphaComponent(0.34)
         for range in ranges {
-            let start = String(chars[0 ..< range.lowerBound]).utf16.count
-            let length = String(chars[range]).utf16.count
+            let start = utf16Offsets[range.lowerBound]
+            let length = utf16Offsets[range.upperBound] - start
             text.addAttribute(.backgroundColor, value: color, range: NSRange(location: start, length: length))
         }
         return AttributedString(text)

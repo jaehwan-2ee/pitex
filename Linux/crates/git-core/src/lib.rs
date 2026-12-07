@@ -951,12 +951,13 @@ pub fn diff_matches<T: PartialEq>(a: &[T], b: &[T], max_edits: usize) -> Option<
     let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (am, bm) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
     let (n, m) = (am.len() as isize, bm.len() as isize);
-    let offset = n + m + 1;
+    let limit = ((n + m) as usize).min(max_edits) as isize;
+    let offset = limit + 1;
     let mut v = vec![0isize; 2 * offset as usize + 1];
     // `trace[d]` keeps diagonals -d..=d of V as it stood before round d.
     let mut trace: Vec<Vec<isize>> = Vec::new();
     let mut done = false;
-    for d in 0..=((n + m) as usize).min(max_edits) as isize {
+    for d in 0..=limit {
         trace.push(v[(offset - d) as usize..=(offset + d) as usize].to_vec());
         for k in (-d..=d).step_by(2) {
             let i = (k + offset) as usize;
@@ -1635,6 +1636,8 @@ mod tests {
         // Ranges count Unicode scalars, not bytes.
         assert_eq!(changed_word_ranges("café au lait", "café au thé"), (vec![8..12], vec![8..11]));
         assert_eq!(changed_word_ranges("same", "same"), (vec![], vec![]));
+        assert_eq!(changed_word_ranges("", "foo"), (vec![], vec![0..3]));
+        assert_eq!(changed_word_ranges("a b", "a  b"), (vec![1..2], vec![1..3]));
     }
 
     #[test]

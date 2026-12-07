@@ -322,6 +322,12 @@ final class GitSupportTests: XCTestCase {
         r = GitSupport.changedWordRanges("same", "same")
         XCTAssertEqual(r.old, [])
         XCTAssertEqual(r.new, [])
+        r = GitSupport.changedWordRanges("", "foo")
+        XCTAssertEqual(r.old, [])
+        XCTAssertEqual(r.new, [0 ..< 3])
+        r = GitSupport.changedWordRanges("a b", "a  b")
+        XCTAssertEqual(r.old, [1 ..< 2])
+        XCTAssertEqual(r.new, [1 ..< 3])
     }
 
     func testDiffMatchesFindsALongestCommonSubsequence() {

@@ -724,13 +724,14 @@ public enum GitSupport {
               a[a.count - 1 - suffix] == b[b.count - 1 - suffix] { suffix += 1 }
         let n = a.count - prefix - suffix
         let m = b.count - prefix - suffix
-        let offset = n + m + 1
+        let limit = min(n + m, maxEdits)
+        let offset = limit + 1
         var v = [Int](repeating: 0, count: 2 * offset + 1)
         // `trace[d]` keeps diagonals -d...d of V as it stood before round d.
         var trace: [[Int]] = []
         var done = false
         var d = 0
-        while d <= min(n + m, maxEdits), !done {
+        while d <= limit, !done {
             trace.append(Array(v[(offset - d) ... (offset + d)]))
             for k in stride(from: -d, through: d, by: 2) {
                 let i = k + offset

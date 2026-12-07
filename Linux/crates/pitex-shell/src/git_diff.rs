@@ -446,10 +446,16 @@ fn pair_row(
     dark: bool,
     bg: (f64, f64, f64),
 ) -> gtk4::Widget {
+    let (left_ranges, right_ranges) = match (left, right) {
+        (Some(l), Some(r)) if l.kind == GitDiffLineKind::Removed && r.kind == GitDiffLineKind::Added => {
+            git_core::changed_word_ranges(&l.text, &r.text)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
     let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    hbox.append(&diff_cell(left, right, dark, bg));
+    hbox.append(&diff_cell(left, &left_ranges, dark, bg));
     hbox.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
-    hbox.append(&diff_cell(right, left, dark, bg));
+    hbox.append(&diff_cell(right, &right_ranges, dark, bg));
     hbox.upcast()
 }
 
@@ -457,7 +463,7 @@ fn pair_row(
 /// tinted by kind (`diffCell`/`diffCellBackground` on macOS).
 fn diff_cell(
     line: Option<&GitDiffLine>,
-    other: Option<&GitDiffLine>,
+    ranges: &[std::ops::Range<usize>],
     dark: bool,
     bg: (f64, f64, f64),
 ) -> gtk4::Widget {
@@ -480,7 +486,7 @@ fn diff_cell(
         text.set_xalign(0.0);
         text.set_hexpand(true);
         text.set_valign(gtk4::Align::Start);
-        if let Some(markup) = intra_line_markup(line, other, dark, bg) {
+        if let Some(markup) = intra_line_markup(line, ranges, dark, bg) {
             text.set_markup(&markup);
         } else {
             text.set_text(&line.text);
@@ -531,22 +537,18 @@ fn fold_row(section: usize, id: u32, count: usize, model: &DiffList, lang: &'sta
 /// background pre-blended against the theme colors.
 fn intra_line_markup(
     line: &GitDiffLine,
-    other: Option<&GitDiffLine>,
+    ranges: &[std::ops::Range<usize>],
     dark: bool,
     bg: (f64, f64, f64),
 ) -> Option<String> {
-    let other = other?;
-    let removed = match (line.kind, other.kind) {
-        (GitDiffLineKind::Removed, GitDiffLineKind::Added) => true,
-        (GitDiffLineKind::Added, GitDiffLineKind::Removed) => false,
-        _ => return None,
-    };
-    let (old, new) = if removed { (&line.text, &other.text) } else { (&other.text, &line.text) };
-    let (old_ranges, new_ranges) = git_core::changed_word_ranges(old, new);
-    let ranges = if removed { old_ranges } else { new_ranges };
     if ranges.is_empty() {
         return None;
     }
+    let removed = match line.kind {
+        GitDiffLineKind::Removed => true,
+        GitDiffLineKind::Added => false,
+        GitDiffLineKind::Context => return None,
+    };
     let offsets: Vec<usize> = line.text.char_indices().map(|(i, _)| i).chain([line.text.len()]).collect();
     let color = intra_line_hex(removed, dark, bg);
     let esc = glib::markup_escape_text;
@@ -605,11 +607,12 @@ mod tests {
         let line = |text: &str, kind| GitDiffLine { number: 1, text: text.into(), kind };
         let old = line("the cat sat on the <mat>", GitDiffLineKind::Removed);
         let new = line("the dog sat on the <rug>", GitDiffLineKind::Added);
-        let markup = intra_line_markup(&old, Some(&new), false, (1.0, 1.0, 1.0)).unwrap();
+        let (old_ranges, _) = git_core::changed_word_ranges(&old.text, &new.text);
+        let markup = intra_line_markup(&old, &old_ranges, false, (1.0, 1.0, 1.0)).unwrap();
         assert_eq!(markup.matches("<span").count(), 2, "{markup}");
         assert!(markup.contains(">cat</span> sat on the &lt;<span"), "{markup}");
         assert!(markup.ends_with(">mat</span>&gt;"), "{markup}");
-        assert!(intra_line_markup(&old, Some(&old.clone()), false, (1.0, 1.0, 1.0)).is_none());
+        assert!(intra_line_markup(&old, &[], false, (1.0, 1.0, 1.0)).is_none());
     }
 
     #[test]
