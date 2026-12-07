@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "56954d53518f4fecf4371150da3877ec64d1e5b98f2debc13ef101b76a617a7d",
+   "sha256": "98132c1c6060d3ddc9377542425976784d086ecf3af649f44c15ad0f275614ef",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "2b1c64d5dd5a8003625e93bd7acd43115454e3680ef4b8662cd7904c0b7354e2",
+   "sha256": "fea99985387872edc34b5ac11293e713e31931974b9529679c428fb0ca83d579",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1140,7 +1140,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/macos/driver/pdfw.rs",
-   "sha256": "ac39550ba5832a38aebad52707035206ef0b59539de7468e81e06891707444bc",
+   "sha256": "fb56802d1e9881ed925e19574ffa638ae219259d9f13bee7432801815d54386c",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/pdfw.c",
@@ -1892,7 +1892,7 @@
    "license_in_file": "AGPL-3.0-or-later (Pitex)",
    "origin": "pitex",
    "path": "src/shared/pdf_objects.rs",
-   "sha256": "7c48e0ea0d4787a62d667ffd303d28b862819dd4aeac1217ee9c9135190bf594"
+   "sha256": "6f11271994908b58c319615b518b7347aab5786b97acc2c8510825d49140442d"
   },
   {
    "license_in_file": "AGPL-3.0-or-later (Pitex)",

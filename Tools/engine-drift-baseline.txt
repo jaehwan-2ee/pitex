@@ -33,15 +33,12 @@ driver/engine_tex.rs	const __S_IFMT	2cc23371fb
 driver/engine_tex.rs	fn answer_query	efa50b2ab3
 driver/engine_tex.rs	fn exec_xelatex_generic	12e8af1cfd 12e8af1cfd 2cf709ee9a 48812f27f1 48b4f72547 78d5a7d729 9d3e80935f
 driver/engine_tex.rs	fn lookup_path	0817594aec 0b3833a528 0e9bb21eee 1685576077 2f000a4484 3fbc1e61bc 42436465d7 44debf643f 4ac4e55149 6442a5ca4f 92ef039aa9 96ed520f59 99086ff9f7 bbe5ba2968 be843810dc f6fc370274
-driver/engine_tex.rs	fn need_snapshot	c57c303a7e
 driver/engine_tex.rs	fn prctl	c01be418a2
 driver/engine_tex.rs	fn reap_root	12e8af1cfd 48812f27f1 50739e9b34
 driver/engine_tex.rs	fn scan_entry	0817594aec 0bf87dad63 1685576077 2f000a4484 3fbc1e61bc 44debf643f 4ac4e55149 6442a5ca4f 92ef039aa9 96ed520f59 99086ff9f7 bbe5ba2968 be843810dc f6fc370274
 driver/engine_tex.rs	fn touch_query_clock	8045c9585e
 driver/engine_tex.rs	fn txp_engine_idle_ms	246d1bffff 246d1bffff 8045c9585e
 driver/engine_tex.rs	fn txp_engine_scan_file	0bf87dad63
-driver/engine_tex.rs	fn xdv_index_output_started	c1413d2828
-driver/engine_tex.rs	fn xdv_index_update	75f8e0fe5d
 driver/engine_tex.rs	mod external_font_tests	abf251a0d7 faa4691529
 driver/engine_tex.rs	struct _IO_FILE	e91f2021d3
 driver/engine_tex.rs	struct __sFILE	fdf0cbd777
@@ -300,7 +297,6 @@ driver/myabort.rs	type off_t	0f8d872a05
 driver/myabort.rs	type size_t	6c979384f7
 driver/myabort.rs	type uint32_t'	a5931251e1
 driver/pdfw.rs	const NULL'	5531c13e02
-driver/pdfw.rs	fn pdfw_end	2ad98662a7
 driver/pdfw.rs	type size_t'	6d59dc6de3
 driver/sprotocol.rs	const ECONNRESET	a2da00fc6a
 driver/sprotocol.rs	const NULL'	5531c13e02
