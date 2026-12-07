@@ -289,11 +289,54 @@ struct BottomConsoleView: View {
     }
 
     private func logText(_ log: String) -> some View {
-        ScrollView {
-            Text(verbatim: BuildLogParser.lines(of: log, matching: logFilter))
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        BuildLogTextView(log: BuildLogParser.lines(of: log, matching: logFilter))
+    }
+}
+
+/// The build log in an `NSTextView`. A SwiftUI `Text` laid the whole log out
+/// again on every 100 ms flush, which held the main thread for seconds once
+/// the log passed a megabyte; here a flush lays out only the chunk it adds.
+private struct BuildLogTextView: NSViewRepresentable {
+    let log: String
+
+    final class Coordinator {
+        /// What the text view holds.
+        var shown = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        scrollView.drawsBackground = false
+        guard let textView = scrollView.documentView as? NSTextView else { return scrollView }
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.font = .monospacedSystemFont(
+            ofSize: NSFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular
+        )
+        textView.textColor = .labelColor
+        // TextKit 1 lays out only the lines that scroll into view.
+        textView.layoutManager?.allowsNonContiguousLayout = true
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        // SwiftUI calls this for any change of the workspace; the same string compares at once.
+        guard log != context.coordinator.shown,
+              let textView = scrollView.documentView as? NSTextView, let storage = textView.textStorage
+        else { return }
+        if let chunk = BuildLogCap.appended(to: context.coordinator.shown, in: log) {
+            storage.append(NSAttributedString(string: chunk, attributes: [
+                .font: textView.font ?? .monospacedSystemFont(ofSize: 10, weight: .regular),
+                .foregroundColor: NSColor.labelColor,
+            ]))
+        } else {
+            textView.string = log
         }
+        context.coordinator.shown = log
     }
 }
