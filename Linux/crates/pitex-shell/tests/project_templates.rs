@@ -242,6 +242,25 @@ fn failed_create_project_leaves_no_partial_files() {
     assert_eq!(template("thesis").create_project(&folder).unwrap(), folder.join("main.tex"));
 }
 
+#[test]
+fn create_project_rolls_back_created_files_and_dirs_on_midway_error() {
+    let dir = TempDir::new("midway-rollback-portable");
+    let folder = dir.0.join("fresh");
+    // Second "main.tex" collides with the first via create_new(true), forcing
+    // a midway write failure even as root or on Windows.
+    let colliding = ProjectTemplate {
+        id: "colliding",
+        label_key: "template.article",
+        files: &[
+            ("main.tex", "first\n"),
+            ("chapters/intro.tex", "chapter\n"),
+            ("main.tex", "duplicate\n"),
+        ],
+    };
+    assert!(colliding.create_project(&folder).is_err());
+    assert!(!folder.exists(), "rollback must remove newly created files and directories");
+}
+
 #[cfg(unix)]
 #[test]
 fn create_project_rolls_back_created_files_on_midway_write_error() {
@@ -252,6 +271,13 @@ fn create_project_rolls_back_created_files_on_midway_write_error() {
     let chapters = folder.join("chapters");
     std::fs::create_dir_all(&chapters).unwrap();
     std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Containers running as root ignore 0500 directory permissions.
+    let probe = chapters.join(".write-probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&chapters, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
 
     let result = template("thesis").create_project(&folder);
     // Restore permissions before asserting so TempDir cleanup succeeds even on failure.
