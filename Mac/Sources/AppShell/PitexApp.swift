@@ -3707,8 +3707,8 @@ final class WorkspaceModel: ObservableObject {
             : URL(fileURLWithPath: location.sourceID)
         var isDirectory: ObjCBool = false
         // TeX reads `name.tex` first unless the name ends in one of its own
-        // suffixes (kpathsea's list): `sections/3.1` is not indexed under that
-        // name, because the dependency walk takes `.1` for its extension. The
+        // suffixes (kpathsea's list); an unindexed file (e.g. when indexed
+        // alone) may still carry a dotted stem like `sections/3.1`. The
         // name may also be a folder, whose URL ends in a slash.
         let withTeX = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".tex", isDirectory: false)
         let asWritten = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"].contains(url.pathExtension)

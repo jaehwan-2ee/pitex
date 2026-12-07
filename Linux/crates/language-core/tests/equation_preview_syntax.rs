@@ -191,6 +191,15 @@ fn include_candidates_prefer_main_directory() {
         MathIncludePaths::candidates("../shared/m.sty", "/p/main.tex", "/p/main.tex"),
         vec!["/shared/m.sty"]
     );
+    assert_eq!(
+        MathIncludePaths::candidates("sections/3.1", "/p/chapters/one.tex", "/p/main.tex"),
+        vec![
+            "/p/sections/3.1.tex",
+            "/p/chapters/sections/3.1.tex",
+            "/p/sections/3.1",
+            "/p/chapters/sections/3.1",
+        ]
+    );
 }
 
 /// Coarse ceiling only; the benchmark harness records real timings.

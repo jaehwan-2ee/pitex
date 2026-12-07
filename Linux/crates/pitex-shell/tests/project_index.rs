@@ -125,6 +125,34 @@ fn outline_and_labels_follow_inputs_and_skip_comments_and_verbatim() {
 }
 
 #[test]
+fn dotted_input_section_appears_in_project_outline_and_labels() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-index-dotted-{}-{nanos}", std::process::id()));
+    let source = "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\n\\input{sections/3.1}\n\\end{document}\n";
+    let main = write(&root.join("main.tex"), source);
+    let sec = write(&root.join("sections/3.1.tex"), "\\section{Three One}\n\\label{sec:three.one}\n");
+    let root = standardize(root);
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = vec![main.clone(), sec.clone()];
+    model.automatic_build_target = Some(main.clone());
+    model.active_document_url = Some(main.clone());
+    let file = ProjectFile {
+        document_id: StableDocumentID::new("main").unwrap(),
+        path: NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    model.document_snapshot = Some(DocumentSession::new(&file, source.into(), None).snapshot());
+    model.refresh_structure();
+    let titles: Vec<&str> = model.outline_items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Intro", "Three One"]);
+    assert!(model.label_items.iter().any(|l| l.name == "sec:three.one" && l.file == sec));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn static_issues_report_duplicates_and_undefined_keys() {
     let p = project("issues");
     let warning = |template: &str, key: &str, line: i64, column: i64| BuildIssueRecord {

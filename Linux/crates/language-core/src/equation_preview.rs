@@ -1379,31 +1379,48 @@ struct VisitState {
 
 /// Include-target resolution candidates, TeX-style: relative to the main
 /// document's directory first (TeX's working directory), then to the
-/// including file's; `.tex` is implied for extensionless targets.
+/// including file's; `.tex` is tried before the bare name unless `target`
+/// already ends in a known TeX suffix.
 pub struct MathIncludePaths;
 
 impl MathIncludePaths {
+    const TEX_SUFFIXES: [&'static str; 9] = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"];
+
     pub fn candidates(target: &str, from: &str, root: &str) -> Vec<String> {
-        let name = if Self::has_extension(target) { target.to_string() } else { format!("{target}.tex") };
-        if name.starts_with('/') {
-            return vec![Self::normalize(&name)];
-        }
+        let names: Vec<String> = match Self::extension(target) {
+            Some(ext) if Self::TEX_SUFFIXES.iter().any(|s| ext.eq_ignore_ascii_case(s)) => {
+                vec![target.to_string()]
+            }
+            Some(_) => vec![format!("{target}.tex"), target.to_string()],
+            None => vec![format!("{target}.tex")],
+        };
         let mut result: Vec<String> = Vec::new();
-        for directory in [Self::directory_name(root), Self::directory_name(from)] {
-            let path = Self::normalize(&if directory.is_empty() { name.clone() } else { format!("{directory}/{name}") });
-            if !result.contains(&path) {
-                result.push(path);
+        for name in names {
+            if name.starts_with('/') {
+                let path = Self::normalize(&name);
+                if !result.contains(&path) {
+                    result.push(path);
+                }
+                continue;
+            }
+            for directory in [Self::directory_name(root), Self::directory_name(from)] {
+                let path = Self::normalize(&if directory.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{directory}/{name}")
+                });
+                if !result.contains(&path) {
+                    result.push(path);
+                }
             }
         }
         result
     }
 
-    fn has_extension(path: &str) -> bool {
+    fn extension(path: &str) -> Option<&str> {
         let last = path.rsplit('/').next().unwrap_or("");
-        match last.rfind('.') {
-            Some(dot) => dot != 0,
-            None => false,
-        }
+        let dot = last.rfind('.')?;
+        (dot != 0).then(|| &last[dot + 1..])
     }
 
     fn directory_name(path: &str) -> String {

@@ -118,6 +118,9 @@ fn a_declared_bib_that_does_not_exist_yet_is_created_where_the_build_looks() {
 
     let (mut model, dir) = project("declared-input", "\\input{preamble}", &[("preamble.tex", "\\addbibresource{zotero.bib}\n")]);
     assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Missing), Some((dir.0.join("zotero.bib"), true)));
+
+    let (mut model, dir) = project("declared-dotted", "\\bibliography{refs.2024}", &[]);
+    assert_eq!(model.bibliography_import_target(|_, _| TexLibrary::Missing), Some((dir.0.join("refs.2024.bib"), true)));
 }
 
 /// `\\jobname.bib` is a macro, and a library TeX finds on BIBINPUTS must not

@@ -301,3 +301,41 @@ fn document_project_resolves_nested_tex_bib_and_graphicspath_without_other_manus
     assert!(project.outputs.is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn dotted_names_resolve_tex_bib_root_and_graphics() {
+    let root = temp_dir("dotted-names");
+    let main = write(
+        &root.join("thesis.v2.tex"),
+        "\\documentclass{article}\n\\begin{document}\n\\input{sections/3.1}\n\\input{sections/dir.only}\n\\input{macros.def}\n\\input{figs/plot.tikz}\n\\bibliography{refs.2024}\n\\includegraphics{figs/fig3.1}\n\\end{document}\n",
+    );
+    // Directories must not shadow or match as readable files.
+    std::fs::create_dir_all(root.join("sections/3.1")).unwrap();
+    std::fs::create_dir_all(root.join("sections/dir.only")).unwrap();
+    std::fs::create_dir_all(root.join("figs/fig3.1")).unwrap();
+    let sec = write(&root.join("sections/3.1.tex"), "\\section{Three One}\n");
+    let macros = write(&root.join("macros.def"), "% def\n");
+    let _macros_shadow = write(&root.join("macros.def.tex"), "% not read by TeX\n");
+    let tikz = write(&root.join("figs/plot.tikz"), "% tikz\n");
+    let bib = write(&root.join("refs.2024.bib"), "@book{a, title={A}}\n");
+    let fig = write(&root.join("figs/fig3.1.pdf"), "pdf fixture");
+    let sub = write(&root.join("chapters/sub.tex"), "% !TeX root = ../thesis.v2\n\\section{Sub}\n");
+    let files = vec![main.clone(), sec.clone(), macros.clone(), tikz.clone(), bib.clone(), fig.clone(), sub.clone()];
+
+    let mut resolver = TeXProjectResolver::new();
+    assert_eq!(resolver.direct_dependencies(&main), vec![sec.clone(), macros.clone(), tikz.clone(), bib.clone()]);
+    assert_eq!(resolver.resolve(Some(&sec), &files, None).unwrap(), Some(main.clone()));
+    assert_eq!(resolver.resolve(Some(&sub), &files, None).unwrap(), Some(main.clone()));
+    assert_eq!(resolver.project_root(&sec), standardize(root.clone()));
+
+    let project = resolver.document_project(Some(&sec), Some(&main), Some(&root), &files);
+    let children: Vec<&str> = project.tree[0]
+        .children
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|n| n.path.as_str())
+        .collect();
+    assert_eq!(children, ["sections/3.1.tex", "macros.def", "figs/plot.tikz", "refs.2024.bib", "figs/fig3.1.pdf"]);
+    std::fs::remove_dir_all(root).unwrap();
+}

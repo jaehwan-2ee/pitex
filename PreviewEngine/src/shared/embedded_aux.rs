@@ -143,26 +143,34 @@ fn collect_sources(
         };
         let clean = uncomment(&text);
         for command in ["input", "include", "subfile"] {
-            for mut input in command_args(&clean, command) {
+            for input in command_args(&clean, command) {
                 if input.contains('\\') || input.contains('#') {
                     continue;
                 }
-                if Path::new(&input).extension().is_none() {
-                    input.push_str(".tex");
-                }
-                let direct = normalize(Path::new(&input));
-                let relative = normalize(
-                    &Path::new(&path)
-                        .parent()
-                        .unwrap_or(Path::new(""))
-                        .join(&input),
-                );
-                let found = if load(&direct).is_some() {
-                    direct
+                const TEX_SUFFIXES: [&str; 9] = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"];
+                let has_tex_suffix = Path::new(&input)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| TEX_SUFFIXES.iter().any(|s| e.eq_ignore_ascii_case(s)));
+                let candidates: Vec<String> = if has_tex_suffix {
+                    vec![input]
                 } else {
-                    relative
+                    vec![format!("{input}.tex"), input]
                 };
-                pending.push(found);
+                let parent = Path::new(&path).parent().unwrap_or(Path::new(""));
+                if let Some(found) = candidates.iter().find_map(|candidate| {
+                    let direct = normalize(Path::new(candidate));
+                    if load(&direct).is_some() {
+                        return Some(direct);
+                    }
+                    let relative = normalize(&parent.join(candidate));
+                    if load(&relative).is_some() {
+                        return Some(relative);
+                    }
+                    None
+                }) {
+                    pending.push(found);
+                }
             }
         }
         // Project document classes can load packages directly or through a
@@ -2180,5 +2188,17 @@ mod tests {
             _ => None,
         });
         assert!(prepared.files["main.tex"].contains("ifdefined\\PitexFontExpansion"));
+    }
+    #[test]
+    fn dotted_input_name_resolves_tex_in_collect_sources() {
+        let main = r"\documentclass{article}\begin{document}\input{sections/3.1}\end{document}";
+        let sec = r"\section{Three One}\cite{alpha}";
+        let mut load = |path: &str| match path {
+            "main.tex" => Some(main.to_string()),
+            "sections/3.1.tex" => Some(sec.to_string()),
+            _ => None,
+        };
+        let collected = collect_sources("main.tex", &mut load);
+        assert!(collected.contains_key("sections/3.1.tex"));
     }
 }
