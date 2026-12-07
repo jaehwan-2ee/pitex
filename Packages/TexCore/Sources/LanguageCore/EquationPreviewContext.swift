@@ -189,23 +189,37 @@ public struct MathProjectContext: Sendable {
 
 /// Include-target resolution candidates, TeX-style: relative to the main
 /// document's directory first (TeX's working directory), then to the
-/// including file's; `.tex` is implied for extensionless targets.
+/// including file's; `.tex` is tried before the bare name unless `target`
+/// already ends in a known TeX suffix.
 public enum MathIncludePaths {
+    private static let texSuffixes: Set<String> = ["tex", "sty", "cls", "fd", "aux", "bbl", "def", "clo", "ldf"]
+
     public static func candidates(target: String, from fileID: String, root rootFileID: String) -> [String] {
-        let name = hasExtension(target) ? target : target + ".tex"
-        if name.hasPrefix("/") { return [normalize(name)] }
+        let names: [String]
+        if let ext = fileExtension(target) {
+            names = texSuffixes.contains(ext.lowercased()) ? [target] : [target + ".tex", target]
+        } else {
+            names = [target + ".tex"]
+        }
         var result: [String] = []
-        for directory in [directoryName(rootFileID), directoryName(fileID)] {
-            let path = normalize(directory.isEmpty ? name : directory + "/" + name)
-            if !result.contains(path) { result.append(path) }
+        for name in names {
+            if name.hasPrefix("/") {
+                let path = normalize(name)
+                if !result.contains(path) { result.append(path) }
+                continue
+            }
+            for directory in [directoryName(rootFileID), directoryName(fileID)] {
+                let path = normalize(directory.isEmpty ? name : directory + "/" + name)
+                if !result.contains(path) { result.append(path) }
+            }
         }
         return result
     }
 
-    static func hasExtension(_ path: String) -> Bool {
+    static func fileExtension(_ path: String) -> String? {
         let last = path.split(separator: "/", omittingEmptySubsequences: false).last ?? ""
-        guard let dot = last.lastIndex(of: ".") else { return false }
-        return dot != last.startIndex
+        guard let dot = last.lastIndex(of: "."), dot != last.startIndex else { return nil }
+        return String(last[last.index(after: dot)...])
     }
 
     static func directoryName(_ path: String) -> String {

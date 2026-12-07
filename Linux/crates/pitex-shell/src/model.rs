@@ -1293,10 +1293,17 @@ impl TeXProjectResolver {
         if hint.len() >= 2 && hint.starts_with('"') && hint.ends_with('"') {
             hint = hint[1..hint.len() - 1].to_string();
         }
-        if Path::new(&hint).extension().is_none() {
-            hint += ".tex";
+        let parent = url.parent()?;
+        if Path::new(&hint).extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
+            return Some(Self::canonical(&parent.join(&hint)));
         }
-        Some(Self::canonical(&url.parent()?.join(&hint)))
+        let with_tex = parent.join(format!("{hint}.tex"));
+        let as_written = parent.join(&hint);
+        if is_readable_file(&with_tex) || !is_readable_file(&as_written) {
+            Some(Self::canonical(&with_tex))
+        } else {
+            Some(Self::canonical(&as_written))
+        }
     }
 
     fn declared_root(&mut self, url: &Path) -> Result<Option<PathBuf>, ResolutionError> {
@@ -1363,25 +1370,51 @@ impl TeXProjectResolver {
     }
 
     /// The first readable `name` in `directories`, canonical, trying the
-    /// image extensions the build accepts when it has none.
+    /// image extensions the build accepts unless `name` already ends in one.
     fn graphic_target(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
-        let names: Vec<_> = if Path::new(name).extension().is_none() {
-            ["pdf", "png", "jpg", "jpeg", "eps", "svg"].iter().map(|ext| format!("{name}.{ext}")).collect()
-        } else { vec![name.to_string()] };
+        const EXTS: [&str; 6] = ["pdf", "png", "jpg", "jpeg", "eps", "svg"];
+        let known = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)));
+        let mut names = vec![name.to_string()];
+        if !known {
+            names.extend(EXTS.iter().map(|ext| format!("{name}.{ext}")));
+        }
         directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
             .find(|p| is_readable_file(p))
             .map(|p| Self::canonical(&p))
     }
 
-    /// The canonical file `name` in `file` names (`.ext` added when it has
-    /// none). TeX resolves nested \input paths from the main document's
-    /// working directory `base`; subfiles can additionally use local paths.
+    /// The canonical file `name` in `file` names. Unless `name` already ends
+    /// in `.ext`, tries `name.ext` before `name` so dotted stems like
+    /// `sections/3.1` find `sections/3.1.tex` while explicit extensions like
+    /// `figs/plot.tikz` still resolve. TeX resolves nested \input paths from
+    /// the main document's working directory `base`; subfiles can also use
+    /// local paths.
     fn link_target(file: &Path, base: &Path, name: &str, ext: &str) -> Option<PathBuf> {
-        let path = if Path::new(name).extension().is_none() { format!("{name}.{ext}") } else { name.to_string() };
-        [base.join(&path), file.parent().map(|p| p.join(&path)).unwrap_or_default()]
-            .iter()
-            .find(|c| is_readable_file(c))
-            .map(|c| Self::canonical(c))
+        let has_ext = Path::new(name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+        let names: Vec<String> = if has_ext {
+            vec![name.to_string()]
+        } else {
+            vec![format!("{name}.{ext}"), name.to_string()]
+        };
+        let file_dir = file.parent();
+        for path in &names {
+            let from_base = base.join(path);
+            if is_readable_file(&from_base) {
+                return Some(Self::canonical(&from_base));
+            }
+            if let Some(dir) = file_dir {
+                let from_file = dir.join(path);
+                if is_readable_file(&from_file) {
+                    return Some(Self::canonical(&from_file));
+                }
+            }
+        }
+        None
     }
 
     fn graphic_paths(source: &str) -> Vec<String> {
@@ -1481,7 +1514,11 @@ impl TeXProjectResolver {
                 if name.contains(['\\', '#']) {
                     return None;
                 }
-                let path = if Path::new(name).extension().is_none() { format!("{name}.bib") } else { name.clone() };
+                let path = if Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("bib")) {
+                    name.clone()
+                } else {
+                    format!("{name}.bib")
+                };
                 return Some(base.join(path));
             }
             pending.extend(self.direct_links(&file, &base, None).into_iter().rev());
@@ -1678,7 +1715,9 @@ impl TeXProjectResolver {
 }
 
 fn is_readable_file(path: &Path) -> bool {
-    std::fs::File::open(path).is_ok()
+    std::fs::File::open(path)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.is_file())
 }
 
 /// Modification time and size — the size also catches a rewrite within a
@@ -4099,8 +4138,8 @@ impl WorkspaceModel {
         };
         let file = retained.file(&location.source_id);
         // TeX reads `name.tex` first unless the name ends in one of its own
-        // suffixes: `sections/3.1` is not indexed under that name, because
-        // the dependency walk takes `.1` for its extension.
+        // suffixes; an unindexed file (e.g. when the active file is indexed
+        // alone) may still carry a dotted stem like `sections/3.1`.
         let as_written = file.extension().and_then(|e| e.to_str()).is_some_and(|e| TEX_SUFFIXES.contains(&e));
         let with_tex = PathBuf::from(format!("{}.tex", file.display()));
         let file = if !as_written && with_tex.is_file() { with_tex } else { file };

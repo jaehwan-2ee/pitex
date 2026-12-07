@@ -14636,3 +14636,63 @@ mod project_search_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod dotted_outline_gtk_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn dotted_include_appears_in_real_gtk_project_outline() {
+        let root = std::env::temp_dir().join(format!("pitex-dotted-gtk-{}", std::process::id()));
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("sections")).unwrap();
+        let main = project.join("main.tex");
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\begin{document}\n\\section{Intro}\n\\input{sections/3.1}\n\\end{document}\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("sections/3.1.tex"), "\\section{Three One}\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.DottedOutline").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "dotted-outline-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready)
+            || !state.borrow().model.outline_items.iter().any(|i| i.title == "Three One")
+        {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for Three One in outline");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let titles: Vec<String> = state.borrow().model.outline_items.iter().map(|i| i.title.clone()).collect();
+        assert_eq!(titles, ["Intro", "Three One"]);
+        let outline_rows = UI.with(|ui| ui.outline_list.borrow().as_ref().map(|l| l.n_items()));
+        assert_eq!(outline_rows, Some(2));
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
