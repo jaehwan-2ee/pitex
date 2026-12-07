@@ -86,6 +86,23 @@ impl MultiCursorController {
         }
     }
 
+    /// Drops multi-cursor state when any active caret or selection touches a
+    /// folded (hidden) line so subsequent edits never land in collapsed text.
+    pub fn clear_if_hidden(&self, is_line_hidden: impl Fn(usize) -> bool) {
+        let any_hidden = self.carets.borrow().as_ref().is_some_and(|set| {
+            set.is_multi()
+                && set.ranges().iter().any(|range| {
+                    let first = self.buffer.iter_at_offset(range.start as i32).line().max(0) as usize;
+                    let last_offset = if range.end > range.start { range.end - 1 } else { range.start };
+                    let last = self.buffer.iter_at_offset(last_offset as i32).line().max(0) as usize;
+                    (first..=last).any(&is_line_hidden)
+                })
+        });
+        if any_hidden {
+            self.clear();
+        }
+    }
+
     pub fn add_next_occurrence(&self) {
         let text = self.buffer_text();
         let current = self.current_or_buffer_carets();

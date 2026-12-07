@@ -253,6 +253,15 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         ])
     }
 
+    /// True when any line touched by `range` is currently folded away.
+    func hidesRange(_ range: NSRange) -> Bool {
+        guard !hiddenLines.isEmpty, !lineStarts.isEmpty else { return false }
+        let first = lineStarts.partitioningIndex { $0 > range.location } - 1
+        let lastOffset = range.length > 0 ? max(range.location, NSMaxRange(range) - 1) : range.location
+        let last = lineStarts.partitioningIndex { $0 > lastOffset } - 1
+        return first >= 0 && (first...max(first, last)).contains(where: { hiddenLines.contains($0) })
+    }
+
     /// Fold All / Unfold All, nested regions included. A caret or selection
     /// that touches hidden text collapses to the nearest visible line at or
     /// above the selection start, so typing never lands in collapsed text.
@@ -266,11 +275,8 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         applyFolds()
         onChange?()
         let selection = textView.selectedRange()
-        let first = lineStarts.partitioningIndex { $0 > selection.location } - 1
-        let lastOffset = selection.length > 0 ? max(selection.location, NSMaxRange(selection) - 1) : selection.location
-        let last = lineStarts.partitioningIndex { $0 > lastOffset } - 1
-        guard first >= 0, (first...max(first, last)).contains(where: { hiddenLines.contains($0) }) else { return }
-        var line = first
+        guard hidesRange(selection) else { return }
+        var line = max(0, lineStarts.partitioningIndex { $0 > selection.location } - 1)
         while line > 0 && hiddenLines.contains(line) { line -= 1 }
         textView.setSelectedRange(NSRange(location: lineStarts[line], length: 0))
         textView.scrollRangeToVisible(textView.selectedRange())

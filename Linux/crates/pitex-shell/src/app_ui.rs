@@ -1922,11 +1922,21 @@ impl AppState {
         }));
         self.detach_vim_mode();
         self.editor = Some(adapter.clone());
-        self.fold = Some(fold);
-        self.multi_cursor = Some(crate::multi_cursor::MultiCursorController::new(
+        let multi_cursor = crate::multi_cursor::MultiCursorController::new(
             adapter.view().clone(),
             adapter.buffer().clone(),
-        ));
+        );
+        {
+            let mc_weak = Rc::downgrade(&multi_cursor);
+            let fold_weak = Rc::downgrade(&fold);
+            fold.set_on_change(move || {
+                if let (Some(mc), Some(fold)) = (mc_weak.upgrade(), fold_weak.upgrade()) {
+                    mc.clear_if_hidden(|line| fold.is_line_hidden(line));
+                }
+            });
+        }
+        self.fold = Some(fold);
+        self.multi_cursor = Some(multi_cursor);
         self.highlight.replace(None);
         self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
@@ -17040,6 +17050,59 @@ mod split_editor_tests {
         });
         assert_eq!(passive_text, updated, "passive split pane must sync after Markdown edit");
         assert!(!banner_visible(), "conflict banner should hide once Markdown conflict is resolved");
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn fold_all_collapses_multi_cursor_carets_in_hidden_body() {
+        let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("main.tex");
+        let source = "\\section{A}\nalpha\nbeta\nalpha\n";
+        std::fs::write(&main, source).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.FoldMultiCursorTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "fold-mc-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(main);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        let start = buf.iter_at_line(1).unwrap();
+        let end = buf.iter_at_offset(start.offset() + 5);
+        buf.select_range(&start, &end);
+
+        let mc = state.borrow().multi_cursor.clone().unwrap();
+        mc.add_next_occurrence();
+        assert!(mc.is_multi(), "expected two carets on alpha occurrences");
+
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.set_all_folded(true);
+        assert!(!mc.is_multi(), "Fold All must collapse multi-cursor carets hidden by the fold");
+        assert!(
+            !mc.handle_key(gdk::Key::X, gdk::ModifierType::empty()),
+            "multi-cursor must not intercept typing after Fold All collapsed it"
+        );
+        let (b_start, b_end) = buf.bounds();
+        assert_eq!(buf.text(&b_start, &b_end, true).as_str(), source);
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {

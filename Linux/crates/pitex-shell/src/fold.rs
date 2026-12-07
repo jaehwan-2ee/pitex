@@ -48,6 +48,7 @@ pub struct FoldEngine {
     chip_area: gtk4::DrawingArea,
     renderer: sourceview5::GutterRendererText,
     self_weak: RefCell<Weak<FoldEngine>>,
+    on_change_hook: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl FoldEngine {
@@ -113,6 +114,7 @@ impl FoldEngine {
             chip_area,
             renderer,
             self_weak: RefCell::new(Weak::new()),
+            on_change_hook: RefCell::new(None),
         });
         *engine.self_weak.borrow_mut() = Rc::downgrade(&engine);
 
@@ -345,10 +347,17 @@ impl FoldEngine {
         *self.header_lines.borrow_mut() = header_lines;
     }
 
+    pub fn set_on_change(&self, hook: impl Fn() + 'static) {
+        *self.on_change_hook.borrow_mut() = Some(Box::new(hook));
+    }
+
     fn on_change(&self) {
         self.view.queue_draw();
         self.chip_area.queue_draw();
         self.renderer.queue_draw();
+        if let Some(hook) = self.on_change_hook.borrow().as_ref() {
+            hook();
+        }
     }
 
     /// The whole document, folded (invisible) ranges included — excluding
