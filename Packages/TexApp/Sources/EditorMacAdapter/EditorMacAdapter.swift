@@ -446,6 +446,12 @@ private final class SessionTextView: NSTextView {
 
     private var focusesOnMount = false
 
+    // Keeps AppKit's classic mouseDown path instead of macOS 27's
+    // NSTextSelectionManager gestures, which ignore extraLineFragmentRect.
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         needsLayout = true
