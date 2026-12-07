@@ -205,12 +205,19 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         return lineStarts[line]
     }
 
-    func toggle(atLine line: Int) {
-        // A click inside the recompute debounce: the signature read below
-        // needs regions and line starts that match the current text.
-        if let storage = textView?.textStorage, EditorAnalysis.shared(for: storage).lineStarts != lineStarts {
+    /// A fold command inside the recompute debounce: signature reads need
+    /// regions and line starts that match the current text.
+    private func recomputeIfStale() {
+        if recomputeTask != nil
+            || (textView?.textStorage.map { EditorAnalysis.shared(for: $0).lineStarts != lineStarts } ?? false) {
+            recomputeTask?.cancel()
+            recomputeTask = nil
             recompute()
         }
+    }
+
+    func toggle(atLine line: Int) {
+        recomputeIfStale()
         guard let index = regionIndex(atLine: line) else { return }
         regions[index].folded.toggle()
         if regions[index].folded { regions[index].signature = signature(of: regions[index]) }
@@ -244,6 +251,29 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
             .announcement: String(format: String(localized: folded ? "accessibility.folded" : "accessibility.unfolded"), "\(header + 1)"),
             .priority: NSAccessibilityPriorityLevel.high.rawValue,
         ])
+    }
+
+    /// Fold All / Unfold All, nested regions included. A caret or selection
+    /// that touches hidden text collapses to the nearest visible line at or
+    /// above the selection start, so typing never lands in collapsed text.
+    func setAllFolded(_ folded: Bool) {
+        guard isEnabled, let textView else { return }
+        recomputeIfStale()
+        for index in regions.indices {
+            regions[index].folded = folded
+            if folded { regions[index].signature = signature(of: regions[index]) }
+        }
+        applyFolds()
+        onChange?()
+        let selection = textView.selectedRange()
+        let first = lineStarts.partitioningIndex { $0 > selection.location } - 1
+        let lastOffset = selection.length > 0 ? max(selection.location, NSMaxRange(selection) - 1) : selection.location
+        let last = lineStarts.partitioningIndex { $0 > lastOffset } - 1
+        guard first >= 0, (first...max(first, last)).contains(where: { hiddenLines.contains($0) }) else { return }
+        var line = first
+        while line > 0 && hiddenLines.contains(line) { line -= 1 }
+        textView.setSelectedRange(NSRange(location: lineStarts[line], length: 0))
+        textView.scrollRangeToVisible(textView.selectedRange())
     }
 
     /// Unfolds any folded region whose header line is `line` (chip click).
@@ -594,7 +624,8 @@ final class FoldChipOverlayView: NSView {
             : 0
         let maxVisibleChar = NSMaxRange(visibleChars)
 
-        for region in engine.regions where region.folded {
+        // A folded region inside another folded one has no visible header.
+        for region in engine.regions where region.folded && !engine.isLineHidden(region.headerLine) {
             let headerStart = engine.lineStart(for: region.headerLine)
             guard headerStart >= 0, headerStart < text.length else { continue }
             guard headerStart >= minVisibleChar, headerStart <= maxVisibleChar else { continue }

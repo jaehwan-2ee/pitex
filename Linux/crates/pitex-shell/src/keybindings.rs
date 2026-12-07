@@ -37,6 +37,8 @@ pub const COMMANDS: &[(&str, &str, &[&str])] = &[
     ("inspector", "command.toggle_inspector", &["<Control><Alt>p"]),
     ("bottompanel", "command.toggle_bottom", &["<Control><Shift>y"]),
     ("sidebar", "command.toggle_sidebar", &["<Control>t"]),
+    ("foldall", "command.fold_all", &["<Control><Alt><Shift>Left"]),
+    ("unfoldall", "command.unfold_all", &["<Control><Alt><Shift>Right"]),
     ("find", "editor.find", &["<Control>f"]),
     ("projectfind", "command.find_in_project", &["<Control><Shift>f"]),
     ("settings", "command.settings", &["<Control>comma"]),

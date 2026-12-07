@@ -422,6 +422,37 @@ impl FoldEngine {
         self.on_change();
     }
 
+    /// Fold All / Unfold All, nested regions included. A caret that folding
+    /// hides moves to the nearest visible line above it, which is always a
+    /// folded header, so typing never lands in invisible text.
+    pub fn set_all_folded(&self, folded: bool) {
+        if !self.enabled.get() {
+            return;
+        }
+        if self.recompute_source.borrow().is_some() {
+            self.recompute();
+        }
+        for region in self.regions.borrow_mut().iter_mut() {
+            region.folded = folded;
+        }
+        self.apply_folds();
+        self.on_change();
+        let insert = self.buffer.get_insert();
+        let (start, end) = self.buffer.selection_bounds().unwrap_or_else(|| {
+            let it = self.buffer.iter_at_mark(&insert);
+            (it, it)
+        });
+        let (first, last) = (start.line() as usize, end.line() as usize);
+        if !(first..=last).any(|line| self.is_line_hidden(line)) {
+            return;
+        }
+        let line = (0..=first).rev().find(|line| !self.is_line_hidden(*line)).unwrap_or(0);
+        if let Some(iter) = self.buffer.iter_at_line(line as i32) {
+            self.buffer.place_cursor(&iter);
+            self.view.scroll_mark_onscreen(&insert);
+        }
+    }
+
     /// Chip rects for `draw_chips` + `chip_at` — the macOS overlay computes
     /// them per-draw in view coordinates; GTK does the same so scrolling
     /// and layout stay exact.
@@ -432,7 +463,8 @@ impl FoldEngine {
         }
         let buffer = self.view.buffer();
         for region in self.regions.borrow().iter() {
-            if !region.folded {
+            // A folded region inside another folded one has no visible header.
+            if !region.folded || self.is_line_hidden(region.header_line) {
                 continue;
             }
             let Some(mut iter) = buffer.iter_at_line(region.header_line as i32) else {
@@ -504,5 +536,55 @@ impl FoldEngine {
             .iter()
             .find(|(cx, cy, w, h, _)| x >= *cx && x <= *cx + *w && y >= *cy && y <= *cy + *h)
             .map(|(_, _, _, _, line)| *line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn fold_all_hides_every_body_and_keeps_the_caret_visible() {
+        gtk4::init().unwrap();
+        let text = "\\section{A}\n\\begin{itemize}\n\\begin{enumerate}\n\\item x\n\\end{enumerate}\n\\end{itemize}\n\\section{B}\ny\n";
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_text(text);
+        let view = sourceview5::View::with_buffer(&buffer);
+        let fold = FoldEngine::attach(&view, TeXDialect::Latex, true);
+        let shown = || {
+            let (start, end) = buffer.bounds();
+            buffer.text(&start, &end, false).to_string()
+        };
+        let caret = || buffer.iter_at_mark(&buffer.get_insert()).offset();
+        // The caret sits in the innermost body, three folds deep.
+        buffer.place_cursor(&buffer.iter_at_line(3).unwrap());
+
+        fold.set_all_folded(true);
+        let regions = fold.regions();
+        assert_eq!(regions.len(), 4, "section A, itemize, enumerate, section B");
+        for region in &regions {
+            assert!(region.folded, "region at line {} left open", region.header_line);
+        }
+        assert_eq!(shown(), "\\section{A}\n\\section{B}\n");
+        assert!((1..=5).chain(7..=8).all(|line| fold.is_line_hidden(line)));
+        assert_eq!(caret(), 0, "the caret moves to the outermost folded header");
+
+        fold.set_all_folded(false);
+        assert!(fold.regions().iter().all(|region| !region.folded));
+        assert_eq!(shown(), text);
+        assert!((0..=8).all(|line| !fold.is_line_hidden(line)));
+
+        // A caret on a visible line stays put.
+        let on_header = buffer.iter_at_line(6).unwrap().offset() + 3;
+        buffer.place_cursor(&buffer.iter_at_offset(on_header));
+        fold.set_all_folded(true);
+        assert_eq!(caret(), on_header);
+        fold.set_all_folded(false);
+
+        // Folding switched off: Fold All does nothing.
+        fold.set_enabled(false);
+        fold.set_all_folded(true);
+        assert_eq!(shown(), text);
     }
 }
