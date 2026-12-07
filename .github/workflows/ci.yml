@@ -514,6 +514,9 @@ jobs:
       - name: Dotted include names appear in project outline
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib dotted_outline_gtk_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Absolute link targets keep document folder as workspace root
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib resolver_gtk_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Quick Open, Go to Line/Symbol/Definition and Rename Label
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
