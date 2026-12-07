@@ -559,7 +559,7 @@ struct WorkspaceView: View {
                 .help(String(localized: "git.blame"))
                 .accessibilityIdentifier("pitex.editor.blame")
                 if let blame = workspace.activeLineBlame {
-                    Button { workspace.activeLineBlame = nil } label: {
+                    Button { workspace.dismissLineBlame() } label: {
                         Text(verbatim: blame)
                             .lineLimit(1)
                             .truncationMode(.tail)

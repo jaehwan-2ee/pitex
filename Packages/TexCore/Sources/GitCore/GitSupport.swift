@@ -297,6 +297,7 @@ public enum GitSupport {
         case "rm": return !arguments.contains("--cached")
         case "reset": return arguments.contains("--hard") || arguments.contains("--merge") || arguments.contains("--keep")
         case "restore": return !arguments.contains("--staged") || arguments.contains("--worktree")
+        case "stash": return arguments.count > 1 && ["push", "pop", "apply"].contains(arguments[1])
         default: return false
         }
     }
@@ -902,6 +903,7 @@ public enum GitSupport {
     }
 
     public static func findConflictBlocks(_ text: String) -> [GitConflictBlock] {
+        guard text.contains("<<<<<<<") else { return [] }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [GitConflictBlock] = []
         var i = 0
@@ -913,11 +915,13 @@ public enum GitSupport {
                 var end: Int?
                 var j = i + 1
                 while j < lines.count {
-                    if sep == nil, lines[j].hasPrefix("|||||||") {
+                    let raw = lines[j].hasSuffix("\r") ? String(lines[j].dropLast()) : lines[j]
+                    if raw.hasPrefix("<<<<<<<") { break }
+                    if sep == nil, base == nil, raw.hasPrefix("|||||||") {
                         base = j
-                    } else if sep == nil, lines[j].hasPrefix("=======") {
+                    } else if sep == nil, raw == "=======" {
                         sep = j
-                    } else if sep != nil, lines[j].hasPrefix(">>>>>>>") {
+                    } else if sep != nil, raw.hasPrefix(">>>>>>>") {
                         end = j
                         break
                     }
@@ -928,7 +932,7 @@ public enum GitSupport {
                     let current = lines[(start + 1) ..< currentEnd].joined(separator: "\n")
                     let incoming = lines[(sepLine + 1) ..< endLine].joined(separator: "\n")
                     blocks.append(GitConflictBlock(
-                        startLine: start, sepLine: sepLine, endLine: endLine,
+                        startLine: start, currentEnd: currentEnd, sepLine: sepLine, endLine: endLine,
                         current: current, incoming: incoming
                     ))
                     i = endLine + 1
@@ -947,8 +951,8 @@ public enum GitSupport {
         }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var out: [String] = Array(lines[0 ..< block.startLine])
-        let hasCurrent = !(block.current.isEmpty && block.startLine + 1 == block.sepLine)
-        let hasIncoming = !(block.incoming.isEmpty && block.sepLine + 1 == block.endLine)
+        let hasCurrent = block.startLine + 1 < block.currentEnd
+        let hasIncoming = block.sepLine + 1 < block.endLine
         switch choice {
         case .current:
             if hasCurrent { out.append(contentsOf: block.current.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)) }
@@ -992,6 +996,7 @@ public struct GitBlameLine: Equatable, Sendable {
 
 public struct GitConflictBlock: Equatable, Sendable {
     public let startLine: Int
+    public let currentEnd: Int
     public let sepLine: Int
     public let endLine: Int
     public let current: String

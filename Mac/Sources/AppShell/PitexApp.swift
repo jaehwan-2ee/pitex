@@ -330,6 +330,7 @@ final class WorkspaceModel: ObservableObject {
     let paneLayout = WorkspacePaneLayoutState()
     @Published internal(set) var activeDocumentURL: URL? {
         willSet { paneLayout.activate(newValue) }
+        didSet { if activeDocumentURL != oldValue { dismissLineBlame() } }
     }
     /// Editor↔preview scroll channel for the Markdown web view — created
     /// once per workspace so the editor and inspector sides meet.

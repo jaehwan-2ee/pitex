@@ -1544,6 +1544,9 @@ impl AppState {
             dialect,
             self.store.code_folding(),
         );
+        self.model.git_blame_request.set(self.model.git_blame_request.get().wrapping_add(1));
+        self.model.active_line_blame = None;
+        self.refresh_blame_footer();
         adapter.view().set_show_line_marks(true);
         for (category, icon, priority) in ISSUE_MARKS {
             let attributes = sourceview5::MarkAttributes::new();
@@ -5187,6 +5190,9 @@ impl AppState {
 
     pub fn resolve_editor_conflict_action(&mut self, choice: git_core::GitConflictChoice) {
         let Some(editor) = self.editor.clone() else { return };
+        if !editor.view().is_editable() {
+            return;
+        }
         let text = editor.text();
         let buf = editor.buffer().clone();
         let caret_line = buf.iter_at_mark(&buf.get_insert()).line().max(0) as usize;
@@ -5203,11 +5209,19 @@ impl AppState {
     }
 
     pub fn refresh_blame_footer(&self) {
+        let has_doc = self.model.active_document_url.is_some();
         UI.with(|ui| {
+            if let Some(btn) = ui.footer_blame_btn.borrow().as_ref() {
+                btn.set_visible(has_doc);
+            }
             if let Some(btn) = ui.footer_blame_text.borrow().as_ref() {
-                if let Some(text) = &self.model.active_line_blame {
-                    btn.set_label(text);
-                    btn.set_visible(true);
+                if has_doc {
+                    if let Some(text) = &self.model.active_line_blame {
+                        btn.set_label(text);
+                        btn.set_visible(true);
+                    } else {
+                        btn.set_visible(false);
+                    }
                 } else {
                     btn.set_visible(false);
                 }
@@ -11450,7 +11464,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         ] {
             let btn = gtk4::Button::with_label(&tr(lang, key));
             let state = state.clone();
-            btn.connect_clicked(move |_| state.borrow_mut().resolve_editor_conflict_action(choice));
+            btn.connect_clicked(move |_| with_state_mut(&state, move |s| s.resolve_editor_conflict_action(choice)));
             merge_banner.append(&btn);
         }
         ui.merge_conflict_banner.replace(Some(merge_banner.clone()));
@@ -11725,6 +11739,7 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         let state = state.clone();
         blame_text.connect_clicked(move |_| {
             with_state_mut(&state, |s| {
+                s.model.git_blame_request.set(s.model.git_blame_request.get().wrapping_add(1));
                 s.model.active_line_blame = None;
                 s.refresh_blame_footer();
             });

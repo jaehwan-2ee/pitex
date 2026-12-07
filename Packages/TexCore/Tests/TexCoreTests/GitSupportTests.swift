@@ -400,5 +400,19 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 2, choice: .current), "before\nours line\nafter\n")
         XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 2, choice: .incoming), "before\ntheirs line\nafter\n")
         XCTAssertEqual(GitSupport.resolveConflict(in: conflicted, caretLine: 0, choice: .both), "before\nours line\ntheirs line\nafter\n")
+
+        XCTAssertTrue(GitSupport.changesWorktree(GitSupport.stashPushArgs("")))
+        XCTAssertTrue(GitSupport.changesWorktree(GitSupport.stashPopArgs("stash@{0}")))
+        XCTAssertFalse(GitSupport.changesWorktree(GitSupport.stashDropArgs("stash@{0}")))
+
+        let emptyOurs = "top\n<<<<<<< HEAD\n||||||| base\nold\n=======\nnew\n>>>>>>> b\nend\n"
+        XCTAssertEqual(GitSupport.resolveConflict(in: emptyOurs, caretLine: 2, choice: .current), "top\nend\n")
+
+        let unclosed = "<<<<<<< stray\nkeep me\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n"
+        XCTAssertEqual(GitSupport.findConflictBlocks(unclosed).count, 1)
+        XCTAssertEqual(GitSupport.resolveConflict(in: unclosed, caretLine: 4, choice: .incoming), "<<<<<<< stray\nkeep me\nb\n")
+
+        let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n"
+        XCTAssertTrue(GitSupport.findConflictBlocks(banner).isEmpty)
     }
 }

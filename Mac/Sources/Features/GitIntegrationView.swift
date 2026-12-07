@@ -235,8 +235,8 @@ extension WorkspaceModel {
                 if gitStatus != snapshot.status { gitStatus = snapshot.status }
                 if gitBranches != snapshot.branches { gitBranches = snapshot.branches }
                 if gitCommits != snapshot.commits { gitCommits = snapshot.commits }
-                let stashOut = await GitRunner.run(GitSupport.stashListArgs(), in: URL(fileURLWithPath: snapshot.status.root), remote: remote?.sync)
-                guard gitRuntime.refreshID == id, !Task.isCancelled else { return }
+                let stashOut = await GitRunner.run(GitSupport.stashListArgs(), in: URL(fileURLWithPath: snapshot.status.root), remote: remoteSync)
+                guard !Task.isCancelled, projectGeneration == generation, gitRuntime.refreshID == request else { return }
                 let stashes = stashOut.code == 0 ? GitSupport.parseStashList(stashOut.stdout) : []
                 if gitStashes != stashes { gitStashes = stashes }
             }
@@ -270,26 +270,33 @@ extension WorkspaceModel {
     }
 
     func stashPushGit() {
-        runGit([GitSupport.stashPushArgs(gitCommitMessage)], clearCommit: true)
+        gitOperation([GitSupport.stashPushArgs(gitCommitMessage)])
     }
 
     func stashPopGit(_ reference: String) {
-        runGit([GitSupport.stashPopArgs(reference)])
+        gitOperation([GitSupport.stashPopArgs(reference)])
     }
 
     func stashDropGit(_ reference: String) {
-        runGit([GitSupport.stashDropArgs(reference)])
+        gitOperation([GitSupport.stashDropArgs(reference)])
     }
 
     func resolveGitConflict(_ change: GitChange, ours: Bool) {
         let checkout = ours ? GitSupport.checkoutOursArgs(change.path) : GitSupport.checkoutTheirsArgs(change.path)
-        runGit([checkout, GitSupport.stageArgs(change.path)])
+        gitOperation([checkout, GitSupport.stageArgs(change.path)])
+    }
+
+    func dismissLineBlame() {
+        gitRuntime.blameTask?.cancel()
+        gitRuntime.blameTask = nil
+        gitRuntime.blameID = UUID()
+        activeLineBlame = nil
     }
 
     func resolveEditorConflict(_ choice: GitConflictChoice) {
         guard let textView = environment?.editor.textView else { return }
         let current = textView.string
-        let caretLine = max(0, caret.line - 1)
+        let caretLine = max(0, (caret.status?.line ?? 1) - 1)
         guard let resolved = GitSupport.resolveConflict(in: current, caretLine: caretLine, choice: choice) else { return }
         let fullRange = NSRange(location: 0, length: (current as NSString).length)
         guard textView.shouldChangeText(in: fullRange, replacementString: resolved) else { return }
@@ -304,7 +311,7 @@ extension WorkspaceModel {
             activeLineBlame = nil
             return
         }
-        let line = max(1, caret.line)
+        let line = max(1, caret.status?.line ?? 1)
         let dir = docURL.deletingLastPathComponent()
         let relPath = "./" + docURL.lastPathComponent
         let id = UUID()

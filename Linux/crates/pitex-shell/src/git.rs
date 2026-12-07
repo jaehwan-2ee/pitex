@@ -675,7 +675,7 @@ impl WorkspaceModel {
 
     pub fn git_stash_push(&mut self) {
         let msg = self.git_commit_message.clone();
-        self.git_operation(vec![git_core::stash_push_args(&msg)], true);
+        self.git_operation(vec![git_core::stash_push_args(&msg)], false);
     }
 
     pub fn git_stash_pop(&mut self, reference: &str) {

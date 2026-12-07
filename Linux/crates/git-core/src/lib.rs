@@ -205,6 +205,7 @@ pub fn changes_worktree(args: &[String]) -> bool {
         Some("pull" | "switch" | "checkout" | "clean" | "merge" | "rebase" | "cherry-pick" | "revert" | "commit") => true,
         Some("restore" | "rm") => !args.iter().any(|a| a == "--staged" || a == "--cached"),
         Some("reset") => args.iter().any(|a| matches!(a.as_str(), "--hard" | "--merge" | "--keep")),
+        Some("stash") => matches!(args.get(1).map(String::as_str), Some("push" | "pop" | "apply")),
         _ => false,
     }
 }
@@ -1225,6 +1226,7 @@ pub fn checkout_theirs_args(path: &str) -> [String; 4] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitConflictBlock {
     pub start_line: usize,
+    pub current_end: usize,
     pub sep_line: usize,
     pub end_line: usize,
     pub current: String,
@@ -1239,6 +1241,9 @@ pub enum GitConflictChoice {
 }
 
 pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
+    if !text.contains("<<<<<<<") {
+        return Vec::new();
+    }
     let lines: Vec<&str> = text.split('\n').collect();
     let mut blocks = Vec::new();
     let mut i = 0;
@@ -1250,11 +1255,15 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
             let mut end: Option<usize> = None;
             let mut j = i + 1;
             while j < lines.len() {
-                if sep.is_none() && lines[j].starts_with("|||||||") {
+                let raw = lines[j].trim_end_matches('\r');
+                if raw.starts_with("<<<<<<<") {
+                    break;
+                }
+                if sep.is_none() && base.is_none() && raw.starts_with("|||||||") {
                     base = Some(j);
-                } else if sep.is_none() && lines[j].starts_with("=======") {
+                } else if sep.is_none() && raw == "=======" {
                     sep = Some(j);
-                } else if sep.is_some() && lines[j].starts_with(">>>>>>>") {
+                } else if sep.is_some() && raw.starts_with(">>>>>>>") {
                     end = Some(j);
                     break;
                 }
@@ -1266,6 +1275,7 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
                 let incoming = lines[sep_line + 1..end_line].join("\n");
                 blocks.push(GitConflictBlock {
                     start_line: start,
+                    current_end,
                     sep_line,
                     end_line,
                     current,
@@ -1291,33 +1301,28 @@ pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConfli
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     out.extend_from_slice(&lines[..block.start_line]);
-    let replacement: Vec<&str> = match choice {
+    let has_current = block.start_line + 1 < block.current_end;
+    let has_incoming = block.sep_line + 1 < block.end_line;
+    match choice {
         GitConflictChoice::Current => {
-            if block.current.is_empty() && block.start_line + 1 == block.sep_line {
-                Vec::new()
-            } else {
-                block.current.split('\n').collect()
+            if has_current {
+                out.extend(block.current.split('\n'));
             }
         }
         GitConflictChoice::Incoming => {
-            if block.incoming.is_empty() && block.sep_line + 1 == block.end_line {
-                Vec::new()
-            } else {
-                block.incoming.split('\n').collect()
+            if has_incoming {
+                out.extend(block.incoming.split('\n'));
             }
         }
         GitConflictChoice::Both => {
-            let mut v = Vec::new();
-            if !(block.current.is_empty() && block.start_line + 1 == block.sep_line) {
-                v.extend(block.current.split('\n'));
+            if has_current {
+                out.extend(block.current.split('\n'));
             }
-            if !(block.incoming.is_empty() && block.sep_line + 1 == block.end_line) {
-                v.extend(block.incoming.split('\n'));
+            if has_incoming {
+                out.extend(block.incoming.split('\n'));
             }
-            v
         }
-    };
-    out.extend(replacement);
+    }
     out.extend_from_slice(&lines[block.end_line + 1..]);
     Some(out.join("\n"))
 }
@@ -1837,5 +1842,23 @@ mod tests {
         assert_eq!(resolve_conflict_at_line(conflicted, 2, GitConflictChoice::Current).unwrap(), "before\nours line\nafter\n");
         assert_eq!(resolve_conflict_at_line(conflicted, 2, GitConflictChoice::Incoming).unwrap(), "before\ntheirs line\nafter\n");
         assert_eq!(resolve_conflict_at_line(conflicted, 0, GitConflictChoice::Both).unwrap(), "before\nours line\ntheirs line\nafter\n");
+
+        // Stash worktree classification.
+        assert!(changes_worktree(&stash_push_args("")));
+        assert!(changes_worktree(&stash_pop_args("stash@{0}")));
+        assert!(!changes_worktree(&stash_drop_args("stash@{0}")));
+
+        // Empty current side with diff3 base must not emit a spurious blank line.
+        let empty_ours = "top\n<<<<<<< HEAD\n||||||| base\nold\n=======\nnew\n>>>>>>> b\nend\n";
+        assert_eq!(resolve_conflict_at_line(empty_ours, 2, GitConflictChoice::Current).unwrap(), "top\nend\n");
+
+        // Unclosed <<<<<<< earlier in file must not swallow text before a real block.
+        let unclosed = "<<<<<<< stray\nkeep me\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> x\n";
+        assert_eq!(find_conflict_blocks(unclosed).len(), 1);
+        assert_eq!(resolve_conflict_at_line(unclosed, 4, GitConflictChoice::Incoming).unwrap(), "<<<<<<< stray\nkeep me\nb\n");
+
+        // Banner "========" is not a conflict separator.
+        let banner = "<<<<<<< HEAD\na\n========\nb\n>>>>>>> x\n";
+        assert!(find_conflict_blocks(banner).is_empty());
     }
 }
