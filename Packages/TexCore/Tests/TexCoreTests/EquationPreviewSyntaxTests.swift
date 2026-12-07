@@ -132,6 +132,15 @@ final class EquationPreviewSyntaxTests: XCTestCase {
             MathIncludePaths.candidates(target: "../shared/m.sty", from: "/p/main.tex", root: "/p/main.tex"),
             ["/shared/m.sty"]
         )
+        XCTAssertEqual(
+            MathIncludePaths.candidates(target: "sections/3.1", from: "/p/chapters/one.tex", root: "/p/main.tex"),
+            [
+                "/p/sections/3.1.tex",
+                "/p/chapters/sections/3.1.tex",
+                "/p/sections/3.1",
+                "/p/chapters/sections/3.1",
+            ]
+        )
     }
 
     /// Large-document detector budget (Apple Silicon target < 5 ms). Here
