@@ -4006,7 +4006,8 @@ impl AppState {
         let (Some(root), Some(document)) = (self.model.project_url.clone(), self.model.active_document_url.clone()) else {
             return;
         };
-        let doc_dir = document.parent().unwrap_or(&root).to_path_buf();
+        let base_doc = self.model.figure_reference_base(&document);
+        let doc_dir = base_doc.parent().unwrap_or(&root).to_path_buf();
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
         let dialog = gtk4::MessageDialog::new(
