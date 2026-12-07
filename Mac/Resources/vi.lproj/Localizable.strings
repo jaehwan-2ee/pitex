@@ -823,3 +823,11 @@
 "bibimport.zotero_waiting" = "Đang chờ bạn chọn trong Zotero…";
 "bibimport.zotero_added" = "Đã trích dẫn %1$@ tài liệu từ Zotero; mục mới đã được thêm vào %2$@.";
 "bibimport.no_tex" = "Hãy mở một tài liệu .tex để chèn trích dẫn.";
+"command.check_grammar" = "Kiểm tra ngữ pháp";
+"settings.editor.languagetool" = "Kiểm tra ngữ pháp bằng LanguageTool";
+"settings.editor.languagetool_url" = "URL máy chủ";
+"settings.editor.languagetool_hint" = "Mặc định dùng máy chủ cục bộ (http://localhost:8081). Máy chủ từ xa như https://api.languagetool.org sẽ nhận nội dung văn bản của bạn.";
+"tools.grammar_disabled" = "Bật LanguageTool trong Cài đặt → Trình soạn thảo để kiểm tra ngữ pháp.";
+"tools.grammar_invalid_url" = "URL máy chủ LanguageTool không hợp lệ: %@";
+"tools.grammar_http" = "Máy chủ LanguageTool trả về HTTP %@: %@";
+"tools.grammar_failed" = "Kiểm tra LanguageTool thất bại: %@";

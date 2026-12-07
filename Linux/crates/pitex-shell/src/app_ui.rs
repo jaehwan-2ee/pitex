@@ -3155,6 +3155,19 @@ impl AppState {
         self.refresh_after_document_change();
     }
 
+    /// Edit → Check Grammar — `checkGrammar()`.
+    pub fn check_grammar_action(&mut self) {
+        if !self.store.language_tool_enabled() {
+            self.toast(&tr(self.language, "tools.grammar_disabled"));
+            return;
+        }
+        if let (Some(editor), Some(tx)) = (&self.editor, self.tx.clone()) {
+            let server_url = self.store.language_tool_url();
+            let spell_lang = self.store.spell_check_language();
+            self.model.check_grammar_active_document(editor.text(), server_url, spell_lang, tx);
+        }
+    }
+
     /// Edit → Send Selection to AI — `sendSelectionToAssistant()`: reveal the
     /// assistant and insert the fenced selection into the composer.
     pub fn send_selection_action(&mut self) {
@@ -5360,7 +5373,13 @@ impl AppState {
     // ── refresh: issues / log / build ──────────────────────────────────────
 
     pub fn refresh_issues(&mut self) {
-        let key = view_key(&(self.language, issue_filter_mode(), &self.model.build_issues, &self.model.static_issues));
+        let key = view_key(&(
+            self.language,
+            issue_filter_mode(),
+            &self.model.build_issues,
+            &self.model.static_issues,
+            &self.model.grammar_issues,
+        ));
         if self.rendered_issues_key.replace(key) == key { return; }
         self.refresh_issue_marks();
         let issues = self.filtered_issues();
@@ -6932,6 +6951,16 @@ impl AppState {
                 }
                 self.refresh_git_panel();
             }
+            WorkspaceMessage::GrammarFinished { root, generation, result } => {
+                match self.model.finish_grammar(root, generation, result) {
+                    Ok(true) => {
+                        self.refresh_console_visibility();
+                        self.refresh_issues();
+                    }
+                    Ok(false) => {}
+                    Err(failure) => self.toast(&grammar_error_message(self.language, &failure)),
+                }
+            }
             WorkspaceMessage::EmbeddedPreview { session, event } => {
                 if self.model.apply_embedded_event(session, event) {
                     self.refresh_pdf_ui();
@@ -6945,6 +6974,23 @@ impl AppState {
 }
 
 // ─── module-level shared handles ─────────────────────────────────────────────
+
+fn grammar_error_message(
+    language: &str,
+    failure: &build_core::language_tool::LanguageToolFailure,
+) -> String {
+    use build_core::language_tool::LanguageToolFailure;
+    match failure {
+        LanguageToolFailure::Disabled => tr(language, "tools.grammar_disabled"),
+        LanguageToolFailure::InvalidUrl(url) => tr1(language, "tools.grammar_invalid_url", url),
+        LanguageToolFailure::HttpStatus(code, detail) => {
+            trn(language, "tools.grammar_http", &[&code.to_string(), detail])
+        }
+        LanguageToolFailure::Transport(detail) | LanguageToolFailure::BadResponse(detail) => {
+            tr1(language, "tools.grammar_failed", detail)
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -10130,6 +10176,10 @@ fn build_chrome(
         Some("win.comment"),
     );
     edit_section.append(
+        Some(&tr(lang, "command.check_grammar")),
+        Some("win.checkgrammar"),
+    );
+    edit_section.append(
         Some(&tr(lang, "command.send_selection_ai")),
         Some("win.sendsel"),
     );
@@ -10371,6 +10421,12 @@ fn build_chrome(
         comment_action.connect_activate(move |_, _| state.borrow_mut().toggle_comment_action());
     }
     window.add_action(&comment_action);
+    let grammar_action = gio::SimpleAction::new("checkgrammar", None);
+    {
+        let state = state.clone();
+        grammar_action.connect_activate(move |_, _| state.borrow_mut().check_grammar_action());
+    }
+    window.add_action(&grammar_action);
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();

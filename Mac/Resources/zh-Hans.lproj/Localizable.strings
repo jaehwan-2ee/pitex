@@ -823,3 +823,11 @@
 "bibimport.zotero_waiting" = "正在等待你在 Zotero 中选择…";
 "bibimport.zotero_added" = "已从 Zotero 引用 %1$@ 条文献；新条目已添加到 %2$@。";
 "bibimport.no_tex" = "请打开 .tex 文档以插入引用。";
+"command.check_grammar" = "检查语法";
+"settings.editor.languagetool" = "使用 LanguageTool 检查语法";
+"settings.editor.languagetool_url" = "服务器 URL";
+"settings.editor.languagetool_hint" = "默认使用本地服务器（http://localhost:8081）。远程服务器（如 https://api.languagetool.org）会接收您的文档文本。";
+"tools.grammar_disabled" = "请在“设置 → 编辑器”中启用 LanguageTool 以检查语法。";
+"tools.grammar_invalid_url" = "无效的 LanguageTool 服务器 URL：%@";
+"tools.grammar_http" = "LanguageTool 服务器返回 HTTP %@：%@";
+"tools.grammar_failed" = "LanguageTool 检查失败：%@";

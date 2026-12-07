@@ -823,3 +823,11 @@
 "bibimport.zotero_waiting" = "Esperando tu selección en Zotero…";
 "bibimport.zotero_added" = "Se citaron %1$@ referencias de Zotero; las entradas nuevas se añadieron a %2$@.";
 "bibimport.no_tex" = "Abre un documento .tex para insertar la cita.";
+"command.check_grammar" = "Revisar gramática";
+"settings.editor.languagetool" = "Revisión gramatical con LanguageTool";
+"settings.editor.languagetool_url" = "URL del servidor";
+"settings.editor.languagetool_hint" = "Usa un servidor local por defecto (http://localhost:8081). Un servidor remoto como https://api.languagetool.org recibe el texto del documento.";
+"tools.grammar_disabled" = "Activa LanguageTool en Ajustes → Editor para revisar la gramática.";
+"tools.grammar_invalid_url" = "URL de servidor de LanguageTool no válida: %@";
+"tools.grammar_http" = "El servidor de LanguageTool devolvió HTTP %@: %@";
+"tools.grammar_failed" = "Error al revisar con LanguageTool: %@";
