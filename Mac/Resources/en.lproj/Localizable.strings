@@ -659,6 +659,11 @@
 "git.sync" = "Sync";
 "git.open_changes" = "Open Changes";
 "git.copy_hash" = "Copy Commit Hash";
+"git.latexdiff" = "Compare with latexdiff";
+"git.latexdiff_help" = "Typeset the main document with this commit's changes marked up (saved files only)";
+"git.latexdiff_missing" = "%@ was not found. Install latexdiff and latexmk from your TeX distribution.";
+"git.latexdiff_no_main" = "Open a .tex document first: latexdiff compares the project's main document.";
+"git.latexdiff_remote" = "latexdiff comparison is available for local projects only.";
 "git.copy_message" = "Copy Commit Message";
 "git.folded_lines" = "%@ unchanged lines";
 "git.diff.files" = "%@ files";

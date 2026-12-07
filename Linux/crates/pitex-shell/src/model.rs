@@ -497,6 +497,11 @@ pub enum WorkspaceMessage {
         context: crate::git::GitWorkspaceContext,
         result: Result<String, String>,
     },
+    /// `git_latexdiff` finished — the marked-up PDF, or why there is none.
+    GitLatexdiffFinished {
+        context: crate::git::GitWorkspaceContext,
+        result: Result<PathBuf, crate::git::LatexdiffError>,
+    },
     /// `openGitDiff`/`openGitWorkingDiff` — the diff payload arrived; `id`
     /// is the stale-result token matching `GitDiff.id`, `root` the repo
     /// the command ran in.
@@ -761,6 +766,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitRefreshed { .. } => write!(f, "GitRefreshed"),
             Self::GitOpFinished { .. } => write!(f, "GitOpFinished"),
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
+            Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
             Self::EmbeddedPreview { session, event } => write!(f, "EmbeddedPreview({session}, {event:?})"),
