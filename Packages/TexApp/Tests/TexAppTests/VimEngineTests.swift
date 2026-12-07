@@ -1,0 +1,326 @@
+import EditorFeature
+import Foundation
+import XCTest
+
+/// Drives `VimState` like the Mac text view does: `|` marks the caret,
+/// `[`…`]` a selection; insert-mode keys type into the text.
+private struct Harness {
+    var text: String
+    var selection: NSRange
+    var state = VimState()
+    var commands: [VimCommand] = []
+
+    init(_ marked: String) {
+        var plain = ""
+        var start = 0, end = 0
+        for character in marked {
+            switch character {
+            case "|": start = (plain as NSString).length; end = start
+            case "[": start = (plain as NSString).length
+            case "]": end = (plain as NSString).length
+            default: plain.append(character)
+            }
+        }
+        text = plain
+        selection = NSRange(location: start, length: max(end - start, 0))
+    }
+
+    var rendered: String {
+        let ns = text as NSString
+        guard selection.length == 0 else {
+            return (ns.replacingCharacters(in: NSRange(location: NSMaxRange(selection), length: 0), with: "]") as NSString)
+                .replacingCharacters(in: NSRange(location: selection.location, length: 0), with: "[")
+        }
+        return ns.replacingCharacters(in: NSRange(location: selection.location, length: 0), with: "|")
+    }
+
+    mutating func type(_ keys: String) {
+        var rest = Substring(keys)
+        while let first = rest.first {
+            let named: [(String, VimKey)] = [("<Esc>", .escape), ("<CR>", .enter), ("<BS>", .backspace), ("<C-r>", .redo), ("<Tab>", .other)]
+            if let (token, key) = named.first(where: { rest.hasPrefix($0.0) }) {
+                press(key)
+                rest = rest.dropFirst(token.count)
+            } else {
+                press(.character(first))
+                rest = rest.dropFirst()
+            }
+        }
+    }
+
+    mutating func press(_ key: VimKey) {
+        let outcome = state.handle(key, text: text as NSString, selection: selection)
+        if outcome.passThrough {
+            guard case .character(let character) = key else { return }
+            text = (text as NSString).replacingCharacters(in: selection, with: String(character))
+            selection = NSRange(location: selection.location + String(character).utf16.count, length: 0)
+            return
+        }
+        if let edit = outcome.edit {
+            text = (text as NSString).replacingCharacters(in: edit.range, with: edit.replacement)
+        }
+        selection = outcome.selection
+        if let command = outcome.command { commands.append(command) }
+    }
+}
+
+private func vim(_ marked: String, _ keys: String) -> String {
+    var harness = Harness(marked)
+    harness.type(keys)
+    return harness.rendered
+}
+
+final class VimEngineTests: XCTestCase {
+    func testCharacterAndLineMotions() {
+        XCTAssertEqual(vim("hello |world", "h"), "hello| world")
+        XCTAssertEqual(vim("|abcd", "3l"), "abc|d")
+        XCTAssertEqual(vim("ab|c", "l"), "ab|c")
+        XCTAssertEqual(vim("ab|c\nd", "h0"), "|abc\nd")
+        XCTAssertEqual(vim("  foo b|ar", "^"), "  |foo bar")
+        XCTAssertEqual(vim("  foo b|ar", "0"), "|  foo bar")
+        XCTAssertEqual(vim("  f|oo bar\nx", "$"), "  foo ba|r\nx")
+    }
+
+    func testVerticalMotionsKeepTheColumnAndTakeCounts() {
+        XCTAssertEqual(vim("ab|c\nde\nfgh", "j"), "abc\nd|e\nfgh")
+        XCTAssertEqual(vim("ab|c\nde\nfgh", "jj"), "abc\nde\nfg|h")
+        XCTAssertEqual(vim("ab|c\nde\nfgh", "2j"), "abc\nde\nfg|h")
+        XCTAssertEqual(vim("ab|c\nde\nfgh", "9j"), "abc\nde\nfg|h")
+        XCTAssertEqual(vim("abc\nde\nfg|h", "2k"), "ab|c\nde\nfgh")
+        XCTAssertEqual(vim("a|bc\n\nxyz", "jj"), "abc\n\nx|yz")
+        XCTAssertEqual(vim("a|bc\nlonger", "$j"), "abc\nlonge|r")
+    }
+
+    func testWordMotions() {
+        XCTAssertEqual(vim("|foo.bar baz", "w"), "foo|.bar baz")
+        XCTAssertEqual(vim("|foo.bar baz", "3w"), "foo.bar |baz")
+        XCTAssertEqual(vim("|foo\n  bar", "w"), "foo\n  |bar")
+        XCTAssertEqual(vim("|foo\n\nbar", "w"), "foo\n|\nbar")
+        XCTAssertEqual(vim("foo b|ar", "w"), "foo ba|r")
+        XCTAssertEqual(vim("foo bar ba|z", "b"), "foo bar |baz")
+        XCTAssertEqual(vim("foo bar ba|z", "2b"), "foo |bar baz")
+        XCTAssertEqual(vim("foo\n|bar", "b"), "|foo\nbar")
+        XCTAssertEqual(vim("|foo bar", "e"), "fo|o bar")
+        XCTAssertEqual(vim("|foo bar", "ee"), "foo ba|r")
+        XCTAssertEqual(vim("fo|o\nbar", "e"), "foo\nba|r")
+    }
+
+    func testFileMotionsGoToFirstNonBlank() {
+        XCTAssertEqual(vim("a\n  b\nc|d", "gg"), "|a\n  b\ncd")
+        XCTAssertEqual(vim("|a\n  b\ncd", "G"), "a\n  b\n|cd")
+        XCTAssertEqual(vim("|a\n  b\ncd", "2G"), "a\n  |b\ncd")
+        XCTAssertEqual(vim("a\n  b\nc|d", "2gg"), "a\n  |b\ncd")
+    }
+
+    func testDeleteWithMotionsAndCounts() {
+        XCTAssertEqual(vim("foo |bar baz", "dw"), "foo |baz")
+        XCTAssertEqual(vim("|a b c d", "3dw"), "|d")
+        XCTAssertEqual(vim("|a b c d e f g", "2d3w"), "|g")
+        XCTAssertEqual(vim("foo |bar\nbaz", "dw"), "foo| \nbaz")
+        XCTAssertEqual(vim("foo\n|\nbar", "dw"), "foo\n|bar")
+        XCTAssertEqual(vim("|foo bar", "de"), "| bar")
+        XCTAssertEqual(vim("foo ba|r", "db"), "foo |r")
+        // An exclusive motion ending in column 0 stops at the previous line's
+        // end, and turns linewise when it starts in the indent.
+        XCTAssertEqual(vim("x foo\n|bar", "db"), "x| \nbar")
+        XCTAssertEqual(vim("  foo\n|bar", "dbp"), "bar\n  |foo")
+        XCTAssertEqual(vim("foo b|ar", "d0"), "|ar")
+        XCTAssertEqual(vim("  foo b|ar", "d^"), "  |ar")
+        XCTAssertEqual(vim("fo|o bar", "d$"), "f|o")
+        XCTAssertEqual(vim("ab|c", "dh"), "a|c")
+        XCTAssertEqual(vim("a|bc", "dl"), "a|c")
+        XCTAssertEqual(vim("|a\nb\nc", "dj"), "|c")
+        XCTAssertEqual(vim("|a\nb", "dk"), "|a\nb")
+        XCTAssertEqual(vim("a\n|b\nc", "dG"), "|a")
+        XCTAssertEqual(vim("a\n|b\nc", "dgg"), "|c")
+    }
+
+    func testDeleteLines() {
+        XCTAssertEqual(vim("a\n|b\nc", "dd"), "a\n|c")
+        XCTAssertEqual(vim("a\nb|b\n  c", "dd"), "a\n  |c")
+        XCTAssertEqual(vim("a\n  |b", "dd"), "|a")
+        XCTAssertEqual(vim("x\n  a\n|b", "dd"), "x\n  |a")
+        XCTAssertEqual(vim("a|bc", "dd"), "|")
+        XCTAssertEqual(vim("|a\nb\nc", "2dd"), "|c")
+        XCTAssertEqual(vim("a\n|b\nc", "3dd"), "|a")
+        XCTAssertEqual(vim("a\n|b", "2dd"), "a\n|b")
+    }
+
+    func testChangeWordDiffersFromChangeToEnd() {
+        var change = Harness("fo|o bar")
+        change.type("cw")
+        XCTAssertEqual(change.rendered, "fo| bar")
+        XCTAssertEqual(change.state.mode, .insert)
+        XCTAssertEqual(vim("fo|o bar", "ce"), "fo|")
+        XCTAssertEqual(vim("|foo bar", "cwX<Esc>"), "|X bar")
+        XCTAssertEqual(vim("foo|  bar", "cw"), "foo|bar")
+        XCTAssertEqual(vim("foo|  bar", "ce"), "foo|")
+        XCTAssertEqual(vim("|a b c", "2cw"), "| c")
+    }
+
+    func testChangeLinesAndToLineEnd() {
+        var lines = Harness("a\n  |b c\nd")
+        lines.type("cc")
+        XCTAssertEqual(lines.rendered, "a\n|\nd")
+        XCTAssertEqual(lines.state.mode, .insert)
+        XCTAssertEqual(vim("fo|o bar", "CX<Esc>"), "fo|X")
+        XCTAssertEqual(vim("fo|o bar\nbaz", "D"), "f|o\nbaz")
+        XCTAssertEqual(vim("a|bc\ndef\nghi", "2D"), "|a\nghi")
+    }
+
+    func testYankLeavesTextAndPutsCharwiseOrLinewise() {
+        XCTAssertEqual(vim("|ab", "xp"), "b|a")
+        XCTAssertEqual(vim("a|b", "xP"), "|ba")
+        XCTAssertEqual(vim("|a", "yl3p"), "aaa|a")
+        XCTAssertEqual(vim("foo |bar", "yb"), "|foo bar")
+        XCTAssertEqual(vim("foo |bar", "ywP"), "foo ba|rbar")
+        XCTAssertEqual(vim("|a\nb", "yyp"), "a\n|a\nb")
+        XCTAssertEqual(vim("a\n|b", "yyP"), "a\n|b\nb")
+        XCTAssertEqual(vim("a\n|b", "yyp"), "a\nb\n|b")
+        XCTAssertEqual(vim("  |a\nb", "yyjp"), "  a\nb\n  |a")
+        XCTAssertEqual(vim("|a\nb", "yj2P"), "|a\nb\na\nb\na\nb")
+        XCTAssertEqual(vim("a\n|b\nc", "ddp"), "a\nc\n|b")
+        XCTAssertEqual(vim("|ab", "p"), "|ab")
+    }
+
+    func testDeleteCharacters() {
+        XCTAssertEqual(vim("a|bc", "x"), "a|c")
+        XCTAssertEqual(vim("ab|c", "x"), "a|b")
+        XCTAssertEqual(vim("|abcd", "3x"), "|d")
+        XCTAssertEqual(vim("ab|cd\ne", "5x"), "a|b\ne")
+        XCTAssertEqual(vim("a\n|\nb", "x"), "a\n|\nb")
+    }
+
+    func testJoinLines() {
+        XCTAssertEqual(vim("f|oo\n  bar", "J"), "foo| bar")
+        XCTAssertEqual(vim("|a\nb\nc", "3J"), "a b| c")
+        XCTAssertEqual(vim("|f(\n)", "J"), "f(|)")
+        XCTAssertEqual(vim("|foo \nbar", "J"), "foo |bar")
+        XCTAssertEqual(vim("|foo\n\nbar", "J"), "fo|o\nbar")
+        XCTAssertEqual(vim("a\n|b", "J"), "a\n|b")
+        XCTAssertEqual(vim("|a\nb", "5J"), "a| b")
+    }
+
+    func testReplaceCharacters() {
+        XCTAssertEqual(vim("|abc", "rx"), "|xbc")
+        XCTAssertEqual(vim("|abc", "3rx"), "xx|x")
+        XCTAssertEqual(vim("|abc", "4rx"), "|abc")
+        XCTAssertEqual(vim("|abc", "r<Esc>"), "|abc")
+    }
+
+    func testInsertCommands() {
+        XCTAssertEqual(vim("a|b", "iX<Esc>"), "a|Xb")
+        XCTAssertEqual(vim("a|b", "aX<Esc>"), "ab|X")
+        XCTAssertEqual(vim("|", "aX<Esc>"), "|X")
+        XCTAssertEqual(vim("  fo|o", "IX<Esc>"), "  |Xfoo")
+        XCTAssertEqual(vim("f|oo\nb", "AX<Esc>"), "foo|X\nb")
+        XCTAssertEqual(vim("  fo|o\nbar", "oX<Esc>"), "  foo\n  |X\nbar")
+        XCTAssertEqual(vim("  fo|o", "OX<Esc>"), "  |X\n  foo")
+        XCTAssertEqual(vim("|ab", "i<Esc>"), "|ab")
+    }
+
+    func testInsertModePassesKeysThroughUntilEscape() {
+        var harness = Harness("|ab")
+        harness.type("i")
+        XCTAssertEqual(harness.state.mode, .insert)
+        for key: VimKey in [.character("d"), .enter, .backspace, .other, .redo] {
+            XCTAssertTrue(harness.state.handle(key, text: harness.text as NSString, selection: harness.selection).passThrough)
+        }
+        harness.press(.escape)
+        XCTAssertEqual(harness.state.mode, .normal)
+    }
+
+    func testNormalModeNeverInsertsTypedText() {
+        for keys in ["z", "Q", "<CR>", "<BS>", "<Tab>", "!", "가"] {
+            var harness = Harness("a|bc")
+            harness.type(keys)
+            XCTAssertEqual(harness.text, "abc", keys)
+            XCTAssertEqual(harness.state.mode, .normal, keys)
+        }
+    }
+
+    func testVisualCharacterwise() {
+        var select = Harness("|abcd")
+        select.type("vl")
+        XCTAssertEqual(select.rendered, "[ab]cd")
+        XCTAssertEqual(select.state.status, "VISUAL")
+        XCTAssertEqual(vim("|abcd", "vlld"), "|d")
+        XCTAssertEqual(vim("a|bc\ndef", "vjd"), "a|f")
+        XCTAssertEqual(vim("|abc def", "veyP"), "ab|cabc def")
+        XCTAssertEqual(vim("a|bcd", "vlcX<Esc>"), "a|Xd")
+        XCTAssertEqual(vim("a\n|\nb", "vd"), "a\n|b")
+        XCTAssertEqual(vim("a|bcd", "vl<Esc>"), "ab|cd")
+        XCTAssertEqual(vim("a|bcd", "vlv"), "ab|cd")
+        XCTAssertEqual(vim("ab|cd", "vhx"), "a|d")
+    }
+
+    func testVisualLinewise() {
+        var select = Harness("a\n|b\nc")
+        select.type("V")
+        XCTAssertEqual(select.rendered, "a\n[b\n]c")
+        XCTAssertEqual(select.state.status, "VISUAL LINE")
+        XCTAssertEqual(vim("a\n|b\nc", "Vd"), "a\n|c")
+        XCTAssertEqual(vim("|a\nb\nc", "Vjd"), "|c")
+        XCTAssertEqual(vim("|a\nb", "VyP"), "|a\na\nb")
+        XCTAssertEqual(vim("a|b\nc", "vVd"), "|c")
+        XCTAssertEqual(vim("a|bc\nd", "Vvd"), "a|c\nd")
+        XCTAssertEqual(vim("|a\nb\nc", "VjJ"), "a| b\nc")
+    }
+
+    func testMouseSelectionInNormalModeActsLikeVisual() {
+        var harness = Harness("a[bc]d")
+        harness.type("d")
+        XCTAssertEqual(harness.rendered, "a|d")
+    }
+
+    func testUndoAndRedoCommandsCarryTheirCount() {
+        var harness = Harness("|ab")
+        harness.type("u3u<C-r>")
+        XCTAssertEqual(harness.commands, [.undo(1), .undo(3), .redo(1)])
+    }
+
+    func testExCommands() {
+        var save = Harness("|a")
+        save.type(":w<CR>:q<CR>:wq<CR>:x<CR>:q!<CR>")
+        XCTAssertEqual(save.commands, [.save, .close, .saveAndClose, .saveAndClose, .close])
+
+        let twenty = (1...20).map { "  line \($0)" }.joined(separator: "\n")
+        var jump = Harness("|" + twenty)
+        jump.type(":12<CR>")
+        let lineStart = (twenty as NSString).range(of: "  line 12").location
+        XCTAssertEqual(jump.selection, NSRange(location: lineStart + 2, length: 0))
+        jump.type(":99<CR>")
+        XCTAssertEqual(jump.selection.location, (twenty as NSString).range(of: "  line 20").location + 2)
+
+        var typing = Harness("|a")
+        typing.type(":wq")
+        XCTAssertEqual(typing.state.status, ":wq")
+        typing.type("<BS><BS><BS><BS>")
+        XCTAssertEqual(typing.state.status, "NORMAL")
+        typing.type(":zz<CR>:w<Esc>")
+        XCTAssertEqual(typing.commands, [])
+        XCTAssertEqual(typing.text, "a")
+    }
+
+    func testStatusShowsModeAndPendingKeys() {
+        var harness = Harness("|a b c")
+        XCTAssertEqual(harness.state.status, "NORMAL")
+        harness.type("2d")
+        XCTAssertEqual(harness.state.status, "NORMAL  2d")
+        harness.type("w")
+        XCTAssertEqual(harness.state.status, "NORMAL")
+        harness.type("i")
+        XCTAssertEqual(harness.state.status, "INSERT")
+    }
+
+    func testKoreanAndSurrogatePairsMoveByCharacter() {
+        XCTAssertEqual(vim("|안녕 세상", "w"), "안녕 |세상")
+        XCTAssertEqual(vim("|안녕 세상", "e"), "안|녕 세상")
+        XCTAssertEqual(vim("|안녕 세상", "dw"), "|세상")
+        XCTAssertEqual(vim("|안녕 세상", "x"), "|녕 세상")
+        XCTAssertEqual(vim("|가나", "r다"), "|다나")
+        XCTAssertEqual(vim("|😀a", "l"), "😀|a")
+        XCTAssertEqual(vim("|😀a", "x"), "|a")
+        XCTAssertEqual(vim("a|😀", "aX<Esc>"), "a😀|X")
+    }
+}

@@ -501,6 +501,8 @@
 "settings.editor.confirm_overwrite" = "Confirmar antes de sobrescribir cambios externos";
 "settings.editor.autocomplete" = "Autocompletado";
 "settings.editor.folding" = "Plegado de código";
+"settings.editor.vim_mode" = "Modo Vim";
+"settings.editor.vim_mode_d" = "Edición modal Normal, Insertar y Visual en el editor";
 "settings.editor.spellcheck" = "Revisar ortografía";
 "settings.editor.spellcheck_language" = "Idioma de ortografía";
 "settings.editor.spellcheck_automatic" = "Automático";

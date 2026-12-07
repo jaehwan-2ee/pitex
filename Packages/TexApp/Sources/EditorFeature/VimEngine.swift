@@ -1,0 +1,688 @@
+import Foundation
+
+// The Mac editor's Vim mode: a pure key → edit state machine. Positions are
+// UTF-16 offsets; lines end at "\n". Word, line and operator rules follow
+// Vim's own (fwd_word, bck_word, end_word, the exclusive-motion exceptions).
+
+public enum VimMode: Sendable, Equatable {
+    case normal, insert, visual, visualLine
+
+    public var label: String {
+        switch self {
+        case .normal: "NORMAL"
+        case .insert: "INSERT"
+        case .visual: "VISUAL"
+        case .visualLine: "VISUAL LINE"
+        }
+    }
+}
+
+public enum VimKey: Sendable, Equatable {
+    case character(Character)
+    /// Esc or Ctrl+[.
+    case escape
+    case enter
+    case backspace
+    /// Ctrl+R.
+    case redo
+    /// Any other key (Tab, forward delete, other control keys): ignored outside insert mode.
+    case other
+}
+
+public enum VimCommand: Sendable, Equatable {
+    case save, close, saveAndClose
+    case undo(Int), redo(Int)
+}
+
+public struct VimEdit: Sendable, Equatable {
+    public var range: NSRange
+    public var replacement: String
+}
+
+public struct VimOutcome: Sendable, Equatable {
+    public var edit: VimEdit?
+    /// Selection after the edit; a caret (length 0) outside visual mode.
+    public var selection: NSRange
+    public var command: VimCommand?
+    /// Insert mode: hand the key to the text view unchanged.
+    public var passThrough = false
+}
+
+public struct VimState: Sendable, Equatable {
+    public private(set) var mode: VimMode = .normal
+    /// The ex command typed after `:`; nil while the command line is closed.
+    public private(set) var commandLine: String?
+    /// Keys of an unfinished command, such as `2d`.
+    public private(set) var pendingKeys = ""
+    /// The unnamed register; linewise text ends with "\n".
+    public var register = ""
+    public var registerIsLinewise = false
+    private var count: Int?
+    private var operatorCount: Int?
+    private var pendingOperator: Character?
+    private var pendingPrefix: Character?
+    private var anchor = 0
+    private var head = 0
+    private var lastSelection: NSRange?
+    private var preferredColumn: Int?
+
+    public init() {}
+
+    public var status: String {
+        if let commandLine { return ":" + commandLine }
+        return pendingKeys.isEmpty ? mode.label : mode.label + "  " + pendingKeys
+    }
+
+    /// Where a normal-mode caret may sit: on a character, not past a non-empty line's end.
+    public static func normalCaret(in text: NSString, at offset: Int) -> Int {
+        VimText(text).normal(offset)
+    }
+
+    public mutating func handle(_ key: VimKey, text: NSString, selection: NSRange) -> VimOutcome {
+        let t = VimText(text)
+        let caret = min(max(selection.location, 0), t.length)
+        if mode == .insert {
+            guard key == .escape else { return VimOutcome(selection: selection, passThrough: true) }
+            mode = .normal
+            return finish(t, caret: caret > t.lineStart(caret) ? t.prev(caret) : caret)
+        }
+        if let line = commandLine {
+            switch key {
+            case .escape: commandLine = nil
+            case .enter: commandLine = nil; return execute(line, t: t, caret: caret)
+            case .backspace: commandLine = line.isEmpty ? nil : String(line.dropLast())
+            case .character(let c): commandLine = line + String(c)
+            case .redo, .other: break
+            }
+            return VimOutcome(selection: selection)
+        }
+        if mode == .normal, selection.length > 0 {
+            mode = .visual
+        }
+        if mode != .normal, lastSelection != selection {
+            anchor = caret
+            head = selection.length > 0 ? t.prev(NSMaxRange(selection)) : caret
+        }
+        let cursor = mode == .normal ? t.normal(caret) : head
+
+        switch key {
+        case .escape:
+            let target = mode == .normal ? cursor : t.normal(head)
+            mode = .normal
+            return finish(t, caret: target)
+        case .redo:
+            guard mode == .normal else { return finish(t, caret: cursor) }
+            return finish(t, caret: cursor, command: .redo(totalCount))
+        case .enter, .backspace, .other:
+            return finish(t, caret: cursor)
+        case .character(let c):
+            return dispatch(c, t: t, cursor: cursor)
+        }
+    }
+
+    // MARK: - Dispatch
+
+    private var totalCount: Int { (operatorCount ?? 1) * (count ?? 1) }
+    private var hasCount: Bool { count != nil || operatorCount != nil }
+
+    private mutating func dispatch(_ c: Character, t: VimText, cursor: Int) -> VimOutcome {
+        if pendingPrefix == "r" {
+            pendingPrefix = nil
+            return replace(with: c, t: t, cursor: cursor)
+        }
+        if pendingPrefix == "g" {
+            pendingPrefix = nil
+            guard c == "g" else { return finish(t, caret: cursor) }
+            return motionCommand("G", firstLine: true, t: t, cursor: cursor)
+        }
+        if let digit = c.wholeNumberValue, c.isASCII, digit > 0 || count != nil {
+            count = min((count ?? 0) * 10 + digit, 99_999)
+            pendingKeys.append(c)
+            return VimOutcome(selection: currentSelection(t: t, cursor: cursor))
+        }
+        if c == "g" {
+            pendingPrefix = c
+            pendingKeys.append(c)
+            return VimOutcome(selection: currentSelection(t: t, cursor: cursor))
+        }
+        if mode != .normal { return visualCommand(c, t: t) }
+        if let op = pendingOperator {
+            if c == op { return lineOperator(op, t: t, cursor: cursor) }
+            return motionCommand(c, firstLine: false, t: t, cursor: cursor)
+        }
+        let n = totalCount
+        switch c {
+        case "d", "c", "y":
+            pendingOperator = c
+            operatorCount = count
+            count = nil
+            pendingKeys.append(c)
+            return VimOutcome(selection: NSRange(location: cursor, length: 0))
+        case "r":
+            pendingPrefix = c
+            pendingKeys.append(c)
+            return VimOutcome(selection: NSRange(location: cursor, length: 0))
+        case "x":
+            return applyCharwise("d", from: cursor, to: t.forward(cursor, n, limit: t.lineEnd(cursor)), t: t)
+        case "D", "C":
+            guard let lineStart = t.lineDown(from: cursor, n - 1) else { return finish(t, caret: cursor) }
+            return applyCharwise(c == "D" ? "d" : "c", from: cursor, to: t.lineEnd(lineStart), t: t)
+        case "p", "P":
+            return put(after: c == "p", count: n, t: t, cursor: cursor)
+        case "J":
+            return join(lines: max(n, 2), t: t, cursor: cursor)
+        case "i": return enterInsert(t, at: cursor)
+        case "a": return enterInsert(t, at: t.atLineEnd(cursor) ? cursor : t.next(cursor))
+        case "I": return enterInsert(t, at: t.firstNonBlank(cursor))
+        case "A": return enterInsert(t, at: t.lineEnd(cursor))
+        case "o", "O":
+            let indent = t.string(t.lineStart(cursor), t.firstNonBlank(cursor))
+            if c == "o" {
+                let at = t.lineEnd(cursor)
+                return enterInsert(t, at: at + 1 + indent.utf16.count, edit: VimEdit(range: NSRange(location: at, length: 0), replacement: "\n" + indent))
+            }
+            let at = t.lineStart(cursor)
+            return enterInsert(t, at: at + indent.utf16.count, edit: VimEdit(range: NSRange(location: at, length: 0), replacement: indent + "\n"))
+        case "v", "V":
+            mode = c == "v" ? .visual : .visualLine
+            anchor = cursor
+            head = cursor
+            return finish(t, caret: cursor)
+        case "u":
+            return finish(t, caret: cursor, command: .undo(n))
+        case ":":
+            resetPending()
+            commandLine = ""
+            return VimOutcome(selection: NSRange(location: cursor, length: 0))
+        default:
+            return motionCommand(c, firstLine: false, t: t, cursor: cursor)
+        }
+    }
+
+    private mutating func visualCommand(_ c: Character, t: VimText) -> VimOutcome {
+        let low = min(anchor, head), high = max(anchor, head)
+        switch c {
+        case "v", "V":
+            let target: VimMode = c == "v" ? .visual : .visualLine
+            if mode == target {
+                mode = .normal
+                return finish(t, caret: t.normal(head))
+            }
+            mode = target
+            return finish(t, caret: head)
+        case "d", "x", "c", "y":
+            let op: Character = c == "x" ? "d" : c
+            let wasLinewise = mode == .visualLine
+            mode = .normal
+            if wasLinewise { return applyLinewise(op, low: low, high: high, caret: low, t: t) }
+            return applyCharwise(op, from: low, to: min(t.next(high), t.length), t: t)
+        case "J":
+            mode = .normal
+            return join(lines: max(t.newlines(t.lineStart(low), high) + 1, 2), t: t, cursor: low)
+        default:
+            return motionCommand(c, firstLine: false, t: t, cursor: head)
+        }
+    }
+
+    // MARK: - Motions
+
+    private struct Motion {
+        var target: Int
+        var linewise = false
+        var inclusive = false
+    }
+
+    /// `firstLine`: the `gg` form of `G`.
+    private mutating func motionCommand(_ c: Character, firstLine: Bool, t: VimText, cursor: Int) -> VimOutcome {
+        guard let motion = motion(c, firstLine: firstLine, t: t, from: cursor) else {
+            return finish(t, caret: mode == .normal ? cursor : head, keepColumn: c == "j" || c == "k")
+        }
+        let keepColumn = pendingOperator == nil && (c == "j" || c == "k" || c == "$")
+        if mode != .normal {
+            head = motion.target
+            return finish(t, caret: head, keepColumn: keepColumn)
+        }
+        guard let op = pendingOperator else {
+            return finish(t, caret: t.normal(motion.target), keepColumn: keepColumn)
+        }
+        if motion.linewise {
+            return applyLinewise(op, low: min(cursor, motion.target), high: max(cursor, motion.target),
+                                 caret: op == "y" ? min(cursor, motion.target) : cursor, t: t)
+        }
+        var low = min(cursor, motion.target)
+        var high = max(cursor, motion.target)
+        if motion.inclusive {
+            high = min(t.next(high), t.length)
+        } else if high == t.lineStart(high), t.lineStart(low) != high {
+            // Vim's exclusive-motion rule: an end in column 0 moves to the
+            // previous line's end, and the motion turns linewise when it
+            // starts at or before the first non-blank.
+            if low <= t.firstNonBlank(low) {
+                return applyLinewise(op, low: low, high: high - 1, caret: low, t: t)
+            }
+            high -= 1
+        }
+        low = min(low, high)
+        return applyCharwise(op, from: low, to: high, t: t)
+    }
+
+    private mutating func motion(_ c: Character, firstLine: Bool, t: VimText, from p: Int) -> Motion? {
+        let n = totalCount
+        let operating = pendingOperator != nil
+        switch c {
+        case "h":
+            let start = t.lineStart(p)
+            guard p > start else { return nil }
+            var q = p
+            for _ in 0..<n where q > start { q = t.prev(q) }
+            return Motion(target: q)
+        case "l":
+            guard !t.atLineEnd(p) else { return nil }
+            let end = t.lineEnd(p)
+            let limit = operating || mode != .normal ? end : t.prev(end)
+            return Motion(target: t.forward(p, n, limit: limit))
+        case "j", "k":
+            guard let start = c == "j" ? t.lineDown(from: p, n) : t.lineUp(from: p, n) else { return nil }
+            let column = preferredColumn ?? (p - t.lineStart(p))
+            preferredColumn = column
+            let end = t.lineEnd(start)
+            let wanted = column == .max ? end : min(start + column, end)
+            let landing = wanted < end ? t.s.rangeOfComposedCharacterSequence(at: wanted).location : wanted
+            return Motion(target: mode == .normal || column != .max ? t.normal(landing) : landing, linewise: true)
+        case "w", "e":
+            var target: Int
+            var inclusive = c == "e"
+            if c == "w", pendingOperator == "c", t.cls(p) != 0 {
+                target = t.endWord(from: p, count: n, stop: true)
+                inclusive = true
+            } else if c == "w" {
+                target = t.forwardWord(from: p, count: n, stopAtLineEnd: operating)
+            } else {
+                target = t.endWord(from: p, count: n, stop: false)
+            }
+            if target > p, t.atLineEnd(target), target > t.lineStart(target) {
+                target = t.prev(target)
+                inclusive = true
+            }
+            return Motion(target: target, inclusive: inclusive)
+        case "b":
+            return Motion(target: t.backwardWord(from: p, count: n))
+        case "0":
+            return Motion(target: t.lineStart(p))
+        case "^":
+            return Motion(target: t.firstNonBlank(p))
+        case "$":
+            guard let start = t.lineDown(from: p, n - 1) else { return nil }
+            preferredColumn = .max
+            let end = t.lineEnd(start)
+            if mode != .normal { return Motion(target: end) }
+            if end == start { return Motion(target: end) }
+            return Motion(target: t.prev(end), inclusive: true)
+        case "G":
+            let line = hasCount ? n - 1 : (firstLine ? 0 : .max)
+            return Motion(target: t.firstNonBlank(t.lineStart(ofLine: line)), linewise: true)
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Operators
+
+    private mutating func lineOperator(_ op: Character, t: VimText, cursor: Int) -> VimOutcome {
+        guard let last = t.lineDown(from: cursor, totalCount - 1) else { return finish(t, caret: cursor) }
+        return applyLinewise(op, low: cursor, high: last, caret: cursor, t: t)
+    }
+
+    private mutating func applyLinewise(_ op: Character, low: Int, high: Int, caret: Int, t: VimText) -> VimOutcome {
+        let first = t.lineStart(low)
+        let lastEnd = t.lineEnd(high)
+        register = t.string(first, lastEnd) + "\n"
+        registerIsLinewise = true
+        switch op {
+        case "y":
+            return finish(t, caret: t.normal(caret))
+        case "c":
+            return enterInsert(t, at: first, edit: VimEdit(range: NSRange(location: first, length: lastEnd - first), replacement: ""))
+        default:
+            let range: NSRange
+            let landing: Int
+            if lastEnd < t.length {
+                range = NSRange(location: first, length: lastEnd + 1 - first)
+                landing = first
+            } else if first > 0 {
+                range = NSRange(location: first - 1, length: t.length - first + 1)
+                landing = t.lineStart(first - 1)
+            } else {
+                range = NSRange(location: 0, length: t.length)
+                landing = 0
+            }
+            let edit = VimEdit(range: range, replacement: "")
+            return finish(t, caret: t.applying(edit).firstNonBlank(landing), edit: edit)
+        }
+    }
+
+    private mutating func applyCharwise(_ op: Character, from low: Int, to high: Int, t: VimText) -> VimOutcome {
+        let range = NSRange(location: low, length: max(high - low, 0))
+        if range.length > 0 {
+            register = t.s.substring(with: range)
+            registerIsLinewise = false
+        }
+        switch op {
+        case "y":
+            return finish(t, caret: t.normal(low))
+        case "c":
+            return enterInsert(t, at: low, edit: range.length > 0 ? VimEdit(range: range, replacement: "") : nil)
+        default:
+            guard range.length > 0 else { return finish(t, caret: t.normal(low)) }
+            let edit = VimEdit(range: range, replacement: "")
+            return finish(t, caret: t.applying(edit).normal(low), edit: edit)
+        }
+    }
+
+    private mutating func put(after: Bool, count: Int, t: VimText, cursor: Int) -> VimOutcome {
+        guard !register.isEmpty else { return finish(t, caret: cursor) }
+        let text = String(repeating: register, count: count)
+        if registerIsLinewise {
+            let end = t.lineEnd(cursor)
+            let edit: VimEdit
+            let landing: Int
+            if !after {
+                landing = t.lineStart(cursor)
+                edit = VimEdit(range: NSRange(location: landing, length: 0), replacement: text)
+            } else if end < t.length {
+                landing = end + 1
+                edit = VimEdit(range: NSRange(location: landing, length: 0), replacement: text)
+            } else {
+                landing = end + 1
+                edit = VimEdit(range: NSRange(location: end, length: 0), replacement: "\n" + (text as NSString).substring(to: (text as NSString).length - 1))
+            }
+            return finish(t, caret: t.applying(edit).firstNonBlank(landing), edit: edit)
+        }
+        let at = after && !t.atLineEnd(cursor) ? t.next(cursor) : cursor
+        let edit = VimEdit(range: NSRange(location: at, length: 0), replacement: text)
+        let applied = t.applying(edit)
+        let caret = text.contains("\n") ? at : applied.prev(at + text.utf16.count)
+        return finish(t, caret: applied.normal(caret), edit: edit)
+    }
+
+    private mutating func join(lines: Int, t: VimText, cursor: Int) -> VimOutcome {
+        let first = t.lineStart(cursor)
+        guard let last = t.lineDown(from: first, lines - 1) else { return finish(t, caret: cursor) }
+        var result = t.string(first, t.lineEnd(first))
+        var joinPoint = 0
+        var start = t.lineEnd(first) + 1
+        while start <= last {
+            let part = t.string(t.firstNonBlank(start), t.lineEnd(start))
+            joinPoint = result.utf16.count
+            let previous = result.unicodeScalars.last
+            if !part.isEmpty, !part.hasPrefix(")"), !result.isEmpty, previous != " ", previous != "\t" {
+                result += " "
+            }
+            result += part
+            start = t.lineEnd(start) + 1
+        }
+        let edit = VimEdit(range: NSRange(location: first, length: t.lineEnd(last) - first), replacement: result)
+        return finish(t, caret: t.applying(edit).normal(first + joinPoint), edit: edit)
+    }
+
+    private mutating func replace(with c: Character, t: VimText, cursor: Int) -> VimOutcome {
+        let n = totalCount
+        var end = cursor
+        for _ in 0..<n {
+            guard !t.atLineEnd(end) else { return finish(t, caret: cursor) }
+            end = t.next(end)
+        }
+        let edit = VimEdit(range: NSRange(location: cursor, length: end - cursor),
+                           replacement: String(repeating: String(c), count: n))
+        return finish(t, caret: cursor + (n - 1) * String(c).utf16.count, edit: edit)
+    }
+
+    private mutating func execute(_ line: String, t: VimText, caret: Int) -> VimOutcome {
+        let command = line.trimmingCharacters(in: .whitespaces)
+        let here = NSRange(location: caret, length: 0)
+        switch command {
+        case "w": return VimOutcome(selection: here, command: .save)
+        case "q", "q!": return VimOutcome(selection: here, command: .close)
+        case "wq", "x": return VimOutcome(selection: here, command: .saveAndClose)
+        default:
+            guard let number = Int(command), number >= 0 else { return VimOutcome(selection: here) }
+            return finish(t, caret: t.firstNonBlank(t.lineStart(ofLine: max(number - 1, 0))))
+        }
+    }
+
+    // MARK: - State
+
+    private mutating func enterInsert(_ t: VimText, at offset: Int, edit: VimEdit? = nil) -> VimOutcome {
+        mode = .insert
+        return finish(t, caret: offset, edit: edit)
+    }
+
+    private mutating func resetPending() {
+        count = nil
+        operatorCount = nil
+        pendingOperator = nil
+        pendingPrefix = nil
+        pendingKeys = ""
+    }
+
+    private func currentSelection(t: VimText, cursor: Int) -> NSRange {
+        switch mode {
+        case .visual:
+            let low = min(anchor, head), high = max(anchor, head)
+            return NSRange(location: low, length: min(t.next(high), t.length) - low)
+        case .visualLine:
+            let first = t.lineStart(min(anchor, head))
+            let end = t.lineEnd(max(anchor, head))
+            return NSRange(location: first, length: min(end + 1, t.length) - first)
+        default:
+            return NSRange(location: cursor, length: 0)
+        }
+    }
+
+    private mutating func finish(_ t: VimText, caret: Int, edit: VimEdit? = nil, command: VimCommand? = nil,
+                                 keepColumn: Bool = false) -> VimOutcome {
+        resetPending()
+        if !keepColumn { preferredColumn = nil }
+        if mode == .visual || mode == .visualLine { head = caret }
+        let selection = currentSelection(t: t, cursor: caret)
+        lastSelection = selection
+        return VimOutcome(edit: edit, selection: selection, command: command)
+    }
+}
+
+// MARK: - Text model
+
+struct VimText {
+    let s: NSString
+    let length: Int
+
+    init(_ s: NSString) {
+        self.s = s
+        length = s.length
+    }
+
+    func applying(_ edit: VimEdit) -> VimText {
+        VimText(s.replacingCharacters(in: edit.range, with: edit.replacement) as NSString)
+    }
+
+    func string(_ from: Int, _ to: Int) -> String {
+        s.substring(with: NSRange(location: from, length: max(to - from, 0)))
+    }
+
+    /// The line terminator or the end of text: Vim's NUL position.
+    func atLineEnd(_ i: Int) -> Bool { i >= length || s.character(at: i) == 0x0A }
+
+    func lineStart(_ i: Int) -> Int {
+        var j = min(max(i, 0), length)
+        while j > 0, s.character(at: j - 1) != 0x0A { j -= 1 }
+        return j
+    }
+
+    func lineEnd(_ i: Int) -> Int {
+        var j = min(max(i, 0), length)
+        while j < length, s.character(at: j) != 0x0A { j += 1 }
+        return j
+    }
+
+    func next(_ i: Int) -> Int { i >= length ? length : NSMaxRange(s.rangeOfComposedCharacterSequence(at: i)) }
+    func prev(_ i: Int) -> Int { i <= 0 ? 0 : s.rangeOfComposedCharacterSequence(at: min(i, length) - 1).location }
+
+    func forward(_ i: Int, _ n: Int, limit: Int) -> Int {
+        var j = i
+        for _ in 0..<n where j < limit { j = next(j) }
+        return min(j, max(limit, i))
+    }
+
+    func firstNonBlank(_ i: Int) -> Int {
+        var j = lineStart(i)
+        while j < length, s.character(at: j) == 0x20 || s.character(at: j) == 0x09 { j += 1 }
+        return j
+    }
+
+    func normal(_ i: Int) -> Int {
+        let j = min(max(i, 0), length)
+        return atLineEnd(j) && j > lineStart(j) ? prev(j) : j
+    }
+
+    func lineEmpty(_ i: Int) -> Bool { atLineEnd(i) && (i == 0 || s.character(at: i - 1) == 0x0A) }
+
+    func newlines(_ from: Int, _ to: Int) -> Int {
+        var count = 0
+        for j in from..<max(from, min(to, length)) where s.character(at: j) == 0x0A { count += 1 }
+        return count
+    }
+
+    /// Start of 0-based `line`, clamped to the last line.
+    func lineStart(ofLine line: Int) -> Int {
+        var start = 0, current = 0
+        while current < line {
+            let end = lineEnd(start)
+            guard end < length else { break }
+            start = end + 1
+            current += 1
+        }
+        return start
+    }
+
+    /// Vim's cursor_down: nil on the last line (for n > 0), else at most `n` lines down.
+    func lineDown(from i: Int, _ n: Int) -> Int? {
+        var start = lineStart(i)
+        if n > 0, lineEnd(start) >= length { return nil }
+        for _ in 0..<max(n, 0) {
+            let end = lineEnd(start)
+            guard end < length else { break }
+            start = end + 1
+        }
+        return start
+    }
+
+    func lineUp(from i: Int, _ n: Int) -> Int? {
+        var start = lineStart(i)
+        if n > 0, start == 0 { return nil }
+        for _ in 0..<max(n, 0) where start > 0 { start = lineStart(start - 1) }
+        return start
+    }
+
+    /// Vim's cls(): 0 blank or line end, 1 punctuation, 2 word character.
+    func cls(_ i: Int) -> Int {
+        guard i < length else { return 0 }
+        let c = s.character(at: i)
+        if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D { return 0 }
+        if c < 0x80 {
+            let isWord = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F
+            return isWord ? 2 : 1
+        }
+        if UTF16.isLeadSurrogate(c) || UTF16.isTrailSurrogate(c) { return 2 }
+        guard let scalar = Unicode.Scalar(c) else { return 1 }
+        if scalar.properties.isWhitespace { return 0 }
+        return scalar.properties.isAlphabetic || scalar.properties.numericType != nil ? 2 : 1
+    }
+
+    /// Vim's inc(): -1 at the end of text, 1 onto the next line, 2 onto a line end, else 0.
+    func inc(_ p: inout Int) -> Int {
+        if p < length, s.character(at: p) != 0x0A {
+            p = next(p)
+            return atLineEnd(p) ? 2 : 0
+        }
+        guard p < length else { return -1 }
+        p += 1
+        return 1
+    }
+
+    /// Vim's dec(): -1 at the start, 1 onto the previous line's end, else 0.
+    func dec(_ p: inout Int) -> Int {
+        if p > 0, s.character(at: p - 1) != 0x0A {
+            p = prev(p)
+            return 0
+        }
+        guard p > 0 else { return -1 }
+        p -= 1
+        return 1
+    }
+
+    func forwardWord(from start: Int, count: Int, stopAtLineEnd eol: Bool) -> Int {
+        var p = start
+        for remaining in stride(from: count - 1, through: 0, by: -1) {
+            let startClass = cls(p)
+            let lastLine = lineEnd(p) >= length
+            var step = inc(&p)
+            if step == -1 || (step >= 1 && lastLine) { return p }
+            if step >= 1 && eol && remaining == 0 { return p }
+            if startClass != 0 {
+                while cls(p) == startClass {
+                    step = inc(&p)
+                    if step == -1 || (step >= 1 && eol && remaining == 0) { return p }
+                }
+            }
+            while cls(p) == 0 {
+                if lineEmpty(p) { break }
+                step = inc(&p)
+                if step == -1 || (step >= 1 && eol && remaining == 0) { return p }
+            }
+        }
+        return p
+    }
+
+    func backwardWord(from start: Int, count: Int) -> Int {
+        var p = start
+        words: for _ in 0..<count {
+            if dec(&p) == -1 { return p }
+            while cls(p) == 0 {
+                if lineEmpty(p) { continue words }
+                if dec(&p) == -1 { return p }
+            }
+            let wordClass = cls(p)
+            while cls(p) == wordClass {
+                if dec(&p) == -1 { return p }
+            }
+            _ = inc(&p)
+        }
+        return p
+    }
+
+    /// `stop`: an `e` that starts on a word's last character stays there (the `cw` rule).
+    func endWord(from start: Int, count: Int, stop: Bool) -> Int {
+        var p = start
+        var stop = stop
+        for _ in 0..<count {
+            let startClass = cls(p)
+            if inc(&p) == -1 { return p }
+            if cls(p) == startClass && startClass != 0 {
+                while cls(p) == startClass {
+                    if inc(&p) == -1 { return p }
+                }
+            } else if !stop || startClass == 0 {
+                while cls(p) == 0 {
+                    if inc(&p) == -1 { return p }
+                }
+                let wordClass = cls(p)
+                while cls(p) == wordClass {
+                    if inc(&p) == -1 { return p }
+                }
+            }
+            _ = dec(&p)
+            stop = false
+        }
+        return p
+    }
+}

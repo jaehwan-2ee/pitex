@@ -490,6 +490,12 @@ impl SettingsStore {
     pub fn set_code_folding(&mut self, v: bool) {
         self.prefs.set("pitex.pref.editor.codeFolding", v);
     }
+    pub fn vim_mode(&self) -> bool {
+        self.prefs.bool("pitex.pref.editor.vimMode").unwrap_or(false)
+    }
+    pub fn set_vim_mode(&mut self, v: bool) {
+        self.prefs.set("pitex.pref.editor.vimMode", v);
+    }
     /// `pitex.pref.editor.spellCheck` — underline misspelled prose, default on.
     pub fn spell_check(&self) -> bool {
         self.prefs.bool("pitex.pref.editor.spellCheck").unwrap_or(true)

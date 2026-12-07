@@ -59,6 +59,12 @@ struct EditorContainerView: NSViewRepresentable {
     var onFileDrop: (@MainActor (_ urls: [URL], _ optionPressed: Bool) -> String?)?
     /// Saves a pasted clipboard image into the project and inserts its reference.
     var onImagePaste: (@MainActor (_ png: Data, _ selection: NSRange) -> Bool)?
+    /// Modal Vim keybindings (`EditorFeature.VimState`), off by default.
+    var vimMode: Bool = false
+    var onVimStatusChange: (@MainActor (String?) -> Void)?
+    var onVimSave: (@MainActor () -> Void)?
+    var onVimClose: (@MainActor () -> Void)?
+    var onVimSaveAndClose: (@MainActor () -> Void)?
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = adapter.textView
@@ -219,6 +225,23 @@ struct EditorContainerView: NSViewRepresentable {
                 }
             },
         ]
+        context.coordinator.vimEnabled = vimMode
+        context.coordinator.onVimStatusChange = onVimStatusChange
+        context.coordinator.onVimSave = onVimSave
+        context.coordinator.onVimClose = onVimClose
+        context.coordinator.onVimSaveAndClose = onVimSaveAndClose
+        context.coordinator.vimMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: .keyDown
+        ) { [weak coordinator = context.coordinator] event in
+            let consumed = MainActor.assumeIsolated {
+                coordinator?.handleVimKey(event) ?? false
+            }
+            return consumed ? nil : event
+        }
+        if vimMode {
+            let status = context.coordinator.vimState.status
+            DispatchQueue.main.async { onVimStatusChange?(status) }
+        }
 
         // Editor→preview scroll sync rides the same bounds notification the
         // gutter and minimap already observe — no second scroll hook.
@@ -266,6 +289,11 @@ struct EditorContainerView: NSViewRepresentable {
         }
         coordinator.multiCursorCommandObservers = []
         coordinator.multiCursor?.detach()
+        if let monitor = coordinator.vimMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+        let clearStatus = coordinator.onVimStatusChange
+        DispatchQueue.main.async { clearStatus?(nil) }
         if let observer = coordinator.scrollObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -288,6 +316,16 @@ struct EditorContainerView: NSViewRepresentable {
         // document, overlays and their notification observers together.
         context.coordinator.onSyncRequest = onSyncRequest
         context.coordinator.onBuildRequest = onBuildRequest
+        context.coordinator.onVimStatusChange = onVimStatusChange
+        context.coordinator.onVimSave = onVimSave
+        context.coordinator.onVimClose = onVimClose
+        context.coordinator.onVimSaveAndClose = onVimSaveAndClose
+        if context.coordinator.vimEnabled != vimMode {
+            context.coordinator.vimEnabled = vimMode
+            context.coordinator.vimState = VimState()
+            let status = vimMode ? context.coordinator.vimState.status : nil
+            DispatchQueue.main.async { onVimStatusChange?(status) }
+        }
         adapter.onFileDrop = onFileDrop
         adapter.onImagePaste = onImagePaste
         context.coordinator.scrollSync = scrollSync
@@ -370,6 +408,13 @@ struct EditorContainerView: NSViewRepresentable {
         var buildMonitor: Any?
         var multiCursorMonitor: Any?
         var multiCursorCommandObservers: [NSObjectProtocol] = []
+        var vimMonitor: Any?
+        var vimEnabled = false
+        var vimState = VimState()
+        var onVimStatusChange: (@MainActor (String?) -> Void)?
+        var onVimSave: (@MainActor () -> Void)?
+        var onVimClose: (@MainActor () -> Void)?
+        var onVimSaveAndClose: (@MainActor () -> Void)?
         var scrollSync: MarkdownScrollSync?
         var scrollObserver: NSObjectProtocol?
         var completion: GhostCompletionCoordinator?
@@ -488,8 +533,81 @@ struct EditorContainerView: NSViewRepresentable {
             scrollSync.editorScrolled(to: line - 1)
         }
 
+        func handleVimKey(_ event: NSEvent) -> Bool {
+            guard vimEnabled,
+                  let textView, textView.isEditable, !textView.hasMarkedText(),
+                  event.window === textView.window,
+                  textView.window?.firstResponder === textView,
+                  (vimState.mode != .insert || completion?.suggestion == nil) else { return false }
+            let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if flags.contains(.command) || flags.contains(.option) {
+                return false
+            }
+            let key: VimKey
+            if flags.contains(.control) {
+                let raw = event.charactersIgnoringModifiers?.lowercased()
+                if raw == "r" {
+                    key = .redo
+                } else if raw == "[" {
+                    key = .escape
+                } else {
+                    return false
+                }
+            } else {
+                switch event.keyCode {
+                case 53: key = .escape
+                case 36, 76: key = .enter
+                case 51: key = .backspace
+                default:
+                    if let ch = event.characters?.first,
+                       let scalar = ch.unicodeScalars.first,
+                       scalar.value >= 0x20 && scalar.value != 0x7F && !(0xF700...0xF8FF).contains(scalar.value) {
+                        key = .character(ch)
+                    } else {
+                        key = .other
+                    }
+                }
+            }
+            let outcome = vimState.handle(key, text: textView.string as NSString, selection: textView.selectedRange())
+            if outcome.passThrough {
+                onVimStatusChange?(vimState.status)
+                return false
+            }
+            if let edit = outcome.edit {
+                if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
+                    textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
+                    textView.didChangeText()
+                    textView.setSelectedRange(outcome.selection)
+                    textView.scrollRangeToVisible(outcome.selection)
+                }
+            } else {
+                textView.setSelectedRange(outcome.selection)
+                textView.scrollRangeToVisible(outcome.selection)
+            }
+            if let command = outcome.command {
+                switch command {
+                case .save: onVimSave?()
+                case .close: onVimClose?()
+                case .saveAndClose: onVimSaveAndClose?()
+                case .undo(let count):
+                    for _ in 0..<count { textView.undoManager?.undo() }
+                    let loc = VimState.normalCaret(in: textView.string as NSString, at: textView.selectedRange().location)
+                    textView.setSelectedRange(NSRange(location: loc, length: 0))
+                    textView.scrollRangeToVisible(textView.selectedRange())
+                case .redo(let count):
+                    for _ in 0..<count { textView.undoManager?.redo() }
+                    let loc = VimState.normalCaret(in: textView.string as NSString, at: textView.selectedRange().location)
+                    textView.setSelectedRange(NSRange(location: loc, length: 0))
+                    textView.scrollRangeToVisible(textView.selectedRange())
+                }
+            }
+            onVimStatusChange?(vimState.status)
+            return true
+        }
+
         func handleMultiCursorKey(_ event: NSEvent) -> Bool {
             guard let multiCursor, multiCursor.isMulti,
+                  (!vimEnabled || vimState.mode == .insert),
                   let textView, !textView.hasMarkedText(),
                   event.window === textView.window,
                   textView.window?.firstResponder === textView,

@@ -117,6 +117,9 @@ final class SettingsStore: ObservableObject {
     @Published var codeFolding: Bool {
         didSet { UserDefaults.standard.set(codeFolding, forKey: "pitex.pref.editor.codeFolding") }
     }
+    @Published var vimMode: Bool {
+        didSet { UserDefaults.standard.set(vimMode, forKey: "pitex.pref.editor.vimMode") }
+    }
     @Published var minimap: Bool {
         didSet { UserDefaults.standard.set(minimap, forKey: "pitex.pref.editor.minimap") }
     }
@@ -326,6 +329,7 @@ final class SettingsStore: ObservableObject {
         livePreviewBackend = "embedded"
         restoreSession = false
         codeFolding = true
+        vimMode = false
         minimap = true
         spellCheck = true
         spellCheckLanguage = ""
@@ -389,6 +393,7 @@ final class SettingsStore: ObservableObject {
         livePreviewBackend = Self.livePreviewBackendValue(defaults.string(forKey: "pitex.pref.build.livePreviewBackend"))
         restoreSession = defaults.object(forKey: "pitex.pref.editor.restoreSession") as? Bool ?? false
         codeFolding = defaults.object(forKey: "pitex.pref.editor.codeFolding") as? Bool ?? true
+        vimMode = defaults.object(forKey: "pitex.pref.editor.vimMode") as? Bool ?? false
         minimap = defaults.object(forKey: "pitex.pref.editor.minimap") as? Bool ?? true
         spellCheck = defaults.object(forKey: "pitex.pref.editor.spellCheck") as? Bool ?? true
         spellCheckLanguage = defaults.string(forKey: "pitex.pref.editor.spellCheckLanguage") ?? ""
@@ -824,6 +829,8 @@ struct SettingsView: View {
                 Toggle("settings.editor.confirm_overwrite", isOn: $store.confirmOverwrite)
                 Toggle("settings.editor.autocomplete", isOn: completesDelimitersBinding)
                 Toggle("settings.editor.folding", isOn: $store.codeFolding)
+                Toggle("settings.editor.vim_mode", isOn: $store.vimMode)
+                    .help("settings.editor.vim_mode_d")
                 Toggle("settings.editor.spellcheck", isOn: $store.spellCheck)
                 Picker("settings.editor.spellcheck_language", selection: $store.spellCheckLanguage) {
                     Text("settings.editor.spellcheck_automatic").tag("")
