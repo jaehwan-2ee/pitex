@@ -181,7 +181,7 @@ fn ensure_dir_tracked(dir: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result
     while !cursor.exists() {
         missing.push(cursor.clone());
         let Some(parent) = cursor.parent() else { break };
-        if parent == cursor {
+        if parent == cursor || parent.as_os_str().is_empty() {
             break;
         }
         cursor = parent.to_path_buf();

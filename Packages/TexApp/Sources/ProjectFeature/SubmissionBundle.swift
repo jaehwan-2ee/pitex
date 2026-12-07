@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Export Submission Bundle: TeX-aware comment stripping, optional `latexpand`
 /// flattening, bundle entry assembly, and zip creation via `/usr/bin/ditto`.
@@ -249,8 +254,9 @@ public enum SubmissionBundle {
     }
 
     /// Returns true when every TeX file-inclusion directive in `text` (ignoring
-    /// comments) resolves statically within the archive base from `fileRelativeDir`.
-    private static func includesStayWithinBase(_ text: String, fileRelativeDir: String) -> Bool {
+    /// comments) resolves statically within the archive base from `mainRelativeDir`
+    /// (the `latexpand` working directory) and `fileRelativeDir`.
+    private static func includesStayWithinBase(_ text: String, mainRelativeDir: String, fileRelativeDir: String) -> Bool {
         let stripped = stripComments(text)
         let bytes = Array(stripped.utf8)
         let len = bytes.count
@@ -287,19 +293,20 @@ public enum SubmissionBundle {
             return nil
         }
 
-        let baseDepth = fileRelativeDir.split(separator: "/").filter { !$0.isEmpty && $0 != "." }.count
-        func isSafeTarget(_ raw: String) -> Bool {
+        let mainDepth = mainRelativeDir.split(separator: "/").filter { !$0.isEmpty && $0 != "." }.count
+        let fileDepth = fileRelativeDir.split(separator: "/").filter { !$0.isEmpty && $0 != "." }.count
+        func isSafeTarget(_ raw: String, startDepth: Int) -> Bool {
             let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if target.isEmpty { return true }
             if target.hasPrefix("/") || target.hasPrefix("\\")
-                || target.contains("\\") || target.contains("#") {
+                || target.contains("\\") || target.contains("#") || target.contains("\"") {
                 return false
             }
             if target.count >= 2 {
                 let idx = target.index(after: target.startIndex)
                 if target[idx] == ":" { return false }
             }
-            var depth = baseDepth
+            var depth = startDepth
             for part in target.split(separator: "/") {
                 if part == "." || part.isEmpty { continue }
                 if part == ".." {
@@ -329,7 +336,7 @@ public enum SubmissionBundle {
             switch cmd {
             case "input":
                 if let (arg, next) = readBraced(p) {
-                    guard isSafeTarget(arg) else { return false }
+                    guard isSafeTarget(arg, startDepth: mainDepth) else { return false }
                     i = next
                 } else {
                     while p < len && (bytes[p] == 0x20 || bytes[p] == 0x09) { p += 1 }
@@ -339,23 +346,44 @@ public enum SubmissionBundle {
                     }
                     if p > begin {
                         let arg = String(decoding: bytes[begin..<p], as: UTF8.self)
-                        guard isSafeTarget(arg) else { return false }
+                        guard isSafeTarget(arg, startDepth: mainDepth) else { return false }
                     }
                     i = p
                 }
-            case "include", "subfile", "InputIfFileExists", "IfFileExists":
+            case "include", "InputIfFileExists", "IfFileExists":
                 if let (arg, next) = readBraced(p) {
-                    guard isSafeTarget(arg) else { return false }
+                    guard isSafeTarget(arg, startDepth: mainDepth) else { return false }
                     i = next
                 } else {
                     i = end
                 }
-            case "import", "subimport", "includefrom", "subincludefrom", "inputfrom", "subinputfrom":
+            case "subfile":
+                if let (arg, next) = readBraced(p) {
+                    guard isSafeTarget(arg, startDepth: min(mainDepth, fileDepth)) else { return false }
+                    i = next
+                } else {
+                    i = end
+                }
+            case "import", "includefrom", "inputfrom":
                 if let (dir, afterDir) = readBraced(p) {
-                    guard isSafeTarget(dir) else { return false }
+                    guard isSafeTarget(dir, startDepth: mainDepth) else { return false }
                     if let (file, next) = readBraced(afterDir) {
                         let combined = (dir.isEmpty || dir.hasSuffix("/")) ? (dir + file) : (dir + "/" + file)
-                        guard isSafeTarget(combined) else { return false }
+                        guard isSafeTarget(combined, startDepth: mainDepth) else { return false }
+                        i = next
+                    } else {
+                        i = afterDir
+                    }
+                } else {
+                    i = end
+                }
+            case "subimport", "subincludefrom", "subinputfrom":
+                let d = min(mainDepth, fileDepth)
+                if let (dir, afterDir) = readBraced(p) {
+                    guard isSafeTarget(dir, startDepth: d) else { return false }
+                    if let (file, next) = readBraced(afterDir) {
+                        let combined = (dir.isEmpty || dir.hasSuffix("/")) ? (dir + file) : (dir + "/" + file)
+                        guard isSafeTarget(combined, startDepth: d) else { return false }
                         i = next
                     } else {
                         i = afterDir
@@ -405,6 +433,11 @@ public enum SubmissionBundle {
         }
         let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
 
+        guard mainStd.path.hasPrefix(basePrefix) else { return nil }
+        let mainRel = String(mainStd.path.dropFirst(basePrefix.count))
+        let mainRelDir = (mainRel as NSString).deletingLastPathComponent
+        let mainName = mainStd.lastPathComponent
+
         var stagedTex: [(rel: String, data: Data)] = []
         for url in inRoot where url.pathExtension.lowercased() == "tex" {
             guard url.path.hasPrefix(basePrefix) else { return nil }
@@ -413,14 +446,9 @@ public enum SubmissionBundle {
             guard let data = try? Data(contentsOf: url) else { return nil }
             let text = String(decoding: data, as: UTF8.self)
             let relDir = (rel as NSString).deletingLastPathComponent
-            guard includesStayWithinBase(text, fileRelativeDir: relDir) else { return nil }
+            guard includesStayWithinBase(text, mainRelativeDir: mainRelDir, fileRelativeDir: relDir) else { return nil }
             stagedTex.append((rel, data))
         }
-
-        guard mainStd.path.hasPrefix(basePrefix) else { return nil }
-        let mainRel = String(mainStd.path.dropFirst(basePrefix.count))
-        let mainRelDir = (mainRel as NSString).deletingLastPathComponent
-        let mainName = mainStd.lastPathComponent
 
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-flatten-\(UUID().uuidString)", isDirectory: true)
         do {

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The built-in document/project templates: each is the folder
 /// `Mac/Resources/Templates/<id>/`, shipped as a bundle folder resource and

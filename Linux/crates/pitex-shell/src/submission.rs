@@ -257,8 +257,9 @@ pub fn bbl_path(main: &Path, root: &Path) -> Option<PathBuf> {
 }
 
 /// Returns true when every TeX file-inclusion directive in `text` (ignoring
-/// comments) resolves statically within `base_dir` from `file_rel_dir`.
-fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
+/// comments) resolves statically within `base_dir` from `main_rel_dir` (the
+/// `latexpand` working directory) and `file_rel_dir`.
+fn includes_stay_within_base(text: &str, main_rel_dir: &Path, file_rel_dir: &Path) -> bool {
     let stripped = strip_comments(text);
     let bytes = stripped.as_bytes();
     let len = bytes.len();
@@ -295,7 +296,16 @@ fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
         None
     };
 
-    let is_safe_target = |raw: &str| -> bool {
+    let main_depth: isize = main_rel_dir
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count() as isize;
+    let file_depth: isize = file_rel_dir
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count() as isize;
+
+    let is_safe_target = |raw: &str, start_depth: isize| -> bool {
         let target = raw.trim();
         if target.is_empty() {
             return true;
@@ -304,14 +314,12 @@ fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
             || target.starts_with('\\')
             || target.contains('\\')
             || target.contains('#')
+            || target.contains('"')
             || target.as_bytes().get(1) == Some(&b':')
         {
             return false;
         }
-        let mut depth: isize = file_rel_dir
-            .components()
-            .filter(|c| matches!(c, std::path::Component::Normal(_)))
-            .count() as isize;
+        let mut depth = start_depth;
         for part in target.split('/') {
             match part {
                 "" | "." => {}
@@ -349,7 +357,7 @@ fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
         match cmd {
             "input" => {
                 if let Some((arg, next)) = read_braced(p) {
-                    if !is_safe_target(&arg) {
+                    if !is_safe_target(&arg, main_depth) {
                         return false;
                     }
                     i = next;
@@ -362,15 +370,15 @@ fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
                     while p < len && !bytes[p].is_ascii_whitespace() && bytes[p] != b'%' {
                         p += 1;
                     }
-                    if p > begin && !is_safe_target(&stripped[begin..p]) {
+                    if p > begin && !is_safe_target(&stripped[begin..p], main_depth) {
                         return false;
                     }
                     i = p;
                 }
             }
-            "include" | "subfile" | "InputIfFileExists" | "IfFileExists" => {
+            "include" | "InputIfFileExists" | "IfFileExists" => {
                 if let Some((arg, next)) = read_braced(p) {
-                    if !is_safe_target(&arg) {
+                    if !is_safe_target(&arg, main_depth) {
                         return false;
                     }
                     i = next;
@@ -378,9 +386,19 @@ fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
                     i = end;
                 }
             }
-            "import" | "subimport" | "includefrom" | "subincludefrom" | "inputfrom" | "subinputfrom" => {
+            "subfile" => {
+                if let Some((arg, next)) = read_braced(p) {
+                    if !is_safe_target(&arg, main_depth.min(file_depth)) {
+                        return false;
+                    }
+                    i = next;
+                } else {
+                    i = end;
+                }
+            }
+            "import" | "includefrom" | "inputfrom" => {
                 if let Some((dir, after_dir)) = read_braced(p) {
-                    if !is_safe_target(&dir) {
+                    if !is_safe_target(&dir, main_depth) {
                         return false;
                     }
                     if let Some((file, next)) = read_braced(after_dir) {
@@ -389,7 +407,30 @@ fn includes_stay_within_base(text: &str, file_rel_dir: &Path) -> bool {
                         } else {
                             format!("{dir}/{file}")
                         };
-                        if !is_safe_target(&combined) {
+                        if !is_safe_target(&combined, main_depth) {
+                            return false;
+                        }
+                        i = next;
+                    } else {
+                        i = after_dir;
+                    }
+                } else {
+                    i = end;
+                }
+            }
+            "subimport" | "subincludefrom" | "subinputfrom" => {
+                let d = main_depth.min(file_depth);
+                if let Some((dir, after_dir)) = read_braced(p) {
+                    if !is_safe_target(&dir, d) {
+                        return false;
+                    }
+                    if let Some((file, next)) = read_braced(after_dir) {
+                        let combined = if dir.ends_with('/') || dir.is_empty() {
+                            format!("{dir}{file}")
+                        } else {
+                            format!("{dir}/{file}")
+                        };
+                        if !is_safe_target(&combined, d) {
                             return false;
                         }
                         i = next;
@@ -475,6 +516,8 @@ pub fn flatten(
         }
     }
 
+    let main_rel = main_canon.strip_prefix(&base_dir).ok()?;
+    let main_rel_dir = main_rel.parent().unwrap_or(Path::new(""));
     let mut staged_tex: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for canon in &in_root {
         if !canon.extension().is_some_and(|e| e.eq_ignore_ascii_case("tex")) {
@@ -484,13 +527,12 @@ pub fn flatten(
         let bytes = std::fs::read(canon).ok()?;
         let text = String::from_utf8_lossy(&bytes);
         let rel_dir = rel.parent().unwrap_or(Path::new(""));
-        if !includes_stay_within_base(&text, rel_dir) {
+        if !includes_stay_within_base(&text, main_rel_dir, rel_dir) {
             return None;
         }
         staged_tex.push((rel, bytes));
     }
 
-    let main_rel = main_canon.strip_prefix(&base_dir).ok()?;
     let main_name = main_rel.file_name()?.to_string_lossy().into_owned();
     let stage = create_private_stage_dir().ok()?;
     let result = (|| -> Option<String> {

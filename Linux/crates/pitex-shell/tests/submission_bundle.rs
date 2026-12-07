@@ -347,6 +347,31 @@ fn export_never_flattens_files_outside_project_root() {
             }
         }
     }
+
+    // Case 4: nested chapter attempting ../ traversal relative to main.tex's cwd,
+    // and quoted absolute path.
+    let proj_nested = dir.0.join("proj-nested");
+    std::fs::create_dir_all(proj_nested.join("a/b")).unwrap();
+    let main_nested = proj_nested.join("main.tex");
+    std::fs::write(
+        &main_nested,
+        "\\documentclass{article}\n\\begin{document}\n\\input{a/b/ch}\n\\end{document}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj_nested.join("a/b/ch.tex"),
+        format!("\\input{{../secret_notes}}\n\\input{{\"{secret_str}\"}}\n"),
+    )
+    .unwrap();
+    let zip_nested = dir.0.join("nested.zip");
+    let report = export(&proj_nested, &main_nested, &zip_nested).unwrap();
+    assert!(!report.latexpand, "nested traversal and quoted path must refuse flattening");
+    if let Some(read) = read_zip(&zip_nested) {
+        for (name, bytes) in &read {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("TOP SECRET"), "nested/quoted outside file leaked into {name}: {text}");
+        }
+    }
 }
 
 #[test]
