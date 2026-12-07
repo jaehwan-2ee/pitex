@@ -221,6 +221,9 @@ fn word_at(text: &str, offset: usize) -> Option<Range<usize>> {
 
 /// Every occurrence of `needle`, overlapping ones included, in character offsets.
 fn occurrences(text: &str, needle: &str) -> Vec<Range<usize>> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
     let length = needle.chars().count();
     let mut found = Vec::new();
     let (mut from, mut counted_bytes, mut counted_chars) = (0, 0, 0);

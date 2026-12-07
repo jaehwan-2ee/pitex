@@ -294,6 +294,8 @@ struct EditorContainerView: NSViewRepresentable {
             adapter?.scrollToLine(line)
         }
         adapter.setInsertsSpaces(insertsSpaces)
+        context.coordinator.multiCursor?.insertsSpaces = insertsSpaces
+        context.coordinator.multiCursor?.tabWidth = tabWidth
         context.coordinator.foldEngine?.isEnabled = foldingEnabled
         adapter.setSpellChecking(spellCheckEnabled)
         adapter.setCompletesDelimiters(completesDelimiters)
@@ -1658,16 +1660,36 @@ final class MultiCursorController {
     let overlay: MultiCursorOverlayView
     private(set) var carets: CaretSet?
     private var paintedRanges: [NSRange] = []
+    private var applyingEdit = false
+    nonisolated(unsafe) private var storageObserver: NSObjectProtocol?
 
     var isMulti: Bool { carets?.isMulti ?? false }
+    var insertsSpaces = true
+    var tabWidth = 4
 
     init(textView: NSTextView, scrollView: NSScrollView) {
         self.textView = textView
         self.overlay = MultiCursorOverlayView(textView: textView, scrollView: scrollView)
         self.overlay.controller = self
+        if let storage = textView.textStorage {
+            storageObserver = NotificationCenter.default.addObserver(
+                forName: NSTextStorage.didProcessEditingNotification,
+                object: storage,
+                queue: .main
+            ) { [weak self] note in
+                let edited = (note.object as? NSTextStorage)?.editedMask.contains(.editedCharacters) ?? false
+                guard edited else { return }
+                MainActor.assumeIsolated {
+                    guard let self, !self.applyingEdit else { return }
+                    self.clear()
+                }
+            }
+        }
     }
 
     func detach() {
+        if let storageObserver { NotificationCenter.default.removeObserver(storageObserver) }
+        storageObserver = nil
         clear()
         overlay.detach()
         textView = nil
@@ -1729,7 +1751,8 @@ final class MultiCursorController {
             applyEdits(edits, next: next, in: textView)
             return true
         case 48: // Tab
-            let (edits, next) = current.inserting("\t")
+            let indent = insertsSpaces ? String(repeating: " ", count: max(tabWidth, 1)) : "\t"
+            let (edits, next) = current.inserting(indent)
             applyEdits(edits, next: next, in: textView)
             return true
         case 125, 126, 115, 119, 116, 121: // Up/Down/Home/End/PgUp/PgDn
@@ -1753,20 +1776,32 @@ final class MultiCursorController {
     }
 
     private func applyEdits(_ edits: [CaretSet.Edit], next: CaretSet, in textView: NSTextView) {
+        guard textView.isEditable else { return }
         guard !edits.isEmpty else {
             apply(next)
             return
         }
+        clearHighlights()
+        applyingEdit = true
         let undo = textView.undoManager
         undo?.beginUndoGrouping()
+        var appliedAll = true
         for edit in edits {
             if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
                 textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
                 textView.didChangeText()
+            } else {
+                appliedAll = false
+                break
             }
         }
         undo?.endUndoGrouping()
-        apply(next)
+        applyingEdit = false
+        if appliedAll {
+            apply(next)
+        } else {
+            clear()
+        }
     }
 
     private func apply(_ next: CaretSet) {
@@ -1848,6 +1883,7 @@ final class MultiCursorOverlayView: NSView {
         color.setFill()
         let origin = textView.textContainerOrigin
         let len = (textView.string as NSString).length
+        guard layoutManager.numberOfGlyphs > 0 else { return }
         for (idx, range) in carets.ranges.enumerated() where idx != carets.primaryIndex && range.length == 0 {
             let loc = min(range.location, len)
             var rect: NSRect

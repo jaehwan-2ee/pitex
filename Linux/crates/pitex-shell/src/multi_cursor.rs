@@ -8,7 +8,7 @@ use editor_feature::multi_cursor::{CaretMove, CaretSet};
 use gtk4::gdk;
 use gtk4::prelude::*;
 use sourceview5::prelude::ViewExt;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 const MULTI_SEL_TAG: &str = "pitex-multi-sel";
@@ -18,6 +18,7 @@ pub struct MultiCursorController {
     buffer: sourceview5::Buffer,
     overlay: gtk4::DrawingArea,
     carets: RefCell<Option<CaretSet>>,
+    applying_edit: Cell<bool>,
     sel_rgba: RefCell<gdk::RGBA>,
     caret_rgba: RefCell<gdk::RGBA>,
 }
@@ -34,9 +35,10 @@ impl MultiCursorController {
 
         let controller = Rc::new(Self {
             view: view.clone(),
-            buffer,
+            buffer: buffer.clone(),
             overlay: overlay.clone(),
             carets: RefCell::new(None),
+            applying_edit: Cell::new(false),
             sel_rgba: RefCell::new(gdk::RGBA::new(0.24, 0.52, 0.96, 0.28)),
             caret_rgba: RefCell::new(gdk::RGBA::new(0.15, 0.15, 0.15, 0.9)),
         });
@@ -47,23 +49,15 @@ impl MultiCursorController {
             ctrl.draw_secondary_carets(cr);
         });
 
-        // Redraw overlay carets when the editor scrolls.
-        if let Some(vadj) = view.vadjustment() {
-            let area = overlay.downgrade();
-            vadj.connect_value_changed(move |_| {
-                if let Some(area) = area.upgrade() {
-                    area.queue_draw();
-                }
-            });
-        }
-        if let Some(hadj) = view.hadjustment() {
-            let area = overlay.downgrade();
-            hadj.connect_value_changed(move |_| {
-                if let Some(area) = area.upgrade() {
-                    area.queue_draw();
-                }
-            });
-        }
+        // External buffer edits (Undo, Paste, Find/Replace, AI edits) invalidate
+        // secondary offsets; drop back to a single caret when we aren't the writer.
+        let weak_changed = Rc::downgrade(&controller);
+        buffer.connect_changed(move |_| {
+            let Some(ctrl) = weak_changed.upgrade() else { return };
+            if !ctrl.applying_edit.get() {
+                ctrl.clear();
+            }
+        });
 
         controller
     }
@@ -213,6 +207,10 @@ impl MultiCursorController {
     }
 
     fn apply_edits(&self, edits: &[(std::ops::Range<usize>, String)], next: CaretSet) {
+        if !self.view.is_editable() {
+            return;
+        }
+        self.applying_edit.set(true);
         self.buffer.begin_user_action();
         for (range, replacement) in edits {
             let mut s = self.buffer.iter_at_offset(range.start as i32);
@@ -225,6 +223,7 @@ impl MultiCursorController {
             }
         }
         self.buffer.end_user_action();
+        self.applying_edit.set(false);
         self.apply_carets(next);
     }
 
@@ -326,7 +325,10 @@ mod tests {
         let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
         assert_eq!(text.as_str(), "bar + bar + bar");
 
-        assert!(mc.handle_key(gdk::Key::Escape, gdk::ModifierType::empty()));
+        // Undo reverts the last multi-caret keystroke in one step and collapses stale carets.
+        buffer.undo();
+        let after_undo = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+        assert_eq!(after_undo.as_str(), "ba + ba + ba");
         assert!(!mc.is_multi());
     }
 }

@@ -1206,6 +1206,14 @@ impl AppState {
                 }
             }
         }
+        if let Some(mc) = &self.multi_cursor {
+            let (sr, sg, sb, sa) = self.appearance.color(prefs, AppearanceColorRole::BracketMatch);
+            let (cr, cg, cb, ca) = self.appearance.color(prefs, AppearanceColorRole::BodyText);
+            mc.set_colors(
+                gdk::RGBA::new(sr as f32, sg as f32, sb as f32, sa as f32),
+                gdk::RGBA::new(cr as f32, cg as f32, cb as f32, ca as f32),
+            );
+        }
     }
 
     pub fn apply_editor_preferences(&self) {
@@ -1680,29 +1688,11 @@ impl AppState {
         let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
         click.connect_pressed(move |gesture, _, x, y| {
             let state = gesture.current_event_state();
-            if state.contains(gdk::ModifierType::ALT_MASK) && !state.contains(gdk::ModifierType::CONTROL_MASK) {
-                let Some(view) = view.upgrade() else { return };
-                let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) else { return };
-                let (bx, by) = view.window_to_buffer_coords(
-                    gtk4::TextWindowType::Widget,
-                    x as i32,
-                    y as i32,
-                );
-                if let Some(iter) = view.iter_at_location(bx, by).or_else(|| {
-                    let (mut iter, _top) = view.line_at_y(by);
-                    if !iter.ends_line() {
-                        iter.forward_to_line_end();
-                    }
-                    Some(iter)
-                }) {
-                    gesture.set_state(gtk4::EventSequenceState::Claimed);
-                    mc.toggle_caret_at(iter.offset().max(0) as usize);
-                }
-                return;
-            }
             if !state.contains(gdk::ModifierType::CONTROL_MASK) {
-                if let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) {
-                    mc.clear();
+                if !state.contains(gdk::ModifierType::ALT_MASK) {
+                    if let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) {
+                        mc.clear();
+                    }
                 }
                 return;
             }
@@ -1729,6 +1719,38 @@ impl AppState {
             }
         });
         editor.view().add_controller(click);
+        // Capture-phase Alt+Click adds/removes a secondary caret before
+        // GtkTextView moves the primary cursor to the clicked position.
+        if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
+            let view_weak = editor.view().downgrade();
+            let alt_click = gtk4::GestureClick::new();
+            alt_click.set_button(1);
+            alt_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            alt_click.connect_pressed(move |gesture, _, x, y| {
+                let mods = gesture.current_event_state() & gtk4::accelerator_get_default_mod_mask();
+                if mods != gdk::ModifierType::ALT_MASK {
+                    return;
+                }
+                let Some(view) = view_weak.upgrade() else { return };
+                let Some(mc) = mc.upgrade() else { return };
+                let (bx, by) = view.window_to_buffer_coords(
+                    gtk4::TextWindowType::Widget,
+                    x as i32,
+                    y as i32,
+                );
+                if let Some(iter) = view.iter_at_location(bx, by).or_else(|| {
+                    let (mut iter, _top) = view.line_at_y(by);
+                    if !iter.ends_line() {
+                        iter.forward_to_line_end();
+                    }
+                    Some(iter)
+                }) {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    mc.toggle_caret_at(iter.offset().max(0) as usize);
+                }
+            });
+            editor.view().add_controller(alt_click);
+        }
         // Capture-phase key controller for multi-cursor editing (stands aside
         // during IME composition or while the completion popover is open).
         if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
@@ -1803,6 +1825,9 @@ impl AppState {
                 if let Some(state) = s.borrow().as_ref() {
                     if let Ok(st) = state.try_borrow() {
                         st.markdown_editor_scrolled();
+                        if let Some(mc) = &st.multi_cursor {
+                            mc.overlay().queue_draw();
+                        }
                     }
                 }
             });
@@ -8597,8 +8622,13 @@ fn utf16_to_line_col(text: &str, utf16_offset: usize) -> (usize, usize) {
 /// Go to Line, Go to Definition and Rename Label act on the editor only
 /// (Ctrl+G is cancel in nano and emacs, F2 renames in the Workspace tree),
 /// so they are shortcuts of the source view, not window accelerators.
-const EDITOR_SHORTCUTS: [(&str, &str); 3] =
-    [("<Control>g", "win.gotoline"), ("F12", "win.gotodefinition"), ("F2", "win.renamelabel")];
+const EDITOR_SHORTCUTS: [(&str, &str); 5] = [
+    ("<Control>g", "win.gotoline"),
+    ("F12", "win.gotodefinition"),
+    ("F2", "win.renamelabel"),
+    ("<Control>d", "win.addnextoccurrence"),
+    ("<Control><Shift>l", "win.selectalloccurrences"),
+];
 
 /// (0-based line, 0-based column in characters) → UTF-16 offset.
 fn line_col_to_utf16(text: &str, line: usize, column: usize) -> usize {
@@ -10211,6 +10241,8 @@ fn build_chrome(
         ("command.go_to_symbol", "win.gotosymbol"),
         ("command.go_to_definition", "win.gotodefinition"),
         ("command.rename_label", "win.renamelabel"),
+        ("command.add_next_occurrence", "win.addnextoccurrence"),
+        ("command.select_all_occurrences", "win.selectalloccurrences"),
     ] {
         let item = gio::MenuItem::new(Some(&tr(lang, key)), Some(action));
         // Editor keys are no window accelerator, so the item names its key itself.
@@ -10219,14 +10251,6 @@ fn build_chrome(
         }
         navigation_section.append_item(&item);
     }
-    navigation_section.append(
-        Some(&tr(lang, "command.add_next_occurrence")),
-        Some("win.addnextoccurrence"),
-    );
-    navigation_section.append(
-        Some(&tr(lang, "command.select_all_occurrences")),
-        Some("win.selectalloccurrences"),
-    );
     primary.append_section(None, &navigation_section);
     let build_section = gio::Menu::new();
     build_section.append(Some(&tr(lang, "command.build")), Some("win.build"));
@@ -10392,8 +10416,6 @@ fn build_chrome(
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.saveall", &["<Control><Alt>s"]);
     app.set_accels_for_action("win.comment", &["<Control>slash"]);
-    app.set_accels_for_action("win.addnextoccurrence", &["<Control>d"]);
-    app.set_accels_for_action("win.selectalloccurrences", &["<Control><Shift>l"]);
     app.set_accels_for_action("win.sendsel", &["<Control><Shift>a"]);
     app.set_accels_for_action("win.build", &["<Control>b"]);
     app.set_accels_for_action("win.cancelbuild", &["<Control>period"]);
