@@ -653,18 +653,127 @@ public enum GitSupport {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    /// Common leading/trailing character counts for a changed line pair —
-    /// the intra-line highlight ranges in a side-by-side diff (VSCode's
-    /// darker change regions inside a modified line).
-    public static func commonAffixes(_ old: String, _ new: String) -> (prefix: Int, suffix: Int) {
-        let a = Array(old)
-        let b = Array(new)
+    /// Changed-word spans of a removed/added line pair, as Character
+    /// index ranges into each side: the darker intra-line highlight.
+    /// Words, whitespace runs and single punctuation characters are
+    /// diffed as tokens; changed spans separated only by whitespace merge.
+    public static func changedWordRanges(_ old: String, _ new: String) -> (old: [Range<Int>], new: [Range<Int>]) {
+        let a = wordTokens(old)
+        let b = wordTokens(new)
+        let matches = diffMatches(a.map(\.text), b.map(\.text), maxEdits: 512) ?? []
+        var keepA = [Bool](repeating: false, count: a.count)
+        var keepB = [Bool](repeating: false, count: b.count)
+        for (i, j) in matches {
+            keepA[i] = true
+            keepB[j] = true
+        }
+        return (unkeptSpans(a, keepA), unkeptSpans(b, keepB))
+    }
+
+    private static func wordTokens(_ line: String) -> [(text: Substring, range: Range<Int>)] {
+        func kind(_ c: Character) -> Int {
+            if c.isLetter || c.isNumber || c == "_" { return 0 }
+            return c.isWhitespace ? 1 : 2
+        }
+        var tokens: [(text: Substring, range: Range<Int>)] = []
+        var index = line.startIndex
+        var offset = 0
+        while index < line.endIndex {
+            let k = kind(line[index])
+            var end = line.index(after: index)
+            var count = 1
+            if k != 2 {
+                while end < line.endIndex, kind(line[end]) == k {
+                    end = line.index(after: end)
+                    count += 1
+                }
+            }
+            tokens.append((line[index ..< end], offset ..< offset + count))
+            index = end
+            offset += count
+        }
+        return tokens
+    }
+
+    private static func unkeptSpans(_ tokens: [(text: Substring, range: Range<Int>)], _ keep: [Bool]) -> [Range<Int>] {
+        var spans: [Range<Int>] = []
+        var gapIsSpace = false
+        for (token, kept) in zip(tokens, keep) {
+            if kept {
+                gapIsSpace = gapIsSpace && token.text.allSatisfy(\.isWhitespace)
+                continue
+            }
+            if let last = spans.last, last.upperBound == token.range.lowerBound || gapIsSpace {
+                spans[spans.count - 1] = last.lowerBound ..< token.range.upperBound
+            } else {
+                spans.append(token.range)
+            }
+            gapIsSpace = true
+        }
+        return spans
+    }
+
+    /// Myers O(ND) diff: index pairs of the items kept in common, in order.
+    /// `nil` once the shortest edit script needs more than `maxEdits`
+    /// insertions plus deletions, so callers can fall back on huge rewrites.
+    public static func diffMatches<T: Equatable>(_ a: [T], _ b: [T], maxEdits: Int) -> [(Int, Int)]? {
         var prefix = 0
         while prefix < a.count, prefix < b.count, a[prefix] == b[prefix] { prefix += 1 }
         var suffix = 0
         while suffix < a.count - prefix, suffix < b.count - prefix,
               a[a.count - 1 - suffix] == b[b.count - 1 - suffix] { suffix += 1 }
-        return (prefix, suffix)
+        let n = a.count - prefix - suffix
+        let m = b.count - prefix - suffix
+        let limit = min(n + m, maxEdits)
+        let offset = limit + 1
+        var v = [Int](repeating: 0, count: 2 * offset + 1)
+        // `trace[d]` keeps diagonals -d...d of V as it stood before round d.
+        var trace: [[Int]] = []
+        var done = false
+        var d = 0
+        while d <= limit, !done {
+            trace.append(Array(v[(offset - d) ... (offset + d)]))
+            for k in stride(from: -d, through: d, by: 2) {
+                let i = k + offset
+                var x = (k == -d || (k != d && v[i - 1] < v[i + 1])) ? v[i + 1] : v[i - 1] + 1
+                var y = x - k
+                while x < n, y < m, a[prefix + x] == b[prefix + y] {
+                    x += 1
+                    y += 1
+                }
+                v[i] = x
+                if x >= n, y >= m {
+                    done = true
+                    break
+                }
+            }
+            d += 1
+        }
+        guard done else { return nil }
+        var middle: [(Int, Int)] = []
+        var x = n
+        var y = m
+        for d in stride(from: trace.count - 1, through: 0, by: -1) {
+            var prevX = 0
+            var prevY = -1
+            if d > 0 {
+                let row = trace[d]
+                func at(_ k: Int) -> Int { row[k + d] }
+                let k = x - y
+                let prevK = (k == -d || (k != d && at(k - 1) < at(k + 1))) ? k + 1 : k - 1
+                prevX = at(prevK)
+                prevY = prevX - prevK
+            }
+            while x > prevX, y > prevY {
+                x -= 1
+                y -= 1
+                middle.append((x + prefix, y + prefix))
+            }
+            x = prevX
+            y = prevY
+        }
+        return (0 ..< prefix).map { ($0, $0) } + middle.reversed()
+            + (0 ..< suffix).map { (a.count - suffix + $0, b.count - suffix + $0) }
     }
 
     /// `@@ -old[,n] +new[,n] @@` → the starting line number of each side.
