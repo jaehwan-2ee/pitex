@@ -929,3 +929,6 @@
 "submission.exported_flattened" = "Экспортировано файлов: %@ в %@ (объединено через latexpand).";
 "submission.missing_figures" = "Отсутствующие рисунки: %@";
 "submission.failed" = "Ошибка экспорта: %@";
+"submission.unsaved_title" = "Сохранить изменения перед экспортом?";
+"submission.unsaved_detail" = "В некоторых открытых документах есть несохранённые правки. Сохраните их, чтобы пакет отправки включал последние изменения.";
+"submission.save_and_export" = "Сохранить и экспортировать";

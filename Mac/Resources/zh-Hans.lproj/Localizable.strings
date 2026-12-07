@@ -929,3 +929,6 @@
 "submission.exported_flattened" = "已将 %@ 个文件导出到 %@（已用 latexpand 展开）。";
 "submission.missing_figures" = "缺少图片：%@";
 "submission.failed" = "导出失败：%@";
+"submission.unsaved_title" = "导出前保存更改？";
+"submission.unsaved_detail" = "部分打开的文档有未保存的编辑。保存后，投稿打包将包含您的最新更改。";
+"submission.save_and_export" = "保存并导出";

@@ -929,3 +929,6 @@
 "submission.exported_flattened" = "Exported %@ files to %@ (flattened with latexpand).";
 "submission.missing_figures" = "Missing figures: %@";
 "submission.failed" = "Export failed: %@";
+"submission.unsaved_title" = "Save changes before exporting?";
+"submission.unsaved_detail" = "Some open documents have unsaved edits. Save them so the submission bundle includes your latest changes.";
+"submission.save_and_export" = "Save and Export";

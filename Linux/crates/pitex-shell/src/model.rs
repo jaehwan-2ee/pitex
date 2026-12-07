@@ -3547,6 +3547,13 @@ impl WorkspaceModel {
         self.persist_dirty_sessions_matching(|_| true)
     }
 
+    /// True when any open session in the project has unsaved or conflicted edits.
+    pub fn has_unsaved_sessions(&self) -> bool {
+        self.registered_sessions
+            .iter()
+            .any(|session| session.snapshot().save_state != DocumentSaveState::Clean)
+    }
+
     pub fn persist_dirty_sessions_matching(
         &mut self,
         keep: impl Fn(&Path) -> bool,

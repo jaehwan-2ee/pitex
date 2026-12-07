@@ -348,3 +348,74 @@ fn export_never_flattens_files_outside_project_root() {
         }
     }
 }
+
+#[test]
+fn unsaved_session_detection_and_flush_updates_exported_bundle() {
+    use document_session_core::DocumentMutation;
+    use pitex_shell::l10n::tr;
+    use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
+    use std::time::Duration;
+
+    for lang in ["en", "ko", "ja", "vi", "es", "ru", "zh-Hans"] {
+        for key in ["submission.unsaved_title", "submission.unsaved_detail", "submission.save_and_export"] {
+            assert_ne!(tr(lang, key), key, "{lang}: {key} unlocalized");
+        }
+    }
+
+    let dir = TempDir::new("dirty-export");
+    let main = dir.0.join("main.tex");
+    let chapter = dir.0.join("chapter.tex");
+    std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n").unwrap();
+    std::fs::write(&chapter, "OLD IDENTIFYING TEXT\n").unwrap();
+
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), chapter.clone()];
+    let (tx, rx) = std::sync::mpsc::channel();
+    for doc in [&main, &chapter] {
+        model.activate_document(doc.clone(), tx.clone());
+        match rx.recv_timeout(Duration::from_secs(10)).expect("activation") {
+            WorkspaceMessage::ActivateFinished { generation, root, result: Ok(activated) } => {
+                assert!(model.finish_activate(generation, root, Ok(activated)).is_some());
+            }
+            other => panic!("expected ActivateFinished(Ok), got {other:?}"),
+        }
+    }
+    assert!(!model.has_unsaved_sessions());
+
+    // Simulate an unsaved edit in a second open tab / split pane.
+    let chapter_session = model
+        .registered_sessions
+        .iter()
+        .find(|s| s.path().raw_value() == "chapter.tex")
+        .expect("chapter session")
+        .clone();
+    let snap = chapter_session.snapshot();
+    chapter_session
+        .apply(
+            DocumentMutation::ReplaceRange {
+                utf16_offset: 0,
+                utf16_length: "OLD IDENTIFYING TEXT\n".len(),
+                text: "ANONYMIZED RESULT\n".into(),
+            },
+            snap.revision,
+        )
+        .unwrap();
+    assert!(model.has_unsaved_sessions(), "dirty chapter session must be detected before export");
+
+    // Flushing dirty sessions before export writes the updated chapter to disk.
+    assert!(model.persist_dirty_sessions().is_none());
+    assert!(!model.has_unsaved_sessions());
+
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    if let Some(read) = read_zip(&zip) {
+        let joined: String = read
+            .values()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("ANONYMIZED RESULT"), "exported bundle missed flushed edit: {joined}");
+        assert!(!joined.contains("OLD IDENTIFYING TEXT"), "stale saved text leaked: {joined}");
+    }
+}
