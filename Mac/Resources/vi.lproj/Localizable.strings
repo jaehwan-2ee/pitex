@@ -659,6 +659,11 @@
 "git.sync" = "\U0110\U1ed3ng b\U1ed9";
 "git.open_changes" = "M\U1EDF thay \U0111\U1ED5i";
 "git.copy_hash" = "Sao ch\U00E9p m\U00E3 commit";
+"git.latexdiff" = "So s\U00E1nh b\U1EB1ng latexdiff";
+"git.latexdiff_help" = "Bi\U00EAn d\U1ECBch t\U00E0i li\U1EC7u ch\U00EDnh v\U1EDBi c\U00E1c thay \U0111\U1ED5i t\U1EEB commit n\U00E0y \U0111\U01B0\U1EE3c \U0111\U00E1nh d\U1EA5u (ch\U1EC9 t\U1EC7p \U0111\U00E3 l\U01B0u)";
+"git.latexdiff_missing" = "Kh\U00F4ng t\U00ECm th\U1EA5y %@. H\U00E3y c\U00E0i latexdiff v\U00E0 latexmk t\U1EEB b\U1EA3n ph\U00E2n ph\U1ED1i TeX c\U1EE7a b\U1EA1n.";
+"git.latexdiff_no_main" = "H\U00E3y m\U1EDF m\U1ED9t t\U00E0i li\U1EC7u .tex tr\U01B0\U1EDBc: latexdiff so s\U00E1nh t\U00E0i li\U1EC7u ch\U00EDnh c\U1EE7a d\U1EF1 \U00E1n.";
+"git.latexdiff_remote" = "So s\U00E1nh b\U1EB1ng latexdiff ch\U1EC9 d\U00F9ng \U0111\U01B0\U1EE3c cho d\U1EF1 \U00E1n c\U1EE5c b\U1ED9.";
 "git.copy_message" = "Sao ch\U00E9p th\U00F4ng \U0111i\U1EC7p commit";
 "git.folded_lines" = "%@ d\U00F2ng kh\U00F4ng \U0111\U1ED5i";
 "git.diff.files" = "%@ t\U1EC7p";
