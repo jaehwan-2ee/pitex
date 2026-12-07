@@ -16859,7 +16859,7 @@ mod vim_mode_tests {
         app.register(None::<&gio::Cancellable>).unwrap();
         build_window(&app, "vim-mode-test");
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
-        state.borrow_mut().open_selected(main);
+        state.borrow_mut().open_selected(main.clone());
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let context = glib::MainContext::default();
         while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
@@ -16880,11 +16880,32 @@ mod vim_mode_tests {
         }
         assert!(state.borrow().vim_im.borrow().is_some());
         assert_eq!(state.borrow().vim_status.borrow().as_str(), "NORMAL");
-        // Execute :w via VimIMContext
+        // Dirty the buffer, then execute :w via VimIMContext and verify disk bytes update.
+        let edited = "hello vim\n";
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.set_text(edited);
+        }
+        while context.pending() {
+            context.iteration(false);
+        }
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "hello world\n");
         {
             let im = state.borrow().vim_im.borrow().as_ref().unwrap().0.clone();
             im.execute_command(":w");
         }
+        let save_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&main).unwrap() != edited {
+            assert!(
+                std::time::Instant::now() < save_deadline,
+                "timed out waiting for :w to save edited buffer to disk"
+            );
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), edited);
         // Disable Vim mode
         {
             let mut st = state.borrow_mut();
