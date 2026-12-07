@@ -53,6 +53,7 @@ struct Shared {
     /// The only spans holding decoration tags; the marks move with edits.
     tagged: RefCell<Vec<(gtk4::TextMark, gtk4::TextMark)>>,
     retag_queued: Cell<bool>,
+    retagging: Cell<bool>,
     /// The editor and every view showing its buffer (the minimap), with
     /// the signal handlers that follow their scrolling.
     views: RefCell<Vec<(gtk4::glib::WeakRef<sourceview5::View>, Rc<RefCell<Vec<Handler>>>)>>,
@@ -202,6 +203,7 @@ impl GtkEditorAdapter {
             inserted: RefCell::new(None),
             tagged: RefCell::new(Vec::new()),
             retag_queued: Cell::new(false),
+            retagging: Cell::new(false),
             views: RefCell::new(Vec::new()),
             desired_text: RefCell::new(snapshot.text.clone()),
             unsent: RefCell::new(Unsent::Nothing),
@@ -265,24 +267,29 @@ impl GtkEditorAdapter {
         let watch = {
             let handlers = Rc::downgrade(&handlers);
             move |adjustment: &gtk4::Adjustment| {
-                let weak = weak.clone();
-                let schedule = move |_: &gtk4::Adjustment| {
-                    let Some(shared) = weak.upgrade() else { return };
-                    if shared.retag_queued.replace(true) {
-                        return;
-                    }
+                let schedule = {
                     let weak = weak.clone();
-                    gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH_IDLE, move || {
-                        if let Some(shared) = weak.upgrade() {
-                            shared.retag_queued.set(false);
-                            Self::retag(&shared);
+                    move |_: &gtk4::Adjustment| {
+                        let Some(shared) = weak.upgrade() else { return };
+                        Self::schedule_retag(&shared);
+                    }
+                };
+                // Tag on value-changed directly so a minimap scroll driven inside a
+                // frame tick is already tagged before GTK paints that frame.
+                let on_scroll = {
+                    let weak = weak.clone();
+                    move |_: &gtk4::Adjustment| {
+                        let Some(shared) = weak.upgrade() else { return };
+                        if shared.retagging.get() {
+                            Self::schedule_retag(&shared);
+                            return;
                         }
-                        gtk4::glib::ControlFlow::Break
-                    });
+                        Self::retag(&shared);
+                    }
                 };
                 let Some(handlers) = handlers.upgrade() else { return };
                 let object = adjustment.upcast_ref::<gtk4::glib::Object>().downgrade();
-                handlers.borrow_mut().push((object.clone(), adjustment.connect_value_changed(schedule.clone())));
+                handlers.borrow_mut().push((object.clone(), adjustment.connect_value_changed(on_scroll)));
                 handlers.borrow_mut().push((object, adjustment.connect_changed(schedule)));
             }
         };
@@ -296,6 +303,20 @@ impl GtkEditorAdapter {
         });
         handlers.borrow_mut().push((view.upcast_ref::<gtk4::glib::Object>().downgrade(), id));
         shared.views.borrow_mut().push((view.downgrade(), handlers));
+    }
+
+    fn schedule_retag(shared: &Rc<Shared>) {
+        if shared.retag_queued.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(shared);
+        gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH_IDLE, move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.retag_queued.set(false);
+                Self::retag(&shared);
+            }
+            gtk4::glib::ControlFlow::Break
+        });
     }
 
     /// Dies with the adapter's shared state (document copies, decoration
@@ -767,6 +788,16 @@ impl GtkEditorAdapter {
     /// them. Waits for the next highlight while the painter describes an
     /// older revision.
     fn retag(shared: &Shared) {
+        if shared.retagging.replace(true) {
+            return;
+        }
+        struct Reset<'a>(&'a Cell<bool>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let _reset = Reset(&shared.retagging);
         let Some(buffer) = Self::live_views(shared).first().map(|view| view.buffer()) else { return };
         let tagged = Self::tagged_spans(&buffer, shared);
         let shown = Self::wanted_spans(shared, 0);
