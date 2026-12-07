@@ -17264,6 +17264,118 @@ mod split_editor_tests {
         });
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    #[allow(deprecated)]
+    fn git_stash_drop_dialog_and_dirty_blame_ui() {
+        let root = std::env::temp_dir().join(format!(
+            "pitex-git-ui-proof-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("main.tex");
+        std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nBase.\n\\end{document}\n").unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&root).output().unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@pitex.local"]);
+        git(&["config", "user.name", "Pitex GTK Test"]);
+        git(&["add", "main.tex"]);
+        git(&["commit", "-m", "initial"]);
+        std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nStashed.\n\\end{document}\n").unwrap();
+        git(&["stash", "push", "-u", "-m", "my wip"]);
+
+        let app = libadwaita::Application::builder()
+            .application_id("org.pitex.test.gituiproof")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        connect_workspace_open_events(&app, "git-ui-proof");
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let drive = |label: &str, timeout: Duration, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                while context.pending() { context.iteration(false); }
+                if condition() { break; }
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        state.borrow_mut().open_selected(main.clone());
+        drive("project ready", Duration::from_secs(15), &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready)
+                && state.borrow().editor.is_some()
+        });
+        {
+            let mut st = state.borrow_mut();
+            st.model.console_section = crate::model::ConsoleSection::Git;
+            st.model.bottom_panel_visible = true;
+            st.model.refresh_git();
+        }
+        drive("stash list loaded", Duration::from_secs(10), &|| {
+            !state.borrow().model.git_stashes.is_empty()
+        });
+
+        // #22: blame button is enabled when clean, disabled with explanation when dirty.
+        let blame_sensitive = || {
+            UI.with(|ui| ui.footer_blame_btn.borrow().as_ref().map(|b| b.is_sensitive()))
+        };
+        let blame_tooltip = || {
+            UI.with(|ui| ui.footer_blame_btn.borrow().as_ref().and_then(|b| b.tooltip_text()).map(|s| s.to_string()))
+        };
+        assert_eq!(blame_sensitive(), Some(true));
+        {
+            let editor = state.borrow().editor.as_ref().unwrap().clone();
+            let buf = editor.buffer();
+            buf.begin_user_action();
+            buf.insert(&mut buf.start_iter(), "% unsaved edit\n");
+            buf.end_user_action();
+        }
+        drive("blame disabled when dirty", Duration::from_secs(5), &|| blame_sensitive() == Some(false));
+        assert_eq!(
+            blame_tooltip().as_deref(),
+            Some(tr(state.borrow().language, "git.blame_unsaved").as_str())
+        );
+
+        // #7 + Drop Stash confirmation dialog: Cancel keeps stash, Accept drops it.
+        let dialogs = || {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::MessageDialog>().ok())
+                .collect::<Vec<_>>()
+        };
+        let entry = state.borrow().model.git_stashes[0].clone();
+        state.borrow_mut().git_pending_stash_drop = Some(entry.clone());
+        state.borrow_mut().git_stash_drop_dialog();
+        drive("cancel dialog shown", Duration::from_secs(5), &|| !dialogs().is_empty());
+        dialogs()[0].response(gtk4::ResponseType::Cancel);
+        drive("cancel dialog closed", Duration::from_secs(5), &|| dialogs().is_empty());
+        assert!(!git(&["stash", "list"]).trim().is_empty(), "Cancel must not drop the stash");
+
+        state.borrow_mut().git_pending_stash_drop = Some(entry);
+        state.borrow_mut().git_stash_drop_dialog();
+        drive("accept dialog shown", Duration::from_secs(5), &|| !dialogs().is_empty());
+        dialogs()[0].response(gtk4::ResponseType::Accept);
+        drive("stash dropped after Accept", Duration::from_secs(10), &|| {
+            !state.borrow().model.git_busy && git(&["stash", "list"]).trim().is_empty()
+        });
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
