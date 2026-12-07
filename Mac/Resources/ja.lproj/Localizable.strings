@@ -259,6 +259,17 @@
 "command.save_all" = "すべて保存";
 "command.toggle_comment" = "行コメントを切り替え";
 "command.send_selection_ai" = "選択範囲を AI アシスタントへ送信";
+"command.format_menu" = "書式";
+"command.format_bold" = "太字";
+"command.format_italic" = "斜体";
+"command.format_emphasis" = "強調";
+"command.format_typewriter" = "等幅";
+"command.format_underline" = "下線";
+"command.format_inline_math" = "インライン数式";
+"command.format_display_math" = "別行立て数式";
+"command.format_environment" = "環境で囲む…";
+"command.format_environment_name" = "環境名";
+"command.format_wrap" = "囲む";
 "command.build_menu" = "ビルド";
 "command.clean" = "生成ファイルを削除";
 "command.run_custom" = "カスタムコマンドを実行";
