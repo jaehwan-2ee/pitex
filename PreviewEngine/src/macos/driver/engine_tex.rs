@@ -1119,7 +1119,7 @@ unsafe extern "C" fn need_snapshot(
         }
         last_time = (*self_0).processes[(process - 1 as ::core::ffi::c_int) as usize].fork_time;
     } else {
-        if !xdv_index_output_started((*self_0).dvi) {
+        if !eager && !xdv_index_output_started((*self_0).dvi) {
             return 0 as ::core::ffi::c_int != 0;
         }
         last_time = 0 as ::core::ffi::c_int;
@@ -1852,7 +1852,7 @@ unsafe extern "C" fn compute_fences(
     mut offset: ::core::ffi::c_int,
 ) -> ::core::ffi::c_int {
     (*self_0).fence_pos = -(1 as ::core::ffi::c_int);
-    if trace <= 0 as ::core::ffi::c_int {
+    if trace <= 0 as ::core::ffi::c_int || trace <= (*self_0).snapshot_barrier {
         return trace;
     }
     if (*get_process(self_0)).trace_len <= trace {
@@ -1890,7 +1890,8 @@ unsafe extern "C" fn compute_fences(
         -(1 as ::core::ffi::c_int)
     };
     while trace > target_trace && (*self_0).fence_pos < 15 as ::core::ffi::c_int {
-        if (*(*self_0).trace.offset(trace as isize)).time <= time
+        if trace > (*self_0).snapshot_barrier
+            && (*(*self_0).trace.offset(trace as isize)).time <= time
             && possible_fence((*self_0).trace.offset(trace as isize) as *mut trace_entry_t)
                 as ::core::ffi::c_int
                 != 0
@@ -2691,6 +2692,64 @@ mod checkpoint_tests {
                 begin_document_line(&raw mut eng, &raw mut entry, &raw mut buf, pos, avail_n),
                 pos as ssize_t
             );
+        }
+    }
+
+    #[test]
+    fn need_snapshot_first_checkpoint_allows_eager_before_output_and_defers_speculative() {
+        unsafe {
+            let dvi = xdv_index_new();
+            let mut eng: tex_engine = std::mem::zeroed();
+            eng.dvi = dvi;
+            eng.snapshot_barrier = -1;
+            eng.fence_pos = -1;
+            eng.process_count = 1;
+            eng.processes[0] = proc_entry(10, false, 0);
+
+            assert!(!need_snapshot(&raw mut eng, 9_000_000, false));
+            assert!(need_snapshot(&raw mut eng, 100, true));
+
+            let preamble: [u8; 15] = [247, 7, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 3, 232, 0];
+            xdv_index_update(dvi, preamble.as_ptr(), preamble.len());
+            assert!(!need_snapshot(&raw mut eng, SNAPSHOT_TOKEN_INTERVAL, false));
+            assert!(need_snapshot(&raw mut eng, SNAPSHOT_TOKEN_INTERVAL + 1, false));
+
+            eng.snapshot_barrier = 10;
+            assert!(!need_snapshot(&raw mut eng, 100, true));
+            assert!(!need_snapshot(&raw mut eng, 9_000_000, false));
+
+            xdv_index_free(dvi);
+        }
+    }
+
+    #[test]
+    fn compute_fences_skips_positions_at_or_before_snapshot_barrier() {
+        unsafe {
+            let mut entries: [fileentry_t; 5] = std::mem::zeroed();
+            for entry in &mut entries {
+                entry.saved.level = FILE_READ;
+            }
+            let mut trace: [trace_entry_t; 5] = std::mem::zeroed();
+            for (i, slot) in trace.iter_mut().enumerate() {
+                slot.entry = &raw mut entries[i];
+                slot.seen = 0;
+                slot.time = (i as i32 + 1) * 1_000;
+            }
+
+            let mut eng: tex_engine = std::mem::zeroed();
+            eng.trace = trace.as_mut_ptr();
+            eng.trace_cap = trace.len() as i32;
+            eng.process_count = 1;
+            eng.processes[0] = proc_entry(5, false, 0);
+            eng.snapshot_barrier = 2;
+
+            assert_eq!(compute_fences(&raw mut eng, 2, 128), 2);
+            assert_eq!(eng.fence_pos, -1);
+
+            assert_eq!(compute_fences(&raw mut eng, 4, 128), -1);
+            assert_eq!(eng.fence_pos, 1);
+            assert_eq!(eng.fences[0].entry, &raw mut entries[4]);
+            assert_eq!(eng.fences[1].entry, &raw mut entries[3]);
         }
     }
 }
