@@ -1647,30 +1647,30 @@ impl AppState {
             let painter = Rc::new(crate::highlight::Highlighter { index: None, spell: None });
             editor.apply_highlight(revision, painter, None);
             self.apply_tag_colors();
-            return;
-        }
-        // `% !TEX spellcheck = en_GB` in the document's header picks its dictionary.
-        let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !snapshot.text.is_empty())
-            .then(|| {
-                crate::spell::document_language(
-                    build_core::TeXMagicComments::parse_header(&snapshot.text).spellcheck,
-                    self.store.spell_check_language(),
-                )
-            });
-        let mut highlight = self.highlight.borrow_mut();
-        let update = crate::highlight::Highlight::update(&mut highlight, &snapshot.text, dialect, spell_language);
-        highlight.as_mut().unwrap().set_revision(revision);
-        let current = highlight.as_ref().unwrap();
-        if let Some(fold) = &self.fold {
-            match &update {
-                Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
-                _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
+        } else {
+            // `% !TEX spellcheck = en_GB` in the document's header picks its dictionary.
+            let spell_language = (self.store.spell_check() && dialect == TeXDialect::Latex && !snapshot.text.is_empty())
+                .then(|| {
+                    crate::spell::document_language(
+                        build_core::TeXMagicComments::parse_header(&snapshot.text).spellcheck,
+                        self.store.spell_check_language(),
+                    )
+                });
+            let mut highlight = self.highlight.borrow_mut();
+            let update = crate::highlight::Highlight::update(&mut highlight, &snapshot.text, dialect, spell_language);
+            highlight.as_mut().unwrap().set_revision(revision);
+            let current = highlight.as_ref().unwrap();
+            if let Some(fold) = &self.fold {
+                match &update {
+                    Some(update) if !update.fold_touched => fold.cancel_scheduled_recompute(),
+                    _ => fold.recompute_from_index(&current.index.borrow(), &snapshot.text),
+                }
             }
+            editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
+            drop(highlight);
+            self.apply_tag_colors();
+            self.update_env_match();
         }
-        editor.apply_highlight(revision, current.painter(), update.map(|update| update.changed));
-        drop(highlight);
-        self.apply_tag_colors();
-        self.update_env_match();
         self.refresh_merge_conflict_banner(snapshot.text.as_str());
         self.sync_split_pane();
     }
@@ -16986,6 +16986,60 @@ mod split_editor_tests {
         // Toggle off closes passive pane.
         state.borrow_mut().toggle_split_editor();
         assert!(state.borrow().editor_split.is_none());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn markdown_rehighlight_updates_conflict_banner_and_split_pane() {
+        let root = std::env::temp_dir().join(format!("pitex-md-split-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let md = root.join("notes.md");
+        let conflicted = "# Notes\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n";
+        std::fs::write(&md, conflicted).unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.MarkdownSplitTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "md-split-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        state.borrow_mut().open_selected(md);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let context = glib::MainContext::default();
+        while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let banner_visible = || {
+            UI.with(|ui| ui.merge_conflict_banner.borrow().as_ref().unwrap().is_visible())
+        };
+        assert!(banner_visible(), "conflict banner should be visible for conflicted Markdown");
+
+        state.borrow_mut().toggle_split_editor();
+        let updated = "# Notes\nresolved\n";
+        {
+            let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+            buf.set_text(updated);
+        }
+        state.borrow_mut().rehighlight();
+        let passive_text = UI.with(|ui| {
+            let view = ui.split_view.borrow().clone().unwrap();
+            let buf = view.buffer();
+            buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string()
+        });
+        assert_eq!(passive_text, updated, "passive split pane must sync after Markdown edit");
+        assert!(!banner_visible(), "conflict banner should hide once Markdown conflict is resolved");
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
