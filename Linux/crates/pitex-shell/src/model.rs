@@ -526,6 +526,11 @@ pub enum WorkspaceMessage {
         request: u64,
         text: Option<String>,
     },
+    /// Background `git_core::gutter_diff` finished for `generation`.
+    GitGutterDiffComputed {
+        generation: u64,
+        marks: std::collections::BTreeMap<usize, git_core::GitGutterMark>,
+    },
     /// `blame_line` — blame annotation for the active caret line.
     GitBlameLoaded {
         path: PathBuf,
@@ -799,6 +804,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
             Self::GitHeadLoaded { .. } => write!(f, "GitHeadLoaded"),
+            Self::GitGutterDiffComputed { .. } => write!(f, "GitGutterDiffComputed"),
             Self::GitBlameLoaded { .. } => write!(f, "GitBlameLoaded"),
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
             Self::LintFinished { result, .. } => write!(f, "LintFinished({result:?})"),

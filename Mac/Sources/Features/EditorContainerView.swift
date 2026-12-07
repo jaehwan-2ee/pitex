@@ -754,10 +754,12 @@ final class LineNumberGutterView: NSView {
     var gitHeadText: String? {
         didSet {
             guard gitHeadText != oldValue else { return }
-            refreshGitMarks()
+            scheduleGitMarksRefresh(debounced: false)
         }
     }
     private var gitMarks: [Int: GitGutterMark] = [:]
+    nonisolated(unsafe) private var gitDiffTask: Task<Void, Never>?
+    private var gitDiffGeneration: UInt64 = 0
     /// Triangle rects in view coordinates, rebuilt each draw for hit-testing.
     private var triangleRects: [(rect: NSRect, line: Int)] = []
     /// Issue dot hover areas in view coordinates, rebuilt each draw.
@@ -788,7 +790,7 @@ final class LineNumberGutterView: NSView {
             object: textView,
             queue: .main
         ) { [weak self] _ in
-            self?.refreshGitMarks()
+            self?.scheduleGitMarksRefresh(debounced: true)
             self?.needsDisplay = true
         })
         if let storage = textView.textStorage {
@@ -796,8 +798,10 @@ final class LineNumberGutterView: NSView {
                 forName: NSTextStorage.didProcessEditingNotification,
                 object: storage,
                 queue: .main
-            ) { [weak self] _ in
-                self?.refreshGitMarks()
+            ) { [weak self] notification in
+                guard let storage = notification.object as? NSTextStorage,
+                      storage.editedMask.contains(.editedCharacters) else { return }
+                self?.scheduleGitMarksRefresh(debounced: true)
             })
         }
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -818,6 +822,7 @@ final class LineNumberGutterView: NSView {
     required init?(coder: NSCoder) { nil }
 
     deinit {
+        gitDiffTask?.cancel()
         observers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
@@ -1017,16 +1022,32 @@ final class LineNumberGutterView: NSView {
         path.fill()
     }
 
-    private func refreshGitMarks() {
-        let next: [Int: GitGutterMark]
-        if let head = gitHeadText, let text = textView?.string {
-            next = GitSupport.gutterDiff(head: head, current: text)
-        } else {
-            next = [:]
+    private func scheduleGitMarksRefresh(debounced: Bool) {
+        gitDiffTask?.cancel()
+        gitDiffTask = nil
+        gitDiffGeneration &+= 1
+        let generation = gitDiffGeneration
+        guard gitHeadText != nil else {
+            if !gitMarks.isEmpty {
+                gitMarks = [:]
+                needsDisplay = true
+            }
+            return
         }
-        if next != gitMarks {
-            gitMarks = next
-            needsDisplay = true
+        gitDiffTask = Task { @MainActor [weak self] in
+            if debounced {
+                try? await Task.sleep(for: EditorTiming.analysisDebounce)
+            }
+            guard let self, !Task.isCancelled, self.gitDiffGeneration == generation,
+                  let head = self.gitHeadText, let text = self.textView?.string else { return }
+            let next = await Task.detached(priority: .utility) {
+                GitSupport.gutterDiff(head: head, current: text)
+            }.value
+            guard !Task.isCancelled, self.gitDiffGeneration == generation else { return }
+            if next != self.gitMarks {
+                self.gitMarks = next
+                self.needsDisplay = true
+            }
         }
     }
 
