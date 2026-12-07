@@ -458,6 +458,7 @@ struct WorkspaceView: View {
                 completesDelimiters: settingsStore.settings.editor.completesDelimiters,
                 spellCheckLanguage: settingsStore.spellCheckLanguage,
                 applySpellCheckLanguage: SettingsStore.applySpellCheckLanguage,
+                snippetLibrary: settingsStore.snippets,
                 completion: workspace.completion,
                 onSyncRequest: { line, column in
                     Task { await workspace.syncForward(line: line, column: column) }

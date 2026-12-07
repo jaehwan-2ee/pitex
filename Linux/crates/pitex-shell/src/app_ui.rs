@@ -1845,6 +1845,22 @@ impl AppState {
                 move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
             }),
         );
+
+        install_snippet_key(
+            editor.view(),
+            Rc::new({
+                let editor = Rc::downgrade(editor);
+                move || editor.upgrade().is_some_and(|editor| editor.has_marked_text())
+            }),
+            Rc::new(|| {
+                STATE.with(|s| {
+                    s.borrow()
+                        .as_ref()
+                        .and_then(|st| st.try_borrow().ok().map(|st| st.store.snippets()))
+                        .unwrap_or_else(|| editor_feature::snippets::DEFAULT_SNIPPETS.to_string())
+                })
+            }),
+        );
     }
 
     /// After any text-affecting change: footer, save button, structure lists.
@@ -3342,6 +3358,218 @@ impl AppState {
         dialog.present();
         entry.grab_focus();
         entry.select_region(0, -1);
+    }
+
+    /// Inserts `text` at the caret (replacing any selection) as one undo step.
+    pub fn insert_at_caret_action(&mut self, text: &str) {
+        if self.editor_stack_child() != "editor" {
+            return;
+        }
+        let Some(editor) = self.editor.clone() else { return };
+        if !editor.view().is_editable() || editor.has_marked_text() {
+            return;
+        }
+        let buffer = editor.buffer().clone();
+        buffer.begin_user_action();
+        if let Some((mut start, mut end)) = buffer.selection_bounds() {
+            buffer.delete(&mut start, &mut end);
+        }
+        let mut at = buffer.iter_at_mark(&buffer.get_insert());
+        buffer.insert(&mut at, text);
+        buffer.end_user_action();
+        editor.view().scroll_mark_onscreen(&buffer.get_insert());
+        self.refresh_after_document_change();
+        editor.view().grab_focus();
+    }
+
+    /// Insert → Table… — `insertTable()`.
+    #[allow(deprecated)]
+    pub fn insert_table_dialog(&mut self) {
+        if self.editor_stack_child() != "editor" {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else { return };
+        if !editor.view().is_editable() || editor.has_marked_text() {
+            return;
+        }
+        let booktabs_loaded = editor_feature::snippets::loads_booktabs(&editor.text());
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Other,
+            gtk4::ButtonsType::None,
+            &tr(lang, "command.insert_table"),
+        );
+        let grid = gtk4::Grid::builder()
+            .row_spacing(8)
+            .column_spacing(12)
+            .margin_top(6)
+            .build();
+        let rows = gtk4::SpinButton::with_range(1.0, 100.0, 1.0);
+        rows.set_value(3.0);
+        let cols = gtk4::SpinButton::with_range(1.0, 26.0, 1.0);
+        cols.set_value(3.0);
+        let align_labels = [
+            tr(lang, "insert.align_left"),
+            tr(lang, "insert.align_center"),
+            tr(lang, "insert.align_right"),
+        ];
+        let align_refs: Vec<&str> = align_labels.iter().map(String::as_str).collect();
+        let align = gtk4::DropDown::from_strings(&align_refs);
+        align.set_selected(1);
+        let booktabs = gtk4::CheckButton::with_label(&tr(lang, "insert.booktabs"));
+        booktabs.set_active(true);
+        let hint = gtk4::Label::new(Some(&tr(lang, "insert.booktabs_hint")));
+        hint.set_halign(gtk4::Align::Start);
+        hint.add_css_class("caption");
+        hint.add_css_class("dim-label");
+        hint.set_visible(!booktabs_loaded);
+        {
+            let hint = hint.clone();
+            booktabs.connect_toggled(move |b| hint.set_visible(b.is_active() && !booktabs_loaded));
+        }
+        let caption = gtk4::Entry::new();
+        let label = gtk4::Entry::new();
+        label.set_activates_default(true);
+        let add_row = |row: i32, key: &str, widget: &gtk4::Widget| {
+            let lbl = gtk4::Label::new(Some(&tr(lang, key)));
+            lbl.set_halign(gtk4::Align::End);
+            grid.attach(&lbl, 0, row, 1, 1);
+            grid.attach(widget, 1, row, 1, 1);
+        };
+        add_row(0, "insert.rows", rows.upcast_ref());
+        add_row(1, "insert.columns", cols.upcast_ref());
+        add_row(2, "insert.alignment", align.upcast_ref());
+        grid.attach(&booktabs, 1, 3, 1, 1);
+        grid.attach(&hint, 1, 4, 1, 1);
+        add_row(5, "insert.caption", caption.upcast_ref());
+        add_row(6, "insert.label", label.upcast_ref());
+        dialog.message_area().downcast::<gtk4::Box>().unwrap().append(&grid);
+        dialog.add_button(&tr(lang, "workspace.prompt_cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "insert.insert"), gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let alignment = match align.selected() {
+                    0 => 'l',
+                    2 => 'r',
+                    _ => 'c',
+                };
+                let snippet = editor_feature::snippets::table_snippet(
+                    rows.value() as usize,
+                    cols.value() as usize,
+                    alignment,
+                    booktabs.is_active(),
+                    caption.text().trim(),
+                    label.text().trim(),
+                );
+                with_app_state_mut(move |st| st.insert_at_caret_action(&snippet));
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    /// Insert → Figure… — `insertFigure()`.
+    #[allow(deprecated)]
+    pub fn insert_figure_dialog(&mut self) {
+        if self.editor_stack_child() != "editor" {
+            return;
+        }
+        let Some(editor) = self.editor.as_ref() else { return };
+        if !editor.view().is_editable() || editor.has_marked_text() {
+            return;
+        }
+        let (Some(root), Some(document)) = (self.model.project_url.clone(), self.model.active_document_url.clone()) else {
+            return;
+        };
+        let doc_dir = document.parent().unwrap_or(&root).to_path_buf();
+        let lang = self.language;
+        let window = UI.with(|ui| ui.window.borrow().clone());
+        let dialog = gtk4::MessageDialog::new(
+            window.as_ref().map(|w| w.upcast_ref::<gtk4::Window>()),
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Other,
+            gtk4::ButtonsType::None,
+            &tr(lang, "command.insert_figure"),
+        );
+        let grid = gtk4::Grid::builder()
+            .row_spacing(8)
+            .column_spacing(12)
+            .margin_top(6)
+            .build();
+        let path_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let path_entry = gtk4::Entry::new();
+        path_entry.set_hexpand(true);
+        let choose_btn = gtk4::Button::with_label(&tr(lang, "insert.choose"));
+        path_box.append(&path_entry);
+        path_box.append(&choose_btn);
+        {
+            let path_entry = path_entry.clone();
+            let dialog_weak = dialog.downgrade();
+            let root = root.clone();
+            let doc_dir = doc_dir.clone();
+            choose_btn.connect_clicked(move |_| {
+                let path_entry = path_entry.clone();
+                let root = root.clone();
+                let doc_dir = doc_dir.clone();
+                let parent = dialog_weak.upgrade().map(|d| d.upcast::<gtk4::Window>());
+                let root_cb = root.clone();
+                compat::pick_image_file(parent.as_ref(), &tr(lang, "insert.image"), &root, move |chosen| {
+                    if WorkspaceModel::relative_path(&chosen, &root_cb).is_ok() {
+                        if let Some(rel) = crate::workspace_ops::relative_path_between(&doc_dir, &chosen) {
+                            path_entry.set_text(&rel);
+                        }
+                    }
+                });
+            });
+        }
+        let width = gtk4::SpinButton::with_range(0.1, 1.0, 0.05);
+        width.set_digits(2);
+        width.set_value(0.8);
+        let caption = gtk4::Entry::new();
+        let label = gtk4::Entry::new();
+        let placement = gtk4::Entry::new();
+        placement.set_text("htbp");
+        placement.set_activates_default(true);
+        let add_row = |row: i32, key: &str, widget: &gtk4::Widget| {
+            let lbl = gtk4::Label::new(Some(&tr(lang, key)));
+            lbl.set_halign(gtk4::Align::End);
+            grid.attach(&lbl, 0, row, 1, 1);
+            grid.attach(widget, 1, row, 1, 1);
+        };
+        add_row(0, "insert.image", path_box.upcast_ref());
+        add_row(1, "insert.width", width.upcast_ref());
+        add_row(2, "insert.caption", caption.upcast_ref());
+        add_row(3, "insert.label", label.upcast_ref());
+        add_row(4, "insert.placement", placement.upcast_ref());
+        dialog.message_area().downcast::<gtk4::Box>().unwrap().append(&grid);
+        dialog.add_button(&tr(lang, "workspace.prompt_cancel"), gtk4::ResponseType::Cancel);
+        dialog
+            .add_button(&tr(lang, "insert.insert"), gtk4::ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(gtk4::ResponseType::Accept);
+        dialog.connect_response(move |d, response| {
+            if response == gtk4::ResponseType::Accept {
+                let path = path_entry.text().trim().to_string();
+                if !path.is_empty() {
+                    let snippet = editor_feature::snippets::figure_snippet(
+                        &path,
+                        width.value(),
+                        caption.text().trim(),
+                        label.text().trim(),
+                        placement.text().trim(),
+                    );
+                    with_app_state_mut(move |st| st.insert_at_caret_action(&snippet));
+                }
+            }
+            d.close();
+        });
+        dialog.present();
     }
 
     /// Edit → Send Selection to AI — `sendSelectionToAssistant()`: reveal the
@@ -8512,6 +8740,191 @@ pub fn install_list_item_key(
     keys
 }
 
+struct GtkSnippetSession {
+    span: (gtk4::TextMark, gtk4::TextMark),
+    stops: Vec<(gtk4::TextMark, gtk4::TextMark)>,
+    current: usize,
+}
+
+impl GtkSnippetSession {
+    fn clear(self, buffer: &gtk4::TextBuffer) {
+        buffer.delete_mark(&self.span.0);
+        buffer.delete_mark(&self.span.1);
+        for (s, e) in self.stops {
+            buffer.delete_mark(&s);
+            buffer.delete_mark(&e);
+        }
+    }
+
+    fn select_current(&self, buffer: &gtk4::TextBuffer, view: &sourceview5::View) {
+        let (s, e) = &self.stops[self.current];
+        let start = buffer.iter_at_mark(s);
+        let end = buffer.iter_at_mark(e);
+        buffer.select_range(&start, &end);
+        view.scroll_mark_onscreen(&buffer.get_insert());
+    }
+}
+
+/// Tab expands a snippet trigger before the caret and steps through its tab
+/// stops (`Shift+Tab` previous, `Escape` exits). Uses `TextMark` pairs so edits
+/// inside a stop automatically shift later stops. Multi-line Tab-indent keeps
+/// its default behaviour when no trigger or session applies.
+pub fn install_snippet_key(
+    view: &sourceview5::View,
+    has_marked_text: Rc<dyn Fn() -> bool>,
+    snippets_text: Rc<dyn Fn() -> String>,
+) -> gtk4::EventControllerKey {
+    let popup_visible = Rc::new(Cell::new(false));
+    {
+        let flag = popup_visible.clone();
+        view.completion().connect_show(move |_| flag.set(true));
+    }
+    {
+        let flag = popup_visible.clone();
+        view.completion().connect_hide(move |_| flag.set(false));
+    }
+    let session: Rc<RefCell<Option<GtkSnippetSession>>> = Rc::new(RefCell::new(None));
+    let navigating = Rc::new(Cell::new(false));
+    {
+        let session = session.clone();
+        let navigating = navigating.clone();
+        view.buffer().connect_mark_set(move |buffer, location, mark| {
+            if navigating.get() || mark != &buffer.get_insert() {
+                return;
+            }
+            let outside = session.borrow().as_ref().is_some_and(|s| {
+                let start = buffer.iter_at_mark(&s.span.0).offset();
+                let end = buffer.iter_at_mark(&s.span.1).offset();
+                let at = location.offset();
+                at < start || at > end
+            });
+            if outside {
+                if let Some(old) = session.borrow_mut().take() {
+                    old.clear(buffer);
+                }
+            }
+        });
+    }
+    let keys = gtk4::EventControllerKey::new();
+    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = view.downgrade();
+    keys.connect_key_pressed(move |_, key, _code, state| {
+        let forbidden = gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK
+            | gdk::ModifierType::HYPER_MASK
+            | gdk::ModifierType::META_MASK;
+        let Some(view) = weak.upgrade() else { return glib::Propagation::Proceed };
+        let ghost_visible = UI.with(|ui| ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible()));
+        if state.intersects(forbidden) || !view.is_editable() || has_marked_text() || popup_visible.get() || ghost_visible {
+            return glib::Propagation::Proceed;
+        }
+        let buffer = view.buffer();
+        if key == gdk::Key::Escape {
+            if let Some(old) = session.borrow_mut().take() {
+                old.clear(&buffer);
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+        let is_backtab = key == gdk::Key::ISO_Left_Tab
+            || (key == gdk::Key::Tab && state.contains(gdk::ModifierType::SHIFT_MASK));
+        if is_backtab {
+            let mut active = session.borrow_mut();
+            if let Some(s) = active.as_mut() {
+                if s.current > 0 {
+                    s.current -= 1;
+                }
+                navigating.set(true);
+                s.select_current(&buffer, &view);
+                navigating.set(false);
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
+        if key != gdk::Key::Tab || state.contains(gdk::ModifierType::SHIFT_MASK) {
+            return glib::Propagation::Proceed;
+        }
+        if session.borrow().is_some() {
+            let finish = {
+                let mut active = session.borrow_mut();
+                let s = active.as_mut().unwrap();
+                if s.current + 1 < s.stops.len() {
+                    s.current += 1;
+                    navigating.set(true);
+                    s.select_current(&buffer, &view);
+                    navigating.set(false);
+                    s.current + 1 == s.stops.len()
+                } else {
+                    true
+                }
+            };
+            if finish {
+                if let Some(old) = session.borrow_mut().take() {
+                    old.clear(&buffer);
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        if buffer.has_selection() {
+            return glib::Propagation::Proceed;
+        }
+        let caret = buffer.iter_at_mark(&buffer.get_insert());
+        let mut line_start = caret;
+        line_start.set_line_offset(0);
+        let before = buffer.text(&line_start, &caret, false).to_string();
+        let (snippets, _) = editor_feature::snippets::parse_library(&snippets_text());
+        let Some(snippet) = editor_feature::snippets::snippet_for_trigger(&before, &snippets) else {
+            return glib::Propagation::Proceed;
+        };
+        let indent_len = before.len() - before.trim_start_matches([' ', '\t']).len();
+        let indent = &before[..indent_len];
+        let parsed = editor_feature::snippets::parse_body(&snippet.body, indent);
+        let trigger_chars = snippet.trigger.chars().count() as i32;
+        let insert_offset = caret.offset() - trigger_chars;
+        buffer.begin_user_action();
+        let mut del_start = buffer.iter_at_offset(insert_offset);
+        let mut del_end = caret;
+        buffer.delete(&mut del_start, &mut del_end);
+        let mut at = buffer.iter_at_offset(insert_offset);
+        buffer.insert(&mut at, &parsed.text);
+        buffer.end_user_action();
+        let span_start = buffer.create_mark(None, &buffer.iter_at_offset(insert_offset), true);
+        let span_end = buffer.create_mark(
+            None,
+            &buffer.iter_at_offset(insert_offset + parsed.text.chars().count() as i32),
+            false,
+        );
+        let stops: Vec<(gtk4::TextMark, gtk4::TextMark)> = parsed
+            .stops
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let s_off = insert_offset + parsed.text[..r.start].chars().count() as i32;
+                let e_off = insert_offset + parsed.text[..r.end].chars().count() as i32;
+                // Only stop 0 uses left-gravity start so adjacent empty stops ($1$2 / $1$0)
+                // shift past text typed in stop 0 instead of swallowing it.
+                (
+                    buffer.create_mark(None, &buffer.iter_at_offset(s_off), idx == 0),
+                    buffer.create_mark(None, &buffer.iter_at_offset(e_off), false),
+                )
+            })
+            .collect();
+        let new_session = GtkSnippetSession { span: (span_start, span_end), stops, current: 0 };
+        navigating.set(true);
+        new_session.select_current(&buffer, &view);
+        navigating.set(false);
+        if new_session.stops.len() > 1 {
+            *session.borrow_mut() = Some(new_session);
+        } else {
+            new_session.clear(&buffer);
+        }
+        glib::Propagation::Stop
+    });
+    view.add_controller(keys.clone().upcast::<gtk4::EventController>());
+    keys
+}
+
 /// Pairs an opener as the view inserts it at the caret, when it is the
 /// character the key press announced in `typed`.
 pub fn connect_auto_pair_insert(buffer: &gtk4::TextBuffer, typed: Rc<Cell<Option<char>>>) {
@@ -10409,6 +10822,10 @@ fn build_chrome(
         Some(&tr(lang, "command.toggle_comment")),
         Some("win.comment"),
     );
+    let insert_menu = gio::Menu::new();
+    insert_menu.append(Some(&tr(lang, "command.insert_table")), Some("win.inserttable"));
+    insert_menu.append(Some(&tr(lang, "command.insert_figure")), Some("win.insertfigure"));
+    edit_section.append_submenu(Some(&tr(lang, "command.insert_menu")), &insert_menu);
     edit_section.append(
         Some(&tr(lang, "command.toggle_fold")),
         Some("win.togglefold"),
@@ -10689,6 +11106,18 @@ fn build_chrome(
         wrapenv_action.connect_activate(move |_, _| state.borrow_mut().wrap_environment_dialog());
     }
     window.add_action(&wrapenv_action);
+    let insert_table_action = gio::SimpleAction::new("inserttable", None);
+    {
+        let state = state.clone();
+        insert_table_action.connect_activate(move |_, _| state.borrow_mut().insert_table_dialog());
+    }
+    window.add_action(&insert_table_action);
+    let insert_figure_action = gio::SimpleAction::new("insertfigure", None);
+    {
+        let state = state.clone();
+        insert_figure_action.connect_activate(move |_, _| state.borrow_mut().insert_figure_dialog());
+    }
+    window.add_action(&insert_figure_action);
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();

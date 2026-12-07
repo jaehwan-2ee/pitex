@@ -3083,6 +3083,67 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     editing.add(&minimap_row);
     editor.add(&editing);
 
+    let snippets_group = adw::PreferencesGroup::new();
+    snippets_group.set_title(&tr(lang, "settings.editor.snippets"));
+    snippets_group.set_description(Some(&tr(lang, "settings.editor.snippets_hint")));
+    let snippets_view = gtk4::TextView::new();
+    snippets_view.set_monospace(true);
+    snippets_view.set_top_margin(6);
+    snippets_view.set_bottom_margin(6);
+    snippets_view.set_left_margin(8);
+    snippets_view.set_right_margin(8);
+    let snippets_buf = snippets_view.buffer();
+    snippets_buf.set_text(&state.borrow().store.snippets());
+    let snippets_scroll = gtk4::ScrolledWindow::builder()
+        .min_content_height(180)
+        .max_content_height(260)
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .child(&snippets_view)
+        .build();
+    snippets_scroll.add_css_class("card");
+    let snippets_errors = gtk4::Label::new(None);
+    snippets_errors.set_halign(gtk4::Align::Start);
+    snippets_errors.set_wrap(true);
+    snippets_errors.add_css_class("caption");
+    snippets_errors.add_css_class("error");
+    let format_snippet_errors = move |text: &str| -> String {
+        let (_, errors) = editor_feature::snippets::parse_library(text);
+        errors
+            .iter()
+            .map(|e| {
+                let reason_key = match e.kind {
+                    editor_feature::snippets::SnippetErrorKind::MissingTrigger => "settings.editor.snippet_error.missing_trigger",
+                    editor_feature::snippets::SnippetErrorKind::InvalidTrigger => "settings.editor.snippet_error.invalid_trigger",
+                    editor_feature::snippets::SnippetErrorKind::DuplicateTrigger => "settings.editor.snippet_error.duplicate_trigger",
+                    editor_feature::snippets::SnippetErrorKind::Unterminated => "settings.editor.snippet_error.unterminated",
+                    editor_feature::snippets::SnippetErrorKind::StrayText => "settings.editor.snippet_error.stray_text",
+                };
+                crate::l10n::trn(lang, "settings.editor.snippet_error", &[&e.line.to_string(), &tr(lang, reason_key)])
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let initial_err = format_snippet_errors(&state.borrow().store.snippets());
+    snippets_errors.set_text(&initial_err);
+    snippets_errors.set_visible(!initial_err.is_empty());
+    {
+        let state = state.clone();
+        let snippets_errors = snippets_errors.clone();
+        snippets_buf.connect_changed(move |buf| {
+            let text = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
+            let err = format_snippet_errors(&text);
+            snippets_errors.set_text(&err);
+            snippets_errors.set_visible(!err.is_empty());
+            with_state_mut(&state, move |s| s.store.set_snippets(&text));
+        });
+    }
+    let snippets_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    snippets_box.append(&snippets_scroll);
+    snippets_box.append(&snippets_errors);
+    snippets_group.add(&snippets_box);
+    editor.add(&snippets_group);
+
     let session_group = adw::PreferencesGroup::new();
     session_group.set_title(&tr(lang, "settings.editor.session"));
     // `Stepper(..., value: tabWidthBinding, in: 1...16)`

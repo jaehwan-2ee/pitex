@@ -295,19 +295,38 @@ private final class SessionTextView: NSTextView {
         return true
     }
 
-    /// Tab indents every line of a multi-line selection; otherwise it types a tab.
+    /// The user snippet library (`SnippetLibrary.preferenceKey`), parsed on Tab.
+    var snippetLibrary = SnippetLibrary.defaultText
+    private var snippetSession: SnippetSession?
+    nonisolated(unsafe) private var snippetEditObserver: (any NSObjectProtocol)?
+
+    deinit {
+        if let observer = snippetEditObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Tab walks an expanded snippet's stops, expands a trigger word before
+    /// the caret, indents every line of a multi-line selection, or types a tab.
     /// With `insertsSpaces` that is spaces to the next tab stop.
     override func insertTab(_ sender: Any?) {
-        let text = string as NSString
         guard !hasMarkedText() else { return super.insertTab(sender) }
-        guard text.rangeOfCharacter(from: .newlines, options: [], range: selectedRange()).location == NSNotFound else {
+        if !isCompleting, selectedRanges.count == 1, snippetSession != nil { return moveSnippetStop(1) }
+        let selection = selectedRange()
+        if !isCompleting, selectedRanges.count == 1, selection.length == 0,
+           let expansion = SnippetText.expansion(text: string, caret: selection.location,
+                                                 snippets: SnippetLibrary.parse(snippetLibrary).snippets) {
+            return expandSnippet(expansion)
+        }
+        let text = string as NSString
+        guard text.rangeOfCharacter(from: .newlines, options: [], range: selection).location == NSNotFound else {
             return shiftSelectedLines(outdent: false)
         }
         // Several carets keep AppKit's per-range insert.
         guard selectedRanges.count == 1 else { return super.insertTab(sender) }
         insertText(EditorText.tabInsertion(lineBeforeCaret: lineBeforeCaret(), tabWidth: tabWidth,
                                            insertsSpaces: insertsSpaces),
-                   replacementRange: selectedRange())
+                   replacementRange: selection)
     }
 
     /// Return on an `\item` line continues (or, when empty, ends) the list;
@@ -335,10 +354,66 @@ private final class SessionTextView: NSTextView {
         return text.substring(with: NSRange(location: lineStart, length: location - lineStart))
     }
 
-    /// Shift+Tab outdents the selected lines (or the caret's line) instead of moving focus.
+    /// Shift+Tab goes back one snippet stop, or outdents the selected lines
+    /// (or the caret's line) instead of moving focus.
     override func insertBacktab(_ sender: Any?) {
         guard !hasMarkedText() else { return super.insertBacktab(sender) }
+        if !isCompleting, selectedRanges.count == 1, snippetSession != nil { return moveSnippetStop(-1) }
         shiftSelectedLines(outdent: true)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if snippetSession != nil {
+            endSnippetSession()
+            return
+        }
+        super.cancelOperation(sender)
+    }
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        if let snippetSession, !stillSelecting, !snippetSession.contains(selectedRange()) { endSnippetSession() }
+    }
+
+    private func expandSnippet(_ expansion: (range: NSRange, text: String, stops: [NSRange])) {
+        guard shouldChangeText(in: expansion.range, replacementString: expansion.text) else { return }
+        endSnippetSession()
+        replaceCharacters(in: expansion.range, with: expansion.text)
+        didChangeText()
+        let session = SnippetSession(stops: expansion.stops)
+        setSelectedRange(session.current)
+        scrollRangeToVisible(session.current)
+        guard !session.isFinished, let storage = textStorage else { return }
+        snippetSession = session
+        // Every storage edit, typed or not, moves the stops or ends the session.
+        snippetEditObserver = NotificationCenter.default.addObserver(
+            forName: NSTextStorage.didProcessEditingNotification, object: storage, queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.snippetSession != nil, let storage = self.textStorage,
+                      storage.editedMask.contains(.editedCharacters) else { return }
+                let edited = storage.editedRange
+                let replaced = NSRange(location: edited.location, length: edited.length - storage.changeInLength)
+                if self.snippetSession?.noteEdit(replaced, replacementLength: edited.length) != true {
+                    self.endSnippetSession()
+                }
+            }
+        }
+    }
+
+    private func moveSnippetStop(_ step: Int) {
+        guard var session = snippetSession else { return }
+        let stop = session.move(step)
+        snippetSession = session
+        setSelectedRange(stop)
+        scrollRangeToVisible(stop)
+        if session.isFinished { endSnippetSession() }
+    }
+
+    private func endSnippetSession() {
+        snippetSession = nil
+        if let snippetEditObserver { NotificationCenter.default.removeObserver(snippetEditObserver) }
+        snippetEditObserver = nil
     }
 
     private func shiftSelectedLines(outdent: Bool) {
@@ -636,6 +711,12 @@ public final class EditorMacAdapter: NSObject, NSTextViewDelegate {
     /// Tab and auto-indent insert spaces instead of a tab character.
     public func setInsertsSpaces(_ enabled: Bool) {
         sessionTextView.insertsSpaces = enabled
+    }
+
+    /// The user snippet library text Tab expands from.
+    public var snippetLibrary: String {
+        get { sessionTextView.snippetLibrary }
+        set { sessionTextView.snippetLibrary = newValue }
     }
 
     public func applyEditorLayout(tabWidth: Int, wrapsLines: Bool, font: NSFont) {
