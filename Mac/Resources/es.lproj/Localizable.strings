@@ -266,6 +266,8 @@
 "command.save_as" = "Guardar como…";
 "command.save_all" = "Guardar todo";
 "command.toggle_comment" = "Alternar comentario de línea";
+"command.add_next_occurrence" = "Añadir siguiente coincidencia";
+"command.select_all_occurrences" = "Seleccionar todas las coincidencias";
 "command.send_selection_ai" = "Enviar selección al asistente de AI";
 "command.build_menu" = "Compilar";
 "command.clean" = "Limpiar archivos generados";

@@ -369,6 +369,7 @@ pub struct AppState {
     /// The `FoldEngine` bound to the current adapter — rebuilt per session
     /// like the macOS environment's `adapter`.
     pub fold: Option<Rc<crate::fold::FoldEngine>>,
+    pub multi_cursor: Option<Rc<crate::multi_cursor::MultiCursorController>>,
     /// The syntax index of the editor's text (see `rehighlight`).
     highlight: RefCell<Option<crate::highlight::Highlight>>,
     /// Copilot-style inline completion — a dedicated pi subprocess that
@@ -392,6 +393,7 @@ pub struct AppState {
     /// The fold chip layer currently overlaid on the editor scroller —
     /// tracked so `rebind_editor_widget` can remove the previous one.
     pub fold_chip: RefCell<Option<gtk4::DrawingArea>>,
+    pub multi_cursor_overlay: RefCell<Option<gtk4::DrawingArea>>,
     /// Last `AgentCoordinator::ui_revision` rendered by `refresh_assistant`
     /// — the transcript/picker rebuild is skipped while it matches.
     pub rendered_agent_revision: Cell<u64>,
@@ -621,6 +623,7 @@ impl AppState {
             search: None,
             project_search: ProjectSearchState::default(),
             fold: None,
+            multi_cursor: None,
             highlight: RefCell::new(None),
             completion: GhostCompletionCoordinator::new(),
             #[cfg(feature = "equation-preview")]
@@ -630,6 +633,7 @@ impl AppState {
             rename_scans: 0,
             reference_hover: crate::reference_hover::ReferenceHover::new(),
             fold_chip: RefCell::new(None),
+            multi_cursor_overlay: RefCell::new(None),
             rendered_agent_revision: Cell::new(0),
             transcript_rendered_at: Cell::new(std::time::Instant::now()),
             transcript_render_pending: Cell::new(false),
@@ -1557,6 +1561,10 @@ impl AppState {
         }));
         self.editor = Some(adapter.clone());
         self.fold = Some(fold);
+        self.multi_cursor = Some(crate::multi_cursor::MultiCursorController::new(
+            adapter.view().clone(),
+            adapter.buffer().clone(),
+        ));
         self.highlight.replace(None);
         self.refresh_issue_marks();
         // Ghost completion rebinds to the fresh view/buffer like
@@ -1640,6 +1648,13 @@ impl AppState {
                     overlay.add_overlay(fold.chip_area());
                     *self.fold_chip.borrow_mut() = Some(fold.chip_area().clone());
                 }
+                if let Some(old) = self.multi_cursor_overlay.borrow_mut().take() {
+                    overlay.remove_overlay(&old);
+                }
+                if let Some(mc) = &self.multi_cursor {
+                    overlay.add_overlay(mc.overlay());
+                    *self.multi_cursor_overlay.borrow_mut() = Some(mc.overlay().clone());
+                }
             }
         });
     }
@@ -1662,9 +1677,33 @@ impl AppState {
         // Weak: the view owns this controller — a strong capture kept every
         // replaced editor view (buffer, tags, undo history) alive.
         let view = editor.view().downgrade();
+        let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
         click.connect_pressed(move |gesture, _, x, y| {
             let state = gesture.current_event_state();
+            if state.contains(gdk::ModifierType::ALT_MASK) && !state.contains(gdk::ModifierType::CONTROL_MASK) {
+                let Some(view) = view.upgrade() else { return };
+                let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) else { return };
+                let (bx, by) = view.window_to_buffer_coords(
+                    gtk4::TextWindowType::Widget,
+                    x as i32,
+                    y as i32,
+                );
+                if let Some(iter) = view.iter_at_location(bx, by).or_else(|| {
+                    let (mut iter, _top) = view.line_at_y(by);
+                    if !iter.ends_line() {
+                        iter.forward_to_line_end();
+                    }
+                    Some(iter)
+                }) {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    mc.toggle_caret_at(iter.offset().max(0) as usize);
+                }
+                return;
+            }
             if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+                if let Some(mc) = mc.as_ref().and_then(std::rc::Weak::upgrade) {
+                    mc.clear();
+                }
                 return;
             }
             let Some(view) = view.upgrade() else { return };
@@ -1690,6 +1729,34 @@ impl AppState {
             }
         });
         editor.view().add_controller(click);
+        // Capture-phase key controller for multi-cursor editing (stands aside
+        // during IME composition or while the completion popover is open).
+        if let Some(mc) = self.multi_cursor.as_ref().map(Rc::downgrade) {
+            let editor_weak = Rc::downgrade(editor);
+            let mc_keys = gtk4::EventControllerKey::new();
+            mc_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            mc_keys.connect_key_pressed(move |_, key, _, mods| {
+                let Some(mc) = mc.upgrade() else { return glib::Propagation::Proceed };
+                if !mc.is_multi() {
+                    return glib::Propagation::Proceed;
+                }
+                if editor_weak.upgrade().is_some_and(|e| e.has_marked_text()) {
+                    return glib::Propagation::Proceed;
+                }
+                let completion_open = UI.with(|ui| {
+                    ui.ghost_label.borrow().as_ref().is_some_and(|l| l.is_visible())
+                });
+                if completion_open {
+                    return glib::Propagation::Proceed;
+                }
+                if mc.handle_key(key, mods) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            editor.view().add_controller(mc_keys);
+        }
         crate::spell::install_context_menu(editor.view(), self.language, || {
             with_app_state_mut(|st| {
                 if let Some(highlight) = st.highlight.borrow_mut().as_mut() {
@@ -3221,6 +3288,7 @@ impl AppState {
         self.search = None;
         UI.with(|ui| { if let Some(label) = ui.search_count.borrow().as_ref() { label.set_text("0 / 0"); } });
         self.fold = None;
+        self.multi_cursor = None;
         // `agent?.shutdown(); agent = nil` — terminate the agent process with
         // the project; a reopen builds a fresh coordinator and subprocess.
         self.shutdown_agent();
@@ -10151,6 +10219,14 @@ fn build_chrome(
         }
         navigation_section.append_item(&item);
     }
+    navigation_section.append(
+        Some(&tr(lang, "command.add_next_occurrence")),
+        Some("win.addnextoccurrence"),
+    );
+    navigation_section.append(
+        Some(&tr(lang, "command.select_all_occurrences")),
+        Some("win.selectalloccurrences"),
+    );
     primary.append_section(None, &navigation_section);
     let build_section = gio::Menu::new();
     build_section.append(Some(&tr(lang, "command.build")), Some("win.build"));
@@ -10316,6 +10392,8 @@ fn build_chrome(
     app.set_accels_for_action("win.saveas", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.saveall", &["<Control><Alt>s"]);
     app.set_accels_for_action("win.comment", &["<Control>slash"]);
+    app.set_accels_for_action("win.addnextoccurrence", &["<Control>d"]);
+    app.set_accels_for_action("win.selectalloccurrences", &["<Control><Shift>l"]);
     app.set_accels_for_action("win.sendsel", &["<Control><Shift>a"]);
     app.set_accels_for_action("win.build", &["<Control>b"]);
     app.set_accels_for_action("win.cancelbuild", &["<Control>period"]);
@@ -10371,6 +10449,21 @@ fn build_chrome(
         comment_action.connect_activate(move |_, _| state.borrow_mut().toggle_comment_action());
     }
     window.add_action(&comment_action);
+    for (name, all) in [("addnextoccurrence", false), ("selectalloccurrences", true)] {
+        let action = gio::SimpleAction::new(name, None);
+        let state = state.clone();
+        action.connect_activate(move |_, _| {
+            let mc = state.borrow().multi_cursor.clone();
+            if let Some(mc) = mc {
+                if all {
+                    mc.select_all_occurrences();
+                } else {
+                    mc.add_next_occurrence();
+                }
+            }
+        });
+        window.add_action(&action);
+    }
     let sendsel_action = gio::SimpleAction::new("sendsel", None);
     {
         let state = state.clone();

@@ -30,6 +30,7 @@ mod git_list;
 pub mod l10n;
 pub mod markdown_preview;
 pub mod model;
+pub mod multi_cursor;
 pub mod panes;
 pub mod pdf;
 pub mod reference_hover;

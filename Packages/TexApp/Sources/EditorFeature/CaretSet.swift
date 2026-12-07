@@ -51,6 +51,25 @@ public struct CaretSet: Equatable {
         self.init(ranges: [range], primaryIndex: 0)
     }
 
+    /// Adds a 0-length caret at `offset` (as primary), or removes it when it is
+    /// already present among multiple carets.
+    public func togglingCaret(at offset: Int) -> CaretSet {
+        if ranges.count > 1,
+           let pos = ranges.firstIndex(where: { $0.location == offset && $0.length == 0 }) {
+            var remaining = ranges
+            remaining.remove(at: pos)
+            let primary = if primaryIndex == pos {
+                min(pos, remaining.count - 1)
+            } else if primaryIndex > pos {
+                primaryIndex - 1
+            } else {
+                primaryIndex
+            }
+            return CaretSet(ranges: remaining, primaryIndex: primary)
+        }
+        return CaretSet(ranges: ranges + [NSRange(location: offset, length: 0)], primaryIndex: ranges.count)
+    }
+
     /// An empty primary selects the word around it; otherwise adds the next
     /// case-sensitive occurrence of the primary's text after it, wrapping
     /// around and skipping occurrences that overlap a selection.

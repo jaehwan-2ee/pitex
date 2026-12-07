@@ -247,6 +247,8 @@
 "command.save_as" = "Lưu thành…";
 "command.save_all" = "Lưu tất cả";
 "command.toggle_comment" = "Bật/tắt chú thích dòng";
+"command.add_next_occurrence" = "Thêm vị trí khớp tiếp theo";
+"command.select_all_occurrences" = "Chọn tất cả vị trí khớp";
 "command.send_selection_ai" = "Gửi vùng chọn tới trợ lý AI";
 "command.build_menu" = "Biên dịch";
 "command.clean" = "Xóa tệp đã tạo";

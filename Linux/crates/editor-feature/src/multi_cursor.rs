@@ -67,6 +67,28 @@ impl CaretSet {
         self.ranges.len() > 1
     }
 
+    /// Adds a 0-length caret at `offset` (as primary), or removes it when it is
+    /// already present among multiple carets.
+    pub fn toggle_caret(&self, offset: usize) -> Self {
+        if self.ranges.len() > 1 {
+            if let Some(pos) = self.ranges.iter().position(|r| r.start == offset && r.end == offset) {
+                let mut ranges = self.ranges.clone();
+                ranges.remove(pos);
+                let primary = if self.primary == pos {
+                    pos.min(ranges.len() - 1)
+                } else if self.primary > pos {
+                    self.primary - 1
+                } else {
+                    self.primary
+                };
+                return Self::new(ranges, primary);
+            }
+        }
+        let mut ranges = self.ranges.clone();
+        ranges.push(offset..offset);
+        Self::new(ranges, self.ranges.len())
+    }
+
     /// An empty primary selects the word around it; otherwise adds the next
     /// case-sensitive occurrence of the primary's text after it, wrapping
     /// around and skipping occurrences that overlap a selection.

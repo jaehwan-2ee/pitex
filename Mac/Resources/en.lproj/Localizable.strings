@@ -247,6 +247,8 @@
 "command.save_as" = "Save As…";
 "command.save_all" = "Save All";
 "command.toggle_comment" = "Toggle Line Comment";
+"command.add_next_occurrence" = "Add Next Occurrence";
+"command.select_all_occurrences" = "Select All Occurrences";
 "command.send_selection_ai" = "Send Selection to AI Assistant";
 "command.build_menu" = "Build";
 "command.clean" = "Clean Generated Files";

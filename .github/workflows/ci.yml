@@ -523,6 +523,9 @@ jobs:
       - name: Replaced editors release their buffer and state
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_release_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: Multi-cursor edits update every caret in one undo group
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib multi_cursor::tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Issue gutter marks and Next/Previous Issue
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib issue_navigation_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

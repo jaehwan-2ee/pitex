@@ -266,6 +266,8 @@
 "command.save_as" = "另存为…";
 "command.save_all" = "全部保存";
 "command.toggle_comment" = "切换行注释";
+"command.add_next_occurrence" = "添加下一个匹配项";
+"command.select_all_occurrences" = "选择所有匹配项";
 "command.send_selection_ai" = "发送所选内容给 AI 助手";
 "command.build_menu" = "构建";
 "command.clean" = "清理生成的文件";

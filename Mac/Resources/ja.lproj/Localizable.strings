@@ -247,6 +247,8 @@
 "command.save_as" = "別名で保存…";
 "command.save_all" = "すべて保存";
 "command.toggle_comment" = "行コメントを切り替え";
+"command.add_next_occurrence" = "次の出現箇所を追加";
+"command.select_all_occurrences" = "すべての出現箇所を選択";
 "command.send_selection_ai" = "選択範囲を AI アシスタントへ送信";
 "command.build_menu" = "ビルド";
 "command.clean" = "生成ファイルを削除";

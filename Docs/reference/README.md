@@ -15,6 +15,9 @@
 | Send selection to assistant | `⌘⇧A` | `Ctrl+Shift+A` |
 | Send assistant message | `⌘⏎` | — |
 | Toggle line comment | `⌘/` | `Ctrl+/` |
+| Add next occurrence | `⌘D` | `Ctrl+D` |
+| Select all occurrences | `⌘⇧L` | `Ctrl+Shift+L` |
+| Add / remove cursor at click | `⌥+Click` | `Alt+Click` |
 | Indent / outdent selected lines | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` |
 | Type tab characters instead of spaces | **Settings → Editor → Insert spaces for Tab** off | same |
 | Save / Save As / Save All | `⌘S` / `⌘⇧S` / `⌘⌥S` | `Ctrl+S` / `Ctrl+Shift+S` / `Ctrl+Alt+S` |

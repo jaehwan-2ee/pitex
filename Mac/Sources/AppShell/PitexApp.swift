@@ -4847,6 +4847,16 @@ private struct WorkspaceCommandContent: Commands {
             Button("command.toggle_comment") { workspace.toggleLineComment() }
                 .keyboardShortcut("/", modifiers: [.command])
                 .disabled(workspace.documentSaveState == nil)
+            Button("command.add_next_occurrence") {
+                NotificationCenter.default.post(name: .pitexAddNextOccurrence, object: nil)
+            }
+            .keyboardShortcut("d", modifiers: [.command])
+            .disabled(workspace.documentSaveState == nil)
+            Button("command.select_all_occurrences") {
+                NotificationCenter.default.post(name: .pitexSelectAllOccurrences, object: nil)
+            }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .disabled(workspace.documentSaveState == nil)
             Divider()
             Button("command.go_to_line") { workspace.navigationPrompt = .goToLine }
                 .keyboardShortcut("l")
