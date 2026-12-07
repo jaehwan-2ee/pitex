@@ -518,6 +518,13 @@ pub enum WorkspaceMessage {
         root: String,
         files: Vec<git_core::GitCommitFile>,
     },
+    /// `refresh_active_git_head` — committed `HEAD` text for the active
+    /// document, used to draw live gutter diff markers.
+    GitHeadLoaded {
+        path: PathBuf,
+        request: u64,
+        text: Option<String>,
+    },
     /// Output of the embedded editing-preview helper for session
     /// `session` (stale sessions are ignored on apply).
     EmbeddedPreview {
@@ -768,6 +775,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::GitSuggestFinished { .. } => write!(f, "GitSuggestFinished"),
             Self::GitLatexdiffFinished { .. } => write!(f, "GitLatexdiffFinished"),
             Self::GitDiffLoaded { .. } => write!(f, "GitDiffLoaded"),
+            Self::GitHeadLoaded { .. } => write!(f, "GitHeadLoaded"),
             Self::GitCommitFilesLoaded { .. } => write!(f, "GitCommitFilesLoaded"),
             Self::EmbeddedPreview { session, event } => write!(f, "EmbeddedPreview({session}, {event:?})"),
         }
@@ -1924,6 +1932,9 @@ pub struct WorkspaceModel {
     /// `gitDiff` — the diff session covering the editor area; the PDF
     /// inspector hides while this is set.
     pub git_diff: Option<GitDiff>,
+    /// Committed HEAD text for the active document (for editor gutter markers).
+    pub git_head_text: Option<String>,
+    pub git_head_request: std::cell::Cell<u64>,
     /// `gitExpandedCommits`/`gitCommitFiles`/`gitCommitFilesBusy` — graph
     /// rows expanded to list their changed files, and the lazy per-commit
     /// file cache filled by `toggleGitCommit`.
@@ -2106,6 +2117,8 @@ impl WorkspaceModel {
             git_error: None,
             save_failure: None,
             git_diff: None,
+            git_head_text: None,
+            git_head_request: std::cell::Cell::new(0),
             git_expanded_commits: std::collections::HashSet::new(),
             git_commit_files: HashMap::new(),
             git_commit_files_busy: std::collections::HashSet::new(),
@@ -2978,6 +2991,8 @@ impl WorkspaceModel {
                     self.git_expanded_commits.clear();
                     self.git_commit_files.clear();
                     self.git_commit_files_busy.clear();
+        self.git_head_text = None;
+        self.git_head_request.set(self.git_head_request.get().wrapping_add(1));
                     let old_diff = self.git_diff.take();
                     if let Some(cancel) = self.git_diff_cancel.borrow_mut().take() { cancel.cancel(); }
                     if old_diff.is_some() { std::thread::spawn(move || drop(old_diff)); }

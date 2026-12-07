@@ -526,6 +526,50 @@ impl WorkspaceModel {
         });
     }
 
+    /// Loads `HEAD` text for the active document so the editor gutter can
+    /// show live added/modified/deleted bars even before the Git panel opens.
+    pub fn refresh_active_git_head(&mut self) {
+        let request = self.git_head_request.get().wrapping_add(1);
+        self.git_head_request.set(request);
+        self.git_head_text = None;
+        let Some(doc) = self.active_document_url.clone() else {
+            return;
+        };
+        let Some(tx) = self.sink() else { return };
+        let (dir, rel_path) = if let Some(remote) = self.remote.as_ref() {
+            let Some(local_root) = self.project_url.as_ref() else {
+                self.git_head_text = None;
+                return;
+            };
+            let Ok(rel) = doc.strip_prefix(local_root) else {
+                self.git_head_text = None;
+                return;
+            };
+            (remote.project.remote_root.clone(), format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+        } else {
+            let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else {
+                self.git_head_text = None;
+                return;
+            };
+            (parent.to_string_lossy().into_owned(), format!("./{}", name.to_string_lossy()))
+        };
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        std::thread::spawn(move || {
+            let args = git_core::head_file_args(&rel_path);
+            let text = runner.run(&dir, &args).ok();
+            let _ = tx.send(WorkspaceMessage::GitHeadLoaded { path: doc, request, text });
+        });
+    }
+
+    pub fn apply_git_head_loaded(&mut self, path: PathBuf, request: u64, text: Option<String>) -> bool {
+        if request != self.git_head_request.get() || self.active_document_url.as_ref() != Some(&path) {
+            return false;
+        }
+        let changed = self.git_head_text != text;
+        self.git_head_text = text;
+        changed
+    }
+
     /// `runGit` — sequential steps inside the repository; first failure
     /// wins. Remote ops pull afterward, so device-side writes
     /// (checkout, switch, pull) reach the mirror and open editors.

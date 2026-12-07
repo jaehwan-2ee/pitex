@@ -1241,6 +1241,127 @@ pub fn parse_branches(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Line-level working-tree change marker for the editor gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitGutterMark {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// `git show HEAD:<rel_path>` argv to fetch the committed blob for gutter diffing.
+pub fn head_file_args(rel_path: &str) -> [String; 2] {
+    ["show".into(), format!("HEAD:{rel_path}")]
+}
+
+/// Compute 0-based line gutter markers comparing `head` against `current`.
+/// Uses Myers LCS with prefix/suffix trimming and an edit cap (`1024`) so
+/// huge files degrade gracefully instead of stalling the UI.
+pub fn gutter_diff(head: &str, current: &str) -> std::collections::BTreeMap<usize, GitGutterMark> {
+    let mut marks = std::collections::BTreeMap::new();
+    if head == current {
+        return marks;
+    }
+    let old_lines: Vec<&str> = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let new_lines: Vec<&str> = current.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if old_lines == new_lines {
+        return marks;
+    }
+    let prefix = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count();
+    let old_rem = &old_lines[prefix..];
+    let new_rem = &new_lines[prefix..];
+    let suffix = old_rem.iter().rev().zip(new_rem.iter().rev()).take_while(|(a, b)| a == b).count();
+    let am = &old_rem[..old_rem.len() - suffix];
+    let bm = &new_rem[..new_rem.len() - suffix];
+
+    let matches = match myers_line_matches(am, bm, 1024) {
+        Some(m) => m,
+        None => return marks,
+    };
+
+    let mut oa = 0usize;
+    let mut ob = 0usize;
+    for (ma, mb) in matches.into_iter().chain([(am.len(), bm.len())]) {
+        let old_len = ma - oa;
+        let new_len = mb - ob;
+        if old_len == 0 && new_len > 0 {
+            for idx in ob..mb {
+                marks.insert(prefix + idx, GitGutterMark::Added);
+            }
+        } else if old_len > 0 && new_len == 0 {
+            let line = (prefix + ob).saturating_sub(1);
+            marks.entry(line).or_insert(GitGutterMark::Deleted);
+        } else if old_len > 0 && new_len > 0 {
+            for idx in ob..mb {
+                marks.insert(prefix + idx, GitGutterMark::Modified);
+            }
+        }
+        oa = ma + 1;
+        ob = mb + 1;
+    }
+    marks
+}
+
+fn myers_line_matches(am: &[&str], bm: &[&str], max_edits: usize) -> Option<Vec<(usize, usize)>> {
+    if am.is_empty() || bm.is_empty() {
+        return Some(Vec::new());
+    }
+    let (n, m) = (am.len() as isize, bm.len() as isize);
+    let limit = ((n + m) as usize).min(max_edits) as isize;
+    let offset = limit + 1;
+    let mut v = vec![0isize; 2 * offset as usize + 1];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut done = false;
+    for d in 0..=limit {
+        trace.push(v[(offset - d) as usize..=(offset + d) as usize].to_vec());
+        for k in (-d..=d).step_by(2) {
+            let i = (k + offset) as usize;
+            let mut x = if k == -d || (k != d && v[i - 1] < v[i + 1]) { v[i + 1] } else { v[i - 1] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && am[x as usize] == bm[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[i] = x;
+            if x >= n && y >= m {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    if !done {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for (d, snap) in trace.iter().enumerate().rev() {
+        let d = d as isize;
+        let k = x - y;
+        let (prev_x, prev_y) = if d == 0 {
+            (0, 0)
+        } else {
+            let at = |diag: isize| snap[(diag + d) as usize];
+            let prev_k = if k == -d || (k != d && at(k - 1) < at(k + 1)) { k + 1 } else { k - 1 };
+            let px = at(prev_k);
+            (px, px - prev_k)
+        };
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            pairs.push((x as usize, y as usize));
+        }
+        if d > 0 {
+            x = prev_x;
+            y = prev_y;
+        }
+    }
+    pairs.reverse();
+    Some(pairs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,5 +1890,35 @@ mod tests {
             panic!("hunk header should become a gap")
         };
         assert_eq!(old_lines, 99); // old lines 11...109 hidden
+    }
+
+    #[test]
+    fn gutter_diff_marks_added_modified_and_deleted_lines() {
+        assert!(gutter_diff("a\nb\nc\n", "a\nb\nc\n").is_empty());
+        assert_eq!(head_file_args("sec/intro.tex"), ["show", "HEAD:sec/intro.tex"]);
+
+        // Modified line 1, added line 3, deleted after line 0.
+        let marks = gutter_diff("a\nb\nc\nd\n", "a\nB\nc\nNEW\nd\n");
+        assert_eq!(marks.get(&0), None);
+        assert_eq!(marks.get(&1), Some(&GitGutterMark::Modified));
+        assert_eq!(marks.get(&2), None);
+        assert_eq!(marks.get(&3), Some(&GitGutterMark::Added));
+        assert_eq!(marks.get(&4), None);
+
+        let del = gutter_diff("a\nb\nc\n", "a\nc\n");
+        assert_eq!(del.get(&0), Some(&GitGutterMark::Deleted));
+        assert_eq!(del.len(), 1);
+
+        let del_top = gutter_diff("drop\nkeep\n", "keep\n");
+        assert_eq!(del_top.get(&0), Some(&GitGutterMark::Deleted));
+
+        // CRLF vs LF must compare equal (Windows core.autocrlf=true).
+        assert!(gutter_diff("a\nb\nc\n", "a\r\nb\r\nc\r\n").is_empty());
+
+        // Pure large insert (>1024 lines) must not hit the Myers edit cap.
+        let big = "line\n".repeat(1200);
+        let big_marks = gutter_diff("", &big);
+        assert_eq!(big_marks.get(&0), Some(&GitGutterMark::Added));
+        assert_eq!(big_marks.get(&1199), Some(&GitGutterMark::Added));
     }
 }
