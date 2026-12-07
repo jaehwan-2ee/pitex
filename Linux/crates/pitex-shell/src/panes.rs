@@ -4440,11 +4440,16 @@ fn shortcuts_page(
     );
     let keymap = Rc::new(RefCell::new(keybindings::load(&state.borrow().store)));
     let recording: Rc<std::cell::Cell<Option<&'static str>>> = Rc::default();
+    let reset_group = adw::PreferencesGroup::new();
+    let reset_all = gtk4::Button::with_label(&tr(lang, "settings.shortcuts.reset_all"));
+    reset_all.set_halign(gtk4::Align::End);
     // `note` is (row id, text) for the row whose new shortcut came from others.
     let refresh: Rc<dyn Fn(Option<(&'static str, String)>)> = {
-        let (rows, keymap, recording) = (rows.clone(), keymap.clone(), recording.clone());
+        let (rows, keymap, recording, reset_all) =
+            (rows.clone(), keymap.clone(), recording.clone(), reset_all.clone());
         Rc::new(move |note| {
             let keymap = keymap.borrow();
+            reset_all.set_sensitive(!keymap.overrides().is_empty());
             for (id, row, record, reset) in rows.iter() {
                 let accels = keymap.accels(id);
                 record.set_label(&if recording.get() == Some(*id) {
@@ -4482,25 +4487,59 @@ fn shortcuts_page(
     };
     for (id, _, record, reset) in rows.iter() {
         let id = *id;
-        let (recording, refresh) = (recording.clone(), refresh.clone());
-        record.connect_clicked(move |_| {
-            recording.set(if recording.get() == Some(id) { None } else { Some(id) });
-            refresh(None);
+        {
+            let (recording, refresh) = (recording.clone(), refresh.clone());
+            record.connect_clicked(move |_| {
+                recording.set(if recording.get() == Some(id) { None } else { Some(id) });
+                refresh(None);
+            });
+        }
+        let (edit, recording) = (edit.clone(), recording.clone());
+        reset.connect_clicked(move |_| {
+            recording.set(None);
+            edit(id, Box::new(move |keys| keys.reset(id)));
         });
-        let edit = edit.clone();
-        reset.connect_clicked(move |_| edit(id, Box::new(move |keys| keys.reset(id))));
+    }
+    // Switching away from the Keyboard Shortcuts tab cancels recording so
+    // typing in other tabs is never swallowed.
+    {
+        let (recording, refresh, page_weak) = (recording.clone(), refresh.clone(), page.downgrade());
+        window.connect_visible_page_notify(move |win| {
+            if recording.get().is_some()
+                && win.visible_page().as_ref().map(|p| p.upcast_ref::<gtk4::Widget>())
+                    != page_weak.upgrade().as_ref().map(|p| p.upcast_ref::<gtk4::Widget>())
+            {
+                recording.set(None);
+                refresh(None);
+            }
+        });
     }
     // Capture phase: the chord reaches the recorder before any widget or
     // accelerator in this window.
     let keys = gtk4::EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
-        let (recording, refresh, edit) = (recording.clone(), refresh.clone(), edit.clone());
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        let (recording, refresh, edit, win_weak, page_weak) = (
+            recording.clone(),
+            refresh.clone(),
+            edit.clone(),
+            window.downgrade(),
+            page.downgrade(),
+        );
+        keys.connect_key_pressed(move |_, key, keycode, mods| {
             use gtk4::gdk::Key;
             let Some(id) = recording.get() else {
                 return gtk4::glib::Propagation::Proceed;
             };
+            let on_page = win_weak
+                .upgrade()
+                .zip(page_weak.upgrade())
+                .is_some_and(|(w, p)| w.visible_page().as_ref() == Some(p.upcast_ref()));
+            if !on_page {
+                recording.set(None);
+                refresh(None);
+                return gtk4::glib::Propagation::Proceed;
+            }
             let mods = mods & gtk4::accelerator_get_default_mod_mask();
             if mods.is_empty() && key == Key::Escape {
                 recording.set(None);
@@ -4511,9 +4550,21 @@ fn shortcuts_page(
                     keys.unbind(id);
                     Vec::new()
                 }));
-            } else if let Some(accel) = keybindings::canonical(&gtk4::accelerator_name(key, mods)) {
-                recording.set(None);
-                edit(id, Box::new(move |keys| keys.assign(id, &accel)));
+            } else {
+                // Use the unshifted keyval when Shift is held so Ctrl+Shift+'
+                // matches `<Control><Shift>apostrophe` instead of `quotedbl`.
+                let base_key = if mods.contains(gtk4::gdk::ModifierType::SHIFT_MASK) {
+                    gtk4::gdk::Display::default()
+                        .and_then(|d| d.map_keycode(keycode))
+                        .and_then(|entries| entries.into_iter().find(|(k, _)| k.level() == 0).map(|(_, kv)| kv))
+                        .unwrap_or(key)
+                } else {
+                    key
+                };
+                if let Some(accel) = keybindings::canonical(&gtk4::accelerator_name(base_key, mods)) {
+                    recording.set(None);
+                    edit(id, Box::new(move |keys| keys.assign(id, &accel)));
+                }
             }
             // A lone modifier or an unmodified key keeps listening.
             gtk4::glib::Propagation::Stop
@@ -4521,15 +4572,16 @@ fn shortcuts_page(
     }
     window.add_controller(keys);
     page.add(&group);
-    let reset_group = adw::PreferencesGroup::new();
-    let reset_all = gtk4::Button::with_label(&tr(lang, "settings.shortcuts.reset_all"));
-    reset_all.set_halign(gtk4::Align::End);
-    reset_all.connect_clicked(move |_| {
-        edit("", Box::new(|keys| {
-            keys.reset_all();
-            Vec::new()
-        }))
-    });
+    {
+        let recording = recording.clone();
+        reset_all.connect_clicked(move |_| {
+            recording.set(None);
+            edit("", Box::new(|keys| {
+                keys.reset_all();
+                Vec::new()
+            }));
+        });
+    }
     reset_group.add(&reset_all);
     page.add(&reset_group);
     window.add(&page);

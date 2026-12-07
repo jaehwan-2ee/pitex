@@ -34,19 +34,31 @@ public struct KeyShortcut: Hashable, Sendable {
     /// Anything but a function key needs ⌘, ⌃ or ⌥, so plain typing never
     /// triggers a command.
     public init?(modifiers: Modifiers, key: String) {
-        let key = key.lowercased()
-        let function = key.count > 1 && key.hasPrefix("f") && Int(key.dropFirst()) != nil
-        guard key.count == 1 || Self.namedKeys.contains(where: { $0.name == key }),
+        let normalized: String
+        if key.count == 1, let scalar = key.unicodeScalars.first?.value {
+            if scalar == 0x19 {
+                normalized = "tab"
+            } else if let named = Self.namedKeys.first(where: { $0.scalar == scalar }) {
+                normalized = named.name
+            } else if scalar < 0x20 || scalar == 0x7F || (0xF700...0xF8FF).contains(scalar) {
+                return nil
+            } else {
+                normalized = key.lowercased()
+            }
+        } else {
+            normalized = key.lowercased()
+        }
+        let function = normalized.count > 1 && normalized.hasPrefix("f") && Int(normalized.dropFirst()) != nil
+        guard normalized.count == 1 || Self.namedKeys.contains(where: { $0.name == normalized }),
               function || !modifiers.isDisjoint(with: [.command, .control, .option]) else { return nil }
         self.modifiers = modifiers
-        self.key = key
+        self.key = normalized
     }
 
     /// A key press; `character` is the key's unmodified character, a
     /// function-key scalar for the special keys.
     public init?(modifiers: Modifiers, character: Character) {
-        let scalar = character.unicodeScalars.first?.value
-        self.init(modifiers: modifiers, key: Self.namedKeys.first { $0.scalar == scalar }?.name ?? String(character))
+        self.init(modifiers: modifiers, key: String(character))
     }
 
     /// Parses stored text; nil for anything malformed.
@@ -141,13 +153,16 @@ public struct Keymap: Equatable, Sendable {
     /// What to persist: only the commands that differ from their defaults.
     public private(set) var overrides: [String: String] = [:]
 
-    /// Overrides for unknown ids, and text that does not parse, fall back
-    /// to the defaults.
+    /// Overrides for unknown ids, text that does not parse, and overrides
+    /// that match the command's default fall back to the defaults.
     public init(overrides: [String: String] = [:]) {
-        for (id, text) in overrides where Self.command(id) != nil {
+        for (id, text) in overrides {
+            guard let command = Self.command(id) else { continue }
             if text.isEmpty {
-                self.overrides[id] = ""
-            } else if let shortcut = KeyShortcut(text) {
+                if command.defaultShortcut != nil {
+                    self.overrides[id] = ""
+                }
+            } else if let shortcut = KeyShortcut(text), shortcut != command.defaultShortcut {
                 self.overrides[id] = shortcut.text
             }
         }

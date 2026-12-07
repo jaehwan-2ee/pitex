@@ -54,18 +54,19 @@ impl Keymap {
     /// `canonical` validates and normalizes one accelerator. Overrides it
     /// rejects, and overrides for unknown ids, fall back to the defaults.
     pub fn new(overrides: BTreeMap<String, String>, canonical: impl Fn(&str) -> Option<String>) -> Self {
-        let defaults: Vec<_> = COMMANDS
+        let defaults: Vec<(&'static str, Vec<String>)> = COMMANDS
             .iter()
             .map(|(id, _, accels)| (*id, accels.iter().filter_map(|a| canonical(a)).collect()))
             .collect();
         let overrides = overrides
             .into_iter()
-            .filter(|(id, _)| defaults.iter().any(|(known, _)| known == id))
             .filter_map(|(id, accel)| {
+                let (_, default_accels) = defaults.iter().find(|(known, _)| known == &id)?;
                 if accel.is_empty() {
-                    Some((id, accel))
+                    (!default_accels.is_empty()).then_some((id, accel))
                 } else {
-                    canonical(&accel).map(|accel| (id, accel))
+                    let accel = canonical(&accel)?;
+                    (default_accels.as_slice() != [accel.as_str()]).then_some((id, accel))
                 }
             })
             .collect();

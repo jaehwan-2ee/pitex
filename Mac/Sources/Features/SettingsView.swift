@@ -1802,13 +1802,8 @@ extension KeyShortcut {
 }
 
 extension View {
-    @ViewBuilder
     func keyboardShortcut(_ shortcut: KeyShortcut?) -> some View {
-        if let shortcut {
-            self.keyboardShortcut(shortcut.swiftUI)
-        } else {
-            self
-        }
+        self.keyboardShortcut(shortcut?.swiftUI)
     }
 }
 
@@ -1904,7 +1899,12 @@ private struct ShortcutsSettingsPane: View {
         stopRecording()
         recordingID = id
         movedNote = nil
+        let targetWindow = NSApp.keyWindow
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if let targetWindow, event.window !== targetWindow {
+                stopRecording()
+                return event
+            }
             handleRecordedKey(event, for: id)
             return nil
         }
@@ -1936,7 +1936,10 @@ private struct ShortcutsSettingsPane: View {
         if flags.contains(.control) { mods.insert(.control) }
         if flags.contains(.option) { mods.insert(.option) }
         if flags.contains(.shift) { mods.insert(.shift) }
-        guard let character = event.charactersIgnoringModifiers?.first,
+        // characters(byApplyingModifiers: []) strips Shift too, so Cmd+Shift+]
+        // records as cmd+shift+] instead of cmd+shift+}.
+        guard let character = event.characters(byApplyingModifiers: [])?.first
+                ?? event.charactersIgnoringModifiers?.first,
               let shortcut = KeyShortcut(modifiers: mods, character: character) else {
             return
         }
