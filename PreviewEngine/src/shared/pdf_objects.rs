@@ -182,3 +182,118 @@ impl ObjectStreams {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn build_link_pdf(level: i32, version: i32) -> Vec<u8> {
+        let mut out = pbuf {
+            data: std::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+        };
+        let w = pdfw_new(&raw mut out);
+        (*w).requested_version = version;
+        pdfw_object_compression(w, level);
+
+        let root = pdfw_alloc(w);
+        let pages = pdfw_alloc(w);
+        let info = pdfw_alloc(w);
+        let page = pdfw_alloc(w);
+
+        let mut annots = Vec::with_capacity(150);
+        for i in 0..150 {
+            let id = pdfw_alloc(w);
+            annots.push(id);
+            pdfw_begin(w, id);
+            let body = std::ffi::CString::new(format!(
+                "<</Type/Annot/Subtype/Link/Rect[10 {0} 90 {1}]/Border[0 0 0]/A<</S/URI/URI(https://example.org/link/{i})>>>>",
+                10 + i * 2,
+                22 + i * 2
+            ))
+            .unwrap();
+            pbuf_puts((*w).out, body.as_ptr());
+            pdfw_end(w);
+        }
+
+        let refs = annots
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        pdfw_begin(w, page);
+        let page_body = std::ffi::CString::new(format!(
+            "<</Type/Page/Parent {pages} 0 R/MediaBox[0 0 612 792]/Annots[{refs}]>>"
+        ))
+        .unwrap();
+        pbuf_puts((*w).out, page_body.as_ptr());
+        pdfw_end(w);
+
+        pdfw_begin(w, pages);
+        let pages_body =
+            std::ffi::CString::new(format!("<</Type/Pages/Count 1/Kids[{page} 0 R]>>")).unwrap();
+        pbuf_puts((*w).out, pages_body.as_ptr());
+        pdfw_end(w);
+
+        pdfw_begin(w, info);
+        pbuf_puts(
+            (*w).out,
+            b"<</Producer(Pitex embedded editing preview)>>\0"
+                .as_ptr()
+                .cast(),
+        );
+        pdfw_end(w);
+
+        pdfw_begin(w, root);
+        let root_body =
+            std::ffi::CString::new(format!("<</Type/Catalog/Pages {pages} 0 R>>")).unwrap();
+        pbuf_puts((*w).out, root_body.as_ptr());
+        pdfw_end(w);
+
+        pdfw_finish(w, root, info);
+        let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
+        pdfw_free(w);
+        pbuf_free(&raw mut out);
+        bytes
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn pdfw_object_compression_packs_indirect_objects_and_shrinks_pdf() {
+        unsafe {
+            let plain = build_link_pdf(0, 15);
+            let packed = build_link_pdf(3, 15);
+            let pdf14 = build_link_pdf(3, 14);
+
+            assert!(!contains_subslice(&plain, b"/Type/ObjStm"));
+            assert!(!contains_subslice(&plain, b"/Type/XRef"));
+            assert!(
+                contains_subslice(&packed, b"/Type/ObjStm"),
+                "pdfw_end must record objects so level 3 emits /Type/ObjStm (plain={}B, packed={}B)",
+                plain.len(),
+                packed.len()
+            );
+            assert!(
+                contains_subslice(&packed, b"/Type/XRef"),
+                "pdfw_end must record objects so level 3 emits /Type/XRef"
+            );
+            assert!(
+                packed.len() * 100 < plain.len() * 60,
+                "object stream packing must materially shrink 150-link PDF: plain={}B packed={}B",
+                plain.len(),
+                packed.len()
+            );
+            assert!(!contains_subslice(&pdf14, b"/Type/ObjStm"));
+            eprintln!(
+                "pdfw_object_compression: plain={}B packed={}B ({:.1}% reduction)",
+                plain.len(),
+                packed.len(),
+                (1.0 - packed.len() as f64 / plain.len() as f64) * 100.0
+            );
+        }
+    }
+}
