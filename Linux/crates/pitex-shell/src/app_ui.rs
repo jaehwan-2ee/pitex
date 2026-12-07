@@ -275,6 +275,12 @@ pub struct UiHandles {
     pub git_ahead_behind: RefCell<Option<gtk4::Label>>,
     pub git_busy_spinner: RefCell<Option<gtk4::Spinner>>,
     pub git_error_label: RefCell<Option<gtk4::Label>>,
+    pub git_stash_box: RefCell<Option<gtk4::Box>>,
+    pub git_stash_popover: RefCell<Option<gtk4::Popover>>,
+    pub merge_conflict_banner: RefCell<Option<gtk4::Box>>,
+    pub merge_conflict_label: RefCell<Option<gtk4::Label>>,
+    pub footer_blame_btn: RefCell<Option<gtk4::Button>>,
+    pub footer_blame_text: RefCell<Option<gtk4::Button>>,
     /// The same `git_error` mirrored onto the "not a repository" page —
     /// an unreachable device reports its SSH failure there instead of
     /// pretending the project has no repo.
@@ -1500,6 +1506,7 @@ impl AppState {
         drop(highlight);
         self.apply_tag_colors();
         self.update_env_match();
+        self.refresh_merge_conflict_banner(snapshot.text.as_str());
     }
 
     /// Debounced variant — Swift's `scheduleHighlight` (`ANALYSIS_DEBOUNCE`),
@@ -1727,6 +1734,9 @@ impl AppState {
             .insert(&git_renderer, 50);
         self.git_gutter = Some((git_renderer, git_marks));
         self.model.refresh_active_git_head();
+        self.model.git_blame_request.set(self.model.git_blame_request.get().wrapping_add(1));
+        self.model.active_line_blame = None;
+        self.refresh_blame_footer();
         adapter.view().set_show_line_marks(true);
         for (category, icon, priority) in ISSUE_MARKS {
             let attributes = sourceview5::MarkAttributes::new();
@@ -5828,6 +5838,66 @@ impl AppState {
                     ));
                 }
             }
+
+        });
+    }
+
+    pub fn refresh_merge_conflict_banner(&self, text: &str) {
+        UI.with(|ui| {
+            let Some(banner) = ui.merge_conflict_banner.borrow().clone() else { return };
+            let merge_count = git_core::find_conflict_blocks(text).len();
+            banner.set_visible(merge_count > 0);
+            if merge_count > 0 {
+                if let Some(label) = ui.merge_conflict_label.borrow().as_ref() {
+                    label.set_text(&crate::l10n::tr1(
+                        self.language,
+                        "git.conflict.banner",
+                        &merge_count.to_string(),
+                    ));
+                }
+            }
+        });
+    }
+
+    pub fn resolve_editor_conflict_action(&mut self, choice: git_core::GitConflictChoice) {
+        let Some(editor) = self.editor.clone() else { return };
+        if !editor.view().is_editable() {
+            return;
+        }
+        let text = editor.text();
+        let buf = editor.buffer().clone();
+        let caret_line = buf.iter_at_mark(&buf.get_insert()).line().max(0) as usize;
+        let Some(resolved) = git_core::resolve_conflict_at_line(&text, caret_line, choice) else {
+            return;
+        };
+        buf.begin_user_action();
+        let (mut start, mut end) = buf.bounds();
+        buf.delete(&mut start, &mut end);
+        let mut at = buf.start_iter();
+        buf.insert(&mut at, &resolved);
+        buf.end_user_action();
+        self.refresh_merge_conflict_banner(&resolved);
+        self.refresh_after_document_change();
+    }
+
+    pub fn refresh_blame_footer(&self) {
+        let has_doc = self.model.active_document_url.is_some();
+        UI.with(|ui| {
+            if let Some(btn) = ui.footer_blame_btn.borrow().as_ref() {
+                btn.set_visible(has_doc);
+            }
+            if let Some(btn) = ui.footer_blame_text.borrow().as_ref() {
+                if has_doc {
+                    if let Some(text) = &self.model.active_line_blame {
+                        btn.set_label(text);
+                        btn.set_visible(true);
+                    } else {
+                        btn.set_visible(false);
+                    }
+                } else {
+                    btn.set_visible(false);
+                }
+            }
         });
     }
 
@@ -6150,6 +6220,68 @@ impl AppState {
             if let Some(label) = ui.git_ahead_behind.borrow().as_ref() {
                 label.set_visible(status.ahead > 0 || status.behind > 0);
                 label.set_label(&format!("↑{} ↓{}", status.ahead, status.behind));
+            }
+            if let Some(stash_box) = ui.git_stash_box.borrow().as_ref() {
+                while let Some(child) = stash_box.first_child() {
+                    stash_box.remove(&child);
+                }
+                let pop_ref = ui.git_stash_popover.borrow().clone();
+                let push_btn = gtk4::Button::with_label(&tr(lang, "git.stash_push"));
+                push_btn.add_css_class("flat");
+                push_btn.set_sensitive(!busy);
+                {
+                    let pop_ref = pop_ref.clone();
+                    push_btn.connect_clicked(move |_| {
+                        if let Some(p) = &pop_ref { p.popdown(); }
+                        with_app_state_mut(|s| s.git_stash_push());
+                    });
+                }
+                stash_box.append(&push_btn);
+                stash_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+                if self.model.git_stashes.is_empty() {
+                    let empty = gtk4::Label::new(Some(&tr(lang, "git.stash_empty")));
+                    empty.add_css_class("dim-label");
+                    empty.add_css_class("caption");
+                    stash_box.append(&empty);
+                } else {
+                    for entry in &self.model.git_stashes {
+                        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                        let title = gtk4::Label::new(Some(&format!("{}: {}", entry.reference, entry.message)));
+                        title.set_xalign(0.0);
+                        title.set_hexpand(true);
+                        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                        title.set_max_width_chars(32);
+                        row.append(&title);
+                        let pop_btn = gtk4::Button::with_label(&tr(lang, "git.stash_pop"));
+                        pop_btn.add_css_class("flat");
+                        pop_btn.set_sensitive(!busy);
+                        {
+                            let r = entry.reference.clone();
+                            let pop_ref = pop_ref.clone();
+                            pop_btn.connect_clicked(move |_| {
+                                if let Some(p) = &pop_ref { p.popdown(); }
+                                let r = r.clone();
+                                with_app_state_mut(move |s| s.git_stash_pop(&r));
+                            });
+                        }
+                        row.append(&pop_btn);
+                        let drop_btn = gtk4::Button::with_label(&tr(lang, "git.stash_drop"));
+                        drop_btn.add_css_class("flat");
+                        drop_btn.add_css_class("destructive-action");
+                        drop_btn.set_sensitive(!busy);
+                        {
+                            let r = entry.reference.clone();
+                            let pop_ref = pop_ref.clone();
+                            drop_btn.connect_clicked(move |_| {
+                                if let Some(p) = &pop_ref { p.popdown(); }
+                                let r = r.clone();
+                                with_app_state_mut(move |s| s.git_stash_drop(&r));
+                            });
+                        }
+                        row.append(&drop_btn);
+                        stash_box.append(&row);
+                    }
+                }
             }
             // Branch dropdown — re-splice under the guard so the selected
             // notify does not read as a user branch switch.
@@ -7545,6 +7677,11 @@ impl AppState {
             WorkspaceMessage::GitHeadLoaded { path, request, text } => {
                 if self.model.apply_git_head_loaded(path, request, text) {
                     self.refresh_git_gutter_marks();
+                }
+            }
+            WorkspaceMessage::GitBlameLoaded { path, request, text } => {
+                if self.model.apply_git_blame_loaded(path, request, text) {
+                    self.refresh_blame_footer();
                 }
             }
             WorkspaceMessage::GitOpFinished {
@@ -12327,6 +12464,36 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
         root.append(&remote_banner);
     }
 
+    // Merge conflict banner — in-editor <<<<<<< / ======= / >>>>>>> blocks.
+    {
+        let merge_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        merge_banner.set_margin_start(9);
+        merge_banner.set_margin_end(9);
+        merge_banner.set_margin_top(4);
+        merge_banner.set_margin_bottom(4);
+        merge_banner.add_css_class("warning");
+        merge_banner.set_visible(false);
+        a11y(&merge_banner, "pitex.git.mergeConflict", "git.conflict.banner");
+        merge_banner.append(&gtk4::Image::from_icon_name("dialog-warning-symbolic"));
+        let merge_label = gtk4::Label::new(None);
+        merge_label.set_xalign(0.0);
+        merge_label.set_hexpand(true);
+        merge_banner.append(&merge_label);
+        for (key, choice) in [
+            ("git.conflict.accept_current", git_core::GitConflictChoice::Current),
+            ("git.conflict.accept_incoming", git_core::GitConflictChoice::Incoming),
+            ("git.conflict.accept_both", git_core::GitConflictChoice::Both),
+        ] {
+            let btn = gtk4::Button::with_label(&tr(lang, key));
+            let state = state.clone();
+            btn.connect_clicked(move |_| with_state_mut(&state, move |s| s.resolve_editor_conflict_action(choice)));
+            merge_banner.append(&btn);
+        }
+        ui.merge_conflict_banner.replace(Some(merge_banner.clone()));
+        ui.merge_conflict_label.replace(Some(merge_label));
+        root.append(&merge_banner);
+    }
+
     // Custom-shell authority warning.
     let shell_warn = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     shell_warn.set_margin_start(10);
@@ -12575,6 +12742,33 @@ fn build_editor_column(state: &Rc<RefCell<AppState>>, ui: &UiHandles) -> gtk4::W
     a11y(&notice, "pitex.editor.inlineCompletionNotice", "editor.inline_completion_off");
     ui.footer_completion_notice.replace(Some(notice.clone()));
     footer.append(&notice);
+    let blame_btn = gtk4::Button::from_icon_name("avatar-default-symbolic");
+    blame_btn.add_css_class("flat");
+    compat::initial_tooltip(&blame_btn, &tr(lang, "git.blame"));
+    a11y(&blame_btn, "pitex.editor.blame", "git.blame");
+    {
+        let state = state.clone();
+        blame_btn.connect_clicked(move |_| with_state_mut(&state, |s| s.blame_current_line()));
+    }
+    ui.footer_blame_btn.replace(Some(blame_btn.clone()));
+    footer.append(&blame_btn);
+    let blame_text = gtk4::Button::new();
+    blame_text.add_css_class("flat");
+    blame_text.add_css_class("caption");
+    blame_text.set_visible(false);
+    a11y(&blame_text, "pitex.editor.blameText", "git.blame");
+    {
+        let state = state.clone();
+        blame_text.connect_clicked(move |_| {
+            with_state_mut(&state, |s| {
+                s.model.git_blame_request.set(s.model.git_blame_request.get().wrapping_add(1));
+                s.model.active_line_blame = None;
+                s.refresh_blame_footer();
+            });
+        });
+    }
+    ui.footer_blame_text.replace(Some(blame_text.clone()));
+    footer.append(&blame_text);
     let words = gtk4::Label::new(None);
     words.add_css_class("caption");
     words.add_css_class("dim-label");

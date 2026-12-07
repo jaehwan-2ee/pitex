@@ -333,6 +333,7 @@ final class WorkspaceModel: ObservableObject {
     let paneLayout = WorkspacePaneLayoutState()
     @Published internal(set) var activeDocumentURL: URL? {
         willSet { paneLayout.activate(newValue) }
+        didSet { if activeDocumentURL != oldValue { dismissLineBlame() } }
     }
     /// Editor↔preview scroll channel for the Markdown web view — created
     /// once per workspace so the editor and inspector sides meet.
@@ -345,6 +346,8 @@ final class WorkspaceModel: ObservableObject {
     internal(set) var documentSnapshot: DocumentSessionCore.DocumentSnapshot? {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
+            let conflicts = documentSnapshot.map { GitSupport.findConflictBlocks($0.text).count } ?? 0
+            if mergeConflictCount != conflicts { mergeConflictCount = conflicts }
             if let documentSnapshot { noteSaveState(documentSnapshot) }
             if activeDocumentIsMarkdown {
                 liveText.text = documentSnapshot?.text ?? ""
@@ -555,6 +558,9 @@ final class WorkspaceModel: ObservableObject {
     @Published internal(set) var gitStatus: GitStatus?
     @Published internal(set) var gitCommits: [GitCommit] = []
     @Published internal(set) var gitBranches: [String] = []
+    @Published internal(set) var gitStashes: [GitStashEntry] = []
+    @Published internal(set) var activeLineBlame: String?
+    @Published internal(set) var mergeConflictCount = 0
     @Published var gitCommitMessage = ""
     @Published internal(set) var gitBusy = false
     /// Separate spinner for `suggestCommitMessage` — a pi subprocess, not
@@ -2008,6 +2014,8 @@ final class WorkspaceModel: ObservableObject {
         todoItems = []
         gitStatus = nil
         activeGitHeadText = nil
+        gitStashes = []
+        activeLineBlame = nil
         gitCommits = []
         gitBranches = []
         gitCommitMessage = ""

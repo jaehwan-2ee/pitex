@@ -1,4 +1,5 @@
 import AppKit
+import GitCore
 import LanguageCore
 import SwiftUI
 
@@ -174,6 +175,7 @@ struct WorkspaceView: View {
             editorHeader
             conflictBanner
             remoteConflictBanner
+            mergeConflictBanner
             // A frame-based native split, like the outer one: neither the
             // console's streaming content nor a divider drag can feed sizes
             // back into Auto Layout (SwiftUI's VSplitView did, and AppKit
@@ -445,6 +447,28 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder
+    private var mergeConflictBanner: some View {
+        let count = workspace.mergeConflictCount
+        if count > 0 {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text(verbatim: String(format: String(localized: "git.conflict.banner"), "\(count)"))
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Button("git.conflict.accept_current") { workspace.resolveEditorConflict(.current) }
+                Button("git.conflict.accept_incoming") { workspace.resolveEditorConflict(.incoming) }
+                Button("git.conflict.accept_both") { workspace.resolveEditorConflict(.both) }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .foregroundStyle(.orange)
+            .padding(9)
+            .background(.orange.opacity(0.12))
+            .accessibilityIdentifier("pitex.git.mergeConflict")
+        }
+    }
+
+    @ViewBuilder
     private var editor: some View {
         if let environment = workspace.environment {
             EditorContainerView(
@@ -547,6 +571,19 @@ struct WorkspaceView: View {
                     .accessibilityIdentifier("pitex.editor.inlineCompletionNotice")
             }
             if workspace.documentSaveState != nil {
+                Button { workspace.blameCurrentLine() } label: {
+                    Image(systemName: "person.text.rectangle")
+                }
+                .help(String(localized: "git.blame"))
+                .accessibilityIdentifier("pitex.editor.blame")
+                if let blame = workspace.activeLineBlame {
+                    Button { workspace.dismissLineBlame() } label: {
+                        Text(verbatim: blame)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .accessibilityIdentifier("pitex.editor.blameText")
+                }
                 CaretStatusText(model: workspace.caret)
             }
             if let vimStatus = workspace.vimStatus, !vimStatus.isEmpty, workspace.documentSaveState != nil {
