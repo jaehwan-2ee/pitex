@@ -144,6 +144,32 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(whole.count, 1)
     }
 
+    /// A preview shows the match as the whole text has it: across lines, with
+    /// its groups expanded, and with the context a pattern needs.
+    func testReplacementPreviewsComeFromTheWholeTextMatch() throws {
+        func previews(_ text: String, _ options: SearchOptions, _ replacement: String, limit: Int = 10) throws -> [[String]] {
+            let compiled = try XCTUnwrap(try ProjectSearch.compile(options))
+            return ProjectSearch.previewReplacements(text, query: compiled, with: replacement, limit: limit)
+                .map { [$0.before, $0.after] }
+        }
+        XCTAssertEqual(try previews("red\nblue\n", opts("red\\s+blue", regex: true), "green"), [["red↵blue", "green"]])
+        XCTAssertEqual(
+            try previews("a red\r\nblue b\r\nc", opts("(red)\\s+(blue)", regex: true), "$2 $1"),
+            [["a red↵blue b", "a blue red b"]]
+        )
+        XCTAssertEqual(try previews("end\nnext\n", opts("end\\n", regex: true), ""), [["end↵next", "next"]])
+        XCTAssertEqual(try previews("  é😀 한글 foo\r\n", opts("foo"), "bar"), [["é😀 한글 foo", "é😀 한글 bar"]])
+        // Each row replaces its own match only; the literal `$1` stays.
+        XCTAssertEqual(try previews("  a b a", opts("a"), "$1"), [["a b a", "$1 b a"], ["a b a", "a b $1"]])
+        // A long line is cut around the match on both sides.
+        let long = String(repeating: "a", count: 5000) + "X" + String(repeating: "b", count: 5000)
+        func around(_ shown: String, _ tail: Int) -> String {
+            "…" + String(repeating: "a", count: 26) + shown + String(repeating: "b", count: tail) + "…"
+        }
+        XCTAssertEqual(try previews(long, opts("x"), "yz"), [[around("X", 199), around("yz", 198)]])
+        XCTAssertEqual(try previews("a a a", opts("a"), "b", limit: 2).count, 2)
+    }
+
     func testEmptyQueryFindsNothing() throws {
         XCTAssertEqual(try ranges("abc", opts("")), [])
         let unchanged = try ProjectSearch.replaceAll("abc", options: opts(""), with: "x")

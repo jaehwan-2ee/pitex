@@ -480,9 +480,10 @@ struct ProjectSidebarView: View {
                 ForEach(shownSearchResults, id: \.file.id) { file, shown in
                     // A skipped file shows no replacement; the id makes List
                     // rebuild rows whose preview state changed.
-                    let preview = workspace.projectReplaceSkipped.contains(file.url) ? nil : workspace.projectReplacePreview
+                    let previewed = workspace.projectReplacePreview != nil && !workspace.projectReplaceSkipped.contains(file.url)
                     Section {
-                        ForEach(shown, id: \.self) { match in
+                        ForEach(Array(shown.enumerated()), id: \.element) { index, match in
+                            let preview = previewed ? file.replacements[index] : nil
                             searchRow(file, match, preview: preview)
                                 .id(RowKey(match: match, preview: preview))
                         }
@@ -518,13 +519,9 @@ struct ProjectSidebarView: View {
             .accessibilityLabel(Text(help))
     }
 
-    /// Rows built for the result list, like the GTK port; Replace all still
-    /// covers every hit.
-    private static let searchRowCap = 2000
-
     private var shownSearchResults: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] {
         guard workspace.navigatorSection == .search else { return [] }
-        var left = Self.searchRowCap
+        var left = ProjectSearchFile.rowCap
         var shown: [(file: ProjectSearchFile, shown: ArraySlice<SearchMatch>)] = []
         for file in workspace.projectSearchResults where left > 0 {
             shown.append((file, file.matches.prefix(left)))
@@ -553,8 +550,8 @@ struct ProjectSidebarView: View {
                     lines.append(String(format: String(localized: "search.project.skipped"), workspace.projectReplaceSkipped.count))
                 }
             }
-            if matches > Self.searchRowCap {
-                lines.append(String(format: String(localized: "search.project.truncated"), Self.searchRowCap))
+            if matches > ProjectSearchFile.rowCap {
+                lines.append(String(format: String(localized: "search.project.truncated"), ProjectSearchFile.rowCap))
             }
         }
         return lines.joined(separator: "\n")
@@ -574,21 +571,20 @@ struct ProjectSidebarView: View {
     /// the replacement.
     private struct RowKey: Hashable {
         let match: SearchMatch
-        let preview: String?
+        let preview: ReplacementPreview?
     }
 
-    private func searchRow(_ file: ProjectSearchFile, _ match: SearchMatch, preview: String?) -> some View {
+    private func searchRow(_ file: ProjectSearchFile, _ match: SearchMatch, preview: ReplacementPreview?) -> some View {
         Button {
             Task { await workspace.openSearchMatch(file.url, match) }
         } label: {
             VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: "\(match.line): \(match.preview.trimmingCharacters(in: .whitespaces))")
+                Text(verbatim: "\(match.line): \(preview?.before ?? match.preview.trimmingCharacters(in: .whitespaces))")
                     .lineLimit(1)
                     .strikethrough(preview != nil)
                     .foregroundStyle(preview != nil ? .secondary : .primary)
-                if let preview, let options = workspace.projectSearchOptions {
-                    let replaced = (try? ProjectSearch.replaceAll(match.preview, options: options, with: preview).text) ?? match.preview
-                    Text(verbatim: "\(match.line): \(replaced.trimmingCharacters(in: .whitespaces))")
+                if let preview {
+                    Text(verbatim: "\(match.line): \(preview.after)")
                         .lineLimit(1)
                 }
             }

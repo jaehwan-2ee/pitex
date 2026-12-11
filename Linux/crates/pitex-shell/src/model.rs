@@ -34,7 +34,7 @@ use language_core::{
     BibTeXEntry, BibliographyImport, LanguageDiagnostic, LanguageFileSnapshot, LanguageIndex,
     ProjectLanguageIndex, ReferenceKind, ReferenceToken, ReferenceTokenKind, SourceLocation, TeXDialect,
 };
-use project_core::search::{CompiledSearch, InvalidPattern, PathFilter, SearchMatch, SearchOptions};
+use project_core::search::{CompiledSearch, InvalidPattern, PathFilter, ReplacementPreview, SearchMatch, SearchOptions};
 use project_core::ProjectFile;
 use tex_domain::NormalizedRelativePath;
 use settings_feature::TeXEnginePreference;
@@ -320,6 +320,19 @@ enum DiskTransform {
     Dirty,
     NotWritten,
 }
+
+/// One file's project-search hits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSearchFile {
+    pub url: PathBuf,
+    pub matches: Vec<SearchMatch>,
+    /// What Replace all does to each match, for the rows the list shows.
+    /// Empty unless the search was given a replacement.
+    pub replacements: Vec<ReplacementPreview>,
+}
+
+/// Result rows the Search page shows; Replace all still covers every hit.
+pub const PROJECT_SEARCH_ROW_CAP: usize = 2000;
 
 /// Outcome of a project-wide Replace all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -4393,17 +4406,23 @@ impl WorkspaceModel {
 
     /// Off the main thread: searches `project_search_inputs`, reading the
     /// rest from disk under `MAX_TEXT_BYTES`. Files without hits are left out.
+    /// With a `replacement`, the first `PROJECT_SEARCH_ROW_CAP` hits are
+    /// previewed from the same text.
     pub fn search_project_files(
         inputs: Vec<(PathBuf, Option<String>)>,
         options: &SearchOptions,
-    ) -> Result<Vec<(PathBuf, Vec<SearchMatch>)>, InvalidPattern> {
+        replacement: Option<&str>,
+    ) -> Result<Vec<ProjectSearchFile>, InvalidPattern> {
         let compiled = CompiledSearch::compile(options)?;
         let mut results = Vec::new();
+        let mut rows = PROJECT_SEARCH_ROW_CAP;
         for (url, text) in inputs {
             let Some(text) = text.or_else(|| read_text_capped(&url)) else { continue };
             let matches = compiled.search(&text);
             if !matches.is_empty() {
-                results.push((url, matches));
+                let replacements = replacement.map_or_else(Vec::new, |r| compiled.preview_replacements(&text, r, rows));
+                rows -= replacements.len();
+                results.push(ProjectSearchFile { url, matches, replacements });
             }
         }
         Ok(results)

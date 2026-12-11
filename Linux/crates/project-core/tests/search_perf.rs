@@ -63,10 +63,10 @@ fn ref_match(text: &str, start: usize, end: usize) -> SearchMatch {
     let column = text[line_start..start].encode_utf16().count();
     let match_utf16 = text[start..end].encode_utf16().count();
     let rest = &text[line_start..];
-    let preview = rest[..rest.find('\n').unwrap_or(rest.len())]
+    let preview: std::sync::Arc<str> = rest[..rest.find('\n').unwrap_or(rest.len())]
         .trim_end_matches('\r')
-        .to_string();
-    SearchMatch { line, column, range: utf16..utf16 + match_utf16, preview }
+        .into();
+    SearchMatch { line, column, byte_column: (start - line_start).min(preview.len()), range: utf16..utf16 + match_utf16, preview }
 }
 
 #[test]
@@ -199,24 +199,15 @@ fn project_search_and_replace_stay_in_budget() {
     }
     let re_med = median(re_ms.clone());
 
-    let compiled_re = CompiledSearch::compile(&regex_opt).unwrap();
-    let preview_lines: Vec<String> = files
-        .iter()
-        .flat_map(|f| compiled_re.search(f).into_iter().map(|m| m.preview))
-        .take(500)
-        .collect();
-    assert_eq!(preview_lines.len(), 500);
     let mut prev_ms = Vec::new();
     for _ in 0..7 {
         let t0 = Instant::now();
         let compiled = CompiledSearch::compile(&regex_opt).unwrap();
-        let mut replaced_count = 0usize;
-        for line in &preview_lines {
-            let (out, n) = compiled.replace_all(line, r"\$1{$2}");
-            std::hint::black_box(&out);
-            replaced_count += n;
+        let mut rows = 500usize;
+        for f in &files {
+            rows -= std::hint::black_box(compiled.preview_replacements(f, r"\$1{$2}", rows)).len();
         }
-        assert!(replaced_count >= 500);
+        assert_eq!(rows, 0);
         prev_ms.push(t0.elapsed().as_secs_f64() * 1e3);
     }
     let prev_med = median(prev_ms.clone());

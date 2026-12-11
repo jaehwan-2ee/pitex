@@ -3,6 +3,7 @@
 
 use regex::{Captures, Match, Regex, RegexBuilder};
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -22,17 +23,36 @@ pub struct SearchMatch {
     pub line: usize,
     /// UTF-16 offset of the match start within its line.
     pub column: usize,
+    /// The same offset in bytes of `preview`.
+    pub byte_column: usize,
     /// UTF-16 offsets into the whole text, like the editor buffers.
     pub range: Range<usize>,
-    /// The line holding the match start, without its terminator.
-    pub preview: String,
+    /// The line holding the match start, without its terminator. Matches on
+    /// one line share it.
+    pub preview: Arc<str>,
+}
+
+impl SearchMatch {
+    /// `preview` cut to the part around the match, for a one-line label.
+    pub fn excerpt(&self) -> String {
+        let (before, rest) = self.preview.split_at(self.byte_column);
+        excerpt(before, "", rest)
+    }
+}
+
+/// One match's surroundings before and after replacing that match alone,
+/// each cut to a one-line label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacementPreview {
+    pub before: String,
+    pub after: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidPattern(pub String);
 
 /// Pre-compiled project search/replace pattern. Compile once per search,
-/// replace, or preview pass and reuse across every file or preview line.
+/// replace, or preview pass and reuse across every file.
 #[derive(Debug, Clone)]
 pub struct CompiledSearch {
     re: Option<Regex>,
@@ -53,7 +73,7 @@ impl CompiledSearch {
         let Some(re) = &self.re else { return Vec::new() };
         let (mut line, mut line_start, mut line_utf16, mut scanned, mut utf16) =
             (1usize, 0usize, 0usize, 0usize, 0usize);
-        let mut cached_preview: Option<(usize, &str)> = None;
+        let mut cached_preview: Option<(usize, Arc<str>)> = None;
         let mut found = Vec::new();
         for m in reportable_matches(re, text, self.whole_word) {
             advance_pos(
@@ -66,22 +86,24 @@ impl CompiledSearch {
                 &mut utf16,
             );
             scanned = m.start();
-            let preview = match cached_preview {
-                Some((start, preview)) if start == line_start => preview,
+            let preview = match &cached_preview {
+                Some((start, preview)) if *start == line_start => preview.clone(),
                 _ => {
                     let rest = &text[line_start..];
                     let end = rest.as_bytes().iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-                    let s = rest[..end].trim_end_matches('\r');
-                    cached_preview = Some((line_start, s));
-                    s
+                    let preview: Arc<str> = rest[..end].trim_end_matches('\r').into();
+                    cached_preview = Some((line_start, preview.clone()));
+                    preview
                 }
             };
             let match_utf16 = utf16_len_fast(m.as_str());
             found.push(SearchMatch {
                 line,
                 column: utf16 - line_utf16,
+                // A match inside a `\r\n` starts past the trimmed line.
+                byte_column: (m.start() - line_start).min(preview.len()),
                 range: utf16..utf16 + match_utf16,
-                preview: preview.to_string(),
+                preview,
             });
         }
         found
@@ -110,6 +132,54 @@ impl CompiledSearch {
         out.push_str(&text[last..]);
         (out, count)
     }
+
+    /// What [`Self::replace_all`] does to each of the first `limit` matches
+    /// that [`Self::search`] reports, in the same order.
+    pub fn preview_replacements(&self, text: &str, replacement: &str, limit: usize) -> Vec<ReplacementPreview> {
+        let Some(re) = &self.re else { return Vec::new() };
+        reportable_captures(re, text, self.whole_word)
+            .take(limit)
+            .map(|caps| {
+                let m = caps.get(0).expect("group 0");
+                let (before, rest) = (&text[..m.start()], &text[m.end()..]);
+                let mut inserted = String::new();
+                if self.regex {
+                    expand(replacement, &caps, &mut inserted);
+                } else {
+                    inserted.push_str(replacement);
+                }
+                ReplacementPreview {
+                    before: excerpt(before, m.as_str(), rest),
+                    after: excerpt(before, &inserted, rest),
+                }
+            })
+            .collect()
+    }
+}
+
+/// `shown` between the end of `before`'s last line and the start of `rest`'s
+/// first one, as one bounded line: line breaks become `↵` and cut text `…`.
+fn excerpt(before: &str, shown: &str, rest: &str) -> String {
+    const LEAD: usize = 26;
+    const BODY: usize = 200;
+    let lead: Vec<char> = before.chars().rev().take(LEAD + 1).take_while(|&c| c != '\n').collect();
+    let mut body = shown.chars().chain(rest.chars().take_while(|&c| c != '\n'));
+    let mut out = String::new();
+    if lead.len() > LEAD {
+        out.push('…');
+    }
+    let lead = lead.iter().take(LEAD).rev().copied().skip_while(|c| c.is_whitespace());
+    for c in lead.chain(body.by_ref().take(BODY)) {
+        match c {
+            '\n' => out.push('↵'),
+            '\r' => {}
+            c => out.push(c),
+        }
+    }
+    if body.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// `None` for an empty query, which finds nothing.
