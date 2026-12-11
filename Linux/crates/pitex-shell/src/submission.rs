@@ -17,6 +17,13 @@ pub struct ExportReport {
     pub missing_figures: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportError {
+    /// The named `.bbl` is older than the bibliography and could not be rebuilt.
+    StaleBibliography(String),
+    Failed(String),
+}
+
 const VERBATIM_ENVS: [&str; 7] = [
     "verbatim",
     "verbatim*",
@@ -233,9 +240,15 @@ pub fn strip_comments(source: &str) -> String {
 }
 
 /// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`,
-/// skipping one older than a `.bib`/`.bst` in `files`. Fails when every
-/// candidate is: its references would silently replace the edited ones.
-pub fn bbl_path(main: &Path, root: &Path, files: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+/// skipping one older than a `.bib`/`.bst` in `files`. When every candidate
+/// is, rebuilds the newest: its references would silently replace the edited
+/// ones, and latexmk keeps it when only the `.bib`'s time changed.
+pub fn bbl_path(
+    main: &Path,
+    root: &Path,
+    files: &[PathBuf],
+    path_env: &str,
+) -> Result<Option<PathBuf>, ExportError> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let main_canon = canonical(main);
     let root_canon = canonical(root);
@@ -260,15 +273,71 @@ pub fn bbl_path(main: &Path, root: &Path, files: &[PathBuf]) -> Result<Option<Pa
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib") || e.eq_ignore_ascii_case("bst")))
         .filter_map(modified)
         .max();
-    match candidates.iter().find(|p| modified(p) >= newest_input) {
-        Some(fresh) => Ok(Some(fresh.clone())),
-        None if candidates.is_empty() => Ok(None),
-        // latexmk keeps the .bbl when only the .bib's time changed, so a
-        // plain rebuild may not be enough.
-        None => Err(format!(
-            "{name} is older than the bibliography. Build the project again, then export. If this repeats, run Clean Generated Files before building."
-        )),
+    if let Some(fresh) = candidates.iter().find(|p| modified(p) >= newest_input) {
+        return Ok(Some(fresh.clone()));
     }
+    let Some(newest) = candidates.into_iter().max_by_key(modified) else { return Ok(None) };
+    match rebuild_bbl(&newest, main_dir, path_env) {
+        Some(()) => Ok(Some(newest)),
+        None => Err(ExportError::StaleBibliography(name)),
+    }
+}
+
+/// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
+/// build's output beside it. Works in a private directory and replaces `bbl`
+/// only on success, since a failing BibTeX leaves a partial file. `None` when
+/// the program is neither plain BibTeX nor Biber, whose options are unknown,
+/// when the last build did not finish, or when the run fails.
+fn rebuild_bbl(bbl: &Path, main_dir: &Path, path_env: &str) -> Option<()> {
+    let log = String::from_utf8_lossy(&std::fs::read(bbl.with_extension("blg")).ok()?).into_owned();
+    let (tool, input) = match log.lines().next()? {
+        line if line.starts_with("This is BibTeX,") => ("bibtex", "aux"),
+        line if line.contains("This is Biber") => ("biber", "bcf"),
+        _ => return None,
+    };
+    let aux = std::fs::read_to_string(bbl.with_extension("aux")).ok()?;
+    if !aux.contains("\\@abspage@last") {
+        return None; // the run stopped early, so citations may be missing
+    }
+    let stage = create_private_stage_dir().ok()?;
+    let result = (|| {
+        let job = stage.join("main");
+        if tool == "bibtex" {
+            // The chapters' .aux names are relative to the output directory,
+            // the .bib names to the main file's, where BibTeX runs.
+            let mut flat = String::new();
+            for line in aux.lines() {
+                match line.strip_prefix("\\@input{").and_then(|rest| rest.strip_suffix('}')) {
+                    Some(chapter) => flat.push_str(&std::fs::read_to_string(bbl.with_file_name(chapter)).ok()?),
+                    None => flat.push_str(line),
+                }
+                flat.push('\n');
+            }
+            std::fs::write(job.with_extension(input), flat).ok()?;
+        } else {
+            std::fs::copy(bbl.with_extension(input), job.with_extension(input)).ok()?;
+        }
+        let mut cmd = Command::new(tool);
+        cmd.arg(&job)
+            .current_dir(main_dir)
+            .env("PATH", path_env)
+            .env("openout_any", "a") // BibTeX refuses absolute outputs otherwise
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if !cmd.status().ok()?.success() {
+            return None;
+        }
+        let bytes = std::fs::read(job.with_extension("bbl")).ok()?;
+        document_session_core::AtomicDocumentStore::replace_bytes(&bytes, bbl).ok()
+    })();
+    let _ = std::fs::remove_dir_all(&stage);
+    result.map(|_| ())
 }
 
 /// Whether an inclusion directive left in `text` names one of `sources`
@@ -290,7 +359,8 @@ fn includes_any(text: &str, sources: &HashSet<String>) -> bool {
 
 /// Returns true when every TeX file-inclusion directive in `text` (ignoring
 /// comments) resolves statically within `base_dir` from `main_rel_dir` (the
-/// `latexpand` working directory) and `file_rel_dir`.
+/// `latexpand` working directory) and `file_rel_dir`, and is one `latexpand`
+/// expands like TeX.
 fn includes_stay_within_base(text: &str, main_rel_dir: &Path, file_rel_dir: &Path) -> bool {
     let stripped = strip_comments(text);
     let bytes = stripped.as_bytes();
@@ -428,51 +498,9 @@ fn includes_stay_within_base(text: &str, main_rel_dir: &Path, file_rel_dir: &Pat
                     i = end;
                 }
             }
-            "import" | "includefrom" | "inputfrom" => {
-                if let Some((dir, after_dir)) = read_braced(p) {
-                    if !is_safe_target(&dir, main_depth) {
-                        return false;
-                    }
-                    if let Some((file, next)) = read_braced(after_dir) {
-                        let combined = if dir.ends_with('/') || dir.is_empty() {
-                            format!("{dir}{file}")
-                        } else {
-                            format!("{dir}/{file}")
-                        };
-                        if !is_safe_target(&combined, main_depth) {
-                            return false;
-                        }
-                        i = next;
-                    } else {
-                        i = after_dir;
-                    }
-                } else {
-                    i = end;
-                }
-            }
-            "subimport" | "subincludefrom" | "subinputfrom" => {
-                let d = main_depth.min(file_depth);
-                if let Some((dir, after_dir)) = read_braced(p) {
-                    if !is_safe_target(&dir, d) {
-                        return false;
-                    }
-                    if let Some((file, next)) = read_braced(after_dir) {
-                        let combined = if dir.ends_with('/') || dir.is_empty() {
-                            format!("{dir}{file}")
-                        } else {
-                            format!("{dir}/{file}")
-                        };
-                        if !is_safe_target(&combined, d) {
-                            return false;
-                        }
-                        i = next;
-                    } else {
-                        i = after_dir;
-                    }
-                } else {
-                    i = end;
-                }
-            }
+            // latexpand searches only the import path, not the directories
+            // the import package falls back to.
+            "import" | "includefrom" | "inputfrom" | "subimport" | "subincludefrom" | "subinputfrom" => return false,
             _ => i = end,
         }
     }
@@ -796,19 +824,19 @@ pub fn write_zip(destination: &Path, entries: &[(String, Vec<u8>)]) -> std::io::
 }
 
 /// Full submission bundle export for `main` in `root` to `destination`.
-pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, String> {
+pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, ExportError> {
     let mut resolver = TeXProjectResolver::new();
     let (files, missing_figures) = resolver.submission_inputs(main);
-    let bbl = bbl_path(main, root, &files)?;
     let env = build_core::augmented_environment(&std::collections::HashMap::new());
     let path_env = env
         .get("PATH")
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
+    let bbl = bbl_path(main, root, &files, &path_env)?;
     let flattened = flatten(root, main, &files, bbl.as_deref(), &path_env);
     let entries = bundle_entries(root, main, &files, flattened.as_deref(), bbl.as_deref());
-    write_zip(destination, &entries).map_err(|e| e.to_string())?;
+    write_zip(destination, &entries).map_err(|e| ExportError::Failed(e.to_string()))?;
     Ok(ExportReport {
         files: entries.len(),
         latexpand: flattened.is_some(),

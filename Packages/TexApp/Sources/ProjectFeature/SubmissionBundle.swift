@@ -20,13 +20,51 @@ public enum SubmissionBundle {
         }
     }
 
-    /// Every `.bbl` of the document is older than its bibliography inputs.
-    public struct StaleBibliographyError: LocalizedError, Equatable {
+    /// The `.bbl` is older than the bibliography and could not be rebuilt.
+    public struct StaleBibliographyError: Error, Equatable {
         public let bbl: String
+    }
 
-        public var errorDescription: String? {
-            "\(bbl) is older than the bibliography. Build the project again, then export. If this repeats, run Clean Generated Files before building."
+    /// A file that the import package reads: `name` includes `path`, which
+    /// extends the current import path when `isRelative` (`\subimport`).
+    public struct Import: Equatable, Sendable {
+        public let isRelative: Bool
+        public let path: String
+        public let name: String
+    }
+
+    private static let importRegex = try? NSRegularExpression(
+        pattern: #"\\(sub)?(?:import|includefrom|inputfrom)\b\*?\s*\{([^}]*)\}\s*\{([^}]+)\}"#
+    )
+    private static let styleRegexes: [(NSRegularExpression?, String)] = [
+        (try? NSRegularExpression(pattern: #"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "sty"),
+        (try? NSRegularExpression(pattern: #"\\(?:documentclass|LoadClass(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "cls"),
+        (try? NSRegularExpression(pattern: #"\\bibliographystyle\s*\{([^}]+)\}"#), "bst"),
+    ]
+
+    /// The imports, and the `.sty`/`.cls`/`.bst` names, written in `source`.
+    public static func references(in source: String) -> (imports: [Import], styles: [(name: String, ext: String)]) {
+        // A list may break its lines with `%`, which `stripComments` keeps.
+        let stripped = stripComments(source)
+            .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n")
+        let text = stripped as NSString
+        let full = NSRange(location: 0, length: text.length)
+        func group(_ match: NSTextCheckingResult, _ index: Int) -> String {
+            text.substring(with: match.range(at: index)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let imports = (importRegex?.matches(in: stripped, range: full) ?? []).map { match in
+            let path = group(match, 2)
+            let file = group(match, 3)
+            let name = path.isEmpty || path.hasSuffix("/") ? path + file : path + "/" + file
+            return Import(isRelative: match.range(at: 1).location != NSNotFound, path: path, name: name)
+        }
+        let styles = styleRegexes.flatMap { regex, ext in
+            (regex?.matches(in: stripped, range: full) ?? []).flatMap { match in
+                group(match, 1).split(separator: ",")
+                    .map { (name: $0.trimmingCharacters(in: .whitespacesAndNewlines), ext: ext) }
+            }
+        }
+        return (imports, styles)
     }
 
     private static let verbatimEnvs: Set<String> = [
@@ -233,9 +271,10 @@ public enum SubmissionBundle {
     }
 
     /// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`,
-    /// skipping one older than a `.bib`/`.bst` in `files`. Throws when every
-    /// candidate is: its references would silently replace the edited ones.
-    public static func bblURL(main: URL, root: URL, files: [URL]) throws -> URL? {
+    /// skipping one older than a `.bib`/`.bst` in `files`. When every candidate
+    /// is, rebuilds the newest: its references would silently replace the edited
+    /// ones, and latexmk keeps it when only the `.bib`'s time changed.
+    public static func bblURL(main: URL, root: URL, files: [URL], path: String) throws -> URL? {
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
@@ -265,10 +304,77 @@ public enum SubmissionBundle {
             .compactMap(modified).max()
         guard let newestInput else { return candidates.first }
         if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
-        if candidates.isEmpty { return nil }
-        // latexmk keeps the .bbl when only the .bib's time changed, so a
-        // plain rebuild may not be enough.
-        throw StaleBibliographyError(bbl: beside.lastPathComponent)
+        guard let newest = candidates.max(by: { (modified($0) ?? .distantPast) < (modified($1) ?? .distantPast) }) else { return nil }
+        guard rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), path: path) else {
+            throw StaleBibliographyError(bbl: beside.lastPathComponent)
+        }
+        return newest
+    }
+
+    /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
+    /// build's output beside it. Works in a private directory and replaces
+    /// `bbl` only on success, since a failing BibTeX leaves a partial file.
+    /// False when the program is neither plain BibTeX nor Biber, whose options
+    /// are unknown, when the last build did not finish, or when the run fails.
+    private static func rebuildBBL(_ bbl: URL, mainDirectory: URL, path: String) -> Bool {
+        let fm = FileManager.default
+        let stem = bbl.deletingPathExtension()
+        guard let log = try? Data(contentsOf: stem.appendingPathExtension("blg")) else { return false }
+        let firstLine = String(decoding: log.prefix { $0 != 0x0A && $0 != 0x0D }, as: UTF8.self)
+        let tool: String, input: String
+        if firstLine.hasPrefix("This is BibTeX,") {
+            (tool, input) = ("bibtex", "aux")
+        } else if firstLine.contains("This is Biber") {
+            (tool, input) = ("biber", "bcf")
+        } else {
+            return false
+        }
+        // Without the end marker the run stopped early, so citations may be missing.
+        guard let exe = executable(tool, path: path),
+              let aux = try? String(contentsOf: stem.appendingPathExtension("aux"), encoding: .utf8),
+              aux.contains("\\@abspage@last") else { return false }
+        let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bbl-\(UUID().uuidString)", isDirectory: true)
+        let job = stage.appendingPathComponent("main")
+        do {
+            try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? fm.removeItem(at: stage) }
+            if tool == "bibtex" {
+                // The chapters' .aux names are relative to the output directory,
+                // the .bib names to the main file's, where BibTeX runs.
+                let flat = try aux.components(separatedBy: .newlines).map { line in
+                    guard line.hasPrefix("\\@input{"), line.hasSuffix("}") else { return line }
+                    let chapter = String(line.dropFirst("\\@input{".count).dropLast())
+                    return try String(contentsOf: bbl.deletingLastPathComponent().appendingPathComponent(chapter), encoding: .utf8)
+                }
+                try flat.joined(separator: "\n").write(to: job.appendingPathExtension(input), atomically: false, encoding: .utf8)
+            } else {
+                try fm.copyItem(at: stem.appendingPathExtension(input), to: job.appendingPathExtension(input))
+            }
+            let process = Process()
+            process.executableURL = exe
+            process.arguments = [job.path]
+            process.currentDirectoryURL = mainDirectory
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = path
+            env["openout_any"] = "a" // BibTeX refuses absolute outputs otherwise
+            process.environment = env
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return false }
+            try Data(contentsOf: job.appendingPathExtension("bbl")).write(to: bbl, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func executable(_ name: String, path: String) -> URL? {
+        path.split(separator: ":")
+            .map { URL(fileURLWithPath: String($0)).appendingPathComponent(name) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
     /// Whether an inclusion directive left in `text` names one of `sources`
@@ -288,7 +394,8 @@ public enum SubmissionBundle {
 
     /// Returns true when every TeX file-inclusion directive in `text` (ignoring
     /// comments) resolves statically within the archive base from `mainRelativeDir`
-    /// (the `latexpand` working directory) and `fileRelativeDir`.
+    /// (the `latexpand` working directory) and `fileRelativeDir`, and is one
+    /// `latexpand` expands like TeX.
     private static func includesStayWithinBase(_ text: String, mainRelativeDir: String, fileRelativeDir: String) -> Bool {
         let stripped = stripComments(text)
         let bytes = Array(stripped.utf8)
@@ -397,33 +504,10 @@ public enum SubmissionBundle {
                 } else {
                     i = end
                 }
-            case "import", "includefrom", "inputfrom":
-                if let (dir, afterDir) = readBraced(p) {
-                    guard isSafeTarget(dir, startDepth: mainDepth) else { return false }
-                    if let (file, next) = readBraced(afterDir) {
-                        let combined = (dir.isEmpty || dir.hasSuffix("/")) ? (dir + file) : (dir + "/" + file)
-                        guard isSafeTarget(combined, startDepth: mainDepth) else { return false }
-                        i = next
-                    } else {
-                        i = afterDir
-                    }
-                } else {
-                    i = end
-                }
-            case "subimport", "subincludefrom", "subinputfrom":
-                let d = min(mainDepth, fileDepth)
-                if let (dir, afterDir) = readBraced(p) {
-                    guard isSafeTarget(dir, startDepth: d) else { return false }
-                    if let (file, next) = readBraced(afterDir) {
-                        let combined = (dir.isEmpty || dir.hasSuffix("/")) ? (dir + file) : (dir + "/" + file)
-                        guard isSafeTarget(combined, startDepth: d) else { return false }
-                        i = next
-                    } else {
-                        i = afterDir
-                    }
-                } else {
-                    i = end
-                }
+            // latexpand searches only the import path, not the directories
+            // the import package falls back to.
+            case "import", "includefrom", "inputfrom", "subimport", "subincludefrom", "subinputfrom":
+                return false
             default:
                 i = end
             }
@@ -438,10 +522,7 @@ public enum SubmissionBundle {
     /// result would still need one of the other `.tex` files.
     public static func flatten(root: URL, main: URL, files: [URL], bbl: URL?, path: String) -> String? {
         let fm = FileManager.default
-        let exe = path.split(separator: ":")
-            .map { URL(fileURLWithPath: String($0)).appendingPathComponent("latexpand").path }
-            .first { fm.isExecutableFile(atPath: $0) }
-        guard let exe else { return nil }
+        guard let exe = executable("latexpand", path: path) else { return nil }
 
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
@@ -523,7 +604,7 @@ public enum SubmissionBundle {
         }
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: exe)
+        process.executableURL = exe
         var args = ["--keep-comments"]
         if let stagedBBL {
             args.append(contentsOf: ["--expand-bbl", stagedBBL.path])
@@ -655,7 +736,7 @@ public enum SubmissionBundle {
         destination: URL,
         path: String
     ) throws -> Report {
-        let bbl = try bblURL(main: main, root: root, files: files)
+        let bbl = try bblURL(main: main, root: root, files: files, path: path)
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
         let entries = bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
 

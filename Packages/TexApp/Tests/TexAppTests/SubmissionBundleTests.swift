@@ -91,7 +91,7 @@ final class SubmissionBundleTests: XCTestCase {
             .map { root.appendingPathComponent($0) }
         let main = root.appendingPathComponent("main.tex")
         let result = entries(SubmissionBundle.bundleEntries(
-            root: root, main: main, files: files, flattened: nil, bbl: try SubmissionBundle.bblURL(main: main, root: root, files: files)
+            root: root, main: main, files: files, flattened: nil, bbl: try SubmissionBundle.bblURL(main: main, root: root, files: files, path: "")
         ))
         XCTAssertEqual(
             result.keys.sorted(),
@@ -105,13 +105,13 @@ final class SubmissionBundleTests: XCTestCase {
     func testBBLComesFromTheBuildOutput() throws {
         let root = try fixture()
         let main = root.appendingPathComponent("main.tex")
-        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [])?.lastPathComponent, "main.bbl")
+        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [], path: "")?.lastPathComponent, "main.bbl")
         try FileManager.default.removeItem(at: root.appendingPathComponent("main.bbl"))
-        XCTAssertNil(try SubmissionBundle.bblURL(main: main, root: root, files: []))
+        XCTAssertNil(try SubmissionBundle.bblURL(main: main, root: root, files: [], path: ""))
         let live = root.appendingPathComponent(".pitex-live/main/main.bbl")
         try FileManager.default.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
         try "live".write(to: live, atomically: true, encoding: .utf8)
-        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [])?.path, live.path)
+        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [], path: "")?.path, live.path)
     }
 
     func testLatexpandFlattensIntoOneStrippedMainFile() throws {
@@ -120,7 +120,7 @@ final class SubmissionBundleTests: XCTestCase {
         let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
         let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf"].map { root.appendingPathComponent($0) }
         guard let flattened = SubmissionBundle.flatten(
-            root: root, main: main, files: files, bbl: try SubmissionBundle.bblURL(main: main, root: root, files: files), path: path
+            root: root, main: main, files: files, bbl: try SubmissionBundle.bblURL(main: main, root: root, files: files, path: path), path: path
         ) else { throw XCTSkip("latexpand is not installed") }
         let result = entries(SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil))
         XCTAssertEqual(result.keys.sorted(), ["figs/plot.pdf", "main.tex"])
@@ -137,6 +137,7 @@ final class SubmissionBundleTests: XCTestCase {
         for (body, others) in [
             ("\\subfile{sections/chapter}", ["sections/chapter.tex": "\\documentclass[../main]{subfiles}\n"]),
             ("\\input{one} \\input{two}", ["one.tex": "One\n", "two.tex": "Two\n"]),
+            ("\\import{parts/}{one}", ["parts/one.tex": "One\n"]),
             ("\\usepackage{outer}", ["outer.sty": "\\input{macros}\n", "macros.tex": "% macros\n"]),
         ] {
             let root = FileManager.default.temporaryDirectory
@@ -197,7 +198,69 @@ final class SubmissionBundleTests: XCTestCase {
 
         // A live build newer than the bibliography is used over the stale one.
         try setModified(live, 1)
-        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib])?.path, live.path)
+        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: "")?.path, live.path)
+    }
+
+    func testExportRebuildsAStaleBBLWithTheProgramThatWroteIt() throws {
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let bib = root.appendingPathComponent("refs.bib")
+        let bbl = root.appendingPathComponent("main.bbl")
+        let stale = try String(contentsOf: bbl, encoding: .utf8)
+        func write(_ name: String, _ text: String) throws {
+            try text.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        // Stands in for BibTeX, so the recovery also runs where TeX is missing:
+        // the .bbl shows the flattened .aux and the .bib it was run beside.
+        let bin = root.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        func install(exit status: Int) throws {
+            let tool = bin.appendingPathComponent("bibtex")
+            try "#!/bin/sh\n/bin/cat \"$1.aux\" refs.bib > \"$1.bbl\"\nexit \(status)\n".write(to: tool, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        }
+        func rebuilt() throws -> String? {
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: bbl.path)
+            return try SubmissionBundle.bblURL(main: main, root: root, files: [main, bib], path: bin.path)
+                .map { try String(contentsOf: $0, encoding: .utf8) }
+        }
+        let aux = "\\relax\n\\@input{sections/intro.aux}\n"
+        try write("sections/intro.aux", "\\citation{k}\n")
+        try write("refs.bib", "Corrected")
+
+        for (log, aux, status) in [
+            ("This is upBibTeX, Version 0.99d", aux + "\\gdef \\@abspage@last{1}\n", 0), // options unknown
+            ("This is BibTeX, Version 0.99d", aux, 0), // unfinished build
+            ("This is BibTeX, Version 0.99d", aux + "\\gdef \\@abspage@last{1}\n", 2), // BibTeX fails
+        ] {
+            try write("main.blg", log + "\n")
+            try write("main.aux", aux)
+            try install(exit: status)
+            XCTAssertThrowsError(try rebuilt(), log) {
+                XCTAssertEqual(($0 as? SubmissionBundle.StaleBibliographyError)?.bbl, "main.bbl")
+            }
+            XCTAssertEqual(try String(contentsOf: bbl, encoding: .utf8), stale)
+        }
+        try install(exit: 0)
+        let text = try XCTUnwrap(try rebuilt())
+        XCTAssertTrue(text.contains("\\citation{k}") && text.contains("Corrected"), text)
+    }
+
+    func testReferencesReadImportsAndListsBrokenByComments() {
+        for newline in ["\n", "\r\n"] {
+            let source = [
+                "\\usepackage[%", "  draft]%", "  {% local", "  first,% note, with } and {", "  second%", "}",
+                "% \\usepackage{third}",
+                "\\LoadClass{base}", "\\bibliographystyle{own}",
+                "\\import{parts/}{one}", "\\subimport*{deep}{two} \\subincludefrom{}{three}",
+                "% \\import{parts/}{commented}", "\\importance{x}{y}",
+            ].joined(separator: newline)
+            let found = SubmissionBundle.references(in: source)
+            XCTAssertEqual(found.styles.map { "\($0.name).\($0.ext)" }, ["first.sty", "second.sty", "base.cls", "own.bst"])
+            XCTAssertEqual(found.imports.map(\.name), ["parts/one", "deep/two", "three"])
+            XCTAssertEqual(found.imports.map(\.path), ["parts/", "deep", ""])
+            XCTAssertEqual(found.imports.map(\.isRelative), [false, true, true])
+        }
     }
 
     func testFlattenRefusesOutsideIncludes() throws {

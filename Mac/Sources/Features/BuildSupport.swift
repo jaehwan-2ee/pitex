@@ -324,16 +324,20 @@ struct TeXProjectResolver {
         return info.isMain
     }
 
+    /// TeX resolves nested \input paths from the main document's working
+    /// directory `base`. subfiles can additionally use local paths.
     private mutating func linkTarget(of name: String, ext: String, in file: URL, base: URL) -> URL? {
+        namedTarget(name, ext: ext, in: [base, file.deletingLastPathComponent()])
+    }
+
+    /// The canonical first `name` in `directories`.
+    private mutating func namedTarget(_ name: String, ext: String, in directories: [URL]) -> URL? {
         guard !name.isEmpty, !(name as NSString).isAbsolutePath else { return nil }
         let pathExt = (name as NSString).pathExtension.lowercased()
         let hasExt = ext.lowercased() == "tex" ? Self.texSuffixes.contains(pathExt) : pathExt == ext.lowercased()
         let names = hasExt ? [name] : [name + "." + ext, name]
-        let fileDirectory = file.deletingLastPathComponent()
-        // TeX resolves nested \input paths from the main document's
-        // working directory. subfiles can additionally use local paths.
         for path in names {
-            for directory in [base, fileDirectory] {
+            for directory in directories {
                 let candidate = directory.appendingPathComponent(path)
                 if Self.isReadableFile(candidate) { return canonical(candidate) }
             }
@@ -367,57 +371,59 @@ struct TeXProjectResolver {
     /// referenced by the sources. Local styles and classes are sources too:
     /// their own dependencies are followed.
     mutating func submissionInputs(for main: URL) -> (files: [URL], missingFigures: [String]) {
+        struct Visit: Hashable { let file: URL, path: URL }
         let main = canonical(main)
         let base = main.deletingLastPathComponent()
-        var texQueue = [main]
-        var texSeen: Set<URL> = [main]
-        var texFiles: [URL] = []
+        // Each source with the directories its names are looked up in. The
+        // import package puts the import path first, then the importing
+        // file's directories, so `directories[0]` is the path `\subimport`
+        // extends.
+        var queue = [(file: main, directories: [base])]
+        var seen: Set<Visit> = [Visit(file: main, path: base)]
+        var sources: [(file: URL, directories: [URL])] = []
         var bibStyles: [URL] = []
         var graphicsPaths: [String] = []
-        let styleRegexes: [(NSRegularExpression?, String)] = [
-            (try? NSRegularExpression(pattern: #"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "sty"),
-            (try? NSRegularExpression(pattern: #"\\(?:documentclass|LoadClass(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "cls"),
-            (try? NSRegularExpression(pattern: #"\\bibliographystyle\s*\{([^}]+)\}"#), "bst"),
-        ]
 
-        while let file = texQueue.popLast() {
-            texFiles.append(file)
+        while let (file, directories) = queue.popLast() {
+            let lookup = directories + [file.deletingLastPathComponent()]
+            sources.append((file, lookup))
             guard let info = fileInfo(file) else { continue }
             for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
                 graphicsPaths.append(gp)
             }
+            func push(_ target: URL, _ directories: [URL]) {
+                if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories)) }
+            }
             for link in info.rawLinks where link.ext == "tex" {
-                if let target = linkTarget(of: link.name, ext: "tex", in: file, base: base),
-                   texSeen.insert(target).inserted {
-                    texQueue.append(target)
-                }
+                if let target = namedTarget(link.name, ext: "tex", in: lookup) { push(target, directories) }
             }
             guard let raw = try? String(contentsOf: file, encoding: .utf8) else { continue }
-            let stripped = SubmissionBundle.stripComments(raw)
-            for (regex, ext) in styleRegexes {
-                for group in Self.captures(regex, in: stripped) {
-                    for name in group.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) {
-                        guard let target = linkTarget(of: name, ext: ext, in: file, base: base) else { continue }
-                        if ext == "bst" {
-                            bibStyles.append(target)
-                        } else if texSeen.insert(target).inserted {
-                            texQueue.append(target)
-                        }
-                    }
+            let references = SubmissionBundle.references(in: raw)
+            for imported in references.imports {
+                guard let target = namedTarget(imported.name, ext: "tex", in: lookup) else { continue }
+                // TeX itself stops at 15 nested files.
+                if directories.count < 15 {
+                    let path = (imported.isRelative ? directories[0] : base).appendingPathComponent(imported.path, isDirectory: true)
+                    push(target, [canonical(path)] + directories)
                 }
+            }
+            for style in references.styles {
+                guard let target = namedTarget(style.name, ext: style.ext, in: lookup) else { continue }
+                if style.ext == "bst" { bibStyles.append(target) } else { push(target, directories) }
             }
         }
 
-        var files = texFiles
-        var fileSet = texSeen
+        var files: [URL] = []
+        var fileSet: Set<URL> = []
         var missing: [String] = []
 
         func push(_ url: URL) {
             if fileSet.insert(url).inserted { files.append(url) }
         }
+        for source in sources { push(source.file) }
         bibStyles.forEach(push)
 
-        for file in texFiles {
+        for (file, directories) in sources {
             guard let info = fileInfo(file) else { continue }
             for link in info.rawLinks where link.ext != "tex" {
                 if let target = linkTarget(of: link.name, ext: link.ext, in: file, base: base) {
@@ -426,8 +432,9 @@ struct TeXProjectResolver {
             }
             // `\includegraphics{#1}` in a style defines a macro; it names no figure.
             let isStyle = ["sty", "cls"].contains(file.pathExtension.lowercased())
+            let searched = directories + graphicsPaths.map { base.appendingPathComponent($0) }
             for name in info.graphicsNames {
-                if let target = graphic(name, in: file, base: base, mainGraphicsPaths: graphicsPaths) {
+                if let target = graphic(name, in: searched) {
                     push(target)
                 } else if !missing.contains(name), !(isStyle && (name.contains("#") || name.contains("\\"))) {
                     missing.append(name)
@@ -450,6 +457,10 @@ struct TeXProjectResolver {
         let searchDirectories = [base, file.deletingLastPathComponent()]
             + mainGraphicsPaths.map { base.appendingPathComponent($0) }
             + (fileInfo(file)?.graphicsPaths ?? []).map { base.appendingPathComponent($0) }
+        return graphic(name, in: searchDirectories)
+    }
+
+    private mutating func graphic(_ name: String, in searchDirectories: [URL]) -> URL? {
         let extensions = ["pdf", "png", "jpg", "jpeg", "eps", "svg"]
         let known = extensions.contains((name as NSString).pathExtension.lowercased())
         let names = known ? [name] : extensions.map { name + "." + $0 } + [name]
