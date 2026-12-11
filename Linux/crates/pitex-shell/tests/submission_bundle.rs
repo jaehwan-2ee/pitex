@@ -398,6 +398,10 @@ fn export_rebuilds_a_stale_bbl_with_the_program_that_wrote_it() {
     let bibtex = "\\documentclass{article}\n\\begin{document}\n\\include{sections/ch}\n\\bibliographystyle{plain}\n\\bibliography{bib/refs}\n\\end{document}\n";
     let biber = "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{bib/refs.bib}\n\\begin{document}\n\\include{sections/ch}\n\\printbibliography\n\\end{document}\n";
     for (tool, main_text) in [("bibtex", bibtex), ("biber", biber)] {
+        // Small TeX installations have BibTeX but not biblatex.
+        if tool == "biber" && !Command::new("kpsewhich").arg("biblatex.sty").output().is_ok_and(|o| o.status.success()) {
+            continue;
+        }
         let (dir, main) = project(
             &format!("rebuild-{tool}"),
             &[
