@@ -238,6 +238,148 @@ fn export_writes_the_bundle_and_reports_missing_figures() {
     }
 }
 
+/// Writes `sources` in order into a fresh project directory.
+fn project(tag: &str, sources: &[(&str, &str)]) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(tag);
+    for (path, text) in sources {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let main = dir.0.join("main.tex");
+    (dir, main)
+}
+
+/// The text of the PDF that pdfLaTeX makes from an unpacked archive in an
+/// empty directory — `None` when the TeX tools are not installed.
+fn compiled_text(archive: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    let dir = TempDir::new("compile");
+    for (path, bytes) in archive {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let output = Command::new("pdflatex")
+        .args(["-interaction=nonstopmode", "-halt-on-error", "main.tex"])
+        .current_dir(&dir.0)
+        .output()
+        .ok()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let text = Command::new("pdftotext").args(["main.pdf", "-"]).current_dir(&dir.0).output().ok()?;
+    Some(String::from_utf8_lossy(&text.stdout).into_owned())
+}
+
+#[test]
+fn export_keeps_tex_sources_that_latexpand_leaves_referenced() {
+    // latexpand exits 0 but expands neither `\subfile` nor the first of two
+    // `\input`s on one line, and it never reads style files.
+    let cases: [(&str, &str, &[(&str, &str)]); 3] = [
+        (
+            "subfile",
+            "\\documentclass{article}\n\\usepackage{subfiles}\n\\begin{document}\n\\subfile{sections/chapter}\n\\end{document}\n",
+            &[(
+                "sections/chapter.tex",
+                "\\documentclass[../main]{subfiles}\n\\begin{document}\nChapterbody\n\\end{document}\n",
+            )],
+        ),
+        (
+            "same-line",
+            "\\documentclass{article}\n\\begin{document}\n\\input{one} \\input{two}\n\\end{document}\n",
+            &[("one.tex", "Chapterbody\n"), ("two.tex", "Second\n")],
+        ),
+        (
+            "style-input",
+            "\\documentclass{article}\n\\usepackage{outer}\n\\begin{document}\n\\body\n\\end{document}\n",
+            &[("outer.sty", "\\input{macros}\n"), ("macros.tex", "\\newcommand\\body{Chapterbody}\n")],
+        ),
+    ];
+    for (tag, main_text, others) in cases {
+        let (dir, main) = project(tag, others);
+        std::fs::write(&main, main_text).unwrap();
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(!report.latexpand, "{tag}: reported as flattened");
+        let Some(read) = read_zip(&zip) else { return };
+        for (path, _) in others {
+            assert!(read.contains_key(*path), "{tag}: {path} missing from {:?}", read.keys());
+        }
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains("Chapterbody"), "{tag}: {text}");
+        }
+    }
+}
+
+#[test]
+fn export_follows_local_styles_and_classes_through_their_own_dependencies() {
+    let (dir, main) = project(
+        "nested-styles",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{house}\n\\usepackage{outer,inner}\n\\usepackage{inner}\n\\begin{document}\n\\innertext\n\\end{document}\n",
+            ),
+            ("house.cls", "\\ProvidesClass{house}\n\\LoadClass{housebase}\n"),
+            ("housebase.cls", "\\ProvidesClass{housebase}\n\\LoadClass{article}\n"),
+            (
+                "outer.sty",
+                "\\ProvidesPackage{outer}\n\\RequirePackage{graphicx}\n\\RequirePackage{inner}\n\\newcommand\\logo[1]{\\includegraphics{#1}}\n",
+            ),
+            ("inner.sty", "\\ProvidesPackage{inner}\n\\RequirePackage{outer}\n\\newcommand\\innertext{Innerbody}\n"),
+        ],
+    );
+    let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(relative(&dir.0, &files), ["house.cls", "housebase.cls", "inner.sty", "main.tex", "outer.sty"]);
+
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty(), "macro argument reported: {:?}", report.missing_figures);
+    let Some(read) = read_zip(&zip) else { return };
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Innerbody"), "{text}");
+    }
+}
+
+#[test]
+fn export_refuses_a_bbl_older_than_its_bibliography() {
+    use std::time::{Duration, SystemTime};
+    let bbl = |title: &str| format!("\\begin{{thebibliography}}{{1}}\n\\bibitem{{k}} {title}.\n\\end{{thebibliography}}\n");
+    let (dir, main) = project(
+        "stale-bbl",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\n\\cite{k}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+            ),
+            ("refs.bib", "@misc{k, title={Correctedtitle}}\n"),
+            ("main.bbl", &bbl("Supersededtitle")),
+            (".pitex-live/main/main.bbl", &bbl("Supersededtitle")),
+            ("out.zip", "previous archive"),
+        ],
+    );
+    let saved = SystemTime::now();
+    let set_mtime = |path: &str, time: SystemTime| {
+        std::fs::File::options().write(true).open(dir.0.join(path)).unwrap().set_modified(time).unwrap();
+    };
+    set_mtime("refs.bib", saved);
+    set_mtime("main.bbl", saved - Duration::from_secs(60));
+    set_mtime(".pitex-live/main/main.bbl", saved - Duration::from_secs(30));
+    let zip = dir.0.join("out.zip");
+
+    let error = export(&dir.0, &main, &zip).unwrap_err();
+    assert!(error.contains("main.bbl"), "{error}");
+    assert_eq!(std::fs::read(&zip).unwrap(), b"previous archive");
+
+    // A live build newer than the bibliography is used over the stale one.
+    std::fs::write(dir.0.join(".pitex-live/main/main.bbl"), bbl("Correctedtitle")).unwrap();
+    set_mtime(".pitex-live/main/main.bbl", saved + Duration::from_secs(1));
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read["main.bbl"], bbl("Correctedtitle").into_bytes());
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Correctedtitle") && !text.contains("Supersededtitle"), "{text}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn write_zip_replaces_existing_archive_atomically() {
