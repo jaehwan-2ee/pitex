@@ -932,6 +932,7 @@
 "submission.exported_flattened" = "Đã xuất %@ tệp tới %@ (đã gộp bằng latexpand).";
 "submission.missing_figures" = "Hình bị thiếu: %@";
 "submission.failed" = "Xuất thất bại: %@";
+"submission.stale_bibliography" = "%@ cũ hơn tệp tài liệu tham khảo và không thể cập nhật. Hãy chọn “Xóa tệp đã tạo”, biên dịch dự án rồi xuất lại.";
 "submission.unsaved_title" = "Lưu thay đổi trước khi xuất?";
 "submission.unsaved_detail" = "Một số tài liệu đang mở có chỉnh sửa chưa lưu. Hãy lưu chúng để gói nộp bài bao gồm các thay đổi mới nhất.";
 "submission.save_and_export" = "Lưu và xuất";

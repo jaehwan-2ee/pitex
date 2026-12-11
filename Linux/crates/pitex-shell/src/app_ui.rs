@@ -8484,7 +8484,15 @@ impl AppState {
                     }
                     self.toast(&msg);
                 }
-                Err(err) => self.toast(&tr1(self.language, "submission.failed", &err)),
+                Err(err) => {
+                    let detail = match err {
+                        crate::submission::ExportError::StaleBibliography(bbl) => {
+                            tr1(self.language, "submission.stale_bibliography", &bbl)
+                        }
+                        crate::submission::ExportError::Failed(detail) => detail,
+                    };
+                    self.toast(&tr1(self.language, "submission.failed", &detail));
+                }
             },
             WorkspaceMessage::EmbeddedPreview { session, event } => {
                 if self.model.apply_embedded_event(session, event) {

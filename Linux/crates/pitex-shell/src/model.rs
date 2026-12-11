@@ -563,7 +563,7 @@ pub enum WorkspaceMessage {
     /// File → Export Submission Bundle… finished.
     SubmissionExportFinished {
         destination: PathBuf,
-        result: Result<crate::submission::ExportReport, String>,
+        result: Result<crate::submission::ExportReport, crate::submission::ExportError>,
     },
     /// Output of the embedded editing-preview helper for session
     /// `session` (stale sessions are ignored on apply).
@@ -1437,81 +1437,103 @@ impl TeXProjectResolver {
     /// Collects every file reachable from `main` for a submission bundle:
     /// included `.tex` files, `\includegraphics` figures (resolving
     /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
-    /// referenced by the sources. Returns `(files, missing_figures)`.
+    /// referenced by the sources. Local styles and classes are sources too:
+    /// their own dependencies are followed. Returns `(files, missing_figures)`.
     pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<String>) {
         let main = Self::canonical(main);
         let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let mut tex_queue = vec![main.clone()];
-        let mut tex_seen: HashSet<PathBuf> = HashSet::from([main.clone()]);
-        let mut tex_files: Vec<PathBuf> = Vec::new();
+        let import = regex::Regex::new(
+            r"\\(sub)?(?:import|includefrom|inputfrom)\b\*?\s*\{([^}]*)\}\s*\{([^}]+)\}",
+        )
+        .unwrap();
+        // Each source with the directories its names are looked up in. The
+        // import package puts the import path first, then the importing
+        // file's directories, so `dirs[0]` is the path `\subimport` extends.
+        let mut queue = vec![(main.clone(), vec![base.clone()])];
+        let mut seen = HashSet::from([(main, base.clone())]);
+        let mut sources: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        let mut bib_styles: Vec<PathBuf> = Vec::new();
         let mut graphics_paths: Vec<String> = Vec::new();
 
-        while let Some(file) = tex_queue.pop() {
-            tex_files.push(file.clone());
+        while let Some((file, dirs)) = queue.pop() {
+            let mut lookup = dirs.clone();
+            lookup.extend(file.parent().map(Path::to_path_buf));
+            sources.push((file.clone(), lookup.clone()));
             let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
             for gp in &scan.graphics_paths {
                 if !graphics_paths.contains(gp) {
                     graphics_paths.push(gp.clone());
                 }
             }
-            for inc in &parsed.includes {
-                if let Some(target) = Self::link_target(&file, &base, &inc.target, "tex") {
-                    if tex_seen.insert(target.clone()) {
-                        tex_queue.push(target);
-                    }
+            let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
+                if seen.insert((target.clone(), dirs[0].clone())) {
+                    queue.push((target, dirs));
+                }
+            };
+            let subfiles = scan.extra_links.iter().filter(|(_, ext)| *ext == "tex").map(|(name, _)| name);
+            for name in parsed.includes.iter().map(|inc| &inc.target).chain(subfiles) {
+                if let Some(target) = Self::named_target(&lookup, name, "tex") {
+                    push(target, dirs.clone());
                 }
             }
-            for (name, ext) in &scan.extra_links {
-                if ext.eq_ignore_ascii_case("tex") {
-                    if let Some(target) = Self::link_target(&file, &base, name, ext) {
-                        if tex_seen.insert(target.clone()) {
-                            tex_queue.push(target);
+            let source = std::fs::read_to_string(&file).unwrap_or_default();
+            // A list may break its lines with `%`, which `strip_comments` keeps.
+            let stripped = crate::submission::strip_comments(&source).replace("%\r\n", "\n").replace("%\n", "\n");
+            for found in import.captures_iter(&stripped) {
+                let (path, name) = (Path::new(found[2].trim()), found[3].trim());
+                let Some(target) = Self::named_target(&lookup, &path.join(name).to_string_lossy(), "tex") else { continue };
+                let from = if found.get(1).is_some() { &dirs[0] } else { &base };
+                // TeX itself stops at 15 nested files.
+                if dirs.len() < 15 {
+                    let path = Self::canonical(&from.join(path));
+                    push(target, std::iter::once(path).chain(dirs.iter().cloned()).collect());
+                }
+            }
+            for (pattern, ext) in [
+                (r"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
+                (r"\\(?:documentclass|LoadClass(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "cls"),
+                (r"\\bibliographystyle\s*\{([^}]+)\}", "bst"),
+            ] {
+                for group in Self::captures(pattern, &stripped) {
+                    for name in group.split(',').map(str::trim) {
+                        let Some(target) = Self::named_target(&lookup, name, ext) else { continue };
+                        if ext == "bst" {
+                            bib_styles.push(target);
+                        } else {
+                            push(target, dirs.clone());
                         }
                     }
                 }
             }
         }
 
-        let mut files: Vec<PathBuf> = tex_files.clone();
-        let mut file_set: HashSet<PathBuf> = tex_seen;
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut file_set: HashSet<PathBuf> = HashSet::new();
         let mut missing: Vec<String> = Vec::new();
+        let mut push_file = |p: PathBuf| {
+            if file_set.insert(p.clone()) {
+                files.push(p);
+            }
+        };
+        sources.iter().map(|(file, _)| file.clone()).chain(bib_styles).for_each(&mut push_file);
 
-        for file in &tex_files {
-            let Some((_, _, scan)) = self.snapshot_entry(file) else { continue };
-            let source = std::fs::read_to_string(file).unwrap_or_default();
-            let mut push_file = |p: PathBuf| {
-                if file_set.insert(p.clone()) {
-                    files.push(p);
-                }
-            };
+        for (file, mut dirs) in sources {
+            let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
             for (name, ext) in &scan.extra_links {
                 if !ext.eq_ignore_ascii_case("tex") {
-                    if let Some(target) = Self::link_target(file, &base, name, ext) {
+                    if let Some(target) = Self::link_target(&file, &base, name, ext) {
                         push_file(target);
-                    }
-                }
-            }
-            let stripped = crate::submission::strip_comments(&source);
-            for (pattern, ext) in [
-                (r"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
-                (r"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "cls"),
-                (r"\\bibliographystyle\s*\{([^}]+)\}", "bst"),
-            ] {
-                for group in Self::captures(pattern, &stripped) {
-                    for name in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        if let Some(target) = Self::link_target(file, &base, name, ext) {
-                            push_file(target);
-                        }
                     }
                 }
             }
             if !scan.graphics.is_empty() {
-                let mut dirs = vec![base.clone(), file.parent().unwrap_or(&base).to_path_buf()];
+                // `\includegraphics{#1}` in a style defines a macro; it names no figure.
+                let is_style = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
                 dirs.extend(graphics_paths.iter().map(|p| base.join(p)));
                 for name in &scan.graphics {
                     if let Some(target) = Self::graphic_target(&dirs, name) {
                         push_file(target);
-                    } else if !missing.contains(name) {
+                    } else if !missing.contains(name) && !(is_style && name.contains(['#', '\\'])) {
                         missing.push(name.clone());
                     }
                 }
@@ -1542,13 +1564,19 @@ impl TeXProjectResolver {
             .map(|p| Self::canonical(&p))
     }
 
-    /// The canonical file `name` in `file` names. Unless `name` already ends
+    /// The canonical file `name` in `file` names. TeX resolves nested \input
+    /// paths from the main document's working directory `base`; subfiles can
+    /// also use local paths.
+    fn link_target(file: &Path, base: &Path, name: &str, ext: &str) -> Option<PathBuf> {
+        Self::named_target(&[base, file.parent().unwrap_or(base)], name, ext)
+    }
+
+    /// The canonical first `name` in `directories`. Unless `name` already ends
     /// in a known suffix for `ext` (kpathsea's TeX suffixes for `"tex"`, or
     /// `.ext` otherwise), tries `name.ext` before `name` so dotted stems like
     /// `sections/3.1` find `sections/3.1.tex` while `figs/plot.tikz` still
-    /// resolves. TeX resolves nested \input paths from the main document's
-    /// working directory `base`; subfiles can also use local paths.
-    fn link_target(file: &Path, base: &Path, name: &str, ext: &str) -> Option<PathBuf> {
+    /// resolves.
+    fn named_target<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
         let raw = Path::new(name);
         if name.is_empty()
             || raw.is_absolute()
@@ -1572,20 +1600,9 @@ impl TeXProjectResolver {
         } else {
             vec![format!("{name}.{ext}"), name.to_string()]
         };
-        let file_dir = file.parent();
-        for path in &names {
-            let from_base = base.join(path);
-            if is_readable_file(&from_base) {
-                return Some(Self::canonical(&from_base));
-            }
-            if let Some(dir) = file_dir {
-                let from_file = dir.join(path);
-                if is_readable_file(&from_file) {
-                    return Some(Self::canonical(&from_file));
-                }
-            }
-        }
-        None
+        names.iter().flat_map(|name| directories.iter().map(move |dir| dir.as_ref().join(name)))
+            .find(|p| is_readable_file(p))
+            .map(|p| Self::canonical(&p))
     }
 
     fn graphic_paths(source: &str) -> Vec<String> {

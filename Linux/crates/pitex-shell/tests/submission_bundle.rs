@@ -4,7 +4,7 @@
 //! fixture project.
 
 use pitex_shell::model::TeXProjectResolver;
-use pitex_shell::submission::{bundle_entries, export, strip_comments, write_zip};
+use pitex_shell::submission::{bundle_entries, export, strip_comments, write_zip, ExportError};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -235,6 +235,321 @@ fn export_writes_the_bundle_and_reports_missing_figures() {
         // Flattened: the chapter and the bibliography are inline.
         assert!(main_text.contains("Intro text %\n"), "{main_text}");
         assert!(main_text.contains("\\bibitem{k}"), "{main_text}");
+    }
+}
+
+/// Writes `sources` in order into a fresh project directory.
+fn project(tag: &str, sources: &[(&str, &str)]) -> (TempDir, PathBuf) {
+    let dir = TempDir::new(tag);
+    for (path, text) in sources {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let main = dir.0.join("main.tex");
+    (dir, main)
+}
+
+/// The text of the PDF that pdfLaTeX makes from an unpacked archive in an
+/// empty directory — `None` when the TeX tools are not installed.
+fn compiled_text(archive: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    let dir = TempDir::new("compile");
+    for (path, bytes) in archive {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let output = Command::new("pdflatex")
+        .args(["-interaction=nonstopmode", "-halt-on-error", "main.tex"])
+        .current_dir(&dir.0)
+        .output()
+        .ok()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    let text = Command::new("pdftotext").args(["main.pdf", "-"]).current_dir(&dir.0).output().ok()?;
+    Some(String::from_utf8_lossy(&text.stdout).into_owned())
+}
+
+#[test]
+fn export_keeps_tex_sources_that_latexpand_leaves_referenced() {
+    // latexpand exits 0 but expands neither `\subfile` nor the first of two
+    // `\input`s on one line, and it never reads style files.
+    let cases: [(&str, &str, &[(&str, &str)]); 3] = [
+        (
+            "subfile",
+            "\\documentclass{article}\n\\usepackage{subfiles}\n\\begin{document}\n\\subfile{sections/chapter}\n\\end{document}\n",
+            &[(
+                "sections/chapter.tex",
+                "\\documentclass[../main]{subfiles}\n\\begin{document}\nChapterbody\n\\end{document}\n",
+            )],
+        ),
+        (
+            "same-line",
+            "\\documentclass{article}\n\\begin{document}\n\\input{one} \\input{two}\n\\end{document}\n",
+            &[("one.tex", "Chapterbody\n"), ("two.tex", "Second\n")],
+        ),
+        (
+            "style-input",
+            "\\documentclass{article}\n\\usepackage{outer}\n\\begin{document}\n\\body\n\\end{document}\n",
+            &[("outer.sty", "\\input{macros}\n"), ("macros.tex", "\\newcommand\\body{Chapterbody}\n")],
+        ),
+    ];
+    for (tag, main_text, others) in cases {
+        let (dir, main) = project(tag, others);
+        std::fs::write(&main, main_text).unwrap();
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(!report.latexpand, "{tag}: reported as flattened");
+        let Some(read) = read_zip(&zip) else { return };
+        for (path, _) in others {
+            assert!(read.contains_key(*path), "{tag}: {path} missing from {:?}", read.keys());
+        }
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains("Chapterbody"), "{tag}: {text}");
+        }
+    }
+}
+
+#[test]
+fn export_follows_local_styles_and_classes_through_their_own_dependencies() {
+    let (dir, main) = project(
+        "nested-styles",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{house}\n\\usepackage{outer,inner}\n\\usepackage{inner}\n\\begin{document}\n\\innertext\n\\end{document}\n",
+            ),
+            ("house.cls", "\\ProvidesClass{house}\n\\LoadClass{housebase}\n"),
+            ("housebase.cls", "\\ProvidesClass{housebase}\n\\LoadClass{article}\n"),
+            (
+                "outer.sty",
+                "\\ProvidesPackage{outer}\n\\RequirePackage{graphicx}\n\\RequirePackage{inner}\n\\newcommand\\logo[1]{\\includegraphics{#1}}\n",
+            ),
+            ("inner.sty", "\\ProvidesPackage{inner}\n\\RequirePackage{outer}\n\\newcommand\\innertext{Innerbody}\n"),
+        ],
+    );
+    let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(relative(&dir.0, &files), ["house.cls", "housebase.cls", "inner.sty", "main.tex", "outer.sty"]);
+
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(report.missing_figures.is_empty(), "macro argument reported: {:?}", report.missing_figures);
+    let Some(read) = read_zip(&zip) else { return };
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Innerbody"), "{text}");
+    }
+}
+
+#[test]
+fn export_refuses_a_bbl_older_than_its_bibliography() {
+    use std::time::{Duration, SystemTime};
+    let bbl = |title: &str| format!("\\begin{{thebibliography}}{{1}}\n\\bibitem{{k}} {title}.\n\\end{{thebibliography}}\n");
+    let (dir, main) = project(
+        "stale-bbl",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\n\\cite{k}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+            ),
+            ("refs.bib", "@misc{k, title={Correctedtitle}}\n"),
+            ("main.bbl", &bbl("Supersededtitle")),
+            (".pitex-live/main/main.bbl", &bbl("Supersededtitle")),
+            ("out.zip", "previous archive"),
+        ],
+    );
+    let saved = SystemTime::now();
+    let set_mtime = |path: &str, time: SystemTime| {
+        std::fs::File::options().write(true).open(dir.0.join(path)).unwrap().set_modified(time).unwrap();
+    };
+    set_mtime("refs.bib", saved);
+    set_mtime("main.bbl", saved - Duration::from_secs(60));
+    set_mtime(".pitex-live/main/main.bbl", saved - Duration::from_secs(30));
+    let zip = dir.0.join("out.zip");
+
+    // No .blg says which program wrote the .bbl, so it cannot be rebuilt.
+    let error = export(&dir.0, &main, &zip).unwrap_err();
+    assert_eq!(error, ExportError::StaleBibliography("main.bbl".into()));
+    for lang in ["en", "ko", "ja", "vi", "es", "ru", "zh-Hans"] {
+        let text = pitex_shell::l10n::tr(lang, "submission.stale_bibliography");
+        let clean = pitex_shell::l10n::tr(lang, "command.clean");
+        assert!(text.contains("%@") && text.contains(&clean), "{lang}: {text}");
+    }
+    assert_eq!(std::fs::read(&zip).unwrap(), b"previous archive");
+
+    // A live build newer than the bibliography is used over the stale one.
+    std::fs::write(dir.0.join(".pitex-live/main/main.bbl"), bbl("Correctedtitle")).unwrap();
+    set_mtime(".pitex-live/main/main.bbl", saved + Duration::from_secs(1));
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(read["main.bbl"], bbl("Correctedtitle").into_bytes());
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Correctedtitle") && !text.contains("Supersededtitle"), "{text}");
+    }
+}
+
+/// Runs a TeX tool — `None` when it is not installed.
+fn run(dir: &Path, tool: &str, args: &[&str]) -> Option<()> {
+    let output = Command::new(tool).args(args).current_dir(dir).output().ok()?;
+    assert!(output.status.success(), "{tool}: {}", String::from_utf8_lossy(&output.stdout));
+    Some(())
+}
+
+#[test]
+fn export_rebuilds_a_stale_bbl_with_the_program_that_wrote_it() {
+    let bibtex = "\\documentclass{article}\n\\begin{document}\n\\include{sections/ch}\n\\bibliographystyle{plain}\n\\bibliography{bib/refs}\n\\end{document}\n";
+    let biber = "\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{bib/refs.bib}\n\\begin{document}\n\\include{sections/ch}\n\\printbibliography\n\\end{document}\n";
+    for (tool, main_text) in [("bibtex", bibtex), ("biber", biber)] {
+        // Small TeX installations have BibTeX but not biblatex.
+        if tool == "biber" && !Command::new("kpsewhich").arg("biblatex.sty").output().is_ok_and(|o| o.status.success()) {
+            continue;
+        }
+        let (dir, main) = project(
+            &format!("rebuild-{tool}"),
+            &[
+                ("main.tex", main_text),
+                ("sections/ch.tex", "\\cite{k}\n"),
+                ("bib/refs.bib", "@misc{k, author={Ann Author}, title={Supersededtitle}, year={2020}}\n"),
+            ],
+        );
+        // A live build: the outputs are not beside the source.
+        let live = ".pitex-live/main";
+        std::fs::create_dir_all(dir.0.join(live).join("sections")).unwrap();
+        let outdir = format!("-output-directory={live}");
+        let Some(()) = run(&dir.0, "pdflatex", &["-interaction=nonstopmode", &outdir, "main.tex"]) else { return };
+        let built = dir.0.join(live);
+        std::fs::create_dir_all(built.join("bib")).unwrap();
+        std::fs::copy(dir.0.join("bib/refs.bib"), built.join("bib/refs.bib")).unwrap();
+        if run(&built, tool, &["main"]).is_none() {
+            continue;
+        }
+        let bbl = built.join("main.bbl");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let edited = "@misc{k, author={Ann Author}, title={Correctedtitle}, year={2020}}\n";
+        std::fs::write(dir.0.join("bib/refs.bib"), edited).unwrap();
+
+        // An unfinished build may lack citations: its .bbl is not rebuilt.
+        let aux = std::fs::read_to_string(built.join("main.aux")).unwrap();
+        std::fs::write(built.join("main.aux"), aux.replace("\\gdef \\@abspage@last", "\\relax")).unwrap();
+        let zip = dir.0.join("out.zip");
+        let stale = std::fs::read(&bbl).unwrap();
+        assert_eq!(export(&dir.0, &main, &zip).unwrap_err(), ExportError::StaleBibliography("main.bbl".into()));
+        assert_eq!(std::fs::read(&bbl).unwrap(), stale);
+        std::fs::write(built.join("main.aux"), aux).unwrap();
+
+        // A .bib that BibTeX rejects leaves the .bbl alone.
+        if tool == "bibtex" {
+            std::fs::write(dir.0.join("bib/refs.bib"), "@misc{k, title={Broken\n").unwrap();
+            assert!(export(&dir.0, &main, &zip).is_err());
+            assert_eq!(std::fs::read(&bbl).unwrap(), stale);
+            std::fs::write(dir.0.join("bib/refs.bib"), edited).unwrap();
+        }
+
+        export(&dir.0, &main, &zip).unwrap();
+        let text = std::fs::read_to_string(&bbl).unwrap();
+        assert!(text.contains("Correctedtitle") && !text.contains("Supersededtitle"), "{tool}: {text}");
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read["main.bbl"], text.into_bytes());
+
+        // Only the time changed, as after switching branches and back.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.0.join("bib/refs.bib"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        export(&dir.0, &main, &zip).unwrap();
+    }
+}
+
+#[test]
+fn export_resolves_the_import_package_by_its_path_rules() {
+    let (dir, main) = project(
+        "import",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{import,graphicx}\n\\begin{document}\n\\import{parts/one/}{chapter}\n\\import*{parts/two}{chapter}\n\\end{document}\n",
+            ),
+            // The import path wins over the main directory, which is the fallback.
+            ("parts/one/chapter.tex", "Firstbody \\input{note} \\input{shared}\n\\subimport{deep/}{leaf}\n\\input{sub/plain}\n"),
+            ("parts/one/note.tex", "Rightnote\n"),
+            ("note.tex", "Wrongnote\n"),
+            ("shared.tex", "Sharedbody\n"),
+            ("parts/one/deep/leaf.tex", "Leafbody \\input{twig}\n"),
+            ("parts/one/deep/twig.tex", "Twigbody\n"),
+            // `\subimport` extends the import path, not the including file's directory.
+            ("parts/one/sub/plain.tex", "\\subimport{deep}{other}\n"),
+            ("parts/one/deep/other.tex", "Otherbody\n"),
+            ("parts/one/sub/deep/other.tex", "Wrongother\n"),
+            ("parts/two/chapter.tex", "\n\nSecondbody\n% \\import{parts/}{commented}\n"),
+            ("parts/commented.tex", "Commented\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(!report.latexpand);
+    let Some(read) = read_zip(&zip) else { return };
+    assert_eq!(
+        read.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "main.tex",
+            "parts/one/chapter.tex",
+            "parts/one/deep/leaf.tex",
+            "parts/one/deep/other.tex",
+            "parts/one/deep/twig.tex",
+            "parts/one/note.tex",
+            "parts/one/sub/plain.tex",
+            "parts/two/chapter.tex",
+            "shared.tex",
+        ]
+    );
+    if let Some(text) = compiled_text(&read) {
+        for body in ["Firstbody", "Rightnote", "Sharedbody", "Leafbody", "Twigbody", "Otherbody", "Secondbody"] {
+            assert!(text.contains(body), "{body} missing from {text}");
+        }
+    }
+}
+
+#[test]
+fn submission_inputs_resolve_figures_on_the_import_path() {
+    let (dir, main) = project(
+        "import-figure",
+        &[
+            ("main.tex", "\\import{parts/}{chapter}\n\\subimport{./}{loop}\n"),
+            ("parts/chapter.tex", "\\input{sub/inner}\n"),
+            ("parts/sub/inner.tex", "\\includegraphics{plot}\n"),
+            ("parts/plot.pdf", "right"),
+            ("plot.pdf", "wrong"),
+            ("loop.tex", "\\subimport{./}{loop}\n\\subimport{nowhere/}{loop}\n"),
+        ],
+    );
+    let (files, missing) = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(
+        relative(&dir.0, &files),
+        ["loop.tex", "main.tex", "parts/chapter.tex", "parts/plot.pdf", "parts/sub/inner.tex"]
+    );
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+#[test]
+fn submission_inputs_read_package_lists_broken_by_comments() {
+    for newline in ["\n", "\r\n"] {
+        let main_text = [
+            "\\documentclass{article}",
+            "\\usepackage[%",
+            "  draft]%",
+            "  {% local styles",
+            "  first,% note, with } and {",
+            "  second%",
+            "}",
+            "% \\usepackage{third}",
+        ]
+        .join(newline);
+        let (dir, main) = project(
+            "comment-list",
+            &[("main.tex", &main_text), ("first.sty", ""), ("second.sty", ""), ("third.sty", "")],
+        );
+        let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+        assert_eq!(relative(&dir.0, &files), ["first.sty", "main.tex", "second.sty"], "{newline:?}");
     }
 }
 

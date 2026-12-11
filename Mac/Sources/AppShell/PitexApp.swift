@@ -5015,7 +5015,10 @@ final class WorkspaceModel: ObservableObject {
             } catch {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = String(format: String(localized: "submission.failed"), error.localizedDescription)
+                let detail = (error as? SubmissionBundle.StaleBibliographyError).map {
+                    String(format: String(localized: "submission.stale_bibliography"), $0.bbl)
+                } ?? error.localizedDescription
+                alert.messageText = String(format: String(localized: "submission.failed"), detail)
                 alert.runModal()
             }
         }
