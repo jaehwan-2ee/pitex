@@ -668,8 +668,8 @@ impl WorkspaceModel {
 
     pub fn git_unstage(&mut self, change: &GitChange) {
         self.git_operation_any(vec![
-            git_core::unstage_args(&change.path).to_vec(),
-            git_core::unstage_fallback_args(&change.path).to_vec(),
+            git_core::unstage_args(change),
+            git_core::unstage_fallback_args(change),
             git_core::unstage_no_head_args(&change.path).to_vec(),
         ]);
     }
@@ -909,22 +909,12 @@ impl WorkspaceModel {
         self.git_operation(vec![git_core::create_branch_args(name, at)], false);
     }
 
-    /// Discard like VSCode: untracked files are deleted, staged-new files
-    /// are `git rm -f`ed, everything else checks out HEAD (staged) or the
-    /// index (unstaged).
     pub fn git_discard(&mut self, change: &GitChange) {
-        if change.kind == GitChangeKind::Untracked {
-            self.git_operation(vec![git_core::clean_args(&change.path).to_vec()], false);
-        } else if change.staged {
-            let args = if change.kind == GitChangeKind::Added {
-                git_core::remove_file_args(&change.path).to_vec()
-            } else {
-                git_core::discard_staged_args(&change.path).to_vec()
-            };
-            self.git_operation(vec![args], false);
-        } else {
-            self.git_operation(vec![git_core::discard_args(&change.path).to_vec()], false);
-        }
+        self.git_operation_with_rollback(
+            git_core::discard_steps(change),
+            git_core::discard_rollback_args(change),
+            false,
+        );
     }
 
     /// `git init` at the project root — `remote_root` on the device for a
@@ -1255,9 +1245,7 @@ impl AppState {
         self.refresh_git_panel();
     }
 
-    /// Discard like VSCode: untracked files are deleted, staged-new files
-    /// are `git rm -f`ed, everything else checks out HEAD (staged) or the
-    /// index (unstaged).
+    /// See `git_core::discard_steps`.
     pub fn git_discard(&mut self, change: &GitChange) {
         self.model.git_discard(change);
         self.refresh_git_panel();

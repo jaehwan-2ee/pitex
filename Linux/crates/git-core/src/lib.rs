@@ -240,20 +240,25 @@ pub fn stage_args(path: &str) -> [String; 3] {
 }
 /// `restore --staged` fails on repositories with no commits — callers
 /// retry with `reset HEAD --` (see `unstage_fallback_args`).
-pub fn unstage_args(path: &str) -> [String; 4] {
-    [
-        "restore".into(),
-        "--staged".into(),
-        "--".into(),
-        path.into(),
-    ]
+pub fn unstage_args(change: &GitChange) -> Vec<String> {
+    let mut args = vec!["restore".into(), "--staged".into(), "--".into()];
+    args.extend(unstage_pathspecs(change));
+    args
 }
-pub fn unstage_fallback_args(path: &str) -> [String; 4] {
-    ["reset".into(), "HEAD".into(), "--".into(), path.into()]
+pub fn unstage_fallback_args(change: &GitChange) -> Vec<String> {
+    let mut args = vec!["reset".into(), "HEAD".into(), "--".into()];
+    args.extend(unstage_pathspecs(change));
+    args
+}
+/// A staged rename is two index entries: the old name's deletion and the
+/// new name. A copy leaves its original's entry alone.
+fn unstage_pathspecs(change: &GitChange) -> impl Iterator<Item = String> + '_ {
+    let original = change.original_path.as_ref().filter(|_| change.kind == GitChangeKind::Renamed);
+    original.into_iter().chain([&change.path]).map(|path| literal_pathspec(path))
 }
 /// No-HEAD repos can only unstage by dropping the index entry.
 pub fn unstage_no_head_args(path: &str) -> [String; 4] {
-    ["rm".into(), "--cached".into(), "--".into(), path.into()]
+    ["rm".into(), "--cached".into(), "--".into(), literal_pathspec(path)]
 }
 pub fn stage_all_args() -> [&'static str; 2] {
     ["add", "--all"]
@@ -423,25 +428,58 @@ pub fn create_branch_args(name: &str, at: Option<&str>) -> Vec<String> {
     }
     args
 }
+/// Discard like VSCode: untracked files are deleted, staged-new files
+/// (copies included) are `git rm -f`ed, everything else checks out HEAD
+/// (staged) or the index (unstaged). A staged rename puts the old name back
+/// and then drops the new one; `checkout-index` without `-f` refuses to
+/// overwrite a file recreated at the old name.
+/// shortcut: that refusal also hits a case-only rename on a case-insensitive
+/// disk; compare the names if users report it.
+pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
+    let path = &change.path;
+    if change.kind == GitChangeKind::Untracked {
+        return vec![clean_args(path).to_vec()];
+    }
+    if !change.staged {
+        return vec![discard_args(path).to_vec()];
+    }
+    match (change.kind, &change.original_path) {
+        (GitChangeKind::Renamed, Some(original)) => vec![
+            vec!["reset".into(), "-q".into(), "HEAD".into(), "--".into(), literal_pathspec(original)],
+            vec!["checkout-index".into(), "-u".into(), "--".into(), original.clone()],
+            remove_file_args(path).to_vec(),
+        ],
+        (GitChangeKind::Added | GitChangeKind::Copied, _) => vec![remove_file_args(path).to_vec()],
+        _ => vec![discard_staged_args(path).to_vec()],
+    }
+}
+/// Stages the old name's deletion again when a later step of a rename
+/// discard fails.
+pub fn discard_rollback_args(change: &GitChange) -> Option<Vec<String>> {
+    if !change.staged || change.kind != GitChangeKind::Renamed {
+        return None;
+    }
+    change.original_path.as_deref().map(|path| unstage_no_head_args(path).to_vec())
+}
 /// Unstaged tracked discard; staged and untracked paths need
 /// `discard_staged_args`/`clean_args` instead.
 pub fn discard_args(path: &str) -> [String; 3] {
-    ["checkout".into(), "--".into(), path.into()]
+    ["checkout".into(), "--".into(), literal_pathspec(path)]
 }
 /// Staged discard — restores index+worktree from HEAD (fails for paths
 /// added since the last commit; those use `remove_file_args`).
 pub fn discard_staged_args(path: &str) -> [String; 4] {
-    ["checkout".into(), "HEAD".into(), "--".into(), path.into()]
+    ["checkout".into(), "HEAD".into(), "--".into(), literal_pathspec(path)]
 }
 /// Staged-new discard — drops index entry and the worktree file.
 pub fn remove_file_args(path: &str) -> [String; 4] {
-    ["rm".into(), "-f".into(), "--".into(), path.into()]
+    ["rm".into(), "-f".into(), "--".into(), literal_pathspec(path)]
 }
 /// `-d` is required once status collapses an untracked directory to one
 /// `?? dir/` row. A file pathspec is still removed and nothing outside the
 /// pathspec is touched.
 pub fn clean_args(path: &str) -> [String; 4] {
-    ["clean".into(), "-fd".into(), "--".into(), path.into()]
+    ["clean".into(), "-fd".into(), "--".into(), literal_pathspec(path)]
 }
 /// `--staged` describes the pending commit; plain `diff` covers the
 /// commit-everything fallback (untracked files produce no diff — the
@@ -483,7 +521,7 @@ pub fn file_diff_args(hash: &str, path: &str) -> Vec<String> {
         format!("--unified={DIFF_CONTEXT_LINES}"),
         hash.into(),
         "--".into(),
-        path.into(),
+        literal_pathspec(path),
     ]
 }
 
@@ -522,16 +560,16 @@ pub fn working_file_diff_args(change: &GitChange) -> Vec<String> {
             "--".into(),
         ];
         if let Some(original) = &change.original_path {
-            args.push(original.clone());
+            args.push(literal_pathspec(original));
         }
-        args.push(change.path.clone());
+        args.push(literal_pathspec(&change.path));
         return args;
     }
     vec![
         "diff".into(),
         format!("--unified={DIFF_CONTEXT_LINES}"),
         "--".into(),
-        change.path.clone(),
+        literal_pathspec(&change.path),
     ]
 }
 
@@ -1994,7 +2032,7 @@ mod tests {
                 kind: GitChangeKind::Modified,
                 staged: false,
             }),
-            vec!["diff", unified.as_str(), "--", "a.tex"]
+            vec!["diff", unified.as_str(), "--", ":(literal)a.tex"]
         );
         // Unstaged deleted is the same form.
         assert_eq!(
@@ -2004,7 +2042,7 @@ mod tests {
                 kind: GitChangeKind::Deleted,
                 staged: false,
             }),
-            vec!["diff", unified.as_str(), "--", "gone.tex"]
+            vec!["diff", unified.as_str(), "--", ":(literal)gone.tex"]
         );
         // Staged: HEAD ↔ index.
         assert_eq!(
@@ -2014,7 +2052,7 @@ mod tests {
                 kind: GitChangeKind::Modified,
                 staged: true,
             }),
-            vec!["diff", "--staged", unified.as_str(), "--", "a.tex"]
+            vec!["diff", "--staged", unified.as_str(), "--", ":(literal)a.tex"]
         );
         // Staged renames list both paths so git pairs them.
         assert_eq!(
@@ -2024,7 +2062,7 @@ mod tests {
                 kind: GitChangeKind::Renamed,
                 staged: true,
             }),
-            vec!["diff", "--staged", unified.as_str(), "--", "old.tex", "new.tex"]
+            vec!["diff", "--staged", unified.as_str(), "--", ":(literal)old.tex", ":(literal)new.tex"]
         );
         // Untracked: --no-index against /dev/null (exits 1 on differences).
         assert_eq!(
