@@ -25,7 +25,7 @@ use build_feature::live::{
     LiveCompileScheduler, LiveCompletion, LiveRequest, LiveRunKind, LiveRunToken,
 };
 use document_session_core::{
-    AtomicDocumentStore, DiskContentHash, DocumentConflict, DocumentMutation, DocumentSaveOutcome,
+    utf16_to_byte, AtomicDocumentStore, DiskContentHash, DocumentConflict, DocumentMutation, DocumentSaveOutcome,
     DocumentSaveState, DocumentSession, DocumentSessionRegistry,
     DocumentSnapshot,
 };
@@ -2018,6 +2018,9 @@ pub struct WorkspaceModel {
     /// switch bumps it, so a late `BindingRefreshed` for an old
     /// artifact/workspace is dropped instead of rebinding.
     binding_refresh_seq: Cell<u64>,
+    /// The `binding_refresh_seq` a post-build jump to the cursor waits for.
+    /// A newer stamp retires the jump along with the refresh.
+    jump_after_binding: Option<u64>,
     /// Stamps issued forward/inverse queries — newest request wins; a
     /// build/context invalidation drops anything still in flight.
     synctex_query_seq: Cell<u64>,
@@ -2225,6 +2228,7 @@ impl WorkspaceModel {
             latest_built_pdf_name: None,
             synctex_binding: None,
             binding_refresh_seq: Cell::new(0),
+            jump_after_binding: None,
             synctex_query_seq: Cell::new(0),
             console_section: ConsoleSection::Assistant,
             sidebar_section: SidebarSection::Outline,
@@ -5251,6 +5255,9 @@ impl WorkspaceModel {
             Ok(binding) => {
                 self.synctex_binding = Some(binding);
                 self.synctex_state = WorkspaceSyncTeXState::Current;
+                if self.jump_after_binding.take() == Some(id) {
+                    self.sync_forward();
+                }
             }
             Err(_) => {
                 self.synctex_binding = None;
@@ -5503,7 +5510,7 @@ impl WorkspaceModel {
             return;
         };
         let cursor = self.editor_selection.0.min(utf16_len(&text));
-        let b0 = utf16_range_to_bytes(&text, 0, cursor).0;
+        let b0 = utf16_range_to_bytes(&text, cursor, 0).0;
         let line = text[..b0].bytes().filter(|b| *b == b'\n').count() + 1;
         let column = text[..b0]
             .rfind('\n')
@@ -7068,9 +7075,10 @@ impl WorkspaceModel {
                             if switch_to_pdf {
                                 self.inspector_visible = true;
                             }
-                            if jump_to_cursor {
-                                self.sync_forward();
-                            }
+                            // The query needs this PDF's binding, which the
+                            // refresh above is still loading.
+                            self.jump_after_binding =
+                                jump_to_cursor.then(|| self.binding_refresh_seq.get());
                             return Some(pdf_url);
                         }
                     }
@@ -7840,25 +7848,11 @@ pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-/// Maps a UTF-16 (offset,length) range to byte offsets in `text`.
+/// Maps a UTF-16 (offset,length) range to byte offsets in `text`. An offset
+/// past the end or inside a surrogate pair maps to the end of `text`.
 pub fn utf16_range_to_bytes(text: &str, offset16: usize, len16: usize) -> (usize, usize) {
-    let mut c = 0usize;
-    let mut start = text.len();
-    let mut end = text.len();
-    for (i, ch) in text.char_indices() {
-        if c == offset16 {
-            start = i;
-        }
-        c += ch.len_utf16();
-        if c == offset16 + len16 {
-            end = i + ch.len_utf8();
-            return (start, end);
-        }
-    }
-    if c == offset16 {
-        start = text.len();
-    }
-    (start, end)
+    let byte = |offset| utf16_to_byte(text, offset).unwrap_or(text.len());
+    (byte(offset16), byte(offset16 + len16))
 }
 
 /// `NSString.lineRange(for:)`: the UTF-16 (start,length) covering the lines
@@ -7866,10 +7860,12 @@ pub fn utf16_range_to_bytes(text: &str, offset16: usize, len16: usize) -> (usize
 fn line_range_utf16(text: &str, loc: usize, len: usize) -> (usize, usize) {
     let (b0, b1) = utf16_range_to_bytes(text, loc, len);
     let line_start_byte = text[..b0].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    // The probe char is the last char of the range (or the caret position).
-    let probe = if len > 0 && b1 > b0 { b1 - 1 } else { b0.min(text.len()) };
-    let line_end_byte = text[probe.min(text.len())..]
-        .find('\n')
+    // The last byte of the range (or the caret position). It may sit inside a
+    // character, so the newline search is bytewise.
+    let probe = if b1 > b0 { b1 - 1 } else { b0 };
+    let line_end_byte = text.as_bytes()[probe..]
+        .iter()
+        .position(|b| *b == b'\n')
         .map(|i| probe + i + 1)
         .unwrap_or(text.len());
     // Convert byte range back to UTF-16 units.
@@ -8254,6 +8250,38 @@ mod recents {
         assert_eq!(names.len(), 10, "{names:?}");
         assert_eq!(names[..3], ["/p/a.tex", "/p/b.tex", "/p/old9.tex"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod line_comment {
+    use super::*;
+
+    fn toggled(text: &str, selection: (usize, usize)) -> (std::ops::Range<usize>, String) {
+        let file = project_core::ProjectFile {
+            document_id: StableDocumentID::new("main").unwrap(),
+            path: NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let mut model = WorkspaceModel::new();
+        model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
+        model.editor_selection = selection;
+        model.toggle_line_comment_transform().unwrap()
+    }
+
+    #[test]
+    fn the_toggled_lines_are_the_ones_the_selection_touches() {
+        // A caret stays on its own line, also at the edges of a line.
+        assert_eq!(toggled("alpha\nbeta", (2, 0)), (0..6, "%alpha\n".into()));
+        assert_eq!(toggled("alpha\nbeta", (5, 0)), (0..6, "%alpha\n".into()));
+        assert_eq!(toggled("alpha\nbeta", (6, 0)), (6..10, "%beta".into()));
+        assert_eq!(toggled("alpha\nbeta", (10, 0)), (6..10, "%beta".into()));
+        assert_eq!(toggled("alpha\n", (6, 0)), (6..6, String::new()));
+        // A selection may end in a multibyte character.
+        assert_eq!(toggled("Xé", (1, 1)), (0..2, "%Xé".into()));
+        assert_eq!(toggled("a\nb😀\nc", (2, 3)), (2..6, "%b😀\n".into()));
+        // One that ends at the start of the next line leaves that line alone.
+        assert_eq!(toggled("éa\nbeta", (0, 3)), (0..3, "%éa\n".into()));
+        assert_eq!(toggled("%alpha\n%beta", (0, 8)), (0..12, "alpha\nbeta".into()));
     }
 }
 

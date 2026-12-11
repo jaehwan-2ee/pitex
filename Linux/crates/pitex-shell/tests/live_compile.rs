@@ -255,6 +255,7 @@ fn live_compile_scenarios() {
     stale_prep_failure_dispatches_queued_replacement();
     composition_at_completion_holds_dispatch();
     stale_synctex_responses_never_rebind();
+    post_build_jump_waits_for_its_own_binding();
     restore_binds_only_matched_pdf_and_metadata();
     retained_live_artifact_never_falls_back();
     custom_without_outdir_rejected();
@@ -832,6 +833,105 @@ fn stale_synctex_responses_never_rebind() {
         state_before,
         "stale query result mutated state"
     );
+}
+
+/// "Sync PDF to the cursor after a build" runs one forward query, from the
+/// caret, once that build's SyncTeX binding arrives. The setting off, or a
+/// newer build, means no query. The live follow-cursor setting does the same.
+fn post_build_jump_waits_for_its_own_binding() {
+    let mut fx = Fixture::open("jump", "main.tex", "");
+    let root = fx.model.project_url.clone().unwrap();
+    // A stand-in engine: line 3 is on page 1, line 5 on page 2.
+    let page = |number: usize, line: usize| {
+        format!(
+            "{{{number}\n[1,{line}:4736286,46220574:26673152,41484288,0\n\
+             (1,{line}:8799518,8865054:22609920,455111,0\n\
+             x1,{line}:11967096,8865054\n)\n]\n}}{number}\n"
+        )
+    };
+    write(
+        &root.join("engine/out.synctex"),
+        &format!(
+            "SyncTeX Version:1\nInput:1:{}/main.tex\nOutput:pdf\nMagnification:1000\n\
+             Unit:1\nX Offset:0\nY Offset:0\nContent:\n{}{}Postamble:\nCount:2\nPost scriptum:\n",
+            root.display(),
+            page(1, 3),
+            page(2, 5)
+        ),
+    );
+    write(&root.join("engine/out.pdf"), "%PDF-1.4 fake");
+    fx.model.build_command_text = format!(
+        "cp {0}/engine/out.pdf {{outdir}}/main.pdf && cp {0}/engine/out.synctex {{outdir}}/main.synctex && : {{file}}",
+        root.display()
+    );
+    edit(&mut fx.model, "main.tex", "% pagé two");
+    let caret = fx.model.document_snapshot.as_ref().unwrap().text.encode_utf16().count();
+    fx.model.editor_selection = (caret, 0);
+
+    let finish = |fx: &mut Fixture| {
+        let (_, outcome, _) = fx.finish_next();
+        outcome.unwrap_or_else(|e| panic!("build failed: {e}"));
+    };
+    // Applies the finished build's binding and returns the pages of the
+    // forward results that follow it.
+    let jumped_to = |fx: &mut Fixture, expected: usize| -> Vec<i64> {
+        let mut pages = Vec::new();
+        let mut bound = false;
+        loop {
+            let wait = if bound && pages.len() >= expected { 300 } else { 10_000 };
+            match fx.rx.recv_timeout(Duration::from_millis(wait)) {
+                Ok(WorkspaceMessage::BindingRefreshed { id, root, pdf, result }) => {
+                    fx.model.apply_binding_refreshed(id, root, pdf, result);
+                    bound = fx.model.synctex_binding.is_some();
+                }
+                Ok(WorkspaceMessage::ForwardResult { result, .. }) => {
+                    pages.push(result.expect("a forward match").pdf.page);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    assert!(bound, "the build's SyncTeX never bound");
+                    return pages;
+                }
+            }
+        }
+    };
+
+    fx.store.set_jump_to_cursor_after_build(true);
+    fx.model.start_build(&fx.store, "en");
+    finish(&mut fx);
+    assert_eq!(jumped_to(&mut fx, 1), [2], "manual build");
+    // The explicit command reads the same caret.
+    fx.model.sync_forward();
+    let WorkspaceMessage::ForwardResult { result, .. } = pump(&mut fx.model, &fx.rx, |m| {
+        matches!(m, WorkspaceMessage::ForwardResult { .. })
+    }) else {
+        unreachable!()
+    };
+    assert_eq!(result.unwrap().pdf.page, 2, "explicit sync");
+
+    // A jump whose build was superseded before its binding arrived is
+    // dropped, and the next build follows its own setting (off).
+    fx.model.start_build(&fx.store, "en");
+    finish(&mut fx);
+    let WorkspaceMessage::BindingRefreshed { id, root, pdf, result } =
+        pump(&mut fx.model, &fx.rx, |m| matches!(m, WorkspaceMessage::BindingRefreshed { .. }))
+    else {
+        unreachable!()
+    };
+    fx.store.set_jump_to_cursor_after_build(false);
+    fx.model.start_build(&fx.store, "en");
+    fx.model.apply_binding_refreshed(id, root, pdf, result);
+    finish(&mut fx);
+    assert!(jumped_to(&mut fx, 0).is_empty(), "superseded build or setting off");
+
+    for (follow, pages) in [(false, vec![]), (true, vec![2])] {
+        fx.store.set_live_compile_follow_cursor(follow);
+        fx.edit("main.tex", "!");
+        fx.fire();
+        finish(&mut fx);
+        assert_eq!(jumped_to(&mut fx, pages.len()), pages, "live build, follow {follow}");
+    }
+    fx.store.set_live_compile_follow_cursor(false);
 }
 
 /// Displayed artifact and SyncTeX binding are always the same file.
