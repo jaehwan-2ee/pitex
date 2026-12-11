@@ -2287,12 +2287,7 @@ impl AppState {
             glib::idle_add_local_once(|| {
                 SELECTION_SYNC_PENDING.with(|pending| pending.set(false));
                 with_app_state_mut(|st| {
-                    if let Some(range) = st.editor.as_ref().map(|e| e.selected_range()) {
-                        st.model.editor_selection = (
-                            range.location.max(0) as usize,
-                            range.length.max(0) as usize,
-                        );
-                    }
+                    st.sync_editor_selection();
                     st.model.sync_selection_attachment();
                     st.drain_side_effects();
                     st.refresh_footer();
@@ -3881,11 +3876,24 @@ impl AppState {
         }
     }
 
+    /// The editor's selection → `model.editor_selection`. Typing moves the
+    /// caret without the `mark-set` that tracks it, so actions that read the
+    /// caret from the model call this first.
+    fn sync_editor_selection(&mut self) {
+        if let Some(range) = self.editor.as_ref().map(|e| e.selected_range()) {
+            self.model.editor_selection = (
+                range.location.max(0) as usize,
+                range.length.max(0) as usize,
+            );
+        }
+    }
+
     /// Edit → Toggle Line Comment — `toggleLineComment()`: the model computes
     /// the transformed line range (UTF-16), the buffer applies it as a user
     /// action so undo groups it and the adapter's change hook submits it.
     pub fn toggle_comment_action(&mut self) {
         let Some(editor) = self.editor.clone() else { return };
+        self.sync_editor_selection();
         let Some((range, transformed)) = self.model.toggle_line_comment_transform()
         else {
             return;
@@ -8196,6 +8204,8 @@ impl AppState {
                 pdf,
                 result,
             } => {
+                // A post-build jump starts here, from the caret.
+                self.sync_editor_selection();
                 self.model.apply_binding_refreshed(id, root, pdf, result);
                 self.refresh_synctex_status();
             }
