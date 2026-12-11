@@ -34,11 +34,11 @@ use crate::bib_import::ZoteroPick;
 use crate::agent::{AgentCoordinator, AgentSelectionAttachment};
 use crate::ghost_completion::{CompletionContext, GhostCompletionCoordinator};
 use crate::l10n::{resolve_language, tr, tr1, trn};
-use project_core::search::{SearchMatch, SearchOptions};
+use project_core::search::SearchOptions;
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
-    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ReferencePreview, RenameError, SidebarSection,
-    TodoLineEdit,
+    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectSearchFile, ReferencePreview, RenameError,
+    SidebarSection, TodoLineEdit, PROJECT_SEARCH_ROW_CAP,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -13755,9 +13755,6 @@ fn search_option_toggles(lang: &str, ids: [&str; 3]) -> [gtk4::ToggleButton; 3] 
     })
 }
 
-/// Result rows built on the main thread; Replace all still covers every hit.
-const PROJECT_SEARCH_ROW_CAP: usize = 2000;
-
 #[derive(Clone)]
 struct ProjectSearchWidgets {
     query: gtk4::SearchEntry,
@@ -13776,7 +13773,7 @@ struct ProjectSearchState {
     generation: u64,
     /// Options and hits of the last finished search.
     options: Option<SearchOptions>,
-    results: Vec<(PathBuf, Vec<SearchMatch>)>,
+    results: Vec<ProjectSearchFile>,
     invalid: bool,
     /// Show the Replace all preview when the running search finishes.
     preview_requested: bool,
@@ -13918,16 +13915,17 @@ impl AppState {
             self.render_project_search();
             return;
         }
+        let replacement = search.preview_requested.then(|| widgets.replace.text().to_string());
         widgets.confirm.set_visible(false);
         widgets.status.set_text(&tr(self.language, "search.project.searching"));
         widgets.status.set_visible(true);
         let inputs = self.model.project_search_inputs(&options);
         std::thread::spawn(move || {
-            let result = WorkspaceModel::search_project_files(inputs, &options);
+            let result = WorkspaceModel::search_project_files(inputs, &options, replacement.as_deref());
             glib::idle_add_once(move || {
                 STATE.with(|slot| {
                     if let Some(state) = slot.borrow().as_ref() {
-                        state.borrow_mut().finish_project_search(generation, options, result);
+                        state.borrow_mut().finish_project_search(generation, options, replacement, result);
                     }
                 });
             });
@@ -13938,7 +13936,8 @@ impl AppState {
         &mut self,
         generation: u64,
         options: SearchOptions,
-        result: Result<Vec<(PathBuf, Vec<SearchMatch>)>, project_core::search::InvalidPattern>,
+        replacement: Option<String>,
+        result: Result<Vec<ProjectSearchFile>, project_core::search::InvalidPattern>,
     ) {
         let search = &mut self.project_search;
         if generation != search.generation {
@@ -13947,9 +13946,8 @@ impl AppState {
         search.invalid = result.is_err();
         search.results = result.unwrap_or_default();
         search.options = Some(options);
-        if std::mem::take(&mut search.preview_requested) && !search.results.is_empty() {
-            search.preview = Self::project_search_widgets().map(|w| w.replace.text().to_string());
-        }
+        search.preview_requested = false;
+        search.preview = replacement.filter(|_| !search.results.is_empty());
         self.render_project_search();
     }
 
@@ -13961,18 +13959,8 @@ impl AppState {
         let search = &self.project_search;
         clear_list(&widgets.results);
         let root = self.model.project_url.clone();
-        let compiled_preview = search
-            .preview
-            .as_ref()
-            .zip(search.options.as_ref())
-            .map(|(replacement, options)| {
-                (
-                    project_core::search::CompiledSearch::compile(options).ok(),
-                    replacement.as_str(),
-                )
-            });
         let (mut matches, mut skipped, mut skipped_matches, mut shown) = (0usize, 0usize, 0usize, 0usize);
-        for (file, (url, hits)) in search.results.iter().enumerate() {
+        for (file, ProjectSearchFile { url, matches: hits, replacements }) in search.results.iter().enumerate() {
             matches += hits.len();
             let unsaved = search.preview.is_some() && self.model.unsaved_in_background(url);
             skipped += usize::from(unsaved);
@@ -14006,20 +13994,18 @@ impl AppState {
                 let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
                 body.set_widget_name(&format!("search-{file}-{index}"));
                 body.set_margin_start(12);
-                let line = gtk4::Label::new(Some(&format!("{}: {}", hit.line, hit.preview.trim())));
+                let preview = replacements.get(index).filter(|_| search.preview.is_some() && !unsaved);
+                let text = preview.map_or_else(|| hit.excerpt(), |p| p.before.clone());
+                let line = gtk4::Label::new(Some(&format!("{}: {text}", hit.line)));
                 line.set_xalign(0.0);
                 line.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 body.append(&line);
-                if let (Some((compiled, replacement)), false) = (&compiled_preview, unsaved) {
+                if let Some(preview) = preview {
                     let attrs = gtk4::pango::AttrList::new();
                     attrs.insert(gtk4::pango::AttrInt::new_strikethrough(true));
                     line.set_attributes(Some(&attrs));
                     line.add_css_class("dim-label");
-                    let replaced = compiled
-                        .as_ref()
-                        .map(|c| c.replace_all(&hit.preview, replacement).0)
-                        .unwrap_or_else(|| hit.preview.clone());
-                    let after = gtk4::Label::new(Some(&format!("{}: {}", hit.line, replaced.trim())));
+                    let after = gtk4::Label::new(Some(&format!("{}: {}", hit.line, preview.after)));
                     after.set_xalign(0.0);
                     after.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                     body.append(&after);
@@ -14060,7 +14046,7 @@ impl AppState {
             .project_search
             .results
             .get(file)
-            .and_then(|(url, hits)| Some((url.clone(), hits.get(index)?.clone())))
+            .and_then(|found| Some((found.url.clone(), found.matches.get(index)?.clone())))
         else {
             return;
         };
@@ -14079,7 +14065,10 @@ impl AppState {
     }
 
     fn cancel_replace_preview(&mut self) {
-        if self.project_search.preview.take().is_some() {
+        if self.project_search.preview_requested {
+            // The running scan previews the replacement it started with.
+            self.run_project_search();
+        } else if self.project_search.preview.take().is_some() {
             self.render_project_search();
         }
     }
@@ -14092,7 +14081,7 @@ impl AppState {
         else {
             return;
         };
-        let files: Vec<PathBuf> = self.project_search.results.iter().map(|(url, _)| url.clone()).collect();
+        let files: Vec<PathBuf> = self.project_search.results.iter().map(|found| found.url.clone()).collect();
         let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
@@ -16762,6 +16751,7 @@ mod recovery_tests {
 #[cfg(test)]
 mod project_search_tests {
     use super::*;
+    use project_core::search::SearchMatch;
 
     /// Thousands of hits must not become thousands of widgets on the main
     /// thread; the status line says the list was cut.
@@ -16776,9 +16766,11 @@ mod project_search_tests {
             tx,
             "test".into(),
         );
-        let hits = || (0..1500).map(|i| SearchMatch { line: i + 1, column: 0, range: 0..1, preview: "x".into() }).collect();
+        let hits = || (0..1500).map(|i| SearchMatch { line: i + 1, column: 0, byte_column: 0, range: 0..1, preview: "x".into() }).collect();
         state.project_search.options = Some(SearchOptions { query: "x".into(), ..Default::default() });
-        state.project_search.results = vec![(PathBuf::from("/p/a.tex"), hits()), (PathBuf::from("/p/b.tex"), hits())];
+        state.project_search.results = ["/p/a.tex", "/p/b.tex"]
+            .map(|url| ProjectSearchFile { url: url.into(), matches: hits(), replacements: Vec::new() })
+            .into();
         state.render_project_search();
         let widgets = AppState::project_search_widgets().unwrap();
         let (mut shown, mut child) = (0, widgets.results.first_child());
@@ -16790,6 +16782,84 @@ mod project_search_tests {
         assert_eq!(shown, PROJECT_SEARCH_ROW_CAP);
         let status = widgets.status.text();
         assert!(status.contains("3000") && status.contains("2000"), "{status}");
+
+        // Real files through the page's own search, preview and confirm.
+        let root = std::env::temp_dir().join(format!("pitex-search-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (data, text) = (root.join("data.tex"), root.join("text.tex"));
+        std::fs::write(&data, format!("{}0.75 end\n", "0.25 ".repeat(4096))).unwrap();
+        std::fs::write(&text, "\\emph{red\nblue} tail\n").unwrap();
+        state.model.project_url = Some(root.clone());
+        state.model.project_files = vec![data.clone(), text.clone()];
+        let state = Rc::new(RefCell::new(state));
+        let pump = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "search did not finish");
+                glib::MainContext::default().iteration(false);
+            }
+        };
+        // Typing is debounced: let it fire before the page can reach the state.
+        let set = |query: &str, replacement: &str| {
+            STATE.with(|slot| slot.replace(None));
+            widgets.query.set_text(query);
+            widgets.replace.set_text(replacement);
+            let typed = std::time::Instant::now();
+            pump(&|| typed.elapsed() > Duration::from_millis(400));
+            STATE.with(|slot| slot.replace(Some(state.clone())));
+        };
+        let row_labels = || {
+            let (mut rows, mut child) = (Vec::new(), widgets.results.first_child());
+            while let Some(row) = child {
+                let body = row.downcast_ref::<gtk4::ListBoxRow>().and_then(|r| r.child());
+                if let Some(body) = body.filter(|b| b.widget_name().starts_with("search-")) {
+                    let (mut labels, mut label) = (Vec::new(), body.first_child());
+                    while let Some(widget) = label {
+                        labels.push(widget.downcast_ref::<gtk4::Label>().unwrap().text().to_string());
+                        label = widget.next_sibling();
+                    }
+                    rows.push(labels);
+                }
+                child = row.next_sibling();
+            }
+            rows
+        };
+        let searched = || state.borrow().project_search.options.as_ref().is_some_and(|o| widgets.query.text() == o.query);
+
+        // A hit far into a long line shows its surroundings, not the whole line.
+        set("0.75", "");
+        state.borrow_mut().run_project_search();
+        pump(&searched);
+        assert_eq!(row_labels(), [["1: …0.25 0.25 0.25 0.25 0.25 0.75 end"]]);
+        let jumps = Rc::new(RefCell::new(Vec::new()));
+        {
+            let mut state = state.borrow_mut();
+            let jumps = jumps.clone();
+            state.model.active_document_url = Some(data);
+            state.model.on_jump_to = Some(Box::new(move |line, column| jumps.borrow_mut().push((line, column))));
+            state.open_search_match(0, 0);
+            state.model.active_document_url = None;
+        }
+        assert_eq!(*jumps.borrow(), [(1, 5 * 4096)]);
+
+        // A match across lines previews what Replace writes, groups included.
+        widgets.toggles[2].set_active(true);
+        set("(red)\\s+(blue)", "$2 and $1");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        assert_eq!(row_labels(), [["1: \\emph{red↵blue} tail", "1: \\emph{blue and red} tail"]]);
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "\\emph{blue and red} tail\n");
+        pump(&|| state.borrow().project_search.results.is_empty());
+
+        // A replacement edited while the scan runs is the one previewed.
+        set("blue and", "stale");
+        state.borrow_mut().request_replace_preview();
+        widgets.replace.set_text("fresh");
+        pump(&|| state.borrow().project_search.preview.is_some());
+        assert_eq!(row_labels(), [["1: \\emph{blue and red} tail", "1: \\emph{fresh red} tail"]]);
+        STATE.with(|slot| slot.replace(None));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

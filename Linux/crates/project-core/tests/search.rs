@@ -1,7 +1,7 @@
 //! Port of `Packages/TexCore/Tests/TexCoreTests/ProjectSearchTests.swift` —
 //! keep both suites aligned.
 
-use project_core::search::{changed_span, replace_all, search, PathFilter, SearchOptions};
+use project_core::search::{changed_span, replace_all, search, CompiledSearch, PathFilter, SearchOptions};
 
 fn opts(query: &str) -> SearchOptions {
     SearchOptions { query: query.into(), ..Default::default() }
@@ -21,7 +21,7 @@ fn literal_matches_every_occurrence_with_line_and_preview() {
     assert_eq!(found.len(), 2);
     assert_eq!((found[0].line, found[0].range.clone()), (1, 0..3));
     assert_eq!((found[1].line, found[1].range.clone()), (1, 8..11));
-    assert_eq!(found[0].preview, "foo bar foo");
+    assert_eq!(&*found[0].preview, "foo bar foo");
 }
 
 #[test]
@@ -56,12 +56,12 @@ fn whole_word_only_checks_word_character_edges() {
 fn matches_report_their_line_and_line_preview() {
     let found = search("alpha\nbeta\ngamma beta", &opts("beta")).unwrap();
     assert_eq!((found[0].line, found[0].range.clone()), (2, 6..10));
-    assert_eq!(found[0].preview, "beta");
+    assert_eq!(&*found[0].preview, "beta");
     assert_eq!((found[1].line, found[1].range.clone()), (3, 17..21));
-    assert_eq!(found[1].preview, "gamma beta");
+    assert_eq!(&*found[1].preview, "gamma beta");
     assert_eq!((found[0].column, found[1].column), (0, 6));
     let crlf = search("a\r\nb\r\n", &opts("b")).unwrap();
-    assert_eq!((crlf[0].line, crlf[0].preview.as_str()), (2, "b"));
+    assert_eq!((crlf[0].line, &*crlf[0].preview), (2, "b"));
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn ranges_are_utf16_offsets_with_non_ascii_text() {
     assert_eq!((found[0].line, found[0].range.clone()), (1, 4..7));
     assert_eq!((found[1].line, found[1].range.clone()), (2, 10..13));
     assert_eq!((found[0].column, found[1].column), (4, 2));
-    assert_eq!(found[1].preview, "😀foo");
+    assert_eq!(&*found[1].preview, "😀foo");
     assert_eq!(ranges("ÄRGER ärger", &opts("ärger")), vec![(1, 0, 5), (1, 6, 11)]);
 }
 
@@ -146,6 +146,48 @@ fn replace_honours_case_and_whole_word() {
     assert_eq!(replace_all("Foo foo", &opts("foo"), "bar").unwrap(), ("bar bar".to_string(), 2));
     let whole = SearchOptions { whole_word: true, ..opts("cat") };
     assert_eq!(replace_all("cat concat", &whole, "dog").unwrap(), ("dog concat".to_string(), 1));
+}
+
+/// Every hit of a long line keeps its own position, and all of them share one
+/// copy of the line.
+#[test]
+fn hits_on_one_long_line_share_its_text_and_show_a_bounded_excerpt() {
+    let found = search(&"0.25 ".repeat(4096), &opts("0.25")).unwrap();
+    assert_eq!(found.len(), 4096);
+    for (i, m) in found.iter().enumerate() {
+        assert_eq!((m.line, m.column, m.range.clone()), (1, i * 5, i * 5..i * 5 + 4));
+        assert_eq!(m.preview.as_ptr(), found[0].preview.as_ptr(), "hit {i} copied its line");
+        assert!(m.excerpt().starts_with(if i < 6 { "0.25" } else { "…0.25" }));
+        assert!(m.excerpt().chars().count() <= 228, "hit {i}");
+    }
+    assert_eq!(search("  é😀 한글 foo\r\n", &opts("foo")).unwrap()[0].excerpt(), "é😀 한글 foo");
+}
+
+/// A preview shows the match as the whole text has it: across lines, with
+/// its groups expanded, and with the context a pattern needs.
+#[test]
+fn replacement_previews_come_from_the_whole_text_match() {
+    let previews = |text: &str, options: &SearchOptions, replacement: &str| {
+        CompiledSearch::compile(options)
+            .unwrap()
+            .preview_replacements(text, replacement, 10)
+            .into_iter()
+            .map(|p| [p.before, p.after])
+            .collect::<Vec<_>>()
+    };
+    let re = |q: &str| SearchOptions { regex: true, ..opts(q) };
+    assert_eq!(previews("red\nblue\n", &re("red\\s+blue"), "green"), [["red↵blue", "green"]]);
+    assert_eq!(previews("a red\r\nblue b\r\nc", &re("(red)\\s+(blue)"), "$2 $1"), [["a red↵blue b", "a blue red b"]]);
+    assert_eq!(previews("end\nnext\n", &re("end\\n"), ""), [["end↵next", "next"]]);
+    // Each row replaces its own match only; the literal `$1` stays.
+    assert_eq!(previews("  a b a", &opts("a"), "$1"), [["a b a", "$1 b a"], ["a b a", "a b $1"]]);
+    // A long line is cut around the match on both sides.
+    let long = format!("{}X{}", "a".repeat(5000), "b".repeat(5000));
+    let around = |shown: &str, tail: usize| format!("…{}{shown}{}…", "a".repeat(26), "b".repeat(tail));
+    assert_eq!(previews(&long, &opts("x"), "yz"), [[around("X", 199), around("yz", 198)]]);
+    let limited = CompiledSearch::compile(&opts("a")).unwrap().preview_replacements("a a a", "b", 2);
+    assert_eq!(limited.len(), 2);
+    assert!(previews("abc", &opts(""), "x").is_empty());
 }
 
 #[test]

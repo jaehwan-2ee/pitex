@@ -277,7 +277,14 @@ struct ProjectFileScan: Sendable {
 struct ProjectSearchFile: Identifiable, Hashable, Sendable {
     let url: URL
     let matches: [SearchMatch]
+    /// What Replace all does to each match, for the rows the list shows.
+    /// Empty unless the scan was given a replacement.
+    let replacements: [ReplacementPreview]
     var id: URL { url }
+
+    /// Rows built for the result list, like the GTK port; Replace all still
+    /// covers every hit.
+    static let rowCap = 2000
 }
 
 @MainActor
@@ -4413,8 +4420,8 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Searches every source file off the main actor; open documents
-    /// contribute their live text.
-    private func scanProject(_ options: SearchOptions) async -> Result<[ProjectSearchFile], Error> {
+    /// contribute their live text. A `replacement` is previewed on the same text.
+    private func scanProject(_ options: SearchOptions, with replacement: String?) async -> Result<[ProjectSearchFile], Error> {
         var dirtyByRelative: [String: String] = [:]
         for session in registeredSessions {
             if Task.isCancelled { return .success([]) }
@@ -4457,6 +4464,7 @@ final class WorkspaceModel: ObservableObject {
             }
             @Sendable func searchSlice(_ slice: ArraySlice<URL>) -> [ProjectSearchFile] {
                 var results: [ProjectSearchFile] = []
+                var rows = ProjectSearchFile.rowCap
                 for url in slice {
                     if Task.isCancelled { return results }
                     let text: String?
@@ -4471,7 +4479,11 @@ final class WorkspaceModel: ObservableObject {
                     guard let text else { continue }
                     let matches = ProjectSearch.search(text, query: compiled)
                     if !matches.isEmpty {
-                        results.append(ProjectSearchFile(url: url, matches: matches))
+                        let replacements = replacement.map {
+                            ProjectSearch.previewReplacements(text, query: compiled, with: $0, limit: rows)
+                        } ?? []
+                        rows -= replacements.count
+                        results.append(ProjectSearchFile(url: url, matches: matches, replacements: replacements))
                     }
                 }
                 return results
@@ -4527,8 +4539,11 @@ final class WorkspaceModel: ObservableObject {
             if projectSearchInvalid { projectSearchInvalid = false }
             return
         }
-        let result = await scanProject(options)
+        let replacement = projectReplacePreview
+        let result = await scanProject(options, with: replacement)
         guard !Task.isCancelled, projectSearchRequest == options else { return }
+        // A preview that appeared during the scan brought its own results.
+        guard projectReplacePreview == nil || projectReplacePreview == replacement else { return }
         applyProjectSearch(options, result)
     }
 
@@ -4539,18 +4554,20 @@ final class WorkspaceModel: ObservableObject {
         projectSearchRequest = options
         projectReplacePreview = nil
         guard !options.query.isEmpty else { return }
-        let result = await scanProject(options)
+        let result = await scanProject(options, with: replacement)
         guard !Task.isCancelled, projectSearchRequest == options else { return }
-        applyProjectSearch(options, result)
-        guard !projectSearchResults.isEmpty else { return }
+        let found = (try? result.get()) ?? []
         var skipped: Set<URL> = []
-        for file in projectSearchResults where !isActiveDocument(file.url) {
+        for file in found where !isActiveDocument(file.url) {
             if let root = projectURL, let relative = try? Self.relativePath(for: file.url, root: root),
                await !todoSessionIsClean(relative: relative) {
                 skipped.insert(file.url)
             }
         }
         guard projectSearchRequest == options else { return }
+        // Published with the preview, so no other search replaces these rows between.
+        applyProjectSearch(options, result)
+        guard !found.isEmpty else { return }
         projectReplaceSkipped = skipped
         projectReplacePreview = replacement
     }

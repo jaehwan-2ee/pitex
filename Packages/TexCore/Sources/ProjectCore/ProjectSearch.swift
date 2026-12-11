@@ -43,6 +43,13 @@ public struct SearchMatch: Hashable, Sendable {
     public let preview: String
 }
 
+/// One match's surroundings before and after replacing that match alone,
+/// each cut to a one-line label.
+public struct ReplacementPreview: Hashable, Sendable {
+    public let before: String
+    public let after: String
+}
+
 public enum ProjectSearchError: Error, Equatable, Sendable {
     case invalidPattern(String)
 }
@@ -207,6 +214,42 @@ public enum ProjectSearch {
         }
         output.append(ns.substring(from: last))
         return (output as String, count)
+    }
+
+    /// What `replaceAll` does to each of the first `limit` matches that
+    /// `search` reports, in the same order.
+    public static func previewReplacements(_ text: String, query: CompiledQuery, with replacement: String, limit: Int) -> [ReplacementPreview] {
+        let ns = text as NSString
+        return reportable(query.regex, text, ns, wholeWord: query.options.wholeWord).prefix(limit).map { result in
+            let start = text.utf16.index(text.startIndex, offsetBy: result.range.location)
+            let end = text.utf16.index(start, offsetBy: result.range.length)
+            let before = text.unicodeScalars[..<start], rest = text.unicodeScalars[end...]
+            let inserted = query.options.regex ? expand(replacement, result, ns) : replacement
+            return ReplacementPreview(
+                before: excerpt(before, ns.substring(with: result.range), rest),
+                after: excerpt(before, inserted, rest)
+            )
+        }
+    }
+
+    /// `shown` between the end of `before`'s last line and the start of
+    /// `rest`'s first one, as one bounded line: line breaks become `↵` and
+    /// cut text `…`.
+    private static func excerpt(_ before: Substring.UnicodeScalarView, _ shown: String, _ rest: Substring.UnicodeScalarView) -> String {
+        let leadLimit = 26, bodyLimit = 200
+        let lead = before.suffix(leadLimit + 1).reversed().prefix { $0 != "\n" }
+        let body = Array(shown.unicodeScalars.prefix(bodyLimit + 1)) + rest.prefix(bodyLimit + 1).prefix { $0 != "\n" }
+        var out = String.UnicodeScalarView()
+        if lead.count > leadLimit { out.append("…") }
+        for scalar in lead.prefix(leadLimit).reversed().drop(while: \.properties.isWhitespace) + body.prefix(bodyLimit) {
+            switch scalar {
+            case "\n": out.append("↵")
+            case "\r": break
+            default: out.append(scalar)
+            }
+        }
+        if body.count > bodyLimit { out.append("…") }
+        return String(out)
     }
 
     /// The smallest UTF-16 range of `old` (and its replacement) that turns it

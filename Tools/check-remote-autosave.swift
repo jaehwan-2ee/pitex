@@ -480,6 +480,9 @@ import RemoteCore
             let draftFailure = await workspace.persistDirtySessions()
             try require(draftFailure == nil, "Local persistence failed")
             await workspace.previewProjectReplace(SearchOptions(query: "ReplaceOld"), with: "ReplaceNew")
+            try require(workspace.projectReplacePreview != nil
+                            && workspace.projectSearchResults.flatMap(\.replacements).map { [$0.before, $0.after] } == [["ReplaceOld", "ReplaceNew"]],
+                        "Replace All previewed something other than its edit")
             await workspace.confirmProjectReplace()
             try require(try await remote("chapter.tex") == "ReplaceNew\n% TODO: remote task\n",
                         "Replace All left the closed file stale on the device")
