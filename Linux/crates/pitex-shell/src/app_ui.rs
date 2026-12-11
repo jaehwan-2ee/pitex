@@ -16,7 +16,7 @@ use linux_platform::LinuxEnvironment as PlatformEnvironment;
 #[cfg(windows)]
 use windows_platform::WindowsEnvironment as PlatformEnvironment;
 use document_session_core::{
-    close_step, CloseChoice, CloseStep, DocumentMutation, DocumentSaveState, DocumentSession,
+    close_step, CloseChoice, CloseStep, DocumentMutation, DocumentSaveState, DocumentSession, DocumentText,
 };
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
@@ -104,6 +104,8 @@ pub struct UiHandles {
     pub split_box: RefCell<Option<gtk4::Box>>,
     pub split_header: RefCell<Option<gtk4::Label>>,
     pub split_view: RefCell<Option<sourceview5::View>>,
+    /// The file and text `split_view`'s buffer holds.
+    split_shown: RefCell<(PathBuf, DocumentText)>,
     /// Overlay wrapping `editor_scroller`; hosts the fold chip layer and
     /// the ghost-completion label.
     pub editor_overlay: RefCell<Option<gtk4::Overlay>>,
@@ -800,7 +802,7 @@ impl AppState {
             STATE.with(|s| {
                 s.borrow()
                     .as_ref()
-                    .and_then(|state| state.try_borrow().ok().and_then(|st| st.open_document_text(path)))
+                    .and_then(|state| state.try_borrow().ok().and_then(|st| st.open_document_text(path).map(String::from)))
             })
         }));
         state.reference_hover.set_source(Box::new(|text, offset| {
@@ -1522,12 +1524,26 @@ impl AppState {
             header.set_text(&name);
             let text = self
                 .open_document_text(&split.other)
-                .or_else(|| std::fs::read_to_string(&split.other).ok())
+                .or_else(|| std::fs::read_to_string(&split.other).ok().map(DocumentText::from))
                 .unwrap_or_default();
             let buf = view.buffer();
-            let current = buf.text(&buf.start_iter(), &buf.end_iter(), true);
-            if current.as_str() != text.as_str() {
-                buf.set_text(&text);
+            let (shown_path, shown) = ui.split_shown.replace((split.other.clone(), text.clone()));
+            if shown != text {
+                if shown_path == split.other {
+                    // Only the changed span, so the pane keeps its scroll
+                    // position. The active buffer cannot be shared instead:
+                    // its tags hide the active pane's folded lines.
+                    let change = app_ports::DocumentMutation::between(&shown, &text, 0);
+                    let at = |utf16| buf.iter_at_offset(shown.utf16_to_char(utf16).unwrap() as i32);
+                    let start = change.range.location;
+                    let (mut from, mut to) = (at(start), at(start + change.range.length));
+                    buf.begin_irreversible_action();
+                    buf.delete(&mut from, &mut to);
+                    buf.insert(&mut from, &change.replacement);
+                    buf.end_irreversible_action();
+                } else {
+                    buf.set_text(&text);
+                }
             }
             view.set_tab_width(settings.tab_width as u32);
             view.set_wrap_mode(if settings.wraps_lines {
@@ -1646,14 +1662,14 @@ impl AppState {
 
     /// Unsaved text of an open document — the equation preview reads
     /// included definitions from buffers before disk.
-    pub fn open_document_text(&self, path: &std::path::Path) -> Option<String> {
+    pub fn open_document_text(&self, path: &std::path::Path) -> Option<DocumentText> {
         let root = self.model.project_url.as_ref()?;
         let relative = WorkspaceModel::relative_path(path, root).ok()?;
         self.model
             .registered_sessions
             .iter()
             .find(|session| session.path() == &relative)
-            .map(|session| session.snapshot().text.into())
+            .map(|session| session.snapshot().text)
     }
 
     /// Push settings, theme, font, build command and main file to the
@@ -17275,6 +17291,110 @@ mod split_editor_tests {
         // Toggle off closes passive pane.
         state.borrow_mut().toggle_split_editor();
         assert!(state.borrow().editor_split.is_none());
+
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+
+        typing_edits_only_what_changed_in_the_passive_pane();
+    }
+
+    /// P2: a typing pause must not rewrite the passive pane. The pane takes
+    /// the edit itself when it shows the edited document, and nothing when it
+    /// shows another one. Called by the test above, since GTK runs on one
+    /// thread per process and each test gets its own.
+    fn typing_edits_only_what_changed_in_the_passive_pane() {
+        let root = std::env::temp_dir().join(format!("pitex-split-edit-test-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("main.tex");
+        let b = root.join("chapter.tex");
+        std::fs::write(&a, "Grüße 😀 from a long paper.\n".repeat(2_000)).unwrap();
+        std::fs::write(&b, "\\section{Chapter}\n").unwrap();
+
+        adw::init().unwrap();
+        let app = adw::Application::builder().application_id("app.pitex.SplitEditTest").build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        build_window(&app, "split-edit-test");
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let drive = |label: &str, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !condition() {
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                while context.pending() { context.iteration(false); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        state.borrow_mut().open_selected(a.clone());
+        drive("project ready", &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready) && state.borrow().editor.is_some()
+        });
+        state.borrow_mut().toggle_split_editor();
+
+        let passive = UI.with(|ui| ui.split_view.borrow().clone().unwrap());
+        let text_of = |buffer: &gtk4::TextBuffer| buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        let active_text = || text_of(state.borrow().editor.as_ref().unwrap().buffer().upcast_ref());
+        assert_eq!(text_of(&passive.buffer()), active_text());
+        // (chars inserted, chars deleted) in the passive pane since last taken.
+        let edits = Rc::new(Cell::new((0, 0)));
+        passive.buffer().connect_insert_text({
+            let edits = edits.clone();
+            move |_, _, text| edits.set((edits.get().0 + text.chars().count() as i32, edits.get().1))
+        });
+        passive.buffer().connect_delete_range({
+            let edits = edits.clone();
+            move |_, start, end| edits.set((edits.get().0, edits.get().1 + end.offset() - start.offset()))
+        });
+        let highlighted = || {
+            let st = state.borrow();
+            let shown = st.highlight.borrow().as_ref().map(|h| h.text().clone());
+            shown.is_some_and(|text| text == active_text())
+        };
+
+        // Scrolled halfway down, the passive pane stays there.
+        let scroll = passive.vadjustment().unwrap();
+        drive("passive pane laid out", &|| {
+            scroll.page_size() > 1.0 && scroll.upper() > 4.0 * scroll.page_size() && !context.pending()
+        });
+        scroll.set_value((scroll.upper() / 2.0).floor());
+        let position = scroll.value();
+
+        // One character after the emoji, then delete one umlaut.
+        let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        buffer.insert(&mut buffer.iter_at_offset(7), "é");
+        drive("insertion highlighted", &highlighted);
+        assert_eq!(text_of(&passive.buffer()), active_text());
+        assert_eq!(edits.take(), (1, 0), "one typed character must reach the passive pane as one character");
+        buffer.delete(&mut buffer.iter_at_offset(2), &mut buffer.iter_at_offset(3));
+        drive("deletion highlighted", &highlighted);
+        assert_eq!(text_of(&passive.buffer()), active_text());
+        assert_eq!(edits.take(), (0, 1));
+        assert_eq!(scroll.value(), position, "typing must not scroll the passive pane");
+
+        // Another document in the passive pane: typing leaves it alone.
+        state.borrow_mut().activate_document(b.clone());
+        drive("chapter.tex active", &|| {
+            state.borrow().editor_path.as_deref() == Some(crate::model::standardize(b.clone()).as_path()) && highlighted()
+        });
+        let main_text = text_of(&passive.buffer());
+        edits.take();
+        let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        buffer.insert(&mut buffer.end_iter(), "x");
+        drive("chapter edit highlighted", &highlighted);
+        assert_eq!(text_of(&passive.buffer()), main_text);
+        assert_eq!(edits.take(), (0, 0), "editing another document must not touch the passive pane");
+
+        // Swapping panes shows the other document, with its unsaved edit.
+        state.borrow_mut().focus_passive_pane();
+        drive("main.tex active again", &|| {
+            state.borrow().editor_path.as_deref() == Some(crate::model::standardize(a.clone()).as_path()) && highlighted()
+        });
+        assert_eq!(active_text(), main_text);
+        assert_eq!(text_of(&passive.buffer()), "\\section{Chapter}\nx");
 
         state.borrow_mut().shutdown_agent();
         UI.with(|ui| {
