@@ -52,13 +52,33 @@ final class WritingToolsTests: XCTestCase {
         }
     }
 
+    func testChkTeXColumnsLandOnTheFlaggedCharacter() async throws {
+        try await withFixture { bin, document in
+            // Reports each space before `\ref` as chktex does: one-based bytes
+            // after expanding tabs to 8-column stops.
+            try tool(bin, "chktex", #"""
+            LC_ALL=C; export LC_ALL
+            for file; do :; done
+            expand "$file" | awk '{ print NR ":" index($0, " \\ref") ":Warning:2:Non-breaking space" }'
+            exit 2
+            """#)
+            let text = "Figure \\ref{a}\r\né Figure \\ref{a}\n한글 Figure \\ref{a}\n😀 Figure \\ref{a}\n\tFigure \\ref{a}\né\tFigure \\ref{a}\n"
+            let issues = try await WritingTools.lint(text: text, document: document, relativePath: "main.tex",
+                                                     environment: .replace(["PATH": bin.path]))
+            XCTAssertEqual(issues.map(\.line), [1, 2, 3, 4, 5, 6])
+            // UTF-16 units: the emoji takes two.
+            XCTAssertEqual(issues.map(\.column), [6, 8, 9, 9, 7, 8])
+        }
+    }
+
     func testLintFallsBackToLacheckOnTheBufferText() async throws {
         try await withFixture { bin, document in
             // Reports the scratch copy's second line, proving it holds the unsaved buffer.
             try tool(bin, "lacheck", "printf '\"%s\", line 2: %s\\n' \"$1\" \"$(sed -n 2p \"$1\")\"")
-            let issues = try await WritingTools.lint(text: "saved\nunsaved edit\n", document: document, relativePath: "main.tex",
+            // lacheck warns about tabs, so it must see them.
+            let issues = try await WritingTools.lint(text: "saved\nunsaved\tedit\n", document: document, relativePath: "main.tex",
                                                      environment: .replace(["PATH": bin.path]))
-            XCTAssertEqual(issues.map(\.message), ["lacheck: unsaved edit"])
+            XCTAssertEqual(issues.map(\.message), ["lacheck: unsaved\tedit"])
         }
     }
 
