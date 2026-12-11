@@ -14,7 +14,7 @@ fn chktex_output_becomes_issues_with_zero_based_columns() {
                   9:4:Message:2:Non-breaking space (`~') should have been used: see \\ref.\n\
                   not a chktex line\n";
     assert_eq!(
-        parse_chktex(output, "chapters/a.tex"),
+        parse_chktex(output, "chapters/a.tex", &"twelve bytes\n".repeat(9)),
         vec![
             issue(0, BuildIssueSeverity::Warning, "ChkTeX 26: You ought to remove spaces in front of punctuation.", "chapters/a.tex", 3, Some(11)),
             issue(1, BuildIssueSeverity::Error, "ChkTeX 15: No match found for `{'.", "chapters/a.tex", 7, Some(0)),
@@ -90,8 +90,29 @@ mod fake_tools {
         tool(&bin, "lacheck", "exit 1");
         let folder = document.parent().unwrap().canonicalize().unwrap();
         assert_eq!(
-            lint("a\nb\n", &document, "doc/main.tex", &environment),
+            lint("a\nbbbbb\n", &document, "doc/main.tex", &environment),
             Ok(vec![issue(0, BuildIssueSeverity::Warning, &format!("ChkTeX 1: in {}", folder.display()), "doc/main.tex", 2, Some(4))])
+        );
+    }
+
+    #[test]
+    fn chktex_columns_land_on_the_flagged_character() {
+        let (bin, document, environment) = fixture("columns");
+        // Reports each space before `\ref` as chktex does: one-based bytes
+        // after expanding tabs to 8-column stops.
+        tool(
+            &bin,
+            "chktex",
+            r#"LC_ALL=C; export LC_ALL
+for file; do :; done
+expand "$file" | awk '{ print NR ":" index($0, " \\ref") ":Warning:2:Non-breaking space" }'
+exit 2"#,
+        );
+        let text = "Figure \\ref{a}\r\né Figure \\ref{a}\n한글 Figure \\ref{a}\n😀 Figure \\ref{a}\n\tFigure \\ref{a}\né\tFigure \\ref{a}\n";
+        let issues = lint(text, &document, "main.tex", &environment).unwrap();
+        assert_eq!(
+            issues.iter().map(|i| (i.line.unwrap(), i.column.unwrap())).collect::<Vec<_>>(),
+            [(1, 6), (2, 8), (3, 9), (4, 8), (5, 7), (6, 8)]
         );
     }
 
@@ -100,8 +121,9 @@ mod fake_tools {
         let (bin, document, environment) = fixture("lacheck");
         // Reports the scratch copy's second line, proving it holds the unsaved buffer.
         tool(&bin, "lacheck", "printf '\"%s\", line 2: %s\\n' \"$1\" \"$(sed -n 2p \"$1\")\"");
-        let issues = lint("saved\nunsaved edit\n", &document, "main.tex", &environment).unwrap();
-        assert_eq!(issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>(), ["lacheck: unsaved edit"]);
+        // lacheck warns about tabs, so it must see them.
+        let issues = lint("saved\nunsaved\tedit\n", &document, "main.tex", &environment).unwrap();
+        assert_eq!(issues.iter().map(|i| i.message.as_str()).collect::<Vec<_>>(), ["lacheck: unsaved\tedit"]);
     }
 
     #[test]
