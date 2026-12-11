@@ -16,7 +16,7 @@ use linux_platform::LinuxEnvironment as PlatformEnvironment;
 #[cfg(windows)]
 use windows_platform::WindowsEnvironment as PlatformEnvironment;
 use document_session_core::{
-    close_step, CloseChoice, CloseStep, DocumentMutation, DocumentSaveState, DocumentSession,
+    close_step, CloseChoice, CloseStep, DocumentMutation, DocumentSaveState, DocumentSession, DocumentText,
 };
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
@@ -104,6 +104,8 @@ pub struct UiHandles {
     pub split_box: RefCell<Option<gtk4::Box>>,
     pub split_header: RefCell<Option<gtk4::Label>>,
     pub split_view: RefCell<Option<sourceview5::View>>,
+    /// The file and text `split_view`'s buffer holds.
+    split_shown: RefCell<(PathBuf, DocumentText)>,
     /// Overlay wrapping `editor_scroller`; hosts the fold chip layer and
     /// the ghost-completion label.
     pub editor_overlay: RefCell<Option<gtk4::Overlay>>,
@@ -800,7 +802,7 @@ impl AppState {
             STATE.with(|s| {
                 s.borrow()
                     .as_ref()
-                    .and_then(|state| state.try_borrow().ok().and_then(|st| st.open_document_text(path)))
+                    .and_then(|state| state.try_borrow().ok().and_then(|st| st.open_document_text(path).map(String::from)))
             })
         }));
         state.reference_hover.set_source(Box::new(|text, offset| {
@@ -1522,12 +1524,26 @@ impl AppState {
             header.set_text(&name);
             let text = self
                 .open_document_text(&split.other)
-                .or_else(|| std::fs::read_to_string(&split.other).ok())
+                .or_else(|| std::fs::read_to_string(&split.other).ok().map(DocumentText::from))
                 .unwrap_or_default();
             let buf = view.buffer();
-            let current = buf.text(&buf.start_iter(), &buf.end_iter(), true);
-            if current.as_str() != text.as_str() {
-                buf.set_text(&text);
+            let (shown_path, shown) = ui.split_shown.replace((split.other.clone(), text.clone()));
+            if shown != text {
+                if shown_path == split.other {
+                    // Only the changed span, so the pane keeps its scroll
+                    // position. The active buffer cannot be shared instead:
+                    // its tags hide the active pane's folded lines.
+                    let change = app_ports::DocumentMutation::between(&shown, &text, 0);
+                    let at = |utf16| buf.iter_at_offset(shown.utf16_to_char(utf16).unwrap() as i32);
+                    let start = change.range.location;
+                    let (mut from, mut to) = (at(start), at(start + change.range.length));
+                    buf.begin_irreversible_action();
+                    buf.delete(&mut from, &mut to);
+                    buf.insert(&mut from, &change.replacement);
+                    buf.end_irreversible_action();
+                } else {
+                    buf.set_text(&text);
+                }
             }
             view.set_tab_width(settings.tab_width as u32);
             view.set_wrap_mode(if settings.wraps_lines {
@@ -1646,14 +1662,14 @@ impl AppState {
 
     /// Unsaved text of an open document — the equation preview reads
     /// included definitions from buffers before disk.
-    pub fn open_document_text(&self, path: &std::path::Path) -> Option<String> {
+    pub fn open_document_text(&self, path: &std::path::Path) -> Option<DocumentText> {
         let root = self.model.project_url.as_ref()?;
         let relative = WorkspaceModel::relative_path(path, root).ok()?;
         self.model
             .registered_sessions
             .iter()
             .find(|session| session.path() == &relative)
-            .map(|session| session.snapshot().text.into())
+            .map(|session| session.snapshot().text)
     }
 
     /// Push settings, theme, font, build command and main file to the
@@ -17321,7 +17337,9 @@ mod split_editor_tests {
 
         // Scrolled halfway down, the passive pane stays there.
         let scroll = passive.vadjustment().unwrap();
-        drive("passive pane laid out", &|| scroll.upper() > 4.0 * scroll.page_size());
+        drive("passive pane laid out", &|| {
+            scroll.page_size() > 1.0 && scroll.upper() > 4.0 * scroll.page_size() && !context.pending()
+        });
         scroll.set_value((scroll.upper() / 2.0).floor());
         let position = scroll.value();
 
