@@ -5,7 +5,7 @@
 use crate::model::TeXProjectResolver;
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -232,28 +232,60 @@ pub fn strip_comments(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`.
-pub fn bbl_path(main: &Path, root: &Path) -> Option<PathBuf> {
+/// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`,
+/// skipping one older than a `.bib`/`.bst` in `files`. Fails when every
+/// candidate is: its references would silently replace the edited ones.
+pub fn bbl_path(main: &Path, root: &Path, files: &[PathBuf]) -> Result<Option<PathBuf>, String> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let main_canon = canonical(main);
     let root_canon = canonical(root);
-    let stem = main_canon.file_stem()?.to_string_lossy();
-    let main_dir = main_canon.parent()?;
+    let (Some(stem), Some(main_dir)) = (main_canon.file_stem(), main_canon.parent()) else {
+        return Ok(None);
+    };
+    let name = format!("{}.bbl", stem.to_string_lossy());
     let inside_root = |p: &Path| {
         p.is_file() && std::fs::canonicalize(p).ok().is_some_and(|c| c.starts_with(&root_canon))
     };
-    let beside = main_dir.join(format!("{stem}.bbl"));
-    if inside_root(&beside) {
-        return Some(beside);
-    }
     let mut live = root_canon.join(".pitex-live");
     if let Ok(rel_dir) = main_dir.strip_prefix(&root_canon) {
         if !rel_dir.as_os_str().is_empty() {
             live = live.join(rel_dir);
         }
     }
-    let live = live.join(stem.as_ref()).join(format!("{stem}.bbl"));
-    inside_root(&live).then_some(live)
+    let mut candidates = vec![main_dir.join(&name), live.join(stem).join(&name)];
+    candidates.retain(|p| inside_root(p));
+    let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let newest_input = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib") || e.eq_ignore_ascii_case("bst")))
+        .filter_map(modified)
+        .max();
+    match candidates.iter().find(|p| modified(p) >= newest_input) {
+        Some(fresh) => Ok(Some(fresh.clone())),
+        None if candidates.is_empty() => Ok(None),
+        // latexmk keeps the .bbl when only the .bib's time changed, so a
+        // plain rebuild may not be enough.
+        None => Err(format!(
+            "{name} is older than the bibliography. Build the project again, then export. If this repeats, run Clean Generated Files before building."
+        )),
+    }
+}
+
+/// Whether an inclusion directive left in `text` names one of `sources`
+/// (lowercased file names). Matching by file name alone errs towards true,
+/// which only costs the flattening.
+fn includes_any(text: &str, sources: &HashSet<String>) -> bool {
+    let directive = regex::Regex::new(
+        r"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))",
+    )
+    .unwrap();
+    let stripped = strip_comments(text);
+    let found = directive.captures_iter(&stripped).any(|found| {
+        let target = found.get(1).or(found.get(2)).map_or("", |m| m.as_str()).trim();
+        let name = target.rsplit('/').next().unwrap_or(target).to_lowercase();
+        sources.contains(&format!("{name}.tex")) || sources.contains(&name)
+    });
+    found
 }
 
 /// Returns true when every TeX file-inclusion directive in `text` (ignoring
@@ -480,7 +512,8 @@ fn create_private_stage_dir() -> std::io::Result<PathBuf> {
 /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` inside a
 /// private staging directory containing only validated in-root inputs, with
 /// `TEXINPUTS=.` so external files cannot be read. Returns `None` when
-/// confinement cannot be guaranteed or `latexpand` is unavailable.
+/// confinement cannot be guaranteed, `latexpand` is unavailable, or the
+/// result would still need one of the other `.tex` files.
 pub fn flatten(
     root: &Path,
     main: &Path,
@@ -579,7 +612,23 @@ pub fn flatten(
         if !output.status.success() {
             return None;
         }
-        Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        let flattened = String::from_utf8_lossy(&output.stdout).into_owned();
+        let sources: HashSet<String> = staged_tex
+            .iter()
+            .filter(|(rel, _)| rel != main_rel)
+            .filter_map(|(rel, _)| Some(rel.file_name()?.to_string_lossy().to_lowercase()))
+            .collect();
+        // Styles and `\input` files of other types ship as they are, so the
+        // `.tex` files they read must ship too.
+        let kept = in_root.iter().filter(|p| {
+            let ext = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+            !["tex", "bib", "bst", "pdf", "png", "jpg", "jpeg", "eps", "svg"].contains(&ext.as_str())
+        });
+        let needs_sources = !sources.is_empty()
+            && (includes_any(&flattened, &sources)
+                || kept.filter_map(|p| std::fs::read(p).ok())
+                    .any(|bytes| includes_any(&String::from_utf8_lossy(&bytes), &sources)));
+        (!needs_sources).then_some(flattened)
     })();
     let _ = std::fs::remove_dir_all(&stage);
     result
@@ -750,7 +799,7 @@ pub fn write_zip(destination: &Path, entries: &[(String, Vec<u8>)]) -> std::io::
 pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, String> {
     let mut resolver = TeXProjectResolver::new();
     let (files, missing_figures) = resolver.submission_inputs(main);
-    let bbl = bbl_path(main, root);
+    let bbl = bbl_path(main, root, &files)?;
     let env = build_core::augmented_environment(&std::collections::HashMap::new());
     let path_env = env
         .get("PATH")

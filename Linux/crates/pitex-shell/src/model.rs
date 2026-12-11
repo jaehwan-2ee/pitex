@@ -1437,13 +1437,15 @@ impl TeXProjectResolver {
     /// Collects every file reachable from `main` for a submission bundle:
     /// included `.tex` files, `\includegraphics` figures (resolving
     /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
-    /// referenced by the sources. Returns `(files, missing_figures)`.
+    /// referenced by the sources. Local styles and classes are sources too:
+    /// their own dependencies are followed. Returns `(files, missing_figures)`.
     pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<String>) {
         let main = Self::canonical(main);
         let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
         let mut tex_queue = vec![main.clone()];
         let mut tex_seen: HashSet<PathBuf> = HashSet::from([main.clone()]);
         let mut tex_files: Vec<PathBuf> = Vec::new();
+        let mut bib_styles: Vec<PathBuf> = Vec::new();
         let mut graphics_paths: Vec<String> = Vec::new();
 
         while let Some(file) = tex_queue.pop() {
@@ -1470,15 +1472,33 @@ impl TeXProjectResolver {
                     }
                 }
             }
+            let source = std::fs::read_to_string(&file).unwrap_or_default();
+            let stripped = crate::submission::strip_comments(&source);
+            for (pattern, ext) in [
+                (r"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
+                (r"\\(?:documentclass|LoadClass(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "cls"),
+                (r"\\bibliographystyle\s*\{([^}]+)\}", "bst"),
+            ] {
+                for group in Self::captures(pattern, &stripped) {
+                    for name in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let Some(target) = Self::link_target(&file, &base, name, ext) else { continue };
+                        if ext == "bst" {
+                            bib_styles.push(target);
+                        } else if tex_seen.insert(target.clone()) {
+                            tex_queue.push(target);
+                        }
+                    }
+                }
+            }
         }
 
         let mut files: Vec<PathBuf> = tex_files.clone();
         let mut file_set: HashSet<PathBuf> = tex_seen;
         let mut missing: Vec<String> = Vec::new();
+        files.extend(bib_styles.into_iter().filter(|style| file_set.insert(style.clone())));
 
         for file in &tex_files {
             let Some((_, _, scan)) = self.snapshot_entry(file) else { continue };
-            let source = std::fs::read_to_string(file).unwrap_or_default();
             let mut push_file = |p: PathBuf| {
                 if file_set.insert(p.clone()) {
                     files.push(p);
@@ -1491,27 +1511,15 @@ impl TeXProjectResolver {
                     }
                 }
             }
-            let stripped = crate::submission::strip_comments(&source);
-            for (pattern, ext) in [
-                (r"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
-                (r"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "cls"),
-                (r"\\bibliographystyle\s*\{([^}]+)\}", "bst"),
-            ] {
-                for group in Self::captures(pattern, &stripped) {
-                    for name in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        if let Some(target) = Self::link_target(file, &base, name, ext) {
-                            push_file(target);
-                        }
-                    }
-                }
-            }
             if !scan.graphics.is_empty() {
+                // `\includegraphics{#1}` in a style defines a macro; it names no figure.
+                let is_style = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
                 let mut dirs = vec![base.clone(), file.parent().unwrap_or(&base).to_path_buf()];
                 dirs.extend(graphics_paths.iter().map(|p| base.join(p)));
                 for name in &scan.graphics {
                     if let Some(target) = Self::graphic_target(&dirs, name) {
                         push_file(target);
-                    } else if !missing.contains(name) {
+                    } else if !missing.contains(name) && !(is_style && name.contains(['#', '\\'])) {
                         missing.push(name.clone());
                     }
                 }

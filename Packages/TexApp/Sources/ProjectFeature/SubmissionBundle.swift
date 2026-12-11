@@ -20,6 +20,15 @@ public enum SubmissionBundle {
         }
     }
 
+    /// Every `.bbl` of the document is older than its bibliography inputs.
+    public struct StaleBibliographyError: LocalizedError, Equatable {
+        public let bbl: String
+
+        public var errorDescription: String? {
+            "\(bbl) is older than the bibliography. Build the project again, then export. If this repeats, run Clean Generated Files before building."
+        }
+    }
+
     private static let verbatimEnvs: Set<String> = [
         "verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment",
     ]
@@ -223,8 +232,10 @@ public enum SubmissionBundle {
         return String(decoding: out, as: UTF8.self)
     }
 
-    /// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`.
-    public static func bblURL(main: URL, root: URL) -> URL? {
+    /// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`,
+    /// skipping one older than a `.bib`/`.bst` in `files`. Throws when every
+    /// candidate is: its references would silently replace the edited ones.
+    public static func bblURL(main: URL, root: URL, files: [URL]) throws -> URL? {
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
@@ -235,9 +246,6 @@ public enum SubmissionBundle {
         }
         let stem = mainStd.deletingPathExtension().lastPathComponent
         let beside = mainStd.deletingLastPathComponent().appendingPathComponent("\(stem).bbl")
-        if insideRoot(beside) {
-            return beside
-        }
         let mainDir = mainStd.deletingLastPathComponent().path
         var live = rootStd.appendingPathComponent(".pitex-live", isDirectory: true)
         if mainDir.hasPrefix(rootPrefix) {
@@ -247,10 +255,35 @@ public enum SubmissionBundle {
             }
         }
         live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
-        if insideRoot(live) {
-            return live
+        let candidates = [beside, live].filter(insideRoot)
+        func modified(_ url: URL) -> Date? {
+            // A fresh URL: resource values are cached on the instance.
+            let file = URL(fileURLWithPath: url.resolvingSymlinksInPath().path)
+            return try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         }
-        return nil
+        let newestInput = files.filter { ["bib", "bst"].contains($0.pathExtension.lowercased()) }
+            .compactMap(modified).max()
+        guard let newestInput else { return candidates.first }
+        if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
+        if candidates.isEmpty { return nil }
+        // latexmk keeps the .bbl when only the .bib's time changed, so a
+        // plain rebuild may not be enough.
+        throw StaleBibliographyError(bbl: beside.lastPathComponent)
+    }
+
+    /// Whether an inclusion directive left in `text` names one of `sources`
+    /// (lowercased file names). Matching by file name alone errs towards true,
+    /// which only costs the flattening.
+    private static func includesAny(_ text: String, sources: Set<String>) -> Bool {
+        let pattern = #"\\(?:(?:sub)?(?:import|includefrom|inputfrom)\*?\s*\{[^}]*\}|(?:input|include|subfile|InputIfFileExists|IfFileExists)\b)\s*(?:\{([^}]*)\}|([^\s{}%\\]+))"#
+        guard let directive = try? NSRegularExpression(pattern: pattern) else { return true }
+        let stripped = stripComments(text) as NSString
+        return directive.matches(in: stripped as String, range: NSRange(location: 0, length: stripped.length)).contains { match in
+            let range = match.range(at: 1).location == NSNotFound ? match.range(at: 2) : match.range(at: 1)
+            let target = stripped.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (target as NSString).lastPathComponent.lowercased()
+            return sources.contains(name + ".tex") || sources.contains(name)
+        }
     }
 
     /// Returns true when every TeX file-inclusion directive in `text` (ignoring
@@ -400,7 +433,9 @@ public enum SubmissionBundle {
 
     /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` inside a
     /// private staging directory containing only validated in-root inputs, with
-    /// `TEXINPUTS=.` so external files cannot be read.
+    /// `TEXINPUTS=.` so external files cannot be read. Returns `nil` when
+    /// confinement cannot be guaranteed, `latexpand` is unavailable, or the
+    /// result would still need one of the other `.tex` files.
     public static func flatten(root: URL, main: URL, files: [URL], bbl: URL?, path: String) -> String? {
         let fm = FileManager.default
         let exe = path.split(separator: ":")
@@ -513,7 +548,18 @@ public enum SubmissionBundle {
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
-        return String(decoding: data, as: UTF8.self)
+        let flattened = String(decoding: data, as: UTF8.self)
+        let sources = Set(stagedTex.filter { $0.rel != mainRel }.map { ($0.rel as NSString).lastPathComponent.lowercased() })
+        if sources.isEmpty { return flattened }
+        if includesAny(flattened, sources: sources) { return nil }
+        // Styles and `\input` files of other types ship as they are, so the
+        // `.tex` files they read must ship too.
+        for url in inRoot
+        where !["tex", "bib", "bst", "pdf", "png", "jpg", "jpeg", "eps", "svg"].contains(url.pathExtension.lowercased()) {
+            if let data = try? Data(contentsOf: url),
+               includesAny(String(decoding: data, as: UTF8.self), sources: sources) { return nil }
+        }
+        return flattened
     }
 
     /// Assembles relative archive paths and contents for the bundle.
@@ -609,7 +655,7 @@ public enum SubmissionBundle {
         destination: URL,
         path: String
     ) throws -> Report {
-        let bbl = bblURL(main: main, root: root)
+        let bbl = try bblURL(main: main, root: root, files: files)
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
         let entries = bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
 

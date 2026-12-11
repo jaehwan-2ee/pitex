@@ -364,14 +364,21 @@ struct TeXProjectResolver {
     /// Collects every file reachable from `main` for a submission bundle:
     /// included `.tex` files, `\includegraphics` figures (resolving
     /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
-    /// referenced by the sources.
+    /// referenced by the sources. Local styles and classes are sources too:
+    /// their own dependencies are followed.
     mutating func submissionInputs(for main: URL) -> (files: [URL], missingFigures: [String]) {
         let main = canonical(main)
         let base = main.deletingLastPathComponent()
         var texQueue = [main]
         var texSeen: Set<URL> = [main]
         var texFiles: [URL] = []
+        var bibStyles: [URL] = []
         var graphicsPaths: [String] = []
+        let styleRegexes: [(NSRegularExpression?, String)] = [
+            (try? NSRegularExpression(pattern: #"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "sty"),
+            (try? NSRegularExpression(pattern: #"\\(?:documentclass|LoadClass(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "cls"),
+            (try? NSRegularExpression(pattern: #"\\bibliographystyle\s*\{([^}]+)\}"#), "bst"),
+        ]
 
         while let file = texQueue.popLast() {
             texFiles.append(file)
@@ -385,6 +392,20 @@ struct TeXProjectResolver {
                     texQueue.append(target)
                 }
             }
+            guard let raw = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let stripped = SubmissionBundle.stripComments(raw)
+            for (regex, ext) in styleRegexes {
+                for group in Self.captures(regex, in: stripped) {
+                    for name in group.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) {
+                        guard let target = linkTarget(of: name, ext: ext, in: file, base: base) else { continue }
+                        if ext == "bst" {
+                            bibStyles.append(target)
+                        } else if texSeen.insert(target).inserted {
+                            texQueue.append(target)
+                        }
+                    }
+                }
+            }
         }
 
         var files = texFiles
@@ -394,12 +415,7 @@ struct TeXProjectResolver {
         func push(_ url: URL) {
             if fileSet.insert(url).inserted { files.append(url) }
         }
-
-        let styleRegexes: [(NSRegularExpression?, String)] = [
-            (try? NSRegularExpression(pattern: #"\\(?:usepackage|RequirePackage)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "sty"),
-            (try? NSRegularExpression(pattern: #"\\documentclass(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#), "cls"),
-            (try? NSRegularExpression(pattern: #"\\bibliographystyle\s*\{([^}]+)\}"#), "bst"),
-        ]
+        bibStyles.forEach(push)
 
         for file in texFiles {
             guard let info = fileInfo(file) else { continue }
@@ -408,26 +424,12 @@ struct TeXProjectResolver {
                     push(target)
                 }
             }
-            if let raw = try? String(contentsOf: file, encoding: .utf8) {
-                let stripped = SubmissionBundle.stripComments(raw)
-                let ns = stripped as NSString
-                let full = NSRange(location: 0, length: ns.length)
-                for (regex, ext) in styleRegexes {
-                    guard let regex else { continue }
-                    for match in regex.matches(in: stripped, range: full) where match.numberOfRanges > 1 {
-                        let group = ns.substring(with: match.range(at: 1))
-                        for name in group.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !name.isEmpty {
-                            if let target = linkTarget(of: name, ext: ext, in: file, base: base) {
-                                push(target)
-                            }
-                        }
-                    }
-                }
-            }
+            // `\includegraphics{#1}` in a style defines a macro; it names no figure.
+            let isStyle = ["sty", "cls"].contains(file.pathExtension.lowercased())
             for name in info.graphicsNames {
                 if let target = graphic(name, in: file, base: base, mainGraphicsPaths: graphicsPaths) {
                     push(target)
-                } else if !missing.contains(name) {
+                } else if !missing.contains(name), !(isStyle && (name.contains("#") || name.contains("\\"))) {
                     missing.append(name)
                 }
             }
