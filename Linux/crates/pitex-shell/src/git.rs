@@ -1696,6 +1696,132 @@ mod tests {
         }
     }
 
+    /// Runs one Changes-row action on the row for `path`, as the panel does,
+    /// and returns the error line it would show.
+    fn changes_row(project: &TestProject, path: &str, staged: bool, action: fn(&mut WorkspaceModel, &GitChange)) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        let status = collect_git(&project.0, &GitRunner::Local, &model.git_context(), &Mutex::new(GitCache::default()))
+            .unwrap().unwrap().status;
+        let rows = if staged { &status.staged } else { &status.unstaged };
+        let change = rows.iter().find(|c| c.path == path).unwrap_or_else(|| panic!("no row for {path}: {status:?}")).clone();
+        model.git_status = Some(status);
+        action(&mut model, &change);
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => error,
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn changes_row_actions_leave_files_matching_the_name_as_a_pattern_alone() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        let (target, sibling) = ("chapter[1].tex", "chapter1.tex");
+        let write = |text: &str| {
+            std::fs::write(project.0.join(target), format!("{text} target\n")).unwrap();
+            std::fs::write(project.0.join(sibling), format!("{text} sibling\n")).unwrap();
+        };
+        let read = |path: &str| std::fs::read_to_string(project.0.join(path)).unwrap();
+        let status = || run_git(&project.0, ["status", "--porcelain"]).unwrap();
+
+        // Untracked files.
+        write("new");
+        assert_eq!(changes_row(&project, target, false, WorkspaceModel::git_discard), None);
+        assert!(!project.0.join(target).exists());
+        assert_eq!(read(sibling), "new sibling\n");
+
+        // Staged files, before the first commit and after it.
+        write("base");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        assert_eq!(changes_row(&project, target, true, WorkspaceModel::git_unstage), None);
+        assert_eq!(status(), "A  chapter1.tex\n?? chapter[1].tex\n");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        assert_eq!(changes_row(&project, target, true, WorkspaceModel::git_discard), None);
+        assert_eq!(status(), "A  chapter1.tex\n");
+        assert_eq!(read(sibling), "base sibling\n");
+        write("base");
+        let hash = project.commit("base");
+
+        write("edited");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        let mut change = GitChange { path: target.into(), original_path: None, kind: GitChangeKind::Modified, staged: true };
+        let diff = run_git(&project.0, git_core::working_file_diff_args(&change)).unwrap();
+        assert!(diff.contains("+edited target") && !diff.contains("sibling"), "{diff}");
+        let diff = run_git(&project.0, git_core::file_diff_args(&hash, target)).unwrap();
+        assert!(diff.contains("+base target") && !diff.contains("sibling"), "{diff}");
+        assert_eq!(changes_row(&project, target, true, WorkspaceModel::git_unstage), None);
+        assert_eq!(status(), "M  chapter1.tex\n M chapter[1].tex\n");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        assert_eq!(changes_row(&project, target, true, WorkspaceModel::git_discard), None);
+        assert_eq!((read(target), read(sibling)), ("base target\n".into(), "edited sibling\n".into()));
+
+        // Unstaged edits.
+        run_git(&project.0, ["reset", "-q"]).unwrap();
+        write("edited");
+        change.staged = false;
+        let diff = run_git(&project.0, git_core::working_file_diff_args(&change)).unwrap();
+        assert!(diff.contains("+edited target") && !diff.contains("sibling"), "{diff}");
+        assert_eq!(changes_row(&project, target, false, WorkspaceModel::git_discard), None);
+        assert_eq!((read(target), read(sibling)), ("base target\n".into(), "edited sibling\n".into()));
+    }
+
+    #[test]
+    fn staged_rename_row_unstages_and_discards_both_names() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        let (old, new) = (project.0.join("old.tex"), project.0.join("new.tex"));
+        std::fs::write(&old, "one\ntwo\nthree\n").unwrap();
+        project.commit("base");
+        let status = || run_git(&project.0, ["status", "--porcelain"]).unwrap();
+
+        run_git(&project.0, ["mv", "old.tex", "new.tex"]).unwrap();
+        assert_eq!(changes_row(&project, "new.tex", true, WorkspaceModel::git_unstage), None);
+        assert_eq!(run_git(&project.0, ["diff", "--cached", "--name-status"]).unwrap(), "");
+        assert!(new.is_file() && !old.exists(), "Unstage must keep the rename on disk");
+
+        // A file recreated at the old name is not part of the rename.
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        std::fs::write(&old, "mine\n").unwrap();
+        let before = status();
+        assert_eq!(before, "R  old.tex -> new.tex\n?? old.tex\n");
+        assert!(changes_row(&project, "new.tex", true, WorkspaceModel::git_discard).is_some());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "mine\n");
+        assert!(new.is_file());
+        assert_eq!(status(), before, "a refused Discard must leave the staged rename as it was");
+
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(changes_row(&project, "new.tex", true, WorkspaceModel::git_discard), None);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "one\ntwo\nthree\n");
+        assert!(!new.exists());
+        assert_eq!(status(), "");
+    }
+
+    #[test]
+    fn staged_copy_row_acts_on_the_copy_only() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        run_git(&project.0, ["config", "status.renames", "copies"]).unwrap();
+        std::fs::write(project.0.join("old.tex"), "one\ntwo\nthree\n").unwrap();
+        project.commit("base");
+        std::fs::copy(project.0.join("old.tex"), project.0.join("new.tex")).unwrap();
+        std::fs::write(project.0.join("old.tex"), "one\ntwo\nthree\nfour\n").unwrap();
+        let status = || run_git(&project.0, ["status", "--porcelain"]).unwrap();
+
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        assert_eq!(status(), "C  old.tex -> new.tex\nM  old.tex\n");
+        assert_eq!(changes_row(&project, "new.tex", true, WorkspaceModel::git_unstage), None);
+        assert_eq!(status(), "M  old.tex\n?? new.tex\n");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        assert_eq!(changes_row(&project, "new.tex", true, WorkspaceModel::git_discard), None);
+        assert_eq!(status(), "M  old.tex\n");
+    }
+
     #[test]
     fn stash_drop_and_pop_refuse_stale_ordinal_when_stash_list_changes() {
         let project = TestProject::new();
