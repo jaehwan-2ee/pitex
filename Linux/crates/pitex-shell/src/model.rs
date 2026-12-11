@@ -8258,6 +8258,38 @@ mod recents {
 }
 
 #[cfg(test)]
+mod line_comment {
+    use super::*;
+
+    fn toggled(text: &str, selection: (usize, usize)) -> (std::ops::Range<usize>, String) {
+        let file = project_core::ProjectFile {
+            document_id: StableDocumentID::new("main").unwrap(),
+            path: NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let mut model = WorkspaceModel::new();
+        model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
+        model.editor_selection = selection;
+        model.toggle_line_comment_transform().unwrap()
+    }
+
+    #[test]
+    fn the_toggled_lines_are_the_ones_the_selection_touches() {
+        // A caret stays on its own line, also at the edges of a line.
+        assert_eq!(toggled("alpha\nbeta", (2, 0)), (0..6, "%alpha\n".into()));
+        assert_eq!(toggled("alpha\nbeta", (5, 0)), (0..6, "%alpha\n".into()));
+        assert_eq!(toggled("alpha\nbeta", (6, 0)), (6..10, "%beta".into()));
+        assert_eq!(toggled("alpha\nbeta", (10, 0)), (6..10, "%beta".into()));
+        assert_eq!(toggled("alpha\n", (6, 0)), (6..6, String::new()));
+        // A selection may end in a multibyte character.
+        assert_eq!(toggled("Xé", (1, 1)), (0..2, "%Xé".into()));
+        assert_eq!(toggled("a\nb😀\nc", (2, 3)), (2..6, "%b😀\n".into()));
+        // One that ends at the start of the next line leaves that line alone.
+        assert_eq!(toggled("éa\nbeta", (0, 3)), (0..3, "%éa\n".into()));
+        assert_eq!(toggled("%alpha\n%beta", (0, 8)), (0..12, "alpha\nbeta".into()));
+    }
+}
+
+#[cfg(test)]
 mod build_log_cap {
     use super::append_build_log_capped;
 

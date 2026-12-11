@@ -16056,6 +16056,16 @@ mod issue_navigation_tests {
         });
         assert_eq!(tagged("pitex-issue-error"), ["\\ref{alpha}"]);
 
+        // Typing moves the caret without a `mark-set`: line commands still
+        // act on the line the caret is on now.
+        editor().buffer().insert_interactive_at_cursor("typed\nnext ", true);
+        drive_until("the typed text settles", || !glib::MainContext::default().pending());
+        state.borrow_mut().toggle_comment_action();
+        let buffer = editor().buffer().clone();
+        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        assert_eq!(text.lines().nth(2), Some("Intro typed"), "{text}");
+        assert_eq!(text.lines().nth(3), Some("%next \\ref{alpha}."), "{text}");
+
         state.borrow_mut().shutdown_agent();
         window.close();
         let _ = std::fs::remove_dir_all(&root);
