@@ -462,8 +462,8 @@ extension WorkspaceModel {
 
     func unstageGit(_ change: GitChange) {
         gitOperationAny([
-            GitSupport.unstageArgs(change.path),
-            GitSupport.unstageFallbackArgs(change.path),
+            GitSupport.unstageArgs(change),
+            GitSupport.unstageFallbackArgs(change),
             GitSupport.unstageNoHeadArgs(change.path),
         ])
     }
@@ -500,21 +500,8 @@ extension WorkspaceModel {
         gitOperation([GitSupport.createBranchArgs(name, at: commit?.fullHash)])
     }
 
-    /// Discard like VSCode: untracked files are deleted, staged-new files
-    /// are `git rm -f`ed, everything else checks out HEAD (staged) or the
-    /// index (unstaged).
     func discardGit(_ change: GitChange) {
-        if change.kind == .untracked {
-            gitOperation([GitSupport.cleanArgs(change.path)])
-        } else if change.staged {
-            gitOperation([
-                change.kind == .added
-                    ? GitSupport.removeFileArgs(change.path)
-                    : GitSupport.discardStagedArgs(change.path),
-            ])
-        } else {
-            gitOperation([GitSupport.discardArgs(change.path)])
-        }
+        gitOperation(GitSupport.discardSteps(change), rollback: GitSupport.discardRollbackArgs(change))
     }
 
     /// `git init` at the project root — `remoteRoot` on the device for a

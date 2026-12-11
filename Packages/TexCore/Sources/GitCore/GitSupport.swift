@@ -290,10 +290,16 @@ public enum GitSupport {
     public static func stageArgs(_ path: String) -> [String] { ["add", "--", literalPathspec(path)] }
     /// `restore --staged` fails on repositories with no commits — callers
     /// retry with `reset HEAD --` (see `unstageFallbackArgs`).
-    public static func unstageArgs(_ path: String) -> [String] { ["restore", "--staged", "--", path] }
-    public static func unstageFallbackArgs(_ path: String) -> [String] { ["reset", "HEAD", "--", path] }
+    public static func unstageArgs(_ change: GitChange) -> [String] { ["restore", "--staged", "--"] + unstagePathspecs(change) }
+    public static func unstageFallbackArgs(_ change: GitChange) -> [String] { ["reset", "HEAD", "--"] + unstagePathspecs(change) }
+    /// A staged rename is two index entries: the old name's deletion and the
+    /// new name. A copy leaves its original's entry alone.
+    private static func unstagePathspecs(_ change: GitChange) -> [String] {
+        let original = change.kind == .renamed ? change.originalPath : nil
+        return [original, change.path].compactMap { $0 }.map(literalPathspec)
+    }
     /// No-HEAD repos can only unstage by dropping the index entry.
-    public static func unstageNoHeadArgs(_ path: String) -> [String] { ["rm", "--cached", "--", path] }
+    public static func unstageNoHeadArgs(_ path: String) -> [String] { ["rm", "--cached", "--", literalPathspec(path)] }
     public static func stageAllArgs() -> [String] { ["add", "--all"] }
     public static func unstageAllArgs() -> [String] { ["reset"] }
     public static func unstageAllNoHeadArgs() -> [String] { ["rm", "-r", "--cached", "."] }
@@ -347,17 +353,43 @@ public enum GitSupport {
     public static func createBranchArgs(_ name: String, at: String? = nil) -> [String] {
         ["switch", "-c", name] + (at.map { [$0] } ?? [])
     }
+    /// Discard like VSCode: untracked files are deleted, staged-new files
+    /// (copies included) are `git rm -f`ed, everything else checks out HEAD
+    /// (staged) or the index (unstaged). A staged rename puts the old name
+    /// back and then drops the new one; `checkout-index` without `-f` refuses
+    /// to overwrite a file recreated at the old name.
+    /// shortcut: that refusal also hits a case-only rename on a
+    /// case-insensitive disk; compare the names if users report it.
+    public static func discardSteps(_ change: GitChange) -> [[String]] {
+        if change.kind == .untracked { return [cleanArgs(change.path)] }
+        guard change.staged else { return [discardArgs(change.path)] }
+        if change.kind == .renamed, let original = change.originalPath {
+            return [
+                ["reset", "-q", "HEAD", "--", literalPathspec(original)],
+                ["checkout-index", "-u", "--", original],
+                removeFileArgs(change.path),
+            ]
+        }
+        return [change.kind == .added || change.kind == .copied
+            ? removeFileArgs(change.path) : discardStagedArgs(change.path)]
+    }
+    /// Stages the old name's deletion again when a later step of a rename
+    /// discard fails.
+    public static func discardRollbackArgs(_ change: GitChange) -> [String]? {
+        guard change.staged, change.kind == .renamed else { return nil }
+        return change.originalPath.map(unstageNoHeadArgs)
+    }
     /// Unstaged tracked discard; staged and untracked paths need
     /// `discardStagedArgs`/`cleanArgs` instead.
-    public static func discardArgs(_ path: String) -> [String] { ["checkout", "--", path] }
+    public static func discardArgs(_ path: String) -> [String] { ["checkout", "--", literalPathspec(path)] }
     /// Staged discard — restores index+worktree from HEAD (fails for paths
     /// added since the last commit; those use `removeFileArgs`).
-    public static func discardStagedArgs(_ path: String) -> [String] { ["checkout", "HEAD", "--", path] }
+    public static func discardStagedArgs(_ path: String) -> [String] { ["checkout", "HEAD", "--", literalPathspec(path)] }
     /// Staged-new discard — drops index entry and the worktree file.
-    public static func removeFileArgs(_ path: String) -> [String] { ["rm", "-f", "--", path] }
+    public static func removeFileArgs(_ path: String) -> [String] { ["rm", "-f", "--", literalPathspec(path)] }
     /// `-d` removes an untracked directory now that status shows `?? dir/`
     /// as one row. A file pathspec is unchanged.
-    public static func cleanArgs(_ path: String) -> [String] { ["clean", "-fd", "--", path] }
+    public static func cleanArgs(_ path: String) -> [String] { ["clean", "-fd", "--", literalPathspec(path)] }
     /// `--staged` describes the pending commit; plain `diff` covers the
     /// commit-everything fallback (untracked files produce no diff — the
     /// caller names them in the prompt's file list).
@@ -379,7 +411,7 @@ public enum GitSupport {
     /// One file's patch inside a commit (`diff --git` header + hunks).
     public static func fileDiffArgs(_ hash: String, path: String) -> [String] {
         ["show", "--format=", "--diff-merges=first-parent",
-         "--unified=\(diffContextLines)", hash, "--", path]
+         "--unified=\(diffContextLines)", hash, "--", literalPathspec(path)]
     }
 
     /// Every file's patch inside a commit — the "Open Changes" payload.
@@ -399,9 +431,9 @@ public enum GitSupport {
         }
         if change.staged {
             return ["diff", "--staged", "--unified=\(diffContextLines)", "--"]
-                + (change.originalPath.map { [$0] } ?? []) + [change.path]
+                + ((change.originalPath.map { [$0] } ?? []) + [change.path]).map(literalPathspec)
         }
-        return ["diff", "--unified=\(diffContextLines)", "--", change.path]
+        return ["diff", "--unified=\(diffContextLines)", "--", literalPathspec(change.path)]
     }
 
     /// `commitFilesArgs` output → badge + path rows. Rename/copy rows end

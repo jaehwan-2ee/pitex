@@ -221,23 +221,183 @@ final class GitSupportTests: XCTestCase {
         // Unstaged tracked: index ↔ worktree.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: false)),
-            ["diff", unified, "--", "a.tex"])
+            ["diff", unified, "--", ":(literal)a.tex"])
         // Unstaged deleted is the same form.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "gone.tex", originalPath: nil, kind: .deleted, staged: false)),
-            ["diff", unified, "--", "gone.tex"])
+            ["diff", unified, "--", ":(literal)gone.tex"])
         // Staged: HEAD ↔ index.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "a.tex", originalPath: nil, kind: .modified, staged: true)),
-            ["diff", "--staged", unified, "--", "a.tex"])
+            ["diff", "--staged", unified, "--", ":(literal)a.tex"])
         // Staged renames list both paths so git pairs them.
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "new.tex", originalPath: "old.tex", kind: .renamed, staged: true)),
-            ["diff", "--staged", unified, "--", "old.tex", "new.tex"])
+            ["diff", "--staged", unified, "--", ":(literal)old.tex", ":(literal)new.tex"])
         // Untracked: --no-index against /dev/null (exits 1 on differences).
         XCTAssertEqual(
             GitSupport.workingFileDiffArgs(GitChange(path: "new.tex", originalPath: nil, kind: .untracked, staged: false)),
             ["diff", "--no-index", unified, "--", "/dev/null", "new.tex"])
+    }
+
+    /// Temporary repository driven by the argv the Changes rows run.
+    private struct Repository {
+        let root: URL
+
+        init() throws {
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-git-rows-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            for args in [["init", "-q", "-b", "main"], ["config", "user.name", "Pitex Test"],
+                         ["config", "user.email", "test@example.invalid"], ["config", "core.autocrlf", "false"]] {
+                try git(args)
+            }
+        }
+
+        @discardableResult
+        func git(_ args: [String]) throws -> String {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            process.arguments = args
+            process.currentDirectoryURL = root
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw NSError(domain: "GitRows", code: Int(process.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: args.joined(separator: " ")])
+            }
+            return String(decoding: data, as: UTF8.self)
+        }
+
+        /// `gitOperation`: sequential steps, rollback when a later one fails.
+        func discard(_ change: GitChange) throws {
+            for (index, args) in GitSupport.discardSteps(change).enumerated() {
+                do { try git(args) } catch {
+                    if index > 0, let rollback = GitSupport.discardRollbackArgs(change) { try git(rollback) }
+                    throw error
+                }
+            }
+        }
+
+        func write(_ path: String, _ text: String) throws {
+            try Data(text.utf8).write(to: root.appendingPathComponent(path))
+        }
+        func read(_ path: String) -> String? {
+            try? String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+        }
+        func commit() throws { try git(["add", "--all"]); try git(["commit", "-qm", "base"]) }
+        func status() throws -> String { try git(["status", "--porcelain"]) }
+    }
+
+    func testChangesRowsLeaveFilesMatchingTheNameAsAPatternAlone() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        let target = "chapter[1].tex", sibling = "chapter1.tex"
+        func write(_ text: String) throws {
+            try repo.write(target, "\(text) target\n")
+            try repo.write(sibling, "\(text) sibling\n")
+        }
+        func row(_ kind: GitChangeKind, staged: Bool) -> GitChange {
+            GitChange(path: target, originalPath: nil, kind: kind, staged: staged)
+        }
+
+        // Untracked files.
+        try write("new")
+        try repo.discard(row(.untracked, staged: false))
+        XCTAssertNil(repo.read(target))
+        XCTAssertEqual(repo.read(sibling), "new sibling\n")
+
+        // Staged files, before the first commit and after it.
+        try write("base")
+        try repo.git(["add", "--all"])
+        try repo.git(GitSupport.unstageNoHeadArgs(target))
+        XCTAssertEqual(try repo.status(), "A  chapter1.tex\n?? chapter[1].tex\n")
+        try repo.git(["add", "--all"])
+        try repo.discard(row(.added, staged: true))
+        XCTAssertEqual(try repo.status(), "A  chapter1.tex\n")
+        XCTAssertEqual(repo.read(sibling), "base sibling\n")
+        try write("base")
+        try repo.commit()
+
+        for unstage in [GitSupport.unstageArgs, GitSupport.unstageFallbackArgs] {
+            try write("edited")
+            try repo.git(["add", "--all"])
+            try repo.git(unstage(row(.modified, staged: true)))
+            XCTAssertEqual(try repo.status(), "M  chapter1.tex\n M chapter[1].tex\n")
+        }
+        try repo.git(["add", "--all"])
+        let stagedDiff = try repo.git(GitSupport.workingFileDiffArgs(row(.modified, staged: true)))
+        XCTAssertTrue(stagedDiff.contains("+edited target"))
+        XCTAssertFalse(stagedDiff.contains("sibling"))
+        let commitDiff = try repo.git(GitSupport.fileDiffArgs("HEAD", path: target))
+        XCTAssertTrue(commitDiff.contains("+base target"))
+        XCTAssertFalse(commitDiff.contains("sibling"))
+        try repo.discard(row(.modified, staged: true))
+        XCTAssertEqual(repo.read(target), "base target\n")
+        XCTAssertEqual(repo.read(sibling), "edited sibling\n")
+
+        // Unstaged edits.
+        try repo.git(["reset", "-q"])
+        try write("edited")
+        let diff = try repo.git(GitSupport.workingFileDiffArgs(row(.modified, staged: false)))
+        XCTAssertTrue(diff.contains("+edited target"))
+        XCTAssertFalse(diff.contains("sibling"))
+        try repo.discard(row(.modified, staged: false))
+        XCTAssertEqual(repo.read(target), "base target\n")
+        XCTAssertEqual(repo.read(sibling), "edited sibling\n")
+    }
+
+    func testStagedRenameRowUnstagesAndDiscardsBothNames() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("old.tex", "one\ntwo\nthree\n")
+        try repo.commit()
+        let rename = GitChange(path: "new.tex", originalPath: "old.tex", kind: .renamed, staged: true)
+
+        try repo.git(["mv", "old.tex", "new.tex"])
+        for unstage in [GitSupport.unstageArgs, GitSupport.unstageFallbackArgs] {
+            try repo.git(["add", "--all"])
+            try repo.git(unstage(rename))
+            XCTAssertEqual(try repo.git(["diff", "--cached", "--name-status"]), "")
+            XCTAssertNotNil(repo.read("new.tex"))
+            XCTAssertNil(repo.read("old.tex"))
+        }
+
+        // A file recreated at the old name is not part of the rename.
+        try repo.git(["add", "--all"])
+        try repo.write("old.tex", "mine\n")
+        let before = try repo.status()
+        XCTAssertEqual(before, "R  old.tex -> new.tex\n?? old.tex\n")
+        XCTAssertThrowsError(try repo.discard(rename))
+        XCTAssertEqual(repo.read("old.tex"), "mine\n")
+        XCTAssertNotNil(repo.read("new.tex"))
+        XCTAssertEqual(try repo.status(), before)
+
+        try FileManager.default.removeItem(at: repo.root.appendingPathComponent("old.tex"))
+        try repo.discard(rename)
+        XCTAssertEqual(repo.read("old.tex"), "one\ntwo\nthree\n")
+        XCTAssertNil(repo.read("new.tex"))
+        XCTAssertEqual(try repo.status(), "")
+    }
+
+    func testStagedCopyRowActsOnTheCopyOnly() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("old.tex", "one\n")
+        try repo.commit()
+        let copy = GitChange(path: "new.tex", originalPath: "old.tex", kind: .copied, staged: true)
+        try repo.write("new.tex", "one\n")
+        try repo.write("old.tex", "one\ntwo\n")
+
+        try repo.git(["add", "--all"])
+        try repo.git(GitSupport.unstageArgs(copy))
+        XCTAssertEqual(try repo.status(), "M  old.tex\n?? new.tex\n")
+        try repo.git(["add", "--all"])
+        try repo.discard(copy)
+        XCTAssertEqual(try repo.status(), "M  old.tex\n")
     }
 
     func testFileDiffMetaOnlyForBinary() {
