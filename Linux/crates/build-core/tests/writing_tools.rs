@@ -14,7 +14,7 @@ fn chktex_output_becomes_issues_with_zero_based_columns() {
                   9:4:Message:2:Non-breaking space (`~') should have been used: see \\ref.\n\
                   not a chktex line\n";
     assert_eq!(
-        parse_chktex(output, "chapters/a.tex"),
+        parse_chktex(output, "chapters/a.tex", &"twelve bytes\n".repeat(9)),
         vec![
             issue(0, BuildIssueSeverity::Warning, "ChkTeX 26: You ought to remove spaces in front of punctuation.", "chapters/a.tex", 3, Some(11)),
             issue(1, BuildIssueSeverity::Error, "ChkTeX 15: No match found for `{'.", "chapters/a.tex", 7, Some(0)),
@@ -90,7 +90,7 @@ mod fake_tools {
         tool(&bin, "lacheck", "exit 1");
         let folder = document.parent().unwrap().canonicalize().unwrap();
         assert_eq!(
-            lint("a\nb\n", &document, "doc/main.tex", &environment),
+            lint("a\nbbbbb\n", &document, "doc/main.tex", &environment),
             Ok(vec![issue(0, BuildIssueSeverity::Warning, &format!("ChkTeX 1: in {}", folder.display()), "doc/main.tex", 2, Some(4))])
         );
     }

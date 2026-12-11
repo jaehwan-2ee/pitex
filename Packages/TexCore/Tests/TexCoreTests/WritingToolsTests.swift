@@ -11,7 +11,7 @@ final class WritingToolsTests: XCTestCase {
         not a chktex line
 
         """
-        XCTAssertEqual(WritingTools.parseChkTeX(output, file: "chapters/a.tex"), [
+        XCTAssertEqual(WritingTools.parseChkTeX(output, file: "chapters/a.tex", text: String(repeating: "twelve bytes\n", count: 9)), [
             BuildIssueRecord(sequence: 0, severity: .warning, message: "ChkTeX 26: You ought to remove spaces in front of punctuation.",
                              file: "chapters/a.tex", line: 3, column: 11),
             BuildIssueRecord(sequence: 1, severity: .error, message: "ChkTeX 15: No match found for `{'.",
@@ -38,7 +38,7 @@ final class WritingToolsTests: XCTestCase {
         try await withFixture { bin, document in
             try tool(bin, "chktex", "printf '2:5:Warning:1:in %s\\n' \"$(pwd)\"; exit 2")
             try tool(bin, "lacheck", "exit 1")
-            let issues = try await WritingTools.lint(text: "a\nb\n", document: document, relativePath: "doc/main.tex",
+            let issues = try await WritingTools.lint(text: "a\nbbbbb\n", document: document, relativePath: "doc/main.tex",
                                                      environment: .replace(["PATH": bin.path]))
             let folder = document.deletingLastPathComponent().resolvingSymlinksInPath().path
             XCTAssertEqual(issues.count, 1)

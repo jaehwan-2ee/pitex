@@ -28,14 +28,13 @@ struct Tool {
     arguments: fn(file: &str, scratch: &str) -> Vec<String>,
 }
 
-const LINTERS: [Tool; 2] = [
-    Tool {
-        name: "chktex",
-        success_statuses: &[0, 2, 3],
-        arguments: |file, _| ["-q", "-I0", "-f", "%l:%c:%k:%n:%m\n", file].map(String::from).to_vec(),
-    },
-    Tool { name: "lacheck", success_statuses: &[0], arguments: |file, _| vec![file.to_string()] },
-];
+const CHKTEX: Tool = Tool {
+    name: "chktex",
+    success_statuses: &[0, 2, 3],
+    arguments: |file, _| ["-q", "-I0", "-f", "%l:%c:%k:%n:%m\n", file].map(String::from).to_vec(),
+};
+const LACHECK: Tool =
+    Tool { name: "lacheck", success_statuses: &[0], arguments: |file, _| vec![file.to_string()] };
 /// latexindent writes indent.log into its `-c` folder, never the project.
 const FORMATTERS: [Tool; 2] = [
     Tool { name: "tex-fmt", success_statuses: &[0], arguments: |file, _| vec!["--print".into(), file.into()] },
@@ -55,17 +54,22 @@ pub fn lint(
     relative_path: &str,
     environment: &EnvironmentPolicy,
 ) -> Result<Vec<BuildIssueRecord>, WritingToolFailure> {
-    let (tool, output, file) = run(&LINTERS, text, document, environment)?;
-    Ok(if tool == "chktex" {
-        parse_chktex(&output, relative_path)
-    } else {
-        parse_lacheck(&output, relative_path, &file)
-    })
+    // chktex expands tabs to its TabSize before it counts columns, and only
+    // 1.7.7+ can override that. One space per tab keeps its columns the
+    // buffer's bytes. lacheck warns about tabs, so it gets the text as is.
+    match run(&[CHKTEX], &text.replace('\t', " "), document, environment) {
+        Ok((output, _)) => Ok(parse_chktex(&output, relative_path, text)),
+        Err(WritingToolFailure::NotInstalled) => {
+            let (output, file) = run(&[LACHECK], text, document, environment)?;
+            Ok(parse_lacheck(&output, relative_path, &file))
+        }
+        Err(failure) => Err(failure),
+    }
 }
 
 /// `text`, the buffer of `document`, formatted by tex-fmt, else latexindent.
 pub fn format(text: &str, document: &Path, environment: &EnvironmentPolicy) -> Result<String, WritingToolFailure> {
-    run(&FORMATTERS, text, document, environment).map(|(_, output, _)| output)
+    run(&FORMATTERS, text, document, environment).map(|(output, _)| output)
 }
 
 /// `caretLocation` — the char offset in `formatted` on the caret's 0-based
@@ -82,21 +86,25 @@ pub fn caret_offset(line: usize, column: usize, formatted: &str) -> usize {
     formatted.chars().count()
 }
 
-/// chktex `-f "%l:%c:%k:%n:%m\n"` lines; the message may hold colons.
-pub fn parse_chktex(output: &str, file: &str) -> Vec<BuildIssueRecord> {
+/// chktex `-f "%l:%c:%k:%n:%m\n"` lines; the message may hold colons. Its
+/// one-based byte columns become char offsets in the lines of `text`.
+pub fn parse_chktex(output: &str, file: &str, text: &str) -> Vec<BuildIssueRecord> {
+    let lines: Vec<&str> = text.split('\n').collect();
     output
         .lines()
         .enumerate()
         .filter_map(|(index, line)| {
             let fields: Vec<&str> = line.splitn(5, ':').collect();
             let &[number, column, kind, id, message] = fields.as_slice() else { return None };
+            let (number, column): (usize, usize) = (number.parse().ok()?, column.parse().ok()?);
+            let source = number.checked_sub(1).and_then(|line| lines.get(line)).unwrap_or(&"");
             Some(BuildIssueRecord {
                 sequence: index as u64,
                 severity: if kind == "Error" { BuildIssueSeverity::Error } else { BuildIssueSeverity::Warning },
                 message: format!("ChkTeX {id}: {message}"),
                 file: Some(file.to_string()),
-                line: Some(number.parse().ok()?),
-                column: Some((column.parse::<i64>().ok()? - 1).max(0)),
+                line: Some(number as i64),
+                column: Some(source.char_indices().filter(|(start, c)| start + c.len_utf8() < column).count() as i64),
             })
         })
         .collect()
@@ -124,13 +132,13 @@ pub fn parse_lacheck(output: &str, file: &str, checked: &str) -> Vec<BuildIssueR
 }
 
 /// Runs the first installed tool on a scratch copy of `text`:
-/// `(tool, stdout, scratch file)`.
+/// `(stdout, scratch file)`.
 fn run(
     tools: &[Tool],
     text: &str,
     document: &Path,
     environment: &EnvironmentPolicy,
-) -> Result<(&'static str, String, String), WritingToolFailure> {
+) -> Result<(String, String), WritingToolFailure> {
     let scratch = create_private_scratch_dir()
         .map_err(|e| WritingToolFailure::Failed { tool: tools[0].name.to_string(), detail: e.to_string() })?;
     let result = run_in(tools, text, document, environment, &scratch);
@@ -187,7 +195,7 @@ fn run_in(
     document: &Path,
     environment: &EnvironmentPolicy,
     scratch: &Path,
-) -> Result<(&'static str, String, String), WritingToolFailure> {
+) -> Result<(String, String), WritingToolFailure> {
     let failed = |tool: &str, detail: String| WritingToolFailure::Failed { tool: tool.to_string(), detail };
     let file_name = document
         .file_name()
@@ -218,7 +226,7 @@ fn run_in(
             let detail = if detail.is_empty() { format!("{:?}", result.termination) } else { detail };
             return Err(failed(tool.name, detail));
         }
-        return Ok((tool.name, String::from_utf8_lossy(&result.standard_output).into_owned(), file));
+        return Ok((String::from_utf8_lossy(&result.standard_output).into_owned(), file));
     }
     Err(WritingToolFailure::NotInstalled)
 }
