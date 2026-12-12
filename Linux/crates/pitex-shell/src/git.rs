@@ -1833,6 +1833,69 @@ mod tests {
     }
 
     #[test]
+    fn rows_refuse_a_name_whose_folder_holds_other_work() {
+        let index = |project: &TestProject| {
+            [&["ls-files", "--stage"][..], &["diff", "--cached", "--name-status"]]
+                .map(|args| run_git(&project.0, args).unwrap())
+        };
+        let fixture = |files: &[&str]| {
+            let project = TestProject::new();
+            project.init();
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+            for file in files {
+                std::fs::write(project.0.join(file), "base\n").unwrap();
+            }
+            project.commit("base");
+            project
+        };
+        let replace_with_draft = |project: &TestProject, name: &str| {
+            let draft = project.0.join(name).join("section").join("draft.tex");
+            let _ = std::fs::remove_file(project.0.join(name));
+            std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+            std::fs::write(&draft, "draft\n").unwrap();
+            draft
+        };
+
+        // A staged edit, then a folder at the file's name (`MD`).
+        let project = fixture(&["chapter"]);
+        std::fs::write(project.0.join("chapter"), "staged\n").unwrap();
+        run_git(&project.0, ["add", "chapter"]).unwrap();
+        let draft = replace_with_draft(&project, "chapter");
+        let before = index(&project);
+        for staged in [true, false] {
+            assert!(changes_row(&project, "chapter", staged, WorkspaceModel::git_discard).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "draft\n");
+            assert_eq!(index(&project), before);
+        }
+
+        // The folder's file is staged, then edited again (`D ` + `AM`).
+        let project = fixture(&["chapter"]);
+        let draft = replace_with_draft(&project, "chapter");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        std::fs::write(&draft, "worktree\n").unwrap();
+        let before = index(&project);
+        for action in [WorkspaceModel::git_discard, WorkspaceModel::git_unstage] {
+            assert!(changes_row(&project, "chapter", true, action).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "worktree\n");
+            assert_eq!(index(&project), before);
+        }
+
+        // A staged rename whose old name now holds a staged folder.
+        let project = fixture(&["old.tex"]);
+        run_git(&project.0, ["mv", "old.tex", "new.tex"]).unwrap();
+        let draft = replace_with_draft(&project, "old.tex");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        std::fs::write(&draft, "worktree\n").unwrap();
+        let before = index(&project);
+        assert!(before[1].contains("R100\told.tex\tnew.tex"), "{}", before[1]);
+        for action in [WorkspaceModel::git_discard, WorkspaceModel::git_unstage] {
+            assert!(changes_row(&project, "new.tex", true, action).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "worktree\n");
+            assert_eq!(index(&project), before);
+        }
+    }
+
+    #[test]
     fn staged_copy_row_acts_on_the_copy_only() {
         let project = TestProject::new();
         project.init();
