@@ -1790,6 +1790,49 @@ mod tests {
     }
 
     #[test]
+    fn deleted_rows_restore_only_a_path_nothing_reuses() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        let chapter = project.0.join("chapter");
+        let draft = chapter.join("section").join("draft.tex");
+        std::fs::write(&chapter, "base\n").unwrap();
+        project.commit("base");
+        let cached = || run_git(&project.0, ["diff", "--cached", "--name-status"]).unwrap();
+        let status = || run_git(&project.0, ["status", "--porcelain"]).unwrap();
+
+        // A directory now holds the deleted file's name.
+        std::fs::remove_file(&chapter).unwrap();
+        std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        std::fs::write(&draft, "draft\n").unwrap();
+        for staged in [false, true] {
+            if staged {
+                run_git(&project.0, ["rm", "-q", "--cached", "chapter"]).unwrap();
+            }
+            let before = cached();
+            assert!(changes_row(&project, "chapter", staged, WorkspaceModel::git_discard).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "draft\n");
+            assert_eq!(cached(), before, "a refused Discard must leave the index as it was");
+        }
+
+        // A file recreated after the deletion was staged.
+        std::fs::remove_dir_all(&chapter).unwrap();
+        std::fs::write(&chapter, "mine\n").unwrap();
+        let before = status();
+        assert_eq!(before, "D  chapter\n?? chapter\n");
+        assert!(changes_row(&project, "chapter", true, WorkspaceModel::git_discard).is_some());
+        assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "mine\n");
+        assert_eq!(status(), before);
+
+        for staged in [true, false] {
+            std::fs::remove_file(&chapter).unwrap();
+            assert_eq!(changes_row(&project, "chapter", staged, WorkspaceModel::git_discard), None);
+            assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "base\n");
+            assert_eq!(status(), "");
+        }
+    }
+
+    #[test]
     fn staged_copy_row_acts_on_the_copy_only() {
         let project = TestProject::new();
         project.init();
@@ -2232,7 +2275,8 @@ mod tests {
             assert!(!git_rewrites_worktree(&args), "{args:?}");
         }
         for args in [git_core::commit_args("message", false), git_core::pull_args().map(String::from).to_vec(), git_core::switch_args("main").to_vec(),
-            git_core::discard_args("main.tex").to_vec(), git_core::remove_file_args("main.tex").to_vec()] {
+            git_core::discard_args("main.tex").to_vec(), git_core::remove_file_args("main.tex").to_vec(),
+            git_core::discard_steps(&GitChange { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Deleted, staged: false }).remove(0)] {
             assert!(git_rewrites_worktree(&args), "{args:?}");
         }
     }
