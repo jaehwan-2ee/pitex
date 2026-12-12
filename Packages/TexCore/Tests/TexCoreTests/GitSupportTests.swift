@@ -272,8 +272,13 @@ final class GitSupportTests: XCTestCase {
             return String(decoding: data, as: UTF8.self)
         }
 
-        /// `gitOperation`: sequential steps, rollback when a later one fails.
+        /// `discardGit`: the probe's refusal, then sequential steps with a
+        /// rollback when a later one fails.
         func discard(_ change: GitChange) throws {
+            if let probe = GitSupport.discardProbeArgs(change),
+               let refusal = GitSupport.discardRefusal(change, probe: try git(probe)) {
+                throw NSError(domain: "GitRows", code: 1, userInfo: [NSLocalizedDescriptionKey: refusal])
+            }
             for (index, args) in GitSupport.discardSteps(change).enumerated() {
                 do { try git(args) } catch {
                     if index > 0, let rollback = GitSupport.discardRollbackArgs(change) { try git(rollback) }
@@ -421,6 +426,64 @@ final class GitSupportTests: XCTestCase {
             XCTAssertEqual(repo.read("chapter"), "base\n")
             XCTAssertEqual(try repo.status(), "")
         }
+    }
+
+    func testEditedRowsLeaveAFolderAtTheFileNameAlone() throws {
+        let files = FileManager.default
+        func repository(stagedKind: GitChangeKind) throws -> Repository {
+            let repo = try Repository()
+            try repo.write("chapter", "base\n")
+            try repo.commit()
+            if stagedKind == .typeChanged {
+                try files.removeItem(at: repo.root.appendingPathComponent("chapter"))
+                try files.createSymbolicLink(atPath: repo.root.appendingPathComponent("chapter").path, withDestinationPath: "elsewhere")
+            } else {
+                try repo.write("chapter", "edited\n")
+            }
+            try repo.git(["add", "chapter"])
+            return repo
+        }
+        func occupy(_ repo: Repository) throws {
+            let chapter = repo.root.appendingPathComponent("chapter")
+            try files.removeItem(at: chapter)
+            try files.createDirectory(at: chapter.appendingPathComponent("section"), withIntermediateDirectories: true)
+            try repo.write("chapter/section/draft.tex", "draft\n")
+        }
+
+        for (stagedKind, code) in [(GitChangeKind.modified, "M"), (.typeChanged, "T")] {
+            for rowIsStaged in [true, false] {
+                let repo = try repository(stagedKind: stagedKind)
+                defer { try? files.removeItem(at: repo.root) }
+                try occupy(repo)
+                let parsed = GitSupport.parseStatus(try repo.git(GitSupport.statusArgs), root: repo.root.path)
+                XCTAssertEqual(parsed.staged, [GitChange(path: "chapter", originalPath: nil, kind: stagedKind, staged: true)])
+                XCTAssertEqual(parsed.unstaged, [GitChange(path: "chapter", originalPath: nil, kind: .deleted, staged: false)])
+                XCTAssertEqual(try repo.git(["status", "--porcelain"]), "\(code)D chapter\n")
+                let cached = try repo.git(["diff", "--cached"])
+                XCTAssertThrowsError(try repo.discard(rowIsStaged ? parsed.staged[0] : parsed.unstaged[0]))
+                XCTAssertEqual(repo.read("chapter/section/draft.tex"), "draft\n")
+                XCTAssertEqual(try repo.git(["diff", "--cached"]), cached)
+            }
+        }
+
+        // The dialog still shows the edit row from before the folder appeared.
+        let stale = try Repository()
+        defer { try? files.removeItem(at: stale.root) }
+        try stale.write("chapter", "base\n")
+        try stale.commit()
+        try stale.write("chapter", "edited\n")
+        try occupy(stale)
+        XCTAssertThrowsError(try stale.discard(GitChange(path: "chapter", originalPath: nil, kind: .modified, staged: false)))
+        XCTAssertEqual(stale.read("chapter/section/draft.tex"), "draft\n")
+
+        // Nothing at the name: the staged edit row still restores HEAD.
+        let absent = try repository(stagedKind: .modified)
+        defer { try? files.removeItem(at: absent.root) }
+        try files.removeItem(at: absent.root.appendingPathComponent("chapter"))
+        XCTAssertEqual(try absent.git(["status", "--porcelain"]), "MD chapter\n")
+        try absent.discard(GitChange(path: "chapter", originalPath: nil, kind: .modified, staged: true))
+        XCTAssertEqual(absent.read("chapter"), "base\n")
+        XCTAssertEqual(try absent.status(), "")
     }
 
     func testStagedCopyRowActsOnTheCopyOnly() throws {

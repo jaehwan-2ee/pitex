@@ -65,6 +65,22 @@ extension GitRunner {
         return { directory in await readRepository(in: URL(fileURLWithPath: directory), remote: remote) }
     }
 
+    /// Sequential steps; the first failure wins and runs `rollback` when an
+    /// earlier step already succeeded.
+    static func runSteps(_ steps: [[String]], rollback: [String]?, in root: URL, remote: RemoteSync?) async -> String? {
+        for (index, args) in steps.enumerated() {
+            guard !Task.isCancelled else { return "Git request cancelled" }
+            let result = await run(args, in: root, remote: remote)
+            if result.code != 0 {
+                if index > 0, let rollback {
+                    _ = await run(rollback, in: root, remote: remote)
+                }
+                return result.errorText
+            }
+        }
+        return nil
+    }
+
     private static func readRepository(in directory: URL, remote: RemoteSync) async -> [Result] {
         do {
             let deviceDir = remote.remotePath(for: directory) ?? directory.path
@@ -396,17 +412,7 @@ extension WorkspaceModel {
     func gitOperation(_ steps: [[String]], rollback: [String]? = nil, onSuccess: (@MainActor () -> Void)? = nil) {
         let remoteSync = remote?.sync
         runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree), onSuccess: onSuccess) { root in
-            for (index, args) in steps.enumerated() {
-                guard !Task.isCancelled else { return "Git request cancelled" }
-                let result = await GitRunner.run(args, in: root, remote: remoteSync)
-                if result.code != 0 {
-                    if index > 0, let rollback {
-                        _ = await GitRunner.run(rollback, in: root, remote: remoteSync)
-                    }
-                    return result.errorText
-                }
-            }
-            return nil
+            await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
     }
 
@@ -501,7 +507,17 @@ extension WorkspaceModel {
     }
 
     func discardGit(_ change: GitChange) {
-        gitOperation(GitSupport.discardSteps(change), rollback: GitSupport.discardRollbackArgs(change))
+        let steps = GitSupport.discardSteps(change)
+        let rollback = GitSupport.discardRollbackArgs(change)
+        let remoteSync = remote?.sync
+        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree)) { root in
+            if let probeArgs = GitSupport.discardProbeArgs(change) {
+                let probe = await GitRunner.run(probeArgs, in: root, remote: remoteSync)
+                guard probe.code == 0 else { return probe.errorText }
+                if let refusal = GitSupport.discardRefusal(change, probe: probe.stdout) { return refusal }
+            }
+            return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
+        }
     }
 
     /// `git init` at the project root — `remoteRoot` on the device for a
