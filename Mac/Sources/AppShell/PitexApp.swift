@@ -4183,12 +4183,15 @@ final class WorkspaceModel: ObservableObject {
     private func transformFileOnDisk(_ url: URL, _ transform: (String) -> String?) async -> DiskTransform {
         guard let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil else { return .failed }
         guard capabilityLease?.access == .readWrite else { return .readOnly }
+        let generation = projectGeneration
         if await !sessionsAreClean(for: url) { return .dirty }
         var saved = false
         do {
             // Read-check-write as one step against a remote sync commit.
             await MirrorWrites.shared.enter()
             defer { MirrorWrites.shared.leave() }
+            // A close while this waited retired the project: write nothing for it.
+            guard projectGeneration == generation else { return .failed }
             guard let diskText = try? Self.readExactUTF8(url) else { return .failed }
             guard let updated = transform(diskText) else { return .unchanged }
             if case .saved = FoundationAtomicDocumentStore().save(
@@ -4198,7 +4201,7 @@ final class WorkspaceModel: ObservableObject {
             ) { saved = true }
         }
         guard saved else { return .failed }
-        await processDiskChange(url)
+        if projectGeneration == generation { await processDiskChange(url) }
         return .saved
     }
 
@@ -4433,7 +4436,9 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         var written: [URL] = [], failed: [URL] = []
+        let generation = projectGeneration
         for file in affected {
+            guard projectGeneration == generation else { return nil }
             var replaced = 0
             switch await transformFileOnDisk(file.url, { text in
                 let renamed = ProjectLanguageIndex.renameLabel(in: text, from: old, to: new)
@@ -4450,6 +4455,7 @@ final class WorkspaceModel: ObservableObject {
                 break
             }
         }
+        guard projectGeneration == generation else { return nil }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
         if let failure = writeFailedNote(failed) {
             note += "\n" + failure
@@ -4729,7 +4735,10 @@ final class WorkspaceModel: ObservableObject {
         }
         var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = [], failed: [URL] = []
         var destinations: Set<URL> = []
+        let generation = projectGeneration
         for url in preview.approved where destinations.insert(url.resolvingSymlinksInPath()).inserted {
+            // The project closed during an earlier write: report nothing into the next one.
+            guard projectGeneration == generation else { return }
             if isActiveDocument(url) {
                 guard let textView = environment?.editor.textView,
                       let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
@@ -4762,6 +4771,7 @@ final class WorkspaceModel: ObservableObject {
                 break
             }
         }
+        guard projectGeneration == generation else { return }
         var note = String(format: String(localized: "search.project.replaced"), matches, files)
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)

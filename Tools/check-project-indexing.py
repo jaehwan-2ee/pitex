@@ -242,7 +242,21 @@ import ProjectCore
         require(disk(targetURL) == "greenest\n", "Replace All wrote under a dirty alias: \(disk(targetURL).debugDescription)")
         print("PASS aliases preview and replace once and share dirty protection")
         require(await edits.persistDirtySessions() == nil, "Save All failed")
-        _ = await edits.close()
+
+        // 4g. A close while a TODO edit waits behind a sync commit writes nothing for the closed project.
+        let lateURL = editsRoot.appendingPathComponent("late.tex")
+        try "% TODO: late\n".write(to: lateURL, atomically: true, encoding: .utf8)
+        await MirrorWrites.shared.beginSyncCommit()
+        edits.removeTodo(DocumentTodoItem(file: "late.tex", url: lateURL, line: 1, text: "late", done: false))
+        try await Task.sleep(for: .milliseconds(300))
+        let openGeneration = edits.projectGeneration
+        let closing = Task { @MainActor in await edits.close() }
+        try await waitUntil("close retires the project") { edits.projectGeneration != openGeneration }
+        await MirrorWrites.shared.endSyncCommit()
+        _ = await closing.value
+        try await Task.sleep(for: .milliseconds(300))
+        require(disk(lateURL) == "% TODO: late\n", "A TODO edit wrote after its project closed: \(disk(lateURL).debugDescription)")
+        print("PASS a disk edit parked across a close writes nothing")
 
         // 4f. A read-only lease (non-writable main.tex) blocks every disk edit with a reason.
         let readOnlyRoot = realRoot.appendingPathComponent("readonly")
