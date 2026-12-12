@@ -145,6 +145,7 @@ struct EditorContainerView: NSViewRepresentable {
         context.coordinator.ghost = ghost
         let multiCursor = MultiCursorController(textView: textView, scrollView: scrollView)
         scrollView.addSubview(multiCursor.overlay)
+        multiCursor.foldEngine = foldEngine
         context.coordinator.multiCursor = multiCursor
         foldEngine.onChange = { [weak gutter, weak chips, weak minimap, weak foldEngine, weak multiCursor] in
             gutter?.needsDisplay = true
@@ -1896,6 +1897,9 @@ final class MultiCursorController {
     private var paintedRanges: [NSRange] = []
     private var applyingEdit = false
     nonisolated(unsafe) private var storageObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var selectionObserver: NSObjectProtocol?
+    /// Opens folds that hide new occurrences.
+    weak var foldEngine: FoldEngine?
 
     var isMulti: Bool { carets?.isMulti ?? false }
     var insertsSpaces = true
@@ -1919,11 +1923,26 @@ final class MultiCursorController {
                 }
             }
         }
+        // A selection set from outside (navigation, Select All, a click) ends
+        // the stored carets; the controller's own moves keep the primary.
+        selectionObserver = NotificationCenter.default.addObserver(
+            forName: NSTextView.didChangeSelectionNotification,
+            object: textView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.applyingEdit else { return }
+                self.clearIfDiverged()
+            }
+        }
     }
 
     func detach() {
-        if let storageObserver { NotificationCenter.default.removeObserver(storageObserver) }
+        for observer in [storageObserver, selectionObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
         storageObserver = nil
+        selectionObserver = nil
         clear()
         overlay.detach()
         textView = nil
@@ -1937,6 +1956,12 @@ final class MultiCursorController {
         }
     }
 
+    /// Drops carets whose primary no longer matches the text view's selection.
+    private func clearIfDiverged() {
+        guard let carets, let textView, textView.selectedRange() != carets.primary else { return }
+        clear()
+    }
+
     func clearIfHidden(in foldEngine: FoldEngine) {
         guard let carets, carets.isMulti else { return }
         if carets.ranges.contains(where: { foldEngine.hidesRange($0) }) {
@@ -1947,13 +1972,19 @@ final class MultiCursorController {
     func addNextOccurrence() {
         guard let textView else { return }
         let current = currentOrTextViewCarets(in: textView)
-        apply(current.addingNextOccurrence(in: textView.string as NSString))
+        applyOccurrences(current.addingNextOccurrence(in: textView.string as NSString))
     }
 
     func selectAllOccurrences() {
         guard let textView else { return }
         let current = currentOrTextViewCarets(in: textView)
-        apply(current.selectingAllOccurrences(in: textView.string as NSString))
+        applyOccurrences(current.selectingAllOccurrences(in: textView.string as NSString))
+    }
+
+    /// New occurrences may sit in folded text: open those folds first.
+    private func applyOccurrences(_ next: CaretSet) {
+        foldEngine?.reveal(next.ranges)
+        apply(next)
     }
 
     func toggleCaret(at offset: Int) {
@@ -1964,6 +1995,7 @@ final class MultiCursorController {
     }
 
     func handleKey(_ event: NSEvent) -> Bool {
+        clearIfDiverged()
         guard let textView, let current = carets, current.isMulti else { return false }
         let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if !flags.isDisjoint(with: [.command, .control, .option]) {
@@ -2012,6 +2044,7 @@ final class MultiCursorController {
     }
 
     private func currentOrTextViewCarets(in textView: NSTextView) -> CaretSet {
+        clearIfDiverged()
         if let carets { return carets }
         return CaretSet(textView.selectedRange())
     }
@@ -2022,36 +2055,37 @@ final class MultiCursorController {
             apply(next)
             return
         }
+        // One approval, one storage edit and one change notification for
+        // every caret. AppKit takes the ranges in ascending order; `edits`
+        // run from the end so earlier ranges stay valid while replacing.
+        let ascending = edits.reversed()
+        guard textView.shouldChangeText(inRanges: ascending.map { NSValue(range: $0.range) },
+                                        replacementStrings: ascending.map(\.replacement)) else {
+            clear()
+            return
+        }
         clearHighlights()
         applyingEdit = true
         let undo = textView.undoManager
         undo?.beginUndoGrouping()
-        var appliedAll = true
+        textView.textStorage?.beginEditing()
         for edit in edits {
-            if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
-                textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
-                textView.didChangeText()
-            } else {
-                appliedAll = false
-                break
-            }
+            textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
         }
+        textView.textStorage?.endEditing()
+        textView.didChangeText()
         undo?.endUndoGrouping()
         applyingEdit = false
-        if appliedAll {
-            apply(next)
-        } else {
-            clear()
-        }
+        apply(next)
     }
 
     private func apply(_ next: CaretSet) {
         guard let textView else { return }
+        clearHighlights()
+        carets = next.isMulti ? next : nil
         textView.setSelectedRange(next.primary)
         textView.scrollRangeToVisible(next.primary)
-        clearHighlights()
         if next.isMulti {
-            carets = next
             if let layoutManager = textView.layoutManager {
                 let color = NSColor.selectedTextBackgroundColor
                 var painted: [NSRange] = []
@@ -2061,8 +2095,6 @@ final class MultiCursorController {
                 }
                 paintedRanges = painted
             }
-        } else {
-            carets = nil
         }
         overlay.needsDisplay = true
     }

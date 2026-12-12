@@ -2515,25 +2515,20 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func syncSelectionAttachment() {
-        guard let agent,
-              let range = environment?.editor.selectedRange,
-              range.length > 0,
-              let text = documentSnapshot?.text,
-              range.location + range.length <= (text as NSString).length else {
-            agent?.updateSelectionAttachment(nil)
+        guard let agent else { return }
+        // The live text view, like syncCaretStatus: the published snapshot
+        // trails edits, and its offsets need not match this selection.
+        let textView = environment?.editor.textView
+        let range = textView?.selectedRange() ?? NSRange(location: 0, length: 0)
+        guard let textView, range.length > 0, NSMaxRange(range) <= (textView.string as NSString).length else {
+            agent.updateSelectionAttachment(nil)
             return
         }
-        let nsText = text as NSString
-        let selected = nsText.substring(with: range)
-        // One scan to the selection end: the previous substring+split pair
-        // allocated two document-sized arrays per selection change.
-        var startLine = 1
-        var endLine = 1
-        let end = range.location + range.length
-        for index in 0..<end where nsText.character(at: index) == 0x0A {
-            endLine += 1
-            if index < range.location { startLine += 1 }
-        }
+        let selected = (textView.string as NSString).substring(with: range)
+        // Two lookups in the cached line starts; the end is exclusive, so a
+        // selection ending just after a newline reaches the next line.
+        let startLine = EditorContainerView.Coordinator.lineAndColumn(for: range.location, in: textView).0
+        let endLine = EditorContainerView.Coordinator.lineAndColumn(for: NSMaxRange(range), in: textView).0
         let path = documentSnapshot?.path.rawValue ?? activeDocumentURL?.lastPathComponent ?? "document"
         agent.updateSelectionAttachment(AgentSelectionAttachment(
             path: path, startLine: startLine, endLine: endLine, text: selected
