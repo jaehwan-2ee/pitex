@@ -15,7 +15,7 @@ final class GitSupportTests: XCTestCase {
         }
         for args in [GitSupport.pullArgs, GitSupport.switchArgs("main"), GitSupport.createBranchArgs("new"),
                      GitSupport.discardArgs("a"), GitSupport.removeFileArgs("a"), GitSupport.cleanArgs("a"),
-                     ["restore", "--staged", "--worktree", "--", "a"], ["reset", "--hard"],
+                     ["restore", "--staged", "--worktree", "--", "a"], ["reset", "--hard"], ["checkout-index", "-u", "--", "a"],
                      GitSupport.commitArgs("message", all: false)] {
             XCTAssertTrue(GitSupport.changesWorktree(args), "\(args)")
         }
@@ -381,6 +381,46 @@ final class GitSupportTests: XCTestCase {
         XCTAssertEqual(repo.read("old.tex"), "one\ntwo\nthree\n")
         XCTAssertNil(repo.read("new.tex"))
         XCTAssertEqual(try repo.status(), "")
+    }
+
+    func testDeletedRowsRestoreOnlyAPathNothingReuses() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        let files = FileManager.default
+        let chapter = repo.root.appendingPathComponent("chapter")
+        try repo.write("chapter", "base\n")
+        try repo.commit()
+        func deletion(staged: Bool) -> GitChange {
+            GitChange(path: "chapter", originalPath: nil, kind: .deleted, staged: staged)
+        }
+
+        // A directory now holds the deleted file's name.
+        try files.removeItem(at: chapter)
+        try files.createDirectory(at: chapter.appendingPathComponent("section"), withIntermediateDirectories: true)
+        try repo.write("chapter/section/draft.tex", "draft\n")
+        for staged in [false, true] {
+            if staged { try repo.git(["rm", "-q", "--cached", "chapter"]) }
+            let before = try repo.git(["diff", "--cached", "--name-status"])
+            XCTAssertThrowsError(try repo.discard(deletion(staged: staged)))
+            XCTAssertEqual(repo.read("chapter/section/draft.tex"), "draft\n")
+            XCTAssertEqual(try repo.git(["diff", "--cached", "--name-status"]), before)
+        }
+
+        // A file recreated after the deletion was staged.
+        try files.removeItem(at: chapter)
+        try repo.write("chapter", "mine\n")
+        let before = try repo.status()
+        XCTAssertEqual(before, "D  chapter\n?? chapter\n")
+        XCTAssertThrowsError(try repo.discard(deletion(staged: true)))
+        XCTAssertEqual(repo.read("chapter"), "mine\n")
+        XCTAssertEqual(try repo.status(), before)
+
+        for staged in [true, false] {
+            try files.removeItem(at: chapter)
+            try repo.discard(deletion(staged: staged))
+            XCTAssertEqual(repo.read("chapter"), "base\n")
+            XCTAssertEqual(try repo.status(), "")
+        }
     }
 
     func testStagedCopyRowActsOnTheCopyOnly() throws {

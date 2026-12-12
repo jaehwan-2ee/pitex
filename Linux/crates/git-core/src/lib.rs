@@ -1815,7 +1815,7 @@ mod tests {
         for args in [vec!["restore", "main.tex"], vec!["restore", "--worktree", "main.tex"],
             vec!["reset", "--hard"], vec!["reset", "--merge"], vec!["reset", "--keep"],
             vec!["merge", "feature"], vec!["rebase", "main"], vec!["cherry-pick", "abc"],
-            vec!["revert", "abc"], vec!["commit", "-m", "message"]] {
+            vec!["revert", "abc"], vec!["commit", "-m", "message"], vec!["checkout-index", "-u", "--", "main.tex"]] {
             assert!(changes_worktree(&args.into_iter().map(String::from).collect::<Vec<_>>()));
         }
         for args in [vec!["restore", "--staged", "main.tex"], vec!["reset"], vec!["reset", "--soft"],
