@@ -330,7 +330,7 @@ fn a_conflict_recorded_during_the_write_wins_unless_it_is_being_resolved() {
         .unwrap();
     let conflicted = session
         .apply_text_neutral(DocumentMutation::RecordExternalChange {
-            observed_disk_hash: DiskContentHash::hashing("external"),
+            observed_disk_hash: Some(DiskContentHash::hashing("external")),
         })
         .unwrap();
     let untouched = session
@@ -360,7 +360,7 @@ fn text_neutral_mutations_apply_at_the_current_revision_only() {
         .unwrap();
     let conflicted = session
         .apply_text_neutral(DocumentMutation::RecordSaveConflict {
-            observed_disk_hash: DiskContentHash::hashing("disk"),
+            observed_disk_hash: Some(DiskContentHash::hashing("disk")),
         })
         .unwrap();
     assert_eq!(conflicted.save_state, DocumentSaveState::Conflicted);
@@ -372,6 +372,24 @@ fn text_neutral_mutations_apply_at_the_current_revision_only() {
         assert_eq!(session.apply_text_neutral(mutation), Err(DocumentSessionError::NotTextNeutral));
     }
     assert_eq!(session.snapshot(), conflicted);
+}
+
+/// LW-13: a second collision keeps the draft conflicted but moves the
+/// observation to the newer disk state, missing included.
+#[test]
+fn a_second_collision_publishes_the_newer_disk_state() {
+    let (session, written) = dirty_session();
+    let first = session
+        .apply_text_neutral(DocumentMutation::RecordExternalChange { observed_disk_hash: None })
+        .unwrap();
+    assert!(matches!(first.conflict, Some(DocumentConflict::ExternalModification { observed_disk: None, .. })));
+    let newer = Some(DiskContentHash::hashing("external two"));
+    let second = session
+        .apply_text_neutral(DocumentMutation::RecordSaveConflict { observed_disk_hash: newer })
+        .unwrap();
+    assert_eq!(second.save_state, DocumentSaveState::Conflicted);
+    assert_eq!(second.text, written.text);
+    assert!(matches!(second.conflict, Some(DocumentConflict::ExternalModification { observed_disk, .. }) if observed_disk == newer));
 }
 
 #[test]
@@ -620,7 +638,7 @@ fn save_state_matches_hashing_the_text_over_random_edits() {
                 },
                 1 => DocumentMutation::ReplaceText(format!("{text}!")),
                 2 if snapshot.conflict.is_none() => DocumentMutation::RecordExternalChange {
-                    observed_disk_hash: DiskContentHash::new(step as u64),
+                    observed_disk_hash: Some(DiskContentHash::new(step as u64)),
                 },
                 3..=9 if !undo.is_empty() => {
                     // Undo the last edit, so the text keeps coming back.

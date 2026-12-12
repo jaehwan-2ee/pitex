@@ -1774,7 +1774,7 @@ impl AppState {
     /// a mutation so the model can resynchronize.
     fn session_client(
         session: document_session_core::DocumentSession,
-        on_applied: impl Fn() + 'static,
+        on_applied: impl Fn(DocumentSaveState) + 'static,
     ) -> Rc<dyn SessionClient> {
         let snap_session = session.clone();
         let submit_session = session.clone();
@@ -1797,7 +1797,7 @@ impl AppState {
                 );
                 match result {
                     Ok(snapshot) => {
-                        on_applied();
+                        on_applied(snapshot.save_state);
                         DocumentMutationResult::Applied(app_ports::DocumentSnapshot {
                             revision: snapshot.revision,
                             text: snapshot.text,
@@ -1923,7 +1923,18 @@ impl AppState {
     /// environment rebuilding `adapter` when the active document changes.
     pub fn attach_session(&mut self, session: DocumentSession) {
         self.active_session = Some(session.clone());
-        let client = Self::session_client(session, || {
+        let local_save = self.model.remote.is_none() && self.model.read_write;
+        let client = Self::session_client(session, move |save_state| {
+            // Ctrl+S typed right after this key must find Save enabled; the
+            // idle below can wait behind GTK's layout. The save handler
+            // still checks the session's live snapshot.
+            if local_save && save_state == DocumentSaveState::Dirty {
+                UI.with(|ui| {
+                    if let Some(action) = ui.save_action.borrow().as_ref() {
+                        action.set_enabled(true);
+                    }
+                });
+            }
             // Defer: the submit callback runs inside a GTK signal; doing the
             // model update through idle avoids RefCell re-entrancy. One idle
             // per burst: a multi-cursor key commits two edits per caret, and
@@ -2341,8 +2352,12 @@ impl AppState {
             editor.view(),
             Rc::new({
                 let editor = Rc::downgrade(editor);
+                // Several selections belong to the multi-cursor controller,
+                // which GTK runs after this one.
+                let mc = self.multi_cursor.as_ref().map(Rc::downgrade);
                 move || {
                     editor.upgrade().is_some_and(|editor| !editor.has_marked_text())
+                        && !mc.as_ref().and_then(|mc| mc.upgrade()).is_some_and(|mc| mc.is_multi())
                         && STATE.with(|s| {
                             s.borrow().as_ref().and_then(|state| {
                                 state.try_borrow().ok().map(|state| state.store.settings.editor.completes_delimiters)
@@ -17823,6 +17838,107 @@ mod fold_multi_cursor_tests {
         fold_all_collapses_multi_cursor_carets_in_hidden_body();
         collapsing_the_section_around_the_caret_keeps_the_caret_visible();
         occurrences_in_folded_text_unfold_it_before_editing();
+        delimiters_typed_into_several_selections_reach_each_one();
+        save_right_after_a_key_writes_that_key();
+    }
+
+    /// Runs the view's capture-phase key controllers in GTK's dispatch
+    /// order (newest first, as `observe_controllers` lists them) until one
+    /// stops the key.
+    fn press(view: &sourceview5::View, key: gdk::Key) -> bool {
+        use glib::translate::IntoGlib;
+        let controllers = view.observe_controllers();
+        (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk4::EventControllerKey>())
+            .filter(|keys| keys.propagation_phase() == gtk4::PropagationPhase::Capture)
+            .any(|keys| keys.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &gdk::ModifierType::empty()]))
+    }
+
+    /// LW-15: with auto-pairing on, a delimiter typed into two selections
+    /// goes to the multi-cursor controller once, like a letter does.
+    fn delimiters_typed_into_several_selections_reach_each_one() {
+        let source = "alpha and alpha\n";
+        let (state, root) = open("AutoPairMulti", source);
+        state.borrow_mut().store.settings.editor.completes_delimiters = true;
+        let (view, buf, mc) = {
+            let st = state.borrow();
+            let editor = st.editor.as_ref().unwrap();
+            (editor.view().clone(), editor.buffer().clone(), st.multi_cursor.clone().unwrap())
+        };
+        for (key, typed) in [(gdk::Key::braceleft, "{"), (gdk::Key::parenleft, "("), (gdk::Key::x, "x")] {
+            buf.select_range(&buf.iter_at_offset(0), &buf.iter_at_offset(5));
+            mc.add_next_occurrence();
+            assert_eq!(mc.ranges(), vec![0..5, 10..15], "{typed}: both occurrences are selected");
+            assert!(press(&view, key), "{typed}: a controller took the key");
+            assert_eq!(text(&buf), format!("{typed} and {typed}\n"), "{typed}");
+            assert!(mc.is_multi(), "{typed}: both carets remain");
+            buf.undo();
+            assert_eq!(text(&buf), source, "{typed}: one Undo restores both selections");
+            mc.clear();
+        }
+        // One selection still wraps.
+        buf.select_range(&buf.iter_at_offset(0), &buf.iter_at_offset(5));
+        assert!(press(&view, gdk::Key::braceleft));
+        assert_eq!(text(&buf), "{alpha} and alpha\n");
+
+        close(state, root);
+    }
+
+    /// LW-12: Ctrl+S right after a key, before any idle runs, finds the
+    /// registered Save enabled and writes the key.
+    fn save_right_after_a_key_writes_that_key() {
+        let source = "alpha and alpha\n";
+        let (state, root) = open("SaveAfterKey", source);
+        let main = root.join("main.tex");
+        let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let save = UI.with(|ui| ui.save_action.borrow().as_ref().unwrap().clone());
+        drain();
+        assert!(!save.is_enabled(), "a clean document has nothing to save");
+
+        buf.place_cursor(&buf.start_iter());
+        buf.insert_interactive_at_cursor("z", true);
+        assert!(save.is_enabled(), "Save waits for an idle after the key");
+        WidgetExt::activate_action(&window, "win.save", None).unwrap();
+        state.borrow_mut().model.wait_for_pending_writes();
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), "zalpha and alpha\n");
+        drain();
+        assert_eq!(state.borrow().model.document_snapshot.as_ref().unwrap().save_state, DocumentSaveState::Clean);
+        assert!(!save.is_enabled());
+
+        // A conflicted document stays unsaveable after a key.
+        let session = state.borrow().active_session.clone().unwrap();
+        session
+            .apply_text_neutral(DocumentMutation::RecordExternalChange {
+                observed_disk_hash: Some(document_session_core::DiskContentHash::hashing("external")),
+            })
+            .unwrap();
+        drain();
+        buf.insert_interactive_at_cursor("y", true);
+        assert!(session.snapshot().text.to_string().starts_with("zy"), "the key reached the session");
+        assert!(!save.is_enabled(), "a conflicted document cannot be saved");
+        drain();
+
+        // So does a read-only project.
+        let clean = state.borrow().model.registered_sessions[0].clone();
+        let file = project_core::ProjectFile {
+            document_id: clean.document_id().clone(),
+            path: clean.path().clone(),
+        };
+        let read_only = DocumentSession::new(&file, "read only\n".into(), None);
+        {
+            let mut st = state.borrow_mut();
+            st.model.read_write = false;
+            st.model.document_snapshot = Some(read_only.snapshot());
+            st.attach_session(read_only.clone());
+        }
+        drain();
+        let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        buf.insert(&mut buf.end_iter(), "y");
+        assert_eq!(read_only.snapshot().save_state, DocumentSaveState::Dirty, "the key reached the session");
+        assert!(!save.is_enabled(), "a read-only project cannot be saved");
+
+        close(state, root);
     }
 
     fn fold_all_collapses_multi_cursor_carets_in_hidden_body() {

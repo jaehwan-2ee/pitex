@@ -751,7 +751,7 @@ impl SessionWrites {
                 ),
                 true,
             ) => *observed_disk,
-            _ => snapshot.disk_baseline_hash,
+            _ => Some(snapshot.disk_baseline_hash),
         };
         // Recorded before the rename so the watcher event it causes is
         // recognized; restored if the disk never received these bytes.
@@ -763,7 +763,7 @@ impl SessionWrites {
                 None => own.remove(session.path()),
             };
         };
-        match AtomicDocumentStore::new().save(&snapshot.text, url, Some(baseline)) {
+        match AtomicDocumentStore::new().save(&snapshot.text, url, baseline) {
             DocumentSaveOutcome::Saved(document) => {
                 let resolving = if resolving { snapshot.conflict } else { None };
                 match session.commit_written_save(&document, snapshot.revision, resolving) {
@@ -773,12 +773,8 @@ impl SessionWrites {
             }
             DocumentSaveOutcome::StaleBaseline(conflict) => {
                 restore_own();
-                let observed = conflict
-                    .observed_disk
-                    .map(|d| d.hash)
-                    .unwrap_or_else(|| DiskContentHash::hashing(""));
                 let _ = session.apply_text_neutral(DocumentMutation::RecordSaveConflict {
-                    observed_disk_hash: observed,
+                    observed_disk_hash: conflict.observed_disk.map(|d| d.hash),
                 });
                 SaveResult::Conflict
             }
@@ -2922,6 +2918,10 @@ impl WorkspaceModel {
                         self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                     }
                 },
+                Err(_) if Self::observes_missing(&snapshot) => {
+                    self.save_failure =
+                        Some("The file was deleted on disk. Keep Mine writes your version again.".into())
+                }
                 Err(e) => {
                     self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                 }
@@ -2934,11 +2934,29 @@ impl WorkspaceModel {
                 SaveResult::CommitFailed(e) => {
                     self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                 }
+                // The disk moved again: the conflict now names the newer
+                // version, which the next Keep Mine may overwrite.
+                SaveResult::Conflict => {
+                    self.set_snapshot(session.snapshot());
+                    self.save_failure = Some(
+                        "The file changed on disk again. Choose Keep Mine again to replace the newer version.".into(),
+                    )
+                }
                 _ => {
                     self.save_failure = Some("The conflicted file could not be written to disk.".into())
                 }
             }
         }
+    }
+
+    fn observes_missing(snapshot: &DocumentSnapshot) -> bool {
+        matches!(
+            snapshot.conflict,
+            Some(
+                DocumentConflict::ExternalModification { observed_disk: None, .. }
+                    | DocumentConflict::SaveCollision { observed_disk: None, .. }
+            )
+        )
     }
 
     // ── Remote session (RemoteSupport.swift port) ────────────────────────
@@ -3288,6 +3306,13 @@ impl WorkspaceModel {
 
     pub fn close_document(&mut self, url: &Path) {
         let Some(root) = self.project_url.clone() else { return };
+        // A reply for this tab still in flight holds its session: make it
+        // stale so it cannot reopen the discarded draft.
+        if self.activating.as_deref() == Some(url) {
+            self.activation_generation += 1;
+            self.activating = None;
+            self.pending_jump = None;
+        }
         if let Some(index) = self.registered_sessions.iter().position(|s| {
             Self::relative_path(url, &root)
                 .map(|p| s.path() == &p)
@@ -3553,12 +3578,14 @@ impl WorkspaceModel {
             .map(|s| s.path == relative)
             .unwrap_or(false);
         let Ok(disk_text) = Self::read_exact_utf8(url) else {
+            // Only a verified absence is an observation; an unreadable file
+            // leaves the session alone and the next save reports why.
+            let missing = std::fs::symlink_metadata(url)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             let snapshot = session.snapshot();
-            if snapshot.save_state != DocumentSaveState::Clean && snapshot.conflict.is_none() {
+            if missing && snapshot.save_state != DocumentSaveState::Clean && snapshot.conflict.is_none() {
                 if let Ok(updated) = session.apply(
-                    DocumentMutation::RecordExternalChange {
-                        observed_disk_hash: DiskContentHash::hashing(""),
-                    },
+                    DocumentMutation::RecordExternalChange { observed_disk_hash: None },
                     snapshot.revision,
                 ) {
                     if is_active {
@@ -3599,7 +3626,7 @@ impl WorkspaceModel {
             }
         } else if let Ok(updated) = session.apply_text_neutral(
             DocumentMutation::RecordExternalChange {
-                observed_disk_hash: observed_hash,
+                observed_disk_hash: Some(observed_hash),
             },
         ) {
             if is_active {

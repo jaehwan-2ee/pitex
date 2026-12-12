@@ -109,18 +109,19 @@ impl fmt::Display for DiskContentHash {
 // ---------------------------------------------------------------------------
 // Document session state
 
+/// `observed_disk` is `None` when the file was verified missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DocumentConflict {
     ExternalModification {
         baseline: DiskContentHash,
         #[serde(rename = "observedDisk")]
-        observed_disk: DiskContentHash,
+        observed_disk: Option<DiskContentHash>,
     },
     SaveCollision {
         baseline: DiskContentHash,
         #[serde(rename = "observedDisk")]
-        observed_disk: DiskContentHash,
+        observed_disk: Option<DiskContentHash>,
     },
 }
 
@@ -189,8 +190,11 @@ impl DocumentSnapshot {
 pub enum DocumentMutation {
     ReplaceText(String),
     ReplaceRange { utf16_offset: usize, utf16_length: usize, text: String },
-    RecordExternalChange { observed_disk_hash: DiskContentHash },
-    RecordSaveConflict { observed_disk_hash: DiskContentHash },
+    /// `None`: the file was verified missing.
+    RecordExternalChange { observed_disk_hash: Option<DiskContentHash> },
+    /// Records a collision, or moves an existing conflict to the newer
+    /// disk state so the next Keep Mine compares against what is there.
+    RecordSaveConflict { observed_disk_hash: Option<DiskContentHash> },
     CommitSave { written_disk_hash: DiskContentHash },
     ResolveConflict {
         text: String,
@@ -476,21 +480,25 @@ impl DocumentSession {
                 inner.content_hash = None;
             }
             DocumentMutation::RecordExternalChange { observed_disk_hash } => {
-                if observed_disk_hash != inner.disk_baseline_hash && inner.conflict.is_none() {
+                if observed_disk_hash != Some(inner.disk_baseline_hash) && inner.conflict.is_none() {
                     inner.conflict = Some(DocumentConflict::ExternalModification {
                         baseline: inner.disk_baseline_hash,
                         observed_disk: observed_disk_hash,
                     });
                 }
             }
-            DocumentMutation::RecordSaveConflict { observed_disk_hash } => {
-                if inner.conflict.is_none() {
+            DocumentMutation::RecordSaveConflict { observed_disk_hash } => match &mut inner.conflict {
+                None => {
                     inner.conflict = Some(DocumentConflict::SaveCollision {
                         baseline: inner.disk_baseline_hash,
                         observed_disk: observed_disk_hash,
                     });
                 }
-            }
+                Some(
+                    DocumentConflict::ExternalModification { observed_disk, .. }
+                    | DocumentConflict::SaveCollision { observed_disk, .. },
+                ) => *observed_disk = observed_disk_hash,
+            },
             DocumentMutation::CommitSave { written_disk_hash } => {
                 let current_hash = inner.content_hash();
                 if written_disk_hash != current_hash {
