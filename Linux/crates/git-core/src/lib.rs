@@ -250,11 +250,66 @@ pub fn unstage_fallback_args(change: &GitChange) -> Vec<String> {
     args.extend(unstage_pathspecs(change));
     args
 }
-/// A staged rename is two index entries: the old name's deletion and the
-/// new name. A copy leaves its original's entry alone.
 fn unstage_pathspecs(change: &GitChange) -> impl Iterator<Item = String> + '_ {
+    row_names(change).map(|path| literal_pathspec(path))
+}
+/// The names a row action resets or checks out. A staged rename is two
+/// index entries: the old name's deletion and the new name. A copy leaves
+/// its original's entry alone.
+fn row_names(change: &GitChange) -> impl Iterator<Item = &String> {
     let original = change.original_path.as_ref().filter(|_| change.kind == GitChangeKind::Renamed);
-    original.into_iter().chain([&change.path]).map(|path| literal_pathspec(path))
+    original.into_iter().chain([&change.path])
+}
+
+/// A pathspec selects a whole folder at a row's name, so a reset or
+/// checkout there also rewrites the files under that folder. The worker
+/// reads `status_args` before the first mutation and stops on `refusal`.
+/// Without `--untracked-files=all`, status hides an untracked folder whose
+/// name is still a file in the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathGuard {
+    names: Vec<String>,
+    /// Unstage only touches the index, so only index entries count.
+    indexed_only: bool,
+}
+
+/// Discard checks out over any file under the name, ignored ones too.
+/// Untracked rows mean to delete the folder.
+pub fn discard_guard(change: &GitChange) -> Option<PathGuard> {
+    (change.kind != GitChangeKind::Untracked)
+        .then(|| PathGuard { names: row_names(change).cloned().collect(), indexed_only: false })
+}
+pub fn unstage_guard(change: &GitChange) -> PathGuard {
+    PathGuard { names: row_names(change).cloned().collect(), indexed_only: true }
+}
+
+impl PathGuard {
+    pub fn status_args(&self) -> Vec<String> {
+        let mut args: Vec<String> =
+            ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--"].map(String::from).to_vec();
+        args.extend(self.names.iter().map(|name| literal_pathspec(name)));
+        args
+    }
+
+    /// The error to show when `status_args` output lists an entry under one
+    /// of the names.
+    pub fn refusal(&self, raw: &str) -> Option<String> {
+        let mut fields = raw.split('\0');
+        while let Some(field) = fields.next() {
+            let (Some(&x), Some(path)) = (field.as_bytes().first(), field.get(3..)) else { continue };
+            if matches!(x, b'R' | b'C') {
+                fields.next();
+            }
+            if self.indexed_only && matches!(x, b' ' | b'?' | b'!') {
+                continue;
+            }
+            let inside = |name: &&String| path.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'));
+            if let Some(name) = self.names.iter().find(inside) {
+                return Some(format!("Cannot change '{name}': '{path}' is in its place. Move it first; nothing was changed."));
+            }
+        }
+        None
+    }
 }
 /// No-HEAD repos can only unstage by dropping the index entry.
 pub fn unstage_no_head_args(path: &str) -> [String; 4] {
