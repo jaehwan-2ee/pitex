@@ -3371,6 +3371,8 @@ impl WorkspaceModel {
         self.open_documents.clear();
         self.outline_items.clear();
         self.label_items.clear();
+        self.build_issues.clear();
+        self.build_log_text.clear();
         self.static_issues.clear();
         self.lint_issues.clear();
         self.lint_generation = self.lint_generation.wrapping_add(1);
@@ -4129,8 +4131,10 @@ impl WorkspaceModel {
 
     /// Next/Previous Issue from `caret` (1-based line, char column) in the
     /// active document: the nearest clickable issue after (before) it there;
-    /// past that document's last (first) issue in list order, the clickable
-    /// issue that follows (precedes) it, wrapping around the list.
+    /// past that document's last (first) issue, the first (last) issue of the
+    /// next (previous) file in list order, wrapping. Files are taken in the
+    /// order they first appear, so a file whose issues are split by another
+    /// file's (main, chapter, main) still hands over to that file.
     pub fn step_issue(&self, caret: (i64, i64), forward: bool) -> Option<BuildIssueRecord> {
         let active_url = self.active_document_url.clone().map(standardize);
         // An issue in a file that cannot be activated would hold the walk there.
@@ -4139,26 +4143,37 @@ impl WorkspaceModel {
             .issues()
             .filter(|i| i.is_clickable() && self.issue_url(i).is_some_and(openable))
             .collect();
-        if issues.is_empty() {
-            return None;
-        }
-        let active = self.document_snapshot.as_ref().map(|s| s.path.raw_value());
-        let here: Vec<usize> = (0..issues.len()).filter(|&i| issues[i].file.as_deref() == active).collect();
-        let at = |i: usize| (issues[i].line.unwrap_or(0), issues[i].column.unwrap_or(0));
-        let nearest = if forward {
-            here.iter().copied().filter(|&i| at(i) > caret).min_by_key(|&i| at(i))
-        } else {
-            here.iter().copied().filter(|&i| at(i) < caret).max_by_key(|&i| at(i))
-        };
-        let count = issues.len();
-        let index = nearest.unwrap_or_else(|| {
-            if forward {
-                here.last().map_or(0, |&i| i + 1) % count
-            } else {
-                (here.first().map_or(0, |&i| i) + count - 1) % count
+        let mut files: Vec<Option<&str>> = Vec::new();
+        for issue in &issues {
+            if !files.contains(&issue.file.as_deref()) {
+                files.push(issue.file.as_deref());
             }
-        });
-        Some(issues[index].clone())
+        }
+        let at = |issue: &&&BuildIssueRecord| (issue.line.unwrap_or(0), issue.column.unwrap_or(0));
+        let active = self.document_snapshot.as_ref().map(|s| s.path.raw_value());
+        let current = files.iter().position(|&file| file == active);
+        if let Some(current) = current {
+            let here = issues.iter().filter(|i| i.file.as_deref() == files[current]);
+            let nearest = if forward {
+                here.filter(|i| at(i) > caret).min_by_key(at)
+            } else {
+                here.filter(|i| at(i) < caret).max_by_key(at)
+            };
+            if let Some(issue) = nearest {
+                return Some((*issue).clone());
+            }
+        }
+        let count = files.len();
+        let next = match (current, forward) {
+            (Some(i), true) => (i + 1) % count,
+            (Some(i), false) => (i + count - 1) % count,
+            (None, true) => 0,
+            (None, false) => count.checked_sub(1)?,
+        };
+        let file = *files.get(next)?;
+        let candidates = issues.iter().filter(|i| i.file.as_deref() == file);
+        let issue = if forward { candidates.min_by_key(at) } else { candidates.max_by_key(at) };
+        issue.map(|i| (*i).clone())
     }
 
     fn refresh_bibliography(&mut self, main: Option<&Path>, dependencies: &HashSet<PathBuf>) {
@@ -7178,11 +7193,14 @@ impl WorkspaceModel {
                 }
             }
             Err(e) => {
-                // Infra/validation failure — no process ran, so the
-                // error itself is the log. Manual runs surface it in the
-                // console; a live failure never steals the panel or the
-                // selected section.
-                self.build_log_text = e.clone();
+                // A failed process keeps the output it streamed and the
+                // error follows it; with no output the error is the log.
+                // Manual runs surface it in the console; a live failure
+                // never steals the panel or the selected section.
+                if !self.build_log_text.is_empty() && !self.build_log_text.ends_with('\n') {
+                    append_build_log(&mut self.build_log_text, "\n");
+                }
+                append_build_log(&mut self.build_log_text, &e);
                 self.build_state = WorkspaceBuildState::Failed(e);
                 if run.live.is_none() {
                     self.console_section = ConsoleSection::Log;

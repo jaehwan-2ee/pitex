@@ -262,6 +262,71 @@ fn live_compile_scenarios() {
     tectonic_preset_and_quoting();
     blank_build_command_runs_fallback();
     low_power_floors_both_preview_windows();
+    a_failed_build_keeps_its_output();
+    closing_the_project_drops_its_build_diagnostics();
+}
+
+/// A failed compiler run keeps the output it streamed, the failure text
+/// after it; a run with no output shows the failure alone. Both stay under
+/// the log cap.
+fn a_failed_build_keeps_its_output() {
+    let mut fx = Fixture::open(
+        "failed-log",
+        "main.tex",
+        "echo 'main.tex:3: Undefined control sequence.'; echo 'l.3 BrokenFirst'; exit 12",
+    );
+    fx.model.start_build(&fx.store, "en");
+    let (_, outcome, _) = fx.finish_next();
+    let error = outcome.expect_err("the command exits 12");
+    let log = fx.model.build_log_text.clone();
+    assert!(log.contains("l.3 BrokenFirst"), "the compiler context is gone: {log:?}");
+    assert!(log.contains("Undefined control sequence."), "{log:?}");
+    assert!(log.ends_with(&error), "the failure follows the output: {log:?}");
+    assert!(matches!(fx.model.build_state, WorkspaceBuildState::Failed(_)));
+    assert!(has_main_issue(&fx.model), "{:?}", fx.model.build_issues);
+    assert_eq!(fx.model.console_section, ConsoleSection::Log);
+
+    fx.model.build_command_text = "exit 12".into();
+    fx.model.start_build(&fx.store, "en");
+    let (_, outcome, _) = fx.finish_next();
+    // A login profile may still print (no display on a headless host).
+    let log = &fx.model.build_log_text;
+    assert!(log.ends_with(&outcome.expect_err("the command exits 12")), "{log:?}");
+    assert!(!log.starts_with('\n') && !log.contains("BrokenFirst"), "{log:?}");
+}
+
+/// Closing a project after a failed build takes its issues and log with
+/// it: the next project in the window never built and shows neither, and
+/// its own failure still publishes.
+fn closing_the_project_drops_its_build_diagnostics() {
+    let failing = "echo 'main.tex:3: Undefined control sequence.'; exit 12";
+    let mut fx = Fixture::open("diagnostics-a", "main.tex", failing);
+    fx.model.start_build(&fx.store, "en");
+    let _ = fx.finish_next();
+    assert!(has_main_issue(&fx.model), "{:?}", fx.model.build_issues);
+    assert!(!fx.model.build_log_text.is_empty());
+
+    fx.model.close();
+    let other = TempDir::new("diagnostics-b");
+    write(&other.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nclean\n\\end{document}\n");
+    fx.model.open(other.path().to_path_buf(), fx.tx.clone());
+    let WorkspaceMessage::OpenFinished { result, .. } = pump(&mut fx.model, &fx.rx, |m| matches!(m, WorkspaceMessage::OpenFinished { .. })) else {
+        unreachable!()
+    };
+    fx.model.apply_open(&mut fx.store, result.unwrap_or_else(|_| panic!("open B")));
+    assert!(fx.model.build_issues.is_empty(), "{:?}", fx.model.build_issues);
+    assert!(fx.model.build_log_text.is_empty(), "{:?}", fx.model.build_log_text);
+    assert!(fx.model.step_issue((1, 0), true).is_none());
+
+    fx.model.build_command_text = failing.into();
+    fx.model.start_build(&fx.store, "en");
+    let _ = fx.finish_next();
+    assert!(has_main_issue(&fx.model), "{:?}", fx.model.build_issues);
+    assert!(fx.model.build_log_text.contains("Undefined control sequence."));
+}
+
+fn has_main_issue(model: &WorkspaceModel) -> bool {
+    model.build_issues.iter().any(|i| i.file.as_deref() == Some("main.tex") && i.line == Some(3))
 }
 
 /// Eight seconds of typing (an edit every 200 ms), each due build run at

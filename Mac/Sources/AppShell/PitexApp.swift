@@ -2363,6 +2363,12 @@ final class WorkspaceModel: ObservableObject {
         outlineItems = []
         labelItems = []
         languageIndex = nil
+        // A finished or still-buffered build's log and issues name this
+        // project's files; the next project in the window never built.
+        buildLogText = ""
+        pendingLogText = ""
+        buildIssues = []
+        pendingBuildIssues = []
         staticIssues = []
         lintIssues = []
         lintTask?.cancel()
@@ -3553,9 +3559,11 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Next/Previous Issue: the nearest clickable issue after (before) the
-    /// caret in the active document; past its last (first) one, the issue
-    /// that follows (precedes) the active document's issues in list order,
-    /// wrapping around.
+    /// caret in the active document; past its last (first) one, the first
+    /// (last) issue of the next (previous) file in list order, wrapping.
+    /// Files are taken in the order they first appear, so a file whose
+    /// issues are split by another file's (main, chapter, main) still hands
+    /// over to that file.
     func goToIssue(forward: Bool) async {
         // Only issues that can be opened: a file outside the project's file
         // list would never activate, and stepping would stall on it.
@@ -3576,17 +3584,36 @@ final class WorkspaceModel: ObservableObject {
             let line = text.substring(to: location).utf16.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
             caret = (line, location - lineStart)
         }
-        func place(_ index: Int) -> (Int, Int) { (issues[index].line ?? 0, issues[index].column ?? 0) }
-        let here = issues.indices.filter { issues[$0].file == active }
-        let target: Int
-        if forward {
-            target = here.filter { place($0) > caret }.min { place($0) < place($1) }
-                ?? ((here.last ?? -1) + 1) % issues.count
-        } else {
-            target = here.filter { place($0) < caret }.max { place($0) < place($1) }
-                ?? ((here.first ?? 0) - 1 + issues.count) % issues.count
+        if let target = Self.issueStep(issues, active: active, caret: caret, forward: forward) {
+            await open(target)
         }
-        await open(issues[target])
+    }
+
+    /// The issue Next/Previous Issue moves to from `caret` (1-based line,
+    /// UTF-16 column) in the file `active`; see `goToIssue`.
+    static func issueStep(_ issues: [BuildIssueRecord], active: String?, caret: (Int, Int), forward: Bool) -> BuildIssueRecord? {
+        var files: [String?] = []
+        for issue in issues where !files.contains(issue.file) { files.append(issue.file) }
+        func place(_ issue: BuildIssueRecord) -> (Int, Int) { (issue.line ?? 0, issue.column ?? 0) }
+        func before(_ a: BuildIssueRecord, _ b: BuildIssueRecord) -> Bool { place(a) < place(b) }
+        let current = files.firstIndex { $0 == active }
+        if let current {
+            let here = issues.filter { $0.file == files[current] }
+            let nearest = forward
+                ? here.filter { place($0) > caret }.min(by: before)
+                : here.filter { place($0) < caret }.max(by: before)
+            if let nearest { return nearest }
+        }
+        guard !files.isEmpty else { return nil }
+        let next: Int
+        switch (current, forward) {
+        case let (index?, true): next = (index + 1) % files.count
+        case let (index?, false): next = (index + files.count - 1) % files.count
+        case (nil, true): next = 0
+        case (nil, false): next = files.count - 1
+        }
+        let candidates = issues.filter { $0.file == files[next] }
+        return forward ? candidates.min(by: before) : candidates.max(by: before)
     }
 
     /// .bib items come from disk, not the editor buffer: re-parse only when
