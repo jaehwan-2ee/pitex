@@ -743,9 +743,10 @@ import SyncTeXCore
 
         // The selection chip reads lines from the live text with two line
         // lookups; the exclusive end after a newline reaches the next line.
-        // 20,000 lines (629k UTF-16 units): a scan from offset zero costs a
-        // few ms there, well above the 1 ms margin below.
-        let lineCount = 20_000
+        // 80,000 lines (2.5M UTF-16 units): a scan from offset zero there
+        // costs well over the margin below; about 5 ms per sample is the
+        // notification and task hop itself.
+        let lineCount = 80_000
         try await setEditorText((1...lineCount).map { "line \($0) 👩🏽‍💻 padding text" }.joined(separator: "\n") + "\n")
         let agent = workspace.agent!
         let total = (editor.string as NSString).length
