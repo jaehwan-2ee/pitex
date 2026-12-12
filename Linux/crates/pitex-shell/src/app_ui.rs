@@ -3908,19 +3908,22 @@ impl AppState {
 
     /// Explains a todo disk write that did not land.
     fn report_todo_outcome(&self, url: &Path, outcome: &TodoEditOutcome) {
+        let name = || {
+            let root = self.model.project_url.clone().unwrap_or_default();
+            WorkspaceModel::relative_path(url, &root)
+                .map_or_else(|_| url.display().to_string(), |rel| rel.raw_value().to_string())
+        };
         match outcome {
+            TodoEditOutcome::Stale => self.toast(&tr1(self.language, "todos.stale", &name())),
             TodoEditOutcome::Dirty => {
-                let root = self.model.project_url.clone().unwrap_or_default();
-                let name = WorkspaceModel::relative_path(url, &root)
-                    .map_or_else(|_| url.display().to_string(), |rel| rel.raw_value().to_string());
-                self.toast(&format!("{name}: {}", tr(self.language, "editor.unsaved")));
+                self.toast(&format!("{}: {}", name(), tr(self.language, "editor.unsaved")));
             }
             TodoEditOutcome::Failed => {
                 if let Some(note) = self.write_failed_note(&[url.to_path_buf()]) {
                     self.toast(&note);
                 }
             }
-            TodoEditOutcome::Buffer(..) | TodoEditOutcome::Saved | TodoEditOutcome::Stale => {}
+            TodoEditOutcome::Buffer(..) | TodoEditOutcome::Saved => {}
         }
     }
 
@@ -15094,6 +15097,10 @@ mod todo_action_tests {
         LAST_TOAST.with(|t| t.take())
     }
 
+    fn last_toast_peek() -> Option<String> {
+        LAST_TOAST.with(|t| Some(t.borrow().clone()).filter(|s| !s.is_empty()))
+    }
+
     /// GTK binds to the first thread that initialises it, so the cases run
     /// in one test.
     #[test]
@@ -15158,6 +15165,18 @@ mod todo_action_tests {
         drive_until("clean tick written", || std::fs::read_to_string(&chapter).unwrap() == "% DONE: chapter\n");
         assert!(checkbox(1).is_active());
         assert_eq!(last_toast(), "");
+
+        // The file changed under the row: nothing is written, the row shows
+        // the file again and the user is told.
+        std::fs::write(&chapter, "% TODO: other\n").unwrap();
+        checkbox(1).set_active(false);
+        drive_until("stale untick handled", || last_toast_peek().is_some());
+        let toast = last_toast();
+        assert!(toast.contains("ch.tex"), "{toast}");
+        assert_eq!(toast, tr1(state.borrow().language, "todos.stale", "ch.tex"));
+        assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "% TODO: other\n");
+        assert_eq!(state.borrow().model.todo_items[1].text, "other");
+        assert!(!checkbox(1).is_active());
 
         // The active document: Delete keeps the source before a trailing
         // comment, and Undo brings the line back.

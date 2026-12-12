@@ -247,6 +247,7 @@
 "todos.rename" = "Переименовать";
 "todos.delete" = "Удалить";
 "todos.toggle_help" = "Переключить выполнение";
+"todos.stale" = "Этот TODO в %@ изменился. Список обновлён по текущему файлу.";
 
 "console.terminal" = "Терминал";
 "issues.filter.all" = "Все";

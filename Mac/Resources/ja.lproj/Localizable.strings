@@ -228,6 +228,7 @@
 "todos.rename" = "名前を変更";
 "todos.delete" = "削除";
 "todos.toggle_help" = "完了を切り替え";
+"todos.stale" = "%@ のこの TODO は変更されています。一覧を現在のファイルの内容に更新しました。";
 
 "issues.filter.all" = "すべて";
 "issues.filter.errors" = "エラー";

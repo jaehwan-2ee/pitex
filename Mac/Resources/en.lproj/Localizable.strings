@@ -228,6 +228,7 @@
 "todos.rename" = "Rename";
 "todos.delete" = "Delete";
 "todos.toggle_help" = "Toggle done";
+"todos.stale" = "This TODO changed in %@. The list now shows the current file.";
 
 "console.terminal" = "Terminal";
 "issues.filter.all" = "All";
