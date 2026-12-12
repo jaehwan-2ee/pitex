@@ -173,6 +173,9 @@ jobs:
         run: swift Tools/check-editor-performance.swift
       - name: Fold layout checks
         run: swift Tools/check-fold-layout.swift
+      - name: Project indexing, TODO edit and Replace All checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 Tools/check-project-indexing.py build/Build/Products/Release
       # BasicTeX puts xelatex and lualatex at the harness's hardcoded
       # /Library/TeX/texbin path; texbin joins PATH because xelatex execs
       # xdvipdfmx through it.

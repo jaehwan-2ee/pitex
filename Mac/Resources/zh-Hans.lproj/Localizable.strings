@@ -242,6 +242,7 @@
 "search.project.skipped" = "已跳过 %ld 个文件(有未保存的更改)";
 "project.write_failed" = "无法读取或保存,未作更改:%@";
 "search.project.changed" = "预览后已更改,未作更改:%@";
+"project.read_only" = "此项目以只读方式打开，因此未修改任何文件。";
 "search.project.truncated" = "结果已截断(显示 %ld 处)";
 "search.project.unsaved" = "有未保存的更改,将跳过";
 "todos.add_help" = "在光标处添加 % TODO: 注释";
