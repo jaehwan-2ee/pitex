@@ -637,6 +637,9 @@ import SyncTeXCore
         print("PASS tabs: Cmd-W closes the tab not the project, reopen, cycle, unsaved dot, background disk change")
 
         // ── Multi-cursor carets, folds and the selection chip ────────
+        let editingStarted = ContinuousClock.now
+        // A killed checker loses unflushed output: flush each step's result.
+        func report(_ line: String) { print(line); fflush(nil) }
         // Carets come from the real Add Next / Select All commands and keys
         // go through the event queue, so the editor's own key monitor runs.
         await workspace.createDocument(.latex)
@@ -694,7 +697,7 @@ import SyncTeXCore
             let edited = prefix + String(repeating: "x ", count: hits)
             require(editor.string == edited, "\(hits) carets: typing must replace every foo, got \(editor.string.prefix(40).debugDescription)")
             require(ChangeRecorder.count == 1, "\(hits) carets: one key must be one text change, got \(ChangeRecorder.count)")
-            print("[timing] \(hits) carets, \(prefix.isEmpty ? "ASCII" : "Unicode"): key and settle \(ContinuousClock.now - started)")
+            report("[timing] \(hits) carets, \(prefix.isEmpty ? "ASCII" : "Unicode"): key and settle \(ContinuousClock.now - started)")
             await workspace.save()
             require((try? String(contentsOf: workspace.activeDocumentURL!, encoding: .utf8)) == edited,
                     "\(hits) carets: an immediate Save must write the edited text")
@@ -702,7 +705,7 @@ import SyncTeXCore
             try await settle()
             require(editor.string == original, "\(hits) carets: one Undo must restore every foo")
         }
-        print("PASS multi-cursor: outside selection moves end the carets; one change, exact Save and one Undo per key")
+        report("PASS multi-cursor: outside selection moves end the carets; one change, exact Save and one Undo per key")
 
         // New carets and the caret of a collapse never sit in folded text.
         let folds = editor.layoutManager!.delegate as! FoldEngine
@@ -736,11 +739,13 @@ import SyncTeXCore
             require(editor.string == "\\section{x}\nbody x here\n\\section{beta}\nend\n",
                     "\(command.rawValue): typing must edit both visible occurrences, got \(editor.string.debugDescription)")
         }
-        print("PASS folds: a collapse moves the caret out, new occurrences open their folds only")
+        report("PASS folds: a collapse moves the caret out, new occurrences open their folds only")
 
         // The selection chip reads lines from the live text with two line
         // lookups; the exclusive end after a newline reaches the next line.
-        let lineCount = 80_000
+        // 20,000 lines (629k UTF-16 units): a scan from offset zero costs a
+        // few ms there, well above the 1 ms margin below.
+        let lineCount = 20_000
         try await setEditorText((1...lineCount).map { "line \($0) 👩🏽‍💻 padding text" }.joined(separator: "\n") + "\n")
         let agent = workspace.agent!
         let total = (editor.string as NSString).length
@@ -780,9 +785,10 @@ import SyncTeXCore
             return samples.sorted()[samples.count / 2]
         }
         let top = await latency(2), bottom = await latency(total - 10)
-        print("[timing] selection chip on \(total) UTF-16 units: top \(String(format: "%.2f", top)) ms, end \(String(format: "%.2f", bottom)) ms")
-        require(bottom < top * 2 + 3, "A selection near the end must not rescan the text: \(bottom) ms vs \(top) ms")
-        print("PASS selection chip: live text, exclusive end, cost independent of offset")
+        report("[timing] selection chip on \(total) UTF-16 units: top \(String(format: "%.2f", top)) ms, end \(String(format: "%.2f", bottom)) ms")
+        require(bottom < top * 2 + 1, "A selection near the end must not rescan the text: \(bottom) ms vs \(top) ms")
+        report("PASS selection chip: live text, exclusive end, cost independent of offset")
+        report("[timing] multi-cursor, fold and selection chip section \(ContinuousClock.now - editingStarted)")
 
         // Closing the owning workspace closes and releases the window.
         workspace.detachPreview()
