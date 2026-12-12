@@ -429,6 +429,26 @@ func check(_ ok: Bool, _ message: String, line: Int = #line) {
         nestedEngine.setAllFolded(false)
         check(nestedEngine.regions.allSatisfy { !$0.folded }, "unfold all left a region folded")
         check(!(0...8).contains { nestedEngine.isLineHidden($0) }, "unfold all left a line hidden")
+        // Revealing a range inside nested folds opens every fold around it
+        // and keeps the others folded.
+        nestedEngine.setAllFolded(true)
+        nestedEngine.reveal([NSRange(location: nestedEngine.lineStart(for: 3), length: 1)])
+        check(nestedEngine.regions.map(\.folded) == [false, false, false, true], "reveal opened the wrong folds")
+        check(!nestedEngine.isLineHidden(3) && nestedEngine.isLineHidden(7), "reveal left the range hidden or opened section B")
+        nestedEngine.setAllFolded(false)
+        // A single collapse from the gutter or the keyboard moves a caret it
+        // hides to the visible header, as Fold All does.
+        let single = makeView("\\section{alpha}\nbody alpha here\n\\section{beta}\nend\n")
+        let singleEngine = FoldEngine()
+        singleEngine.attach(to: single)
+        for keyboard in [false, true] {
+            single.setSelectedRange(NSRange(location: singleEngine.lineStart(for: 1) + 5, length: 3))
+            if keyboard { singleEngine.toggleAtCaret() } else { singleEngine.toggle(atLine: 0) }
+            check(singleEngine.isLineHidden(1), "a single collapse left the body visible")
+            check(single.selectedRange() == NSRange(location: 0, length: 0), "a single collapse left the caret in hidden text")
+            singleEngine.toggle(atLine: 0)
+            check(single.selectedRange() == NSRange(location: 0, length: 0), "unfolding moved the caret")
+        }
         func median(_ action: () -> Void) -> Double {
             var times: [Double] = []
             for _ in 0..<5 {

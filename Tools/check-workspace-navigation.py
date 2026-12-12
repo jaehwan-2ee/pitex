@@ -37,6 +37,10 @@ import SyncTeXCore
     static var pages: [Int] = []
 }
 
+@MainActor private enum ChangeRecorder {
+    static var count = 0
+}
+
 @main struct Check {
     @MainActor static func main() {
         // A bundled launch through LaunchServices gives the checker a
@@ -631,6 +635,152 @@ import SyncTeXCore
                           "A background tab that took the disk version must drop its unsaved dot")
         workspace.settings.confirmOverwrite = confirmOverwrite
         print("PASS tabs: Cmd-W closes the tab not the project, reopen, cycle, unsaved dot, background disk change")
+
+        // ── Multi-cursor carets, folds and the selection chip ────────
+        // Carets come from the real Add Next / Select All commands and keys
+        // go through the event queue, so the editor's own key monitor runs.
+        await workspace.createDocument(.latex)
+        try await settle()
+        let editor = workspace.environment!.editor.textView
+        window.makeFirstResponder(editor)
+        try await waitFor(editorFocused(), "The new tab must take keyboard focus")
+        func setEditorText(_ text: String) async throws {
+            editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+            editor.breakUndoCoalescing()
+            try await settle()
+        }
+        func press(_ chars: String, keyCode: UInt16) async throws {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: keyCode)!
+            NSApp.postEvent(event, atStart: false)
+            try await settle()
+        }
+        func occurrenceCommand(_ name: Notification.Name) async throws {
+            NotificationCenter.default.post(name: name, object: nil)
+            try await settle()
+        }
+        // Stored carets end when the selection is moved from outside.
+        try await setEditorText("alpha alpha\nbody")
+        editor.setSelectedRange(NSRange(location: 0, length: 5))
+        try await occurrenceCommand(.pitexAddNextOccurrence)
+        require(editor.selectedRange() == NSRange(location: 6, length: 5), "Add Next Occurrence must select the second alpha")
+        workspace.jumpTo(line: 2)
+        try await settle()
+        try await press("x", keyCode: 7)
+        require(editor.string == "alpha alpha\nxbody",
+                "Typing after a jump must edit only the new caret, got \(editor.string.debugDescription)")
+        try await setEditorText("alpha alpha\nbody")
+        editor.setSelectedRange(NSRange(location: 0, length: 5))
+        try await occurrenceCommand(.pitexAddNextOccurrence)
+        editor.selectAll(nil)
+        try await press("x", keyCode: 7)
+        require(editor.string == "x", "Typing after Select All must replace the whole text, got \(editor.string.debugDescription)")
+        // A multi-edit is one change, saves exactly and undoes in one step,
+        // also when UTF-8 and UTF-16 lengths differ.
+        let changeObserver = NotificationCenter.default.addObserver(
+            forName: NSText.didChangeNotification, object: editor, queue: nil
+        ) { _ in MainActor.assumeIsolated { ChangeRecorder.count += 1 } }
+        defer { NotificationCenter.default.removeObserver(changeObserver) }
+        for (prefix, hits) in [("", 100), ("é\n", 100), ("é\n", 500), ("é\n", 1000)] {
+            let original = prefix + String(repeating: "foo ", count: hits)
+            try await setEditorText(original)
+            editor.setSelectedRange(NSRange(location: (prefix as NSString).length, length: 3))
+            try await occurrenceCommand(.pitexSelectAllOccurrences)
+            ChangeRecorder.count = 0
+            let started = ContinuousClock.now
+            try await press("x", keyCode: 7)
+            let edited = prefix + String(repeating: "x ", count: hits)
+            require(editor.string == edited, "\(hits) carets: typing must replace every foo")
+            require(ChangeRecorder.count == 1, "\(hits) carets: one key must be one text change, got \(ChangeRecorder.count)")
+            print("[timing] \(hits) carets, \(prefix.isEmpty ? "ASCII" : "Unicode"): key and settle \(ContinuousClock.now - started)")
+            await workspace.save()
+            require((try? String(contentsOf: workspace.activeDocumentURL!, encoding: .utf8)) == edited,
+                    "\(hits) carets: an immediate Save must write the edited text")
+            editor.undoManager?.undo()
+            try await settle()
+            require(editor.string == original, "\(hits) carets: one Undo must restore every foo")
+        }
+        print("PASS multi-cursor: outside selection moves end the carets; one change, exact Save and one Undo per key")
+
+        // New carets and the caret of a collapse never sit in folded text.
+        let folds = editor.layoutManager!.delegate as! FoldEngine
+        let sections = "\\section{alpha}\nbody alpha here\n\\section{beta}\nend\n"
+        try await setEditorText(sections)
+        folds.recompute()
+        editor.setSelectedRange(NSRange(location: 21, length: 0))
+        folds.toggle(atLine: 0)
+        require(folds.isLineHidden(1) && !folds.hidesRange(editor.selectedRange()),
+                "A gutter collapse must move the caret out of the folded body")
+        try await press("x", keyCode: 7)
+        folds.setAllFolded(false)
+        require(editor.string == "x" + sections, "Typing after a collapse must land on the visible header, got \(editor.string.debugDescription)")
+        try await setEditorText(sections)
+        folds.recompute()
+        editor.setSelectedRange(NSRange(location: 21, length: 0))
+        workspace.toggleFoldAtCaret()
+        require(folds.isLineHidden(1) && !folds.hidesRange(editor.selectedRange()),
+                "Toggle Fold must move the caret out of the folded body")
+        folds.setAllFolded(false)
+        for command in [Notification.Name.pitexAddNextOccurrence, .pitexSelectAllOccurrences] {
+            try await setEditorText(sections)
+            folds.recompute()
+            folds.setAllFolded(true)
+            editor.setSelectedRange(NSRange(location: 9, length: 5))
+            try await occurrenceCommand(command)
+            require(!folds.isLineHidden(1), "\(command.rawValue) must open the fold around a new caret")
+            require(folds.isLineHidden(3), "\(command.rawValue) must keep unrelated folds closed")
+            try await press("x", keyCode: 7)
+            folds.setAllFolded(false)
+            require(editor.string == "\\section{x}\nbody x here\n\\section{beta}\nend\n",
+                    "\(command.rawValue): typing must edit both visible occurrences, got \(editor.string.debugDescription)")
+        }
+        print("PASS folds: a collapse moves the caret out, new occurrences open their folds only")
+
+        // The selection chip reads lines from the live text with two line
+        // lookups; the exclusive end after a newline reaches the next line.
+        let lineCount = 80_000
+        try await setEditorText((1...lineCount).map { "line \($0) 👩🏽‍💻 padding text" }.joined(separator: "\n") + "\n")
+        let agent = workspace.agent!
+        let total = (editor.string as NSString).length
+        func attachment(_ range: NSRange) async throws -> AgentSelectionAttachment? {
+            editor.setSelectedRange(range)
+            try await settle()
+            return agent.selectionAttachment
+        }
+        let lineTwo = (editor.string as NSString).range(of: "line 2 ").location
+        for (range, start, end) in [(NSRange(location: 0, length: 4), 1, 1),
+                                    (NSRange(location: total - 10, length: 2), lineCount, lineCount),
+                                    (NSRange(location: total - 1, length: 1), lineCount, lineCount + 1),
+                                    (NSRange(location: lineTwo, length: 40), 2, 3)] {
+            let chip = try await attachment(range)
+            require(chip?.startLine == start && chip?.endLine == end
+                    && chip?.text == (editor.string as NSString).substring(with: range),
+                    "Selection \(range) must attach lines \(start)-\(end), got \(String(describing: chip))")
+        }
+        func latency(_ base: Int) async -> Double {
+            var samples: [Double] = []
+            for step in 0..<9 {
+                let range = NSRange(location: base + step % 2, length: 1)
+                let expected = (editor.string as NSString).substring(with: range)
+                let started = ContinuousClock.now
+                editor.setSelectedRange(range)
+                let line = EditorContainerView.Coordinator.lineAndColumn(for: range.location, in: editor).0
+                var spins = 0
+                while spins < 10_000, agent.selectionAttachment?.text != expected || agent.selectionAttachment?.startLine != line {
+                    spins += 1
+                    await Task.yield()
+                }
+                let elapsed = ContinuousClock.now - started
+                samples.append(Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1000)
+            }
+            return samples.sorted()[samples.count / 2]
+        }
+        let top = await latency(2), bottom = await latency(total - 10)
+        print("[timing] selection chip on \(total) UTF-16 units: top \(String(format: "%.2f", top)) ms, end \(String(format: "%.2f", bottom)) ms")
+        require(bottom < top * 2 + 3, "A selection near the end must not rescan the text: \(bottom) ms vs \(top) ms")
+        print("PASS selection chip: live text, exclusive end, cost independent of offset")
 
         // Closing the owning workspace closes and releases the window.
         workspace.detachPreview()
