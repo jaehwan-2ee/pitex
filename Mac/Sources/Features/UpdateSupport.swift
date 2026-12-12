@@ -319,7 +319,7 @@ final class UpdateChecker: ObservableObject {
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
         helper.arguments = ["-c", script]
         try helper.run()
-        NSApp.terminate(nil)
+        NSApp.quitFromRunLoop()
     }
 
     // MARK: - process helpers
@@ -352,5 +352,13 @@ final class UpdateChecker: ObservableObject {
         try process.run()
         process.waitUntilExit()
         return process.terminationStatus
+    }
+}
+
+extension NSApplication {
+    /// Quit from code. The run loop does not drain the main queue inside a main-queue job, so
+    /// terminate called from a Task would wait forever for applicationShouldTerminate's reply.
+    func quitFromRunLoop() {
+        RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
     }
 }
