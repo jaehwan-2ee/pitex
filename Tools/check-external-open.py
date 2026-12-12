@@ -90,7 +90,7 @@ enum LaunchFlag {
             print("PASS \(mode): saved restore preferences preserve the Open startup screen")
             print("CHECK_COMPLETE")
             fflush(nil)
-            PitexAppDelegate.quit()
+            NSApp.quitFromRunLoop()
             return
         }
 
@@ -110,7 +110,7 @@ enum LaunchFlag {
             print("PASS relaunch-seed: two project windows opened before a native quit")
             print("CHECK_COMPLETE")
             fflush(nil)
-            PitexAppDelegate.quit()
+            NSApp.quitFromRunLoop()
             return
         }
 
