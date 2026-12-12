@@ -33,16 +33,7 @@ fn document(bytes: usize) -> String {
 /// Median cost of one typed character and one backspace at mid-document,
 /// change hook plus the idles it queues.
 fn keystroke_ms(state: &Rc<RefCell<AppState>>, text: &str) -> (f64, f64) {
-    let file = project_core::ProjectFile {
-        document_id: tex_domain::StableDocumentID::new("main").unwrap(),
-        path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
-    };
-    let session = DocumentSession::new(&file, text.to_string(), None);
-    state.borrow_mut().model.document_snapshot = Some(session.snapshot());
-    state.borrow_mut().attach_session(session.clone());
-    drain();
-    let editor = state.borrow().editor.as_ref().unwrap().clone();
-    let buffer = editor.buffer().clone();
+    let (session, buffer) = attach(state, text);
     buffer.place_cursor(&buffer.iter_at_offset(buffer.char_count() / 2));
     drain();
     let (mut typed, mut erased) = (Vec::new(), Vec::new());
@@ -97,6 +88,111 @@ fn save_right_after_typing(state: &Rc<RefCell<AppState>>) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn attach(state: &Rc<RefCell<AppState>>, text: &str) -> (DocumentSession, sourceview5::Buffer) {
+    let file = project_core::ProjectFile {
+        document_id: tex_domain::StableDocumentID::new("main").unwrap(),
+        path: tex_domain::NormalizedRelativePath::new("main.tex").unwrap(),
+    };
+    let session = DocumentSession::new(&file, text.to_string(), None);
+    state.borrow_mut().model.document_snapshot = Some(session.snapshot());
+    state.borrow_mut().attach_session(session.clone());
+    drain();
+    let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+    (session, buffer)
+}
+
+/// UI publications (each refreshes the selection attachment) after one
+/// key typed into `occurrences` multi-cursor selections: the burst of
+/// session commits publishes the newest snapshot once.
+fn publications_after_multi_cursor_key(state: &Rc<RefCell<AppState>>, occurrences: usize) -> usize {
+    let line = "\\cite{foo} and text.\n";
+    let text = line.repeat(occurrences);
+    let (session, buffer) = attach(state, &text);
+    buffer.select_range(&buffer.iter_at_offset(6), &buffer.iter_at_offset(9));
+    let mc = state.borrow().multi_cursor.clone().unwrap();
+    mc.select_all_occurrences();
+    drain();
+    let published = Rc::new(Cell::new(0));
+    let count = published.clone();
+    state.borrow_mut().model.on_selection_attachment = Some(Box::new(move |_| count.set(count.get() + 1)));
+
+    assert!(mc.handle_key(gdk::Key::x, gdk::ModifierType::empty()));
+    drain();
+    let published = published.get();
+    let expected = text.replace("{foo}", "{x}");
+    assert_eq!(session.snapshot().text.to_string(), expected);
+    let st = state.borrow();
+    let snapshot = st.model.document_snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.revision, session.snapshot().revision, "the newest revision is published");
+    assert_eq!(snapshot.text.to_string(), expected);
+    drop(st);
+    buffer.undo();
+    drain();
+    assert_eq!(session.snapshot().text.to_string(), text, "one Undo restores every occurrence");
+    state.borrow_mut().model.on_selection_attachment = None;
+    published
+}
+
+/// Median cost of the selection update (the idle after the marks move) for
+/// a one-character selection at the start and at the end of `text`.
+fn selection_ms(state: &Rc<RefCell<AppState>>, text: &str) -> (f64, f64) {
+    let (_session, buffer) = attach(state, text);
+    let end = buffer.char_count() - 40;
+    let mut medians = [0.0; 2];
+    for (median_ms, base) in medians.iter_mut().zip([0, end]) {
+        let mut times = Vec::new();
+        for i in 0..31 {
+            buffer.select_range(&buffer.iter_at_offset(base + i), &buffer.iter_at_offset(base + i + 1));
+            let t = Instant::now();
+            drain();
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        *median_ms = median(times);
+    }
+    (medians[0], medians[1])
+}
+
+/// Toggle Comment on `B` of `😀B text`: the `%` shifts the selection by one
+/// UTF-16 unit, so the selection taken before the edit would start inside
+/// the emoji of the new text.
+fn comment_after_an_emoji_selection(state: &Rc<RefCell<AppState>>) {
+    let (session, buffer) = attach(state, "😀B text\n");
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    state.borrow_mut().model.on_selection_attachment = Some(Box::new(move |a| sink.borrow_mut().push(a)));
+    buffer.select_range(&buffer.iter_at_offset(1), &buffer.iter_at_offset(2));
+    drain();
+    seen.borrow_mut().clear();
+
+    state.borrow_mut().toggle_comment_action();
+    drain();
+    assert_eq!(session.snapshot().text.to_string(), "%😀B text\n");
+    // Replacing the line may collapse the selection: no chip, or `B`.
+    let last = seen.borrow().last().cloned().expect("the edit refreshed the selection chip");
+    let last = last.map(|(_, start, end, selected)| (start, end, selected));
+    assert!(matches!(&last, None | Some((1, 1, _))) && last.as_ref().map_or(true, |a| a.2 == "B"), "{last:?}");
+    buffer.undo();
+    drain();
+    assert_eq!(session.snapshot().text.to_string(), "😀B text\n");
+    state.borrow_mut().model.on_selection_attachment = None;
+}
+
+/// Toggle Comment right after a keystroke, before the idle that publishes
+/// the snapshot: the comment applies to the text the keystroke made.
+fn comment_right_after_typing(state: &Rc<RefCell<AppState>>) {
+    let (session, buffer) = attach(state, "body alpha here\n");
+    buffer.place_cursor(&buffer.iter_at_offset(6));
+    drain();
+
+    buffer.insert_interactive_at_cursor("z", true);
+    state.borrow_mut().toggle_comment_action();
+    drain();
+    assert_eq!(session.snapshot().text.to_string(), "%body azlpha here\n");
+    buffer.undo();
+    drain();
+    assert_eq!(session.snapshot().text.to_string(), "body azlpha here\n");
+}
+
 #[test]
 #[ignore = "requires a GTK display"]
 fn keystroke_cost_does_not_grow_with_the_document() {
@@ -126,5 +222,27 @@ fn keystroke_cost_does_not_grow_with_the_document() {
         assert!(large < small * 2.0 + 0.5, "8 MB {large:.3} ms vs 256 KB {small:.3} ms");
     }
     save_right_after_typing(&state);
+
+    for occurrences in [100, 500, 1500] {
+        let published = publications_after_multi_cursor_key(&state, occurrences);
+        println!("{occurrences} replacements: {published} UI publications");
+        // The burst's snapshot, plus the selection update after the carets move.
+        assert!(published <= 2, "{occurrences} replacements published the UI {published} times");
+    }
+
+    let (small_start, small_end) = selection_ms(&state, &document(256 << 10));
+    let (large_start, large_end) = selection_ms(&state, &document(8 << 20));
+    let (huge_start, huge_end) = selection_ms(&state, &document(24 << 20));
+    println!(
+        "selection ms: 256 KB start {small_start:.3} end {small_end:.3}; \
+         8 MB start {large_start:.3} end {large_end:.3}; 24 MB start {huge_start:.3} end {huge_end:.3}"
+    );
+    // The selection's cost tracks its length, not where it sits.
+    for large in [small_end, large_start, large_end, huge_start, huge_end] {
+        assert!(large < small_start * 2.0 + 0.5, "{large:.3} ms vs 256 KB start {small_start:.3} ms");
+    }
+
+    comment_after_an_emoji_selection(&state);
+    comment_right_after_typing(&state);
     STATE.with(|s| s.borrow_mut().take());
 }

@@ -18,15 +18,16 @@ pub struct MultiCursorController {
     buffer: sourceview5::Buffer,
     overlay: gtk4::DrawingArea,
     carets: RefCell<Option<CaretSet>>,
-    applying_edit: Cell<bool>,
+    /// The controller is editing the buffer or moving its selection.
+    applying: Cell<bool>,
     sel_rgba: RefCell<gdk::RGBA>,
     caret_rgba: RefCell<gdk::RGBA>,
-    changed_handler: RefCell<Option<gtk4::glib::SignalHandlerId>>,
+    buffer_handlers: RefCell<Vec<gtk4::glib::SignalHandlerId>>,
 }
 
 impl Drop for MultiCursorController {
     fn drop(&mut self) {
-        if let Some(id) = self.changed_handler.borrow_mut().take() {
+        for id in self.buffer_handlers.borrow_mut().drain(..) {
             self.buffer.disconnect(id);
         }
     }
@@ -47,10 +48,10 @@ impl MultiCursorController {
             buffer: buffer.clone(),
             overlay: overlay.clone(),
             carets: RefCell::new(None),
-            applying_edit: Cell::new(false),
+            applying: Cell::new(false),
             sel_rgba: RefCell::new(gdk::RGBA::new(0.24, 0.52, 0.96, 0.28)),
             caret_rgba: RefCell::new(gdk::RGBA::new(0.15, 0.15, 0.15, 0.9)),
-            changed_handler: RefCell::new(None),
+            buffer_handlers: RefCell::new(Vec::new()),
         });
 
         let weak = Rc::downgrade(&controller);
@@ -64,11 +65,24 @@ impl MultiCursorController {
         let weak_changed = Rc::downgrade(&controller);
         let changed_id = buffer.connect_changed(move |_| {
             let Some(ctrl) = weak_changed.upgrade() else { return };
-            if !ctrl.applying_edit.get() {
+            if !ctrl.applying.get() {
                 ctrl.clear();
             }
         });
-        *controller.changed_handler.borrow_mut() = Some(changed_id);
+        // A caret move we did not make (Ctrl+Right, Go to Line) leaves the
+        // recorded selections behind: keys must then go to the new caret.
+        let weak_moved = Rc::downgrade(&controller);
+        let moved_id = buffer.connect_mark_set(move |buffer, _, mark| {
+            let Some(ctrl) = weak_moved.upgrade() else { return };
+            if ctrl.applying.get() || (mark != &buffer.get_insert() && mark != &buffer.selection_bound()) {
+                return;
+            }
+            let primary = ctrl.carets.borrow().as_ref().map(CaretSet::primary);
+            if primary.is_some_and(|primary| primary != ctrl.buffer_selection()) {
+                ctrl.clear();
+            }
+        });
+        controller.buffer_handlers.borrow_mut().extend([changed_id, moved_id]);
 
         controller
     }
@@ -88,6 +102,11 @@ impl MultiCursorController {
 
     pub fn is_multi(&self) -> bool {
         self.carets.borrow().as_ref().is_some_and(CaretSet::is_multi)
+    }
+
+    /// The recorded selections, in char offsets; empty for a single caret.
+    pub fn ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.carets.borrow().as_ref().map_or_else(Vec::new, |set| set.ranges().to_vec())
     }
 
     pub fn clear(&self) {
@@ -225,20 +244,24 @@ impl MultiCursorController {
         if let Some(existing) = self.carets.borrow().clone() {
             return existing;
         }
+        CaretSet::single(self.buffer_selection())
+    }
+
+    fn buffer_selection(&self) -> std::ops::Range<usize> {
         let (start, end) = self.buffer.selection_bounds().unwrap_or_else(|| {
             let it = self.buffer.iter_at_mark(&self.buffer.get_insert());
             (it, it)
         });
         let a = start.offset().max(0) as usize;
         let b = end.offset().max(0) as usize;
-        CaretSet::single(a.min(b)..a.max(b))
+        a.min(b)..a.max(b)
     }
 
     fn apply_edits(&self, edits: &[(std::ops::Range<usize>, String)], next: CaretSet) {
         if !self.view.is_editable() {
             return;
         }
-        self.applying_edit.set(true);
+        self.applying.set(true);
         self.buffer.begin_user_action();
         for (range, replacement) in edits {
             let mut s = self.buffer.iter_at_offset(range.start as i32);
@@ -251,7 +274,7 @@ impl MultiCursorController {
             }
         }
         self.buffer.end_user_action();
-        self.applying_edit.set(false);
+        self.applying.set(false);
         self.apply_carets(next);
     }
 
@@ -259,7 +282,9 @@ impl MultiCursorController {
         let primary = carets.primary();
         let s = self.buffer.iter_at_offset(primary.start as i32);
         let e = self.buffer.iter_at_offset(primary.end as i32);
+        self.applying.set(true);
         self.buffer.select_range(&e, &s);
+        self.applying.set(false);
         self.view.scroll_mark_onscreen(&self.buffer.get_insert());
 
         self.clear_tags();
@@ -331,10 +356,17 @@ impl MultiCursorController {
 mod tests {
     use super::*;
 
+    /// One test: GTK allows only the thread that initialized it, and CI runs
+    /// this module in one process.
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
-    fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
+    fn multi_cursor_edits_follow_the_recorded_carets() {
         gtk4::init().unwrap();
+        add_next_occurrence_and_edit_updates_all_carets_in_one_undo();
+        a_caret_moved_elsewhere_drops_the_recorded_selections();
+    }
+
+    fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_text("foo + foo + foo");
         let view = sourceview5::View::with_buffer(&buffer);
@@ -358,5 +390,30 @@ mod tests {
         let after_undo = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
         assert_eq!(after_undo.as_str(), "ba + ba + ba");
         assert!(!mc.is_multi());
+    }
+
+    /// A caret move the controller did not make (Ctrl+Right, Go to Line)
+    /// leaves the recorded selections behind: typing goes to the new caret.
+    fn a_caret_moved_elsewhere_drops_the_recorded_selections() {
+        let source = "alpha alpha\nnext line";
+        let moves: [(&str, fn(&sourceview5::View, &sourceview5::Buffer)); 2] = [
+            ("Ctrl+Right", |view, _| view.emit_move_cursor(gtk4::MovementStep::Words, 1, false)),
+            ("Go to Line", |_, buffer| buffer.place_cursor(&buffer.iter_at_line(1).unwrap())),
+        ];
+        for (name, move_caret) in moves {
+            let buffer = sourceview5::Buffer::new(None);
+            buffer.set_text(source);
+            let view = sourceview5::View::with_buffer(&buffer);
+            let mc = MultiCursorController::new(view.clone(), buffer.clone());
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+            mc.add_next_occurrence();
+            assert!(mc.is_multi(), "{name}");
+
+            move_caret(&view, &buffer);
+            assert!(!mc.is_multi(), "{name}: the recorded selections survived the move");
+            assert!(!mc.handle_key(gdk::Key::x, gdk::ModifierType::empty()), "{name}");
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            assert_eq!(text.as_str(), source, "{name}");
+        }
     }
 }

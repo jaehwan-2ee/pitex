@@ -27,7 +27,7 @@ use build_feature::live::{
 use document_session_core::{
     utf16_to_byte, AtomicDocumentStore, DiskContentHash, DocumentConflict, DocumentMutation, DocumentSaveOutcome,
     DocumentSaveState, DocumentSession, DocumentSessionRegistry,
-    DocumentSnapshot,
+    DocumentSnapshot, DocumentText,
 };
 use git_core::{GitCommit, GitStatus};
 use language_core::{
@@ -7317,13 +7317,7 @@ impl WorkspaceModel {
             .as_ref()
             .map(|s| s.path.raw_value().to_string());
         context.active_text = self.document_snapshot.as_ref().map(|s| s.text.to_string());
-        if let Some(text) = self.document_snapshot.as_ref().map(|s| &s.text) {
-            let (loc, len) = self.editor_selection;
-            if len > 0 && loc + len <= utf16_len(&text) {
-                let (b0, b1) = utf16_range_to_bytes(&text, loc, len);
-                context.selection_text = Some(text[b0..b1].to_string());
-            }
-        }
+        context.selection_text = self.selection_bytes().map(|(text, range)| text.byte_slice(range));
         if let Some(root) = &self.project_url {
             context.project_files = self
                 .project_files
@@ -7346,17 +7340,12 @@ impl WorkspaceModel {
     /// attachment chip.
     pub fn sync_selection_attachment(&mut self) {
         let attachment = (|| {
-            // Borrow the text — cloning the whole document per selection
-            // change was an O(doc) alloc on every caret move.
-            let text = &self.document_snapshot.as_ref()?.text;
-            let (loc, len) = self.editor_selection;
-            if len == 0 || loc + len > utf16_len(text) {
-                return None;
-            }
-            let (b0, b1) = utf16_range_to_bytes(text, loc, len);
-            let selected = text[b0..b1].to_string();
-            let start_line = text[..b0].bytes().filter(|b| *b == b'\n').count() + 1;
-            let end_line = text[..b1].bytes().filter(|b| *b == b'\n').count() + 1;
+            // The rope reads the selection and its lines without a pass
+            // over the whole document per caret move.
+            let (text, range) = self.selection_bytes()?;
+            let start_line = text.byte_to_line(range.start) + 1;
+            let end_line = text.byte_to_line(range.end) + 1;
+            let selected = text.byte_slice(range);
             let path = self
                 .document_snapshot
                 .as_ref()
@@ -7376,13 +7365,20 @@ impl WorkspaceModel {
 
     /// `sendSelectionToAssistant` payload — fenced selection block or None.
     pub fn selection_for_assistant(&self) -> Option<String> {
-        let text = self.document_snapshot.as_ref()?.text.clone();
+        let (text, range) = self.selection_bytes()?;
+        Some(format!("```\n{}\n```\n", text.byte_slice(range)))
+    }
+
+    /// The non-empty editor selection as a byte range of the published
+    /// text. The selection may predate that text, so a range that splits a
+    /// surrogate pair or runs past the end is no selection.
+    fn selection_bytes(&self) -> Option<(&DocumentText, std::ops::Range<usize>)> {
+        let text = &self.document_snapshot.as_ref()?.text;
         let (loc, len) = self.editor_selection;
-        if len == 0 || loc + len > utf16_len(&text) {
+        if len == 0 {
             return None;
         }
-        let (b0, b1) = utf16_range_to_bytes(&text, loc, len);
-        Some(format!("```\n{}\n```\n", &text[b0..b1]))
+        Some((text, text.utf16_to_byte_range(loc, len)?))
     }
 
     // ── Word count / footer ──
@@ -8346,6 +8342,51 @@ mod line_comment {
         // One that ends at the start of the next line leaves that line alone.
         assert_eq!(toggled("éa\nbeta", (0, 3)), (0..3, "%éa\n".into()));
         assert_eq!(toggled("%alpha\n%beta", (0, 8)), (0..12, "alpha\nbeta".into()));
+    }
+}
+
+#[cfg(test)]
+mod selection_consumers {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Attachment = Option<(String, usize, usize, String)>;
+
+    fn model(text: &str, selection: (usize, usize)) -> (WorkspaceModel, Arc<Mutex<Vec<Attachment>>>) {
+        let file = project_core::ProjectFile {
+            document_id: StableDocumentID::new("main").unwrap(),
+            path: NormalizedRelativePath::new("main.tex").unwrap(),
+        };
+        let mut model = WorkspaceModel::new();
+        model.document_snapshot = Some(DocumentSession::new(&file, text.into(), None).snapshot());
+        model.editor_selection = selection;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        model.on_selection_attachment = Some(Box::new(move |a| sink.lock().unwrap().push(a)));
+        (model, seen)
+    }
+
+    #[test]
+    fn a_selection_reads_its_text_and_lines_across_emoji_and_newlines() {
+        // UTF-16: a=0 \n=1 😀=2..4 b=4 \n=5 c=6
+        let (mut model, seen) = model("a\n😀b\nc", (2, 5));
+        model.sync_selection_attachment();
+        assert_eq!(seen.lock().unwrap().pop(), Some(Some(("main.tex".into(), 2, 3, "😀b\nc".into()))));
+        assert_eq!(model.agent_context().selection_text.as_deref(), Some("😀b\nc"));
+        assert_eq!(model.selection_for_assistant().as_deref(), Some("```\n😀b\nc\n```\n"));
+    }
+
+    /// A selection taken before an edit can split a surrogate pair of the
+    /// new text: its start maps nowhere while its end is still valid.
+    #[test]
+    fn a_selection_that_splits_a_surrogate_pair_is_no_selection() {
+        for selection in [(2, 1), (1, 1), (3, 9)] {
+            let (mut model, seen) = model("%😀B text", selection);
+            model.sync_selection_attachment();
+            assert_eq!(seen.lock().unwrap().pop(), Some(None), "{selection:?}");
+            assert_eq!(model.agent_context().selection_text, None, "{selection:?}");
+            assert_eq!(model.selection_for_assistant(), None, "{selection:?}");
+        }
     }
 }
 
