@@ -460,6 +460,83 @@ fn export_rebuilds_a_stale_bbl_with_the_program_that_wrote_it() {
     }
 }
 
+/// The text and log of two pdfLaTeX runs on an unpacked archive, so its
+/// citations resolve — `None` when the TeX tools are not installed.
+fn compiled_twice(archive: &BTreeMap<String, Vec<u8>>) -> Option<(String, String)> {
+    let dir = TempDir::new("compile-twice");
+    for (path, bytes) in archive {
+        let path = dir.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    for _ in 0..2 {
+        run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "-halt-on-error", "main.tex"])?;
+    }
+    let text = Command::new("pdftotext").args(["main.pdf", "-"]).current_dir(&dir.0).output().ok()?;
+    let log = std::fs::read_to_string(dir.0.join("main.log")).unwrap();
+    Some((String::from_utf8_lossy(&text.stdout).into_owned(), log))
+}
+
+#[test]
+fn export_takes_the_citation_set_of_the_current_sources() {
+    let (dir, main) = project(
+        "citation-set",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\n\\input{sections/ch}\n\\bibliographystyle{plain}\n\\bibliography{refs}\n\\end{document}\n",
+            ),
+            ("sections/ch.tex", "See \\cite{old}.\n"),
+            (
+                "refs.bib",
+                "@misc{old, author={Ann Author}, title={Supersededtitle}, year={2020}}\n@misc{new, author={Ben Author}, title={Currenttitle}, year={2021}}\n",
+            ),
+            ("out.zip", "previous archive"),
+        ],
+    );
+    let live = dir.0.join(".pitex-live/main");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::copy(dir.0.join("refs.bib"), live.join("refs.bib")).unwrap();
+    let pdflatex = |outdir: &str| run(&dir.0, "pdflatex", &["-interaction=nonstopmode", outdir, "main.tex"]);
+    // An earlier build beside the source, then a live build, both citing `old`.
+    let Some(()) = pdflatex("-output-directory=.") else { return };
+    let Some(()) = run(&dir.0, "bibtex", &["main"]) else { return };
+    pdflatex("-output-directory=.pitex-live/main").unwrap();
+    run(&live, "bibtex", &["main"]).unwrap();
+    let (beside, live_bbl) = (dir.0.join("main.bbl"), live.join("main.bbl"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Only the citation changes; `new` is already in the unchanged .bib.
+    std::fs::write(dir.0.join("sections/ch.tex"), "See \\cite{new}.\n").unwrap();
+    let zip = dir.0.join("out.zip");
+    let exported = || {
+        let Some((text, log)) = read_zip(&zip).as_ref().and_then(compiled_twice) else { return };
+        assert!(text.contains("Currenttitle") && !text.contains("Supersededtitle"), "{text}");
+        assert!(text.contains("[1]") && !text.contains("[?]"), "{text}");
+        assert!(!log.contains("undefined"), "{log}");
+    };
+
+    // The control files predate the edit, so they cannot certify a rebuild.
+    let stale = std::fs::read(&live_bbl).unwrap();
+    assert_eq!(export(&dir.0, &main, &zip).unwrap_err(), ExportError::StaleBibliography("main.bbl".into()));
+    assert_eq!(std::fs::read(&zip).unwrap(), b"previous archive");
+    assert_eq!(std::fs::read(&live_bbl).unwrap(), stale);
+
+    // A live LaTeX run wrote current control files: they rebuild its .bbl.
+    pdflatex("-output-directory=.pitex-live/main").unwrap();
+    export(&dir.0, &main, &zip).unwrap();
+    assert!(String::from_utf8(std::fs::read(&live_bbl).unwrap()).unwrap().contains("Currenttitle"));
+    exported();
+
+    // Two outputs newer than every source: the newest wins.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    run(&live, "bibtex", &["main"]).unwrap();
+    let edited = std::fs::metadata(dir.0.join("sections/ch.tex")).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&beside).unwrap().set_modified(edited).unwrap();
+    std::fs::write(&zip, "previous archive").unwrap();
+    export(&dir.0, &main, &zip).unwrap();
+    exported();
+}
+
 #[test]
 fn export_resolves_the_import_package_by_its_path_rules() {
     let (dir, main) = project(
