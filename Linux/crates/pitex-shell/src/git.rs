@@ -416,6 +416,13 @@ fn collect_commit_diff(
 /// Pull after a remote git op so device-side file rewrites (checkout,
 /// switch, pull) land in the mirror — `RemotePullFinished` drives the
 /// existing post-pull adoption for open documents. A no-op for `Local`.
+/// Runs on the Git worker before a row action's first mutation, through
+/// the same runner as the action.
+fn guard_refusal(runner: &GitRunner, root: &str, guard: Option<&git_core::PathGuard>) -> Option<String> {
+    let guard = guard?;
+    runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
+}
+
 fn report_pull(tx: &Sender<WorkspaceMessage>, runner: &GitRunner) {
     let GitRunner::Remote(sync) = runner else { return };
     let _ = tx.send(WorkspaceMessage::RemotePullFinished {
@@ -585,13 +592,14 @@ impl WorkspaceModel {
     /// wins. Remote ops pull afterward, so device-side writes
     /// (checkout, switch, pull) reach the mirror and open editors.
     fn git_operation(&mut self, steps: Vec<Vec<String>>, clear_commit: bool) {
-        self.git_operation_with_rollback(steps, None, clear_commit);
+        self.git_operation_with_rollback(steps, None, None, clear_commit);
     }
 
     fn git_operation_with_rollback(
         &mut self,
         steps: Vec<Vec<String>>,
         rollback: Option<Vec<String>>,
+        guard: Option<git_core::PathGuard>,
         clear_commit: bool,
     ) {
         if self.git_busy { return; }
@@ -608,6 +616,10 @@ impl WorkspaceModel {
         let needs_pull = steps.iter().any(|args| git_rewrites_worktree(args));
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
+            if let Some(error) = guard_refusal(&runner, &root, guard.as_ref()) {
+                let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit });
+                return;
+            }
             let mut error = None;
             for (index, args) in steps.iter().enumerate() {
                 if let Err(e) = runner.run(&root, args) {
@@ -631,7 +643,7 @@ impl WorkspaceModel {
 
     /// `gitOperationAny` — argv candidates tried in order until one exits 0
     /// (`restore --staged` → `reset HEAD` → `rm --cached` on a no-commit repo).
-    fn git_operation_any(&mut self, candidates: Vec<Vec<String>>) {
+    fn git_operation_any(&mut self, candidates: Vec<Vec<String>>, guard: Option<git_core::PathGuard>) {
         if self.git_busy { return; }
         let Some(root) = self.git_status.as_ref().map(|s| s.root.clone()) else {
             return;
@@ -644,6 +656,10 @@ impl WorkspaceModel {
         let context = self.git_context();
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
+            if let Some(error) = guard_refusal(&runner, &root, guard.as_ref()) {
+                let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit: false });
+                return;
+            }
             let mut last_error = None;
             for args in &candidates {
                 match runner.run(&root, args) {
@@ -671,7 +687,7 @@ impl WorkspaceModel {
             git_core::unstage_args(change),
             git_core::unstage_fallback_args(change),
             git_core::unstage_no_head_args(&change.path).to_vec(),
-        ]);
+        ], Some(git_core::unstage_guard(change)));
     }
 
     pub fn git_stage_all(&mut self) {
@@ -687,7 +703,7 @@ impl WorkspaceModel {
             git_core::unstage_all_no_head_args()
                 .map(String::from)
                 .to_vec(),
-        ]);
+        ], None);
     }
 
     pub fn git_commit(&mut self) {
@@ -697,7 +713,7 @@ impl WorkspaceModel {
         }) else {
             return;
         };
-        self.git_operation_with_rollback(steps, rollback, true);
+        self.git_operation_with_rollback(steps, rollback, None, true);
     }
 
     pub fn git_pull(&mut self) {
@@ -913,6 +929,7 @@ impl WorkspaceModel {
         self.git_operation_with_rollback(
             git_core::discard_steps(change),
             git_core::discard_rollback_args(change),
+            git_core::discard_guard(change),
             false,
         );
     }
@@ -1829,6 +1846,73 @@ mod tests {
             assert_eq!(changes_row(&project, "chapter", staged, WorkspaceModel::git_discard), None);
             assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "base\n");
             assert_eq!(status(), "");
+        }
+    }
+
+    #[test]
+    fn rows_refuse_a_name_whose_folder_holds_other_work() {
+        let index = |project: &TestProject| {
+            [&["ls-files", "--stage"][..], &["diff", "--cached", "--name-status"]]
+                .map(|args| run_git(&project.0, args).unwrap())
+        };
+        let fixture = |files: &[&str]| {
+            let project = TestProject::new();
+            project.init();
+            run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+            for file in files {
+                std::fs::write(project.0.join(file), "base\n").unwrap();
+            }
+            project.commit("base");
+            project
+        };
+        let replace_with_draft = |project: &TestProject, name: &str| {
+            let draft = project.0.join(name).join("section").join("draft.tex");
+            let _ = std::fs::remove_file(project.0.join(name));
+            std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+            std::fs::write(&draft, "draft\n").unwrap();
+            draft
+        };
+
+        // A staged edit, then a folder at the file's name (`MD`).
+        let project = fixture(&["chapter"]);
+        std::fs::write(project.0.join("chapter"), "staged\n").unwrap();
+        run_git(&project.0, ["add", "chapter"]).unwrap();
+        let draft = replace_with_draft(&project, "chapter");
+        let before = index(&project);
+        for staged in [true, false] {
+            assert!(changes_row(&project, "chapter", staged, WorkspaceModel::git_discard).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "draft\n");
+            assert_eq!(index(&project), before);
+        }
+        // Unstage only touches the index, so an untracked folder is no obstacle.
+        assert_eq!(changes_row(&project, "chapter", true, WorkspaceModel::git_unstage), None);
+        assert_eq!(run_git(&project.0, ["diff", "--cached", "--name-status"]).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "draft\n");
+
+        // The folder's file is staged, then edited again (`D ` + `AM`).
+        let project = fixture(&["chapter"]);
+        let draft = replace_with_draft(&project, "chapter");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        std::fs::write(&draft, "worktree\n").unwrap();
+        let before = index(&project);
+        for action in [WorkspaceModel::git_discard, WorkspaceModel::git_unstage] {
+            assert!(changes_row(&project, "chapter", true, action).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "worktree\n");
+            assert_eq!(index(&project), before);
+        }
+
+        // A staged rename whose old name now holds a staged folder.
+        let project = fixture(&["old.tex"]);
+        run_git(&project.0, ["mv", "old.tex", "new.tex"]).unwrap();
+        let draft = replace_with_draft(&project, "old.tex");
+        run_git(&project.0, ["add", "--all"]).unwrap();
+        std::fs::write(&draft, "worktree\n").unwrap();
+        let before = index(&project);
+        assert!(before[1].contains("R100\told.tex\tnew.tex"), "{}", before[1]);
+        for action in [WorkspaceModel::git_discard, WorkspaceModel::git_unstage] {
+            assert!(changes_row(&project, "new.tex", true, action).is_some());
+            assert_eq!(std::fs::read_to_string(&draft).unwrap(), "worktree\n");
+            assert_eq!(index(&project), before);
         }
     }
 
