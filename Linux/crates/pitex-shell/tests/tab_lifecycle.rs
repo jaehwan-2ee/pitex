@@ -263,3 +263,118 @@ fn a_failed_save_keeps_the_workspace_and_its_unsaved_text() {
     assert!(model.save_failure.is_some_and(|problem| problem.contains("a.tex")));
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
 }
+
+/// LW-14: Don't Save on a tab whose activation is still in flight. The
+/// late reply must not reopen the discarded draft, so Save All leaves the
+/// disk alone.
+#[test]
+fn closing_a_tab_drops_its_activation_in_flight() {
+    let (mut model, _dir, [a, b, _]) = project("close-activating");
+    activate(&mut model, &a);
+    let session = model.registered_sessions[0].clone();
+    session.apply(DocumentMutation::ReplaceText("discard me\n".into()), 0).unwrap();
+    activate(&mut model, &b);
+    let from_a = request(&mut model, &a);
+    model.close_document(&a);
+    assert!(!deliver(&mut model, from_a), "the closed tab's activation was applied");
+    assert_eq!(model.active_document_url.as_ref(), Some(&b));
+    assert_eq!(model.open_documents, vec![b.clone()]);
+    assert_eq!(model.registered_sessions.len(), 1);
+    assert_eq!(model.registry.count(), 1);
+    assert_eq!(model.persist_dirty_sessions(), None);
+    model.wait_for_pending_writes();
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+    activate(&mut model, &a);
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "a on disk\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+}
+
+/// An active `a.tex` with the unsaved draft "mine".
+fn dirty_a(tag: &str) -> (WorkspaceModel, TempDir, PathBuf) {
+    let (mut model, dir, [a, _, _]) = project(tag);
+    activate(&mut model, &a);
+    let draft = model.registered_sessions[0].apply(DocumentMutation::ReplaceText("mine\n".into()), 0).unwrap();
+    model.document_snapshot = Some(draft);
+    (model, dir, a)
+}
+
+fn save_state(model: &WorkspaceModel) -> DocumentSaveState {
+    model.document_snapshot.as_ref().unwrap().save_state
+}
+
+/// LW-13: a dirty file deleted on disk. Use External says why it cannot,
+/// Keep Mine recreates the file and Save All is no longer blocked.
+#[test]
+fn keep_mine_recreates_a_file_deleted_on_disk() {
+    let (mut model, _dir, a) = dirty_a("deleted");
+    std::fs::remove_file(&a).unwrap();
+    model.process_disk_change(&a, true);
+    assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+    model.resolve_conflict(true);
+    assert!(model.save_failure.take().is_some_and(|problem| problem.contains("deleted")));
+    assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+    model.resolve_conflict(false);
+    assert_eq!(model.save_failure, None);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n");
+    assert_eq!(save_state(&model), DocumentSaveState::Clean);
+    assert_eq!(model.persist_dirty_sessions(), None);
+}
+
+/// LW-13: an empty file is content, not absence.
+#[test]
+fn keep_mine_overwrites_a_file_emptied_on_disk() {
+    let (mut model, _dir, a) = dirty_a("emptied");
+    std::fs::write(&a, "").unwrap();
+    model.process_disk_change(&a, true);
+    assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+    model.resolve_conflict(false);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n");
+    assert_eq!(save_state(&model), DocumentSaveState::Clean);
+}
+
+/// LW-13: the disk moves again during a conflict (recreated after a
+/// deletion, or a second external save). The first Keep Mine keeps the
+/// newer version and asks again; the second, informed one replaces it.
+#[test]
+fn keep_mine_never_overwrites_a_version_it_has_not_seen() {
+    for deleted in [true, false] {
+        let (mut model, _dir, a) = dirty_a(if deleted { "recreated" } else { "edited-twice" });
+        if deleted {
+            std::fs::remove_file(&a).unwrap();
+        } else {
+            std::fs::write(&a, "external one\n").unwrap();
+        }
+        model.process_disk_change(&a, true);
+        std::fs::write(&a, "external two\n").unwrap();
+        model.process_disk_change(&a, true);
+        model.resolve_conflict(false);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "external two\n", "deleted: {deleted}");
+        assert!(model.save_failure.take().is_some_and(|problem| problem.contains("again")), "deleted: {deleted}");
+        assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+        model.resolve_conflict(false);
+        assert_eq!(model.save_failure, None, "deleted: {deleted}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n", "deleted: {deleted}");
+        assert_eq!(save_state(&model), DocumentSaveState::Clean);
+    }
+}
+
+/// LW-13: an unreadable file is not an observation. No conflict is
+/// invented and Save refuses to replace it.
+#[test]
+fn an_unreadable_file_records_no_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut model, _dir, a) = dirty_a("unreadable");
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&a).is_ok();
+    model.process_disk_change(&a, true);
+    let state = save_state(&model);
+    model.save();
+    model.wait_for_pending_writes();
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if readable {
+        return;
+    }
+    assert_eq!(state, DocumentSaveState::Dirty);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+}
