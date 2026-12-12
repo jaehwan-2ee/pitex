@@ -23,8 +23,18 @@ import LanguageCore
 import ProjectCore
 
 @main struct Check {
-    @MainActor static func main() async throws {
-        _ = NSApplication.shared
+    // A running run loop, as in the app: Foundation drops cached URL resource
+    // values (file modification times) once per run loop turn.
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        Task { @MainActor in
+            do { try await run(); exit(0) }
+            catch { print("FAIL", error); fflush(nil); exit(1) }
+        }
+        app.run()
+    }
+
+    @MainActor static func run() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         func require(_ condition: Bool, _ message: String) {
             guard condition else { print("FAIL", message); fflush(nil); exit(1) }
