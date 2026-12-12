@@ -836,3 +836,103 @@ fn unsaved_session_detection_and_flush_updates_exported_bundle() {
         assert!(!joined.contains("OLD IDENTIFYING TEXT"), "stale saved text leaked: {joined}");
     }
 }
+
+/// A 1×1 PNG.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49,
+    0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64, 0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba,
+    0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+#[test]
+fn export_picks_the_figure_suffix_the_build_picks_across_the_graphics_path() {
+    // A PDF whose text shows in the PDF that includes it; a stand-in
+    // when the TeX tools are not installed.
+    let figure = TempDir::new("figure");
+    std::fs::write(figure.0.join("fig.tex"), "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\nCurrentfigure\n\\end{document}\n").unwrap();
+    let compiled = run(&figure.0, "pdflatex", &["-interaction=nonstopmode", "fig.tex"]).is_some();
+    let pdf = if compiled { std::fs::read(figure.0.join("fig.pdf")).unwrap() } else { b"%PDF-1.4 current".to_vec() };
+
+    for (name, kept, dropped) in [("plot", "files/plot.pdf", "plot.png"), ("plot.png", "plot.png", "files/plot.pdf")] {
+        let main_text = format!(
+            "\\documentclass{{article}}\n\\usepackage{{graphicx}}\n\\graphicspath{{{{files/}}}}\n\\begin{{document}}\n\\includegraphics[width=2cm]{{{name}}}\n\\end{{document}}\n"
+        );
+        let (dir, main) = project("figure-suffix", &[("main.tex", &main_text)]);
+        std::fs::write(dir.0.join("plot.png"), PNG).unwrap();
+        std::fs::create_dir_all(dir.0.join("files")).unwrap();
+        std::fs::write(dir.0.join("files/plot.pdf"), &pdf).unwrap();
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty(), "{name}: {:?}", report.missing_figures);
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(read.contains_key(kept) && !read.contains_key(dropped), "{name}: {:?}", read.keys());
+        if compiled {
+            let text = compiled_text(&read).unwrap();
+            assert_eq!(text.contains("Currentfigure"), kept.ends_with(".pdf"), "{name}: {text}");
+        }
+    }
+}
+
+#[test]
+fn export_refuses_a_bbl_older_than_a_package_or_input_that_cites() {
+    let main_text = |load: &str| {
+        format!("\\documentclass{{article}}\n{load}\n\\begin{{document}}\nSee \\paperref.\n\\bibliographystyle{{plain}}\n\\bibliography{{refs}}\n\\end{{document}}\n")
+    };
+    let cases = [
+        ("paper.sty", "\\ProvidesPackage{paper}\n", main_text("\\usepackage{paper}")),
+        ("macros.ins", "", main_text("\\input{macros.ins}")),
+    ];
+    for (macros, header, main_text) in cases {
+        let cite = |key: &str| format!("{header}\\newcommand\\paperref{{\\cite{{{key}}}}}\n");
+        let (dir, main) = project(
+            "macro-citation",
+            &[
+                ("main.tex", &main_text),
+                (macros, &cite("old")),
+                (
+                    "refs.bib",
+                    "@misc{old, author={Ann Author}, title={Supersededtitle}, year={2020}}\n@misc{new, author={Ben Author}, title={Currenttitle}, year={2021}}\n",
+                ),
+                ("out.zip", "previous archive"),
+            ],
+        );
+        let pdflatex = || run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "main.tex"]);
+        let Some(()) = pdflatex() else { return };
+        let Some(()) = run(&dir.0, "bibtex", &["main"]) else { return };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Only the macro changes; `new` is already in the unchanged .bib.
+        std::fs::write(dir.0.join(macros), cite("new")).unwrap();
+        let (zip, bbl) = (dir.0.join("out.zip"), dir.0.join("main.bbl"));
+
+        // The control files predate the edit, so they cannot certify a rebuild.
+        let stale = std::fs::read(&bbl).unwrap();
+        assert_eq!(export(&dir.0, &main, &zip).unwrap_err(), ExportError::StaleBibliography("main.bbl".into()), "{macros}");
+        assert_eq!(std::fs::read(&zip).unwrap(), b"previous archive", "{macros}");
+        assert_eq!(std::fs::read(&bbl).unwrap(), stale, "{macros}");
+
+        // A LaTeX run wrote current control files: they rebuild the .bbl.
+        pdflatex().unwrap();
+        export(&dir.0, &main, &zip).unwrap();
+        let (text, log) = compiled_twice(&read_zip(&zip).unwrap()).unwrap();
+        assert!(text.contains("Currenttitle") && !text.contains("Supersededtitle"), "{macros}: {text}");
+        assert!(text.contains("[1]") && !text.contains("[?]"), "{macros}: {text}");
+        assert!(!log.contains("undefined"), "{macros}: {log}");
+    }
+}
+
+#[test]
+fn export_keeps_the_previous_archive_when_main_disappears() {
+    let (dir, main) = project("main-gone", &[("main.tex", "\\documentclass{article}\n\\begin{document}\nBody\n\\end{document}\n")]);
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let previous = std::fs::read(&zip).unwrap();
+
+    // Moved while the destination chooser was open.
+    std::fs::rename(&main, dir.0.join("moved.tex")).unwrap();
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("main.tex"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&zip).unwrap(), previous);
+}
