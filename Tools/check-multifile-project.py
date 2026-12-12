@@ -158,6 +158,106 @@ import SyncTeXCore
         require(workspace.buildLogText.isEmpty, "The next project must not inherit the build log")
         print("PASS a failed build's issues and log close with its project")
 
+        // A failed build still running when its project closes: its later
+        // output must not reach the next project, nor the same folder reopened.
+        let issuesMain = root.appendingPathComponent("issues/main.tex")
+        for next in [root.appendingPathComponent("clean/main.tex"), issuesMain] {
+            await workspace.open(issuesMain)
+            workspace.buildCommandText = "sleep 4; pdflatex -interaction=nonstopmode -synctex=1 {file}"
+            await workspace.startBuild()
+            let running = workspace.activeBuildTask
+            await workspace.open(next)
+            require(workspace.buildLogText.isEmpty, "The log starts empty after the switch")
+            await running?.value
+            try await Task.sleep(for: .milliseconds(300))
+            require(workspace.buildIssues.isEmpty,
+                    "A closed project's running build must not publish issues into \(next.path), got \(workspace.buildIssues)")
+            require(!workspace.buildLogText.contains("BrokenMiddle"),
+                    "A closed project's running build must not publish its log into \(next.path)")
+        }
+        workspace.buildCommandText = "pdflatex -interaction=nonstopmode -synctex=1 {file}"
+        print("PASS a running build's later output stays with its closed project")
+
+        // Reference imports answered after their project closed write and
+        // cite nothing; a fresh Zotero pick in the next project still works.
+        actor Replies {
+            var held = true
+            var calls = 0
+            func hold() { held = true }
+            func release() { held = false }
+            func fetch(_ address: String) async -> String {
+                calls += 1
+                while held { try? await Task.sleep(for: .milliseconds(20)) }
+                if address.contains("probe=true") { return "ready" }
+                if address.contains("cayw") { return "@article{zpick, title={Zotero Pick}, year={2026}}\n" }
+                return "@article{late, author={Alpha, Ann}, title={Result}, year={2026}, doi={10.1234/late}}\n"
+            }
+        }
+        let replies = Replies()
+        workspace.fetchReference = { address, _, _ in await replies.fetch(address) }
+        func waitForCalls(_ count: Int) async throws {
+            var tries = 0
+            while await replies.calls < count, tries < 200 { tries += 1; try await Task.sleep(for: .milliseconds(20)) }
+            require(await replies.calls == count, "Expected \(count) reference requests")
+        }
+        let importsA = root.appendingPathComponent("imports/a/main.tex")
+        let importsB = root.appendingPathComponent("imports/b/main.tex")
+        let otherB = root.appendingPathComponent("imports/b/other.tex")
+        await workspace.open(importsA)
+        workspace.importReference(.doi("10.1234/late"))
+        workspace.insertCitationFromZotero()
+        try await waitForCalls(2)
+        await workspace.open(importsB)
+        require(workspace.bibliographyNote == nil, "The closed project's import note must not carry over")
+        workspace.insertCitationFromZotero()
+        try await waitForCalls(3)
+        await replies.release()
+        let bBib = importsB.deletingLastPathComponent().appendingPathComponent("references.bib")
+        for _ in 0..<250 where !workspace.environment!.editor.textView.string.contains("zpick") {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        let bText = workspace.environment!.editor.textView.string
+        require(bText.contains("\\cite{zpick}") && !bText.contains("alpha2026result"),
+                "Only the new project's pick may be cited, got \(bText)")
+        require(!FileManager.default.fileExists(atPath: importsA.deletingLastPathComponent().appendingPathComponent("references.bib").path),
+                "A closed project's import must not create its bibliography")
+        let bBibText = (try? String(contentsOf: bBib, encoding: .utf8)) ?? ""
+        require(bBibText.contains("zpick") && !bBibText.contains("10.1234/late"),
+                "The new project's bibliography holds only its own pick, got \(bBibText)")
+        // Switching tabs while the reply is pending cites into neither tab.
+        await replies.hold()
+        workspace.importReference(.doi("10.1234/late"))
+        try await waitForCalls(4)
+        await workspace.activateDocument(otherB)
+        await replies.release()
+        for _ in 0..<250 where workspace.bibliographyNote?.contains("main.tex") != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        require(workspace.bibliographyNote?.contains("main.tex") == true,
+                "A tab switch must leave the citation out and say so, got \(String(describing: workspace.bibliographyNote))")
+        require(!workspace.environment!.editor.textView.string.contains("\\cite"), "The other tab must not receive the citation")
+        print("PASS reference replies stay with their project and document")
+
+        // Finished writes leave the queue: two saves of one file and one of
+        // another drain, the latest bytes win, and nothing is held afterwards.
+        let editor = { workspace.environment!.editor.textView }
+        editor().insertText("% other\n", replacementRange: NSRange(location: 0, length: 0))
+        await workspace.activateDocument(importsB)
+        editor().insertText("% one\n", replacementRange: NSRange(location: 0, length: 0))
+        let firstSave = Task { await workspace.saveAll() }
+        editor().insertText("% two\n", replacementRange: NSRange(location: 0, length: 0))
+        let secondSave = Task { await workspace.saveAll() }
+        await firstSave.value
+        await secondSave.value
+        await workspace.saveAll()
+        await workspace.waitForPendingWrites()
+        for _ in 0..<100 where workspace.heldWriteCount != 0 { try await Task.sleep(for: .milliseconds(20)) }
+        require(workspace.heldWriteCount == 0, "Finished writes must not stay queued, \(workspace.heldWriteCount) held")
+        require(try String(contentsOf: importsB, encoding: .utf8) == editor().string, "The latest save must win")
+        require(try String(contentsOf: otherB, encoding: .utf8).hasPrefix("% other\n"), "The background tab's save must land")
+        print("PASS finished writes drain from the queue")
+
         let roots = root.appendingPathComponent("roots")
         let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true).files
         var resolver = TeXProjectResolver()
@@ -239,6 +339,9 @@ MainTarget.
     write('biber/refs.bib', bib.replace('BibliographyTarget', 'BiberTarget'))
     write('issues/main.tex', '\\documentclass{article}\n\\begin{document}\n\\BrokenFirst\n\\input{chapter}\n\\BrokenLast\n\\end{document}\n')
     write('issues/chapter.tex', 'Chapter text.\n\\BrokenMiddle\n')
+    for name in ['a', 'b']:
+        write('imports/' + name + '/main.tex', '\\documentclass{article}\n\\begin{document}\nBody.\n\\end{document}\n')
+    write('imports/b/other.tex', 'Other.\n')
     write('clean/main.tex', '\\documentclass{article}\n\\begin{document}\nClean.\n\\end{document}\n')
     for name in ['first', 'second']:
         write('roots/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\n\\input{chapters/shared}\n\\end{document}\n')
@@ -255,4 +358,4 @@ MainTarget.
                     *[str(p) for p in (repo / 'Mac/Sources').rglob('*.swift') if p != app_main],
                     *[str(p) for p in products.glob('*.o')], '-o', str(executable)], check=True)
     env = {**os.environ, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'PI_AGENT_PATH': '/usr/bin/false', 'PI_CODING_AGENT_DIR': str(root / 'pi')}
-    subprocess.run([str(executable), str(root), *sys.argv[2:]], env=env, check=True, timeout=240)
+    subprocess.run([str(executable), str(root), *sys.argv[2:]], env=env, check=True, timeout=300)

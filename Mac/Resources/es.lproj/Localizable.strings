@@ -920,6 +920,7 @@
 "bibimport.zotero_waiting" = "Esperando tu selección en Zotero…";
 "bibimport.zotero_added" = "Se citaron %1$@ referencias de Zotero; las entradas nuevas se añadieron a %2$@.";
 "bibimport.no_tex" = "Abre un documento .tex para insertar la cita.";
+"bibimport.document_changed" = "La cita no se insertó porque %@ ya no es el documento activo.";
 "command.check_grammar" = "Revisar gramática";
 "settings.editor.languagetool" = "Revisión gramatical con LanguageTool";
 "settings.editor.languagetool_url" = "URL del servidor";

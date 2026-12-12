@@ -920,6 +920,7 @@
 "bibimport.zotero_waiting" = "Đang chờ bạn chọn trong Zotero…";
 "bibimport.zotero_added" = "Đã trích dẫn %1$@ tài liệu từ Zotero; mục mới đã được thêm vào %2$@.";
 "bibimport.no_tex" = "Hãy mở một tài liệu .tex để chèn trích dẫn.";
+"bibimport.document_changed" = "Trích dẫn chưa được chèn vì %@ không còn là tài liệu đang mở.";
 "command.check_grammar" = "Kiểm tra ngữ pháp";
 "settings.editor.languagetool" = "Kiểm tra ngữ pháp bằng LanguageTool";
 "settings.editor.languagetool_url" = "URL máy chủ";
