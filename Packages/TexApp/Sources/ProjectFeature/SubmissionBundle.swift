@@ -270,10 +270,12 @@ public enum SubmissionBundle {
         return String(decoding: out, as: UTF8.self)
     }
 
-    /// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`,
-    /// skipping one older than a `.bib`/`.bst` in `files`. When every candidate
-    /// is, rebuilds the newest: its references would silently replace the edited
-    /// ones, and latexmk keeps it when only the `.bib`'s time changed.
+    /// Finds the newest `<stem>.bbl` next to `main` or in
+    /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than a
+    /// `.tex`/`.bib`/`.bst` in `files`, whose citations and entries it holds.
+    /// When every candidate is, rebuilds the newest: its references would
+    /// silently replace the edited ones, and latexmk keeps it when only the
+    /// `.bib`'s time changed.
     public static func bblURL(main: URL, root: URL, files: [URL], path: String) throws -> URL? {
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
@@ -295,17 +297,14 @@ public enum SubmissionBundle {
         }
         live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
         let candidates = [beside, live].filter(insideRoot)
-        func modified(_ url: URL) -> Date? {
-            // A fresh URL: resource values are cached on the instance.
-            let file = URL(fileURLWithPath: url.resolvingSymlinksInPath().path)
-            return try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            .sorted { (modified($0) ?? .distantPast) > (modified($1) ?? .distantPast) }
+        func newestModified(_ extensions: [String]) -> Date? {
+            files.filter { extensions.contains($0.pathExtension.lowercased()) }.compactMap(modified).max()
         }
-        let newestInput = files.filter { ["bib", "bst"].contains($0.pathExtension.lowercased()) }
-            .compactMap(modified).max()
-        guard let newestInput else { return candidates.first }
+        guard let newestInput = newestModified(["tex", "bib", "bst"]) else { return candidates.first }
         if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
-        guard let newest = candidates.max(by: { (modified($0) ?? .distantPast) < (modified($1) ?? .distantPast) }) else { return nil }
-        guard rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), path: path) else {
+        guard let newest = candidates.first else { return nil }
+        guard rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), newestTeX: newestModified(["tex"]), path: path) else {
             throw StaleBibliographyError(bbl: beside.lastPathComponent)
         }
         return newest
@@ -315,8 +314,9 @@ public enum SubmissionBundle {
     /// build's output beside it. Works in a private directory and replaces
     /// `bbl` only on success, since a failing BibTeX leaves a partial file.
     /// False when the program is neither plain BibTeX nor Biber, whose options
-    /// are unknown, when the last build did not finish, or when the run fails.
-    private static func rebuildBBL(_ bbl: URL, mainDirectory: URL, path: String) -> Bool {
+    /// are unknown, when the last build did not finish or predates `newestTeX`,
+    /// whose citations it then may lack, or when the run fails.
+    private static func rebuildBBL(_ bbl: URL, mainDirectory: URL, newestTeX: Date?, path: String) -> Bool {
         let fm = FileManager.default
         let stem = bbl.deletingPathExtension()
         guard let log = try? Data(contentsOf: stem.appendingPathExtension("blg")) else { return false }
@@ -333,6 +333,7 @@ public enum SubmissionBundle {
         guard let exe = executable(tool, path: path),
               let aux = try? String(contentsOf: stem.appendingPathExtension("aux"), encoding: .utf8),
               aux.contains("\\@abspage@last") else { return false }
+        if let newestTeX, (modified(stem.appendingPathExtension(input)) ?? .distantPast) < newestTeX { return false }
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bbl-\(UUID().uuidString)", isDirectory: true)
         let job = stage.appendingPathComponent("main")
         do {
@@ -369,6 +370,12 @@ public enum SubmissionBundle {
         } catch {
             return false
         }
+    }
+
+    private static func modified(_ url: URL) -> Date? {
+        // A fresh URL: resource values are cached on the instance.
+        let file = URL(fileURLWithPath: url.resolvingSymlinksInPath().path)
+        return try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     }
 
     private static func executable(_ name: String, path: String) -> URL? {

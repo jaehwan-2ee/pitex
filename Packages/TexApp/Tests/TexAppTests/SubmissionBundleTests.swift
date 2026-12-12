@@ -71,8 +71,9 @@ final class SubmissionBundleTests: XCTestCase {
             ("figs/plot.pdf", "%PDF-1.4 plot"),
             ("localpkg.sty", "% package comment\n"),
             ("refs.bib", "@misc{k, title={K}}\n"),
-            ("main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{k} K.\n\\end{thebibliography}\n"),
             ("../outside.tex", "outside\n"),
+            // Build output comes after every source it reads.
+            ("main.bbl", "\\begin{thebibliography}{1}\n\\bibitem{k} K.\n\\end{thebibliography}\n"),
         ] {
             let url = root.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -244,6 +245,52 @@ final class SubmissionBundleTests: XCTestCase {
         try install(exit: 0)
         let text = try XCTUnwrap(try rebuilt())
         XCTAssertTrue(text.contains("\\citation{k}") && text.contains("Corrected"), text)
+    }
+
+    func testExportTakesTheCitationSetOfTheCurrentSources() throws {
+        let root = try fixture()
+        let fm = FileManager.default
+        let main = root.appendingPathComponent("main.tex")
+        let chapter = root.appendingPathComponent("sections/intro.tex")
+        let bib = root.appendingPathComponent("refs.bib")
+        let beside = root.appendingPathComponent("main.bbl")
+        let live = root.appendingPathComponent(".pitex-live/main/main.bbl")
+        let aux = live.deletingPathExtension().appendingPathExtension("aux")
+        try fm.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "live".write(to: live, atomically: true, encoding: .utf8)
+        try "This is BibTeX, Version 0.99d\n".write(to: live.deletingPathExtension().appendingPathExtension("blg"), atomically: true, encoding: .utf8)
+        try "\\citation{new}\n\\gdef \\@abspage@last{1}\n".write(to: aux, atomically: true, encoding: .utf8)
+        // Stands in for BibTeX: the .bbl shows the .aux it was run on.
+        let bin = root.appendingPathComponent("bin")
+        try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        let tool = bin.appendingPathComponent("bibtex")
+        try "#!/bin/sh\n/bin/cat \"$1.aux\" > \"$1.bbl\"\n".write(to: tool, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        let saved = Date()
+        func setModified(_ url: URL, _ offset: TimeInterval) throws {
+            try fm.setAttributes([.modificationDate: saved.addingTimeInterval(offset)], ofItemAtPath: url.path)
+        }
+        for url in [main, chapter, bib] { try setModified(url, 0) }
+        let files = [main, chapter, bib]
+
+        // Two outputs newer than every source: the newest wins.
+        try setModified(beside, 1)
+        try setModified(aux, 2)
+        try setModified(live, 2)
+        XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files, path: bin.path)?.path, live.path)
+
+        // Only a chapter's citation changed: the control files predate it, so they cannot certify a rebuild.
+        try setModified(chapter, 3)
+        XCTAssertThrowsError(try SubmissionBundle.bblURL(main: main, root: root, files: files, path: bin.path)) {
+            XCTAssertEqual(($0 as? SubmissionBundle.StaleBibliographyError)?.bbl, "main.bbl")
+        }
+        XCTAssertEqual(try String(contentsOf: live, encoding: .utf8), "live")
+
+        // A LaTeX run after the edit wrote current control files: they rebuild the newest .bbl.
+        try setModified(aux, 4)
+        let rebuilt = try XCTUnwrap(try SubmissionBundle.bblURL(main: main, root: root, files: files, path: bin.path))
+        XCTAssertEqual(rebuilt.path, live.path)
+        XCTAssertTrue(try String(contentsOf: live, encoding: .utf8).contains("\\citation{new}"))
     }
 
     func testReferencesReadImportsAndListsBrokenByComments() {
