@@ -74,6 +74,25 @@ impl DocumentText {
         self.rope.byte_to_char(bytes.min(self.rope.len_bytes()))
     }
 
+    /// Byte range of the UTF-16 range; None when either end splits a
+    /// surrogate pair or runs past the end.
+    pub fn utf16_to_byte_range(&self, offset: usize, length: usize) -> Option<std::ops::Range<usize>> {
+        let start = self.utf16_to_char(offset)?;
+        let end = self.utf16_to_char(offset.checked_add(length)?)?;
+        Some(self.char_to_byte(start)..self.char_to_byte(end))
+    }
+
+    /// Zero-based line of byte `bytes`, counting `\n` only, clamped to the end.
+    pub fn byte_to_line(&self, bytes: usize) -> usize {
+        self.rope.byte_to_line(bytes.min(self.rope.len_bytes()))
+    }
+
+    /// The bytes in `range`, which must lie on char boundaries, without
+    /// building the flat string.
+    pub fn byte_slice(&self, range: std::ops::Range<usize>) -> String {
+        self.rope.byte_slice(range).to_string()
+    }
+
     /// The text with chars `start..end` replaced by `text`.
     pub fn replacing_chars(&self, start: usize, end: usize, text: &str) -> Self {
         let mut rope = self.rope.clone();

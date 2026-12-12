@@ -27,7 +27,7 @@ use build_feature::live::{
 use document_session_core::{
     utf16_to_byte, AtomicDocumentStore, DiskContentHash, DocumentConflict, DocumentMutation, DocumentSaveOutcome,
     DocumentSaveState, DocumentSession, DocumentSessionRegistry,
-    DocumentSnapshot,
+    DocumentSnapshot, DocumentText,
 };
 use git_core::{GitCommit, GitStatus};
 use language_core::{
@@ -7317,13 +7317,7 @@ impl WorkspaceModel {
             .as_ref()
             .map(|s| s.path.raw_value().to_string());
         context.active_text = self.document_snapshot.as_ref().map(|s| s.text.to_string());
-        if let Some(text) = self.document_snapshot.as_ref().map(|s| &s.text) {
-            let (loc, len) = self.editor_selection;
-            if len > 0 && loc + len <= utf16_len(&text) {
-                let (b0, b1) = utf16_range_to_bytes(&text, loc, len);
-                context.selection_text = Some(text[b0..b1].to_string());
-            }
-        }
+        context.selection_text = self.selection_bytes().map(|(text, range)| text.byte_slice(range));
         if let Some(root) = &self.project_url {
             context.project_files = self
                 .project_files
@@ -7346,17 +7340,12 @@ impl WorkspaceModel {
     /// attachment chip.
     pub fn sync_selection_attachment(&mut self) {
         let attachment = (|| {
-            // Borrow the text — cloning the whole document per selection
-            // change was an O(doc) alloc on every caret move.
-            let text = &self.document_snapshot.as_ref()?.text;
-            let (loc, len) = self.editor_selection;
-            if len == 0 || loc + len > utf16_len(text) {
-                return None;
-            }
-            let (b0, b1) = utf16_range_to_bytes(text, loc, len);
-            let selected = text[b0..b1].to_string();
-            let start_line = text[..b0].bytes().filter(|b| *b == b'\n').count() + 1;
-            let end_line = text[..b1].bytes().filter(|b| *b == b'\n').count() + 1;
+            // The rope reads the selection and its lines without a pass
+            // over the whole document per caret move.
+            let (text, range) = self.selection_bytes()?;
+            let start_line = text.byte_to_line(range.start) + 1;
+            let end_line = text.byte_to_line(range.end) + 1;
+            let selected = text.byte_slice(range);
             let path = self
                 .document_snapshot
                 .as_ref()
@@ -7376,13 +7365,20 @@ impl WorkspaceModel {
 
     /// `sendSelectionToAssistant` payload — fenced selection block or None.
     pub fn selection_for_assistant(&self) -> Option<String> {
-        let text = self.document_snapshot.as_ref()?.text.clone();
+        let (text, range) = self.selection_bytes()?;
+        Some(format!("```\n{}\n```\n", text.byte_slice(range)))
+    }
+
+    /// The non-empty editor selection as a byte range of the published
+    /// text. The selection may predate that text, so a range that splits a
+    /// surrogate pair or runs past the end is no selection.
+    fn selection_bytes(&self) -> Option<(&DocumentText, std::ops::Range<usize>)> {
+        let text = &self.document_snapshot.as_ref()?.text;
         let (loc, len) = self.editor_selection;
-        if len == 0 || loc + len > utf16_len(&text) {
+        if len == 0 {
             return None;
         }
-        let (b0, b1) = utf16_range_to_bytes(&text, loc, len);
-        Some(format!("```\n{}\n```\n", &text[b0..b1]))
+        Some((text, text.utf16_to_byte_range(loc, len)?))
     }
 
     // ── Word count / footer ──

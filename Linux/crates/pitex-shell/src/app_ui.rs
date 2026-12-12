@@ -1845,6 +1845,8 @@ impl AppState {
         self.schedule_rehighlight();
         self.schedule_structure_refresh();
         self.refresh_after_document_change();
+        // The selection the model holds predates this text.
+        self.sync_editor_selection();
         self.model.sync_selection_attachment();
         self.schedule_autosave();
     }
@@ -1923,8 +1925,14 @@ impl AppState {
         self.active_session = Some(session.clone());
         let client = Self::session_client(session, || {
             // Defer: the submit callback runs inside a GTK signal; doing the
-            // model update through idle avoids RefCell re-entrancy.
+            // model update through idle avoids RefCell re-entrancy. One idle
+            // per burst: a multi-cursor key commits two edits per caret, and
+            // the idle publishes the session's newest snapshot.
+            if SNAPSHOT_SYNC_PENDING.with(|pending| pending.replace(true)) {
+                return;
+            }
             glib::idle_add_local_once(|| {
+                SNAPSHOT_SYNC_PENDING.with(|pending| pending.set(false));
                 STATE.with(|s| {
                     if let Some(state) = s.borrow().as_ref() {
                         state.borrow_mut().sync_snapshot_from_session();
@@ -3910,6 +3918,8 @@ impl AppState {
     /// action so undo groups it and the adapter's change hook submits it.
     pub fn toggle_comment_action(&mut self) {
         let Some(editor) = self.editor.clone() else { return };
+        // The transform reads the text the live selection belongs to.
+        self.publish_session_snapshot();
         self.sync_editor_selection();
         let Some((range, transformed)) = self.model.toggle_line_comment_transform()
         else {
@@ -8574,6 +8584,8 @@ thread_local! {
     static SCHEME_PATH_ADDED: Cell<bool> = const { Cell::new(false) };
     /// A selection-sync idle is queued (caret moves set two marks).
     static SELECTION_SYNC_PENDING: Cell<bool> = const { Cell::new(false) };
+    /// A snapshot-publication idle is queued (one per burst of commits).
+    static SNAPSHOT_SYNC_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// An action queued because the state was borrowed when its signal fired.
@@ -12266,12 +12278,19 @@ fn build_chrome(
         let action = gio::SimpleAction::new(name, None);
         let state = state.clone();
         action.connect_activate(move |_, _| {
-            let mc = state.borrow().multi_cursor.clone();
+            let (mc, fold) = {
+                let st = state.borrow();
+                (st.multi_cursor.clone(), st.fold.clone())
+            };
             if let Some(mc) = mc {
                 if all {
                     mc.select_all_occurrences();
                 } else {
                     mc.add_next_occurrence();
+                }
+                // An occurrence in folded text would be edited unseen.
+                if let Some(fold) = fold {
+                    fold.reveal(&mc.ranges());
                 }
             }
         });

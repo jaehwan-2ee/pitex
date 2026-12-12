@@ -402,6 +402,7 @@ impl FoldEngine {
         }
         self.apply_folds();
         self.on_change();
+        self.move_hidden_caret_to_visible_line();
     }
 
     /// `toggleAtCaret()` — keyboard path to fold/unfold the region containing
@@ -442,9 +443,31 @@ impl FoldEngine {
         self.on_change();
     }
 
-    /// Fold All / Unfold All, nested regions included. A caret that folding
-    /// hides moves to the nearest visible line above it, which is always a
-    /// folded header, so typing never lands in invisible text.
+    /// Unfolds every folded region that hides a line of `char_ranges`, so
+    /// edits there are visible; other folds stay.
+    pub fn reveal(&self, char_ranges: &[std::ops::Range<usize>]) {
+        let lines: Vec<(usize, usize)> = char_ranges
+            .iter()
+            .map(|range| {
+                let line = |offset: usize| self.buffer.iter_at_offset(offset as i32).line().max(0) as usize;
+                (line(range.start), line(range.end))
+            })
+            .collect();
+        let mut changed = false;
+        for region in self.regions.borrow_mut().iter_mut().filter(|r| r.folded) {
+            let (lo, hi) = region.hidden_line_range;
+            if lines.iter().any(|&(first, last)| first <= hi && lo <= last) {
+                region.folded = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.apply_folds();
+            self.on_change();
+        }
+    }
+
+    /// Fold All / Unfold All, nested regions included.
     pub fn set_all_folded(&self, folded: bool) {
         if !self.enabled.get() {
             return;
@@ -457,6 +480,13 @@ impl FoldEngine {
         }
         self.apply_folds();
         self.on_change();
+        self.move_hidden_caret_to_visible_line();
+    }
+
+    /// A caret that folding hides moves to the nearest visible line above
+    /// it, which is always a folded header, so typing never lands in
+    /// invisible text.
+    fn move_hidden_caret_to_visible_line(&self) {
         let insert = self.buffer.get_insert();
         let (start, end) = self.buffer.selection_bounds().unwrap_or_else(|| {
             let it = self.buffer.iter_at_mark(&insert);
