@@ -153,9 +153,9 @@ impl Fixture {
         model.set_event_sink(tx.clone());
         model.open(dir.path().to_path_buf(), tx.clone());
         let message = pump(&mut model, &rx, |m| {
-            matches!(m, WorkspaceMessage::OpenFinished(_))
+            matches!(m, WorkspaceMessage::OpenFinished { .. })
         });
-        let WorkspaceMessage::OpenFinished(result) = message else {
+        let WorkspaceMessage::OpenFinished { result, .. } = message else {
             unreachable!()
         };
         let opened = result.unwrap_or_else(|f| {

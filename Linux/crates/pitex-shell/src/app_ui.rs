@@ -2711,6 +2711,7 @@ impl AppState {
         self.split_buffers.clear();
         self.pending_split_focus = None;
         self.sync_split_pane();
+        self.reset_project_search();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
         }
@@ -4477,6 +4478,7 @@ impl AppState {
         self.workspace_dir_set.clear();
         self.recovery_signature = None;
         self.workspace_tree_cache.borrow_mut().clear();
+        self.reset_project_search();
         self.model.close();
         self.refresh_phase();
     }
@@ -7974,8 +7976,9 @@ impl AppState {
 
     fn dispatch(&mut self, message: WorkspaceMessage) {
         match message {
-            WorkspaceMessage::OpenFinished(result) => match result {
-                Ok(opened) => {
+            WorkspaceMessage::OpenFinished { generation, result } => match self.model.finish_open(generation, result) {
+                None => {}
+                Some(Ok(opened)) => {
                     let session = opened.session.clone();
                     self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
                     self.model.apply_open(&mut self.store, opened);
@@ -7989,7 +7992,7 @@ impl AppState {
                     self.arm_embedded_timer();
                     self.continue_restore();
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     // `open()`'s catch runs `await close()` — including the
                     // agent shutdown — before surfacing the failure.
                     self.shutdown_agent();
@@ -14065,6 +14068,14 @@ impl AppState {
             self.model.activate_document_at_line(url, hit.line, column, tx);
         }
         self.drain_side_effects();
+    }
+
+    /// Results, a pending preview and a scan still running all belong to
+    /// the project being closed or replaced.
+    fn reset_project_search(&mut self) {
+        let generation = self.project_search.generation + 1;
+        self.project_search = ProjectSearchState { generation, ..Default::default() };
+        self.render_project_search();
     }
 
     fn request_replace_preview(&mut self) {

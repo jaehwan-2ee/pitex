@@ -2,7 +2,8 @@
 //! registry, and which activation wins when results arrive late.
 
 use document_session_core::{DocumentMutation, DocumentSaveState};
-use pitex_shell::model::{WorkspaceMessage, WorkspaceModel, WorkspacePhase};
+use pitex_shell::model::{OpenFailure, OpenedProject, WorkspaceMessage, WorkspaceModel, WorkspacePhase};
+use pitex_shell::settings::{Preferences, SettingsStore};
 use project_core::search::SearchOptions;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -133,6 +134,99 @@ fn replace_all_writes_only_files_of_the_open_project() {
     assert_eq!(std::fs::read_to_string(&closed_a).unwrap(), "a on disk\n", "Replace wrote a closed project");
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on memory\n");
     assert_eq!((done.files, done.matches), (1, 1));
+}
+
+/// A folder with a buildable `main.tex`.
+fn tex_project(tag: &str) -> TempDir {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("pitex-open-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.tex"), "\\documentclass{article}\n\\begin{document}\nHi.\n\\end{document}\n").unwrap();
+    TempDir(dir)
+}
+
+type OpenReply = (u64, Result<OpenedProject, OpenFailure>);
+
+/// Starts an open and holds its reply, as the main loop would before
+/// dispatching it.
+fn open_reply(model: &mut WorkspaceModel, path: &PathBuf) -> OpenReply {
+    let (tx, rx) = channel();
+    model.open(path.clone(), tx);
+    match rx.recv_timeout(Duration::from_secs(10)).expect("open reported back") {
+        WorkspaceMessage::OpenFinished { generation, result } => (generation, result),
+        other => panic!("expected OpenFinished, got {other:?}"),
+    }
+}
+
+/// Dispatches a held reply like the window does; false when it was ignored.
+fn deliver_open(model: &mut WorkspaceModel, (generation, result): OpenReply) -> bool {
+    match model.finish_open(generation, result) {
+        None => false,
+        Some(Ok(opened)) => {
+            model.apply_open(&mut SettingsStore::new(Preferences::default()), opened);
+            true
+        }
+        Some(Err(_)) => {
+            model.open_failed("open failed".into());
+            true
+        }
+    }
+}
+
+fn is_project(model: &WorkspaceModel, dir: &TempDir) -> bool {
+    matches!(model.phase, WorkspacePhase::Ready)
+        && model.project_url.as_ref().map(|p| p.canonicalize().unwrap()) == Some(dir.0.canonicalize().unwrap())
+}
+
+/// E6: an open that finishes after Close Project leaves the status page
+/// up and its session unregistered; opening the same folder again works.
+#[test]
+fn an_open_finishing_after_close_keeps_the_workspace_closed() {
+    let dir = tex_project("after-close");
+    let mut model = WorkspaceModel::new();
+    let reply = open_reply(&mut model, &dir.0);
+    model.close();
+    assert!(!deliver_open(&mut model, reply), "the closed open was applied");
+    assert!(matches!(model.phase, WorkspacePhase::NoProject));
+    assert!(model.project_url.is_none() && model.registered_sessions.is_empty());
+    assert_eq!(model.registry.count(), 0, "the closed open's session stayed registered");
+    let reply = open_reply(&mut model, &dir.0);
+    assert!(deliver_open(&mut model, reply));
+    assert!(is_project(&model, &dir));
+}
+
+/// E6: a superseded open, success or failure, cannot replace the project
+/// opened after it, even when both open the same folder.
+#[test]
+fn a_superseded_open_does_not_replace_the_current_project() {
+    let (a, b) = (tex_project("superseded-a"), tex_project("superseded-b"));
+    let mut model = WorkspaceModel::new();
+    let from_a = open_reply(&mut model, &a.0);
+    let from_b = open_reply(&mut model, &b.0);
+    assert!(deliver_open(&mut model, from_b));
+    assert!(!deliver_open(&mut model, from_a), "A's late open was applied");
+    assert!(is_project(&model, &b));
+    assert_eq!(model.registry.count(), 1, "A's stale session stayed registered");
+
+    let failed = open_reply(&mut model, &a.0.join("missing.tex"));
+    assert!(failed.1.is_err());
+    let from_a = open_reply(&mut model, &a.0);
+    assert!(deliver_open(&mut model, from_a));
+    assert!(!deliver_open(&mut model, failed), "a stale failure closed the project");
+    assert!(is_project(&model, &a));
+
+    let first = open_reply(&mut model, &a.0);
+    let second = open_reply(&mut model, &a.0);
+    assert!(deliver_open(&mut model, second));
+    assert!(!deliver_open(&mut model, first));
+    assert!(is_project(&model, &a));
+    let session = model.registered_sessions[0].clone();
+    let root = model.project_url.clone().unwrap();
+    let held = model.registry.session(&root, session.path()).unwrap().unwrap();
+    assert!(held.same_session(&session), "the stale open released the current project's session");
 }
 
 /// A save that fails keeps the workspace and its unsaved text on screen, as

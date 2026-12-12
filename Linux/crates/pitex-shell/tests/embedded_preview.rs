@@ -90,8 +90,8 @@ impl Fixture {
         model.set_event_sink(tx.clone());
         model.open(dir.0.clone(), tx);
         let mut fx = Self { _dir: dir, model, rx, store };
-        let WorkspaceMessage::OpenFinished(result) =
-            fx.pump(|m| matches!(m, WorkspaceMessage::OpenFinished(_)))
+        let WorkspaceMessage::OpenFinished { result, .. } =
+            fx.pump(|m| matches!(m, WorkspaceMessage::OpenFinished { .. }))
         else {
             unreachable!()
         };
