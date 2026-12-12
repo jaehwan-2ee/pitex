@@ -312,6 +312,33 @@ pub enum TodoLineEdit {
     Delete,
 }
 
+/// What a todo-row action did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TodoEditOutcome {
+    /// Active document: apply this (UTF-16 range, replacement) through the
+    /// editor buffer as one user action.
+    Buffer(std::ops::Range<usize>, String),
+    /// Written to disk.
+    Saved,
+    /// The row no longer matches its line: nothing was written.
+    Stale,
+    /// An open tab holds unsaved changes: nothing was written.
+    Dirty,
+    /// The file could not be read, or the save did not land.
+    Failed,
+}
+
+impl From<DiskTransform> for TodoEditOutcome {
+    fn from(outcome: DiskTransform) -> Self {
+        match outcome {
+            DiskTransform::Saved => Self::Saved,
+            DiskTransform::Dirty => Self::Dirty,
+            DiskTransform::Unchanged => Self::Stale,
+            DiskTransform::Failed => Self::Failed,
+        }
+    }
+}
+
 /// What `transform_file_on_disk` did with a non-active file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiskTransform {
@@ -4283,7 +4310,7 @@ impl WorkspaceModel {
         let mut items = Vec::new();
         for (index, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim_end_matches('\r');
-            if let Some((_, tail_start, done)) = Self::todo_marker(line) {
+            if let Some((_, _, tail_start, done)) = Self::todo_marker(line) {
                 items.push(DocumentTodoItem {
                     file: name.clone(),
                     url: url.to_path_buf(),
@@ -4301,8 +4328,8 @@ impl WorkspaceModel {
     /// `todoMarker` — locates `% TODO:`/`% DONE:` in a line like the Swift
     /// version: any `%` can introduce the comment (so trailing
     /// `code % TODO: x` lines count), spaces/tabs may follow it. Returns
-    /// (keyword byte offset, text-tail byte offset, done flag).
-    fn todo_marker(line: &str) -> Option<(usize, usize, bool)> {
+    /// (percent, keyword and text-tail byte offsets, done flag).
+    fn todo_marker(line: &str) -> Option<(usize, usize, usize, bool)> {
         let bytes = line.as_bytes();
         let mut search = 0usize;
         while let Some(pos) = line[search..].find('%') {
@@ -4313,7 +4340,7 @@ impl WorkspaceModel {
             }
             for (word, done) in [("TODO:", false), ("DONE:", true)] {
                 if line[cursor..].starts_with(word) {
-                    return Some((cursor, cursor + word.len(), done));
+                    return Some((at, cursor, cursor + word.len(), done));
                 }
             }
             search = at + 1;
@@ -4340,7 +4367,7 @@ impl WorkspaceModel {
 
     /// Ranged transform for a todo mutation: the byte range of `text` to
     /// replace and its replacement, like `toggleLineCommentTransform`.
-    /// `None` when the line no longer holds a marker.
+    /// `None` when the line no longer holds the item's marker.
     fn todo_transform_for(
         text: &str,
         item: &DocumentTodoItem,
@@ -4348,18 +4375,21 @@ impl WorkspaceModel {
     ) -> Option<(std::ops::Range<usize>, String)> {
         let (start, end) = Self::todo_line_bounds(text, item.line)?;
         let line = &text[start..end];
+        let content_len = line.trim_end_matches(['\r', '\n']).len();
         // The first marker wins — same scan order as `todo_marker`.
-        let (keyword_start, tail_start, done) = Self::todo_marker(line)?;
+        let (percent, keyword_start, tail_start, done) = Self::todo_marker(line)?;
+        let body = line[tail_start..content_len].trim_start_matches([' ', '\t']);
+        if done != item.done || body != item.text {
+            return None;
+        }
         match edit {
             TodoLineEdit::ToggleDone => Some((
                 start + keyword_start..start + tail_start,
                 if done { "TODO:" } else { "DONE:" }.to_string(),
             )),
             TodoLineEdit::Rename(new_text) => {
-                let trailing = line.len() - line.trim_end_matches(['\r', '\n']).len();
-                let content_end = end - trailing;
                 Some((
-                    start + tail_start..content_end,
+                    start + tail_start..start + content_len,
                     if new_text.is_empty() {
                         String::new()
                     } else {
@@ -4367,7 +4397,18 @@ impl WorkspaceModel {
                     },
                 ))
             }
-            TodoLineEdit::Delete => Some((start..end, String::new())),
+            TodoLineEdit::Delete => {
+                let prefix = &line[..percent];
+                if prefix.trim_matches([' ', '\t']).is_empty() {
+                    return Some((start..end, String::new()));
+                }
+                // TeX drops a line's trailing blanks, so they go with the
+                // comment. A comment glued to the source also swallowed the
+                // line break: keep its `%` so the line still joins the next.
+                let kept = prefix.trim_end_matches([' ', '\t']).len();
+                let cut = if kept == prefix.len() { percent + 1 } else { kept };
+                Some((start + cut..start + content_len, String::new()))
+            }
         }
     }
 
@@ -4412,12 +4453,13 @@ impl WorkspaceModel {
         DiskTransform::Saved
     }
 
-    fn edit_todo_on_disk(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
-        self.transform_file_on_disk(&item.url, |disk| {
+    fn edit_todo_on_disk(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) -> TodoEditOutcome {
+        let outcome = self.transform_file_on_disk(&item.url, |disk| {
             let (range, replacement) = Self::todo_transform_for(disk, item, &edit)?;
             Some(format!("{}{}{}", &disk[..range.start], replacement, &disk[range.end..]))
         });
         self.push_remote();
+        outcome.into()
     }
 
     pub(crate) fn is_active_document(&self, url: &Path) -> bool {
@@ -4892,25 +4934,23 @@ impl WorkspaceModel {
     /// `editTodo` — active-document items return the (UTF-16 range,
     /// replacement) the caller applies through the editor buffer as a user
     /// action; other files write to disk unless a dirty session owns them.
-    pub fn edit_todo(
-        &mut self,
-        item: &DocumentTodoItem,
-        edit: TodoLineEdit,
-    ) -> Option<(std::ops::Range<usize>, String)> {
+    /// A row whose line no longer holds its marker changes nothing.
+    pub fn edit_todo(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) -> TodoEditOutcome {
         let is_active = self
             .active_document_url
             .as_ref()
             .map(|a| standardize(a.clone()) == standardize(item.url.clone()))
             .unwrap_or(false);
         if is_active {
-            let text = self.document_snapshot.as_ref()?.text.clone();
-            let (range, replacement) = Self::todo_transform_for(&text, item, &edit)?;
+            let Some(text) = self.live_text(&item.url) else { return TodoEditOutcome::Stale };
+            let Some((range, replacement)) = Self::todo_transform_for(&text, item, &edit) else {
+                return TodoEditOutcome::Stale;
+            };
             let start16 = utf16_len(&text[..range.start]);
             let end16 = start16 + utf16_len(&text[range.start..range.end]);
-            return Some((start16..end16, replacement));
+            return TodoEditOutcome::Buffer(start16..end16, replacement);
         }
-        self.edit_todo_on_disk(item, edit);
-        None
+        self.edit_todo_on_disk(item, edit)
     }
 
     /// `canAddTodo` — the `+` button is live while the active document is a
@@ -4965,9 +5005,9 @@ impl WorkspaceModel {
             .filter(|f| Self::is_tex(f))
     }
 
-    pub fn append_todo_to_target(&mut self) {
-        let Some(target) = self.todo_append_target() else { return };
-        self.transform_file_on_disk(&target, |disk| {
+    pub fn append_todo_to_target(&mut self) -> TodoEditOutcome {
+        let Some(target) = self.todo_append_target() else { return TodoEditOutcome::Stale };
+        let outcome = self.transform_file_on_disk(&target, |disk| {
             let mut new_text = disk.to_string();
             if !new_text.is_empty() && !new_text.ends_with('\n') {
                 new_text.push('\n');
@@ -4976,6 +5016,7 @@ impl WorkspaceModel {
             Some(new_text)
         });
         self.push_remote();
+        outcome.into()
     }
 
     /// Rebuild the `\label` set and vocabulary the completion provider

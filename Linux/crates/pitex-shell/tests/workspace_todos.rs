@@ -3,8 +3,8 @@
 //! disk-path edit helpers rewrite exactly the comment line — guarded by
 //! the same session-clean rules as the Swift `editTodoOnDisk`.
 
-use pitex_shell::model::{DocumentTodoItem, TodoLineEdit, WorkspaceModel};
-use std::path::PathBuf;
+use pitex_shell::model::{DocumentTodoItem, TodoEditOutcome, TodoLineEdit, WorkspaceModel};
+use std::path::{Path, PathBuf};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -17,6 +17,20 @@ fn temp_dir(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The file's TODO rows as the pane shows them right now.
+fn rows(file: &Path) -> Vec<DocumentTodoItem> {
+    let text = std::fs::read_to_string(file).unwrap();
+    WorkspaceModel::parse_todos(&text, file, file.parent())
+}
+
+/// A model whose project is `file`'s folder, with no open session.
+fn model_for(file: &Path) -> WorkspaceModel {
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(file.parent().unwrap().to_path_buf());
+    model.project_files = vec![file.to_path_buf()];
+    model
 }
 
 fn todo(file: &PathBuf, line: usize, text: &str, done: bool) -> DocumentTodoItem {
@@ -71,12 +85,12 @@ fn todo_disk_edits_toggle_rename_and_delete() {
         std::fs::read_to_string(&file).unwrap(),
         "a\n% DONE: task one\nb\n"
     );
-    model.edit_todo(&item, TodoLineEdit::Rename("renamed".into()));
+    model.edit_todo(&rows(&file)[0], TodoLineEdit::Rename("renamed".into()));
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "a\n% DONE: renamed\nb\n"
     );
-    model.edit_todo(&item, TodoLineEdit::Delete);
+    model.edit_todo(&rows(&file)[0], TodoLineEdit::Delete);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -98,7 +112,7 @@ fn todo_disk_edit_preserves_prefix_on_trailing_comments() {
         "x = 1 % DONE: trailing\n"
     );
     // Rename rewrites only the comment text — the code prefix stays.
-    model.edit_todo(&item, TodoLineEdit::Rename("new words".into()));
+    model.edit_todo(&rows(&file)[0], TodoLineEdit::Rename("new words".into()));
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "x = 1 % DONE: new words\n"
@@ -129,5 +143,80 @@ fn todo_append_writes_to_build_target() {
         std::fs::read_to_string(&file).unwrap(),
         "body\n% TODO: \n"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn todo_delete_removes_only_the_comment_from_a_source_line() {
+    let root = temp_dir("delete-trailing");
+    let file = root.join("main.tex");
+    let mut model = model_for(&file);
+    for (before, after) in [
+        // Standalone comments take their whole line, terminator included.
+        ("a\n% TODO: x\nb\n", "a\nb\n"),
+        ("a\r\n\t % DONE: x\r\nb", "a\r\nb"),
+        ("a\n  % TODO: x", "a\n"),
+        // A trailing comment leaves the source and its terminator.
+        ("\\section{Results} % TODO: polish\nb\n", "\\section{Results}\nb\n"),
+        ("\\section{Results}\t% DONE: polish\r\nb\r\n", "\\section{Results}\r\nb\r\n"),
+        ("Résumé café % TODO: ünïcode", "Résumé café"),
+        ("Rate 50\\% here % TODO: check\n", "Rate 50\\% here\n"),
+        // A comment glued to the text also ate the line break: its `%`
+        // stays, so the line still joins the next one.
+        ("word%TODO: x\nnext\n", "word%\nnext\n"),
+    ] {
+        std::fs::write(&file, before).unwrap();
+        let row = rows(&file).remove(0);
+        model.edit_todo(&row, TodoLineEdit::Delete);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "from {before:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn todo_actions_on_a_stale_row_change_nothing() {
+    let root = temp_dir("stale");
+    let file = root.join("main.tex");
+    std::fs::write(&file, "a\n% TODO: intended\n").unwrap();
+    let mut model = model_for(&file);
+    let held = rows(&file).remove(0);
+    // Another TODO lands above it before the pane refreshes.
+    let moved = "a\n% TODO: newcomer\n% TODO: intended\n";
+    std::fs::write(&file, moved).unwrap();
+    for edit in [TodoLineEdit::ToggleDone, TodoLineEdit::Rename("renamed".into()), TodoLineEdit::Delete] {
+        model.edit_todo(&held, edit);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), moved);
+    }
+    // The re-fetched row acts on the intended task.
+    let fresh = rows(&file).remove(1);
+    model.edit_todo(&fresh, TodoLineEdit::ToggleDone);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "a\n% TODO: newcomer\n% DONE: intended\n"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn todo_disk_edits_report_what_happened() {
+    let root = temp_dir("outcome");
+    let file = root.join("main.tex");
+    std::fs::write(&file, "% TODO: x\n").unwrap();
+    let mut model = model_for(&file);
+    let row = rows(&file).remove(0);
+
+    let mut readonly = std::fs::metadata(&file).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&file, readonly.clone()).unwrap();
+    assert_eq!(model.edit_todo(&row, TodoLineEdit::ToggleDone), TodoEditOutcome::Failed);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "% TODO: x\n");
+    #[allow(clippy::permissions_set_readonly_false)]
+    readonly.set_readonly(false);
+    std::fs::set_permissions(&file, readonly).unwrap();
+
+    std::fs::write(&file, "% TODO: y\n").unwrap();
+    assert_eq!(model.edit_todo(&row, TodoLineEdit::ToggleDone), TodoEditOutcome::Stale);
+    assert_eq!(model.edit_todo(&rows(&file)[0], TodoLineEdit::ToggleDone), TodoEditOutcome::Saved);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "% DONE: y\n");
     let _ = std::fs::remove_dir_all(&root);
 }
