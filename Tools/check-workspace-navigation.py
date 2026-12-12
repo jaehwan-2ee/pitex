@@ -692,7 +692,7 @@ import SyncTeXCore
             let started = ContinuousClock.now
             try await press("x", keyCode: 7)
             let edited = prefix + String(repeating: "x ", count: hits)
-            require(editor.string == edited, "\(hits) carets: typing must replace every foo")
+            require(editor.string == edited, "\(hits) carets: typing must replace every foo, got \(editor.string.prefix(40).debugDescription)")
             require(ChangeRecorder.count == 1, "\(hits) carets: one key must be one text change, got \(ChangeRecorder.count)")
             print("[timing] \(hits) carets, \(prefix.isEmpty ? "ASCII" : "Unicode"): key and settle \(ContinuousClock.now - started)")
             await workspace.save()

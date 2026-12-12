@@ -2056,9 +2056,11 @@ final class MultiCursorController {
             return
         }
         // One approval, one storage edit and one change notification for
-        // every caret; `edits` run from the end so earlier ranges stay valid.
-        guard textView.shouldChangeText(inRanges: edits.map { NSValue(range: $0.range) },
-                                        replacementStrings: edits.map(\.replacement)) else {
+        // every caret. AppKit takes the ranges in ascending order; `edits`
+        // run from the end so earlier ranges stay valid while replacing.
+        let ascending = edits.reversed()
+        guard textView.shouldChangeText(inRanges: ascending.map { NSValue(range: $0.range) },
+                                        replacementStrings: ascending.map(\.replacement)) else {
             clear()
             return
         }
