@@ -230,7 +230,8 @@ fn active_document_edit_uses_the_editor_text_when_given() {
 
     let preview = previewed(&model, &cat());
     let done = model.replace_in_project(&preview[..1], &cat(), "dog", Some("cat typed after\n".into())).unwrap();
-    assert_eq!((done.active_edits.len(), done.matches, done.failed), (0, 0, vec![active]));
+    assert_eq!((done.active_edits.len(), done.matches, done.changed), (0, 0, vec![active]));
+    assert!(done.failed.is_empty());
 }
 
 /// LW-09: Replace all writes only the text its preview showed. A match
@@ -247,12 +248,12 @@ fn replace_all_leaves_a_file_that_changed_after_the_preview() {
         "a cat, a concat\nanother cat from a collaborator\n",
         "unpreviewed text was replaced"
     );
-    assert_eq!(done.failed, vec![closed.clone()]);
+    assert_eq!((done.changed, done.failed), (vec![closed.clone()], vec![]));
     assert_eq!((done.files, done.matches, done.active_edits.len()), (1, 2, 1));
 
     let done = model.replace_in_project(&previewed(&model, &cat()), &cat(), "dog", None).unwrap();
     assert_eq!(std::fs::read_to_string(&closed).unwrap(), "a dog, a concat\nanother dog from a collaborator\n");
-    assert!(done.failed.is_empty(), "{:?}", done.failed);
+    assert!(done.failed.is_empty() && done.changed.is_empty(), "{done:?}");
 }
 
 /// LW-10: a dense pattern keeps at most the rows the list shows across all

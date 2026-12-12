@@ -353,9 +353,10 @@ pub struct ProjectReplace {
     pub matches: usize,
     /// Open files with unsaved changes that are not the active editor.
     pub skipped: Vec<PathBuf>,
-    /// Files that needed the change but could not be read or saved, or
-    /// whose text changed after the search.
+    /// Files that needed the change but could not be read or saved.
     pub failed: Vec<PathBuf>,
+    /// Files whose text changed after the preview, left alone.
+    pub changed: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -4503,7 +4504,7 @@ impl WorkspaceModel {
 
     /// Replace all in `files`, each with the `text_hash` of the text its
     /// preview searched. A file whose current text no longer has that hash
-    /// is left alone and reported as failed, so only previewed text changes.
+    /// is left alone and reported as changed, so only previewed text changes.
     /// The active document comes back as one editor edit; every other
     /// file goes through the safe disk path, which skips unsaved sessions.
     /// `editor_text` is the active buffer's text: its edit's offsets must
@@ -4524,7 +4525,7 @@ impl WorkspaceModel {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
                 if DiskContentHash::hashing(&text) != *previewed {
-                    done.failed.push(url.clone());
+                    done.changed.push(url.clone());
                     continue;
                 }
                 let (new_text, count) = compiled.replace_all(&text, replacement);
@@ -4551,7 +4552,7 @@ impl WorkspaceModel {
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
                 DiskTransform::Failed => done.failed.push(url.clone()),
-                DiskTransform::Unchanged if changed => done.failed.push(url.clone()),
+                DiskTransform::Unchanged if changed => done.changed.push(url.clone()),
                 DiskTransform::Unchanged => {}
             }
         }

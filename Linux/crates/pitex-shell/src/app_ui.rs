@@ -3456,18 +3456,23 @@ impl AppState {
     /// The warning for files a Rename Label or Replace all could not
     /// change, by project-relative path.
     fn write_failed_note(&self, failed: &[PathBuf]) -> Option<String> {
-        if failed.is_empty() {
+        self.project_files_note("project.write_failed", failed)
+    }
+
+    /// `key`'s text naming `files` by their project paths; None for no files.
+    fn project_files_note(&self, key: &str, files: &[PathBuf]) -> Option<String> {
+        if files.is_empty() {
             return None;
         }
         let root = self.model.project_url.clone().unwrap_or_default();
-        let names: Vec<String> = failed
+        let names: Vec<String> = files
             .iter()
             .map(|url| {
                 WorkspaceModel::relative_path(url, &root)
                     .map_or_else(|_| url.display().to_string(), |rel| rel.raw_value().to_string())
             })
             .collect();
-        Some(tr1(self.language, "project.write_failed", &names.join(", ")))
+        Some(tr1(self.language, key, &names.join(", ")))
     }
 
     fn rename_problem(&self, error: RenameError) -> String {
@@ -14178,6 +14183,9 @@ impl AppState {
             if let Some(failed) = self.write_failed_note(&done.failed) {
                 note = format!("{note}\n{failed}");
             }
+            if let Some(changed) = self.project_files_note("search.project.changed", &done.changed) {
+                note = format!("{note}\n{changed}");
+            }
             self.toast(&note.replace('\n', " "));
             self.project_search.note = Some(note);
         }
@@ -17035,7 +17043,9 @@ mod project_search_tests {
         assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "alpha chapter UNSAVED\n", "a skipped chapter was written");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "alpha other\nalpha from a collaborator\n");
         let note = state.borrow().project_search.note.clone().unwrap_or_default();
-        assert!(note.contains("Matches: 1 · Files: 1") && note.contains("other.tex"), "{note}");
+        assert!(note.contains("Matches: 1 · Files: 1"), "{note}");
+        assert!(note.contains("Not changed because it changed after the preview: other.tex"), "{note}");
+        assert!(!note.contains("could not be read or saved"), "{note}");
         STATE.with(|slot| slot.replace(None));
         let _ = std::fs::remove_dir_all(&root);
     }

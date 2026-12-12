@@ -222,6 +222,7 @@
 "search.project.replaced" = "%2$ld 個のファイルで %1$ld 件を置換しました。";
 "search.project.skipped" = "%ld 個のファイルをスキップしました(未保存の変更)";
 "project.write_failed" = "読み込みまたは保存ができなかったため変更していません: %@";
+"search.project.changed" = "プレビュー後に変更されたため変更していません: %@";
 "search.project.truncated" = "結果を省略しました(表示: %ld 件)";
 "search.project.unsaved" = "未保存の変更があるためスキップ";
 "todos.add_help" = "カーソルに % TODO: コメントを追加";
