@@ -231,10 +231,13 @@ import SyncTeXCore
         try await waitForCalls(4)
         await workspace.activateDocument(otherB)
         await replies.release()
-        for _ in 0..<250 where workspace.bibliographyNote?.contains("main.tex") != true {
+        // This bare executable has no .lproj tables, so the note names main.tex
+        // only when localized; build the expected text the way the app does.
+        let changed = String(format: String(localized: "bibimport.document_changed"), "main.tex")
+        for _ in 0..<250 where workspace.bibliographyNote?.contains(changed) != true {
             try await Task.sleep(for: .milliseconds(20))
         }
-        require(workspace.bibliographyNote?.contains("main.tex") == true,
+        require(workspace.bibliographyNote?.contains(changed) == true,
                 "A tab switch must leave the citation out and say so, got \(String(describing: workspace.bibliographyNote))")
         require(!workspace.environment!.editor.textView.string.contains("\\cite"), "The other tab must not receive the citation")
         print("PASS reference replies stay with their project and document")
