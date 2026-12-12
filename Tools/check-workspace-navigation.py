@@ -789,6 +789,10 @@ import SyncTeXCore
         require(bottom < top * 2 + 1, "A selection near the end must not rescan the text: \(bottom) ms vs \(top) ms")
         report("PASS selection chip: live text, exclusive end, cost independent of offset")
         report("[timing] multi-cursor, fold and selection chip section \(ContinuousClock.now - editingStarted)")
+        // An unsaved buffer would stop the workspace close below at the save prompt.
+        let fixtureURL = workspace.activeDocumentURL!
+        await workspace.save()
+        try await waitFor(!workspace.isUnsaved(fixtureURL), "The edited fixture must save before the workspace closes")
 
         // Closing the owning workspace closes and releases the window.
         workspace.detachPreview()
