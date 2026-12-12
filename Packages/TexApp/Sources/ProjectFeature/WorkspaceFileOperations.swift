@@ -457,7 +457,7 @@ public enum TeXReferenceUpdater {
             let oldExt = (oldPath as NSString).pathExtension
             let hasExt = !(target as NSString).pathExtension.isEmpty
             for base in bases {
-                let resolved = resolve(target, relativeTo: base)
+                guard let resolved = resolve(target, relativeTo: base) else { continue }
                 if isDirectory {
                     if resolved.hasPrefix(oldPath + "/") {
                         let suffix = String(resolved.dropFirst(oldPath.count + 1))
@@ -469,7 +469,7 @@ public enum TeXReferenceUpdater {
                     if resolved == oldPath {
                         return formatReplacement(newPath, relativeTo: base, dotSlash: hasDotSlash)
                     }
-                    if !hasExt && resolved == oldStem {
+                    if !hasExt && resolved == oldStem && graphicsExtensions.contains(oldExt.lowercased()) {
                         let newExt = (newPath as NSString).pathExtension
                         let newStem = newExt.isEmpty ? newPath : String(newPath.dropLast(newExt.count + 1))
                         return formatReplacement(newStem, relativeTo: base, dotSlash: hasDotSlash)
@@ -496,7 +496,7 @@ public enum TeXReferenceUpdater {
             : [(target, false), (target + dotExt, true)]
         for base in bases {
             for candidate in candidates {
-                let resolved = resolve(candidate.path, relativeTo: base)
+                guard let resolved = resolve(candidate.path, relativeTo: base) else { continue }
                 if isDirectory {
                     guard resolved.hasPrefix(oldPath + "/") else { continue }
                     let suffix = String(resolved.dropFirst(oldPath.count + 1))
@@ -518,9 +518,24 @@ public enum TeXReferenceUpdater {
         return nil
     }
 
-    private static func resolve(_ target: String, relativeTo baseDirectory: String) -> String {
+    /// Extensions graphicx tries for an extensionless `\includegraphics` target.
+    private static let graphicsExtensions: Set<String> = [
+        "pdf", "png", "jpg", "jpeg", "mps", "jbig2", "jb2", "eps", "ps", "bmp",
+    ]
+
+    /// The project-relative path `target` names from `baseDirectory`, or nil when it climbs above the project.
+    private static func resolve(_ target: String, relativeTo baseDirectory: String) -> String? {
         let combined = baseDirectory.isEmpty ? target : baseDirectory + "/" + target
-        return WorkspacePathRules.normalizedComponents(combined).joined(separator: "/")
+        var out: [Substring] = []
+        for part in combined.split(separator: "/") where part != "." {
+            if part == ".." {
+                guard !out.isEmpty else { return nil }
+                out.removeLast()
+            } else {
+                out.append(part)
+            }
+        }
+        return out.joined(separator: "/")
     }
 
     private static func formatReplacement(_ fullPath: String, relativeTo baseDirectory: String, dotSlash: Bool) -> String {

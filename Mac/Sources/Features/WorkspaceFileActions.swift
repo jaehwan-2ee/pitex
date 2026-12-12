@@ -1287,6 +1287,7 @@ extension WorkspaceModel {
         var modifiedPaths: Set<String> = []
         var skippedConflicted: [String] = []
         var skippedChanged: [String] = []
+        var failed: [String] = []
         // A buffer with unsaved edits takes the update in memory only and stays unsaved, as on Linux.
         await environment?.editor.flushPendingChanges()
         var dirtyBefore: Set<String> = []
@@ -1320,13 +1321,13 @@ extension WorkspaceModel {
             } else {
                 current = try? Self.readExactUTF8(url)
             }
-            guard current == planned.originals[update.fileRelativePath] else {
+            guard let original = planned.originals[update.fileRelativePath], current == original else {
                 skippedChanged.append(currentRel)
                 continue
             }
+            await fileOperationProbe?("referencesChecked:\(currentRel)")
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
-                let original = textView.string
-                let fullRange = NSRange(location: 0, length: (original as NSString).length)
+                let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
                 // The file operation froze typing; this edit is its own.
                 let editable = textView.isEditable
                 textView.isEditable = true
@@ -1335,6 +1336,8 @@ extension WorkspaceModel {
                     textView.replaceCharacters(in: fullRange, with: update.updatedText)
                     textView.didChangeText()
                     modifiedPaths.insert(currentRel)
+                } else {
+                    failed.append(currentRel)
                 }
             } else if let session = registeredSessions.first(where: { $0.path.rawValue == currentRel }) {
                 let snap = await session.snapshot()
@@ -1342,43 +1345,63 @@ extension WorkspaceModel {
                     skippedConflicted.append(currentRel)
                     continue
                 }
+                guard snap.text == original else {
+                    skippedChanged.append(currentRel)
+                    continue
+                }
                 if let updated = try? await session.apply(.replaceText(update.updatedText), expectedRevision: snap.revision) {
                     noteSaveState(updated)
                     modifiedPaths.insert(currentRel)
                     await refreshEditors(showing: url)
+                } else {
+                    failed.append(currentRel)
                 }
             } else {
+                // Checked again under the gate: the file may change while this write waits for a sync commit.
                 await MirrorWrites.shared.enter()
-                let written = Result { try update.updatedText.write(to: url, atomically: true, encoding: .utf8) }
+                let written = FoundationAtomicDocumentStore().save(
+                    text: update.updatedText, to: url, expectedBaselineHash: .hashing(original)
+                )
                 MirrorWrites.shared.leave()
-                if case .success = written {
-                    modifiedPaths.insert(currentRel)
+                switch written {
+                case .saved: modifiedPaths.insert(currentRel)
+                case .staleBaseline: skippedChanged.append(currentRel)
+                case .permissionFailure, .interruptedWrite: failed.append(currentRel)
                 }
             }
         }
+
+        // One notice, so a later problem cannot hide an earlier one.
+        var problems: [String] = []
 
         if !modifiedPaths.isEmpty {
             await flushEditors()
             let saved = modifiedPaths.subtracting(dirtyBefore)
             if let problem = await persistDirtySessions(onlyPaths: saved, insideFileOperation: true) {
-                workspaceOperationNotice = problem
+                problems.append(problem)
             }
             await waitForPendingWrites()
             if let remote, !saved.isEmpty {
                 do {
                     try await remote.sync.uploadAddedFiles(Array(saved).sorted(), overwritePaths: saved)
                 } catch {
-                    workspaceOperationNotice = error.localizedDescription
+                    problems.append(error.localizedDescription)
                 }
             }
             scheduleStructureRefresh()
             requestEmbeddedPreviewFlush(force: true)
         }
+        if !failed.isEmpty {
+            problems.append("Could not write reference updates to file(s): \(failed.joined(separator: ", ")).")
+        }
         if !skippedConflicted.isEmpty {
-            workspaceOperationNotice = "Skipped reference updates in conflicted file(s): \(skippedConflicted.joined(separator: ", "))."
+            problems.append("Skipped reference updates in conflicted file(s): \(skippedConflicted.joined(separator: ", ")).")
         }
         if !skippedChanged.isEmpty {
-            workspaceOperationNotice = "Skipped reference updates in file(s) that changed meanwhile: \(skippedChanged.joined(separator: ", "))."
+            problems.append("Skipped reference updates in file(s) that changed meanwhile: \(skippedChanged.joined(separator: ", ")).")
+        }
+        if !problems.isEmpty {
+            workspaceOperationNotice = problems.joined(separator: " ")
         }
     }
 

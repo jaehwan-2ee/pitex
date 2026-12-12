@@ -356,6 +356,48 @@ import SwiftUI
             print("PASS a reference update skips a file that changed after it was planned")
         }
 
+        // 3h. A file changed after the reference check but before its write keeps the change, a file
+        // that cannot be written keeps its text, and one notice names both while the rest update.
+        if !skipSteps.contains("3h") {
+            let citing = projectDir.appendingPathComponent("appendix.tex")
+            let lockedDir = projectDir.appendingPathComponent("locked", isDirectory: true)
+            let locked = lockedDir.appendingPathComponent("refs.tex")
+            let edited = "\\input{chapters/intro}\n% edited during the write\n"
+            try "\\input{chapters/intro}\n".write(to: citing, atomically: true, encoding: .utf8)
+            try fm.createDirectory(at: lockedDir, withIntermediateDirectories: true)
+            try "\\input{chapters/intro}\n".write(to: locked, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: lockedDir.path)
+            await workspace.rescanProjectNow()
+            workspace.fileOperationProbe = { phase in
+                if phase == "referencesChecked:appendix.tex" {
+                    try? edited.write(to: citing, atomically: true, encoding: .utf8)
+                }
+            }
+            let renamedWithFailures = await workspace.renameWorkspaceItem(
+                at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .update }
+            )
+            workspace.fileOperationProbe = nil
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: lockedDir.path)
+            require(renamedWithFailures, "Renaming intro.tex with a changed and a locked citing file failed")
+            let citingAfter = try String(contentsOf: citing, encoding: .utf8)
+            require(citingAfter == edited, "The reference update overwrote a change made after its check: \(citingAfter)")
+            let lockedAfter = try String(contentsOf: locked, encoding: .utf8)
+            require(lockedAfter == "\\input{chapters/intro}\n", "The locked file changed: \(lockedAfter)")
+            let mainAfter = try String(contentsOf: projectDir.appendingPathComponent("main.tex"), encoding: .utf8)
+            require(mainAfter.contains("\\input{chapters/overview}"), "main.tex must still take the update: \(mainAfter)")
+            let notice = workspace.workspaceOperationNotice ?? ""
+            require(notice.contains("appendix.tex") && notice.contains("locked/refs.tex"),
+                    "One notice must name the changed and the unwritable file: \(notice)")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo must restore intro.tex")
+            try fm.removeItem(at: citing)
+            try fm.removeItem(at: lockedDir)
+            await workspace.rescanProjectNow()
+            print("PASS a reference update skips a file changed during its write and reports an unwritable one")
+        }
+
         // 4. Duplicate (multi-select) + Undo.
         let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
         require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
