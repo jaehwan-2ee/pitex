@@ -18,6 +18,7 @@ pub enum PlatformPortError {
     ProcessLaunchFailed { executable: PathBuf, reason: String },
     OperationInProgress(String),
     StaticCodeChanged,
+    DefaultEditorNotSet(String),
 }
 impl fmt::Display for PlatformPortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -47,6 +48,9 @@ impl fmt::Display for PlatformPortError {
                 f,
                 "Pitex was updated or changed on disk while it was running. Quit and reopen Pitex, then open the project again."
             ),
+            Self::DefaultEditorNotSet(reason) => {
+                write!(f, "Pitex could not make itself the default editor. {reason}")
+            }
         }
     }
 }

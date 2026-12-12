@@ -394,32 +394,58 @@ impl LinuxDefaultEditorRegistration {
     fn desktop_id() -> &'static str {
         app_ports::identity::current().linux_desktop_id
     }
-    /// Declared content types — the desktop entry's MimeType list, matching
-    /// the bundle's document type declarations.
-    const DECLARED_TYPES: &'static [&'static str] =
-        &["text/x-tex", "text/x-bib", "text/markdown"];
+    /// Content types claimed by "Use for .tex Files".
+    const TEX_TYPES: &'static [&'static str] = &["text/x-tex", "text/x-bib"];
     /// Claimed only by the Markdown tab's button — the TeX button leaves it.
-    const MARKDOWN_TYPE: &'static str = "text/markdown";
+    const MARKDOWN_TYPES: &'static [&'static str] = &["text/markdown"];
 
     /// "Use for .tex Files" — the default handler for the TeX types.
     pub fn register_as_default() -> Result<(), PlatformPortError> {
-        Self::claim(|mime| mime != Self::MARKDOWN_TYPE)
+        Self::claim(Self::TEX_TYPES)
     }
 
     /// "Use for .md Files" — the default handler for Markdown only.
     pub fn register_markdown_as_default() -> Result<(), PlatformPortError> {
-        Self::claim(|mime| mime == Self::MARKDOWN_TYPE)
+        Self::claim(Self::MARKDOWN_TYPES)
     }
 
-    fn claim(wanted: impl Fn(&str) -> bool) -> Result<(), PlatformPortError> {
-        Self::ensure_desktop_entry().map_err(|_| PlatformPortError::InvalidCapability)?;
-        for mime in Self::DECLARED_TYPES.iter().filter(|mime| wanted(mime)) {
-            let _ = std::process::Command::new("xdg-mime")
-                .args(["default", Self::desktop_id(), mime])
+    fn claim(mime_types: &[&str]) -> Result<(), PlatformPortError> {
+        Self::ensure_desktop_entry().map_err(|error| {
+            PlatformPortError::DefaultEditorNotSet(format!(
+                "Its desktop entry could not be written: {error}."
+            ))
+        })?;
+        Self::set_default_handler(Path::new("xdg-mime"), Self::desktop_id(), mime_types)
+    }
+
+    /// Runs `<helper> default <desktop_id> <type>` for each type and stops at
+    /// the first one the helper could not start for or did not accept.
+    fn set_default_handler(
+        helper: &Path,
+        desktop_id: &str,
+        mime_types: &[&str],
+    ) -> Result<(), PlatformPortError> {
+        for mime in mime_types {
+            let output = std::process::Command::new(helper)
+                .args(["default", desktop_id, mime])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+                .output()
+                .map_err(|error| PlatformPortError::ProcessLaunchFailed {
+                    executable: helper.to_path_buf(),
+                    reason: error.to_string(),
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(PlatformPortError::ProcessLaunchFailed {
+                    executable: helper.to_path_buf(),
+                    reason: if stderr.is_empty() {
+                        format!("The default application for {mime} was not changed ({}).", output.status)
+                    } else {
+                        stderr
+                    },
+                });
+            }
         }
         Ok(())
     }
@@ -436,7 +462,11 @@ impl LinuxDefaultEditorRegistration {
             .join("applications");
         std::fs::create_dir_all(&applications)?;
         let exe = std::env::current_exe()?;
-        let mime: String = Self::DECLARED_TYPES.iter().map(|t| format!("{t};")).collect();
+        let mime: String = Self::TEX_TYPES
+            .iter()
+            .chain(Self::MARKDOWN_TYPES)
+            .map(|t| format!("{t};"))
+            .collect();
         // Desktop Entry spec: inside a double-quoted Exec argument, `\`, `"`,
         // `` ` `` and `$` are backslash-escaped, and a literal `%` doubles
         // (field codes like `%u` must still reach the launcher verbatim).
@@ -624,6 +654,91 @@ mod tests {
     use super::*;
     use app_ports::WorkspaceOpening;
 
+    /// A stub written while another test forks can fail to exec with
+    /// "Text file busy", so tests that start processes take turns.
+    static SPAWNING: Mutex<()> = Mutex::new(());
+
+    fn helper_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("xdg-mime");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[test]
+    fn default_handler_reports_a_missing_or_failing_helper() {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pitex-xdg-mime-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing-xdg-mime");
+        let types = LinuxDefaultEditorRegistration::TEX_TYPES;
+
+        let error = LinuxDefaultEditorRegistration::set_default_handler(&missing, "p.desktop", types)
+            .unwrap_err();
+        assert!(matches!(&error, PlatformPortError::ProcessLaunchFailed { executable, .. } if executable == &missing));
+
+        let failing = helper_script(&dir, "exit 4");
+        let error = LinuxDefaultEditorRegistration::set_default_handler(&failing, "p.desktop", types)
+            .unwrap_err();
+        assert!(error.to_string().contains("text/x-tex"), "{error}");
+
+        let quiet = helper_script(&dir, "echo 'xdg-mime: no such desktop file' >&2; exit 4");
+        let error = LinuxDefaultEditorRegistration::set_default_handler(&quiet, "p.desktop", types)
+            .unwrap_err();
+        assert!(error.to_string().contains("no such desktop file"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_desktop_entry_is_reported_as_such() {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("pitex-desktop-entry-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("system")).unwrap();
+        let blocked = base.join("data-home-is-a-file");
+        std::fs::write(&blocked, "").unwrap();
+
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        let prev_dirs = std::env::var_os("XDG_DATA_DIRS");
+        std::env::set_var("XDG_DATA_HOME", &blocked);
+        std::env::set_var("XDG_DATA_DIRS", base.join("system"));
+        let result = LinuxDefaultEditorRegistration::register_as_default();
+        for (key, value) in [("XDG_DATA_HOME", prev_data), ("XDG_DATA_DIRS", prev_dirs)] {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        let error = result.unwrap_err();
+        assert!(matches!(error, PlatformPortError::DefaultEditorNotSet(_)), "{error:?}");
+        assert!(error.to_string().contains("desktop entry"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_handler_claims_each_type_of_the_chosen_button() {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pitex-xdg-mime-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls.log");
+        let helper = helper_script(&dir, &format!("echo \"$*\" >> '{}'", log.display()));
+        let calls = |types: &[&str]| {
+            let _ = std::fs::remove_file(&log);
+            LinuxDefaultEditorRegistration::set_default_handler(&helper, "p.desktop", types).unwrap();
+            std::fs::read_to_string(&log).unwrap()
+        };
+        assert_eq!(
+            calls(LinuxDefaultEditorRegistration::TEX_TYPES),
+            "default p.desktop text/x-tex\ndefault p.desktop text/x-bib\n"
+        );
+        assert_eq!(
+            calls(LinuxDefaultEditorRegistration::MARKDOWN_TYPES),
+            "default p.desktop text/markdown\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn trash_items_rejects_empty_and_missing_paths() {
         let opener = LinuxWorkspaceOpener;
@@ -637,6 +752,7 @@ mod tests {
 
     #[test]
     fn trash_items_moves_file_and_folder_to_xdg_trash_not_permanent_delete() {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("pitex-trash-test-{}", Uuid::new_v4()));
         let data_home = base.join("data");
         let work = base.join("work");

@@ -2860,9 +2860,16 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
     make_default.set_title(&tr(lang, "settings.compile.make_default_editor"));
     make_default.set_subtitle(&tr(lang, "settings.compile.make_default_note"));
     make_default.set_activatable(true);
-    make_default.connect_activated(|_| {
-        let _ = PlatformDefaultEditorRegistration::register_as_default();
-    });
+    {
+        let window = window.downgrade();
+        make_default.connect_activated(move |_| {
+            if let (Err(error), Some(window)) =
+                (PlatformDefaultEditorRegistration::register_as_default(), window.upgrade())
+            {
+                window.add_toast(adw::Toast::new(&error.to_string()));
+            }
+        });
+    }
     default_group.add(&make_default);
     compile.add(&default_group);
     window.add(&compile);
@@ -2952,8 +2959,14 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
         make_default.set_title(&tr(lang, "settings.markdown.make_default_editor"));
         make_default.set_subtitle(&tr(lang, "settings.markdown.make_default_note"));
         make_default.set_activatable(true);
-        make_default.connect_activated(|_| {
-            let _ = PlatformDefaultEditorRegistration::register_markdown_as_default();
+        let window = window.downgrade();
+        make_default.connect_activated(move |_| {
+            if let (Err(error), Some(window)) = (
+                PlatformDefaultEditorRegistration::register_markdown_as_default(),
+                window.upgrade(),
+            ) {
+                window.add_toast(adw::Toast::new(&error.to_string()));
+            }
         });
         default_group.add(&make_default);
         markdown.add(&default_group);

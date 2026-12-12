@@ -655,14 +655,21 @@ impl WindowsDefaultEditorRegistration {
         // the choice can be changed. With no UserChoice the class default
         // applies immediately and the detour is unnecessary.
         if extensions.iter().any(|e| Self::claimed_elsewhere(e)) {
-            shell_open(std::ffi::OsStr::new("ms-settings:defaultapps"))
-                .map_err(|_| PlatformPortError::InvalidCapability)?;
+            shell_open(std::ffi::OsStr::new("ms-settings:defaultapps")).map_err(|_| {
+                PlatformPortError::DefaultEditorNotSet(
+                    "Windows Settings did not open its Default apps page.".to_string(),
+                )
+            })?;
         }
         Ok(())
     }
 
     fn register(extensions: &[&str]) -> Result<(), PlatformPortError> {
-        let exe = std::env::current_exe().map_err(|_| PlatformPortError::InvalidCapability)?;
+        let exe = std::env::current_exe().map_err(|error| {
+            PlatformPortError::DefaultEditorNotSet(format!(
+                "The location of its executable is unknown: {error}."
+            ))
+        })?;
         let command = format!("\"{}\" \"%1\"", exe.to_string_lossy());
         for extension in extensions {
             let progid = format!("{}{extension}", identity::current().windows_progid_prefix);
