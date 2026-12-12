@@ -59,8 +59,9 @@ public actor MacFileCapabilityBroker: FileCapabilityBroker {
             throw PlatformPortError.accessDenied(url)
         }
         do {
+            // A read-write scope cannot be bookmarked for a file this user may not write.
             let bookmark = try url.bookmarkData(
-                options: .withSecurityScope,
+                options: access == .readOnly ? [.withSecurityScope, .securityScopeAllowOnlyReadAccess] : .withSecurityScope,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
