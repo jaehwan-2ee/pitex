@@ -432,7 +432,9 @@ struct TeXProjectResolver {
             }
             // `\includegraphics{#1}` in a style defines a macro; it names no figure.
             let isStyle = ["sty", "cls"].contains(file.pathExtension.lowercased())
-            let searched = directories + graphicsPaths.map { base.appendingPathComponent($0) }
+            // The file's own `\graphicspath` is the one in force where it is
+            // read; the others are a fallback for chapters that set none.
+            let searched = directories + (info.graphicsPaths + graphicsPaths).map { base.appendingPathComponent($0) }
             for name in info.graphicsNames {
                 if let target = graphic(name, in: searched) {
                     push(target)
@@ -457,15 +459,17 @@ struct TeXProjectResolver {
         let searchDirectories = [base, file.deletingLastPathComponent()]
             + mainGraphicsPaths.map { base.appendingPathComponent($0) }
             + (fileInfo(file)?.graphicsPaths ?? []).map { base.appendingPathComponent($0) }
-        return graphic(name, in: searchDirectories)
+        return graphic(name, in: searchDirectories).map { canonical($0) }
     }
 
-    private mutating func graphic(_ name: String, in searchDirectories: [URL]) -> URL? {
+    /// The first file TeX would read for `name`, under the name it reads it
+    /// by: a link keeps its own name, which a flattened paper still uses.
+    private func graphic(_ name: String, in searchDirectories: [URL]) -> URL? {
         let extensions = ["pdf", "png", "jpg", "jpeg", "eps", "svg"]
         let known = extensions.contains((name as NSString).pathExtension.lowercased())
         let names = known ? [name] : extensions.map { name + "." + $0 } + [name]
         let candidates = searchDirectories.flatMap { directory in names.map { directory.appendingPathComponent($0) } }
-        return candidates.first { Self.isReadableFile($0) }.map { canonical($0) }
+        return candidates.first { Self.isReadableFile($0) }?.standardizedFileURL
     }
 
     private static let includegraphicsRegex = try? NSRegularExpression(pattern: #"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#)
