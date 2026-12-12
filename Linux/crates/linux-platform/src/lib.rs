@@ -410,7 +410,11 @@ impl LinuxDefaultEditorRegistration {
     }
 
     fn claim(mime_types: &[&str]) -> Result<(), PlatformPortError> {
-        Self::ensure_desktop_entry().map_err(|_| PlatformPortError::InvalidCapability)?;
+        Self::ensure_desktop_entry().map_err(|error| {
+            PlatformPortError::DefaultEditorNotSet(format!(
+                "Its desktop entry could not be written: {error}."
+            ))
+        })?;
         Self::set_default_handler(Path::new("xdg-mime"), Self::desktop_id(), mime_types)
     }
 
@@ -684,6 +688,32 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("no such desktop file"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_desktop_entry_is_reported_as_such() {
+        let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("pitex-desktop-entry-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("system")).unwrap();
+        let blocked = base.join("data-home-is-a-file");
+        std::fs::write(&blocked, "").unwrap();
+
+        let prev_data = std::env::var_os("XDG_DATA_HOME");
+        let prev_dirs = std::env::var_os("XDG_DATA_DIRS");
+        std::env::set_var("XDG_DATA_HOME", &blocked);
+        std::env::set_var("XDG_DATA_DIRS", base.join("system"));
+        let result = LinuxDefaultEditorRegistration::register_as_default();
+        for (key, value) in [("XDG_DATA_HOME", prev_data), ("XDG_DATA_DIRS", prev_dirs)] {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        let error = result.unwrap_err();
+        assert!(matches!(error, PlatformPortError::DefaultEditorNotSet(_)), "{error:?}");
+        assert!(error.to_string().contains("desktop entry"), "{error}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
