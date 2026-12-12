@@ -3,6 +3,7 @@
 
 use document_session_core::{DocumentMutation, DocumentSaveState};
 use pitex_shell::model::{WorkspaceMessage, WorkspaceModel, WorkspacePhase};
+use project_core::search::SearchOptions;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -117,6 +118,21 @@ fn reselecting_a_superseded_file_keeps_its_session() {
     let held = model.registry.session(&root, session.path()).unwrap().unwrap();
     assert!(held.same_session(&session), "the registry lost the active tab's session");
     assert_eq!(model.registry.count(), 1);
+}
+
+/// E2: Replace all writes only the open project's files. A path from a
+/// closed project with the same relative name stays untouched.
+#[test]
+fn replace_all_writes_only_files_of_the_open_project() {
+    let (mut model, _dir, [a, _, _]) = project("replace-scope");
+    let (_closed, _closed_dir, [closed_a, _, _]) = project("replace-scope-closed");
+    let options = SearchOptions { query: "disk".into(), ..Default::default() };
+    let done = model
+        .replace_in_project(&[closed_a.clone(), a.clone()], &options, "memory", None)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&closed_a).unwrap(), "a on disk\n", "Replace wrote a closed project");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on memory\n");
+    assert_eq!((done.files, done.matches), (1, 1));
 }
 
 /// A save that fails keeps the workspace and its unsaved text on screen, as
