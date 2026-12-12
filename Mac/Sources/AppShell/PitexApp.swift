@@ -3299,7 +3299,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated private static func modificationTime(_ file: URL) -> Double {
-        (try? file.resourceValues(forKeys: [.contentModificationDateKey])
+        // A fresh URL: the long-lived projectFiles instances keep their cached
+        // date off the main run loop, so a file edited outside the editor kept
+        // its old TODO and label cache entries.
+        (try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.contentModificationDateKey])
             .contentModificationDate?.timeIntervalSince1970) ?? 0
     }
 

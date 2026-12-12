@@ -131,10 +131,11 @@ import ProjectCore
 
         // 4. Sidebar TODO edits and Replace All touch only what the row or preview showed.
         let fm = FileManager.default
+        var waitState: () -> String = { "" }
         func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
             let deadline = ContinuousClock.now + .seconds(15)
             while !condition() {
-                require(ContinuousClock.now < deadline, "Timed out: \(what)")
+                require(ContinuousClock.now < deadline, "Timed out: \(what) \(waitState())")
                 try await Task.sleep(for: .milliseconds(25))
             }
         }
@@ -170,6 +171,7 @@ import ProjectCore
             view.didChangeText()
             try await waitUntil("editor publishes its text") { edits.documentSnapshot?.text == text }
         }
+        waitState = { "todos=\(edits.todoItems.map { "\($0.file):\($0.line):\($0.done):\($0.text.debugDescription)" })" }
         try await waitUntil("TODO scan") { edits.todoItems.count == 5 }
 
         // 4a. Active file: an inline TODO leaves its TeX (and a gluing %), a stale row changes nothing.
