@@ -7,9 +7,11 @@ No prompts or model requests; the agent process is disabled.
 """
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 repo = Path(__file__).resolve().parent.parent
 products = Path(sys.argv[1]).resolve()
@@ -17,6 +19,7 @@ check = r'''
 import AppKit
 import BuildCore
 import PDFKit
+import ProjectFeature
 import SyncTeXCore
 
 @main struct Check {
@@ -183,6 +186,54 @@ import SyncTeXCore
         for _ in 0..<100 where workspace.projectWordCount != nil { try await Task.sleep(for: .milliseconds(50)) }
         require(workspace.projectWordCount == nil, "A file outside the pinned target's tree has no project word count")
 
+        // Submission bundle: each chapter's own \graphicspath finds its own
+        // plot.png and a linked figure ships under its own name, so the staged
+        // entries compile, with and without flattening, in both chapter orders.
+        guard case let .inherit(texEnvironment) = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:])),
+              let texPath = texEnvironment["PATH"] else { fatalError("build environment has no PATH") }
+        func compiles(_ directory: URL, _ main: String) throws -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["pdflatex", "-interaction=nonstopmode", main]
+            process.environment = ProcessInfo.processInfo.environment.merging(["PATH": texPath]) { $1 }
+            process.currentDirectoryURL = directory
+            process.standardOutput = FileHandle.nullDevice
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }
+        let figures = root.appendingPathComponent("figures")
+        for order in ["ab", "ba"] {
+            let main = figures.appendingPathComponent(order + ".tex")
+            require(try compiles(figures, main.lastPathComponent), "\(order).tex must compile in place")
+            var submission = TeXProjectResolver()
+            let (files, missing) = submission.submissionInputs(for: main)
+            require(missing.isEmpty, "\(order).tex has no missing figures, got \(missing)")
+            var variants: [String?] = [nil]
+            if let flattened = SubmissionBundle.flatten(root: figures, main: main, files: files, bbl: nil, path: texPath) {
+                variants.append(flattened)
+            } else { print("NOTE latexpand did not flatten \(order).tex") }
+            for flattened in variants {
+                let entries = SubmissionBundle.bundleEntries(root: figures, main: main, files: files, flattened: flattened, bbl: nil)
+                let names = Set(entries.map { $0.path })
+                require(names.isSuperset(of: ["A/plot.png", "B/plot.png", "current.png", "figs/logo.png"]),
+                        "\(order).tex bundle must hold both plots, the linked name and the main graphicspath figure, got \(names.sorted())")
+                let stage = root.appendingPathComponent("staged-\(order)-\(flattened == nil ? "plain" : "flat")")
+                for (path, data) in entries {
+                    let target = stage.appendingPathComponent(path)
+                    try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try data.write(to: target)
+                }
+                require(try compiles(stage, main.lastPathComponent),
+                        "The \(flattened == nil ? "plain" : "flattened") \(order).tex bundle must compile on its own")
+            }
+        }
+        var imports = TeXProjectResolver()
+        let imported = imports.submissionInputs(for: figures.appendingPathComponent("imported.tex"))
+        require(imported.missingFigures.isEmpty && imported.files.map(\.path).contains(figures.appendingPathComponent("parts/diagram.png").path),
+                "A \\subimport figure resolves from its import path, got \(imported)")
+        print("PASS submission figures follow each chapter's graphicspath and keep linked names")
+
         if CommandLine.arguments.count > 2 {
             let actual = URL(fileURLWithPath: CommandLine.arguments[2])
             let intro = actual.appendingPathComponent("Body/01-Introduction.tex")
@@ -246,6 +297,26 @@ MainTarget.
     write('roots/chapters/hinted.tex', '% !TeX root = "../second"\nExplicit source.\n')
     write('roots/chapters/cycle-a.tex', '% !TeX root = cycle-b.tex\n')
     write('roots/chapters/cycle-b.tex', '% !TeX root = cycle-a.tex\n')
+    def png(name, width):
+        rows = b''.join(b'\0' + b'\x80' * width for _ in range(2))
+        chunk = lambda kind, data: struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', width, 2, 8, 0, 0, 0, 0))
+                      + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+    png('figures/A/plot.png', 1)
+    png('figures/B/plot.png', 2)
+    png('figures/figs/logo.png', 3)
+    png('figures/parts/diagram.png', 4)
+    os.symlink('A/plot.png', root / 'figures/current.png')
+    for order in ['ab', 'ba']:
+        chapters = ''.join('\\input{chapters/' + c + '}\n' for c in order)
+        write('figures/' + order + '.tex', '\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{figs/}}\n'
+              '\\begin{document}\n\\includegraphics{logo}\n' + chapters + '\\includegraphics{current}\n\\end{document}\n')
+    for c in 'ab':
+        write('figures/chapters/' + c + '.tex', '\\graphicspath{{' + c.upper() + '/}}\n\\includegraphics{plot}\n')
+    write('figures/imported.tex', '\\documentclass{article}\n\\usepackage{graphicx,import}\n\\begin{document}\n\\subimport{parts/}{c}\n\\end{document}\n')
+    write('figures/parts/c.tex', '\\includegraphics{diagram}\n')
     source = root / 'Check.swift'; source.write_text(check)
     app_main = repo / 'Mac/Sources/AppShell/PitexApp.swift'
     stripped = root / 'PitexApp.swift'; stripped.write_text(app_main.read_text().replace('@main\nstruct PitexApp', 'struct PitexApp'))

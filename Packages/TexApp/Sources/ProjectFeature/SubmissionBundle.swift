@@ -651,11 +651,13 @@ public enum SubmissionBundle {
     }
 
     /// Assembles relative archive paths and contents for the bundle.
-    /// Files outside `root` are skipped; when a nested manuscript references
-    /// project assets in parent directories (e.g. `../plot.pdf`), the archive
-    /// base widens to their common ancestor inside `root`. TeX files are
-    /// comment-stripped; when `flattened` is provided, only `main` is emitted
-    /// as `.tex` (stripped).
+    /// Each file ships under the path it is given, which for a linked figure
+    /// is the name the sources use, with its target's bytes. Files whose path
+    /// or target lies outside `root` are skipped; when a nested manuscript
+    /// references project assets in parent directories (e.g. `../plot.pdf`),
+    /// the archive base widens to their common ancestor inside `root`. TeX
+    /// files are comment-stripped; when `flattened` is provided, only `main`
+    /// is emitted as `.tex` (stripped).
     public static func bundleEntries(
         root: URL,
         main: URL,
@@ -669,8 +671,8 @@ public enum SubmissionBundle {
         guard mainStd.path.hasPrefix(rootPrefix) else { return [] }
 
         let inRoot = files
-            .map { $0.resolvingSymlinksInPath().standardizedFileURL }
-            .filter { $0.path.hasPrefix(rootPrefix) }
+            .map(\.standardizedFileURL)
+            .filter { $0.path.hasPrefix(rootPrefix) && $0.resolvingSymlinksInPath().path.hasPrefix(rootPrefix) }
 
         var baseDir = mainStd.deletingLastPathComponent()
         for url in inRoot {
@@ -746,6 +748,12 @@ public enum SubmissionBundle {
         let bbl = try bblURL(main: main, root: root, files: files, path: path)
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
         let entries = bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
+        // A link inside the root to a file outside it is left out of the bundle.
+        let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
+        let leaving = files.map(\.standardizedFileURL).filter {
+            $0.path.hasPrefix(rootPrefix) && !$0.resolvingSymlinksInPath().path.hasPrefix(rootPrefix)
+        }
 
         let fm = FileManager.default
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bundle-\(UUID().uuidString)", isDirectory: true)
@@ -788,6 +796,10 @@ public enum SubmissionBundle {
                 userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(code))]
             )
         }
-        return Report(files: entries.count, latexpand: flattened != nil, missingFigures: missingFigures)
+        return Report(
+            files: entries.count,
+            latexpand: flattened != nil,
+            missingFigures: missingFigures + leaving.map { String($0.path.dropFirst(rootPrefix.count)) }
+        )
     }
 }

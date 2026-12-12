@@ -347,4 +347,43 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertEqual(result.keys.sorted(), ["paper/main.tex", "plot.pdf"])
         XCTAssertEqual(result["plot.pdf"], "%PDF-1.4 root plot")
     }
+
+    func testLinkedFiguresShipUnderTheNamesTheSourcesUse() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-links-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+        let root = base.appendingPathComponent("project", isDirectory: true)
+        let main = root.appendingPathComponent("main.tex")
+        try fm.createDirectory(at: root.appendingPathComponent("A"), withIntermediateDirectories: true)
+        try "\\documentclass{article}\n".write(to: main, atomically: true, encoding: .utf8)
+        try "%PDF-1.4 A plot".write(to: root.appendingPathComponent("A/plot.pdf"), atomically: true, encoding: .utf8)
+        try "OUTSIDE".write(to: base.appendingPathComponent("outside.pdf"), atomically: true, encoding: .utf8)
+        // Two aliases of one in-root figure, and one link that leaves the root.
+        for (name, target) in [("current.pdf", "A/plot.pdf"), ("again.pdf", "A/plot.pdf"), ("leak.pdf", "../outside.pdf")] {
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        let files = [main] + ["current.pdf", "again.pdf", "A/plot.pdf", "leak.pdf"].map { root.appendingPathComponent($0) }
+
+        let result = entries(SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil))
+        XCTAssertEqual(result.keys.sorted(), ["A/plot.pdf", "again.pdf", "current.pdf", "main.tex"])
+        XCTAssertEqual(result["current.pdf"], "%PDF-1.4 A plot")
+        XCTAssertEqual(result["again.pdf"], "%PDF-1.4 A plot")
+        XCTAssertFalse(result.values.contains("OUTSIDE"))
+
+        #if os(macOS)
+        let zip = base.appendingPathComponent("out.zip")
+        let report = try SubmissionBundle.export(
+            root: root, main: main, files: files, missingFigures: [], destination: zip, path: "/nonexistent"
+        )
+        XCTAssertEqual(report.missingFigures, ["leak.pdf"])
+        let unzipped = base.appendingPathComponent("unzipped")
+        let ditto = try Process.run(URL(fileURLWithPath: "/usr/bin/ditto"), arguments: ["-x", "-k", zip.path, unzipped.path])
+        ditto.waitUntilExit()
+        let current = unzipped.appendingPathComponent("current.pdf")
+        XCTAssertNil(try? fm.destinationOfSymbolicLink(atPath: current.path), "a link must ship as a regular file")
+        XCTAssertEqual(try String(contentsOf: current, encoding: .utf8), "%PDF-1.4 A plot")
+        XCTAssertFalse(fm.fileExists(atPath: unzipped.appendingPathComponent("leak.pdf").path))
+        #endif
+    }
 }
