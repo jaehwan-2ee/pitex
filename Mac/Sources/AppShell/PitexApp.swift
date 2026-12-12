@@ -4072,7 +4072,10 @@ final class WorkspaceModel: ObservableObject {
         case saved
         /// A registered session holds unsaved edits: never written.
         case dirty
-        case notWritten
+        /// The transform left the file as it was.
+        case unchanged
+        /// The file could not be read, or the save did not land.
+        case failed
     }
 
     /// Rewrites a non-active file: reads disk, applies `transform` (`nil`
@@ -4082,24 +4085,34 @@ final class WorkspaceModel: ObservableObject {
     /// than clobbering unsaved work.
     private func transformFileOnDisk(_ url: URL, _ transform: (String) -> String?) async -> DiskTransform {
         guard let root = projectURL,
-              let relative = try? Self.relativePath(for: url, root: root) else { return .notWritten }
+              let relative = try? Self.relativePath(for: url, root: root) else { return .failed }
         if await !todoSessionIsClean(relative: relative) { return .dirty }
         var saved = false
         do {
             // Read-check-write as one step against a remote sync commit.
             await MirrorWrites.shared.enter()
             defer { MirrorWrites.shared.leave() }
-            guard let diskText = try? Self.readExactUTF8(url),
-                  let updated = transform(diskText) else { return .notWritten }
+            guard let diskText = try? Self.readExactUTF8(url) else { return .failed }
+            guard let updated = transform(diskText) else { return .unchanged }
             if case .saved = FoundationAtomicDocumentStore().save(
                 text: updated,
                 to: url,
                 expectedBaselineHash: .hashing(diskText)
             ) { saved = true }
         }
-        guard saved else { return .notWritten }
+        guard saved else { return .failed }
         await processDiskChange(url)
         return .saved
+    }
+
+    /// The warning for files a Rename Label or Replace all could not
+    /// change, by project-relative path.
+    private func writeFailedNote(_ failed: [URL]) -> String? {
+        guard !failed.isEmpty else { return nil }
+        let names = failed.map { url in
+            projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
+        }
+        return String(format: String(localized: "project.write_failed"), names.joined(separator: ", "))
     }
 
     /// Rewrites a comment line in a non-active file.
@@ -4309,20 +4322,28 @@ final class WorkspaceModel: ObservableObject {
                 files += 1
             }
         }
-        var written: [URL] = []
+        var written: [URL] = [], failed: [URL] = []
         for file in affected {
             var replaced = 0
-            if case .saved = await transformFileOnDisk(file.url, { text in
+            switch await transformFileOnDisk(file.url, { text in
                 let renamed = ProjectLanguageIndex.renameLabel(in: text, from: old, to: new)
                 replaced = renamed.count
                 return renamed.count > 0 ? renamed.text : nil
             }) {
+            case .saved:
                 count += replaced
                 files += 1
                 written.append(file.url)
+            case .failed:
+                failed.append(file.url)
+            case .dirty, .unchanged:
+                break
             }
         }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
+        if let failure = writeFailedNote(failed) {
+            note += "\n" + failure
+        }
         if let failure = await uploadDiskEdits(written) {
             note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)
         }
@@ -4583,7 +4604,7 @@ final class WorkspaceModel: ObservableObject {
     func confirmProjectReplace() async {
         guard let replacement = projectReplacePreview, let options = projectSearchOptions else { return }
         projectReplacePreview = nil
-        var files = 0, matches = 0, skipped = 0, written: [URL] = []
+        var files = 0, matches = 0, skipped = 0, written: [URL] = [], failed: [URL] = []
         for file in projectSearchResults {
             if isActiveDocument(file.url) {
                 guard let textView = environment?.editor.textView,
@@ -4611,13 +4632,18 @@ final class WorkspaceModel: ObservableObject {
                 written.append(file.url)
             case .dirty:
                 skipped += 1
-            case .notWritten:
+            case .failed:
+                failed.append(file.url)
+            case .unchanged:
                 break
             }
         }
         var note = String(format: String(localized: "search.project.replaced"), matches, files)
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
+        }
+        if let failure = writeFailedNote(failed) {
+            note += "\n" + failure
         }
         if let failure = await uploadDiskEdits(written) {
             note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)

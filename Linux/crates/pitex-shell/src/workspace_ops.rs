@@ -1166,6 +1166,9 @@ fn strip_extension_ci<'a>(path: &'a str, ext: &str) -> &'a str {
 pub struct FileReferenceUpdate {
     pub file: PathBuf,
     pub replacements: usize,
+    /// The text the update was planned from: applied only while the file
+    /// still holds it.
+    pub original_text: String,
     pub updated_text: String,
 }
 
@@ -1427,6 +1430,7 @@ pub fn plan_reference_updates(
             updates.push(FileReferenceUpdate {
                 file: file_path.clone(),
                 replacements: count,
+                original_text: text.clone(),
                 updated_text: updated,
             });
         }

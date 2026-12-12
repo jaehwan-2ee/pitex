@@ -318,7 +318,10 @@ enum DiskTransform {
     Saved,
     /// An open session holds unsaved changes: never written.
     Dirty,
-    NotWritten,
+    /// The transform left the file as it was.
+    Unchanged,
+    /// The file could not be read, or the save did not land.
+    Failed,
 }
 
 /// One file's project-search hits.
@@ -344,6 +347,8 @@ pub struct ProjectReplace {
     pub matches: usize,
     /// Open files with unsaved changes that are not the active editor.
     pub skipped: Vec<PathBuf>,
+    /// Files that needed the change but could not be read or saved.
+    pub failed: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -4378,12 +4383,12 @@ impl WorkspaceModel {
         // released before `process_disk_change`, which may write itself.
         let outcome = {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
-            let Ok(disk) = Self::read_exact_utf8(url) else { return DiskTransform::NotWritten };
-            let Some(new_text) = transform(&disk) else { return DiskTransform::NotWritten };
+            let Ok(disk) = Self::read_exact_utf8(url) else { return DiskTransform::Failed };
+            let Some(new_text) = transform(&disk) else { return DiskTransform::Unchanged };
             AtomicDocumentStore::new().save(&new_text, url, Some(DiskContentHash::hashing(&disk)))
         };
         if !matches!(outcome, DocumentSaveOutcome::Saved(_)) {
-            return DiskTransform::NotWritten;
+            return DiskTransform::Failed;
         }
         if self.remote.is_some() {
             self.pending_disk_uploads.insert(url.to_path_buf());
@@ -4511,7 +4516,8 @@ impl WorkspaceModel {
                     done.matches += count;
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
-                DiskTransform::NotWritten => {}
+                DiskTransform::Failed => done.failed.push(url.clone()),
+                DiskTransform::Unchanged => {}
             }
         }
         self.push_remote();
@@ -4726,7 +4732,11 @@ impl WorkspaceModel {
                     done.skipped.push(url);
                     continue;
                 }
-                DiskTransform::NotWritten => continue,
+                DiskTransform::Failed => {
+                    done.failed.push(url);
+                    continue;
+                }
+                DiskTransform::Unchanged => continue,
             }
             done.files += 1;
             done.matches += count;
@@ -4818,7 +4828,7 @@ impl WorkspaceModel {
                     self.push_remote();
                     Ok(false)
                 }
-                DiskTransform::Dirty | DiskTransform::NotWritten => Err(failed()),
+                DiskTransform::Dirty | DiskTransform::Unchanged | DiskTransform::Failed => Err(failed()),
             };
         }
         let outcome = {
@@ -5966,21 +5976,25 @@ impl WorkspaceModel {
 
     /// Applies an automated reference-update text replacement to a non-active
     /// project file (updating a dirty open session in-memory or saving clean /
-    /// closed files atomically on disk).
-    pub fn apply_file_text_update(&mut self, url: &Path, new_text: String) -> bool {
+    /// closed files atomically on disk). False, and nothing written, when the
+    /// file no longer holds `original` (the text the update was planned
+    /// from), its session is in conflict, or the write fails.
+    pub fn apply_file_text_update(&mut self, url: &Path, original: &str, new_text: String) -> bool {
         if let Some(session) = self.session_for_url(url) {
             let snap = session.snapshot();
             if snap.save_state != DocumentSaveState::Clean {
-                return session
-                    .apply(
-                        document_session_core::DocumentMutation::ReplaceText(new_text),
-                        snap.revision,
-                    )
-                    .is_ok();
+                return snap.save_state != DocumentSaveState::Conflicted
+                    && snap.text == original
+                    && session
+                        .apply(
+                            document_session_core::DocumentMutation::ReplaceText(new_text),
+                            snap.revision,
+                        )
+                        .is_ok();
             }
         }
         matches!(
-            self.transform_file_on_disk(url, |_| Some(new_text)),
+            self.transform_file_on_disk(url, |disk| (disk == original).then_some(new_text)),
             DiskTransform::Saved
         )
     }

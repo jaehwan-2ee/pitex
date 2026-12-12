@@ -221,6 +221,7 @@
 "search.project.preview" = "Thay thế %1$ld kết quả trong %2$ld tệp?";
 "search.project.replaced" = "Đã thay thế %1$ld kết quả trong %2$ld tệp.";
 "search.project.skipped" = "Đã bỏ qua %ld tệp (thay đổi chưa lưu)";
+"project.write_failed" = "Không thay đổi được vì không đọc hoặc lưu được: %@";
 "search.project.truncated" = "Kết quả đã bị cắt bớt (hiển thị: %ld)";
 "search.project.unsaved" = "có thay đổi chưa lưu, sẽ bỏ qua";
 "todos.add_help" = "Thêm chú thích % TODO: tại con trỏ";

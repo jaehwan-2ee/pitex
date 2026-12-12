@@ -1,7 +1,8 @@
 //! Project-wide Replace all: closed files are rewritten on disk through the
 //! safe transform path, an open file with unsaved changes that is not the
 //! active editor is never written (and is reported), and the active file
-//! comes back as one editor edit that undoes in one step.
+//! comes back as one editor edit that undoes in one step. A file that
+//! could not be written is named, not counted as a no-op.
 
 use document_session_core::DocumentMutation;
 use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
@@ -109,6 +110,57 @@ fn replace_all_writes_closed_files_skips_unsaved_ones_and_edits_the_active_one()
     assert_eq!(std::fs::read_to_string(&active).unwrap(), "é cat\nkeep\ncat end\n");
     assert_eq!(done.active_edits, [(2..14, "dog\nkeep\ndog".to_string())]);
     assert_eq!((done.files, done.matches), (2, 3));
+}
+
+#[test]
+fn replace_all_reports_a_file_it_could_not_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut model, dir, _active, _dirty, closed) = project("unwritable");
+    let locked_dir = dir.0.join("chapter");
+    std::fs::create_dir_all(&locked_dir).unwrap();
+    let locked = locked_dir.join("locked.tex");
+    std::fs::write(&locked, "cat in a locked chapter\n").unwrap();
+    model.project_files.push(locked.clone());
+    let files = vec![closed.clone(), locked.clone()];
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let root = std::fs::write(locked_dir.join("probe"), b"").is_ok();
+    let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        return;
+    }
+
+    assert_eq!(std::fs::read_to_string(&locked).unwrap(), "cat in a locked chapter\n");
+    assert_eq!(done.failed, vec![locked.clone()], "the unwritten file must be named");
+    assert_eq!((done.files, done.matches), (1, 1));
+
+    let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&locked).unwrap(), "dog in a locked chapter\n");
+    assert!(done.failed.is_empty(), "a file with nothing left to replace is not a failure: {:?}", done.failed);
+    assert_eq!((done.files, done.matches), (1, 1));
+}
+
+/// Update References writes a whole planned text, so a file that changed
+/// after the plan (the prompt waits for the user) keeps that change.
+#[test]
+fn a_reference_update_writes_only_a_file_that_still_holds_the_planned_text() {
+    let (mut model, _dir, _active, dirty, closed) = project("planned");
+    let draft = model.registered_sessions.iter().find(|s| s.path().raw_value() == "dirty.tex").unwrap().clone();
+
+    std::fs::write(&closed, "a cat, a concat\nAppended elsewhere.\n").unwrap();
+    assert!(!model.apply_file_text_update(&closed, "a cat, a concat\n", "planned\n".into()));
+    assert_eq!(std::fs::read_to_string(&closed).unwrap(), "a cat, a concat\nAppended elsewhere.\n");
+
+    let revision = draft.snapshot().revision;
+    draft.apply(DocumentMutation::ReplaceText("cat draft\ntyped meanwhile\n".into()), revision).unwrap();
+    assert!(!model.apply_file_text_update(&dirty, "cat draft\n", "planned\n".into()));
+    assert_eq!(draft.snapshot().text, "cat draft\ntyped meanwhile\n");
+
+    assert!(model.apply_file_text_update(&closed, "a cat, a concat\nAppended elsewhere.\n", "planned\n".into()));
+    assert_eq!(std::fs::read_to_string(&closed).unwrap(), "planned\n");
+    assert!(model.apply_file_text_update(&dirty, "cat draft\ntyped meanwhile\n", "planned\n".into()));
+    assert_eq!(draft.snapshot().text, "planned\n");
+    assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "cat on disk\n", "an unsaved buffer takes the update in memory");
 }
 
 #[test]

@@ -240,6 +240,7 @@
 "search.project.preview" = "¿Reemplazar todo? Coincidencias: %1$ld · Archivos: %2$ld";
 "search.project.replaced" = "Reemplazado. Coincidencias: %1$ld · Archivos: %2$ld";
 "search.project.skipped" = "Omitidos (cambios sin guardar): %ld";
+"project.write_failed" = "No se modificó porque no se pudo leer ni guardar: %@";
 "search.project.truncated" = "Resultados truncados (mostrados: %ld)";
 "search.project.unsaved" = "cambios sin guardar, se omitirá";
 "todos.add_help" = "Añadir un comentario % TODO: en el cursor";

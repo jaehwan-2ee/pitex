@@ -1652,6 +1652,7 @@ impl AppState {
     pub fn apply_reference_updates(&mut self, updates: Vec<FileReferenceUpdate>) {
         let mut applied_files = 0usize;
         let mut applied_refs = 0usize;
+        let mut skipped = Vec::new();
         let active_norm = self
             .model
             .active_document_url
@@ -1662,6 +1663,11 @@ impl AppState {
             let is_active = active_norm.as_ref() == Some(&standardize(update.file.clone()));
             if is_active {
                 if let Some(editor) = self.editor.clone() {
+                    // The prompt waits for the user: text typed meanwhile wins.
+                    if editor.text() != update.original_text {
+                        skipped.push(update.file);
+                        continue;
+                    }
                     let buffer = editor.buffer().clone();
                     buffer.begin_user_action();
                     let (mut start, mut end) = (buffer.start_iter(), buffer.end_iter());
@@ -1676,22 +1682,39 @@ impl AppState {
             }
             if self
                 .model
-                .apply_file_text_update(&update.file, update.updated_text)
+                .apply_file_text_update(&update.file, &update.original_text, update.updated_text)
             {
                 applied_files += 1;
                 applied_refs += update.replacements;
+            } else {
+                skipped.push(update.file);
             }
         }
         self.model.push_remote();
         self.model.refresh_build_target();
         self.model.refresh_structure();
         self.refresh_after_document_change();
+        let mut notes = Vec::new();
         if applied_files > 0 {
-            self.toast(&format!(
+            notes.push(format!(
                 "Updated {applied_refs} {} in {applied_files} {}.",
                 if applied_refs == 1 { "reference" } else { "references" },
                 if applied_files == 1 { "file" } else { "files" }
             ));
+        }
+        if !skipped.is_empty() {
+            let root = self.model.project_url.clone().unwrap_or_default();
+            let names: Vec<String> = skipped
+                .iter()
+                .map(|f| workspace_ops::relative_posix_path(f, &root).unwrap_or_else(|| f.display().to_string()))
+                .collect();
+            notes.push(format!(
+                "Skipped reference updates in files that changed meanwhile or could not be written: {}.",
+                names.join(", ")
+            ));
+        }
+        if !notes.is_empty() {
+            self.toast(&notes.join(" "));
         }
     }
 
@@ -2706,6 +2729,9 @@ mod gtk_tests {
         );
         std::fs::write(project.join("main.tex"), main_tex).unwrap();
         std::fs::write(project.join("chapters/intro.tex"), "\\section{Intro}\n").unwrap();
+        // Closed files that also include it: one changes while the update prompt waits.
+        std::fs::write(project.join("refs.tex"), "\\input{chapters/intro}\n").unwrap();
+        std::fs::write(project.join("notes.tex"), "\\input{chapters/intro}\n").unwrap();
         std::fs::write(project.join("figures/plot.png"), "original-png").unwrap();
         std::fs::write(project.join("refs.bib"), "@article{k,title={T}}\n").unwrap();
         std::fs::write(external.join("plot.png"), "incoming-png").unwrap();
@@ -2918,6 +2944,9 @@ mod gtk_tests {
             .workspace_rename_entry("chapters/intro.tex", "background.tex", true)
             .unwrap();
         drive("ref-update dialog open", Duration::from_secs(5), &|| !dialogs().is_empty());
+        let changed_meanwhile = "\\input{chapters/intro}\nAppended elsewhere.\n";
+        std::fs::write(project.join("refs.tex"), changed_meanwhile).unwrap();
+        crate::app_ui::LAST_TOAST.take();
         #[allow(deprecated)]
         dialogs()[0].response(gtk4::ResponseType::Accept);
         drive("references updated", Duration::from_secs(5), &|| {
@@ -2932,6 +2961,10 @@ mod gtk_tests {
         let updated_main = state.borrow().editor.as_ref().unwrap().text();
         assert!(updated_main.contains("% \\input{chapters/intro}\n"), "{updated_main}");
         assert!(updated_main.contains("\n\\input{chapters/background}\n"), "{updated_main}");
+        assert_eq!(std::fs::read_to_string(project.join("notes.tex")).unwrap(), "\\input{chapters/background}\n");
+        assert_eq!(std::fs::read_to_string(project.join("refs.tex")).unwrap(), changed_meanwhile);
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains("Skipped") && toast.contains("refs.tex") && !toast.contains("notes.tex"), "{toast}");
 
         // 8b. Renaming a file with unsaved edits carries the draft and never saves it (as on the Mac).
         let set_text = |text: &str| {

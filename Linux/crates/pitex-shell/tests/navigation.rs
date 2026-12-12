@@ -251,6 +251,35 @@ fn rename_label_refuses_while_an_unsaved_file_uses_it_then_rewrites_every_file()
 }
 
 #[test]
+fn rename_label_names_a_file_it_could_not_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("rename-unwritable");
+    let main = write(&dir.0.join("main.tex"), "\\section{A}\\label{old}\n");
+    let chapter = write(&dir.0.join("chapters/one.tex"), "See \\ref{old}.\n");
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(dir.0.clone());
+    model.project_files = vec![main.clone(), chapter.clone()];
+    activate(&mut model, &main);
+    let locked = dir.0.join("chapters");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let root = std::fs::write(locked.join("probe"), b"").is_ok();
+    let done = model.rename_label("old", "new", None).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "See \\ref{old}.\n");
+    assert_eq!(done.failed, [chapter.clone()], "the unwritten chapter must be named");
+    assert_eq!((done.files, done.matches), (1, 1), "only the active file changed");
+
+    // The model test never applied the active edit, so `old` is still there to rename.
+    let done = model.rename_label("old", "new", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "See \\ref{new}.\n");
+    assert!(done.failed.is_empty());
+    assert_eq!((done.files, done.matches), (2, 2));
+}
+
+#[test]
 fn quick_open_lists_project_source_files_by_relative_path() {
     let dir = temp_dir("quickopen");
     let main = write(&dir.0.join("main.tex"), "");
