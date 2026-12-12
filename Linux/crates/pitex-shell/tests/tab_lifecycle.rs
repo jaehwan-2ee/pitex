@@ -1,7 +1,7 @@
 //! Tab lifecycle — what a discarded tab leaves behind in the session
 //! registry, and which activation wins when results arrive late.
 
-use document_session_core::{DocumentMutation, DocumentSaveState};
+use document_session_core::{DiskContentHash, DocumentMutation, DocumentSaveState};
 use pitex_shell::model::{OpenFailure, OpenedProject, WorkspaceMessage, WorkspaceModel, WorkspacePhase};
 use pitex_shell::settings::{Preferences, SettingsStore};
 use project_core::search::SearchOptions;
@@ -129,7 +129,7 @@ fn replace_all_writes_only_files_of_the_open_project() {
     let (_closed, _closed_dir, [closed_a, _, _]) = project("replace-scope-closed");
     let options = SearchOptions { query: "disk".into(), ..Default::default() };
     let done = model
-        .replace_in_project(&[closed_a.clone(), a.clone()], &options, "memory", None)
+        .replace_in_project(&[closed_a.clone(), a.clone()].map(|url| (url, DiskContentHash::hashing("a on disk\n"))), &options, "memory", None)
         .unwrap();
     assert_eq!(std::fs::read_to_string(&closed_a).unwrap(), "a on disk\n", "Replace wrote a closed project");
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on memory\n");

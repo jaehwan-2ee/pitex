@@ -4,7 +4,7 @@
 //! comes back as one editor edit that undoes in one step. A file that
 //! could not be written is named, not counted as a no-op.
 
-use document_session_core::DocumentMutation;
+use document_session_core::{DiskContentHash, DocumentMutation};
 use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
 use project_core::search::SearchOptions;
 use std::path::PathBuf;
@@ -57,6 +57,20 @@ fn cat() -> SearchOptions {
     SearchOptions { query: "cat".into(), whole_word: true, ..Default::default() }
 }
 
+/// What a Replace all preview hands back: each file with hits and the hash
+/// of the text it searched.
+fn previewed(model: &WorkspaceModel, options: &SearchOptions) -> Vec<(PathBuf, DiskContentHash)> {
+    WorkspaceModel::search_project_files(model.project_search_inputs(options), options, None)
+        .unwrap()
+        .into_iter()
+        .map(|found| (found.url, found.text_hash))
+        .collect()
+}
+
+fn on_disk(files: &[&PathBuf]) -> Vec<(PathBuf, DiskContentHash)> {
+    files.iter().map(|url| ((*url).clone(), DiskContentHash::hashing(&std::fs::read_to_string(url).unwrap()))).collect()
+}
+
 #[test]
 fn search_reads_live_text_of_open_documents() {
     let (model, _dir, active, dirty, closed) = project("search");
@@ -96,7 +110,8 @@ fn search_reads_only_the_files_the_include_and_exclude_fields_keep() {
 #[test]
 fn replace_all_writes_closed_files_skips_unsaved_ones_and_edits_the_active_one() {
     let (mut model, _dir, active, dirty, closed) = project("replace");
-    let files = vec![active.clone(), dirty.clone(), closed.clone()];
+    let files = previewed(&model, &cat());
+    assert_eq!(files.iter().map(|(url, _)| url).collect::<Vec<_>>(), [&active, &dirty, &closed]);
     let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
 
     assert_eq!(std::fs::read_to_string(&closed).unwrap(), "a dog, a concat\n");
@@ -121,7 +136,7 @@ fn replace_all_reports_a_file_it_could_not_write() {
     let locked = locked_dir.join("locked.tex");
     std::fs::write(&locked, "cat in a locked chapter\n").unwrap();
     model.project_files.push(locked.clone());
-    let files = vec![closed.clone(), locked.clone()];
+    let files = on_disk(&[&closed, &locked]);
     std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
     let root = std::fs::write(locked_dir.join("probe"), b"").is_ok();
     let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
@@ -134,7 +149,7 @@ fn replace_all_reports_a_file_it_could_not_write() {
     assert_eq!(done.failed, vec![locked.clone()], "the unwritten file must be named");
     assert_eq!((done.files, done.matches), (1, 1));
 
-    let done = model.replace_in_project(&files, &cat(), "dog", None).unwrap();
+    let done = model.replace_in_project(&on_disk(&[&closed, &locked]), &cat(), "dog", None).unwrap();
     assert_eq!(std::fs::read_to_string(&locked).unwrap(), "dog in a locked chapter\n");
     assert!(done.failed.is_empty(), "a file with nothing left to replace is not a failure: {:?}", done.failed);
     assert_eq!((done.files, done.matches), (1, 1));
@@ -175,7 +190,8 @@ fn active_file_replacement_is_one_undoable_buffer_edit() {
     buffer.set_text(&original);
     buffer.end_irreversible_action();
     assert!(!buffer.can_undo());
-    let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();
+    let done = model.replace_in_project(&previewed(&model, &cat())[..1], &cat(), "dog", None).unwrap();
+    assert!(done.failed.is_empty() && !done.active_edits.is_empty(), "{done:?}");
     pitex_shell::search::apply_utf16_edits(&buffer, &done.active_edits);
     let text = |b: &sourceview5::Buffer| b.text(&b.start_iter(), &b.end_iter(), true).to_string();
     assert_eq!(text(&buffer), "é dog\nkeep\ndog end\n");
@@ -198,15 +214,69 @@ fn active_document_text_comes_from_its_session_not_the_lagging_snapshot() {
     let results = WorkspaceModel::search_project_files(model.project_search_inputs(&cat()), &cat(), None).unwrap();
     let lines: Vec<_> = results[0].matches.iter().map(|m| m.line).collect();
     assert_eq!((&results[0].url, lines), (&active, vec![1, 2]));
-    let done = model.replace_in_project(&[active], &cat(), "dog", None).unwrap();
+    let done = model.replace_in_project(&[(active, results[0].text_hash)], &cat(), "dog", None).unwrap();
     assert_eq!(done.active_edits, [(6..15, "dog\né dog".to_string())]);
 }
 
 /// A pending keystroke puts the buffer ahead of the session; the active
 /// edit is computed on the buffer text so its offsets land where shown.
+/// A buffer that differs from the previewed text is left alone.
 #[test]
 fn active_document_edit_uses_the_editor_text_when_given() {
     let (mut model, _dir, active, _, _) = project("ahead");
-    let done = model.replace_in_project(&[active], &cat(), "dog", Some("xx cat\n".into())).unwrap();
+    let shown = vec![(active.clone(), DiskContentHash::hashing("xx cat\n"))];
+    let done = model.replace_in_project(&shown, &cat(), "dog", Some("xx cat\n".into())).unwrap();
     assert_eq!((done.active_edits, done.matches), (vec![(3..6, "dog".to_string())], 1));
+
+    let preview = previewed(&model, &cat());
+    let done = model.replace_in_project(&preview[..1], &cat(), "dog", Some("cat typed after\n".into())).unwrap();
+    assert_eq!((done.active_edits.len(), done.matches, done.changed), (0, 0, vec![active]));
+    assert!(done.failed.is_empty());
+}
+
+/// LW-09: Replace all writes only the text its preview showed. A match
+/// added after the preview, here by another program, is not replaced
+/// unseen: the file stays as it is and is named.
+#[test]
+fn replace_all_leaves_a_file_that_changed_after_the_preview() {
+    let (mut model, _dir, _active, _dirty, closed) = project("changed");
+    let preview = previewed(&model, &cat());
+    std::fs::write(&closed, "a cat, a concat\nanother cat from a collaborator\n").unwrap();
+    let done = model.replace_in_project(&preview, &cat(), "dog", None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&closed).unwrap(),
+        "a cat, a concat\nanother cat from a collaborator\n",
+        "unpreviewed text was replaced"
+    );
+    assert_eq!((done.changed, done.failed), (vec![closed.clone()], vec![]));
+    assert_eq!((done.files, done.matches, done.active_edits.len()), (1, 2, 1));
+
+    let done = model.replace_in_project(&previewed(&model, &cat()), &cat(), "dog", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&closed).unwrap(), "a dog, a concat\nanother dog from a collaborator\n");
+    assert!(done.failed.is_empty() && done.changed.is_empty(), "{done:?}");
+}
+
+/// LW-10: a dense pattern keeps at most the rows the list shows across all
+/// files, yet counts every hit and still lists a file past the cap, so
+/// Replace all reaches it.
+#[test]
+fn search_keeps_rows_under_the_cap_and_replace_reaches_files_past_it() {
+    use pitex_shell::model::PROJECT_SEARCH_ROW_CAP;
+    let (mut model, dir, _active, _dirty, _closed) = project("capped");
+    let (dense, late) = (dir.0.join("dense.tex"), dir.0.join("late.tex"));
+    std::fs::write(&dense, "x".repeat(4 << 20)).unwrap();
+    std::fs::write(&late, "late x\n").unwrap();
+    model.project_files.extend([dense.clone(), late.clone()]);
+    let options = SearchOptions { query: ".".into(), regex: true, include: "dense.tex, late.tex".into(), ..Default::default() };
+    let results = WorkspaceModel::search_project_files(model.project_search_inputs(&options), &options, None).unwrap();
+    let totals: Vec<_> = results.iter().map(|found| (&found.url, found.total, found.matches.len())).collect();
+    assert_eq!(totals, [(&dense, 4 << 20, PROJECT_SEARCH_ROW_CAP), (&late, 6, 0)]);
+    let kept: usize = results.iter().map(|found| found.matches.capacity()).sum();
+    assert!(kept <= 2 * PROJECT_SEARCH_ROW_CAP, "kept {kept} match slots");
+    assert_eq!(results[0].matches[1999].range, 1999..2000);
+
+    let x = SearchOptions { query: "x".into(), ..Default::default() };
+    let done = model.replace_in_project(&previewed(&model, &x), &x, "y", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "late y\n");
+    assert_eq!((done.files, done.matches), (2, (4 << 20) + 1));
 }

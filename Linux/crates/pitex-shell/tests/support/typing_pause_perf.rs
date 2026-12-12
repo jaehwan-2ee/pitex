@@ -27,6 +27,71 @@ fn large_tex(bytes: usize) -> String {
     text
 }
 
+/// LW-11: an unsaved edit left in a large background chapter does not make
+/// each typing pause in a small main file re-parse that chapter.
+#[test]
+#[ignore = "measures release timings with the other typing-pause budgets"]
+fn an_unsaved_background_chapter_is_not_reparsed_on_each_pause() {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("pitex-dirty-chapter-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let main = root.join("main.tex");
+    let chapter = root.join("chapter.tex");
+    std::fs::write(&main, "\\documentclass{article}\n\\begin{document}\nMain words.\n\\input{chapter}\n\\end{document}\n").unwrap();
+    let prose = "Some plain words in a long chapter.\n".repeat((8 << 20) / 36);
+    std::fs::write(&chapter, format!("\\section{{Prose}}\n{prose}")).unwrap();
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = vec![main.clone(), chapter.clone()];
+    for url in [&chapter, &main] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        model.activate_document(url.clone(), tx);
+        let Ok(crate::model::WorkspaceMessage::ActivateFinished { generation, root, result }) =
+            rx.recv_timeout(std::time::Duration::from_secs(30))
+        else {
+            panic!("activation did not finish");
+        };
+        assert!(model.finish_activate(generation, root, result).is_some());
+    }
+    let session = |name: &str| model.registered_sessions.iter().find(|s| s.path().raw_value() == name).unwrap().clone();
+    let (main_session, chapter_session) = (session("main.tex"), session("chapter.tex"));
+    let insert = |session: &DocumentSession, offset: usize, text: &str| {
+        let revision = session.snapshot().revision;
+        session.apply(DocumentMutation::ReplaceRange { utf16_offset: offset, utf16_length: 0, text: text.into() }, revision).unwrap();
+    };
+    // Median refresh after one-character edits to main, the GTK timer's step.
+    let pauses = |model: &mut WorkspaceModel| {
+        model.refresh_structure();
+        let mut ms = Vec::new();
+        for _ in 0..9 {
+            insert(&main_session, 43, "a");
+            model.document_snapshot = Some(main_session.snapshot());
+            let started = Instant::now();
+            model.refresh_structure();
+            ms.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+        (median(ms), model.project_word_count, model.outline_items.len())
+    };
+    let (clean_ms, clean_words, clean_outline) = pauses(&mut model);
+    insert(&chapter_session, 0, " ");
+    let (dirty_ms, dirty_words, dirty_outline) = pauses(&mut model);
+    println!("8 MB background chapter, main typing pause: clean {clean_ms:.2} ms, unsaved {dirty_ms:.2} ms");
+    assert_eq!((dirty_words, dirty_outline), (clean_words, clean_outline));
+    let budget = 3.0 * clean_ms + 5.0 * crate::perf_budget_scale();
+    assert!(dirty_ms < budget, "an unsaved chapter cost {dirty_ms:.2} ms per pause (clean {clean_ms:.2} ms)");
+
+    // A real chapter edit still reaches the outline and the word count.
+    insert(&chapter_session, 0, "\\section{Added} More words here.\n");
+    model.refresh_structure();
+    assert_eq!(model.outline_items.len(), clean_outline + 1);
+    let edited_words = model.project_word_count;
+    assert!(edited_words > clean_words, "{edited_words:?} after {clean_words:?}");
+    assert!(model.persist_dirty_sessions().is_none());
+    model.refresh_structure();
+    assert_eq!((model.project_word_count, model.outline_items.len()), (edited_words, clean_outline + 1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 #[ignore = "requires a GTK display"]
 fn typing_pause_structure_attach_and_recovery_stay_in_budget() {

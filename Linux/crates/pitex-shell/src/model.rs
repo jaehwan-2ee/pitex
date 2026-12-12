@@ -328,7 +328,13 @@ enum DiskTransform {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSearchFile {
     pub url: PathBuf,
+    /// The hits the list can show: across all files at most
+    /// `PROJECT_SEARCH_ROW_CAP`.
     pub matches: Vec<SearchMatch>,
+    /// Every hit in the file, shown or not.
+    pub total: usize,
+    /// The searched text, which Replace all must still find.
+    pub text_hash: DiskContentHash,
     /// What Replace all does to each match, for the rows the list shows.
     /// Empty unless the search was given a replacement.
     pub replacements: Vec<ReplacementPreview>,
@@ -349,6 +355,8 @@ pub struct ProjectReplace {
     pub skipped: Vec<PathBuf>,
     /// Files that needed the change but could not be read or saved.
     pub failed: Vec<PathBuf>,
+    /// Files whose text changed after the preview, left alone.
+    pub changed: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -1316,12 +1324,13 @@ impl TeXProjectResolver {
         scan
     }
 
-    /// Keeps the disk parses whose file stamp is unchanged and installs
-    /// `open_texts`, which always re-parse — a debounced refresh re-reads
-    /// only the files that changed.
+    /// Keeps the disk parses whose file stamp is unchanged and the open
+    /// parses whose text is unchanged, and installs `open_texts` — a
+    /// debounced refresh re-parses only the files that changed.
     fn reuse_unchanged(&mut self, open_texts: HashMap<PathBuf, String>) {
-        self.snapshots.retain(|file, (stamp, _, _)| {
-            stamp.is_some() && !open_texts.contains_key(file) && *stamp == file_stamp(file)
+        self.snapshots.retain(|file, (stamp, parsed, _)| match open_texts.get(file) {
+            Some(text) => stamp.is_none() && parsed.source == *text,
+            None => stamp.is_some() && *stamp == file_stamp(file),
         });
         self.open_texts = open_texts;
     }
@@ -4501,8 +4510,8 @@ impl WorkspaceModel {
 
     /// Off the main thread: searches `project_search_inputs`, reading the
     /// rest from disk under `MAX_TEXT_BYTES`. Files without hits are left out.
-    /// With a `replacement`, the first `PROJECT_SEARCH_ROW_CAP` hits are
-    /// previewed from the same text.
+    /// Only the first `PROJECT_SEARCH_ROW_CAP` hits are kept, and with a
+    /// `replacement` previewed from the same text; the rest are counted.
     pub fn search_project_files(
         inputs: Vec<(PathBuf, Option<String>)>,
         options: &SearchOptions,
@@ -4513,26 +4522,29 @@ impl WorkspaceModel {
         let mut rows = PROJECT_SEARCH_ROW_CAP;
         for (url, text) in inputs {
             let Some(text) = text.or_else(|| read_text_capped(&url)) else { continue };
-            let matches = compiled.search(&text);
-            if !matches.is_empty() {
-                let replacements = replacement.map_or_else(Vec::new, |r| compiled.preview_replacements(&text, r, rows));
-                rows -= replacements.len();
-                results.push(ProjectSearchFile { url, matches, replacements });
+            let (matches, total) = compiled.search_capped(&text, rows);
+            if total > 0 {
+                rows -= matches.len();
+                let replacements =
+                    replacement.map_or_else(Vec::new, |r| compiled.preview_replacements(&text, r, matches.len()));
+                let text_hash = DiskContentHash::hashing(&text);
+                results.push(ProjectSearchFile { url, matches, total, text_hash, replacements });
             }
         }
         Ok(results)
     }
 
-    /// Replace all in `files` (the previewed hits). The pattern is re-run
-    /// on each file's current text, so a stale preview never misplaces an
-    /// edit. The active document comes back as one editor edit; every other
+    /// Replace all in `files`, each with the `text_hash` of the text its
+    /// preview searched. A file whose current text no longer has that hash
+    /// is left alone and reported as changed, so only previewed text changes.
+    /// The active document comes back as one editor edit; every other
     /// file goes through the safe disk path, which skips unsaved sessions.
     /// `editor_text` is the active buffer's text: its edit's offsets must
     /// match the buffer, which can run ahead of the session snapshot while
     /// an edit is pending.
     pub fn replace_in_project(
         &mut self,
-        files: &[PathBuf],
+        files: &[(PathBuf, DiskContentHash)],
         options: &SearchOptions,
         replacement: &str,
         editor_text: Option<String>,
@@ -4540,10 +4552,14 @@ impl WorkspaceModel {
         let compiled = CompiledSearch::compile(options)?;
         let mut done = ProjectReplace::default();
         // A preview can outlive its project: write only the open project's files.
-        let files: Vec<&PathBuf> = files.iter().filter(|url| self.project_files.contains(url)).collect();
-        for url in files {
+        let files: Vec<_> = files.iter().filter(|(url, _)| self.project_files.contains(url)).collect();
+        for (url, previewed) in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
+                if DiskContentHash::hashing(&text) != *previewed {
+                    done.changed.push(url.clone());
+                    continue;
+                }
                 let (new_text, count) = compiled.replace_all(&text, replacement);
                 if count > 0 {
                     done.active_edits = vec![project_core::search::changed_span(&text, &new_text)];
@@ -4552,8 +4568,12 @@ impl WorkspaceModel {
                 }
                 continue;
             }
-            let mut count = 0;
+            let (mut count, mut changed) = (0, false);
             match self.transform_file_on_disk(url, |disk| {
+                changed = DiskContentHash::hashing(disk) != *previewed;
+                if changed {
+                    return None;
+                }
                 let (new_text, n) = compiled.replace_all(disk, replacement);
                 count = n;
                 (n > 0).then_some(new_text)
@@ -4564,6 +4584,7 @@ impl WorkspaceModel {
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
                 DiskTransform::Failed => done.failed.push(url.clone()),
+                DiskTransform::Unchanged if changed => done.changed.push(url.clone()),
                 DiskTransform::Unchanged => {}
             }
         }
