@@ -331,10 +331,17 @@ impl MultiCursorController {
 mod tests {
     use super::*;
 
+    /// One test: GTK allows only the thread that initialized it, and CI runs
+    /// this module in one process.
     #[test]
     #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
-    fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
+    fn multi_cursor_edits_follow_the_recorded_carets() {
         gtk4::init().unwrap();
+        add_next_occurrence_and_edit_updates_all_carets_in_one_undo();
+        a_caret_moved_elsewhere_drops_the_recorded_selections();
+    }
+
+    fn add_next_occurrence_and_edit_updates_all_carets_in_one_undo() {
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_text("foo + foo + foo");
         let view = sourceview5::View::with_buffer(&buffer);
@@ -358,5 +365,30 @@ mod tests {
         let after_undo = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
         assert_eq!(after_undo.as_str(), "ba + ba + ba");
         assert!(!mc.is_multi());
+    }
+
+    /// A caret move the controller did not make (Ctrl+Right, Go to Line)
+    /// leaves the recorded selections behind: typing goes to the new caret.
+    fn a_caret_moved_elsewhere_drops_the_recorded_selections() {
+        let source = "alpha alpha\nnext line";
+        let moves: [(&str, fn(&sourceview5::View, &sourceview5::Buffer)); 2] = [
+            ("Ctrl+Right", |view, _| view.emit_move_cursor(gtk4::MovementStep::Words, 1, false)),
+            ("Go to Line", |_, buffer| buffer.place_cursor(&buffer.iter_at_line(1).unwrap())),
+        ];
+        for (name, move_caret) in moves {
+            let buffer = sourceview5::Buffer::new(None);
+            buffer.set_text(source);
+            let view = sourceview5::View::with_buffer(&buffer);
+            let mc = MultiCursorController::new(view.clone(), buffer.clone());
+            buffer.select_range(&buffer.iter_at_offset(0), &buffer.iter_at_offset(5));
+            mc.add_next_occurrence();
+            assert!(mc.is_multi(), "{name}");
+
+            move_caret(&view, &buffer);
+            assert!(!mc.is_multi(), "{name}: the recorded selections survived the move");
+            assert!(!mc.handle_key(gdk::Key::x, gdk::ModifierType::empty()), "{name}");
+            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+            assert_eq!(text.as_str(), source, "{name}");
+        }
     }
 }

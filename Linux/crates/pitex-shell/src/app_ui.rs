@@ -17706,30 +17706,62 @@ mod markdown_split_tests {
 mod fold_multi_cursor_tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
-    fn fold_all_collapses_multi_cursor_carets_in_hidden_body() {
+    fn drain() {
+        let context = glib::MainContext::default();
+        while context.pending() {
+            context.iteration(false);
+        }
+    }
+
+    fn open(name: &str, source: &str) -> (Rc<RefCell<AppState>>, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("pitex-fold-mc-test-{}", crate::model::uuid_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let main = root.join("main.tex");
-        let source = "\\section{A}\nalpha\nbeta\nalpha\n";
         std::fs::write(&main, source).unwrap();
 
         adw::init().unwrap();
-        let app = adw::Application::builder().application_id("app.pitex.FoldMultiCursorTest").build();
+        let app = adw::Application::builder().application_id(format!("app.pitex.FoldMultiCursorTest.{name}")).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         build_window(&app, "fold-mc-test");
         let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
         state.borrow_mut().open_selected(main);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let context = glib::MainContext::default();
         while !matches!(state.borrow().model.phase, WorkspacePhase::Ready) || state.borrow().editor.is_none() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting for project");
-            while context.pending() {
-                context.iteration(false);
-            }
+            drain();
             std::thread::sleep(Duration::from_millis(5));
         }
+        (state, root)
+    }
+
+    fn close(state: Rc<RefCell<AppState>>, root: std::path::PathBuf) {
+        state.borrow_mut().shutdown_agent();
+        UI.with(|ui| {
+            if let Some(window) = ui.window.borrow().as_ref() {
+                window.close();
+            }
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn text(buf: &sourceview5::Buffer) -> String {
+        let (start, end) = buf.bounds();
+        buf.text(&start, &end, true).to_string()
+    }
+
+    /// One test: GTK allows only the thread that initialized it, and CI runs
+    /// this module in one process.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run -a dbus-run-session)"]
+    fn folds_and_multi_cursor_selections_keep_edits_visible() {
+        fold_all_collapses_multi_cursor_carets_in_hidden_body();
+        collapsing_the_section_around_the_caret_keeps_the_caret_visible();
+        occurrences_in_folded_text_unfold_it_before_editing();
+    }
+
+    fn fold_all_collapses_multi_cursor_carets_in_hidden_body() {
+        let source = "\\section{A}\nalpha\nbeta\nalpha\n";
+        let (state, root) = open("FoldAll", source);
 
         let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
         let start = buf.iter_at_line(1).unwrap();
@@ -17747,16 +17779,63 @@ mod fold_multi_cursor_tests {
             !mc.handle_key(gdk::Key::X, gdk::ModifierType::empty()),
             "multi-cursor must not intercept typing after Fold All collapsed it"
         );
-        let (b_start, b_end) = buf.bounds();
-        assert_eq!(buf.text(&b_start, &b_end, true).as_str(), source);
+        assert_eq!(text(&buf), source);
 
-        state.borrow_mut().shutdown_agent();
-        UI.with(|ui| {
-            if let Some(window) = ui.window.borrow().as_ref() {
-                window.close();
-            }
-        });
-        let _ = std::fs::remove_dir_all(&root);
+        close(state, root);
+    }
+
+    /// The gutter triangle folds the section the caret is in: the caret
+    /// moves to the header so typing never lands in the hidden body.
+    fn collapsing_the_section_around_the_caret_keeps_the_caret_visible() {
+        let source = "\\section{alpha}\nbody alpha here\n";
+        let (state, root) = open("Gutter", source);
+        let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        let fold = state.borrow().fold.clone().unwrap();
+        fold.recompute();
+
+        buf.place_cursor(&buf.iter_at_line_offset(1, 3).unwrap());
+        fold.toggle(0);
+        assert!(fold.is_line_hidden(1), "the gutter collapsed the section body");
+        let caret = buf.iter_at_mark(&buf.get_insert()).line() as usize;
+        assert!(!fold.is_line_hidden(caret), "the caret stayed on hidden line {caret}");
+
+        buf.insert_interactive_at_cursor("X", true);
+        fold.set_all_folded(false);
+        assert_eq!(text(&buf).lines().nth(1), Some("body alpha here"));
+
+        close(state, root);
+    }
+
+    /// The reverse order of Fold All then Ctrl+D: an occurrence in a folded
+    /// body unfolds it, so every edited selection is visible.
+    fn occurrences_in_folded_text_unfold_it_before_editing() {
+        let source = "\\section{alpha}\nbody alpha here\n\\section{beta}\nbeta body\n";
+        let (state, root) = open("Occurrences", source);
+        let buf = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        let fold = state.borrow().fold.clone().unwrap();
+        let mc = state.borrow().multi_cursor.clone().unwrap();
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        fold.recompute();
+
+        for action in ["win.addnextoccurrence", "win.selectalloccurrences"] {
+            fold.set_all_folded(true);
+            assert!(fold.is_line_hidden(1) && fold.is_line_hidden(3), "{action}: Fold All hid both bodies");
+            buf.select_range(&buf.iter_at_offset(9), &buf.iter_at_offset(14));
+            WidgetExt::activate_action(&window, action, None).unwrap();
+            assert!(mc.is_multi(), "{action}: both alpha occurrences are selected");
+            assert!(!fold.is_line_hidden(1), "{action}: the body holding an occurrence is visible");
+            assert!(fold.is_line_hidden(3), "{action}: an unrelated fold stays folded");
+            let caret = buf.iter_at_mark(&buf.get_insert()).line() as usize;
+            assert!(!fold.is_line_hidden(caret), "{action}: the caret is on hidden line {caret}");
+
+            assert!(mc.handle_key(gdk::Key::x, gdk::ModifierType::empty()));
+            fold.set_all_folded(false);
+            assert_eq!(text(&buf), "\\section{x}\nbody x here\n\\section{beta}\nbeta body\n", "{action}");
+            buf.undo();
+            assert_eq!(text(&buf), source, "{action}: one Undo restores both occurrences");
+        }
+
+        close(state, root);
     }
 }
 
