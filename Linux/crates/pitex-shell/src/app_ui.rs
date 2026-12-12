@@ -16090,6 +16090,29 @@ mod issue_navigation_tests {
         step("win.nextissue", "main.tex", 0, 0);
         step("win.previousissue", "chapters/a.tex", 1, 4);
 
+        // Build issues for main and the chapter ahead of the static ones list
+        // main, chapter, main, chapter: each file still hands over to the
+        // other, so every issue is reached before one repeats.
+        {
+            let mut s = state.borrow_mut();
+            let issue = |file: &str| build_core::BuildIssueRecord {
+                sequence: 1,
+                severity: build_core::BuildIssueSeverity::Error,
+                message: "Undefined control sequence.".into(),
+                file: Some(file.into()),
+                line: Some(1),
+                column: None,
+            };
+            s.model.build_issues = vec![issue("main.tex"), issue("chapters/a.tex")];
+            s.refresh_issues();
+        }
+        step("win.nextissue", "main.tex", 0, 0);
+        step("win.nextissue", "main.tex", 2, 6);
+        step("win.nextissue", "chapters/a.tex", 0, 0);
+        step("win.nextissue", "chapters/a.tex", 1, 4);
+        step("win.previousissue", "chapters/a.tex", 0, 0);
+        step("win.previousissue", "main.tex", 2, 6);
+
         // A 1-based column from TeX/latexmk build output lands the caret and
         // error underline on the exact token (1-based column 7 = 0-based 6).
         {

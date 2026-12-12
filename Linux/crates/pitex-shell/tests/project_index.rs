@@ -297,6 +297,51 @@ fn next_and_previous_issue_start_at_the_caret_and_wrap() {
     assert!(p.model.step_issue((1, 0), true).is_none());
 }
 
+/// main.tex errors before and after `\input{chapters/a}` list as main,
+/// chapter, main: both directions still reach the chapter's issue, opening
+/// each file the way the UI's jump does.
+#[test]
+fn next_and_previous_issue_reach_a_file_listed_between_two_of_main() {
+    let mut p = project("step-interleaved");
+    p.model.static_issues.clear();
+    let issue = |file: &str, line: i64| BuildIssueRecord {
+        sequence: 1,
+        severity: BuildIssueSeverity::Error,
+        message: "Undefined control sequence.".into(),
+        file: Some(file.into()),
+        line: Some(line),
+        column: None,
+    };
+    p.model.build_issues = vec![issue("main.tex", 3), issue("chapters/a.tex", 2), issue("main.tex", 5)];
+    let walk = |p: &mut Project, forward: bool| {
+        let mut visited = Vec::new();
+        let mut caret = (1, 0);
+        let main = p.main.clone();
+        let show = |p: &mut Project, file: &str| {
+            let url = if file == "main.tex" { main.clone() } else { p.chapter.clone() };
+            let file = ProjectFile {
+                document_id: StableDocumentID::new("issue-walk").unwrap(),
+                path: NormalizedRelativePath::new(file).unwrap(),
+            };
+            p.model.active_document_url = Some(url);
+            p.model.document_snapshot = Some(DocumentSession::new(&file, String::new(), None).snapshot());
+        };
+        show(p, "main.tex");
+        for _ in 0..4 {
+            let next = p.model.step_issue(caret, forward).expect("an issue");
+            let file = next.file.unwrap();
+            show(p, &file);
+            caret = (next.line.unwrap(), 0);
+            visited.push((file, caret.0));
+        }
+        visited
+    };
+    let main = |line| ("main.tex".to_string(), line);
+    let chapter = ("chapters/a.tex".to_string(), 2);
+    assert_eq!(walk(&mut p, true), vec![main(3), main(5), chapter.clone(), main(3)]);
+    assert_eq!(walk(&mut p, false), vec![chapter.clone(), main(5), main(3), chapter]);
+}
+
 /// A build issue in a file outside the project (a TEXMF class, say).
 fn unreachable_issue() -> BuildIssueRecord {
     BuildIssueRecord {

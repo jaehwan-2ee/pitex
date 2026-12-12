@@ -15,6 +15,7 @@ repo = Path(__file__).resolve().parent.parent
 products = Path(sys.argv[1]).resolve()
 check = r'''
 import AppKit
+import BuildCore
 import PDFKit
 import SyncTeXCore
 
@@ -116,6 +117,47 @@ import SyncTeXCore
         require(workspace.buildLogText.contains("biber"), "biblatex first build must run Biber")
         print("PASS LuaLaTeX/biblatex/Biber first build")
 
+        // Errors before and after \input{chapter} list as main, chapter, main:
+        // Next and Previous Issue still reach the chapter's error both ways.
+        func issue(_ file: String, _ line: Int) -> BuildIssueRecord {
+            BuildIssueRecord(sequence: 0, severity: .error, message: "Undefined control sequence.", file: file, line: line)
+        }
+        func walk(_ issues: [BuildIssueRecord], forward: Bool) -> [String] {
+            var active = "main.tex"
+            var caret = (1, 0)
+            var visited: [String] = []
+            for _ in 0..<4 {
+                guard let next = WorkspaceModel.issueStep(issues, active: active, caret: caret, forward: forward) else { break }
+                active = next.file!
+                caret = (next.line!, 0)
+                visited.append("\(active):\(caret.0)")
+            }
+            return visited
+        }
+        let interleaved = [issue("main.tex", 3), issue("chapter.tex", 2), issue("main.tex", 5)]
+        let forwardWalk = walk(interleaved, forward: true)
+        require(forwardWalk == ["main.tex:3", "main.tex:5", "chapter.tex:2", "main.tex:3"], "Next Issue must reach the chapter, got \(forwardWalk)")
+        let backwardWalk = walk(interleaved, forward: false)
+        require(backwardWalk == ["chapter.tex:2", "main.tex:5", "main.tex:3", "chapter.tex:2"], "Previous Issue must reach the chapter, got \(backwardWalk)")
+        require(walk([issue("main.tex", 3)], forward: true) == Array(repeating: "main.tex:3", count: 4), "One issue wraps onto itself")
+        print("PASS Next/Previous Issue across interleaved files")
+
+        // A failed build's issues and log leave with its project.
+        await workspace.open(root.appendingPathComponent("issues/main.tex"))
+        workspace.buildCommandText = "pdflatex -interaction=nonstopmode -synctex=1 {file}"
+        await startAndWaitForBuild()
+        var located: [String] = []
+        for issue in workspace.buildIssues where issue.isClickable && issue.severity == .error {
+            let place = "\(URL(fileURLWithPath: issue.file!).lastPathComponent):\(issue.line!)"
+            if !located.contains(place) { located.append(place) }
+        }
+        require(located == ["main.tex:3", "chapter.tex:2", "main.tex:5"], "Failed build issues, got \(located)")
+        require(workspace.buildLogText.contains("BrokenMiddle"), "A failed build keeps the compiler output")
+        await workspace.open(root.appendingPathComponent("clean/main.tex"))
+        require(workspace.buildIssues.isEmpty, "The next project must not inherit build issues, got \(workspace.buildIssues)")
+        require(workspace.buildLogText.isEmpty, "The next project must not inherit the build log")
+        print("PASS a failed build's issues and log close with its project")
+
         let roots = root.appendingPathComponent("roots")
         let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true).files
         var resolver = TeXProjectResolver()
@@ -195,6 +237,9 @@ MainTarget.
     write('project/paper/refs/library.bib', bib)
     write('biber/main.tex', '\\documentclass{article}\n\\usepackage[backend=biber]{biblatex}\n\\addbibresource{refs.bib}\n\\begin{document}\nCitation \\cite{sample}.\n\\printbibliography\n\\end{document}\n')
     write('biber/refs.bib', bib.replace('BibliographyTarget', 'BiberTarget'))
+    write('issues/main.tex', '\\documentclass{article}\n\\begin{document}\n\\BrokenFirst\n\\input{chapter}\n\\BrokenLast\n\\end{document}\n')
+    write('issues/chapter.tex', 'Chapter text.\n\\BrokenMiddle\n')
+    write('clean/main.tex', '\\documentclass{article}\n\\begin{document}\nClean.\n\\end{document}\n')
     for name in ['first', 'second']:
         write('roots/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\n\\input{chapters/shared}\n\\end{document}\n')
     write('roots/chapters/shared.tex', 'Shared source.\n')
