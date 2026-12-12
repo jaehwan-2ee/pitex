@@ -221,6 +221,7 @@
 "search.project.preview" = "Replace all? Matches: %1$ld · Files: %2$ld";
 "search.project.replaced" = "Replaced. Matches: %1$ld · Files: %2$ld";
 "search.project.skipped" = "Skipped (unsaved changes): %ld";
+"project.write_failed" = "Not changed because it could not be read or saved: %@";
 "search.project.truncated" = "Results truncated (shown: %ld)";
 "search.project.unsaved" = "unsaved changes, will be skipped";
 "todos.add_help" = "Add a % TODO: comment at the caret";

@@ -3434,11 +3434,32 @@ impl AppState {
                 }
                 self.model.refresh_structure();
                 self.refresh_sidebar();
-                self.toast(&trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]));
+                let mut note = trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]);
+                if let Some(failed) = self.write_failed_note(&done.failed) {
+                    note = format!("{note} {failed}");
+                }
+                self.toast(&note);
                 None
             }
         };
         Self::show_rename_outcome(&dialog, &problem, outcome);
+    }
+
+    /// The warning for files a Rename Label or Replace all could not
+    /// change, by project-relative path.
+    fn write_failed_note(&self, failed: &[PathBuf]) -> Option<String> {
+        if failed.is_empty() {
+            return None;
+        }
+        let root = self.model.project_url.clone().unwrap_or_default();
+        let names: Vec<String> = failed
+            .iter()
+            .map(|url| {
+                WorkspaceModel::relative_path(url, &root)
+                    .map_or_else(|_| url.display().to_string(), |rel| rel.raw_value().to_string())
+            })
+            .collect();
+        Some(tr1(self.language, "project.write_failed", &names.join(", ")))
     }
 
     fn rename_problem(&self, error: RenameError) -> String {
@@ -14118,6 +14139,9 @@ impl AppState {
             );
             if !done.skipped.is_empty() {
                 note = format!("{note}\n{}", trn(lang, "search.project.skipped", &[&done.skipped.len().to_string()]));
+            }
+            if let Some(failed) = self.write_failed_note(&done.failed) {
+                note = format!("{note}\n{failed}");
             }
             self.toast(&note.replace('\n', " "));
             self.project_search.note = Some(note);
