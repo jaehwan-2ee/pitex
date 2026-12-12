@@ -163,6 +163,26 @@ fn hits_on_one_long_line_share_its_text_and_show_a_bounded_excerpt() {
     assert_eq!(search("  é😀 한글 foo\r\n", &opts("foo")).unwrap()[0].excerpt(), "é😀 한글 foo");
 }
 
+/// A capped search keeps only the first hits but still counts every one, so
+/// a dense pattern on a large file does not hold a record per character.
+#[test]
+fn capped_search_keeps_the_first_hits_and_counts_the_rest() {
+    let dense = "x".repeat(4 << 20);
+    let any = SearchOptions { regex: true, ..opts(".") };
+    let (kept, total) = CompiledSearch::compile(&any).unwrap().search_capped(&dense, 2000);
+    assert_eq!((kept.len(), total), (2000, 4_194_304));
+    assert!(kept.capacity() <= 4096, "kept {} slots for 2000 hits", kept.capacity());
+    assert_eq!(kept[1999].range, 1999..2000);
+
+    let text = "a b\né a\r\nb a\n";
+    let all = search(text, &opts("a")).unwrap();
+    for limit in 0..=all.len() + 1 {
+        let (kept, total) = CompiledSearch::compile(&opts("a")).unwrap().search_capped(text, limit);
+        assert_eq!((kept.as_slice(), total), (&all[..limit.min(all.len())], all.len()), "limit {limit}");
+    }
+    assert_eq!(CompiledSearch::compile(&opts("")).unwrap().search_capped(text, 5), (Vec::new(), 0));
+}
+
 /// A preview shows the match as the whole text has it: across lines, with
 /// its groups expanded, and with the context a pattern needs.
 #[test]

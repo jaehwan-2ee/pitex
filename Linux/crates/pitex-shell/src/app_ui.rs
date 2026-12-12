@@ -13830,6 +13830,9 @@ struct ProjectSearchState {
     preview_requested: bool,
     /// The replacement previewed per hit, waiting for confirmation.
     preview: Option<String>,
+    /// Files the preview shows as skipped for unsaved changes: Replace all
+    /// leaves them alone even if they are saved before it is confirmed.
+    skipped: std::collections::HashSet<PathBuf>,
     /// The last Replace all summary, kept until the query changes.
     note: Option<String>,
 }
@@ -13999,6 +14002,13 @@ impl AppState {
         search.options = Some(options);
         search.preview_requested = false;
         search.preview = replacement.filter(|_| !search.results.is_empty());
+        search.skipped = match search.preview {
+            Some(_) => {
+                let model = &self.model;
+                search.results.iter().map(|found| &found.url).filter(|url| model.unsaved_in_background(url)).cloned().collect()
+            }
+            None => Default::default(),
+        };
         self.render_project_search();
     }
 
@@ -14011,12 +14021,12 @@ impl AppState {
         clear_list(&widgets.results);
         let root = self.model.project_url.clone();
         let (mut matches, mut skipped, mut skipped_matches, mut shown) = (0usize, 0usize, 0usize, 0usize);
-        for (file, ProjectSearchFile { url, matches: hits, replacements }) in search.results.iter().enumerate() {
-            matches += hits.len();
-            let unsaved = search.preview.is_some() && self.model.unsaved_in_background(url);
+        for (file, ProjectSearchFile { url, matches: hits, total, replacements, .. }) in search.results.iter().enumerate() {
+            matches += total;
+            let unsaved = search.preview.is_some() && search.skipped.contains(url);
             skipped += usize::from(unsaved);
             if unsaved {
-                skipped_matches += hits.len();
+                skipped_matches += total;
             }
             if shown == PROJECT_SEARCH_ROW_CAP {
                 continue;
@@ -14027,7 +14037,7 @@ impl AppState {
                 .unwrap_or(url)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let mut title = format!("{relative} ({})", hits.len());
+            let mut title = format!("{relative} ({total})");
             if unsaved {
                 title = format!("{title} — {}", tr(lang, "search.project.unsaved"));
             }
@@ -14140,7 +14150,13 @@ impl AppState {
         else {
             return;
         };
-        let files: Vec<PathBuf> = self.project_search.results.iter().map(|found| found.url.clone()).collect();
+        let search = &self.project_search;
+        let files: Vec<_> = search
+            .results
+            .iter()
+            .filter(|found| !search.skipped.contains(&found.url))
+            .map(|found| (found.url.clone(), found.text_hash))
+            .collect();
         let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
@@ -16854,7 +16870,13 @@ mod project_search_tests {
         let hits = || (0..1500).map(|i| SearchMatch { line: i + 1, column: 0, byte_column: 0, range: 0..1, preview: "x".into() }).collect();
         state.project_search.options = Some(SearchOptions { query: "x".into(), ..Default::default() });
         state.project_search.results = ["/p/a.tex", "/p/b.tex"]
-            .map(|url| ProjectSearchFile { url: url.into(), matches: hits(), replacements: Vec::new() })
+            .map(|url| ProjectSearchFile {
+                url: url.into(),
+                matches: hits(),
+                total: 1500,
+                text_hash: document_session_core::DiskContentHash::hashing(""),
+                replacements: Vec::new(),
+            })
             .into();
         state.render_project_search();
         let widgets = AppState::project_search_widgets().unwrap();
@@ -16974,6 +16996,46 @@ mod project_search_tests {
         assert!(!widgets.confirm.is_visible(), "a scan of the closed project offered a Replace");
         state.borrow_mut().confirm_project_replace();
         assert_eq!(std::fs::read_to_string(&text).unwrap(), "\\emph{blue and red} tail\n");
+
+        // LW-09: Replace writes only what its preview approved. A chapter
+        // shown as skipped for unsaved changes stays skipped after Save All,
+        // and a match another program adds after the preview is not replaced.
+        let drafts = root.join("drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        let [main, chapter, other] = ["main", "chapter", "other"].map(|name| drafts.join(format!("{name}.tex")));
+        for (url, body) in [(&main, "alpha main\n"), (&chapter, "alpha chapter\n"), (&other, "alpha other\n")] {
+            std::fs::write(url, body).unwrap();
+        }
+        show(&drafts, vec![main.clone(), chapter.clone(), other.clone()]);
+        for url in [&chapter, &main] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            state.borrow_mut().model.activate_document(url.clone(), tx);
+            let Ok(crate::model::WorkspaceMessage::ActivateFinished { generation, root, result }) =
+                rx.recv_timeout(Duration::from_secs(10))
+            else {
+                panic!("activation did not finish");
+            };
+            assert!(state.borrow_mut().model.finish_activate(generation, root, result).is_some());
+            if url == &chapter {
+                let session = state.borrow().model.registered_sessions[0].clone();
+                let revision = session.snapshot().revision;
+                session.apply(DocumentMutation::ReplaceText("alpha chapter UNSAVED\n".into()), revision).unwrap();
+            }
+        }
+        set("alpha", "beta");
+        widgets.toggles[2].set_active(false);
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        let status = widgets.status.text();
+        assert!(status.contains("Matches: 2 · Files: 2") && status.contains("Skipped (unsaved changes): 1"), "{status}");
+        std::fs::write(&other, "alpha other\nalpha from a collaborator\n").unwrap();
+        assert!(state.borrow_mut().model.persist_dirty_sessions().is_none());
+        assert!(!state.borrow().model.unsaved_in_background(&chapter));
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "alpha chapter UNSAVED\n", "a skipped chapter was written");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "alpha other\nalpha from a collaborator\n");
+        let note = state.borrow().project_search.note.clone().unwrap_or_default();
+        assert!(note.contains("Matches: 1 · Files: 1") && note.contains("other.tex"), "{note}");
         STATE.with(|slot| slot.replace(None));
         let _ = std::fs::remove_dir_all(&root);
     }

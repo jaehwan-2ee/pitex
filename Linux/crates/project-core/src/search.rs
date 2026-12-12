@@ -70,12 +70,19 @@ impl CompiledSearch {
     }
 
     pub fn search(&self, text: &str) -> Vec<SearchMatch> {
-        let Some(re) = &self.re else { return Vec::new() };
+        self.search_capped(text, usize::MAX).0
+    }
+
+    /// The first `limit` matches [`Self::search`] reports, and how many it
+    /// reports in all. Matches past `limit` are only counted.
+    pub fn search_capped(&self, text: &str, limit: usize) -> (Vec<SearchMatch>, usize) {
+        let Some(re) = &self.re else { return (Vec::new(), 0) };
         let (mut line, mut line_start, mut line_utf16, mut scanned, mut utf16) =
             (1usize, 0usize, 0usize, 0usize, 0usize);
         let mut cached_preview: Option<(usize, Arc<str>)> = None;
         let mut found = Vec::new();
-        for m in reportable_matches(re, text, self.whole_word) {
+        let mut hits = reportable_matches(re, text, self.whole_word);
+        for m in hits.by_ref().take(limit) {
             advance_pos(
                 text,
                 scanned,
@@ -106,7 +113,8 @@ impl CompiledSearch {
                 preview,
             });
         }
-        found
+        let total = found.len() + hits.count();
+        (found, total)
     }
 
     /// Regex mode expands `$N`/`${N}`/`$$` templates; literal mode inserts `replacement` verbatim.

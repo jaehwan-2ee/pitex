@@ -101,7 +101,7 @@ fn replace_all_uploads_closed_files_to_the_device() {
     // Persisted to the mirror (as before an agent turn) but never saved:
     // only an explicit Save uploads it.
     std::fs::write(fx.mirror("main.tex"), "local draft\n").unwrap();
-    let files = vec![fx.mirror("chapter.tex")];
+    let files = vec![(fx.mirror("chapter.tex"), document_session_core::DiskContentHash::hashing("old word\n"))];
     let options = SearchOptions { query: "old".into(), ..Default::default() };
     let done = fx.model.replace_in_project(&files, &options, "new", None).unwrap();
     assert_eq!(done.files, 1);
