@@ -1445,8 +1445,10 @@ impl TeXProjectResolver {
     /// included `.tex` files, `\includegraphics` figures (resolving
     /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
     /// referenced by the sources. Local styles and classes are sources too:
-    /// their own dependencies are followed. Returns `(files, missing_figures)`.
-    pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    /// their own dependencies are followed. Returns `(files, sources,
+    /// missing_figures)`, where `sources` are the files of `files` that TeX
+    /// reads as input: `main`, what it includes, and local packages and classes.
+    pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<String>) {
         let main = Self::canonical(main);
         let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
         let import = regex::Regex::new(
@@ -1522,7 +1524,8 @@ impl TeXProjectResolver {
                 files.push(p);
             }
         };
-        sources.iter().map(|(file, _)| file.clone()).chain(bib_styles).for_each(&mut push_file);
+        let source_files: Vec<PathBuf> = sources.iter().map(|(file, _)| file.clone()).collect();
+        source_files.iter().cloned().chain(bib_styles).for_each(&mut push_file);
 
         for (file, mut dirs) in sources {
             let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
@@ -1547,11 +1550,12 @@ impl TeXProjectResolver {
             }
         }
 
-        (files, missing)
+        (files, source_files, missing)
     }
 
     /// The first readable `name` in `directories`, canonical, trying the
-    /// image extensions the build accepts unless `name` already ends in one.
+    /// image extensions the build accepts, in order and each across every
+    /// directory, unless `name` already ends in one.
     fn graphic_target(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
         const EXTS: [&str; 6] = ["pdf", "png", "jpg", "jpeg", "eps", "svg"];
         let known = Path::new(name)
@@ -1566,7 +1570,8 @@ impl TeXProjectResolver {
                 .chain(std::iter::once(name.to_string()))
                 .collect()
         };
-        directories.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        // graphicx tries each suffix across the whole search path before the next one.
+        names.iter().flat_map(|name| directories.iter().map(move |dir| dir.join(name)))
             .find(|p| is_readable_file(p))
             .map(|p| Self::canonical(&p))
     }

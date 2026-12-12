@@ -241,14 +241,17 @@ pub fn strip_comments(source: &str) -> String {
 }
 
 /// Finds the newest `<stem>.bbl` next to `main` or in
-/// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than a
-/// `.tex`/`.bib`/`.bst` in `files`, whose citations and entries it holds.
+/// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than any of
+/// the TeX `sources` or a `.bib`/`.bst` in `files`, whose citations and
+/// entries it holds. A source of any type counts: a macro in a local package
+/// can change what is cited.
 /// When every candidate is, rebuilds the newest: its references would
 /// silently replace the edited ones, and latexmk keeps it when only the
 /// `.bib`'s time changed.
 pub fn bbl_path(
     main: &Path,
     root: &Path,
+    sources: &[PathBuf],
     files: &[PathBuf],
     path_env: &str,
 ) -> Result<Option<PathBuf>, ExportError> {
@@ -272,19 +275,18 @@ pub fn bbl_path(
     candidates.retain(|p| inside_root(p));
     let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     candidates.sort_by_key(|p| std::cmp::Reverse(modified(p)));
-    let newest_of = |exts: &[&str]| {
-        files
-            .iter()
-            .filter(|p| p.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x))))
-            .filter_map(modified)
-            .max()
-    };
-    let newest_input = newest_of(&["tex", "bib", "bst"]);
+    let newest_tex = sources.iter().filter_map(modified).max();
+    let newest_bib = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib") || e.eq_ignore_ascii_case("bst")))
+        .filter_map(modified)
+        .max();
+    let newest_input = newest_tex.max(newest_bib);
     if let Some(fresh) = candidates.iter().find(|p| modified(p) >= newest_input) {
         return Ok(Some(fresh.clone()));
     }
     let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
-    match rebuild_bbl(&newest, main_dir, newest_of(&["tex"]), path_env) {
+    match rebuild_bbl(&newest, main_dir, newest_tex, path_env) {
         Some(()) => Ok(Some(newest)),
         None => Err(ExportError::StaleBibliography(name)),
     }
@@ -677,18 +679,21 @@ pub fn flatten(
 /// All entries are confined within `root`; when a nested manuscript references
 /// project assets in parent directories (e.g. `../plot.pdf`), the archive base
 /// widens to their common ancestor inside `root` so relative paths stay intact.
+/// Fails when `main` is gone or outside `root`, when it has no entry, or when
+/// a file to ship cannot be read: the bundle would lack it.
 pub fn bundle_entries(
     root: &Path,
     main: &Path,
     files: &[PathBuf],
     flattened: Option<&str>,
     bbl: Option<&Path>,
-) -> Vec<(String, Vec<u8>)> {
+) -> Result<Vec<(String, Vec<u8>)>, ExportError> {
+    let failed = |path: &Path, e: std::io::Error| ExportError::Failed(format!("{}: {e}", path.display()));
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let root_canon = canonical(root);
-    let main_canon = canonical(main);
+    let main_canon = std::fs::canonicalize(main).map_err(|e| failed(main, e))?;
     if !main_canon.starts_with(&root_canon) {
-        return Vec::new();
+        return Err(ExportError::Failed(format!("{} is outside {}", main.display(), root.display())));
     }
     let main_dir = main_canon.parent().unwrap_or(&root_canon).to_path_buf();
 
@@ -732,7 +737,7 @@ pub fn bundle_entries(
         if flattened.is_some() && is_tex {
             continue;
         }
-        let Ok(raw) = std::fs::read(canon) else { continue };
+        let raw = std::fs::read(canon).map_err(|e| failed(canon, e))?;
         if is_tex {
             let text = String::from_utf8_lossy(&raw);
             map.insert(rel, strip_comments(&text).into_bytes());
@@ -744,7 +749,8 @@ pub fn bundle_entries(
     if let Some(bbl) = bbl {
         let bbl_canon = canonical(bbl);
         if bbl_canon.starts_with(&root_canon) {
-            if let (Some(stem), Ok(data)) = (main_canon.file_stem(), std::fs::read(&bbl_canon)) {
+            if let Some(stem) = main_canon.file_stem() {
+                let data = std::fs::read(&bbl_canon).map_err(|e| failed(&bbl_canon, e))?;
                 let bbl_target = main_canon.with_file_name(format!("{}.bbl", stem.to_string_lossy()));
                 if let Some(rel) = rel_string(&bbl_target) {
                     map.insert(rel, data);
@@ -753,7 +759,10 @@ pub fn bundle_entries(
         }
     }
 
-    map.into_iter().collect()
+    if !rel_string(&main_canon).is_some_and(|rel| map.contains_key(&rel)) {
+        return Err(ExportError::Failed(format!("{} has no archive entry", main.display())));
+    }
+    Ok(map.into_iter().collect())
 }
 
 /// Writes a standard ZIP archive with DEFLATE compression and CRC-32 checksums
@@ -837,16 +846,16 @@ pub fn write_zip(destination: &Path, entries: &[(String, Vec<u8>)]) -> std::io::
 /// Full submission bundle export for `main` in `root` to `destination`.
 pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportReport, ExportError> {
     let mut resolver = TeXProjectResolver::new();
-    let (files, missing_figures) = resolver.submission_inputs(main);
+    let (files, sources, missing_figures) = resolver.submission_inputs(main);
     let env = build_core::augmented_environment(&std::collections::HashMap::new());
     let path_env = env
         .get("PATH")
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
-    let bbl = bbl_path(main, root, &files, &path_env)?;
+    let bbl = bbl_path(main, root, &sources, &files, &path_env)?;
     let flattened = flatten(root, main, &files, bbl.as_deref(), &path_env);
-    let entries = bundle_entries(root, main, &files, flattened.as_deref(), bbl.as_deref());
+    let entries = bundle_entries(root, main, &files, flattened.as_deref(), bbl.as_deref())?;
     write_zip(destination, &entries).map_err(|e| ExportError::Failed(e.to_string()))?;
     Ok(ExportReport {
         files: entries.len(),
