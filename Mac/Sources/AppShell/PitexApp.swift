@@ -311,7 +311,12 @@ final class WorkspaceModel: ObservableObject {
     @Published var bibliographyNote: String?
     @Published var showingAddReference = false
     /// A Better BibTeX pick waits up to 600 s for the user; one at a time.
-    private var zoteroPickPending = false
+    /// Teardown clears it, so the next project can pick while an old one waits.
+    private var zoteroPick: UUID?
+    /// Tools/check-multifile-project.py holds reference-import replies here.
+    var fetchReference: @Sendable (_ address: String, _ accept: String?, _ timeout: TimeInterval) async throws -> String = {
+        try await WorkspaceModel.fetchReferenceText($0, accept: $1, timeout: $2)
+    }
     /// Relative paths the Workspace outline should reveal and select after a file op.
     @Published var workspaceSelectRequest: [String]?
     /// Dedicated UndoManager for Workspace sidebar file operations (separate from editor text undo).
@@ -662,8 +667,12 @@ final class WorkspaceModel: ObservableObject {
     private var watchedFileStates: [URL: WatchedFileState] = [:]
     private var pendingDiskChecks: [URL: Task<Void, Never>] = [:]
     /// Newest queued write per document; the next write chains onto it so
-    /// a file's saves can never overlap or reorder.
+    /// a file's saves can never overlap or reorder. A finished write leaves
+    /// unless a newer one replaced it, so its snapshot text is not retained.
     private var pendingWrites: [URL: Task<SessionWriteResult, Never>] = [:]
+    /// Documents whose write task is still held; Tools/check-multifile-project.py
+    /// checks that it drains.
+    var heldWriteCount: Int { pendingWrites.count }
     /// Writes queued or in flight — quit and teardown drain them first.
     private var pendingWriteCount = 0
 
@@ -1891,6 +1900,7 @@ final class WorkspaceModel: ObservableObject {
         // Re-read: edits typed while the write ran keep the tab unsaved.
         Task { @MainActor [weak self] in
             _ = await task.value
+            if self?.pendingWrites[url] == task { self?.pendingWrites[url] = nil }
             self?.noteSaveState(await session.snapshot())
         }
         return task
@@ -2316,6 +2326,7 @@ final class WorkspaceModel: ObservableObject {
         // In-flight saves finish before their sessions are torn down, and a
         // remote project uploads them before its mirror is let go.
         await waitForPendingWrites()
+        pendingWrites.removeAll()
         lastOwnWrite.removeAll()
         await endRemoteSession()
         agent?.shutdown()
@@ -2379,6 +2390,10 @@ final class WorkspaceModel: ObservableObject {
         grammarTask?.cancel()
         grammarTask = nil
         bibtexSnapshotCache = [:]
+        // A pending import's reply is dropped (`owns`); its note and
+        // Zotero slot go with the project.
+        bibliographyNote = nil
+        zoteroPick = nil
         structureGeneration &+= 1
         todoGeneration &+= 1
         bibliographyItems = []
@@ -3815,26 +3830,27 @@ final class WorkspaceModel: ObservableObject {
 
     /// "Add Reference from DOI, arXiv or ISBN…" opens the identifier sheet.
     func presentAddReference() {
-        guard beginReferenceImport() else { return }
+        guard beginReferenceImport() != nil else { return }
         showingAddReference = true
     }
 
     /// Fetches `id`'s BibTeX, appends it to the project's .bib and cites it.
     /// An entry already carrying the same DOI is cited without a request.
     func importReference(_ id: ReferenceIdentifier) {
-        guard beginReferenceImport() else { return }
+        guard let origin = beginReferenceImport() else { return }
         bibliographyNote = String(localized: "bibimport.fetching")
         Task { @MainActor in
-            guard let target = await bibliographyImportTarget() else { return }
+            guard let target = await bibliographyImportTarget(), owns(origin) else { return }
             let bib = await bibliographyText(target.url)
+            guard owns(origin) else { return }
             if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
-                citeImported([key], note: nil, created: nil)
+                citeImported([key], note: nil, created: nil, origin: origin)
                 return
             }
             let request = id.request()
             let response: Result<String, Error>
             do {
-                response = .success(try await Self.fetchReferenceText(request.url, accept: request.accept, timeout: 20))
+                response = .success(try await fetchReference(request.url, request.accept, 20))
             } catch {
                 response = .failure(error)
             }
@@ -3842,8 +3858,9 @@ final class WorkspaceModel: ObservableObject {
                 // Another import may have added this reference while the
                 // request ran, whatever this request answered.
                 let bib = await bibliographyText(target.url)
+                guard owns(origin) else { return }
                 if let doi = id.doi, let key = BibliographyImport.keyForDOI(bib: bib, doi: doi) {
-                    citeImported([key], note: nil, created: nil)
+                    citeImported([key], note: nil, created: nil, origin: origin)
                     return
                 }
                 let response = try response.get()
@@ -3851,11 +3868,13 @@ final class WorkspaceModel: ObservableObject {
                 guard let entry = BibliographyImport.importedEntry(response: response, for: id, existingKeys: existing) else {
                     throw URLError(.cannotParseResponse)
                 }
-                let created = try await appendBibliography([entry.bibtex], to: target.url)
+                let created = try await appendBibliography([entry.bibtex], to: target.url, origin: origin)
+                guard owns(origin) else { return }
                 citeImported([entry.key], note: String(
                     format: String(localized: "bibimport.added"), entry.key, target.url.lastPathComponent
-                ), created: created.map { (url: $0, declared: target.declared) })
+                ), created: created.map { (url: $0, declared: target.declared) }, origin: origin)
             } catch {
+                guard owns(origin) else { return }
                 bibliographyNote = String(format: String(localized: "bibimport.failed"), error.localizedDescription)
             }
         }
@@ -3864,33 +3883,40 @@ final class WorkspaceModel: ObservableObject {
     /// "Insert Citation from Zotero…": Better BibTeX's picker. Picked entries
     /// the project lacks are appended to its .bib, then every pick is cited.
     func insertCitationFromZotero() {
-        guard beginReferenceImport() else { return }
+        guard let origin = beginReferenceImport() else { return }
         // The picker may have opened behind other windows.
         bibliographyNote = String(localized: "bibimport.zotero_waiting")
-        guard !zoteroPickPending else { return }
-        zoteroPickPending = true
+        guard zoteroPick == nil else { return }
+        let ticket = UUID()
+        zoteroPick = ticket
         Task { @MainActor in
-            defer { zoteroPickPending = false }
-            let probe = try? await Self.fetchReferenceText(BibliographyImport.zoteroProbeURL, accept: nil, timeout: 3)
+            defer { if zoteroPick == ticket { zoteroPick = nil } }
+            let probe = try? await fetchReference(BibliographyImport.zoteroProbeURL, nil, 3)
+            guard owns(origin) else { return }
             guard probe?.trimmingCharacters(in: .whitespacesAndNewlines) == "ready" else {
                 bibliographyNote = String(localized: "bibimport.zotero_not_running")
                 return
             }
             do {
-                let picked = try await Self.fetchReferenceText(BibliographyImport.zoteroPickURL, accept: nil, timeout: 600)
+                let picked = try await fetchReference(BibliographyImport.zoteroPickURL, nil, 600)
+                guard owns(origin) else { return }
                 bibliographyNote = nil
                 present()
-                guard let target = await bibliographyImportTarget() else { return }
+                guard let target = await bibliographyImportTarget(), owns(origin) else { return }
                 let bib = await bibliographyText(target.url)
+                guard owns(origin) else { return }
                 let existing = citationKeys.union(LanguageIndex.bibliographyEntries(in: bib).map(\.key))
                 let pick = BibliographyImport.zoteroEntries(bibtex: picked, existingKeys: existing)
                 // An empty pick is Zotero's cancel.
                 guard !pick.keys.isEmpty else { return }
-                let created = pick.newEntries.isEmpty ? nil : try await appendBibliography(pick.newEntries, to: target.url)
+                let created = pick.newEntries.isEmpty
+                    ? nil : try await appendBibliography(pick.newEntries, to: target.url, origin: origin)
+                guard owns(origin) else { return }
                 citeImported(pick.keys, note: String(
                     format: String(localized: "bibimport.zotero_added"), String(pick.keys.count), target.url.lastPathComponent
-                ), created: created.map { (url: $0, declared: target.declared) })
+                ), created: created.map { (url: $0, declared: target.declared) }, origin: origin)
             } catch {
+                guard owns(origin) else { return }
                 bibliographyNote = String(format: String(localized: "bibimport.failed"), error.localizedDescription)
             }
         }
@@ -3898,19 +3924,33 @@ final class WorkspaceModel: ObservableObject {
 
     /// Shows the BibTeX pane, where import notes appear. Imports cite into
     /// the active .tex document, so without one they stop here.
-    private func beginReferenceImport() -> Bool {
+    private func beginReferenceImport() -> ReferenceImportOrigin? {
         sidebarVisible = true
         sidebarSection = .bibtex
-        guard activeDocumentURL?.pathExtension.lowercased() == "tex" else {
+        guard let document = activeDocumentURL, document.pathExtension.lowercased() == "tex" else {
             bibliographyNote = String(localized: "bibimport.no_tex")
-            return false
+            return nil
         }
-        return true
+        return ReferenceImportOrigin(generation: projectGeneration, document: document)
+    }
+
+    /// The project and .tex document an import started from. Its reply
+    /// writes only into that project and cites only into that document.
+    private struct ReferenceImportOrigin {
+        let generation: UUID
+        let document: URL
+    }
+
+    /// False once the import's project closed, even if the same folder reopened.
+    private func owns(_ origin: ReferenceImportOrigin) -> Bool {
+        projectGeneration == origin.generation
     }
 
     /// Cites `keys` and shows `note`, naming a .bib the import just
     /// `created`, with the preamble hint unless the document declares it.
-    private func citeImported(_ keys: [String], note: String?, created: (url: URL, declared: Bool)?) {
+    private func citeImported(
+        _ keys: [String], note: String?, created: (url: URL, declared: Bool)?, origin: ReferenceImportOrigin
+    ) {
         var parts = [note]
         if let created {
             let name = created.url.lastPathComponent
@@ -3918,8 +3958,12 @@ final class WorkspaceModel: ObservableObject {
                 ? String(format: String(localized: "bibimport.created_declared_bib"), name)
                 : String(format: String(localized: "bibimport.created_bib"), name, name))
         }
-        // The user may have switched documents while Zotero was picking.
-        if !insertCitation(keys) { parts.append(String(localized: "bibimport.no_tex")) }
+        // The user may have switched documents while the reply was pending.
+        if activeDocumentURL != origin.document {
+            parts.append(String(format: String(localized: "bibimport.document_changed"), origin.document.lastPathComponent))
+        } else if !insertCitation(keys) {
+            parts.append(String(localized: "bibimport.no_tex"))
+        }
         let text = parts.compactMap { $0 }.joined(separator: " ")
         bibliographyNote = text.isEmpty ? nil : text
     }
@@ -3984,8 +4028,11 @@ final class WorkspaceModel: ObservableObject {
 
     /// Appends `entries` to `url` through the editor when it is active, into
     /// its buffer when open with unsaved edits, else on disk. Returns `url`
-    /// when the file had to be created.
-    private func appendBibliography(_ entries: [String], to url: URL) async throws -> URL? {
+    /// when the file had to be created. Nothing is written once `origin`'s
+    /// project has closed.
+    private func appendBibliography(
+        _ entries: [String], to url: URL, origin: ReferenceImportOrigin
+    ) async throws -> URL? {
         let failure = CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         if isActiveDocument(url), let textView = environment?.editor.textView {
             let text = textView.string as NSString
@@ -3995,6 +4042,7 @@ final class WorkspaceModel: ObservableObject {
         }
         if let session = registeredSession(for: url) {
             let snapshot = await session.snapshot()
+            guard owns(origin) else { throw CancellationError() }
             if snapshot.saveState != .clean {
                 guard snapshot.saveState == .dirty, (try? await session.apply(
                     .replaceText(BibliographyImport.appending(entries, to: snapshot.text)), expectedRevision: snapshot.revision
@@ -4014,6 +4062,10 @@ final class WorkspaceModel: ObservableObject {
         // A new file, or a shared .bib outside the project that no session tracks.
         let text = try BibliographyImport.appending(entries, to: exists ? Self.readExactUTF8(url) : "")
         await MirrorWrites.shared.enter()
+        guard owns(origin) else {
+            MirrorWrites.shared.leave()
+            throw CancellationError()
+        }
         let written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
         MirrorWrites.shared.leave()
         try written.get()

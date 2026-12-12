@@ -923,6 +923,7 @@
 "bibimport.zotero_waiting" = "Zotero での選択を待っています…";
 "bibimport.zotero_added" = "Zotero から %1$@ 件の文献を引用し、新しい項目を %2$@ に追加しました。";
 "bibimport.no_tex" = "引用を挿入するには .tex 文書を開いてください。";
+"bibimport.document_changed" = "%@ がアクティブな文書ではなくなったため、引用は挿入されませんでした。";
 "command.check_grammar" = "文法をチェック";
 "settings.editor.languagetool" = "LanguageTool で文法チェック";
 "settings.editor.languagetool_url" = "サーバー URL";

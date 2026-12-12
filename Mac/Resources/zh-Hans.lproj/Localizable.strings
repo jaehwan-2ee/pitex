@@ -922,6 +922,7 @@
 "bibimport.zotero_waiting" = "正在等待你在 Zotero 中选择…";
 "bibimport.zotero_added" = "已从 Zotero 引用 %1$@ 条文献；新条目已添加到 %2$@。";
 "bibimport.no_tex" = "请打开 .tex 文档以插入引用。";
+"bibimport.document_changed" = "%@ 已不是当前文档，因此未插入引用。";
 "command.check_grammar" = "检查语法";
 "settings.editor.languagetool" = "使用 LanguageTool 检查语法";
 "settings.editor.languagetool_url" = "服务器 URL";

@@ -922,6 +922,7 @@
 "bibimport.zotero_waiting" = "Ожидание выбора в Zotero…";
 "bibimport.zotero_added" = "Процитировано источников из Zotero: %1$@; новые записи добавлены в %2$@.";
 "bibimport.no_tex" = "Откройте документ .tex, чтобы вставить ссылку.";
+"bibimport.document_changed" = "Ссылка не вставлена: %@ больше не активный документ.";
 "command.check_grammar" = "Проверить грамматику";
 "settings.editor.languagetool" = "Проверка грамматики через LanguageTool";
 "settings.editor.languagetool_url" = "URL сервера";

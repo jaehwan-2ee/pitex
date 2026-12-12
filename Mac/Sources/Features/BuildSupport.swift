@@ -1287,9 +1287,9 @@ extension WorkspaceModel {
         let orchestrator = buildOrchestrator
         do {
             let outcome = try await orchestrator.build(id: buildID) { [weak self] event in
-                await self?.handleBuildEvent(event, token: token, buildID: buildID)
+                await self?.handleBuildEvent(event, token: token, buildID: buildID, context: context, root: root)
             }
-            flushBuildLog(for: token)
+            flushBuildLog(for: token, context: context, root: root)
             // An accepted run may publish an intermediate PDF with newer
             // edits pending. Cancelled/retired runs never land artifacts;
             // the queued run starts only after this one finishes publishing.
@@ -1354,7 +1354,7 @@ extension WorkspaceModel {
                 }
             }
         } catch {
-            flushBuildLog(for: token)
+            flushBuildLog(for: token, context: context, root: root)
             if runStillCurrent(token, context: context, root: root) {
                 buildState = .failed(error.localizedDescription)
                 // Nothing ran (no TeX engine) or the shell could not find
@@ -1371,10 +1371,10 @@ extension WorkspaceModel {
     }
 
     /// End of run: publish the buffered tail only while the run's output
-    /// is still accepted; a superseded run's leftovers are dropped, not
-    /// flushed into the next run's log.
-    private func flushBuildLog(for token: LiveRunToken) {
-        if liveScheduler.acceptsActiveResult(token) {
+    /// is still accepted in its project; a superseded run's leftovers are
+    /// dropped, not flushed into the next run's or project's log.
+    private func flushBuildLog(for token: LiveRunToken, context: UUID, root: URL) {
+        if runStillCurrent(token, context: context, root: root) {
             flushBuildLog()
         } else {
             pendingLogText = ""
@@ -1430,10 +1430,13 @@ extension WorkspaceModel {
     }
 
     /// Streams one build event into the buffered log/issues — only while
-    /// its run still owns the slot: a superseded live run's late output
-    /// must not surface under a newer build.
-    private func handleBuildEvent(_ event: BuildEvent, token: LiveRunToken, buildID: BuildID) async {
-        guard activeBuildID == buildID, liveScheduler.acceptsActiveResult(token) else { return }
+    /// its run still owns the slot in its project: a superseded live run's
+    /// late output, or a manual run outliving its closed project, must not
+    /// surface under a newer build or project.
+    private func handleBuildEvent(
+        _ event: BuildEvent, token: LiveRunToken, buildID: BuildID, context: UUID, root: URL
+    ) async {
+        guard activeBuildID == buildID, runStillCurrent(token, context: context, root: root) else { return }
         switch event {
         case let .log(entry):
             // The flushed log may already end with the mark; pending is empty then.
