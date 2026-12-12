@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportReport {
@@ -19,7 +20,7 @@ pub struct ExportReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportError {
-    /// The named `.bbl` is older than the bibliography and could not be rebuilt.
+    /// The named `.bbl` is older than its sources and could not be rebuilt.
     StaleBibliography(String),
     Failed(String),
 }
@@ -239,10 +240,12 @@ pub fn strip_comments(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Finds `<stem>.bbl` next to `main`, or in `.pitex-live/<rel-dir>/<stem>/<stem>.bbl`,
-/// skipping one older than a `.bib`/`.bst` in `files`. When every candidate
-/// is, rebuilds the newest: its references would silently replace the edited
-/// ones, and latexmk keeps it when only the `.bib`'s time changed.
+/// Finds the newest `<stem>.bbl` next to `main` or in
+/// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than a
+/// `.tex`/`.bib`/`.bst` in `files`, whose citations and entries it holds.
+/// When every candidate is, rebuilds the newest: its references would
+/// silently replace the edited ones, and latexmk keeps it when only the
+/// `.bib`'s time changed.
 pub fn bbl_path(
     main: &Path,
     root: &Path,
@@ -268,16 +271,20 @@ pub fn bbl_path(
     let mut candidates = vec![main_dir.join(&name), live.join(stem).join(&name)];
     candidates.retain(|p| inside_root(p));
     let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let newest_input = files
-        .iter()
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("bib") || e.eq_ignore_ascii_case("bst")))
-        .filter_map(modified)
-        .max();
+    candidates.sort_by_key(|p| std::cmp::Reverse(modified(p)));
+    let newest_of = |exts: &[&str]| {
+        files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x))))
+            .filter_map(modified)
+            .max()
+    };
+    let newest_input = newest_of(&["tex", "bib", "bst"]);
     if let Some(fresh) = candidates.iter().find(|p| modified(p) >= newest_input) {
         return Ok(Some(fresh.clone()));
     }
-    let Some(newest) = candidates.into_iter().max_by_key(modified) else { return Ok(None) };
-    match rebuild_bbl(&newest, main_dir, path_env) {
+    let Some(newest) = candidates.into_iter().next() else { return Ok(None) };
+    match rebuild_bbl(&newest, main_dir, newest_of(&["tex"]), path_env) {
         Some(()) => Ok(Some(newest)),
         None => Err(ExportError::StaleBibliography(name)),
     }
@@ -287,8 +294,9 @@ pub fn bbl_path(
 /// build's output beside it. Works in a private directory and replaces `bbl`
 /// only on success, since a failing BibTeX leaves a partial file. `None` when
 /// the program is neither plain BibTeX nor Biber, whose options are unknown,
-/// when the last build did not finish, or when the run fails.
-fn rebuild_bbl(bbl: &Path, main_dir: &Path, path_env: &str) -> Option<()> {
+/// when the last build did not finish or predates `newest_tex`, whose
+/// citations it then may lack, or when the run fails.
+fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path_env: &str) -> Option<()> {
     let log = String::from_utf8_lossy(&std::fs::read(bbl.with_extension("blg")).ok()?).into_owned();
     let (tool, input) = match log.lines().next()? {
         line if line.starts_with("This is BibTeX,") => ("bibtex", "aux"),
@@ -298,6 +306,9 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, path_env: &str) -> Option<()> {
     let aux = std::fs::read_to_string(bbl.with_extension("aux")).ok()?;
     if !aux.contains("\\@abspage@last") {
         return None; // the run stopped early, so citations may be missing
+    }
+    if std::fs::metadata(bbl.with_extension(input)).and_then(|m| m.modified()).ok() < newest_tex {
+        return None;
     }
     let stage = create_private_stage_dir().ok()?;
     let result = (|| {
