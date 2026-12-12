@@ -376,6 +376,30 @@ public enum GitSupport {
             ? removeFileArgs(change.path) : discardStagedArgs(change.path)]
     }
     private static func checkoutIndexArgs(_ path: String) -> [String] { ["checkout-index", "-u", "--", path] }
+    /// Status of the row's names right before Discard runs, in the repository
+    /// that runs it. Nil for an untracked row, whose discard deletes it anyway.
+    public static func discardProbeArgs(_ change: GitChange) -> [String]? {
+        guard change.kind != .untracked else { return nil }
+        return ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--"]
+            + [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec)
+    }
+    /// `checkout` replaces a directory now at a tracked file's name, files
+    /// inside included, whichever row or older status the dialog showed.
+    /// Refuses before any step runs when `probe` lists an untracked or
+    /// ignored file under one of the row's names.
+    public static func discardRefusal(_ change: GitChange, probe: String) -> String? {
+        let names = [change.originalPath, change.path].compactMap { $0 }
+        var fields = probe.split(separator: "\0").makeIterator()
+        while let field = fields.next() {
+            if field.hasPrefix("R") || field.hasPrefix("C") { _ = fields.next() }
+            guard field.hasPrefix("?? ") || field.hasPrefix("!! ") else { continue }
+            let entry = field.dropFirst(3)
+            if let name = names.first(where: { entry.hasPrefix($0 + "/") }) {
+                return "Cannot discard '\(name)': a folder with files is now at that path."
+            }
+        }
+        return nil
+    }
     /// Stages the deletion again when a later step of a staged deletion or
     /// rename discard fails.
     public static func discardRollbackArgs(_ change: GitChange) -> [String]? {
