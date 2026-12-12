@@ -120,7 +120,7 @@ fn large_project_open_file_switch_and_sidebar_stay_in_budget() {
     let msg = rx
         .recv_timeout(Duration::from_secs(30))
         .expect("OpenFinished arrived");
-    assert!(matches!(msg, crate::model::WorkspaceMessage::OpenFinished(_)));
+    assert!(matches!(msg, crate::model::WorkspaceMessage::OpenFinished { .. }));
     let apply_started = Instant::now();
     state.borrow_mut().dispatch(msg);
     drain();

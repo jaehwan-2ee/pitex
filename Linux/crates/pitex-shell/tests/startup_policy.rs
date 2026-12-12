@@ -77,7 +77,7 @@ fn open(workspace: &mut WorkspaceModel, store: &mut SettingsStore, path: PathBuf
     let (tx, rx) = std::sync::mpsc::channel();
     workspace.open(path, tx);
     match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-        WorkspaceMessage::OpenFinished(Ok(opened)) => workspace.apply_open(store, opened),
+        WorkspaceMessage::OpenFinished { result: Ok(opened), .. } => workspace.apply_open(store, opened),
         message => panic!("unexpected open result: {message:?}"),
     }
 }

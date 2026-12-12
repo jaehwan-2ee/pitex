@@ -204,9 +204,9 @@ fn live_workspace_round_trip() {
     model.set_event_sink(tx.clone());
     model.open(mirror.root(), tx);
     let message = pump(&mut model, &rx, |m| {
-        matches!(m, WorkspaceMessage::OpenFinished(_))
+        matches!(m, WorkspaceMessage::OpenFinished { .. })
     });
-    let WorkspaceMessage::OpenFinished(result) = message else {
+    let WorkspaceMessage::OpenFinished { result, .. } = message else {
         unreachable!()
     };
     let opened = result.unwrap_or_else(|failure| match failure {
@@ -331,9 +331,9 @@ fn live_workspace_explicit_save_boundary() {
     model.set_event_sink(tx.clone());
     model.open(mirror.root(), tx);
     let message = pump(&mut model, &rx, |m| {
-        matches!(m, WorkspaceMessage::OpenFinished(_))
+        matches!(m, WorkspaceMessage::OpenFinished { .. })
     });
-    let WorkspaceMessage::OpenFinished(result) = message else {
+    let WorkspaceMessage::OpenFinished { result, .. } = message else {
         unreachable!()
     };
     let opened = result.unwrap_or_else(|failure| match failure {
@@ -536,9 +536,9 @@ fn live_workspace_git() {
     model.set_event_sink(tx.clone());
     model.open(mirror.root(), tx);
     let message = pump(&mut model, &rx, |m| {
-        matches!(m, WorkspaceMessage::OpenFinished(_))
+        matches!(m, WorkspaceMessage::OpenFinished { .. })
     });
-    let WorkspaceMessage::OpenFinished(result) = message else {
+    let WorkspaceMessage::OpenFinished { result, .. } = message else {
         unreachable!()
     };
     let opened = result.unwrap_or_else(|failure| match failure {

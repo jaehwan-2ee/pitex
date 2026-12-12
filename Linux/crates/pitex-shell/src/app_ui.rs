@@ -2711,6 +2711,7 @@ impl AppState {
         self.split_buffers.clear();
         self.pending_split_focus = None;
         self.sync_split_pane();
+        self.reset_project_search();
         if let Some(tx) = &self.tx {
             self.model.open(path, tx.clone());
         }
@@ -4477,6 +4478,7 @@ impl AppState {
         self.workspace_dir_set.clear();
         self.recovery_signature = None;
         self.workspace_tree_cache.borrow_mut().clear();
+        self.reset_project_search();
         self.model.close();
         self.refresh_phase();
     }
@@ -7974,8 +7976,9 @@ impl AppState {
 
     fn dispatch(&mut self, message: WorkspaceMessage) {
         match message {
-            WorkspaceMessage::OpenFinished(result) => match result {
-                Ok(opened) => {
+            WorkspaceMessage::OpenFinished { generation, result } => match self.model.finish_open(generation, result) {
+                None => {}
+                Some(Ok(opened)) => {
                     let session = opened.session.clone();
                     self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
                     self.model.apply_open(&mut self.store, opened);
@@ -7989,7 +7992,7 @@ impl AppState {
                     self.arm_embedded_timer();
                     self.continue_restore();
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     // `open()`'s catch runs `await close()` — including the
                     // agent shutdown — before surfacing the failure.
                     self.shutdown_agent();
@@ -14067,6 +14070,14 @@ impl AppState {
         self.drain_side_effects();
     }
 
+    /// Results, a pending preview and a scan still running all belong to
+    /// the project being closed or replaced.
+    fn reset_project_search(&mut self) {
+        let generation = self.project_search.generation + 1;
+        self.project_search = ProjectSearchState { generation, ..Default::default() };
+        self.render_project_search();
+    }
+
     fn request_replace_preview(&mut self) {
         self.project_search.preview_requested = true;
         self.new_project_search();
@@ -16866,6 +16877,37 @@ mod project_search_tests {
         widgets.replace.set_text("fresh");
         pump(&|| state.borrow().project_search.preview.is_some());
         assert_eq!(row_labels(), [["1: \\emph{blue and red} tail", "1: \\emph{fresh red} tail"]]);
+
+        // A preview, or a scan still running, belongs to the project it
+        // searched. After that project closes Replace cannot write it, even
+        // when the next project has the same file names.
+        let next = root.join("next");
+        std::fs::create_dir_all(&next).unwrap();
+        let next_text = next.join("text.tex");
+        std::fs::write(&next_text, "\\emph{blue and red} tail\n").unwrap();
+        let show = |project: &Path, files: Vec<PathBuf>| {
+            let mut state = state.borrow_mut();
+            state.model.project_url = Some(project.to_path_buf());
+            state.model.project_files = files;
+        };
+        set("blue and", "gone");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        state.borrow_mut().close_after_save();
+        show(&next, vec![next_text.clone()]);
+        assert!(!widgets.confirm.is_visible(), "the closed project's Replace is still offered");
+        state.borrow_mut().confirm_project_replace();
+        show(&root, vec![text.clone()]);
+        state.borrow_mut().request_replace_preview();
+        state.borrow_mut().open_selected_after_save(next_text.clone());
+        show(&next, vec![next_text.clone()]);
+        let late = std::time::Instant::now();
+        while late.elapsed() < Duration::from_millis(500) {
+            glib::MainContext::default().iteration(false);
+        }
+        assert!(!widgets.confirm.is_visible(), "a scan of the closed project offered a Replace");
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "\\emph{blue and red} tail\n");
         STATE.with(|slot| slot.replace(None));
         let _ = std::fs::remove_dir_all(&root);
     }

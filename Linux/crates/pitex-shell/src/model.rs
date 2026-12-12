@@ -456,7 +456,9 @@ pub enum WorkspaceMessage {
     },
     /// A watched file changed on disk (debounce handled by the UI monitor).
     DiskChanged(PathBuf),
-    OpenFinished(Result<OpenedProject, OpenFailure>),
+    /// An `open` finished; `generation` names the request so a closed or
+    /// superseded open cannot land.
+    OpenFinished { generation: u64, result: Result<OpenedProject, OpenFailure> },
     /// An explicit Save finished uploading the locally persisted sources.
     RemoteSaveFinished { root: PathBuf, result: Result<Vec<String>, String> },
     /// A remote upload worker finished — the new conflict list or the
@@ -801,7 +803,7 @@ impl std::fmt::Debug for WorkspaceMessage {
             Self::InverseResult { .. } => write!(f, "InverseResult"),
             Self::BindingRefreshed { .. } => write!(f, "BindingRefreshed"),
             Self::DiskChanged(p) => write!(f, "DiskChanged({p:?})"),
-            Self::OpenFinished(_) => write!(f, "OpenFinished"),
+            Self::OpenFinished { .. } => write!(f, "OpenFinished"),
             Self::RemoteSaveFinished { .. } => write!(f, "RemoteSaveFinished"),
             Self::RemotePushFinished { .. } => write!(f, "RemotePushFinished"),
             Self::RemotePullFinished { .. } => write!(f, "RemotePullFinished"),
@@ -2177,6 +2179,8 @@ pub struct WorkspaceModel {
     /// flight; any other result is stale.
     activation_generation: u64,
     activating: Option<PathBuf>,
+    /// The latest open request; `close` and the next open supersede it.
+    open_generation: u64,
 
     // UI callbacks (fired on the main thread by the owning window).
     /// The canonical snapshot changed — UI pushes it into the editor buffer.
@@ -2326,6 +2330,7 @@ impl WorkspaceModel {
             pending_jump: None,
             activation_generation: 0,
             activating: None,
+            open_generation: 0,
             on_snapshot_changed: None,
             on_active_document_changed: None,
             on_synctex_highlight: None,
@@ -2439,11 +2444,31 @@ impl WorkspaceModel {
     pub fn open(&mut self, selected: PathBuf, sink: Sender<WorkspaceMessage>) {
         self.close();
         self.phase = WorkspacePhase::Loading(selected.clone());
+        let generation = self.open_generation;
         let registry = self.registry.clone();
         std::thread::spawn(move || {
             let result = Self::open_worker(registry, &selected);
-            let _ = sink.send(WorkspaceMessage::OpenFinished(result));
+            let _ = sink.send(WorkspaceMessage::OpenFinished { generation, result });
         });
+    }
+
+    /// The result of the latest `open`, or `None` once a close or a later
+    /// open superseded it. A superseded success releases its session unless
+    /// the open project shares it.
+    pub fn finish_open(
+        &mut self,
+        generation: u64,
+        result: Result<OpenedProject, OpenFailure>,
+    ) -> Option<Result<OpenedProject, OpenFailure>> {
+        if generation == self.open_generation {
+            return Some(result);
+        }
+        if let Ok(stale) = result {
+            if !self.registered_sessions.iter().any(|s| s.same_session(&stale.session)) {
+                let _ = self.registry.close(&stale.root, &stale.session);
+            }
+        }
+        None
     }
 
     fn open_worker(
@@ -3307,6 +3332,7 @@ impl WorkspaceModel {
     /// `close` — watchers/monitors are owned by the UI which unsubscribes
     /// first; the model clears all project state like the Swift method.
     pub fn close(&mut self) {
+        self.open_generation += 1;
         // The UI completes the forced remote Save before releasing this
         // workspace. Only local writes may still need to finish here.
         self.wait_for_pending_writes();
@@ -4461,6 +4487,8 @@ impl WorkspaceModel {
     ) -> Result<ProjectReplace, InvalidPattern> {
         let compiled = CompiledSearch::compile(options)?;
         let mut done = ProjectReplace::default();
+        // A preview can outlive its project: write only the open project's files.
+        let files: Vec<&PathBuf> = files.iter().filter(|url| self.project_files.contains(url)).collect();
         for url in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };

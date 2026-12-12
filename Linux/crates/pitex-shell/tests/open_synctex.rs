@@ -81,7 +81,7 @@ fn open_project(root: &Path) -> Opened {
     model.set_event_sink(tx.clone());
     model.open(root.to_path_buf(), tx);
     let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    let WorkspaceMessage::OpenFinished(result) = message else {
+    let WorkspaceMessage::OpenFinished { result, .. } = message else {
         panic!("open did not finish, got {message:?}");
     };
     let opened = result.unwrap_or_else(|err| {
