@@ -412,7 +412,10 @@ final class WorkspaceModel: ObservableObject {
     /// `open` passes through, so a reopen of the same path still fails a
     /// previous build run's captured context.
     var projectGeneration = UUID() {
-        didSet { cancelGitRequests() }
+        didSet {
+            cancelGitRequests()
+            cancelProjectReplace()
+        }
     }
     var gitRefreshInFlight = false
     let gitRuntime = GitPanelRuntime()
@@ -530,11 +533,20 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var projectSearchOptions: SearchOptions?
     @Published private(set) var projectSearchResults: [ProjectSearchFile] = []
     @Published private(set) var projectSearchInvalid = false
-    /// Replacement previewed per hit, waiting for confirmation.
-    @Published private(set) var projectReplacePreview: String?
-    /// Open files with unsaved changes (not the active editor) that the
-    /// previewed Replace all will skip.
-    @Published private(set) var projectReplaceSkipped: Set<URL> = []
+    /// What a shown Replace all preview lets confirmation do.
+    struct ProjectReplacePreview: Equatable {
+        let options: SearchOptions
+        let replacement: String
+        /// The files confirmation may write; nothing outside them is touched.
+        let approved: [URL]
+        /// Open files with unsaved changes (not the active editor) it skips.
+        let skipped: Set<URL>
+    }
+    /// The preview waiting for confirmation.
+    @Published private(set) var projectReplacePreview: ProjectReplacePreview?
+    /// Bumped by every preview request and cancel: a scan finishing after
+    /// a newer one, or after a cancel, publishes nothing.
+    private var projectReplaceRequest: UInt64 = 0
     /// The last Replace all summary, kept until the query changes.
     @Published var projectSearchNote: String?
     /// Options of the newest search or preview; an older scan finishing
@@ -4133,17 +4145,21 @@ final class WorkspaceModel: ObservableObject {
     /// The active document is edited through the live text view so revision
     /// tracking stays consistent; every other file goes through the disk
     /// path, which refuses while a registered session is dirty for it.
+    /// A line that no longer holds the listed item is left alone.
     private func editTodo(_ item: DocumentTodoItem, _ edit: TodoLineEdit) {
-        if item.url == activeDocumentURL {
-            guard let textView = environment?.editor.textView,
-                  let bounds = Self.todoLineBounds(textView.string as NSString, line: item.line),
-                  let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator),
-                  textView.shouldChangeText(in: bounds.range, replacementString: replacement) else { return }
+        if isActiveDocument(item.url) {
+            guard let textView = environment?.editor.textView else { return }
+            guard let bounds = Self.todoLineBounds(textView.string as NSString, line: item.line),
+                  let replacement = Self.applyTodoEdit(edit, to: item, content: bounds.content, terminator: bounds.terminator) else {
+                Task { await refreshTodosFromDisk() }
+                return
+            }
+            guard textView.shouldChangeText(in: bounds.range, replacementString: replacement) else { return }
             textView.replaceCharacters(in: bounds.range, with: replacement)
             textView.didChangeText()
             return
         }
-        Task { await editTodoOnDisk(item.url, line: item.line, edit: edit) }
+        Task { await editTodoOnDisk(item, edit: edit) }
     }
 
     /// What `transformFileOnDisk` did with a non-active file.
@@ -4155,6 +4171,8 @@ final class WorkspaceModel: ObservableObject {
         case unchanged
         /// The file could not be read, or the save did not land.
         case failed
+        /// The project was opened without write access: never written.
+        case readOnly
     }
 
     /// Rewrites a non-active file: reads disk, applies `transform` (`nil`
@@ -4163,14 +4181,17 @@ final class WorkspaceModel: ObservableObject {
     /// external edit. A dirty registered session refuses the write rather
     /// than clobbering unsaved work.
     private func transformFileOnDisk(_ url: URL, _ transform: (String) -> String?) async -> DiskTransform {
-        guard let root = projectURL,
-              let relative = try? Self.relativePath(for: url, root: root) else { return .failed }
-        if await !todoSessionIsClean(relative: relative) { return .dirty }
+        guard let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil else { return .failed }
+        guard capabilityLease?.access == .readWrite else { return .readOnly }
+        let generation = projectGeneration
+        if await !sessionsAreClean(for: url) { return .dirty }
         var saved = false
         do {
             // Read-check-write as one step against a remote sync commit.
             await MirrorWrites.shared.enter()
             defer { MirrorWrites.shared.leave() }
+            // A close while this waited retired the project: write nothing for it.
+            guard projectGeneration == generation else { return .failed }
             guard let diskText = try? Self.readExactUTF8(url) else { return .failed }
             guard let updated = transform(diskText) else { return .unchanged }
             if case .saved = FoundationAtomicDocumentStore().save(
@@ -4180,7 +4201,7 @@ final class WorkspaceModel: ObservableObject {
             ) { saved = true }
         }
         guard saved else { return .failed }
-        await processDiskChange(url)
+        if projectGeneration == generation { await processDiskChange(url) }
         return .saved
     }
 
@@ -4195,14 +4216,24 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Rewrites a comment line in a non-active file.
-    private func editTodoOnDisk(_ url: URL, line: Int, edit: TodoLineEdit) async {
-        let result = await transformFileOnDisk(url) { diskText in
+    private func editTodoOnDisk(_ item: DocumentTodoItem, edit: TodoLineEdit) async {
+        let result = await transformFileOnDisk(item.url) { diskText in
             let nsText = diskText as NSString
-            guard let bounds = Self.todoLineBounds(nsText, line: line),
-                  let replacement = Self.applyTodoEdit(edit, content: bounds.content, terminator: bounds.terminator) else { return nil }
+            guard let bounds = Self.todoLineBounds(nsText, line: item.line),
+                  let replacement = Self.applyTodoEdit(edit, to: item, content: bounds.content, terminator: bounds.terminator) else { return nil }
             return nsText.replacingCharacters(in: bounds.range, with: replacement)
         }
-        if result == .saved { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
+        switch result {
+        case .saved:
+            await refreshTodosFromDisk()
+            await uploadDiskEdits([item.url])
+        case .unchanged:
+            await refreshTodosFromDisk()
+        case .readOnly:
+            showNavigationNote(String(localized: "project.read_only"))
+        case .dirty, .failed:
+            break
+        }
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
@@ -4212,6 +4243,7 @@ final class WorkspaceModel: ObservableObject {
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
             return diskText + separator + "% TODO: \n"
         }
+        if result == .readOnly { showNavigationNote(String(localized: "project.read_only")) }
         if result == .saved { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
     }
 
@@ -4382,6 +4414,8 @@ final class WorkspaceModel: ObservableObject {
         if let blocked = affected.first(where: { $0.dirty }) {
             return String(format: String(localized: "navigation.rename_dirty"), blocked.url.lastPathComponent)
         }
+        // Renaming only the active file would leave the label half renamed.
+        if !affected.isEmpty, capabilityLease?.access != .readWrite { return String(localized: "project.read_only") }
         navigationPrompt = nil
         var count = 0, files = 0
         if let textView = environment?.editor.textView, activeDocumentURL?.pathExtension.lowercased() == "tex" {
@@ -4402,7 +4436,9 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         var written: [URL] = [], failed: [URL] = []
+        let generation = projectGeneration
         for file in affected {
+            guard projectGeneration == generation else { return nil }
             var replaced = 0
             switch await transformFileOnDisk(file.url, { text in
                 let renamed = ProjectLanguageIndex.renameLabel(in: text, from: old, to: new)
@@ -4413,12 +4449,13 @@ final class WorkspaceModel: ObservableObject {
                 count += replaced
                 files += 1
                 written.append(file.url)
-            case .failed:
+            case .failed, .readOnly:
                 failed.append(file.url)
             case .dirty, .unchanged:
                 break
             }
         }
+        guard projectGeneration == generation else { return nil }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
         if let failure = writeFailedNote(failed) {
             note += "\n" + failure
@@ -4541,7 +4578,11 @@ final class WorkspaceModel: ObservableObject {
         let activeText = environment?.editor.textView.string
         let overrides = dirtyByRelative
         if Task.isCancelled { return .success([]) }
+        let candidates = sourceFiles
         let task = Task.detached(priority: .userInitiated) { () -> Result<[ProjectSearchFile], Error> in
+            // An alias and its target are one file: preview and rewrite it once.
+            var destinations: Set<URL> = []
+            let sourceFiles = candidates.filter { destinations.insert($0.resolvingSymlinksInPath()).inserted }
             let compiled: ProjectSearch.CompiledQuery
             do {
                 guard let q = try ProjectSearch.compile(options) else { return .success([]) }
@@ -4640,7 +4681,7 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let replacement = projectReplacePreview
-        let result = await scanProject(options, with: replacement)
+        let result = await scanProject(options, with: replacement?.replacement)
         guard !Task.isCancelled, projectSearchRequest == options else { return }
         // A preview that appeared during the scan brought its own results.
         guard projectReplacePreview == nil || projectReplacePreview == replacement else { return }
@@ -4652,40 +4693,53 @@ final class WorkspaceModel: ObservableObject {
     func previewProjectReplace(_ options: SearchOptions, with replacement: String) async {
         projectSearchNote = nil
         projectSearchRequest = options
-        projectReplacePreview = nil
+        cancelProjectReplace()
+        let request = projectReplaceRequest
         guard !options.query.isEmpty else { return }
         let result = await scanProject(options, with: replacement)
-        guard !Task.isCancelled, projectSearchRequest == options else { return }
+        guard !Task.isCancelled, projectSearchRequest == options, projectReplaceRequest == request else { return }
         let found = (try? result.get()) ?? []
         var skipped: Set<URL> = []
         for file in found where !isActiveDocument(file.url) {
-            if let root = projectURL, let relative = try? Self.relativePath(for: file.url, root: root),
-               await !todoSessionIsClean(relative: relative) {
-                skipped.insert(file.url)
-            }
+            if await !sessionsAreClean(for: file.url) { skipped.insert(file.url) }
         }
-        guard projectSearchRequest == options else { return }
+        guard projectSearchRequest == options, projectReplaceRequest == request else { return }
         // Published with the preview, so no other search replaces these rows between.
         applyProjectSearch(options, result)
         guard !found.isEmpty else { return }
-        projectReplaceSkipped = skipped
-        projectReplacePreview = replacement
+        projectReplacePreview = ProjectReplacePreview(
+            options: options, replacement: replacement,
+            approved: found.map(\.url).filter { !skipped.contains($0) }, skipped: skipped
+        )
     }
 
+    /// Drops the shown preview and any still being scanned.
     func cancelProjectReplace() {
-        projectReplacePreview = nil
+        projectReplaceRequest &+= 1
+        if projectReplacePreview != nil { projectReplacePreview = nil }
     }
 
-    /// Replace all, step two. The pattern is re-run on each file's current
-    /// text, so a stale preview never misplaces an edit: the active document
-    /// changes through its text view (one undo step), every other file
-    /// through `transformFileOnDisk`, which skips unsaved sessions.
+    /// Replace all, step two, limited to the files the preview approved.
+    /// The pattern is re-run on each file's current text, so a stale
+    /// preview never misplaces an edit: the active document changes through
+    /// its text view (one undo step), every other file through
+    /// `transformFileOnDisk`, which skips sessions that became unsaved.
     func confirmProjectReplace() async {
-        guard let replacement = projectReplacePreview, let options = projectSearchOptions else { return }
-        projectReplacePreview = nil
-        var files = 0, matches = 0, skipped = 0, written: [URL] = [], failed: [URL] = []
-        for file in projectSearchResults {
-            if isActiveDocument(file.url) {
+        guard let preview = projectReplacePreview else { return }
+        cancelProjectReplace()
+        let options = preview.options, replacement = preview.replacement
+        if capabilityLease?.access != .readWrite, preview.approved.contains(where: { !isActiveDocument($0) }) {
+            // Changing only the active file would leave the project half replaced.
+            projectSearchNote = String(localized: "project.read_only")
+            return
+        }
+        var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = [], failed: [URL] = []
+        var destinations: Set<URL> = []
+        let generation = projectGeneration
+        for url in preview.approved where destinations.insert(url.resolvingSymlinksInPath()).inserted {
+            // The project closed during an earlier write: report nothing into the next one.
+            guard projectGeneration == generation else { return }
+            if isActiveDocument(url) {
                 guard let textView = environment?.editor.textView,
                       let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
                       replaced.count > 0 else { continue }
@@ -4699,7 +4753,7 @@ final class WorkspaceModel: ObservableObject {
                 continue
             }
             var count = 0
-            switch await transformFileOnDisk(file.url, { diskText in
+            switch await transformFileOnDisk(url, { diskText in
                 guard let replaced = try? ProjectSearch.replaceAll(diskText, options: options, with: replacement),
                       replaced.count > 0 else { return nil }
                 count = replaced.count
@@ -4708,15 +4762,16 @@ final class WorkspaceModel: ObservableObject {
             case .saved:
                 files += 1
                 matches += count
-                written.append(file.url)
+                written.append(url)
             case .dirty:
                 skipped += 1
-            case .failed:
-                failed.append(file.url)
+            case .failed, .readOnly:
+                failed.append(url)
             case .unchanged:
                 break
             }
         }
+        guard projectGeneration == generation else { return }
         var note = String(format: String(localized: "search.project.replaced"), matches, files)
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
@@ -4744,16 +4799,24 @@ final class WorkspaceModel: ObservableObject {
         jumpTo(line: match.line, column: match.column)
     }
 
-    /// True when no registered session holds unsaved edits for `relative`.
-    private func todoSessionIsClean(relative: NormalizedRelativePath) async -> Bool {
-        guard let session = registeredSessions.first(where: { $0.path == relative }) else { return true }
-        return (await session.snapshot()).saveState == .clean
+    /// True when no registered session holds unsaved edits for the file
+    /// `url` names, however a session spells its path (an alias included).
+    private func sessionsAreClean(for url: URL) async -> Bool {
+        guard let root = projectURL else { return true }
+        let destination = url.resolvingSymlinksInPath()
+        for session in registeredSessions
+        where root.appendingPathComponent(session.path.rawValue).resolvingSymlinksInPath() == destination {
+            if await session.snapshot().saveState != .clean { return false }
+        }
+        return true
     }
 
     /// Locates a `% TODO:`/`% DONE:` marker inside `line`: the done flag,
     /// the keyword range (incl. colon), and the text tail after it. Any `%`
     /// can introduce the comment, so trailing `code % TODO: x` lines count.
-    nonisolated private static func todoMarker(in line: String) -> (done: Bool, keyword: Range<String.Index>, tail: Range<String.Index>)? {
+    nonisolated private static func todoMarker(
+        in line: String
+    ) -> (done: Bool, percent: String.Index, keyword: Range<String.Index>, tail: Range<String.Index>)? {
         var index = line.startIndex
         while index < line.endIndex, let percent = line[index...].firstIndex(of: "%") {
             var cursor = line.index(after: percent)
@@ -4763,7 +4826,7 @@ final class WorkspaceModel: ObservableObject {
             for (word, done) in [("TODO:", false), ("DONE:", true)] {
                 if line[cursor...].hasPrefix(word) {
                     let keyEnd = line.index(cursor, offsetBy: word.count)
-                    return (done, cursor..<keyEnd, keyEnd..<line.endIndex)
+                    return (done, percent, cursor..<keyEnd, keyEnd..<line.endIndex)
                 }
             }
             index = line.index(after: percent)
@@ -4795,22 +4858,32 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// Full-line replacement for an edit (content + terminator); `nil`
-    /// keeps the file untouched when the marker moved since the scan.
-    private static func applyTodoEdit(_ edit: TodoLineEdit, content: String, terminator: String) -> String? {
+    /// keeps the file untouched when the line no longer holds `item`.
+    private static func applyTodoEdit(
+        _ edit: TodoLineEdit, to item: DocumentTodoItem, content: String, terminator: String
+    ) -> String? {
+        // parseTodos keeps a CRLF line's `\r` in the text; `content` has none.
+        let listed = item.text.hasSuffix("\r") ? String(item.text.dropLast()) : item.text
+        guard let marker = todoMarker(in: content), marker.done == item.done,
+              String(content[marker.tail].drop(while: { $0 == " " || $0 == "\t" })) == listed else { return nil }
+        var line = content
         switch edit {
         case .delete:
-            return ""
+            var code = String(content[..<marker.percent])
+            if code.allSatisfy({ $0 == " " || $0 == "\t" }) { return "" }
+            if code.last == " " || code.last == "\t" {
+                while code.last == " " || code.last == "\t" { code.removeLast() }
+            } else {
+                // Code ending at the `%` must not gain the line break's space.
+                code += "%"
+            }
+            line = code
         case .toggleDone:
-            guard let marker = todoMarker(in: content) else { return nil }
-            var line = content
             line.replaceSubrange(marker.keyword, with: marker.done ? "TODO:" : "DONE:")
-            return line + terminator
         case .rename(let text):
-            guard let marker = todoMarker(in: content) else { return nil }
-            var line = content
             line.replaceSubrange(marker.tail, with: text.isEmpty ? "" : " " + text)
-            return line + terminator
         }
+        return line + terminator
     }
     func fileDisplayName(_ url: URL) -> String {
         guard let root = projectURL, let path = try? Self.relativePath(for: url, root: root) else {

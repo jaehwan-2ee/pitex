@@ -3,7 +3,8 @@
 
 Usage: check-project-indexing.py <Build/Products/Release>
 Exercises WorkspaceModel.parseTodos, TeXProjectResolver (250-file warm resolve +
-documentProject), and real WorkspaceModel.open/settle on a 250-file project.
+documentProject), real WorkspaceModel.open/settle on a 250-file project, and the
+sidebar's TODO edits and Replace All confirmation on real files.
 """
 import os
 from pathlib import Path
@@ -16,12 +17,24 @@ products = Path(sys.argv[1]).resolve()
 
 check = r'''
 import AppKit
+import AppPorts
 import Foundation
 import LanguageCore
+import ProjectCore
 
 @main struct Check {
-    @MainActor static func main() async throws {
-        _ = NSApplication.shared
+    // A running run loop, as in the app: Foundation drops cached URL resource
+    // values (file modification times) once per run loop turn.
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        Task { @MainActor in
+            do { try await run(); exit(0) }
+            catch { print("FAIL", error); fflush(nil); exit(1) }
+        }
+        app.run()
+    }
+
+    @MainActor static func run() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         func require(_ condition: Bool, _ message: String) {
             guard condition else { print("FAIL", message); fflush(nil); exit(1) }
@@ -115,6 +128,175 @@ import LanguageCore
         require(workspace.documentProject.tree.first?.children?.count == 250,
                 "Expected documentProject with 250 children, got \(workspace.documentProject.tree.first?.children?.count ?? -1)")
         await workspace.close()
+
+        // 4. Sidebar TODO edits and Replace All touch only what the row or preview showed.
+        let fm = FileManager.default
+        func waitUntil(_ what: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(15)
+            while !condition() {
+                require(ContinuousClock.now < deadline, "Timed out: \(what)")
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        func disk(_ url: URL) -> String { (try? Data(contentsOf: url)).map { String(decoding: $0, as: UTF8.self) } ?? "<unreadable>" }
+        // Darwin lists /tmp as /private/tmp: use the spelling the project scan reports.
+        let realRoot = root.resolvingSymlinksInPath()
+        let editsRoot = realRoot.appendingPathComponent("edits")
+        try fm.createDirectory(at: editsRoot, withIntermediateDirectories: true)
+        let mainURL = editsRoot.appendingPathComponent("main.tex")
+        try "\\documentclass{article}\n\\begin{document}\n\\section{Kept} % TODO: fix title\nx% TODO: glue\n  % TODO: standalone\n\\input{chapter}\n\\end{document}\n"
+            .write(to: mainURL, atomically: true, encoding: .utf8)
+        let chapterURL = editsRoot.appendingPathComponent("chapter.tex")
+        try Data("\\section{Ch}\r\n% TODO: stale\r\nBody % TODO: inline\r\n".utf8).write(to: chapterURL)
+        let draftURL = editsRoot.appendingPathComponent("draft.tex")
+        try "red\n".write(to: draftURL, atomically: true, encoding: .utf8)
+        let targetURL = editsRoot.appendingPathComponent("target.tex")
+        try "green\n".write(to: targetURL, atomically: true, encoding: .utf8)
+        let aliasURL = editsRoot.appendingPathComponent("alias.tex")
+        try fm.createSymbolicLink(atPath: aliasURL.path, withDestinationPath: "target.tex")
+
+        let edits = WorkspaceModel()
+        await edits.open(mainURL)
+        guard case .ready = edits.phase else { require(false, "Open failed: \(edits.phase)"); return }
+        func todo(_ text: String) -> DocumentTodoItem? {
+            edits.todoItems.first { $0.text.trimmingCharacters(in: .newlines) == text }
+        }
+        func editor() -> NSTextView { edits.environment!.editor.textView }
+        func setEditorText(_ text: String) async throws {
+            let view = editor()
+            let all = NSRange(location: 0, length: (view.string as NSString).length)
+            require(view.shouldChangeText(in: all, replacementString: text), "Editor refused the edit")
+            view.replaceCharacters(in: all, with: text)
+            view.didChangeText()
+            try await waitUntil("editor publishes its text") { edits.documentSnapshot?.text == text }
+        }
+        try await waitUntil("TODO scan") { edits.todoItems.count == 5 }
+
+        // 4a. Active file: an inline TODO leaves its TeX (and a gluing %), a stale row changes nothing.
+        let fixTitle = todo("fix title")!, glue = todo("glue")!, standalone = todo("standalone")!
+        edits.removeTodo(fixTitle)
+        edits.removeTodo(glue)
+        edits.removeTodo(standalone)
+        let mainAfter = "\\documentclass{article}\n\\begin{document}\n\\section{Kept}\nx%\n\\input{chapter}\n\\end{document}\n"
+        require(editor().string == mainAfter, "Active TODO deletes changed other text: \(editor().string.debugDescription)")
+        edits.removeTodo(fixTitle)
+        require(editor().string == mainAfter, "A stale active TODO row deleted its old line: \(editor().string.debugDescription)")
+        print("PASS active TODO delete keeps inline TeX and ignores a stale row")
+
+        // 4b. Closed CRLF file: toggle, then a label inserted above a listed TODO survives its stale row.
+        edits.toggleTodo(todo("inline")!)
+        try await waitUntil("closed TODO toggle") { disk(chapterURL) == "\\section{Ch}\r\n% TODO: stale\r\nBody % DONE: inline\r\n" }
+        let staleRow = todo("stale")!
+        require(staleRow.line == 2, "Expected the stale TODO on line 2, got \(staleRow.line)")
+        try Data("\\section{Ch}\r\n\\label{new}\r\n% TODO: stale\r\nBody % DONE: inline\r\n".utf8).write(to: chapterURL)
+        edits.removeTodo(staleRow)
+        try await waitUntil("stale row refresh") { todo("stale")?.line == 3 }
+        try await waitUntil("refreshed inline row") { todo("inline")?.done == true }
+        edits.removeTodo(todo("stale")!)
+        try await waitUntil("closed TODO delete") { disk(chapterURL) == "\\section{Ch}\r\n\\label{new}\r\nBody % DONE: inline\r\n" }
+        try await waitUntil("rows after delete") { todo("inline")?.line == 3 }
+        edits.removeTodo(todo("inline")!)
+        try await waitUntil("closed inline delete") { disk(chapterURL) == "\\section{Ch}\r\n\\label{new}\r\nBody\r\n" }
+        print("PASS closed CRLF TODO edits recheck the line and keep inline TeX")
+
+        // 4c. A file the preview skipped stays skipped after it is opened or saved.
+        await edits.activateDocument(draftURL)
+        try await setEditorText("red draft\n")
+        await edits.activateDocument(mainURL)
+        let red = SearchOptions(query: "red")
+        await edits.previewProjectReplace(red, with: "blue")
+        require(edits.projectReplacePreview?.skipped.count == 1 && edits.projectReplacePreview?.approved.isEmpty == true,
+                "Preview must skip only the unsaved draft: \(String(describing: edits.projectReplacePreview))")
+        let hit = edits.projectSearchResults.first { $0.url.lastPathComponent == "draft.tex" }!
+        await edits.openSearchMatch(hit.url, hit.matches[0])
+        require(edits.projectReplacePreview != nil, "Opening a hit dropped the preview")
+        await edits.confirmProjectReplace()
+        require(editor().string == "red draft\n", "Replace All changed a file its preview skipped: \(editor().string.debugDescription)")
+        await edits.activateDocument(mainURL)
+        await edits.previewProjectReplace(red, with: "blue")
+        require(edits.projectReplacePreview?.skipped.count == 1, "Second preview must skip the unsaved draft")
+        require(await edits.persistDirtySessions() == nil, "Save All failed")
+        await edits.confirmProjectReplace()
+        require(disk(draftURL) == "red draft\n", "Replace All wrote a file saved after its preview skipped it: \(disk(draftURL).debugDescription)")
+        print("PASS Replace All writes only the files its preview approved")
+
+        // 4d. A preview cancelled while its scan runs never appears.
+        edits.projectSearchNote = "pending"
+        let held = Task { @MainActor in await edits.previewProjectReplace(SearchOptions(query: "green"), with: "blue") }
+        while edits.projectSearchNote != nil { await Task.yield() }
+        edits.cancelProjectReplace()
+        await held.value
+        require(edits.projectReplacePreview == nil, "A preview cancelled during its scan became confirmable")
+        print("PASS a cancelled pending preview stays cancelled")
+
+        // 4e. An alias and its target are one file: one edit, the link kept, a dirty alias protects it.
+        await edits.previewProjectReplace(SearchOptions(query: "green"), with: "greener")
+        require(edits.projectSearchResults.count == 1 && edits.projectReplacePreview?.approved.count == 1,
+                "Alias and target must preview once: \(edits.projectSearchResults.map(\.url.lastPathComponent))")
+        await edits.confirmProjectReplace()
+        require(disk(targetURL) == "greener\n", "Closed alias target replaced twice: \(disk(targetURL).debugDescription)")
+        require((try? fm.destinationOfSymbolicLink(atPath: aliasURL.path)) == "target.tex", "Replace All replaced the alias link")
+        await edits.activateDocument(targetURL)
+        await edits.previewProjectReplace(SearchOptions(query: "greener"), with: "greenest")
+        require(edits.projectSearchResults.count == 1, "Active target and its alias must preview once")
+        await edits.confirmProjectReplace()
+        require(editor().string == "greenest\n", "Active alias target replaced twice: \(editor().string.debugDescription)")
+        require(await edits.persistDirtySessions() == nil, "Save All failed")
+        await edits.activateDocument(aliasURL)
+        try await setEditorText("greenest draft\n")
+        await edits.activateDocument(mainURL)
+        await edits.previewProjectReplace(SearchOptions(query: "greenest"), with: "x")
+        require(edits.projectReplacePreview?.approved.isEmpty == true && edits.projectReplacePreview?.skipped.count == 1,
+                "A dirty alias must skip its target: \(String(describing: edits.projectReplacePreview))")
+        await edits.confirmProjectReplace()
+        require(disk(targetURL) == "greenest\n", "Replace All wrote under a dirty alias: \(disk(targetURL).debugDescription)")
+        print("PASS aliases preview and replace once and share dirty protection")
+        require(await edits.persistDirtySessions() == nil, "Save All failed")
+
+        // 4g. A close while a TODO edit waits behind a sync commit writes nothing for the closed project.
+        let lateURL = editsRoot.appendingPathComponent("late.tex")
+        try "% TODO: late\n".write(to: lateURL, atomically: true, encoding: .utf8)
+        await MirrorWrites.shared.beginSyncCommit()
+        edits.removeTodo(DocumentTodoItem(file: "late.tex", url: lateURL, line: 1, text: "late", done: false))
+        try await Task.sleep(for: .milliseconds(300))
+        let openGeneration = edits.projectGeneration
+        let closing = Task { @MainActor in await edits.close() }
+        try await waitUntil("close retires the project") { edits.projectGeneration != openGeneration }
+        await MirrorWrites.shared.endSyncCommit()
+        _ = await closing.value
+        try await Task.sleep(for: .milliseconds(300))
+        require(disk(lateURL) == "% TODO: late\n", "A TODO edit wrote after its project closed: \(disk(lateURL).debugDescription)")
+        print("PASS a disk edit parked across a close writes nothing")
+
+        // 4f. A read-only lease (non-writable main.tex) blocks every disk edit with a reason.
+        let readOnlyRoot = realRoot.appendingPathComponent("readonly")
+        try fm.createDirectory(at: readOnlyRoot, withIntermediateDirectories: true)
+        let lockedMain = readOnlyRoot.appendingPathComponent("main.tex")
+        try "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n".write(to: lockedMain, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: lockedMain.path)
+        let lockedChapter = readOnlyRoot.appendingPathComponent("chapter.tex")
+        let lockedText = "\\section{A}\\label{sec:a}\nred\n% TODO: locked\n"
+        try lockedText.write(to: lockedChapter, atomically: true, encoding: .utf8)
+        let readOnly = WorkspaceModel()
+        await readOnly.open(lockedMain)
+        guard case .ready = readOnly.phase else { require(false, "Read-only open failed: \(readOnly.phase)"); return }
+        require(readOnly.capabilityLease?.access == .readOnly, "Expected a read-only lease for a non-writable main.tex")
+        let readOnlyNote = String(localized: "project.read_only")
+        await readOnly.previewProjectReplace(red, with: "blue")
+        require(readOnly.projectReplacePreview?.approved.count == 1, "Read-only preview must list the chapter")
+        await readOnly.confirmProjectReplace()
+        require(disk(lockedChapter) == lockedText && readOnly.projectSearchNote == readOnlyNote,
+                "Read-only Replace All wrote or gave no reason: \(String(describing: readOnly.projectSearchNote))")
+        try await waitUntil("read-only TODO scan") { readOnly.todoItems.contains { $0.text == "locked" } }
+        readOnly.toggleTodo(readOnly.todoItems.first { $0.text == "locked" }!)
+        try await waitUntil("read-only TODO notice") { readOnly.navigationNote == readOnlyNote }
+        require(disk(lockedChapter) == lockedText, "Read-only TODO edit wrote the chapter")
+        let renameProblem = await readOnly.renameLabel("sec:a", to: "sec:b")
+        require(renameProblem == readOnlyNote && disk(lockedChapter) == lockedText,
+                "Read-only Rename Label wrote or gave no reason: \(String(describing: renameProblem))")
+        _ = await readOnly.close()
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedMain.path)
+        print("PASS read-only lease blocks Replace All, TODO edits and Rename Label")
 
         print(String(format: "PASS parseTodos (%.2f ms), warm 250-file resolver (%.2f ms), and off-actor workspace settle", todoMs, warmMs))
         fflush(nil)

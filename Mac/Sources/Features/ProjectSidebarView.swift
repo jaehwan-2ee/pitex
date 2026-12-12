@@ -478,9 +478,9 @@ struct ProjectSidebarView: View {
             }
             List {
                 ForEach(shownSearchResults, id: \.file.id) { file, shown in
-                    // A skipped file shows no replacement; the id makes List
-                    // rebuild rows whose preview state changed.
-                    let previewed = workspace.projectReplacePreview != nil && !workspace.projectReplaceSkipped.contains(file.url)
+                    // Only a file Replace All will write shows its replacement; the
+                    // id makes List rebuild rows whose preview state changed.
+                    let previewed = workspace.projectReplacePreview?.approved.contains(file.url) == true
                     Section {
                         ForEach(Array(shown.enumerated()), id: \.element) { index, match in
                             let preview = previewed ? file.replacements[index] : nil
@@ -507,8 +507,9 @@ struct ProjectSidebarView: View {
             if workspace.projectSearchNote != nil { workspace.projectSearchNote = nil }
             await workspace.searchProject(searchOptions)
         }
-        // The previewed replacement must be the one applied.
+        // The previewed replacement and options must be the ones applied.
         .onChange(of: searchReplacement) { workspace.cancelProjectReplace() }
+        .onChange(of: searchOptions) { workspace.cancelProjectReplace() }
         .onChange(of: workspace.projectSearchFocusRequest) { searchFocused = true }
     }
 
@@ -539,16 +540,16 @@ struct ProjectSidebarView: View {
             let matches = workspace.projectSearchResults.reduce(0) { $0 + $1.matches.count }
             if files == 0 {
                 lines.append(String(localized: "search.project.none"))
-            } else if workspace.projectReplacePreview == nil {
-                lines.append(String(format: String(localized: "search.project.results"), matches, files))
-            } else {
+            } else if let preview = workspace.projectReplacePreview {
                 // A preview counts only what Replace All will write.
-                let skipped = workspace.projectSearchResults.filter { workspace.projectReplaceSkipped.contains($0.url) }
+                let approved = workspace.projectSearchResults.filter { preview.approved.contains($0.url) }
                 lines.append(String(format: String(localized: "search.project.preview"),
-                                    matches - skipped.reduce(0) { $0 + $1.matches.count }, files - skipped.count))
-                if !workspace.projectReplaceSkipped.isEmpty {
-                    lines.append(String(format: String(localized: "search.project.skipped"), workspace.projectReplaceSkipped.count))
+                                    approved.reduce(0) { $0 + $1.matches.count }, approved.count))
+                if !preview.skipped.isEmpty {
+                    lines.append(String(format: String(localized: "search.project.skipped"), preview.skipped.count))
                 }
+            } else {
+                lines.append(String(format: String(localized: "search.project.results"), matches, files))
             }
             if matches > ProjectSearchFile.rowCap {
                 lines.append(String(format: String(localized: "search.project.truncated"), ProjectSearchFile.rowCap))
@@ -561,7 +562,7 @@ struct ProjectSidebarView: View {
         let root = workspace.projectURL.map { $0.standardizedFileURL.path + "/" } ?? ""
         let path = file.url.standardizedFileURL.path
         var title = "\(path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path) (\(file.matches.count))"
-        if workspace.projectReplacePreview != nil, workspace.projectReplaceSkipped.contains(file.url) {
+        if workspace.projectReplacePreview?.skipped.contains(file.url) == true {
             title += " — " + String(localized: "search.project.unsaved")
         }
         return title

@@ -223,6 +223,7 @@
 "search.project.skipped" = "Skipped (unsaved changes): %ld";
 "project.write_failed" = "Not changed because it could not be read or saved: %@";
 "search.project.changed" = "Not changed because it changed after the preview: %@";
+"project.read_only" = "This project was opened read-only, so no files were changed.";
 "search.project.truncated" = "Results truncated (shown: %ld)";
 "search.project.unsaved" = "unsaved changes, will be skipped";
 "todos.add_help" = "Add a % TODO: comment at the caret";
