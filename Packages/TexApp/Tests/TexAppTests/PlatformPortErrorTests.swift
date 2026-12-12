@@ -152,6 +152,30 @@ final class PlatformPortErrorTests: XCTestCase {
             XCTAssertEqual(error as? PlatformPortError, .invalidCapability)
         }
     }
+
+    /// A mode-0444 file gets a read-only lease and is refused a write lease.
+    func testMacBrokerLeasesAReadOnlyFileForReading() async throws {
+        try skipWhenRoot()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-readonly-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let main = root.appendingPathComponent("main.tex")
+        try "x".write(to: main, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: main.path)
+        let broker = MacFileCapabilityBroker()
+
+        do {
+            _ = try await broker.issueCapability(for: main, access: .readWrite)
+            XCTFail("a nonwritable file must not get a write capability")
+        } catch {
+            XCTAssertEqual(error as? PlatformPortError, .accessDenied(main))
+        }
+        let capability = try await broker.issueCapability(for: main, access: .readOnly)
+        let lease = try await broker.beginAccess(to: capability)
+        XCTAssertEqual(lease.access, .readOnly)
+        try await broker.endAccess(lease)
+    }
     #endif
 
     private func skipWhenRoot() throws {
