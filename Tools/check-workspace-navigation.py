@@ -744,6 +744,8 @@ import SyncTeXCore
         try await setEditorText((1...lineCount).map { "line \($0) 👩🏽‍💻 padding text" }.joined(separator: "\n") + "\n")
         let agent = workspace.agent!
         let total = (editor.string as NSString).length
+        // AppKit widens a selection that splits an emoji to the whole cluster;
+        // the chip follows the selection the editor holds.
         func attachment(_ range: NSRange) async throws -> AgentSelectionAttachment? {
             editor.setSelectedRange(range)
             try await settle()
@@ -756,7 +758,7 @@ import SyncTeXCore
                                     (NSRange(location: lineTwo, length: 40), 2, 3)] {
             let chip = try await attachment(range)
             require(chip?.startLine == start && chip?.endLine == end
-                    && chip?.text == (editor.string as NSString).substring(with: range),
+                    && chip?.text == (editor.string as NSString).substring(with: editor.selectedRange()),
                     "Selection \(range) must attach lines \(start)-\(end), got \(String(describing: chip))")
         }
         func latency(_ base: Int) async -> Double {
