@@ -223,6 +223,7 @@
 "search.project.skipped" = "Đã bỏ qua %ld tệp (thay đổi chưa lưu)";
 "project.write_failed" = "Không thay đổi được vì không đọc hoặc lưu được: %@";
 "search.project.changed" = "Không thay đổi vì tệp đã thay đổi sau khi xem trước: %@";
+"project.read_only" = "Dự án được mở ở chế độ chỉ đọc nên không tệp nào bị thay đổi.";
 "search.project.truncated" = "Kết quả đã bị cắt bớt (hiển thị: %ld)";
 "search.project.unsaved" = "có thay đổi chưa lưu, sẽ bỏ qua";
 "todos.add_help" = "Thêm chú thích % TODO: tại con trỏ";
