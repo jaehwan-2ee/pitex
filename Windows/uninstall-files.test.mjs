@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -35,4 +35,21 @@ test("a path that would break the installer script is refused", () => {
   const root = mkdtempSync(join(tmpdir(), "pitex-uninstall-bad-"));
   writeFileSync(join(root, "a$b.txt"), "no");
   assert.throws(() => uninstallScript(root), /not safe/);
+});
+
+test("uninstall cleans every extension the app registers, matched on the registered command", () => {
+  const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const rust = read("crates/windows-platform/src/lib.rs");
+  const nsi = read("pitex.nsi");
+  const extensions = ["DECLARED_EXTENSIONS", "MARKDOWN_EXTENSIONS"].flatMap((name) => {
+    const list = rust.match(new RegExp(`const ${name}: [^=]*= &\\[([^\\]]*)\\]`));
+    assert.ok(list, `missing ${name}`);
+    return [...list[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+  });
+  const cleaned = [...nsi.matchAll(/!insertmacro RemoveOwnedAssociation "([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(cleaned.sort(), extensions.sort());
+  assert.ok(rust.includes('let command = format!("\\"{}\\" \\"%1\\"", exe.to_string_lossy());'));
+  assert.ok(nsi.includes(`StrCpy $1 '"$INSTDIR\\bin\\\${BINARY}" "%1"'`));
+  assert.match(read("../Linux/crates/app-ports/src/identity.rs"), /windows_exe_name: "pitex-nightly\.exe",[\s\S]*windows_progid_prefix: "PitexNightly"/);
+  assert.match(nsi, /!if "\$\{BINARY\}" == "pitex-nightly\.exe"\s+!define PROGID "PitexNightly"\s+!else\s+!define PROGID "Pitex"/);
 });

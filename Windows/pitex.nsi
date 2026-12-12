@@ -33,6 +33,14 @@
 !ifndef REGKEY
   !define REGKEY "Pitex"
 !endif
+; identity.rs windows_progid_prefix for this channel.
+!ifndef PROGID
+  !if "${BINARY}" == "pitex-nightly.exe"
+    !define PROGID "PitexNightly"
+  !else
+    !define PROGID "Pitex"
+  !endif
+!endif
 
 Name "${NAME}"
 OutFile "${OUTFILE}"
@@ -96,6 +104,24 @@ SectionEnd
 ; directory is empty, so a file the installer did not copy stays.
 !system 'node uninstall-files.mjs "dist\${ZIPROOT}" > uninstall-files.nsh'
 
+; The app's default-editor buttons point HKCU\Software\Classes\<ext> at
+; ${PROGID}<ext> and give that ProgID an open command for the running exe.
+; Remove only a ProgID whose command is still this install's, and the
+; extension default only while it still names that ProgID. UserChoice is
+; Windows' record of the user's pick and stays.
+!macro RemoveOwnedAssociation EXT
+  ReadRegStr $0 HKCU "Software\Classes\${PROGID}${EXT}\shell\open\command" ""
+  StrCpy $1 '"$INSTDIR\bin\${BINARY}" "%1"'
+  ${If} $0 == $1
+    DeleteRegKey HKCU "Software\Classes\${PROGID}${EXT}"
+    DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "${PROGID}${EXT}"
+    ReadRegStr $0 HKCU "Software\Classes\${EXT}" ""
+    ${If} $0 == "${PROGID}${EXT}"
+      DeleteRegValue HKCU "Software\Classes\${EXT}" ""
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Section "Uninstall"
   ; This install's executable holds its files. Other copies of ${BINARY}
   ; are a different process and are left running.
@@ -106,6 +132,10 @@ Section "Uninstall"
     MessageBox MB_ICONSTOP "Close ${NAME} before uninstalling it."
     Abort
   ${EndIf}
+  !insertmacro RemoveOwnedAssociation ".tex"
+  !insertmacro RemoveOwnedAssociation ".bib"
+  !insertmacro RemoveOwnedAssociation ".md"
+  !insertmacro RemoveOwnedAssociation ".markdown"
   !include "uninstall-files.nsh"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\${NAME}\${NAME}.lnk"
