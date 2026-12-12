@@ -128,7 +128,7 @@ fn relative(root: &Path, files: &[PathBuf]) -> Vec<String> {
 #[test]
 fn submission_inputs_follow_the_include_graph_figures_and_local_styles() {
     let (dir, main) = fixture("inputs");
-    let (files, missing) = TeXProjectResolver::new().submission_inputs(&main);
+    let (files, _, missing) = TeXProjectResolver::new().submission_inputs(&main);
     assert_eq!(
         relative(&dir.0, &files),
         [
@@ -148,9 +148,9 @@ fn submission_inputs_follow_the_include_graph_figures_and_local_styles() {
 #[test]
 fn bundle_entries_strip_every_tex_file_without_latexpand() {
     let (dir, main) = fixture("entries");
-    let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+    let (files, _, _) = TeXProjectResolver::new().submission_inputs(&main);
     let entries: BTreeMap<String, Vec<u8>> =
-        bundle_entries(&dir.0, &main, &files, None, Some(&dir.0.join("main.bbl"))).into_iter().collect();
+        bundle_entries(&dir.0, &main, &files, None, Some(&dir.0.join("main.bbl"))).unwrap().into_iter().collect();
     let names: Vec<&str> = entries.keys().map(String::as_str).collect();
     assert_eq!(
         names,
@@ -327,7 +327,7 @@ fn export_follows_local_styles_and_classes_through_their_own_dependencies() {
             ("inner.sty", "\\ProvidesPackage{inner}\n\\RequirePackage{outer}\n\\newcommand\\innertext{Innerbody}\n"),
         ],
     );
-    let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+    let (files, _, _) = TeXProjectResolver::new().submission_inputs(&main);
     assert_eq!(relative(&dir.0, &files), ["house.cls", "housebase.cls", "inner.sty", "main.tex", "outer.sty"]);
 
     let zip = dir.0.join("out.zip");
@@ -599,7 +599,7 @@ fn submission_inputs_resolve_figures_on_the_import_path() {
             ("loop.tex", "\\subimport{./}{loop}\n\\subimport{nowhere/}{loop}\n"),
         ],
     );
-    let (files, missing) = TeXProjectResolver::new().submission_inputs(&main);
+    let (files, _, missing) = TeXProjectResolver::new().submission_inputs(&main);
     assert_eq!(
         relative(&dir.0, &files),
         ["loop.tex", "main.tex", "parts/chapter.tex", "parts/plot.pdf", "parts/sub/inner.tex"]
@@ -625,7 +625,7 @@ fn submission_inputs_read_package_lists_broken_by_comments() {
             "comment-list",
             &[("main.tex", &main_text), ("first.sty", ""), ("second.sty", ""), ("third.sty", "")],
         );
-        let (files, _) = TeXProjectResolver::new().submission_inputs(&main);
+        let (files, _, _) = TeXProjectResolver::new().submission_inputs(&main);
         assert_eq!(relative(&dir.0, &files), ["first.sty", "main.tex", "second.sty"], "{newline:?}");
     }
 }
@@ -935,4 +935,12 @@ fn export_keeps_the_previous_archive_when_main_disappears() {
         other => panic!("{other:?}"),
     }
     assert_eq!(std::fs::read(&zip).unwrap(), previous);
+
+    // A resolved input that cannot be read is named, not left out.
+    std::fs::rename(dir.0.join("moved.tex"), &main).unwrap();
+    let gone = dir.0.join("gone.tex");
+    match bundle_entries(&dir.0, &main, &[main.clone(), gone], None, None) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("gone.tex"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
 }
