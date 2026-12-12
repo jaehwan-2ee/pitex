@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 repo = Path(__file__).resolve().parent.parent
 products = Path(sys.argv[1]).resolve()
@@ -89,7 +90,7 @@ enum LaunchFlag {
             print("PASS \(mode): saved restore preferences preserve the Open startup screen")
             print("CHECK_COMPLETE")
             fflush(nil)
-            NSApp.terminate(nil)
+            PitexAppDelegate.quit()
             return
         }
 
@@ -109,7 +110,7 @@ enum LaunchFlag {
             print("PASS relaunch-seed: two project windows opened before a native quit")
             print("CHECK_COMPLETE")
             fflush(nil)
-            NSApp.terminate(nil)
+            PitexAppDelegate.quit()
             return
         }
 
@@ -669,10 +670,21 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
             command += ["-a", str(app), str(fixture / "A/main.tex")]
         else:
             command += [str(app)]
+        # Every mode ends by itself (exit or a native quit): the app must be
+        # gone 20 s after CHECK_COMPLETE, so a quit stuck in terminateLater fails.
+        launcher = subprocess.Popen(command)
+        deadline = time.monotonic() + 180
+        completed = False
         try:
-            subprocess.run(command, check=True, timeout=180)
-        except subprocess.SubprocessError as error:
-            print(f"FAIL: launcher for {mode} raised {error}")
+            while launcher.poll() is None and time.monotonic() < deadline:
+                if not completed and out_log.exists() and "CHECK_COMPLETE" in out_log.read_text(errors="replace"):
+                    completed = True
+                    deadline = min(deadline, time.monotonic() + 20)
+                time.sleep(0.5)
+            exited = launcher.poll() is not None
+            if not exited:
+                print(f"FAIL: {mode} was still running {'20 s after CHECK_COMPLETE' if completed else 'after 180 s'}")
+                launcher.kill()
         finally:
             subprocess.run(["/usr/bin/pkill", "-f", str(app)], check=False)
             for log in (out_log, err_log):
@@ -680,8 +692,8 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
                     print(f"--- {mode}: {log.name} ---")
                     print(log.read_text(errors="replace"), end="")
         output = out_log.read_text(errors="replace") if out_log.exists() else ""
-        # `open -W` swallows the exit status — CHECK_COMPLETE is decisive.
-        return "CHECK_COMPLETE" in output
+        # `open -W` swallows the exit status, so success also needs CHECK_COMPLETE.
+        return exited and "CHECK_COMPLETE" in output
 
     # warm first (running-app open -a), then the launch-time deliveries —
     # a mode that fails must not hide the evidence from the others.
@@ -695,4 +707,4 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
         if not run_mode(mode, app, identifier):
             failures.append(mode)
     if failures:
-        sys.exit("FAIL: no CHECK_COMPLETE from: " + ", ".join(failures))
+        sys.exit("FAIL: no CHECK_COMPLETE or no exit from: " + ", ".join(failures))

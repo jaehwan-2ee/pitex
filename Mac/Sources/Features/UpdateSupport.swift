@@ -319,7 +319,7 @@ final class UpdateChecker: ObservableObject {
         helper.executableURL = URL(fileURLWithPath: "/bin/sh")
         helper.arguments = ["-c", script]
         try helper.run()
-        NSApp.terminate(nil)
+        PitexAppDelegate.quit()
     }
 
     // MARK: - process helpers

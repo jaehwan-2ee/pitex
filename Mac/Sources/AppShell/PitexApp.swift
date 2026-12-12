@@ -5735,6 +5735,12 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    /// Quit from code. The run loop does not drain the main queue inside a main-queue job,
+    /// so terminate called from a Task would wait forever for the reply above.
+    static func quit() {
+        RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         // Preview helpers die with their process groups now — a Task may
         // never run once termination proceeds.
