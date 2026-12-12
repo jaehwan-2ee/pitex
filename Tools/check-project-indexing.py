@@ -270,19 +270,23 @@ import ProjectCore
         require(disk(lateURL) == "% TODO: late\n", "A TODO edit wrote after its project closed: \(disk(lateURL).debugDescription)")
         print("PASS a disk edit parked across a close writes nothing")
 
-        // 4f. A read-only lease (non-writable main.tex) blocks every disk edit with a reason.
+        // 4f. A read-only lease on a writable project blocks every disk edit with a reason
+        // (4c and 4e are the write-lease control). macOS refuses to open a mode-0444 main.tex
+        // at all, so the lease is swapped in on the open model.
         let readOnlyRoot = realRoot.appendingPathComponent("readonly")
         try fm.createDirectory(at: readOnlyRoot, withIntermediateDirectories: true)
         let lockedMain = readOnlyRoot.appendingPathComponent("main.tex")
         try "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n".write(to: lockedMain, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: lockedMain.path)
         let lockedChapter = readOnlyRoot.appendingPathComponent("chapter.tex")
         let lockedText = "\\section{A}\\label{sec:a}\nred\n% TODO: locked\n"
         try lockedText.write(to: lockedChapter, atomically: true, encoding: .utf8)
         let readOnly = WorkspaceModel()
         await readOnly.open(lockedMain)
-        guard case .ready = readOnly.phase else { require(false, "Read-only open failed: \(readOnly.phase)"); return }
-        require(readOnly.capabilityLease?.access == .readOnly, "Expected a read-only lease for a non-writable main.tex")
+        guard case .ready = readOnly.phase else { require(false, "Open failed: \(readOnly.phase)"); return }
+        guard let writeLease = readOnly.capabilityLease, writeLease.access == .readWrite else {
+            require(false, "Expected a write lease for a writable project"); return
+        }
+        readOnly.capabilityLease = FileAccessLease(id: writeLease.id, url: writeLease.url, access: .readOnly)
         let readOnlyNote = String(localized: "project.read_only")
         await readOnly.previewProjectReplace(red, with: "blue")
         require(readOnly.projectReplacePreview?.approved.count == 1, "Read-only preview must list the chapter")
@@ -296,8 +300,8 @@ import ProjectCore
         let renameProblem = await readOnly.renameLabel("sec:a", to: "sec:b")
         require(renameProblem == readOnlyNote && disk(lockedChapter) == lockedText,
                 "Read-only Rename Label wrote or gave no reason: \(String(describing: renameProblem))")
+        readOnly.capabilityLease = writeLease
         _ = await readOnly.close()
-        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedMain.path)
         print("PASS read-only lease blocks Replace All, TODO edits and Rename Label")
 
         print(String(format: "PASS parseTodos (%.2f ms), warm 250-file resolver (%.2f ms), and off-actor workspace settle", todoMs, warmMs))
