@@ -223,6 +223,7 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         if regions[index].folded { regions[index].signature = signature(of: regions[index]) }
         applyFolds()
         onChange?()
+        if regions[index].folded { moveSelectionOutOfHiddenLines() }
     }
 
     /// The fold header for a caret on `line`: a region starting there, else
@@ -253,20 +254,38 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         ])
     }
 
-    /// True when any line touched by `range` is currently folded away.
-    func hidesRange(_ range: NSRange) -> Bool {
-        guard !hiddenLines.isEmpty, !lineStarts.isEmpty else { return false }
+    /// The lines `range` touches, or nil before the first line start.
+    private func lines(of range: NSRange) -> ClosedRange<Int>? {
         let first = lineStarts.partitioningIndex { $0 > range.location } - 1
         let lastOffset = range.length > 0 ? max(range.location, NSMaxRange(range) - 1) : range.location
         let last = lineStarts.partitioningIndex { $0 > lastOffset } - 1
-        return first >= 0 && (first...max(first, last)).contains(where: { hiddenLines.contains($0) })
+        return first >= 0 ? first...max(first, last) : nil
     }
 
-    /// Fold All / Unfold All, nested regions included. A caret or selection
-    /// that touches hidden text collapses to the nearest visible line at or
-    /// above the selection start, so typing never lands in collapsed text.
+    /// True when any line touched by `range` is currently folded away.
+    func hidesRange(_ range: NSRange) -> Bool {
+        guard !hiddenLines.isEmpty, !lineStarts.isEmpty else { return false }
+        return lines(of: range)?.contains(where: { hiddenLines.contains($0) }) ?? false
+    }
+
+    /// Unfolds every folded region, nested ones included, whose hidden lines
+    /// touch one of `ranges`; other regions stay folded.
+    func reveal(_ ranges: [NSRange]) {
+        guard isEnabled, hasFoldedRegions else { return }
+        recomputeIfStale()
+        let touched = ranges.filter(hidesRange).compactMap(lines(of:))
+        guard !touched.isEmpty else { return }
+        for index in regions.indices where regions[index].folded
+            && touched.contains(where: { $0.overlaps(regions[index].hiddenLineRange) }) {
+            regions[index].folded = false
+        }
+        applyFolds()
+        onChange?()
+    }
+
+    /// Fold All / Unfold All, nested regions included.
     func setAllFolded(_ folded: Bool) {
-        guard isEnabled, let textView else { return }
+        guard isEnabled, textView != nil else { return }
         recomputeIfStale()
         for index in regions.indices {
             regions[index].folded = folded
@@ -274,6 +293,14 @@ final class FoldEngine: NSObject, NSLayoutManagerDelegate {
         }
         applyFolds()
         onChange?()
+        moveSelectionOutOfHiddenLines()
+    }
+
+    /// A caret or selection that touches hidden text collapses to the nearest
+    /// visible line at or above the selection start, so typing never lands in
+    /// collapsed text.
+    private func moveSelectionOutOfHiddenLines() {
+        guard let textView else { return }
         let selection = textView.selectedRange()
         guard hidesRange(selection) else { return }
         var line = max(0, lineStarts.partitioningIndex { $0 > selection.location } - 1)
