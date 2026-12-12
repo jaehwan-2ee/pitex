@@ -208,8 +208,11 @@ fn todo_disk_edits_report_what_happened() {
     let mut readonly = std::fs::metadata(&file).unwrap().permissions();
     readonly.set_readonly(true);
     std::fs::set_permissions(&file, readonly.clone()).unwrap();
-    assert_eq!(model.edit_todo(&row, TodoLineEdit::ToggleDone), TodoEditOutcome::Failed);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "% TODO: x\n");
+    // Root writes through the read-only bit, so the case needs a plain user.
+    if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+        assert_eq!(model.edit_todo(&row, TodoLineEdit::ToggleDone), TodoEditOutcome::Failed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "% TODO: x\n");
+    }
     #[allow(clippy::permissions_set_readonly_false)]
     readonly.set_readonly(false);
     std::fs::set_permissions(&file, readonly).unwrap();
