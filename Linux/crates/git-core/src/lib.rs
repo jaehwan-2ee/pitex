@@ -204,7 +204,7 @@ pub fn branches_from_refs(raw: &str) -> Vec<String> {
 /// need a Git refresh but do not need a remote mirror download.
 pub fn changes_worktree(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
-        Some("pull" | "switch" | "checkout" | "clean" | "merge" | "rebase" | "cherry-pick" | "revert" | "commit") => true,
+        Some("pull" | "switch" | "checkout" | "checkout-index" | "clean" | "merge" | "rebase" | "cherry-pick" | "revert" | "commit") => true,
         Some("restore" | "rm") => !args.iter().any(|a| a == "--staged" || a == "--cached"),
         Some("reset") => args.iter().any(|a| matches!(a.as_str(), "--hard" | "--merge" | "--keep")),
         Some("stash") => matches!(args.get(1).map(String::as_str), Some("push" | "pop" | "apply")),
@@ -430,9 +430,9 @@ pub fn create_branch_args(name: &str, at: Option<&str>) -> Vec<String> {
 }
 /// Discard like VSCode: untracked files are deleted, staged-new files
 /// (copies included) are `git rm -f`ed, everything else checks out HEAD
-/// (staged) or the index (unstaged). A staged rename puts the old name back
-/// and then drops the new one; `checkout-index` without `-f` refuses to
-/// overwrite a file recreated at the old name.
+/// (staged) or the index (unstaged). A deletion, and the old name of a
+/// staged rename, is put back from the index; `checkout-index` without `-f`
+/// refuses to overwrite a file or directory created at that name since.
 /// shortcut: that refusal also hits a case-only rename on a case-insensitive
 /// disk; compare the names if users report it.
 pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
@@ -441,25 +441,40 @@ pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
         return vec![clean_args(path).to_vec()];
     }
     if !change.staged {
+        if change.kind == GitChangeKind::Deleted {
+            return vec![checkout_index_args(path)];
+        }
         return vec![discard_args(path).to_vec()];
     }
+    let restore_deleted = |deleted: &str| {
+        vec![
+            vec!["reset".into(), "-q".into(), "HEAD".into(), "--".into(), literal_pathspec(deleted)],
+            checkout_index_args(deleted),
+        ]
+    };
     match (change.kind, &change.original_path) {
-        (GitChangeKind::Renamed, Some(original)) => vec![
-            vec!["reset".into(), "-q".into(), "HEAD".into(), "--".into(), literal_pathspec(original)],
-            vec!["checkout-index".into(), "-u".into(), "--".into(), original.clone()],
-            remove_file_args(path).to_vec(),
-        ],
+        (GitChangeKind::Renamed, Some(original)) => {
+            let mut steps = restore_deleted(original);
+            steps.push(remove_file_args(path).to_vec());
+            steps
+        }
+        (GitChangeKind::Deleted, _) => restore_deleted(path),
         (GitChangeKind::Added | GitChangeKind::Copied, _) => vec![remove_file_args(path).to_vec()],
         _ => vec![discard_staged_args(path).to_vec()],
     }
 }
-/// Stages the old name's deletion again when a later step of a rename
-/// discard fails.
+fn checkout_index_args(path: &str) -> Vec<String> {
+    vec!["checkout-index".into(), "-u".into(), "--".into(), path.into()]
+}
+/// Stages the deletion again when a later step of a staged deletion or
+/// rename discard fails.
 pub fn discard_rollback_args(change: &GitChange) -> Option<Vec<String>> {
-    if !change.staged || change.kind != GitChangeKind::Renamed {
-        return None;
-    }
-    change.original_path.as_deref().map(|path| unstage_no_head_args(path).to_vec())
+    let deleted = match change.kind {
+        GitChangeKind::Renamed => change.original_path.as_deref()?,
+        GitChangeKind::Deleted => &change.path,
+        _ => return None,
+    };
+    change.staged.then(|| unstage_no_head_args(deleted).to_vec())
 }
 /// Unstaged tracked discard; staged and untracked paths need
 /// `discard_staged_args`/`clean_args` instead.

@@ -2275,7 +2275,8 @@ mod tests {
             assert!(!git_rewrites_worktree(&args), "{args:?}");
         }
         for args in [git_core::commit_args("message", false), git_core::pull_args().map(String::from).to_vec(), git_core::switch_args("main").to_vec(),
-            git_core::discard_args("main.tex").to_vec(), git_core::remove_file_args("main.tex").to_vec()] {
+            git_core::discard_args("main.tex").to_vec(), git_core::remove_file_args("main.tex").to_vec(),
+            git_core::discard_steps(&GitChange { path: "main.tex".into(), original_path: None, kind: GitChangeKind::Deleted, staged: false }).remove(0)] {
             assert!(git_rewrites_worktree(&args), "{args:?}");
         }
     }

@@ -339,7 +339,7 @@ public enum GitSupport {
         guard let command = arguments.first else { return false }
         switch command {
         // Commit hooks may format tracked source files.
-        case "commit", "switch", "checkout", "clean", "pull", "merge", "rebase", "cherry-pick", "revert": return true
+        case "commit", "switch", "checkout", "checkout-index", "clean", "pull", "merge", "rebase", "cherry-pick", "revert": return true
         case "rm": return !arguments.contains("--cached")
         case "reset": return arguments.contains("--hard") || arguments.contains("--merge") || arguments.contains("--keep")
         case "restore": return !arguments.contains("--staged") || arguments.contains("--worktree")
@@ -355,29 +355,36 @@ public enum GitSupport {
     }
     /// Discard like VSCode: untracked files are deleted, staged-new files
     /// (copies included) are `git rm -f`ed, everything else checks out HEAD
-    /// (staged) or the index (unstaged). A staged rename puts the old name
-    /// back and then drops the new one; `checkout-index` without `-f` refuses
-    /// to overwrite a file recreated at the old name.
+    /// (staged) or the index (unstaged). A deletion, and the old name of a
+    /// staged rename, is put back from the index; `checkout-index` without
+    /// `-f` refuses to overwrite a file or directory created at that name since.
     /// shortcut: that refusal also hits a case-only rename on a
     /// case-insensitive disk; compare the names if users report it.
     public static func discardSteps(_ change: GitChange) -> [[String]] {
         if change.kind == .untracked { return [cleanArgs(change.path)] }
-        guard change.staged else { return [discardArgs(change.path)] }
-        if change.kind == .renamed, let original = change.originalPath {
-            return [
-                ["reset", "-q", "HEAD", "--", literalPathspec(original)],
-                ["checkout-index", "-u", "--", original],
-                removeFileArgs(change.path),
-            ]
+        guard change.staged else {
+            return [change.kind == .deleted ? checkoutIndexArgs(change.path) : discardArgs(change.path)]
         }
+        func restoreDeleted(_ path: String) -> [[String]] {
+            [["reset", "-q", "HEAD", "--", literalPathspec(path)], checkoutIndexArgs(path)]
+        }
+        if change.kind == .renamed, let original = change.originalPath {
+            return restoreDeleted(original) + [removeFileArgs(change.path)]
+        }
+        if change.kind == .deleted { return restoreDeleted(change.path) }
         return [change.kind == .added || change.kind == .copied
             ? removeFileArgs(change.path) : discardStagedArgs(change.path)]
     }
-    /// Stages the old name's deletion again when a later step of a rename
-    /// discard fails.
+    private static func checkoutIndexArgs(_ path: String) -> [String] { ["checkout-index", "-u", "--", path] }
+    /// Stages the deletion again when a later step of a staged deletion or
+    /// rename discard fails.
     public static func discardRollbackArgs(_ change: GitChange) -> [String]? {
-        guard change.staged, change.kind == .renamed else { return nil }
-        return change.originalPath.map(unstageNoHeadArgs)
+        guard change.staged else { return nil }
+        switch change.kind {
+        case .renamed: return change.originalPath.map(unstageNoHeadArgs)
+        case .deleted: return unstageNoHeadArgs(change.path)
+        default: return nil
+        }
     }
     /// Unstaged tracked discard; staged and untracked paths need
     /// `discardStagedArgs`/`cleanArgs` instead.
