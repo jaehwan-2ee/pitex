@@ -262,6 +262,41 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertEqual(updates[0].updatedText, "\\input{chapters/background}\n")
     }
 
+    func testReferenceUpdaterMatchesExtensionlessGraphicsOnlyForGraphicsFiles() {
+        let mainTex = "\\input{plot}\n\\includegraphics{plot}\n\\includegraphics{data}\n"
+        func plan(_ oldPath: String, _ newPath: String) -> String? {
+            TeXReferenceUpdater.planUpdates(
+                files: ["main.tex": mainTex], oldPath: oldPath, newPath: newPath,
+                isDirectory: false, buildRootDirectory: ""
+            ).first?.updatedText
+        }
+        XCTAssertEqual(plan("plot.tex", "chart.tex"), "\\input{chart}\n\\includegraphics{plot}\n\\includegraphics{data}\n")
+        XCTAssertNil(plan("data.csv", "table.csv"))
+        XCTAssertEqual(plan("plot.pdf", "chart.pdf"), "\\input{plot}\n\\includegraphics{chart}\n\\includegraphics{data}\n")
+        XCTAssertEqual(plan("plot.PNG", "chart.png"), "\\input{plot}\n\\includegraphics{chart}\n\\includegraphics{data}\n")
+    }
+
+    func testReferenceUpdaterIgnoresTargetsAboveTheProject() {
+        let local = TeXReferenceUpdater.planUpdates(
+            files: ["main.tex": "\\input{../plot}\n\\input{plot}\n"],
+            oldPath: "plot.tex", newPath: "chart.tex", isDirectory: false, buildRootDirectory: ""
+        )
+        XCTAssertEqual(local.first?.updatedText, "\\input{../plot}\n\\input{chart}\n")
+        XCTAssertEqual(local.first?.replacementCount, 1)
+
+        let nested = TeXReferenceUpdater.planUpdates(
+            files: ["build/main.tex": "\\input{../fig}\n\\input{../../fig}\n"],
+            oldPath: "fig.tex", newPath: "figure.tex", isDirectory: false, buildRootDirectory: "build"
+        )
+        XCTAssertEqual(nested.first?.updatedText, "\\input{../figure}\n\\input{../../fig}\n")
+
+        let folder = TeXReferenceUpdater.planUpdates(
+            files: ["build/main.tex": "\\includegraphics{../figs/a.png}\n\\includegraphics{../../figs/a.png}\n"],
+            oldPath: "figs", newPath: "assets", isDirectory: true, buildRootDirectory: "build"
+        )
+        XCTAssertEqual(folder.first?.updatedText, "\\includegraphics{../assets/a.png}\n\\includegraphics{../../figs/a.png}\n")
+    }
+
     // MARK: - Conflict planning
 
     func testTransferPlannerHandlesKeepBothReplaceSkipAndCancel() {
