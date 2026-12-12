@@ -248,6 +248,7 @@
 "todos.rename" = "Renombrar";
 "todos.delete" = "Eliminar";
 "todos.toggle_help" = "Alternar completado";
+"todos.stale" = "Este TODO cambió en %@. La lista ahora muestra el archivo actual.";
 
 "console.terminal" = "Terminal";
 "issues.filter.all" = "Todos";

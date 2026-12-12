@@ -505,6 +505,9 @@ jobs:
       - name: BibTeX sidebar citations join an open cite group
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib bibliography_insert_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: TODO row actions that do not land restore the row and say why
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib todo_action_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Citation insertion is one undoable buffer edit
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib bib_import::tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux

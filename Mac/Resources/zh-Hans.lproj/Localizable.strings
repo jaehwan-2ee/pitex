@@ -248,6 +248,7 @@
 "todos.rename" = "重命名";
 "todos.delete" = "删除";
 "todos.toggle_help" = "切换完成状态";
+"todos.stale" = "%@ 中的此 TODO 已更改。列表已按当前文件刷新。";
 
 "console.terminal" = "终端";
 "issues.filter.all" = "全部";

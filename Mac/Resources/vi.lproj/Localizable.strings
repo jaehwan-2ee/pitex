@@ -229,6 +229,7 @@
 "todos.rename" = "Đổi tên";
 "todos.delete" = "Xóa";
 "todos.toggle_help" = "Chuyển trạng thái hoàn thành";
+"todos.stale" = "TODO này trong %@ đã thay đổi. Danh sách đã được cập nhật theo tệp hiện tại.";
 
 "console.terminal" = "Terminal";
 "issues.filter.all" = "Tất cả";

@@ -38,7 +38,7 @@ use project_core::search::SearchOptions;
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
     ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectSearchFile, ReferencePreview, RenameError,
-    SidebarSection, TodoLineEdit, PROJECT_SEARCH_ROW_CAP,
+    SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -3595,7 +3595,10 @@ impl AppState {
             }
             self.refresh_after_document_change();
         } else {
-            self.model.append_todo_to_target();
+            let outcome = self.model.append_todo_to_target();
+            if let Some(target) = self.model.todo_append_target() {
+                self.report_todo_outcome(&target, &outcome);
+            }
             self.model.refresh_structure();
             self.refresh_sidebar();
         }
@@ -3903,15 +3906,44 @@ impl AppState {
     /// a user action (`toggle_comment_action` path); other files are written
     /// by the model on disk unless a dirty session owns them.
     pub fn todo_edit_action(&mut self, item: &DocumentTodoItem, edit: TodoLineEdit) {
-        if let Some((range, replacement)) = self.model.edit_todo(item, edit) {
+        let outcome = self.model.edit_todo(item, edit);
+        if let TodoEditOutcome::Buffer(range, replacement) = outcome {
             if let Some(editor) = self.editor.clone() {
                 crate::search::apply_utf16_edits(editor.buffer(), &[(range, replacement)]);
             }
             self.refresh_after_document_change();
-        } else {
-            // Disk write (or a guarded no-op) — rescan so the row repaints.
-            self.model.refresh_structure();
-            self.refresh_sidebar();
+            return;
+        }
+        self.report_todo_outcome(&item.url, &outcome);
+        if outcome != TodoEditOutcome::Saved {
+            // The rows may show a toggle or edit that did not land, under
+            // an unchanged sidebar key: force them to rebuild from the model.
+            let mut keys = self.rendered_sidebar_keys.get();
+            keys[3] = 0;
+            self.rendered_sidebar_keys.set(keys);
+        }
+        self.model.refresh_structure();
+        self.refresh_sidebar();
+    }
+
+    /// Explains a todo disk write that did not land.
+    fn report_todo_outcome(&self, url: &Path, outcome: &TodoEditOutcome) {
+        let name = || {
+            let root = self.model.project_url.clone().unwrap_or_default();
+            WorkspaceModel::relative_path(url, &root)
+                .map_or_else(|_| url.display().to_string(), |rel| rel.raw_value().to_string())
+        };
+        match outcome {
+            TodoEditOutcome::Stale => self.toast(&tr1(self.language, "todos.stale", &name())),
+            TodoEditOutcome::Dirty => {
+                self.toast(&format!("{}: {}", name(), tr(self.language, "editor.unsaved")));
+            }
+            TodoEditOutcome::Failed => {
+                if let Some(note) = self.write_failed_note(&[url.to_path_buf()]) {
+                    self.toast(&note);
+                }
+            }
+            TodoEditOutcome::Buffer(..) | TodoEditOutcome::Saved => {}
         }
     }
 
@@ -9583,13 +9615,13 @@ fn append_todo_row(list: &gtk4::ListBox, index: usize, item: &DocumentTodoItem, 
     let check = gtk4::CheckButton::new();
     check.set_active(item.done);
     compat::initial_tooltip(&check, &tr(lang, "todos.toggle_help"));
-    check.connect_toggled(move |_| {
-        with_app_state_mut(move |s| {
-            if let Some(item) = s.model.todo_items.get(index).cloned() {
-                s.todo_edit_action(&item, TodoLineEdit::ToggleDone);
-            }
+    {
+        let item = item.clone();
+        check.connect_toggled(move |_| {
+            let item = item.clone();
+            with_app_state_mut(move |s| s.todo_edit_action(&item, TodoLineEdit::ToggleDone));
         });
-    });
+    }
     row.append(&check);
 
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
@@ -9618,18 +9650,16 @@ fn append_todo_row(list: &gtk4::ListBox, index: usize, item: &DocumentTodoItem, 
     compat::initial_tooltip(&rename, &tr(lang, "todos.rename"));
     {
         let body = body.clone();
-        let original = item.text.clone();
+        let item = item.clone();
         rename.connect_clicked(move |_| {
             let entry = gtk4::Entry::new();
-            entry.set_text(&original);
+            entry.set_text(&item.text);
             entry.set_hexpand(true);
+            let item = item.clone();
             entry.connect_activate(move |e| {
                 let new_text = e.text().to_string();
-                with_app_state_mut(move |s| {
-                    if let Some(item) = s.model.todo_items.get(index).cloned() {
-                        s.todo_edit_action(&item, TodoLineEdit::Rename(new_text));
-                    }
-                });
+                let item = item.clone();
+                with_app_state_mut(move |s| s.todo_edit_action(&item, TodoLineEdit::Rename(new_text)));
             });
             while let Some(child) = body.first_child() {
                 body.remove(&child);
@@ -9643,12 +9673,10 @@ fn append_todo_row(list: &gtk4::ListBox, index: usize, item: &DocumentTodoItem, 
     let delete = gtk4::Button::from_icon_name("user-trash-symbolic");
     delete.add_css_class("flat");
     compat::initial_tooltip(&delete, &tr(lang, "todos.delete"));
+    let item = item.clone();
     delete.connect_clicked(move |_| {
-        with_app_state_mut(move |s| {
-            if let Some(item) = s.model.todo_items.get(index).cloned() {
-                s.todo_edit_action(&item, TodoLineEdit::Delete);
-            }
-        });
+        let item = item.clone();
+        with_app_state_mut(move |s| s.todo_edit_action(&item, TodoLineEdit::Delete));
     });
     row.append(&delete);
     list.append(&row);
@@ -15071,6 +15099,133 @@ mod bibliography_insert_tests {
         assert_eq!(cite_from_sidebar("See .", 4, &[]).0, "See \\cite{b}.");
         assert_eq!(cite_from_sidebar("See .", 4, &["natbib"]).0, "See \\citep{b}.");
         assert_eq!(cite_from_sidebar("See .", 4, &["natbib", "biblatex"]).0, "See \\autocite{b}.");
+    }
+}
+
+#[cfg(test)]
+mod todo_action_tests {
+    use super::symbol_insert_tests::{drive_until, workspace};
+    use super::*;
+
+    fn descendant<T: IsA<gtk4::Widget>>(root: &gtk4::Widget, name: Option<&str>) -> Option<T> {
+        if name.map_or(true, |n| root.widget_name() == n) {
+            if let Ok(found) = root.clone().downcast::<T>() {
+                return Some(found);
+            }
+            if name.is_some() {
+                return descendant(root, None);
+            }
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = descendant(&widget, name) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    /// The done checkbox the TODOs pane shows for row `index`.
+    fn checkbox(index: usize) -> gtk4::CheckButton {
+        let list = UI.with(|ui| ui.todo_list.borrow().clone()).expect("TODOs pane built");
+        descendant(list.upcast_ref(), Some(&format!("todo-{index}"))).expect("todo row")
+    }
+
+    fn last_toast() -> String {
+        LAST_TOAST.with(|t| t.take())
+    }
+
+    fn last_toast_peek() -> Option<String> {
+        LAST_TOAST.with(|t| Some(t.borrow().clone()).filter(|s| !s.is_empty()))
+    }
+
+    /// GTK binds to the first thread that initialises it, so the cases run
+    /// in one test.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn todo_actions_that_do_not_land_restore_the_row_and_say_why() {
+        adw::init().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pitex-todo-actions-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let (main, chapter) = (dir.join("main.tex"), dir.join("ch.tex"));
+        let text = "x\n\\section{A} % TODO: here\ny\n";
+        std::fs::write(&main, text).unwrap();
+        std::fs::write(&chapter, "% TODO: chapter\n").unwrap();
+        let (state, _column) = workspace(text);
+        let _sidebar = UI.with(|ui| build_sidebar(&state, ui));
+        let refresh = || {
+            let mut st = state.borrow_mut();
+            st.model.refresh_structure();
+            st.refresh_sidebar();
+        };
+        {
+            let mut st = state.borrow_mut();
+            st.model.project_url = Some(dir.clone());
+            st.model.active_document_url = Some(main.clone());
+            st.model.project_files = vec![main.clone(), chapter.clone()];
+        }
+        refresh();
+        let unsaved = tr(state.borrow().language, "editor.unsaved");
+
+        // A read-only chapter: the tick does not stick and the user is told.
+        let mut permissions = std::fs::metadata(&chapter).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&chapter, permissions.clone()).unwrap();
+        checkbox(1).set_active(true);
+        drive_until("read-only tick handled", || !checkbox(1).is_active());
+        assert_eq!(last_toast(), tr1(state.borrow().language, "project.write_failed", "ch.tex"));
+        assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "% TODO: chapter\n");
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&chapter, permissions).unwrap();
+
+        // A background tab with unsaved edits refuses the write, visibly.
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("ch").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("ch.tex").unwrap(),
+        };
+        let session = DocumentSession::new(&file, "% TODO: chapter\n".into(), None);
+        let revision = session.snapshot().revision;
+        session
+            .apply(document_session_core::DocumentMutation::ReplaceText("% TODO: chapter\ndraft\n".into()), revision)
+            .unwrap();
+        state.borrow_mut().model.registered_sessions.push(session);
+        checkbox(1).set_active(true);
+        drive_until("dirty tick handled", || !checkbox(1).is_active());
+        assert_eq!(last_toast(), format!("ch.tex: {unsaved}"));
+        assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "% TODO: chapter\n");
+
+        // A writable clean file takes the tick.
+        state.borrow_mut().model.registered_sessions.retain(|s| s.path().raw_value() != "ch.tex");
+        checkbox(1).set_active(true);
+        drive_until("clean tick written", || std::fs::read_to_string(&chapter).unwrap() == "% DONE: chapter\n");
+        assert!(checkbox(1).is_active());
+        assert_eq!(last_toast(), "");
+
+        // The file changed under the row: nothing is written, the row shows
+        // the file again and the user is told.
+        std::fs::write(&chapter, "% TODO: other\n").unwrap();
+        checkbox(1).set_active(false);
+        drive_until("stale untick handled", || last_toast_peek().is_some());
+        let toast = last_toast();
+        assert!(toast.contains("ch.tex"), "{toast}");
+        assert_eq!(toast, tr1(state.borrow().language, "todos.stale", "ch.tex"));
+        assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "% TODO: other\n");
+        assert_eq!(state.borrow().model.todo_items[1].text, "other");
+        assert!(!checkbox(1).is_active());
+
+        // The active document: Delete keeps the source before a trailing
+        // comment, and Undo brings the line back.
+        let editor = state.borrow().editor.as_ref().unwrap().clone();
+        let item = state.borrow().model.todo_items[0].clone();
+        state.borrow_mut().todo_edit_action(&item, TodoLineEdit::Delete);
+        assert_eq!(editor.text(), "x\n\\section{A}\ny\n");
+        editor.buffer().undo();
+        drive_until("undo reached the buffer", || editor.text() == text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
