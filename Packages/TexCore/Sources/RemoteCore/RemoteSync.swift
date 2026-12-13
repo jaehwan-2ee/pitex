@@ -152,6 +152,7 @@ public enum RemoteSyncRules {
     public static func isExcluded(name: String) -> Bool {
         prunedNames.contains(name) || name.hasPrefix(".pitex-upload.")
             || (name.hasPrefix(".") && name.contains(".texspark-") && name.hasSuffix(".tmp"))
+            || (name.hasPrefix(".pitex-") && name.hasSuffix(".tmp"))
     }
 
     /// True when any `/`-separated component of `path` is excluded — a
@@ -257,7 +258,7 @@ enum RemoteScripts {
 
     private static var prune: String {
         let names = RemoteSyncRules.prunedNames.sorted().map { "-name \(SSHClient.quote($0))" }
-            + ["-name '.*.texspark-*.tmp'", "-name '.pitex-upload.*'"]
+            + ["-name '.*.texspark-*.tmp'", "-name '.pitex-*.tmp'", "-name '.pitex-upload.*'"]
         return #"\( "# + names.joined(separator: " -o ") + #" \) -prune"#
     }
 
@@ -483,10 +484,16 @@ enum RemoteScripts {
     /// Build → Clean on the device: `$1` is the remote root and stdin lists
     /// relative paths. A path ending in `/` is a folder, removed with its
     /// contents; any other path must be a regular file. Links, and paths
-    /// behind a link or a missing folder (`a`), are left alone.
+    /// behind a link or a missing folder (`a`), are left alone. A path that
+    /// is still there after removal is printed as `F/<path>`.
     static var removeBuildOutputs: String {
         #"cd -- "$1" || exit 3; "# + ancestry
-            + #"; while IFS= read -r p; do case $p in /*|..|../*|*/..|*/../*) ;; */) d=${p%/}; a "$d" && [ -d "$d" ] && [ ! -L "$d" ] && rm -rf -- "$d" ;; *) a "$p" && [ -f "$p" ] && [ ! -L "$p" ] && rm -f -- "$p" ;; esac; done; exit 0"#
+            + #"; while IFS= read -r p; do case $p in /*|..|../*|*/..|*/../*) ;; */) d=${p%/}; if a "$d" && [ -d "$d" ] && [ ! -L "$d" ]; then rm -rf -- "$d"; [ -e "$d" ] && printf 'F/%s\n' "$p"; fi ;; *) if a "$p" && [ -f "$p" ] && [ ! -L "$p" ]; then rm -f -- "$p"; [ -e "$p" ] && printf 'F/%s\n' "$p"; fi ;; esac; done; exit 0"#
+    }
+
+    /// The `F/` lines of `removeBuildOutputs`: the paths it could not remove.
+    static func parseRemovalFailures(_ output: String) -> [String] {
+        output.split(separator: "\n").filter { $0.hasPrefix("F/") }.map { String($0.dropFirst(2)) }
     }
 
     static var entriesExist: String {
@@ -924,17 +931,19 @@ public actor RemoteSync {
 
     /// Build → Clean on the device (`RemoteScripts.removeBuildOutputs`). The
     /// listed paths leave the manifest, so the next sync does not treat
-    /// them as local deletions; one the device kept is downloaded again. Ported to `RemoteSync::remove_build_outputs`.
-    public func removeBuildOutputs(_ paths: [String]) async throws {
+    /// them as local deletions; one the device kept is downloaded again.
+    /// Returns the listed paths still on the device. Ported to `RemoteSync::remove_build_outputs`.
+    @discardableResult
+    public func removeBuildOutputs(_ paths: [String]) async throws -> [String] {
         let safe = paths.filter { path in
             let bare = path.hasSuffix("/") ? String(path.dropLast()) : path
             return RemoteSyncRules.isSafeRelativePath(bare) && !RemoteSyncRules.isExcludedPath(bare)
         }
-        guard !safe.isEmpty else { return }
+        guard !safe.isEmpty else { return [] }
         await acquire()
         defer { release() }
         let input = Data(safe.map { $0 + "\n" }.joined().utf8)
-        _ = try await client.runChecked(RemoteScripts.removeBuildOutputs, arguments: [remoteRoot], input: input)
+        let result = try await client.runChecked(RemoteScripts.removeBuildOutputs, arguments: [remoteRoot], input: input)
         for path in safe {
             let bare = path.hasSuffix("/") ? String(path.dropLast()) : path
             let gone: (String) -> Bool = { $0 == bare || $0.hasPrefix(bare + "/") }
@@ -944,6 +953,7 @@ public actor RemoteSync {
             conflicts = conflicts.filter { !gone($0) }
         }
         try saveManifest()
+        return RemoteScripts.parseRemovalFailures(result.stdoutText).filter(safe.contains)
     }
 
     /// Creates a directory on the device and in the local mirror without overwriting anything.

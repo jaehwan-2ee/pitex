@@ -91,7 +91,7 @@ final class SubmissionBundleTests: XCTestCase {
         let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf", "localpkg.sty", "refs.bib", "../outside.tex"]
             .map { root.appendingPathComponent($0) }
         let main = root.appendingPathComponent("main.tex")
-        let result = entries(SubmissionBundle.bundleEntries(
+        let result = entries(try SubmissionBundle.bundleEntries(
             root: root, main: main, files: files, flattened: nil, bbl: try SubmissionBundle.bblURL(main: main, root: root, files: files, path: "")
         ))
         XCTAssertEqual(
@@ -123,7 +123,7 @@ final class SubmissionBundleTests: XCTestCase {
         guard let flattened = SubmissionBundle.flatten(
             root: root, main: main, files: files, bbl: try SubmissionBundle.bblURL(main: main, root: root, files: files, path: path), path: path
         ) else { throw XCTSkip("latexpand is not installed") }
-        let result = entries(SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil))
+        let result = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: nil))
         XCTAssertEqual(result.keys.sorted(), ["figs/plot.pdf", "main.tex"])
         let text = try XCTUnwrap(result["main.tex"])
         XCTAssertTrue(text.hasPrefix("% !TeX program = pdflatex\n"), text)
@@ -341,7 +341,7 @@ final class SubmissionBundleTests: XCTestCase {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try body.write(to: url, atomically: true, encoding: .utf8)
         }
-        let result = entries(SubmissionBundle.bundleEntries(
+        let result = entries(try SubmissionBundle.bundleEntries(
             root: root, main: main, files: [main, plot, outside], flattened: nil, bbl: nil
         ))
         XCTAssertEqual(result.keys.sorted(), ["paper/main.tex", "plot.pdf"])
@@ -365,7 +365,7 @@ final class SubmissionBundleTests: XCTestCase {
         }
         let files = [main] + ["current.pdf", "again.pdf", "A/plot.pdf", "leak.pdf"].map { root.appendingPathComponent($0) }
 
-        let result = entries(SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil))
+        let result = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil))
         XCTAssertEqual(result.keys.sorted(), ["A/plot.pdf", "again.pdf", "current.pdf", "main.tex"])
         XCTAssertEqual(result["current.pdf"], "%PDF-1.4 A plot")
         XCTAssertEqual(result["again.pdf"], "%PDF-1.4 A plot")
@@ -386,4 +386,207 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: unzipped.appendingPathComponent("leak.pdf").path))
         #endif
     }
+
+    // MARK: - Round-4 classes: tex-lookup-order, submission-completeness, temp-name-length
+
+    func testEachFigureReadsTheGraphicspathInForceWhereItIsIncluded() {
+        let source = """
+        \\includegraphics{first}
+        \\graphicspath{{A/}}
+        \\includegraphics[width=1cm]{plot}
+        \\graphicspath{{B/}{shared/}}
+        \\includegraphics{plot}
+        \\input{chapter}
+        \\includegraphics{after}
+        \\includegraphicsx{not}
+        """
+        let found = SubmissionBundle.graphics(in: source)
+        XCTAssertEqual(found.references, [
+            .init(name: "first", graphicsPath: .inherited),
+            .init(name: "plot", graphicsPath: .declared(["A/"])),
+            .init(name: "plot", graphicsPath: .declared(["B/", "shared/"])),
+            .init(name: "after", graphicsPath: .unknown),
+        ])
+        XCTAssertEqual(found.graphicsPaths, [["A/"], ["B/", "shared/"]])
+        // `\includegraphics` reads no source the way `\include` does.
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\graphicspath{{A/}}\\includegraphics{x}").references,
+                       [.init(name: "x", graphicsPath: .declared(["A/"]))])
+        // A class or package may set the list: what follows it is unknown.
+        for reader in ["\\documentclass{thesis}", "\\usepackage{figs}", "\\RequirePackage{figs}", "\\LoadClass{thesis}"] {
+            XCTAssertEqual(SubmissionBundle.graphics(in: reader + "\n\\includegraphics{plot}").references,
+                           [.init(name: "plot", graphicsPath: .unknown)], reader)
+        }
+    }
+
+    /// Writes `files` under a fresh root and returns what `graphicFiles` picks
+    /// for `name` with the main document at the root.
+    private func graphicFiles(_ name: String, _ lists: [[String]], files: [String], links: [String: String] = [:]) throws -> [String] {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-figures-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        for file in files {
+            let url = root.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try file.write(to: url, atomically: true, encoding: .utf8)
+        }
+        for (link, target) in links {
+            try FileManager.default.createSymbolicLink(atPath: root.appendingPathComponent(link).path, withDestinationPath: target)
+        }
+        return SubmissionBundle.graphicFiles(name, mainDirectory: "", graphicsPaths: lists) {
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        }
+    }
+
+    func testAFigureShipsTheFileTheCompilerReadsNotAnOlderOneBesideMain() throws {
+        // MAC-25: an old plot.png beside main loses to files/plot.pdf.
+        XCTAssertEqual(try graphicFiles("plot", [["files/"]], files: ["plot.png", "files/plot.pdf"]), ["files/plot.pdf"])
+        // The reverse layout, and an explicit suffix.
+        XCTAssertEqual(try graphicFiles("plot", [["files/"]], files: ["plot.pdf", "files/plot.png"]), ["plot.pdf"])
+        XCTAssertEqual(try graphicFiles("plot.png", [["files/"]], files: ["plot.png", "files/plot.pdf"]), ["plot.png"])
+        // pdfTeX and XeTeX order .ps and .eps differently: both files can be read, so both ship.
+        XCTAssertEqual(try graphicFiles("plot", [[]], files: ["plot.eps", "plot.ps"]), ["plot.eps", "plot.ps"])
+        // An entry is a prefix: `figs` without a slash names `figsplot.pdf`, as in TeX.
+        XCTAssertEqual(try graphicFiles("plot", [["figs"]], files: ["figs/plot.pdf", "figsplot.pdf"]), ["figsplot.pdf"])
+        // A linked figure keeps its own name; a candidate above the root is never tried.
+        XCTAssertEqual(try graphicFiles("current", [[]], files: ["A/plot.pdf"], links: ["current.pdf": "A/plot.pdf"]), ["current.pdf"])
+        XCTAssertEqual(try graphicFiles("../plot", [[]], files: []), [])
+    }
+
+    func testAFigureUnderSeveralPossibleListsShipsEachFileABuildCouldRead() throws {
+        // MAC-26: two declarations reach two files of one name.
+        XCTAssertEqual(try graphicFiles("plot", [["A/"], ["B/"]], files: ["A/plot.pdf", "B/plot.pdf"]), ["A/plot.pdf", "B/plot.pdf"])
+        // A list that finds nothing adds nothing; a file found twice ships once.
+        XCTAssertEqual(try graphicFiles("plot", [[], ["A/"], ["C/"]], files: ["A/plot.pdf"]), ["A/plot.pdf"])
+        XCTAssertEqual(try graphicFiles("plot", [[], ["A/"]], files: ["plot.png", "A/plot.pdf"]), ["plot.png", "A/plot.pdf"])
+    }
+
+    func testExportRefusesABBLOlderThanALocalStyleOrClass() throws {
+        // MAC-27: a citation moved into a style or class changes after BibTeX ran.
+        for (name, text) in [("localpkg.sty", "\\newcommand\\paper{\\cite{other}}\n"), ("paper.cls", "\\LoadClass{article}\n")] {
+            let root = try fixture()
+            let fm = FileManager.default
+            let main = root.appendingPathComponent("main.tex")
+            let style = root.appendingPathComponent(name)
+            let beside = root.appendingPathComponent("main.bbl")
+            let live = root.appendingPathComponent(".pitex-live/main/main.bbl")
+            let zip = root.appendingPathComponent("out.zip")
+            try fm.createDirectory(at: live.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "live".write(to: live, atomically: true, encoding: .utf8)
+            try text.write(to: style, atomically: true, encoding: .utf8)
+            try "previous archive".write(to: zip, atomically: true, encoding: .utf8)
+            let saved = Date()
+            func setModified(_ url: URL, _ offset: TimeInterval) throws {
+                try fm.setAttributes([.modificationDate: saved.addingTimeInterval(offset)], ofItemAtPath: url.path)
+            }
+            let files = ["main.tex", "sections/intro.tex", "refs.bib", name].map { root.appendingPathComponent($0) }
+            for url in files { try setModified(url, -100) }
+            try setModified(beside, -60)
+            try setModified(live, -30)
+            try setModified(style, 0)
+            XCTAssertThrowsError(try SubmissionBundle.export(
+                root: root, main: main, files: files, missingFigures: [], destination: zip, path: "/nonexistent"
+            ), name) { XCTAssertEqual(($0 as? SubmissionBundle.StaleBibliographyError)?.bbl, "main.bbl") }
+            XCTAssertEqual(try String(contentsOf: zip, encoding: .utf8), "previous archive")
+            // Either BBL is used once it is newer than the style.
+            try setModified(beside, 1)
+            XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files, path: "")?.path, beside.path, name)
+            try setModified(live, 2)
+            XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files, path: "")?.path, live.path, name)
+            // A figure is no citation input: a newer one leaves the BBL in use.
+            let figure = root.appendingPathComponent("figs/plot.pdf")
+            try setModified(figure, 10)
+            XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files + [figure], path: "")?.path, live.path, name)
+            // Nor is a generated figure source read with \input (Inkscape, matplotlib).
+            let generated = ["figs/plot.pdf_tex", "figs/plot.pgf"].map { root.appendingPathComponent($0) }
+            for url in generated {
+                try "\\put(0,0){x}\n".write(to: url, atomically: true, encoding: .utf8)
+                try setModified(url, 10)
+            }
+            XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files + generated, path: "")?.path, live.path, name)
+        }
+    }
+
+    func testExportFailsAndKeepsThePreviousZipWhenARequiredInputIsGone() throws {
+        // MAC-29: the main file, a dependency, or a link's target vanished after discovery.
+        for gone in ["main.tex", "sections/intro.tex", "localpkg.sty", "dangling.tex"] {
+            let root = try fixture()
+            let fm = FileManager.default
+            let main = root.appendingPathComponent("main.tex")
+            let zip = root.appendingPathComponent("out.zip")
+            try "previous archive".write(to: zip, atomically: true, encoding: .utf8)
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dangling.tex").path, withDestinationPath: "vanished.tex")
+            // The bibliography stays current; only the missing input fails the export.
+            try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: root.appendingPathComponent("main.bbl").path)
+            let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf", "localpkg.sty", "refs.bib", "dangling.tex"]
+                .map { root.appendingPathComponent($0) }
+            if gone != "dangling.tex" { try fm.removeItem(at: root.appendingPathComponent(gone)) }
+            XCTAssertThrowsError(try SubmissionBundle.export(
+                root: root, main: main, files: files, missingFigures: [], destination: zip, path: "/nonexistent"
+            ), gone) { error in
+                XCTAssertEqual((error as? SubmissionBundle.UnreadableInputError)?.path, gone)
+                XCTAssertTrue(error.localizedDescription.contains(gone), error.localizedDescription)
+            }
+            XCTAssertEqual(try String(contentsOf: zip, encoding: .utf8), "previous archive", gone)
+        }
+        // Main is read even when the caller's list leaves it out.
+        let root = try fixture()
+        try FileManager.default.removeItem(at: root.appendingPathComponent("main.tex"))
+        XCTAssertThrowsError(try SubmissionBundle.bundleEntries(
+            root: root, main: root.appendingPathComponent("main.tex"), files: [], flattened: nil, bbl: nil
+        )) { XCTAssertEqual(($0 as? SubmissionBundle.UnreadableInputError)?.path, "main.tex") }
+    }
+
+    func testLinkedSourcesAndBibliographiesShipUnderTheNamesTeXOpens() throws {
+        // MAC-28: `\input{chapter}` reads chapter.tex, a link to actual.tex; BibTeX opens link.bib.
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pitex-source-links-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+        let root = base.appendingPathComponent("project", isDirectory: true)
+        let main = root.appendingPathComponent("main.tex")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        for (name, text) in [
+            ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\bibliography{link}\n\\end{document}\n"),
+            ("actual.tex", "Important paragraph % note\n"),
+            ("refs.bib", "@misc{k, title={K}}\n"),
+        ] {
+            try text.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        try "OUTSIDE\n".write(to: base.appendingPathComponent("secret.tex"), atomically: true, encoding: .utf8)
+        for (name, target) in [("chapter.tex", "actual.tex"), ("link.bib", "refs.bib"), ("leak.tex", "../secret.tex")] {
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        let files = ["main.tex", "chapter.tex", "link.bib", "leak.tex"].map { root.appendingPathComponent($0) }
+        let result = entries(try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil))
+        XCTAssertEqual(result.keys.sorted(), ["chapter.tex", "link.bib", "main.tex"])
+        XCTAssertEqual(result["chapter.tex"], "Important paragraph %\n")
+        XCTAssertEqual(result["link.bib"], "@misc{k, title={K}}\n")
+
+        // The flattener runs on the names the sources use: a stand-in that
+        // prints the chapter it finds, so the check runs where TeX is missing.
+        let tool = base.appendingPathComponent("bin/latexpand")
+        try fm.createDirectory(at: tool.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\n/bin/cat chapter.tex\n".write(to: tool, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        XCTAssertEqual(
+            SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil, path: tool.deletingLastPathComponent().path),
+            "Important paragraph % note\n"
+        )
+        // A directive left naming the linked chapter keeps the sources unflattened.
+        try "#!/bin/sh\nprintf '%s\\n' '\\input{chapter}'\n".write(to: tool, atomically: true, encoding: .utf8)
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil, path: tool.deletingLastPathComponent().path))
+    }
+
+    #if os(macOS)
+    func testExportToADestinationWithALongNameUsesAShortTemporaryName() throws {
+        // temp-name-length: a 251-byte name plus the old prefix and suffix passed 255 bytes.
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let zip = root.appendingPathComponent(String(repeating: "n", count: 247) + ".zip")
+        let files = ["main.tex", "sections/intro.tex", "figs/plot.pdf", "localpkg.sty", "refs.bib"].map { root.appendingPathComponent($0) }
+        _ = try SubmissionBundle.export(root: root, main: main, files: files, missingFigures: [], destination: zip, path: "/nonexistent")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: zip.path))
+    }
+    #endif
 }

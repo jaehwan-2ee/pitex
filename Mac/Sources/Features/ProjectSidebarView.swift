@@ -367,8 +367,9 @@ struct ProjectSidebarView: View {
                     description: Text("sidebar.no_todos_detail")
                 )
             } else {
+                let repeated = Set(Dictionary(grouping: workspace.todoItems, by: \.text).filter { $0.value.count > 1 }.keys)
                 List(workspace.todoItems) { item in
-                    todoRow(item)
+                    todoRow(item, name: todoName(item, repeated: repeated))
                 }
                 .listStyle(.plain)
             }
@@ -377,7 +378,14 @@ struct ProjectSidebarView: View {
         .accessibilityIdentifier("pitex.sidebar.todos")
     }
 
-    private func todoRow(_ item: DocumentTodoItem) -> some View {
+    /// The row's accessible name: its text, with its file and line when
+    /// another row has the same text or it has none.
+    private func todoName(_ item: DocumentTodoItem, repeated: Set<String>) -> String {
+        guard item.text.isEmpty || repeated.contains(item.text) else { return item.text }
+        return String(format: String(localized: "todos.item_a11y"), item.text, "\(item.file):\(item.line)")
+    }
+
+    private func todoRow(_ item: DocumentTodoItem, name: String) -> some View {
         HStack(spacing: 6) {
             Toggle(isOn: Binding(
                 get: { item.done },
@@ -387,13 +395,18 @@ struct ProjectSidebarView: View {
             }
             .toggleStyle(.checkbox)
             .labelsHidden()
+            .accessibilityLabel(Text(verbatim: name))
 
             if editingTodoID == item.id {
                 TextField("", text: $editingTodoText)
                     .textFieldStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: String(format: String(localized: "todos.rename_a11y"), name)))
                     .onSubmit {
-                        workspace.renameTodo(item, to: editingTodoText)
-                        editingTodoID = nil
+                        let text = editingTodoText
+                        Task {
+                            // A refused rename keeps the proposed text in the field; a note says why.
+                            if await workspace.renameTodo(item, to: text), editingTodoID == item.id { editingTodoID = nil }
+                        }
                     }
             } else {
                 Button {
@@ -537,16 +550,19 @@ struct ProjectSidebarView: View {
             lines.append(String(localized: "search.project.invalid"))
         } else if workspace.projectSearchOptions != nil {
             let files = workspace.projectSearchResults.count
-            let matches = workspace.projectSearchResults.reduce(0) { $0 + $1.matches.count }
+            let matches = workspace.projectSearchResults.reduce(0) { $0 + $1.count }
             if files == 0 {
                 lines.append(String(localized: "search.project.none"))
             } else if let preview = workspace.projectReplacePreview {
                 // A preview counts only what Replace All will write.
                 let approved = workspace.projectSearchResults.filter { preview.approved.contains($0.url) }
                 lines.append(String(format: String(localized: "search.project.preview"),
-                                    approved.reduce(0) { $0 + $1.matches.count }, approved.count))
+                                    approved.reduce(0) { $0 + $1.count }, approved.count))
                 if !preview.skipped.isEmpty {
                     lines.append(String(format: String(localized: "search.project.skipped"), preview.skipped.count))
+                }
+                if !preview.outside.isEmpty {
+                    lines.append(String(format: String(localized: "search.project.outside"), preview.outside.count))
                 }
             } else {
                 lines.append(String(format: String(localized: "search.project.results"), matches, files))
@@ -561,9 +577,11 @@ struct ProjectSidebarView: View {
     private func searchHeader(_ file: ProjectSearchFile) -> String {
         let root = workspace.projectURL.map { $0.standardizedFileURL.path + "/" } ?? ""
         let path = file.url.standardizedFileURL.path
-        var title = "\(path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path) (\(file.matches.count))"
+        var title = "\(path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path) (\(file.count))"
         if workspace.projectReplacePreview?.skipped.contains(file.url) == true {
             title += " — " + String(localized: "search.project.unsaved")
+        } else if workspace.projectReplacePreview?.outside.contains(file.url) == true {
+            title += " — " + String(localized: "search.project.outside_file")
         }
         return title
     }

@@ -139,6 +139,9 @@ final class RemoteCoreTests: XCTestCase {
             XCTAssertFalse(RemoteSyncRules.isSafeRelativePath(path), path)
         }
         XCTAssertTrue(RemoteSyncRules.isExcluded(name: ".main.tex.texspark-1234.tmp"))
+        XCTAssertTrue(RemoteSyncRules.isExcluded(name: ".pitex-\(UUID().uuidString).tmp"))
+        XCTAssertTrue(RemoteSyncRules.isExcluded(name: ".pitex-4242-7.zip.tmp"))  // the Linux submission archive temp
+        XCTAssertFalse(RemoteSyncRules.isExcluded(name: "pitex-notes.tmp"))
         XCTAssertTrue(RemoteSyncRules.isExcluded(name: ".git"))
         XCTAssertFalse(RemoteSyncRules.isExcluded(name: "main.tex"))
     }

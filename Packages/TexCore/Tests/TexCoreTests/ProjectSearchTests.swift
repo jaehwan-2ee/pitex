@@ -313,4 +313,78 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertTrue(matches(String(repeating: "*a", count: 20) + ".tex", long))
         XCTAssertTrue(matches(String(repeating: "**/", count: 20) + "*.tex", String(repeating: "d/", count: 20) + "x.tex"))
     }
+
+    /// A dense line far past the row cap is counted whole but keeps only the
+    /// capped rows and previews, on every matcher path (MAC-21).
+    func testLimitedSearchCountsEveryMatchAndKeepsOnlyTheLimit() throws {
+        let ascii = String(repeating: "a", count: 1 << 20)
+        let unicode = "é" + String(repeating: "a", count: 1 << 20)
+        let cases: [(String, SearchOptions)] = [
+            (ascii, opts(".", regex: true)),
+            (ascii, opts("a", caseSensitive: true)),
+            (ascii, opts("A")),
+            (unicode, opts("A")),
+            (unicode, opts("a", caseSensitive: true)),
+        ]
+        for (text, options) in cases {
+            let compiled = try XCTUnwrap(try ProjectSearch.compile(options))
+            let hits = ProjectSearch.search(text, query: compiled, limit: 2000, replacement: "x")
+            let offset = text.hasPrefix("é") ? 1 : 0
+            XCTAssertEqual(hits.count, 1 << 20, "\(options)")
+            XCTAssertEqual(hits.matches.count, 2000, "\(options)")
+            XCTAssertEqual(hits.replacements.count, 2000, "\(options)")
+            XCTAssertEqual(hits.matches.last?.range, (1999 + offset)..<(2000 + offset), "\(options)")
+            XCTAssertEqual(hits.matches.last?.line, 1)
+            let replaced = try ProjectSearch.replaceAll(text, options: options, with: "x")
+            XCTAssertEqual(replaced.count, hits.count, "\(options)")
+            XCTAssertEqual(replaced.text, (offset == 1 ? "é" : "") + String(repeating: "x", count: 1 << 20), "\(options)")
+        }
+    }
+
+    /// The limited pass keeps exactly the first rows the full search reports,
+    /// and literal previews match the ones the same query gives as a regex.
+    func testLimitedSearchIsAPrefixOfTheFullSearch() throws {
+        let texts = [
+            "foo FOO foo\r\nbar foo\r\r\n\\section{Intro} \\sections{More}\nfoo",
+            "é😀 foo\n😀foo écat caté 😀cat😀\n한글 Foo fOO\n",
+            "e\u{301}foo \u{e9}foo foo",
+        ]
+        let queries = [opts("foo"), opts("foo", caseSensitive: true), opts("foo", wholeWord: true), opts("f(o)o", regex: true)]
+        for options in queries {
+            let compiled = try XCTUnwrap(try ProjectSearch.compile(options))
+            for text in texts {
+                let all = ProjectSearch.search(text, query: compiled)
+                for limit in [0, 1, 2, all.count, all.count + 5] {
+                    let hits = ProjectSearch.search(text, query: compiled, limit: limit, replacement: "<x>")
+                    XCTAssertEqual(hits.count, all.count)
+                    XCTAssertEqual(hits.matches, Array(all.prefix(limit)), "\(options) \(text.debugDescription)")
+                    XCTAssertEqual(hits.replacements.count, hits.matches.count)
+                    XCTAssertEqual(ProjectSearch.search(text, query: compiled, limit: limit).replacements, [])
+                    guard !options.regex else { continue }
+                    var asRegex = options
+                    asRegex.query = NSRegularExpression.escapedPattern(for: options.query)
+                    asRegex.regex = true
+                    let regex = try XCTUnwrap(try ProjectSearch.compile(asRegex))
+                    XCTAssertEqual(
+                        hits.replacements,
+                        ProjectSearch.search(text, query: regex, limit: limit, replacement: "<x>").replacements
+                    )
+                }
+            }
+        }
+    }
+
+    /// A cancelled search stops inside the file instead of scanning it all.
+    func testCancelledSearchStopsWithinALargeFile() async throws {
+        let text = String(repeating: "ab\n", count: 200_000)
+        for options in [opts("a", caseSensitive: true), opts("A"), opts("a|b", regex: true)] {
+            let compiled = try XCTUnwrap(try ProjectSearch.compile(options))
+            let hits = await Task { () -> SearchHits in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return ProjectSearch.search(text, query: compiled, limit: 10)
+            }.value
+            XCTAssertLessThan(hits.count, 200_000, "\(options)")
+            XCTAssertEqual(ProjectSearch.search(text, query: compiled, limit: 10).count, options.regex ? 400_000 : 200_000)
+        }
+    }
 }

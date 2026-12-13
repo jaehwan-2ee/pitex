@@ -303,6 +303,8 @@ fn hash_and_listing_parsers_drop_unsafe_entries() {
         assert!(!RemoteSyncRules::is_safe_relative_path(path), "{path}");
     }
     assert!(RemoteSyncRules::is_excluded(".main.tex.texspark-1234.tmp"));
+    assert!(RemoteSyncRules::is_excluded(".pitex-1234.tmp"));
+    assert!(RemoteSyncRules::is_excluded(".pitex-4242-7.zip.tmp"));
     assert!(RemoteSyncRules::is_excluded(".git"));
     assert!(!RemoteSyncRules::is_excluded("main.tex"));
 }

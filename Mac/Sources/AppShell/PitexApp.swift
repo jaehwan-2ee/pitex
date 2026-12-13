@@ -276,10 +276,16 @@ struct ProjectFileScan: Sendable {
 /// One file's project-search hits.
 struct ProjectSearchFile: Identifiable, Hashable, Sendable {
     let url: URL
+    /// Every hit in the file, including those past the row cap.
+    let count: Int
+    /// The first hits, as many as the scan's row budget kept.
     let matches: [SearchMatch]
-    /// What Replace all does to each match, for the rows the list shows.
+    /// What Replace all does to each kept match.
     /// Empty unless the scan was given a replacement.
     let replacements: [ReplacementPreview]
+    /// The hash of the text the scan searched when it previewed a
+    /// replacement: Replace all rewrites only these bytes.
+    let baseline: DiskContentHash?
     var id: URL { url }
 
     /// Rows built for the result list, like the GTK port; Replace all still
@@ -374,8 +380,7 @@ final class WorkspaceModel: ObservableObject {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
             if documentSnapshot?.saveState != .clean { dismissLineBlame() }
-            let conflicts = documentSnapshot.map { GitSupport.findConflictBlocks($0.text).count } ?? 0
-            if mergeConflictCount != conflicts { mergeConflictCount = conflicts }
+            scheduleConflictCount(documentChanged: documentSnapshot?.documentID != oldValue?.documentID)
             if let documentSnapshot { noteSaveState(documentSnapshot) }
             if activeDocumentIsMarkdown {
                 liveText.text = documentSnapshot?.text ?? ""
@@ -539,8 +544,13 @@ final class WorkspaceModel: ObservableObject {
         let replacement: String
         /// The files confirmation may write; nothing outside them is touched.
         let approved: [URL]
+        /// The text each approved file had when previewed: a file that
+        /// differs at confirmation is skipped, never rewritten.
+        let baselines: [URL: DiskContentHash]
         /// Open files with unsaved changes (not the active editor) it skips.
         let skipped: Set<URL>
+        /// Files that lead outside the project through a link: never written.
+        let outside: Set<URL>
     }
     /// The preview waiting for confirmation.
     @Published private(set) var projectReplacePreview: ProjectReplacePreview?
@@ -674,6 +684,10 @@ final class WorkspaceModel: ObservableObject {
     /// Tools/check-workspace-sidebar.py acts in the middle of a move: "moved" once the file is at its
     /// new path, "rebinding" just before its tab is rebound.
     var fileOperationProbe: ((String) async -> Void)?
+    /// Tools/check-multifile-project.py holds a watcher's disk read here, after it read `url`.
+    var diskReadProbe: ((URL) async -> Void)?
+    /// Tools/check-multifile-project.py receives save and document failures here; nil shows the alert.
+    var failureAlertProbe: ((String) -> Void)?
     private var fileWatchers: [URL: DispatchSourceFileSystemObject] = [:]
     /// The file state at the last PROCESSED event (and at watcher start) per watched URL — see `fileChangedOnDisk`.
     private var watchedFileStates: [URL: WatchedFileState] = [:]
@@ -815,6 +829,7 @@ final class WorkspaceModel: ObservableObject {
         guard let first = buffers.first else { return [] }
         await open(URL(fileURLWithPath: first.root))
         guard case .ready = phase, let root = projectURL else { return [] }
+        let generation = projectGeneration
         var restored: [RecoveredBuffer] = []
         var seen: Set<String> = []
         // Newest first: older copies of a file stay on disk for later.
@@ -836,7 +851,7 @@ final class WorkspaceModel: ObservableObject {
                 .resolveConflict(text: buffer.text, diskBaselineHash: buffer.diskBaselineHash),
                 expectedRevision: current.revision
             ) else { continue }
-            documentSnapshot = updated
+            publishSessionSnapshot(updated, from: generation)
             await refreshEditors(showing: url)
             restored.append(buffer)
         }
@@ -1067,7 +1082,7 @@ final class WorkspaceModel: ObservableObject {
     /// .bib/.md don't share the .tex counter. Without a project this is a
     /// no-op.
     func createDocument(_ format: NewDocumentFormat = .latex) async {
-        guard !isClosing, let root = projectURL else { return }
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return }
         // Name choice and write as one step against a remote sync commit.
         await MirrorWrites.shared.enter()
         let url = ProjectTemplate.untitledURL(in: root, fileExtension: format.fileExtension)
@@ -1083,7 +1098,7 @@ final class WorkspaceModel: ObservableObject {
             }
             await activateDocument(url)
         } catch {
-            phase = .failed(error.localizedDescription)
+            showDocumentFailure(String(localized: "document.create_failed"), error)
         }
     }
 
@@ -1096,7 +1111,7 @@ final class WorkspaceModel: ObservableObject {
     /// next untitled .tex plus the companions the project lacks; the rescan
     /// lists new folders such as `chapters/`.
     func createDocument(from template: ProjectTemplate) async {
-        guard !isClosing, let root = projectURL, let templates = Self.templatesRoot else { return }
+        guard !isClosing, let root = projectURL, let templates = Self.templatesRoot, ensureWritableProject() else { return }
         await MirrorWrites.shared.enter()
         let written = Result { try template.addDocument(templatesRoot: templates, into: root) }
         MirrorWrites.shared.leave()
@@ -1105,7 +1120,7 @@ final class WorkspaceModel: ObservableObject {
             await rescanProjectNow()
             await activateDocument(urls[0])
         } catch {
-            phase = .failed(error.localizedDescription)
+            showDocumentFailure(String(localized: "document.create_failed"), error)
         }
     }
 
@@ -1158,7 +1173,8 @@ final class WorkspaceModel: ObservableObject {
                 if remote != nil { await saveAll() }
             }
         } catch {
-            phase = .failed(error.localizedDescription)
+            guard projectGeneration == context else { return }
+            showDocumentFailure(String(format: String(localized: "document.save_as_failed"), url.lastPathComponent), error)
         }
     }
 
@@ -1258,34 +1274,68 @@ final class WorkspaceModel: ObservableObject {
         return ext == "tex" || ext == "sty" || ext == "cls"
     }
 
+    /// The active document's text for a checker, with the origin its
+    /// result must still match when it arrives.
+    private struct CheckedText {
+        let origin: RequestOrigin
+        let text: String
+        let contentHash: DiskContentHash
+    }
+
+    /// Reads the active document's session after the editor's pending
+    /// edits reach it; nil once the project or the document changed.
+    private func activeCheckedText() async -> CheckedText? {
+        let generation = projectGeneration
+        guard let document = documentSnapshot?.documentID else { return nil }
+        await flushEditors()
+        guard projectGeneration == generation,
+              let session = registeredSessions.first(where: { $0.documentID == document }) else { return nil }
+        let snapshot = await session.snapshot()
+        guard projectGeneration == generation else { return nil }
+        return CheckedText(
+            origin: RequestOrigin(generation: generation, snapshot: snapshot),
+            text: snapshot.text,
+            contentHash: snapshot.contentHash
+        )
+    }
+
+    /// A checker's positions apply only to the text it checked: false once
+    /// the project closed or the document was edited, true across tab switches.
+    private func stillHolds(_ checked: CheckedText) async -> Bool {
+        guard let session = registeredSessions.first(where: { $0.documentID == checked.origin.document }) else { return false }
+        let snapshot = await session.snapshot()
+        return checked.origin.matches(generation: projectGeneration, snapshot: snapshot)
+            && snapshot.contentHash == checked.contentHash
+    }
+
     /// Build → Check with ChkTeX: lints the active buffer off the main actor.
     func lintActiveDocument() {
-        guard let textView = environment?.editor.textView,
-              let url = activeDocumentURL,
+        guard let url = activeDocumentURL,
               let root = projectURL,
               let relative = try? Self.relativePath(for: url, root: root).rawValue else { return }
-        let source = textView.string
+        let generation = projectGeneration
         lintTask?.cancel()
         lintTask = Task { @MainActor [weak self] in
+            guard let checked = await self?.activeCheckedText() else { return }
             let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:]))
             do {
                 let issues = try await WritingTools.lint(
-                    text: source,
+                    text: checked.text,
                     document: url,
                     relativePath: relative,
                     environment: env
                 )
-                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                guard let self, !Task.isCancelled, await self.stillHolds(checked), !Task.isCancelled else { return }
                 self.lintIssues = issues
                 self.consoleSection = .issues
                 self.bottomPanelVisible = true
             } catch is CancellationError {
                 return
             } catch let failure as WritingTools.Failure {
-                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                guard let self, !Task.isCancelled, self.projectGeneration == generation else { return }
                 self.presentWritingToolAlert(failure, missingKey: "tools.lint_missing")
             } catch {
-                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                guard let self, !Task.isCancelled, self.projectGeneration == generation else { return }
                 self.presentWritingToolAlert(
                     .failed(tool: "chktex", detail: error.localizedDescription),
                     missingKey: "tools.lint_missing"
@@ -1301,6 +1351,7 @@ final class WorkspaceModel: ObservableObject {
               let textView = environment?.editor.textView,
               let url = activeDocumentURL else { return }
         let source = textView.string
+        let origin = RequestOrigin(generation: projectGeneration, snapshot: documentSnapshot)
         formatTask?.cancel()
         formatTask = Task { @MainActor [weak self] in
             let env = await StreamingBuildExecutor.buildEnvironment(.inherit(overrides: [:]))
@@ -1308,6 +1359,7 @@ final class WorkspaceModel: ObservableObject {
                 let formatted = try await WritingTools.format(text: source, document: url, environment: env)
                 guard let self,
                       !Task.isCancelled,
+                      origin.matches(generation: self.projectGeneration, snapshot: self.documentSnapshot),
                       self.activeDocumentURL == url,
                       let textView = self.environment?.editor.textView,
                       textView.isEditable,
@@ -1324,10 +1376,10 @@ final class WorkspaceModel: ObservableObject {
             } catch is CancellationError {
                 return
             } catch let failure as WritingTools.Failure {
-                guard let self, !Task.isCancelled, self.activeDocumentURL == url else { return }
+                guard let self, !Task.isCancelled, origin.generation == self.projectGeneration else { return }
                 self.presentWritingToolAlert(failure, missingKey: "tools.format_missing")
             } catch {
-                guard let self, !Task.isCancelled, self.activeDocumentURL == url else { return }
+                guard let self, !Task.isCancelled, origin.generation == self.projectGeneration else { return }
                 self.presentWritingToolAlert(
                     .failed(tool: "tex-fmt", detail: error.localizedDescription),
                     missingKey: "tools.format_missing"
@@ -1364,15 +1416,16 @@ final class WorkspaceModel: ObservableObject {
             presentGrammarAlert(.disabled)
             return
         }
-        guard let textView = environment?.editor.textView,
-              let url = activeDocumentURL,
+        guard let url = activeDocumentURL,
               let root = projectURL,
               let relative = try? Self.relativePath(for: url, root: root).rawValue else { return }
-        let source = textView.string
+        let generation = projectGeneration
         let serverURL = defaults.string(forKey: LanguageTool.serverURLKey) ?? LanguageTool.defaultServerURL
         let lang = LanguageTool.languageCode(from: defaults.string(forKey: "pitex.pref.editor.spellCheckLanguage") ?? "")
         grammarTask?.cancel()
         grammarTask = Task { @MainActor [weak self] in
+            guard let checked = await self?.activeCheckedText() else { return }
+            let source = checked.text
             do {
                 let endpoint = try LanguageTool.endpointURL(from: serverURL)
                 let body = try await Task.detached(priority: .userInitiated) {
@@ -1397,17 +1450,17 @@ final class WorkspaceModel: ObservableObject {
                 let issues = try await Task.detached(priority: .userInitiated) {
                     try LanguageTool.parseResponse(data, source: source, file: relative)
                 }.value
-                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                guard let self, !Task.isCancelled, await self.stillHolds(checked), !Task.isCancelled else { return }
                 self.grammarIssues = issues
                 self.consoleSection = .issues
                 self.bottomPanelVisible = true
             } catch is CancellationError {
                 return
             } catch let failure as LanguageTool.Failure {
-                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                guard let self, !Task.isCancelled, self.projectGeneration == generation else { return }
                 self.presentGrammarAlert(failure)
             } catch {
-                guard let self, !Task.isCancelled, self.projectURL == root else { return }
+                guard let self, !Task.isCancelled, self.projectGeneration == generation else { return }
                 self.presentGrammarAlert(.transport(error.localizedDescription))
             }
         }
@@ -1603,21 +1656,35 @@ final class WorkspaceModel: ObservableObject {
         let generation = UUID()
         documentLoadGeneration = generation
         do {
-            let text = try await Task.detached(priority: .userInitiated) {
-                try Self.readExactUTF8(url)
-            }.value
-            guard documentLoadGeneration == generation, projectURL == root else { return }
             let relativePath = try Self.relativePath(for: url, root: root)
-            let file = ProjectFile(
-                documentID: try StableDocumentID(rawValue: Self.documentID(for: relativePath.rawValue)),
-                path: relativePath
-            )
-            let session = try await registry.open(
-                projectRoot: root,
-                file: file,
-                initialText: text,
-                diskBaselineHash: .hashing(text)
-            )
+            let session: DocumentSessionCore.DocumentSession
+            if let registered = registeredSessions.first(where: { $0.path == relativePath }) {
+                // An open tab keeps its buffer even when its file went
+                // missing or unreadable; a file replaced while its watcher
+                // was detached is reconciled like any other disk change.
+                session = registered
+                let baseline = await registered.snapshot().diskBaselineHash
+                let disk = try? await Task.detached(priority: .userInitiated) {
+                    DiskContentHash.hashing(try Self.readExactUTF8(url))
+                }.value
+                guard documentLoadGeneration == generation, projectURL == root else { return }
+                if let disk, disk != baseline { await processDiskChange(url) }
+            } else {
+                let text = try await Task.detached(priority: .userInitiated) {
+                    try Self.readExactUTF8(url)
+                }.value
+                guard documentLoadGeneration == generation, projectURL == root else { return }
+                let file = ProjectFile(
+                    documentID: try StableDocumentID(rawValue: Self.documentID(for: relativePath.rawValue)),
+                    path: relativePath
+                )
+                session = try await registry.open(
+                    projectRoot: root,
+                    file: file,
+                    initialText: text,
+                    diskBaselineHash: .hashing(text)
+                )
+            }
             guard documentLoadGeneration == generation, projectURL == root else { return }
             let newlyRegistered = !registeredSessions.contains(where: { $0 === session })
             if newlyRegistered {
@@ -1658,8 +1725,23 @@ final class WorkspaceModel: ObservableObject {
             await restoreBuiltPreview()
         } catch {
             guard documentLoadGeneration == generation, projectURL == root else { return }
-            phase = .failed(error.localizedDescription)
+            // Another tab failing to open leaves the shown document as it is.
+            guard environment != nil else {
+                phase = .failed(error.localizedDescription)
+                return
+            }
+            showDocumentFailure(String(format: String(localized: "document.open_failed"), url.lastPathComponent), error)
         }
+    }
+
+    /// A failure of one document, as a sheet over the workspace it leaves in place.
+    private func showDocumentFailure(_ title: String, _ error: Error) {
+        if let failureAlertProbe { return failureAlertProbe(title) }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
     }
 
     /// The port of an editor showing `url`, in either pane: its edits publish
@@ -1910,10 +1992,12 @@ final class WorkspaceModel: ObservableObject {
         pendingWrites[url] = task
         // Save All and close write background tabs too; their dots follow.
         // Re-read: edits typed while the write ran keep the tab unsaved.
+        let generation = projectGeneration
         Task { @MainActor [weak self] in
             _ = await task.value
             if self?.pendingWrites[url] == task { self?.pendingWrites[url] = nil }
-            self?.noteSaveState(await session.snapshot())
+            let snapshot = await session.snapshot()
+            if self?.projectGeneration == generation { self?.noteSaveState(snapshot) }
         }
         return task
     }
@@ -1942,9 +2026,14 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// A failed save keeps the workspace and its unsaved text on screen; the error page is only for opening.
-    func showSaveFailure(_ problem: String) {
-        let readOnly = activeDocumentURL.map {
-            FileManager.default.fileExists(atPath: $0.path) && !FileManager.default.isWritableFile(atPath: $0.path)
+    /// `document` is the file that failed, nil for the active one; Save As
+    /// is offered only while that file is the active one, since it saves the active editor.
+    func showSaveFailure(_ problem: String, document: URL? = nil) {
+        if let failureAlertProbe { return failureAlertProbe(problem) }
+        let failed = document ?? activeDocumentURL
+        let readOnly = failed.map {
+            $0 == activeDocumentURL
+                && FileManager.default.fileExists(atPath: $0.path) && !FileManager.default.isWritableFile(atPath: $0.path)
         } ?? false
         let alert = SaveFailureAlert.make(
             title: String(localized: "save.failed_title"),
@@ -1979,7 +2068,7 @@ final class WorkspaceModel: ObservableObject {
               let url = activeDocumentURL,
               let snapshot = documentSnapshot,
               let session = registeredSessions.first(where: { $0.path == snapshot.path }) else { return }
-        let generation = documentLoadGeneration
+        let generation = projectGeneration
         let result = await enqueueSessionWrite(
             url: url,
             session: session,
@@ -1987,14 +2076,11 @@ final class WorkspaceModel: ObservableObject {
             baseline: { $0.diskBaselineHash }
         ).value
         // The write queued and ran off the main actor: the workspace may
-        // have switched documents or closed in between, so only publish a
-        // snapshot that still belongs to the displayed document — and
-        // never downgrade it to an older revision.
-        guard documentLoadGeneration == generation else { return }
-        if result.snapshot.path == documentSnapshot?.path,
-           result.snapshot.revision >= documentSnapshot?.revision ?? 0 {
-            documentSnapshot = result.snapshot
-        }
+        // have switched documents or closed in between. The editor follows
+        // only if it still shows this document; a failure is reported while
+        // the document is still open in this project, whichever tab is shown.
+        guard projectGeneration == generation, registeredSessions.contains(where: { $0 === session }) else { return }
+        publishSessionSnapshot(result.snapshot, from: generation)
         switch result.kind {
         case .saved:
             refreshGit()
@@ -2005,9 +2091,9 @@ final class WorkspaceModel: ObservableObject {
         case .skipped:
             break
         case let .permissionFailure(path):
-            showSaveFailure(Self.readOnlyProblem(path))
+            showSaveFailure(Self.readOnlyProblem(path), document: url)
         case let .interruptedWrite(path):
-            showSaveFailure(WorkspaceOpenError.saveInterrupted(path).localizedDescription)
+            showSaveFailure(WorkspaceOpenError.saveInterrupted(path).localizedDescription, document: url)
         }
     }
 
@@ -2019,7 +2105,7 @@ final class WorkspaceModel: ObservableObject {
               let path = try? Self.relativePath(for: url, root: root),
               let session = registeredSessions.first(where: { $0.path == path }),
               await session.snapshot().saveState == .conflicted else { return }
-        let generation = documentLoadGeneration
+        let generation = projectGeneration
         do {
             if useDiskVersion {
                 // Writes queued for this file land first so the adopted
@@ -2027,20 +2113,17 @@ final class WorkspaceModel: ObservableObject {
                 _ = await pendingWrites[url.standardizedFileURL]?.value
                 let diskText = try Self.readExactUTF8(url)
                 let current = await session.snapshot()
-                guard documentLoadGeneration == generation,
+                guard projectGeneration == generation,
                       current.saveState == .conflicted else { return }
                 let updated = try await session.apply(
                     .resolveConflict(text: diskText, diskBaselineHash: .hashing(diskText)),
                     expectedRevision: current.revision
                 )
+                guard projectGeneration == generation else { return }
                 // The adopted disk content is the baseline now; the
                 // own-write record no longer describes the file.
                 lastOwnWrite[url.standardizedFileURL] = nil
-                noteSaveState(updated)
-                guard documentLoadGeneration == generation else { return }
-                if updated.path == documentSnapshot?.path, updated.revision >= documentSnapshot?.revision ?? 0 {
-                    documentSnapshot = updated
-                }
+                publishSessionSnapshot(updated, from: generation)
                 await refreshEditors(showing: url)
             } else {
                 let result = await enqueueSessionWrite(
@@ -2053,21 +2136,19 @@ final class WorkspaceModel: ObservableObject {
                     },
                     resolvesConflict: true
                 ).value
-                guard documentLoadGeneration == generation else { return }
+                guard projectGeneration == generation else { return }
                 switch result.kind {
                 case .saved, .skipped:
-                    if result.snapshot.path == documentSnapshot?.path,
-                       result.snapshot.revision >= documentSnapshot?.revision ?? 0 {
-                        documentSnapshot = result.snapshot
-                    }
+                    publishSessionSnapshot(result.snapshot, from: generation)
                 case let .permissionFailure(path):
-                    showSaveFailure(Self.readOnlyProblem(path))
+                    showSaveFailure(Self.readOnlyProblem(path), document: url)
                 case .saveConflict, .interruptedWrite:
-                    showSaveFailure("The conflicted file could not be written to disk.")
+                    showSaveFailure("The conflicted file \(url.lastPathComponent) could not be written to disk.", document: url)
                 }
             }
         } catch {
-            showSaveFailure("The conflict could not be resolved: \(error.localizedDescription)")
+            guard projectGeneration == generation else { return }
+            showSaveFailure("The conflict in \(url.lastPathComponent) could not be resolved: \(error.localizedDescription)", document: url)
         }
     }
 
@@ -2432,6 +2513,8 @@ final class WorkspaceModel: ObservableObject {
         resolverDiskCache = [:]
         structureTask?.cancel()
         structureTask = nil
+        conflictCountTask?.cancel()
+        conflictCountTask = nil
         phase = .noProject
         if let root {
             for session in sessions {
@@ -2896,7 +2979,7 @@ final class WorkspaceModel: ObservableObject {
     func startWatcher(for url: URL) {
         stopWatcher(for: url)
         let descriptor = Darwin.open(url.path, O_EVTONLY)
-        guard descriptor >= 0 else { return }
+        guard descriptor >= 0 else { return watchFolder(for: url) }
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor,
             eventMask: [.write, .delete, .rename, .attrib],
@@ -2905,6 +2988,30 @@ final class WorkspaceModel: ObservableObject {
         source.setEventHandler { [weak self, weak source] in
             let attributeOnly = source?.data == .attrib
             Task { @MainActor in self?.fileChangedOnDisk(url, attributeOnly: attributeOnly) }
+        }
+        source.setCancelHandler { Darwin.close(descriptor) }
+        source.resume()
+        fileWatchers[url] = source
+        watchedFileStates[url] = WatchedFileState(path: url.path)
+    }
+
+    /// A missing file has no descriptor to watch: its folder's entry
+    /// changes stand in until the file is back at `url`, then the file's
+    /// own watcher takes over and the new bytes are processed as a change.
+    private func watchFolder(for url: URL) {
+        let descriptor = Darwin.open(url.deletingLastPathComponent().path, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .rename, .delete],
+            queue: .main
+        )
+        source.setEventHandler { [weak self, weak source] in
+            Task { @MainActor in
+                guard let self, let source, self.fileWatchers[url] as AnyObject? === source as AnyObject,
+                      FileManager.default.fileExists(atPath: url.path) else { return }
+                self.fileChangedOnDisk(url, attributeOnly: false)
+            }
         }
         source.setCancelHandler { Darwin.close(descriptor) }
         source.resume()
@@ -2931,13 +3038,14 @@ final class WorkspaceModel: ObservableObject {
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
             await processDiskChange(url)
+            // A newer event or a close replaced this check while it read.
+            guard !Task.isCancelled else { return }
             pendingDiskChecks[url] = nil
             refreshGit()
         }
-        // The watcher fd is invalidated by rename/delete; re-arm it.
-        if FileManager.default.fileExists(atPath: url.path) {
-            startWatcher(for: url)
-        }
+        // The watcher fd is invalidated by rename/delete; re-arm it, on the
+        // folder while nothing is at the path.
+        startWatcher(for: url)
     }
 
     /// Applies the on-disk state of `url` to its document session. A clean
@@ -2945,6 +3053,7 @@ final class WorkspaceModel: ObservableObject {
     /// agent-made edits surface in the editor without a conflict round-trip;
     /// a dirty session keeps its edits and flags a conflict instead.
     private func processDiskChange(_ url: URL) async {
+        let generation = projectGeneration
         guard let root = projectURL,
               let session = registeredSessions.first(where: { session in
                   guard let path = try? Self.relativePath(for: url, root: root) else { return false }
@@ -2952,30 +3061,33 @@ final class WorkspaceModel: ObservableObject {
               }) else { return }
         // Any observed change of an open file (edit, replace, delete): the
         // helper re-stats what TeX read from disk on every update. A source
-        // (`liveCompileExtensions`) is in the flush key through its content
+        // (`BuildInputs`) is in the flush key through its content
         // hash, so its change shows there; any other open file TeX may read
         // (a .md) is not, so its event forces the flush.
-        requestEmbeddedPreviewFlush(force: !Self.liveCompileExtensions.contains(url.pathExtension.lowercased()))
+        requestEmbeddedPreviewFlush(force: !BuildInputs.contains(url.path))
         // Hoisted: a trailing closure can't sit inside a guard condition.
         let disk = try? await Task.detached(priority: .userInitiated) {
             let text = try Self.readExactUTF8(url)
             return (text, DiskContentHash.hashing(text))
         }.value
+        await diskReadProbe?(url)
         guard let (diskText, observedHash) = disk else {
             // Deleted or unreadable: never replace content with nothing. Flag
             // a conflict only when unsaved in-memory edits are at stake. A
             // deletion is recorded as absent so Keep Mine can recreate the file.
+            guard projectGeneration == generation else { return }
             let snapshot = await session.snapshot()
             let observed: DiskContentHash? = FileManager.default.fileExists(atPath: url.path) ? .hashing("") : nil
-            if snapshot.saveState != .clean, snapshot.conflict == nil,
+            if snapshot.saveState != .clean, snapshot.conflict == nil, projectGeneration == generation,
                let updated = try? await session.applyTextNeutral(
                    .recordExternalChange(observedDiskHash: observed)
                ) {
-                noteSaveState(updated)
-                if snapshot.path == documentSnapshot?.path { documentSnapshot = updated }
+                publishSessionSnapshot(updated, from: generation)
             }
             return
         }
+        // The project closed while the read ran: its session is not shown.
+        guard projectGeneration == generation else { return }
         // Our own write put exactly this on disk — its session commit owns
         // the baseline, so it is not an external change. Anything else means
         // the disk moved past that write: drop the record so a later file
@@ -2983,7 +3095,8 @@ final class WorkspaceModel: ObservableObject {
         guard observedHash != lastOwnWrite[url.standardizedFileURL] else { return }
         lastOwnWrite[url.standardizedFileURL] = nil
         let snapshot = await session.snapshot()
-        guard observedHash != snapshot.diskBaselineHash, snapshot.conflict == nil else { return }
+        guard projectGeneration == generation,
+              observedHash != snapshot.diskBaselineHash, snapshot.conflict == nil else { return }
         // "Confirm before overwriting external changes" off → adopt the disk
         // version even over unsaved in-memory edits; on → flag a conflict.
         let adoptDisk = snapshot.saveState == .clean || !settings.confirmOverwrite
@@ -2991,18 +3104,17 @@ final class WorkspaceModel: ObservableObject {
             if let updated = try? await session.apply(
                 .resolveConflict(text: diskText, diskBaselineHash: observedHash),
                 expectedRevision: snapshot.revision
-            ) {
+            ), projectGeneration == generation {
                 // Background tabs have no documentSnapshot; their dot follows here.
-                noteSaveState(updated)
-                if updated.path == documentSnapshot?.path { documentSnapshot = updated }
+                publishSessionSnapshot(updated, from: generation)
                 await refreshEditors(showing: url)
             }
         } else if let updated = try? await session.applyTextNeutral(
             .recordExternalChange(observedDiskHash: observedHash)
         ) {
-            noteSaveState(updated)
-            if snapshot.path == documentSnapshot?.path { documentSnapshot = updated }
+            publishSessionSnapshot(updated, from: generation)
         }
+        guard projectGeneration == generation else { return }
         // The flush requested at entry may have run before the adoption above
         // changed this session's hash (a non-active source raises no edit): ask
         // again so a changed hash reaches the helper. Unchanged — it is skipped.
@@ -3010,6 +3122,19 @@ final class WorkspaceModel: ObservableObject {
         // A watched non-active file's labels/citations changed on disk too —
         // the mtime key in the structure caches picks it up on this pass.
         scheduleStructureRefresh()
+    }
+
+    /// Records a session's new state, and shows it when its document is
+    /// the active one of the project the request began in: relative paths
+    /// repeat across projects, so the path alone does not say whose it is.
+    /// Never replaces the shown snapshot with an older revision.
+    private func publishSessionSnapshot(_ updated: DocumentSessionCore.DocumentSnapshot, from generation: UUID) {
+        guard projectGeneration == generation else { return }
+        noteSaveState(updated)
+        guard RequestOrigin(generation: generation, snapshot: updated)
+            .matches(generation: projectGeneration, snapshot: documentSnapshot),
+              updated.revision >= documentSnapshot?.revision ?? 0 else { return }
+        documentSnapshot = updated
     }
 
     // MARK: - Agent integration
@@ -3045,6 +3170,7 @@ final class WorkspaceModel: ObservableObject {
         if !insideFileOperation { await waitForFileOperations() }
         guard let root = projectURL else { return nil }
         let generation = documentLoadGeneration
+        let project = projectGeneration
         for session in registeredSessions {
             let sessionSnapshot = await session.snapshot()
             if let onlyPaths, !onlyPaths.contains(sessionSnapshot.path.rawValue) { continue }
@@ -3074,9 +3200,9 @@ final class WorkspaceModel: ObservableObject {
                 return "The file \(result.snapshot.path.rawValue) could not be saved to disk."
             }
         }
-        if let snapshot = documentSnapshot, documentLoadGeneration == generation {
-            documentSnapshot = await registeredSessions
-                .first(where: { $0.path == snapshot.path })?.snapshot() ?? snapshot
+        if let snapshot = documentSnapshot, documentLoadGeneration == generation,
+           let session = registeredSessions.first(where: { $0.path == snapshot.path }) {
+            publishSessionSnapshot(await session.snapshot(), from: project)
         }
         return nil
     }
@@ -3116,6 +3242,25 @@ final class WorkspaceModel: ObservableObject {
     /// O(document) and bibliography reads hit disk, so neither belongs on
     /// the per-keystroke path.
     private var structureTask: Task<Void, Never>?
+    private var conflictCountTask: Task<Void, Never>?
+
+    /// Counts the active document's conflict blocks off the main actor, once
+    /// typing pauses; a count for an older revision or document is dropped.
+    private func scheduleConflictCount(documentChanged: Bool) {
+        conflictCountTask?.cancel()
+        // Another document's count is never shown while this one's is pending.
+        if documentChanged, mergeConflictCount != 0 { mergeConflictCount = 0 }
+        guard let snapshot = documentSnapshot else { return }
+        let origin = RequestOrigin(generation: projectGeneration, snapshot: snapshot)
+        conflictCountTask = Task { @MainActor [weak self] in
+            if !documentChanged { try? await Task.sleep(for: EditorTiming.analysisDebounce) }
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached(priority: .utility) { GitSupport.findConflictBlocks(snapshot.text).count }.value
+            guard let self, !Task.isCancelled,
+                  origin.isCurrent(generation: projectGeneration, snapshot: documentSnapshot) else { return }
+            if mergeConflictCount != count { mergeConflictCount = count }
+        }
+    }
 
     func scheduleStructureRefresh() {
         structureTask?.cancel()
@@ -3182,10 +3327,11 @@ final class WorkspaceModel: ObservableObject {
                 )
                 return (wordCount, markdown ? nil : disk.projectWordCount, disk)
             }.value
-            guard let self,
-                  projectGeneration == myProjectGen,
-                  structureGeneration == myStructureGen,
-                  projectURL == root,
+            guard let self, projectGeneration == myProjectGen, projectURL == root else { return }
+            // Parses check their own text or file date, so a superseded pass
+            // still spares the next one from parsing an unchanged draft again.
+            resolverDiskCache.merge(disk.diskCache) { _, parsed in parsed }
+            guard structureGeneration == myStructureGen,
                   projectFiles == files,
                   buildSourceURL() == indexMain,
                   documentSnapshot?.documentID == snapshot?.documentID,
@@ -4062,21 +4208,34 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         let exists = FileManager.default.fileExists(atPath: url.path)
-        if exists, let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil {
-            guard await transformFileOnDisk(url, { BibliographyImport.appending(entries, to: $0) }) == .saved else { throw failure }
+        let root = projectURL.flatMap { project in (try? Self.relativePath(for: url, root: project)).map { _ in project } }
+        if exists, root != nil {
+            guard case .saved = await transformFileOnDisk(url, { (BibliographyImport.appending(entries, to: $0), 1) }) else { throw failure }
             // Not awaited: the citation goes in now, the upload may wait for a running build.
             Task { await uploadDiskEdits([url]) }
             scheduleStructureRefresh()
             return nil
         }
-        // A new file, or a shared .bib outside the project that no session tracks.
+        // A new file in the project, or a shared .bib outside it that no session tracks.
+        if root != nil, !ensureWritableProject() {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
+        }
         let text = try BibliographyImport.appending(entries, to: exists ? Self.readExactUTF8(url) : "")
         await MirrorWrites.shared.enter()
         guard owns(origin) else {
             MirrorWrites.shared.leave()
             throw CancellationError()
         }
-        let written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        let written: Result<Void, any Error>
+        if let root {
+            // Created only where it stays inside the project, and only if still missing.
+            switch FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: nil, inside: root) {
+            case .saved?: written = .success(())
+            default: written = .failure(failure)
+            }
+        } else {
+            written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        }
         MirrorWrites.shared.leave()
         try written.get()
         Task { await uploadDiskEdits([url]) }
@@ -4130,119 +4289,164 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func toggleTodo(_ item: DocumentTodoItem) { editTodo(item, .toggleDone) }
-    func renameTodo(_ item: DocumentTodoItem, to text: String) { editTodo(item, .rename(text)) }
     func removeTodo(_ item: DocumentTodoItem) { editTodo(item, .delete) }
 
-    /// What a todo-row mutation does to its comment line.
-    private enum TodoLineEdit {
-        case toggleDone
-        case rename(String)
-        case delete
+    /// True once the row's comment carries `text`; on false a note says
+    /// why, so the sidebar keeps the proposed text in its field.
+    func renameTodo(_ item: DocumentTodoItem, to text: String) async -> Bool {
+        if isActiveDocument(item.url) { return editActiveTodo(item, .rename(text)) }
+        return await editTodoOnDisk(item, edit: .rename(text))
     }
 
     /// The active document is edited through the live text view so revision
     /// tracking stays consistent; every other file goes through the disk
     /// path, which refuses while a registered session is dirty for it.
     /// A line that no longer holds the listed item is left alone.
-    private func editTodo(_ item: DocumentTodoItem, _ edit: TodoLineEdit) {
+    private func editTodo(_ item: DocumentTodoItem, _ edit: TodoEdit) {
         if isActiveDocument(item.url) {
-            guard let textView = environment?.editor.textView else { return }
-            guard let bounds = Self.todoLineBounds(textView.string as NSString, line: item.line),
-                  let replacement = Self.applyTodoEdit(edit, to: item, content: bounds.content, terminator: bounds.terminator) else {
-                Task { await refreshTodosFromDisk() }
-                return
-            }
-            guard textView.shouldChangeText(in: bounds.range, replacementString: replacement) else { return }
-            textView.replaceCharacters(in: bounds.range, with: replacement)
-            textView.didChangeText()
+            _ = editActiveTodo(item, edit)
             return
         }
         Task { await editTodoOnDisk(item, edit: edit) }
     }
 
+    private func editActiveTodo(_ item: DocumentTodoItem, _ edit: TodoEdit) -> Bool {
+        guard let textView = environment?.editor.textView else { return false }
+        let text = textView.string
+        guard let change = TodoComments.edit(edit, line: item.line, done: item.done, text: item.text, in: text) else {
+            showNavigationNote(String(format: String(localized: "todos.stale"), item.file))
+            Task { await refreshTodosFromDisk() }
+            return false
+        }
+        let utf8 = text.utf8
+        let range = NSRange(
+            utf8.index(utf8.startIndex, offsetBy: change.range.lowerBound)..<utf8.index(utf8.startIndex, offsetBy: change.range.upperBound),
+            in: text
+        )
+        guard textView.shouldChangeText(in: range, replacementString: change.replacement) else { return false }
+        textView.replaceCharacters(in: range, with: change.replacement)
+        textView.didChangeText()
+        return true
+    }
+
     /// What `transformFileOnDisk` did with a non-active file.
-    private enum DiskTransform {
-        case saved
+    private enum DiskTransform: Equatable, Sendable {
+        /// Written; `count` is what the transform reported changing.
+        case saved(count: Int)
         /// A registered session holds unsaved edits: never written.
         case dirty
         /// The transform left the file as it was.
         case unchanged
+        /// The file no longer holds the text the user approved: never written.
+        case changed
+        /// The file, or a folder on its way, now leads outside the project: never written.
+        case outsideProject
         /// The file could not be read, or the save did not land.
         case failed
         /// The project was opened without write access: never written.
         case readOnly
     }
 
-    /// Rewrites a non-active file: reads disk, applies `transform` (`nil`
-    /// leaves the file alone), saves atomically against the read baseline,
-    /// then adopts the new bytes through `processDiskChange` exactly like an
-    /// external edit. A dirty registered session refuses the write rather
-    /// than clobbering unsaved work.
-    private func transformFileOnDisk(_ url: URL, _ transform: (String) -> String?) async -> DiskTransform {
+    /// Rewrites a non-active file off the main actor: reads disk, applies
+    /// `transform` (`nil` leaves the file alone, else the new text and how
+    /// many changes it made), saves atomically inside the project root
+    /// against the bytes read, then adopts the new bytes through
+    /// `processDiskChange` exactly like an external edit. With `expected`,
+    /// only those bytes are rewritten. A dirty registered session refuses
+    /// the write rather than clobbering unsaved work.
+    private func transformFileOnDisk(
+        _ url: URL, expected: DiskContentHash? = nil,
+        _ transform: @escaping @Sendable (String) -> (text: String, count: Int)?
+    ) async -> DiskTransform {
         guard let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil else { return .failed }
         guard capabilityLease?.access == .readWrite else { return .readOnly }
         let generation = projectGeneration
+        // Read-check-write as one step against a remote sync commit.
+        await MirrorWrites.shared.enter()
+        defer { MirrorWrites.shared.leave() }
+        // A close while this waited retired the project: write nothing for it.
+        guard projectGeneration == generation else { return .failed }
         if await !sessionsAreClean(for: url) { return .dirty }
-        var saved = false
-        do {
-            // Read-check-write as one step against a remote sync commit.
-            await MirrorWrites.shared.enter()
-            defer { MirrorWrites.shared.leave() }
-            // A close while this waited retired the project: write nothing for it.
-            guard projectGeneration == generation else { return .failed }
-            guard let diskText = try? Self.readExactUTF8(url) else { return .failed }
+        guard projectGeneration == generation else { return .failed }
+        let result = await Task.detached(priority: .userInitiated) { () -> DiskTransform in
+            guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else { return .outsideProject }
+            guard let diskText = try? WorkspaceModel.readExactUTF8(url) else { return .failed }
+            let baseline = DiskContentHash.hashing(diskText)
+            if let expected, baseline != expected { return .changed }
             guard let updated = transform(diskText) else { return .unchanged }
-            if case .saved = FoundationAtomicDocumentStore().save(
-                text: updated,
-                to: url,
-                expectedBaselineHash: .hashing(diskText)
-            ) { saved = true }
-        }
-        guard saved else { return .failed }
-        if projectGeneration == generation { await processDiskChange(url) }
-        return .saved
+            switch FoundationAtomicDocumentStore().save(text: updated.text, to: url, expectedBaselineHash: baseline, inside: root) {
+            case .saved?: return .saved(count: updated.count)
+            case .staleBaseline?: return .changed
+            case nil: return .outsideProject
+            case .permissionFailure?, .interruptedWrite?: return .failed
+            }
+        }.value
+        if case .saved = result, projectGeneration == generation { await processDiskChange(url) }
+        return result
     }
 
     /// The warning for files a Rename Label or Replace all could not
-    /// change, by project-relative path.
-    private func writeFailedNote(_ failed: [URL]) -> String? {
-        guard !failed.isEmpty else { return nil }
-        let names = failed.map { url in
-            projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
+    /// change, by project-relative path: unreadable or unsaved, changed
+    /// since they were read (`changedFormat` says when), or leading outside
+    /// the project.
+    private func writeProblemNote(failed: [URL], changed: [URL], changedFormat: String, outside: [URL]) -> String? {
+        func names(_ urls: [URL]) -> String {
+            urls.map { url in
+                projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
+            }.joined(separator: ", ")
         }
-        return String(format: String(localized: "project.write_failed"), names.joined(separator: ", "))
+        let notes = [
+            failed.isEmpty ? nil : String(format: String(localized: "project.write_failed"), names(failed)),
+            changed.isEmpty ? nil : String(format: changedFormat, names(changed)),
+            outside.isEmpty ? nil : String(format: String(localized: "project.write_outside"), names(outside)),
+        ].compactMap { $0 }
+        return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
 
-    /// Rewrites a comment line in a non-active file.
-    private func editTodoOnDisk(_ item: DocumentTodoItem, edit: TodoLineEdit) async {
-        let result = await transformFileOnDisk(item.url) { diskText in
-            let nsText = diskText as NSString
-            guard let bounds = Self.todoLineBounds(nsText, line: item.line),
-                  let replacement = Self.applyTodoEdit(edit, to: item, content: bounds.content, terminator: bounds.terminator) else { return nil }
-            return nsText.replacingCharacters(in: bounds.range, with: replacement)
-        }
+    /// Why a sidebar disk edit of `file` changed nothing; nil once saved.
+    private func todoProblem(_ result: DiskTransform, file: String) -> String? {
         switch result {
-        case .saved:
-            await refreshTodosFromDisk()
-            await uploadDiskEdits([item.url])
-        case .unchanged:
-            await refreshTodosFromDisk()
-        case .readOnly:
-            showNavigationNote(String(localized: "project.read_only"))
-        case .dirty, .failed:
-            break
+        case .saved: nil
+        case .unchanged, .changed: String(format: String(localized: "todos.stale"), file)
+        case .dirty: String(format: String(localized: "todos.dirty"), file)
+        case .outsideProject: String(format: String(localized: "project.write_outside"), file)
+        case .failed: String(format: String(localized: "project.write_failed"), file)
+        case .readOnly: String(localized: "project.read_only")
         }
+    }
+
+    /// Rewrites a comment line in a non-active file; true once written.
+    private func editTodoOnDisk(_ item: DocumentTodoItem, edit: TodoEdit) async -> Bool {
+        let generation = projectGeneration
+        let result = await transformFileOnDisk(item.url) { diskText in
+            guard let change = TodoComments.edit(edit, line: item.line, done: item.done, text: item.text, in: diskText) else {
+                return nil
+            }
+            var bytes = Array(diskText.utf8)
+            bytes.replaceSubrange(change.range, with: Array(change.replacement.utf8))
+            return (String(decoding: bytes, as: UTF8.self), 1)
+        }
+        // The project closed meanwhile: nothing to report or upload in the next one.
+        guard projectGeneration == generation else { return false }
+        if let problem = todoProblem(result, file: item.file) { showNavigationNote(problem) }
+        if result != .readOnly { await refreshTodosFromDisk() }
+        guard case .saved = result else { return false }
+        await uploadDiskEdits([item.url])
+        return true
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
     /// target under the same session-clean rules as `editTodoOnDisk`.
     private func appendTodoComment(to url: URL) async {
+        let generation = projectGeneration
         let result = await transformFileOnDisk(url) { diskText in
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
-            return diskText + separator + "% TODO: \n"
+            return (diskText + separator + "% TODO: \n", 1)
         }
-        if result == .readOnly { showNavigationNote(String(localized: "project.read_only")) }
-        if result == .saved { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
+        guard projectGeneration == generation else { return }
+        let file = projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.lastPathComponent
+        if let problem = todoProblem(result, file: file) { showNavigationNote(problem) }
+        if case .saved = result { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
     }
 
     /// On SSH, uploads exactly the files a disk-only edit wrote: nothing marks
@@ -4379,6 +4583,15 @@ final class WorkspaceModel: ObservableObject {
     }
     private var routingEditorKey = false
 
+    /// The Rename Label request still wanted; replaced by a newer request
+    /// or a dismissed prompt so an older scan edits nothing.
+    private var renameLabelRequest: UUID?
+
+    /// The Rename Label prompt closed: a request still scanning stops.
+    func cancelRenameLabel() {
+        renameLabelRequest = nil
+    }
+
     /// F2: asks for a new name for the `\label` or reference at the caret.
     func beginRenameLabel() {
         guard let token = referenceTokenAtCaret(), token.kind == .label || token.kind == .reference else { return }
@@ -4394,6 +4607,9 @@ final class WorkspaceModel: ObservableObject {
         guard new != old else { navigationPrompt = nil; return nil }
         guard !projectLabels.contains(new) else { return String(format: String(localized: "navigation.rename_exists"), new) }
         guard let root = projectURL else { return nil }
+        let request = UUID()
+        renameLabelRequest = request
+        let origin = RequestOrigin(generation: projectGeneration, snapshot: documentSnapshot)
         var unsaved: [String: String] = [:]
         for session in registeredSessions {
             let snapshot = await session.snapshot()
@@ -4402,19 +4618,24 @@ final class WorkspaceModel: ObservableObject {
         let others = projectFiles.filter { $0.pathExtension.lowercased() == "tex" && !isActiveDocument($0) }
         let unsavedTexts = unsaved
         let affected = await Task.detached(priority: .userInitiated) {
-            others.compactMap { url -> (url: URL, dirty: Bool)? in
+            others.compactMap { url -> (url: URL, dirty: Bool, baseline: DiskContentHash)? in
                 let dirtyText = (try? WorkspaceModel.relativePath(for: url, root: root).rawValue).flatMap { unsavedTexts[$0] }
                 guard let text = dirtyText ?? (try? WorkspaceModel.readExactUTF8(url)),
                       ProjectLanguageIndex.renameLabel(in: text, from: old, to: new).count > 0 else { return nil }
-                return (url, dirtyText != nil)
+                return (url, dirtyText != nil, .hashing(text))
             }
         }.value
+        // Edits are made against the current text, so an edit since is fine;
+        // another project or document, or a prompt closed meanwhile, is not.
+        guard renameLabelRequest == request,
+              origin.matches(generation: projectGeneration, snapshot: documentSnapshot) else { return nil }
         if let blocked = affected.first(where: { $0.dirty }) {
             return String(format: String(localized: "navigation.rename_dirty"), blocked.url.lastPathComponent)
         }
         // Renaming only the active file would leave the label half renamed.
         if !affected.isEmpty, capabilityLease?.access != .readWrite { return String(localized: "project.read_only") }
         navigationPrompt = nil
+        renameLabelRequest = nil
         var count = 0, files = 0
         if let textView = environment?.editor.textView, activeDocumentURL?.pathExtension.lowercased() == "tex" {
             // One edit per key: the caret, folds and marks between keys stay put.
@@ -4433,30 +4654,33 @@ final class WorkspaceModel: ObservableObject {
                 files += 1
             }
         }
-        var written: [URL] = [], failed: [URL] = []
+        // A file that changed or became unsaved since the scan is skipped and named.
+        var written: [URL] = [], failed: [URL] = [], changed: [URL] = [], outside: [URL] = []
         let generation = projectGeneration
         for file in affected {
             guard projectGeneration == generation else { return nil }
-            var replaced = 0
-            switch await transformFileOnDisk(file.url, { text in
+            switch await transformFileOnDisk(file.url, expected: file.baseline, { text in
                 let renamed = ProjectLanguageIndex.renameLabel(in: text, from: old, to: new)
-                replaced = renamed.count
-                return renamed.count > 0 ? renamed.text : nil
+                return renamed.count > 0 ? (renamed.text, renamed.count) : nil
             }) {
-            case .saved:
+            case .saved(let replaced):
                 count += replaced
                 files += 1
                 written.append(file.url)
             case .failed, .readOnly:
                 failed.append(file.url)
-            case .dirty, .unchanged:
-                break
+            case .dirty, .changed, .unchanged:
+                changed.append(file.url)
+            case .outsideProject:
+                outside.append(file.url)
             }
         }
         guard projectGeneration == generation else { return nil }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
-        if let failure = writeFailedNote(failed) {
-            note += "\n" + failure
+        if let problem = writeProblemNote(
+            failed: failed, changed: changed, changedFormat: String(localized: "navigation.rename_changed"), outside: outside
+        ) {
+            note += "\n" + problem
         }
         if let failure = await uploadDiskEdits(written) {
             note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)
@@ -4616,13 +4840,14 @@ final class WorkspaceModel: ObservableObject {
                         text = try? WorkspaceModel.readExactUTF8(url)
                     }
                     guard let text else { continue }
-                    let matches = ProjectSearch.search(text, query: compiled)
-                    if !matches.isEmpty {
-                        let replacements = replacement.map {
-                            ProjectSearch.previewReplacements(text, query: compiled, with: $0, limit: rows)
-                        } ?? []
-                        rows -= replacements.count
-                        results.append(ProjectSearchFile(url: url, matches: matches, replacements: replacements))
+                    // A file past the row budget still counts, so Replace all and the totals cover it.
+                    let hits = ProjectSearch.search(text, query: compiled, limit: rows, replacement: replacement)
+                    if hits.count > 0 {
+                        rows -= hits.matches.count
+                        results.append(ProjectSearchFile(
+                            url: url, count: hits.count, matches: hits.matches, replacements: hits.replacements,
+                            baseline: replacement == nil ? nil : .hashing(text)
+                        ))
                     }
                 }
                 return results
@@ -4697,17 +4922,24 @@ final class WorkspaceModel: ObservableObject {
         let result = await scanProject(options, with: replacement)
         guard !Task.isCancelled, projectSearchRequest == options, projectReplaceRequest == request else { return }
         let found = (try? result.get()) ?? []
-        var skipped: Set<URL> = []
-        for file in found where !isActiveDocument(file.url) {
-            if await !sessionsAreClean(for: file.url) { skipped.insert(file.url) }
+        guard let root = projectURL else { return }
+        var skipped: Set<URL> = [], outside: Set<URL> = []
+        for file in found {
+            if ProjectContainment.resolvedRelativePath(of: file.url, in: root) == nil {
+                outside.insert(file.url)
+            } else if !isActiveDocument(file.url), await !sessionsAreClean(for: file.url) {
+                skipped.insert(file.url)
+            }
         }
         guard projectSearchRequest == options, projectReplaceRequest == request else { return }
         // Published with the preview, so no other search replaces these rows between.
         applyProjectSearch(options, result)
         guard !found.isEmpty else { return }
+        let approved = found.filter { !skipped.contains($0.url) && !outside.contains($0.url) }
         projectReplacePreview = ProjectReplacePreview(
-            options: options, replacement: replacement,
-            approved: found.map(\.url).filter { !skipped.contains($0) }, skipped: skipped
+            options: options, replacement: replacement, approved: approved.map(\.url),
+            baselines: Dictionary(approved.compactMap { file in file.baseline.map { (file.url, $0) } }, uniquingKeysWith: { first, _ in first }),
+            skipped: skipped, outside: outside
         )
     }
 
@@ -4717,13 +4949,13 @@ final class WorkspaceModel: ObservableObject {
         if projectReplacePreview != nil { projectReplacePreview = nil }
     }
 
-    /// Replace all, step two, limited to the files the preview approved.
-    /// The pattern is re-run on each file's current text, so a stale
-    /// preview never misplaces an edit: the active document changes through
-    /// its text view (one undo step), every other file through
-    /// `transformFileOnDisk`, which skips sessions that became unsaved.
+    /// Replace all, step two, limited to the files the preview approved and
+    /// to the text each had then: a file changed since is skipped and named.
+    /// The active document changes through its text view (one undo step),
+    /// every other file through `transformFileOnDisk`, which skips sessions
+    /// that became unsaved and files that now lead outside the project.
     func confirmProjectReplace() async {
-        guard let preview = projectReplacePreview else { return }
+        guard let preview = projectReplacePreview, let root = projectURL else { return }
         cancelProjectReplace()
         let options = preview.options, replacement = preview.replacement
         if capabilityLease?.access != .readWrite, preview.approved.contains(where: { !isActiveDocument($0) }) {
@@ -4731,38 +4963,62 @@ final class WorkspaceModel: ObservableObject {
             projectSearchNote = String(localized: "project.read_only")
             return
         }
-        var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = [], failed: [URL] = []
-        var destinations: Set<URL> = []
+        var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = []
+        var failed: [URL] = [], changed: [URL] = [], outside = Array(preview.outside)
+        var destinations: Set<String> = []
         let generation = projectGeneration
-        for url in preview.approved where destinations.insert(url.resolvingSymlinksInPath()).inserted {
+        for url in preview.approved {
             // The project closed during an earlier write: report nothing into the next one.
             guard projectGeneration == generation else { return }
-            if isActiveDocument(url) {
-                guard let textView = environment?.editor.textView,
-                      let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
-                      replaced.count > 0 else { continue }
-                let span = ProjectSearch.changedSpan(textView.string, replaced.text)
-                let range = NSRange(span.range)
-                guard textView.shouldChangeText(in: range, replacementString: span.replacement) else { continue }
-                textView.replaceCharacters(in: range, with: span.replacement)
-                textView.didChangeText()
-                files += 1
-                matches += replaced.count
+            guard let destination = ProjectContainment.resolvedRelativePath(of: url, in: root) else {
+                outside.append(url)
                 continue
             }
-            var count = 0
-            switch await transformFileOnDisk(url, { diskText in
+            guard destinations.insert(destination).inserted else { continue }
+            if isActiveDocument(url) {
+                guard let textView = environment?.editor.textView else { continue }
+                let text = textView.string
+                guard DiskContentHash.hashing(text) == preview.baselines[url] else {
+                    changed.append(url)
+                    continue
+                }
+                // Off the main actor: a large file's rewrite and diff would stall typing.
+                let edit = await Task.detached(priority: .userInitiated) { () -> (span: (range: Range<Int>, replacement: String), count: Int)? in
+                    guard let replaced = try? ProjectSearch.replaceAll(text, options: options, with: replacement),
+                          replaced.count > 0 else { return nil }
+                    return (ProjectSearch.changedSpan(text, replaced.text), replaced.count)
+                }.value
+                guard projectGeneration == generation else { return }
+                guard let edit else { continue }
+                // An edit typed meanwhile, or a tab switch, invalidates the span.
+                guard isActiveDocument(url), environment?.editor.textView === textView, DiskContentHash.hashing(textView.string) == preview.baselines[url] else {
+                    changed.append(url)
+                    continue
+                }
+                let range = NSRange(edit.span.range)
+                guard textView.shouldChangeText(in: range, replacementString: edit.span.replacement) else { continue }
+                textView.replaceCharacters(in: range, with: edit.span.replacement)
+                textView.didChangeText()
+                files += 1
+                matches += edit.count
+                continue
+            }
+            guard let baseline = preview.baselines[url] else { changed.append(url); continue }
+            switch await transformFileOnDisk(url, expected: baseline, { diskText in
                 guard let replaced = try? ProjectSearch.replaceAll(diskText, options: options, with: replacement),
                       replaced.count > 0 else { return nil }
-                count = replaced.count
-                return replaced.text
+                return (replaced.text, replaced.count)
             }) {
-            case .saved:
+            case .saved(let count):
                 files += 1
                 matches += count
                 written.append(url)
             case .dirty:
                 skipped += 1
+            case .changed:
+                changed.append(url)
+            case .outsideProject:
+                outside.append(url)
             case .failed, .readOnly:
                 failed.append(url)
             case .unchanged:
@@ -4774,8 +5030,10 @@ final class WorkspaceModel: ObservableObject {
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
-        if let failure = writeFailedNote(failed) {
-            note += "\n" + failure
+        if let problem = writeProblemNote(
+            failed: failed, changed: changed, changedFormat: String(localized: "search.project.changed"), outside: outside
+        ) {
+            note += "\n" + problem
         }
         if let failure = await uploadDiskEdits(written) {
             note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)
@@ -4809,80 +5067,6 @@ final class WorkspaceModel: ObservableObject {
         return true
     }
 
-    /// Locates a `% TODO:`/`% DONE:` marker inside `line`: the done flag,
-    /// the keyword range (incl. colon), and the text tail after it. Any `%`
-    /// can introduce the comment, so trailing `code % TODO: x` lines count.
-    nonisolated private static func todoMarker(
-        in line: String
-    ) -> (done: Bool, percent: String.Index, keyword: Range<String.Index>, tail: Range<String.Index>)? {
-        var index = line.startIndex
-        while index < line.endIndex, let percent = line[index...].firstIndex(of: "%") {
-            var cursor = line.index(after: percent)
-            while cursor < line.endIndex, line[cursor] == " " || line[cursor] == "\t" {
-                cursor = line.index(after: cursor)
-            }
-            for (word, done) in [("TODO:", false), ("DONE:", true)] {
-                if line[cursor...].hasPrefix(word) {
-                    let keyEnd = line.index(cursor, offsetBy: word.count)
-                    return (done, percent, cursor..<keyEnd, keyEnd..<line.endIndex)
-                }
-            }
-            index = line.index(after: percent)
-        }
-        return nil
-    }
-
-    /// UTF-16 range of the 1-based `line` including its terminator, split
-    /// into content/terminator so a rewrite can delete or preserve it.
-    private static func todoLineBounds(
-        _ text: NSString, line: Int
-    ) -> (range: NSRange, content: String, terminator: String)? {
-        guard line >= 1 else { return nil }
-        var start = 0
-        var current = 1
-        while current < line {
-            let next = text.range(of: "\n", options: [], range: NSRange(location: start, length: text.length - start))
-            guard next.location != NSNotFound else { return nil }
-            start = next.location + 1
-            current += 1
-        }
-        var lineEnd = 0, contentsEnd = 0
-        text.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
-        return (
-            NSRange(location: start, length: lineEnd - start),
-            text.substring(with: NSRange(location: start, length: contentsEnd - start)),
-            text.substring(with: NSRange(location: contentsEnd, length: lineEnd - contentsEnd))
-        )
-    }
-
-    /// Full-line replacement for an edit (content + terminator); `nil`
-    /// keeps the file untouched when the line no longer holds `item`.
-    private static func applyTodoEdit(
-        _ edit: TodoLineEdit, to item: DocumentTodoItem, content: String, terminator: String
-    ) -> String? {
-        // parseTodos keeps a CRLF line's `\r` in the text; `content` has none.
-        let listed = item.text.hasSuffix("\r") ? String(item.text.dropLast()) : item.text
-        guard let marker = todoMarker(in: content), marker.done == item.done,
-              String(content[marker.tail].drop(while: { $0 == " " || $0 == "\t" })) == listed else { return nil }
-        var line = content
-        switch edit {
-        case .delete:
-            var code = String(content[..<marker.percent])
-            if code.allSatisfy({ $0 == " " || $0 == "\t" }) { return "" }
-            if code.last == " " || code.last == "\t" {
-                while code.last == " " || code.last == "\t" { code.removeLast() }
-            } else {
-                // Code ending at the `%` must not gain the line break's space.
-                code += "%"
-            }
-            line = code
-        case .toggleDone:
-            line.replaceSubrange(marker.keyword, with: marker.done ? "TODO:" : "DONE:")
-        case .rename(let text):
-            line.replaceSubrange(marker.tail, with: text.isEmpty ? "" : " " + text)
-        }
-        return line + terminator
-    }
     func fileDisplayName(_ url: URL) -> String {
         guard let root = projectURL, let path = try? Self.relativePath(for: url, root: root) else {
             return url.lastPathComponent
@@ -4928,55 +5112,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
 
-    /// `%[ \t]*(TODO|DONE):[ \t]*(…)` — one item per comment line, in file
-    /// order like the reference editor's checklist.
+    /// One item per `% TODO:`/`% DONE:` comment TeX reads as a comment,
+    /// in file order like the reference editor's checklist.
     nonisolated static func parseTodos(_ text: String, file: String, url: URL) -> [DocumentTodoItem] {
-        func scan(_ bytes: UnsafeBufferPointer<UInt8>) -> [DocumentTodoItem] {
-            var items: [DocumentTodoItem] = []
-            let count = bytes.count
-            var line = 1
-            var i = 0
-            while i < count {
-                let b = bytes[i]
-                if b == 0x0A {
-                    line += 1
-                    i += 1
-                    continue
-                }
-                if b == 0x25 {
-                    var cursor = i + 1
-                    while cursor < count, bytes[cursor] == 0x20 || bytes[cursor] == 0x09 {
-                        cursor += 1
-                    }
-                    if cursor + 5 <= count, bytes[cursor + 4] == 0x3A {
-                        let isTodo = bytes[cursor] == 0x54 && bytes[cursor + 1] == 0x4F
-                            && bytes[cursor + 2] == 0x44 && bytes[cursor + 3] == 0x4F
-                        let isDone = !isTodo && bytes[cursor] == 0x44 && bytes[cursor + 1] == 0x4F
-                            && bytes[cursor + 2] == 0x4E && bytes[cursor + 3] == 0x45
-                        if isTodo || isDone {
-                            var bodyStart = cursor + 5
-                            while bodyStart < count, bytes[bodyStart] == 0x20 || bytes[bodyStart] == 0x09 {
-                                bodyStart += 1
-                            }
-                            var lineEnd = bodyStart
-                            while lineEnd < count, bytes[lineEnd] != 0x0A {
-                                lineEnd += 1
-                            }
-                            let body = String(decoding: UnsafeBufferPointer(rebasing: bytes[bodyStart..<lineEnd]), as: UTF8.self)
-                            items.append(DocumentTodoItem(file: file, url: url, line: line, text: body, done: isDone))
-                            i = lineEnd
-                            continue
-                        }
-                    }
-                }
-                i += 1
-            }
-            return items
-        }
-        if let result = text.utf8.withContiguousStorageIfAvailable(scan) {
-            return result
-        }
-        return Array(text.utf8).withUnsafeBufferPointer(scan)
+        TodoComments.scan(text).map { DocumentTodoItem(file: file, url: url, line: $0.line, text: $0.text, done: $0.done) }
     }
 
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
@@ -5193,6 +5332,8 @@ final class WorkspaceModel: ObservableObject {
                 alert.alertStyle = .warning
                 let detail = (error as? SubmissionBundle.StaleBibliographyError).map {
                     String(format: String(localized: "submission.stale_bibliography"), $0.bbl)
+                } ?? (error as? SubmissionBundle.UnreadableInputError).map {
+                    String(format: String(localized: "submission.unreadable_input"), $0.path)
                 } ?? error.localizedDescription
                 alert.messageText = String(format: String(localized: "submission.failed"), detail)
                 alert.runModal()
@@ -5250,24 +5391,36 @@ final class WorkspaceModel: ObservableObject {
 
     /// Build → Clean: removes generated artifacts for the current target.
     func cleanBuildArtifacts() {
-        guard let root = projectURL, let relative = buildSourceRelativePath() else { return }
+        guard let root = projectURL, let relative = buildSourceRelativePath(), ensureWritableProject() else { return }
         let stem = (relative as NSString).deletingPathExtension
         let sources = projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
         let targets = BuildOutputCleaner.targets(stem: stem, extensions: Self.generatedOutputExtensions, sources: sources)
-        BuildOutputCleaner.clean(targets, in: root)
+        let failed = BuildOutputCleaner.clean(targets, in: root)
         if let sync = remote?.sync {
             Task {
-                do { try await sync.removeBuildOutputs(targets) } catch {
+                do {
+                    let kept = try await sync.removeBuildOutputs(targets)
+                    if !kept.isEmpty {
+                        terminalSession.feed("\u{001B}[33mcould not remove on the device: \(kept.joined(separator: ", "))\u{001B}[0m\r\n")
+                    }
+                } catch {
                     terminalSession.feed("\u{001B}[33mcould not clean on the device: \(error.localizedDescription)\u{001B}[0m\r\n")
                 }
             }
         }
-        latestBuiltPDFName = nil
-        // The binding's PDF and .synctex are gone; an editing preview's live in its session.
-        if retainedPDF?.isEmbeddedPreview != true {
-            invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
+        // A PDF that could not be removed is still the latest build.
+        if !failed.contains("\(stem).pdf") {
+            latestBuiltPDFName = nil
+            // The binding's PDF and .synctex are gone; an editing preview's live in its session.
+            if retainedPDF?.isEmbeddedPreview != true {
+                invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
+            }
         }
-        terminalSession.feed("\u{001B}[90mcleaned generated files for \(stem)\u{001B}[0m\r\n")
+        if failed.isEmpty {
+            terminalSession.feed("\u{001B}[90mcleaned generated files for \(stem)\u{001B}[0m\r\n")
+        } else {
+            terminalSession.feed("\u{001B}[33mcould not remove: \(failed.joined(separator: ", "))\u{001B}[0m\r\n")
+        }
         consoleSection = .terminal
         bottomPanelVisible = true
     }
@@ -5311,7 +5464,7 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static let maxListedSources = FolderScanLimits.maxListedSources
     nonisolated static let maxListedFigures = FolderScanLimits.maxListedFigures
     nonisolated static let maxTextBytes = 32 * 1024 * 1024
-    nonisolated static let maxPreviewPDFBytes = 50 * 1024 * 1024
+    nonisolated static let maxPreviewPDFBytes = BuildOrchestrator.maxBuildPDFBytes  // the size note names this cap
     nonisolated static let prunedDirectoryNames: Set<String> = ["node_modules", "__pycache__", "venv", ".venv"]
 
     nonisolated static func discoverTexFiles(
@@ -5709,7 +5862,7 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut(shortcut("cancelbuild"))
                 .disabled(!workspace.isBuilding)
             Button("command.clean") { workspace.cleanBuildArtifacts() }
-                .disabled(!workspace.hasProject)
+                .disabled(!workspace.hasProject || workspace.capabilityLease?.access != .readWrite)
             Divider()
             Button("command.run_custom") { Task { await workspace.runCustomCommand() } }
                 .keyboardShortcut(shortcut("runcustom"))

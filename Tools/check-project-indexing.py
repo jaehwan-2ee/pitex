@@ -4,7 +4,9 @@
 Usage: check-project-indexing.py <Build/Products/Release>
 Exercises WorkspaceModel.parseTodos, TeXProjectResolver (250-file warm resolve +
 documentProject), real WorkspaceModel.open/settle on a 250-file project, and the
-sidebar's TODO edits and Replace All confirmation on real files.
+sidebar's TODO edits, Replace All confirmation and Rename Label on real files:
+bound to the previewed bytes, kept inside the project root, off the main actor,
+with a reason for every edit that changed nothing.
 """
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ products = Path(sys.argv[1]).resolve()
 check = r'''
 import AppKit
 import AppPorts
+import Darwin
 import Foundation
 import LanguageCore
 import ProjectCore
@@ -49,6 +52,8 @@ import ProjectCore
             "%"
         ]
         let todoURL = root.appendingPathComponent("sample.tex")
+        // A CRLF line's text ends before its carriage return.
+        func withoutCR(_ tail: Substring) -> String { tail.hasSuffix("\r") ? String(tail.dropLast()) : String(tail) }
         for sample in todoSamples {
             var expected: [DocumentTodoItem] = []
             var lineNo = 1
@@ -59,11 +64,11 @@ import ProjectCore
                     while c < raw.endIndex, raw[c] == " " || raw[c] == "\t" { c = raw.index(after: c) }
                     if raw[c...].hasPrefix("TODO:") {
                         let tail = raw[raw.index(c, offsetBy: 5)...].drop(while: { $0 == " " || $0 == "\t" })
-                        expected.append(DocumentTodoItem(file: "sample.tex", url: todoURL, line: lineNo, text: String(tail), done: false))
+                        expected.append(DocumentTodoItem(file: "sample.tex", url: todoURL, line: lineNo, text: withoutCR(tail), done: false))
                         break
                     } else if raw[c...].hasPrefix("DONE:") {
                         let tail = raw[raw.index(c, offsetBy: 5)...].drop(while: { $0 == " " || $0 == "\t" })
-                        expected.append(DocumentTodoItem(file: "sample.tex", url: todoURL, line: lineNo, text: String(tail), done: true))
+                        expected.append(DocumentTodoItem(file: "sample.tex", url: todoURL, line: lineNo, text: withoutCR(tail), done: true))
                         break
                     }
                     idx = raw.index(after: pct)
@@ -128,6 +133,27 @@ import ProjectCore
         require(workspace.documentProject.tree.first?.children?.count == 250,
                 "Expected documentProject with 250 children, got \(workspace.documentProject.tree.first?.children?.count ?? -1)")
         await workspace.close()
+
+        // 3b. Dense hits past the row cap over parallel slices: exact totals, bounded rows (MAC-21).
+        let denseRoot = root.appendingPathComponent("dense_search")
+        try FileManager.default.createDirectory(at: denseRoot, withIntermediateDirectories: true)
+        for i in 0..<24 {
+            try "\\section{S\(i)} \(String(repeating: "q", count: 1_500))\n"
+                .write(to: denseRoot.appendingPathComponent("d\(i).tex"), atomically: true, encoding: .utf8)
+        }
+        let dense = WorkspaceModel()
+        await dense.open(denseRoot)
+        await dense.searchProject(SearchOptions(query: "q"))
+        let denseFiles = dense.projectSearchResults
+        require(denseFiles.count == 24 && denseFiles.allSatisfy { $0.count == 1_500 },
+                "Every dense file must report all 1500 hits: \(denseFiles.map(\.count))")
+        require(denseFiles.allSatisfy { $0.matches.count <= ProjectSearchFile.rowCap },
+                "A file kept more rows than the cap")
+        let keptRows = denseFiles.reduce(0) { $0 + $1.matches.count }
+        require(keptRows < 24 * 1_500 && keptRows <= 8 * ProjectSearchFile.rowCap,
+                "Rows past each slice's budget must not be retained: kept \(keptRows)")
+        await dense.close()
+        print("PASS dense project search counts every hit and keeps only capped rows")
 
         // 4. Sidebar TODO edits and Replace All touch only what the row or preview showed.
         let fm = FileManager.default
@@ -255,9 +281,31 @@ import ProjectCore
         print("PASS aliases preview and replace once and share dirty protection")
         require(await edits.persistDirtySessions() == nil, "Save All failed")
 
+        // 4f. The conflict count runs after typing pauses, off the keystroke
+        // path; another document's or an older revision's count never shows (MAC-33).
+        await edits.activateDocument(draftURL)
+        let draftText = editor().string
+        let conflicted = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n"
+        try await setEditorText(conflicted)
+        require(edits.mergeConflictCount == 0, "The conflict count ran on the keystroke path, before typing paused")
+        try await waitUntil("conflict count") { edits.mergeConflictCount == 1 }
+        await edits.activateDocument(mainURL)
+        require(edits.mergeConflictCount == 0, "A tab switch kept the other document's conflict count")
+        await edits.activateDocument(draftURL)
+        try await waitUntil("conflict count after switching back") { edits.mergeConflictCount == 1 }
+        try await setEditorText(conflicted + conflicted)
+        require(edits.mergeConflictCount == 1, "The conflict count did not wait for typing to pause: \(edits.mergeConflictCount)")
+        try await setEditorText(draftText)
+        try await Task.sleep(for: .milliseconds(900))
+        require(edits.mergeConflictCount == 0, "An older revision's conflict count won: \(edits.mergeConflictCount)")
+        require(await edits.persistDirtySessions() == nil, "Save All failed")
+        print("PASS the conflict count is coalesced off the keystroke path and the latest revision wins")
+
         // 4g. A close while a TODO edit waits behind a sync commit writes nothing for the closed project.
         let lateURL = editsRoot.appendingPathComponent("late.tex")
         try "% TODO: late\n".write(to: lateURL, atomically: true, encoding: .utf8)
+        // The harness has no strings bundle, so notes lose their file names: let 4e's stale-row note expire first.
+        try await waitUntil("earlier notes clear") { edits.navigationNote == nil }
         await MirrorWrites.shared.beginSyncCommit()
         edits.removeTodo(DocumentTodoItem(file: "late.tex", url: lateURL, line: 1, text: "late", done: false))
         try await Task.sleep(for: .milliseconds(300))
@@ -268,7 +316,128 @@ import ProjectCore
         _ = await closing.value
         try await Task.sleep(for: .milliseconds(300))
         require(disk(lateURL) == "% TODO: late\n", "A TODO edit wrote after its project closed: \(disk(lateURL).debugDescription)")
-        print("PASS a disk edit parked across a close writes nothing")
+        let lateNotes = [String(format: String(localized: "todos.stale"), "late.tex"), String(format: String(localized: "todos.dirty"), "late.tex"),
+                         String(format: String(localized: "project.write_outside"), "late.tex"), String(format: String(localized: "project.write_failed"), "late.tex")]
+        require(!lateNotes.contains(edits.navigationNote ?? ""),
+                "A TODO edit retired by a close showed a note: \(String(describing: edits.navigationNote))")
+        print("PASS a disk edit parked across a close writes nothing and shows no note")
+
+        // 4h. Sidebar and bulk edits act only on real comments, on the bytes the
+        // preview showed and inside the project root, do their disk work off the
+        // main actor, and say why an edit changed nothing.
+        let boundRoot = realRoot.appendingPathComponent("bound")
+        let outsideRoot = realRoot.appendingPathComponent("bound-outside")
+        try fm.createDirectory(at: boundRoot.appendingPathComponent("locked"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideRoot, withIntermediateDirectories: true)
+        let boundMain = boundRoot.appendingPathComponent("main.tex")
+        let boundMainText = "\\documentclass{article}\n\\begin{document}\nProfit 20\\% TODO: report \\label{profit}\n\\verb|% TODO: v| \\label{v}\n\\input{chapter}\n\\end{document}\n"
+        try boundMainText.write(to: boundMain, atomically: true, encoding: .utf8)
+        let boundChapter = boundRoot.appendingPathComponent("chapter.tex")
+        try "alpha\nRate 5\\% \\label{r} % TODO: check rate\n".write(to: boundChapter, atomically: true, encoding: .utf8)
+        let sharedOutside = outsideRoot.appendingPathComponent("shared.tex")
+        let sharedText = "alpha outside\n% TODO: outside\n\\label{sec:out}\n"
+        try sharedText.write(to: sharedOutside, atomically: true, encoding: .utf8)
+        let linked = boundRoot.appendingPathComponent("linked.tex")
+        try fm.createSymbolicLink(atPath: linked.path, withDestinationPath: sharedOutside.path)
+        let swap = boundRoot.appendingPathComponent("swap.tex")
+        let swapOutside = outsideRoot.appendingPathComponent("swap.tex")
+        try "alpha swap\n".write(to: swap, atomically: true, encoding: .utf8)
+        try "alpha swap\n".write(to: swapOutside, atomically: true, encoding: .utf8)
+        let heldFile = boundRoot.appendingPathComponent("held.tex")
+        try "alpha held\n".write(to: heldFile, atomically: true, encoding: .utf8)
+        let lockedNote = boundRoot.appendingPathComponent("locked/note.tex")
+        try "% TODO: locked\n".write(to: lockedNote, atomically: true, encoding: .utf8)
+        let bound = WorkspaceModel()
+        await bound.open(boundMain)
+        guard case .ready = bound.phase else { require(false, "Open failed: \(bound.phase)"); return }
+        func boundTodo(_ text: String) -> DocumentTodoItem? { bound.todoItems.first { $0.text == text } }
+        waitState = { "todos=\(bound.todoItems.map { "\($0.file):\($0.line):\($0.text)" }) note=\(String(describing: bound.navigationNote))" }
+        try await waitUntil("bound TODO scan") { boundTodo("check rate") != nil && boundTodo("outside") != nil && boundTodo("locked") != nil }
+        require(!bound.todoItems.contains { $0.text.hasPrefix("report") || $0.text.hasPrefix("v|") },
+                "An escaped \\% or \\verb text was listed as a TODO: \(waitState())")
+
+        // MAC-18: deleting the real comment after an escaped percent keeps the label.
+        bound.removeTodo(boundTodo("check rate")!)
+        try await waitUntil("closed TODO delete after an escaped percent") { disk(boundChapter) == "alpha\nRate 5\\% \\label{r}\n" }
+
+        // MAC-16: a TODO edit and Rename Label never write through a link that leads outside.
+        bound.removeTodo(boundTodo("outside")!)
+        let outsideNote = String(format: String(localized: "project.write_outside"), "linked.tex")
+        try await waitUntil("outside TODO notice") { bound.navigationNote == outsideNote }
+        require(await bound.renameLabel("sec:out", to: "sec:moved") == nil, "Rename Label refused")
+        require(bound.navigationNote == String(format: String(localized: "navigation.renamed"), "0", "0") + "\n" + outsideNote,
+                "Rename Label did not name the outside file: \(String(describing: bound.navigationNote))")
+        require(disk(sharedOutside) == sharedText, "A TODO edit or Rename Label wrote outside the project: \(disk(sharedOutside).debugDescription)")
+
+        // MAC-19: an unwritable folder names the file and keeps the proposed text.
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: boundRoot.appendingPathComponent("locked").path)
+        let lockedRenamed = await bound.renameTodo(boundTodo("locked")!, to: "renamed")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: boundRoot.appendingPathComponent("locked").path)
+        require(!lockedRenamed && bound.navigationNote == String(format: String(localized: "project.write_failed"), "locked/note.tex"),
+                "A denied TODO rename reported success or no reason: \(String(describing: bound.navigationNote))")
+        require(disk(lockedNote) == "% TODO: locked\n", "A denied TODO rename changed the file")
+
+        // MAC-15 and MAC-16: text added after the preview, and a file exchanged for a link
+        // to identical bytes outside, are skipped and named; a link outside is never approved.
+        let alpha = SearchOptions(query: "alpha")
+        await bound.previewProjectReplace(alpha, with: "beta")
+        require(bound.projectReplacePreview?.outside.map(\.lastPathComponent) == ["linked.tex"], "The outside link must be skipped: \(String(describing: bound.projectReplacePreview))")
+        let appended = "alpha\nRate 5\\% \\label{r}\nalpha added by coauthor\n"
+        try appended.write(to: boundChapter, atomically: true, encoding: .utf8)
+        try fm.removeItem(at: swap)
+        try fm.createSymbolicLink(atPath: swap.path, withDestinationPath: swapOutside.path)
+        await bound.confirmProjectReplace()
+        let replaceNote = bound.projectSearchNote ?? ""
+        require(disk(boundChapter) == appended, "Replace All rewrote text added after its preview: \(disk(boundChapter).debugDescription)")
+        require(disk(swapOutside) == "alpha swap\n" && disk(sharedOutside) == sharedText, "Replace All wrote outside the project")
+        require(replaceNote.contains(String(format: String(localized: "search.project.changed"), "chapter.tex"))
+                    && replaceNote.contains(String(format: String(localized: "project.write_outside"), "linked.tex, swap.tex")),
+                "Replace All did not name the changed and outside files: \(replaceNote)")
+        require(disk(heldFile) == "beta held\n", "Replace All skipped an unchanged approved file: \(disk(heldFile).debugDescription)")
+
+        // MAC-15: a same-size change after the preview is also skipped.
+        try "alpha held\n".write(to: heldFile, atomically: true, encoding: .utf8)
+        await bound.previewProjectReplace(alpha, with: "beta")
+        try "alpha hel!\n".write(to: heldFile, atomically: true, encoding: .utf8)
+        await bound.confirmProjectReplace()
+        require(disk(heldFile) == "alpha hel!\n", "Replace All rewrote a same-size change: \(disk(heldFile).debugDescription)")
+        require(bound.projectSearchNote?.contains(String(format: String(localized: "search.project.changed"), "held.tex")) == true,
+                "A changed file was not named: \(String(describing: bound.projectSearchNote))")
+
+        // MAC-19: a TODO in a chapter with unsaved edits is refused with its reason.
+        func boundView() -> NSTextView { bound.environment!.editor.textView }
+        func setBoundText(_ text: String) {
+            let whole = NSRange(location: 0, length: (boundView().string as NSString).length)
+            require(boundView().shouldChangeText(in: whole, replacementString: text), "Editor refused the edit")
+            boundView().replaceCharacters(in: whole, with: text)
+            boundView().didChangeText()
+        }
+        await bound.activateDocument(boundChapter)
+        let draft = boundView().string + "% TODO: drafted alpha\n"
+        let draftLine = draft.split(separator: "\n", omittingEmptySubsequences: false).count - 1
+        setBoundText(draft)
+        try await waitUntil("chapter draft publishes") { bound.documentSnapshot?.text == draft }
+        await bound.activateDocument(boundMain)
+        let chapterOnDisk = disk(boundChapter)
+        await bound.previewProjectReplace(SearchOptions(query: "Rate"), with: "Fee")
+        require(bound.projectReplacePreview?.skipped.count == 1, "The dirty chapter must be skipped")
+        bound.cancelProjectReplace()
+        let dirtyItem = DocumentTodoItem(file: "chapter.tex", url: boundChapter, line: draftLine, text: "drafted alpha", done: false)
+        let dirtyRenamed = await bound.renameTodo(dirtyItem, to: "x")
+        require(!dirtyRenamed && bound.navigationNote == String(format: String(localized: "todos.dirty"), "chapter.tex")
+                    && disk(boundChapter) == chapterOnDisk,
+                "A TODO edit in a dirty chapter reported success or no reason: \(String(describing: bound.navigationNote))")
+
+        // MAC-15: an edit in the active editor after the preview is not replaced.
+        await bound.activateDocument(boundChapter)
+        await bound.previewProjectReplace(alpha, with: "beta")
+        require(bound.projectReplacePreview?.approved.contains { $0.lastPathComponent == "chapter.tex" } == true,
+                "Preview must approve the active chapter")
+        let typed = boundView().string + "alpha typed\n"
+        setBoundText(typed)
+        await bound.confirmProjectReplace()
+        require(boundView().string == typed, "Replace All changed the active editor after its preview: \(boundView().string.debugDescription)")
+        print("PASS TODO edits, Replace All and Rename Label stay on real comments, previewed bytes and the project root, off the main actor")
 
         // 4f. A mode-0444 main.tex opens for viewing with a read-only lease, and every disk
         // edit and Save is refused with a reason (4c and 4e are the write-lease control).
@@ -317,6 +486,19 @@ import ProjectCore
     }
 }
 '''
+
+# MAC-20: each TODO row control carries a task-specific accessible name.
+sidebar = (repo / 'Mac/Sources/Features/ProjectSidebarView.swift').read_text()
+row = sidebar[sidebar.index('private func todoRow('):sidebar.index('// MARK: - Project search')]
+for control, label in (('Toggle(isOn:', '.accessibilityLabel(Text(verbatim: name))'),
+                       ('TextField("", text: $editingTodoText)', '"todos.rename_a11y"')):
+    start = row.index(control)
+    assert label in row[start:start + 600], f'TODO row {control} lacks its accessible name {label}'
+for strings in (repo / 'Mac/Resources').glob('*.lproj/Localizable.strings'):
+    text = strings.read_text()
+    for key in ('todos.item_a11y', 'todos.rename_a11y', 'todos.dirty', 'project.write_outside', 'search.project.outside'):
+        assert f'"{key}" =' in text, f'{strings} lacks {key}'
+print('PASS TODO row controls have task-specific accessible names')
 
 with tempfile.TemporaryDirectory(prefix='pitex-indexing-', dir='/tmp') as directory:
     root = Path(directory)

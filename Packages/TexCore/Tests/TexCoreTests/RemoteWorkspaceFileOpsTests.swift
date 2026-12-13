@@ -65,6 +65,30 @@ final class RemoteWorkspaceFileOpsTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("thesis/figure.pdf").path))
     }
 
+    /// MAC-07 (failure-reporting): an output the device cannot remove is
+    /// named, not reported as cleaned.
+    func testRemoteCleanNamesTheOutputsItCouldNotRemove() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("pitex-remclean-\(UUID().uuidString)")
+        let locked = root.appendingPathComponent("locked")
+        try fm.createDirectory(at: locked.appendingPathComponent("_minted-main"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent("open"), withIntermediateDirectories: true)
+        for path in ["locked/main.pdf", "locked/_minted-main/a.pygtex", "open/main.aux"] {
+            try Data("x".utf8).write(to: root.appendingPathComponent(path))
+        }
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+            try? fm.removeItem(at: root)
+        }
+        try XCTSkipIf(getuid() == 0, "root ignores directory permissions")
+        let input = ["locked/main.pdf", "locked/_minted-main/", "open/main.aux", "open/main.log"].map { $0 + "\n" }.joined()
+        let result = try runScript(RemoteScripts.removeBuildOutputs, arguments: [root.path], input: Data(input.utf8))
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(RemoteScripts.parseRemovalFailures(result.stdout), ["locked/main.pdf", "locked/_minted-main/"])
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("open/main.aux").path))
+    }
+
     func testRemoteCreateMoveCopyAndExistsScriptsEnforceNoClobberSafety() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-remops-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

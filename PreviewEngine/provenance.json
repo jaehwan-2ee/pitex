@@ -435,7 +435,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/linux/driver/engine_tex.rs",
-   "sha256": "348ab67e1925b810986f992ab18ca06f2446b1879f620df8e9e3e017f86e5946",
+   "sha256": "7ecf8203529a5e1836d371d9eb0f8d41e245525d91542c26f5ef6e73cf741a8e",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1044,7 +1044,7 @@
    "modified": true,
    "origin": "texpresso",
    "path": "src/macos/driver/engine_tex.rs",
-   "sha256": "093036cd32b73001496a99d486c5c3d34a6d40a1078ba771b647ac8734138b6c",
+   "sha256": "c9f00a3b17a87d83ea6e487f061f1a210f6183cbe15acc037439341fe37c2e83",
    "translated_from": {
     "commit": "9619780acb7c6a6e7fdaa2d52254a1087fb7f73d",
     "path": "driver/engine_tex.c",
@@ -1971,6 +1971,12 @@
    "origin": "pitex",
    "path": "tools/audit-linkage.sh",
    "sha256": "7ac0c63b5ecfa9d085690e72a4dc7a7bb1ad18ec6da6f64b7e4b64d84b48326d"
+  },
+  {
+   "license_in_file": "none-in-file",
+   "origin": "pitex",
+   "path": "tools/regress-delayed-handshake.py",
+   "sha256": "067f89524ee25e58bf5c476bc1f8d14d7627657442a744d5f754ee902e0c82f2"
   },
   {
    "license_in_file": "none-in-file",

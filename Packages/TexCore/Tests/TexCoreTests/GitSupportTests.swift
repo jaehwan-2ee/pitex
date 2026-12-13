@@ -272,20 +272,40 @@ final class GitSupportTests: XCTestCase {
             return String(decoding: data, as: UTF8.self)
         }
 
-        /// `discardGit`: the probe's refusal, then sequential steps with a
-        /// rollback when a later one fails.
-        func discard(_ change: GitChange) throws {
-            if let probe = GitSupport.discardProbeArgs(change),
-               let refusal = GitSupport.discardRefusal(change, probe: try git(probe)) {
+        /// `gitRowOperation`: the row check, then sequential steps with a
+        /// rollback when a later one fails, or the first step that succeeds.
+        func act(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, anyOf: Bool = false) throws {
+            if let refusal = GitSupport.rowRefusal(change, probe: try git(GitSupport.rowProbeArgs(change))) {
                 throw NSError(domain: "GitRows", code: 1, userInfo: [NSLocalizedDescriptionKey: refusal])
             }
-            for (index, args) in GitSupport.discardSteps(change).enumerated() {
+            if anyOf {
+                for args in steps where (try? git(args)) != nil { return }
+                throw NSError(domain: "GitRows", code: 2)
+            }
+            for (index, args) in steps.enumerated() {
                 do { try git(args) } catch {
-                    if index > 0, let rollback = GitSupport.discardRollbackArgs(change) { try git(rollback) }
+                    if index > 0, let rollback { try git(rollback) }
                     throw error
                 }
             }
         }
+        func discard(_ change: GitChange) throws {
+            try act(change, GitSupport.discardSteps(change), rollback: GitSupport.discardRollbackArgs(change))
+        }
+        func stage(_ change: GitChange) throws { try act(change, [GitSupport.stageArgs(change.path)]) }
+        func unstage(_ change: GitChange) throws {
+            try act(change, [GitSupport.unstageArgs(change), GitSupport.unstageFallbackArgs(change),
+                             GitSupport.unstageNoHeadArgs(change.path)], anyOf: true)
+        }
+        func resolve(_ change: GitChange, ours: Bool) throws {
+            let checkout = ours ? GitSupport.checkoutOursArgs(change.path) : GitSupport.checkoutTheirsArgs(change.path)
+            try act(change, [checkout, GitSupport.stageArgs(change.path)])
+        }
+        /// Every file's status, each index entry's blob, and the staged patch.
+        func snapshot() throws -> [String] {
+            [try git(["status", "--porcelain", "--untracked-files=all"]), try git(["ls-files", "-s"]), try git(["diff", "--cached"])]
+        }
+        func rows() throws -> GitStatus { GitSupport.parseStatus(try git(GitSupport.statusArgs), root: root.path) }
 
         func write(_ path: String, _ text: String) throws {
             try Data(text.utf8).write(to: root.appendingPathComponent(path))
@@ -491,16 +511,218 @@ final class GitSupportTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: repo.root) }
         try repo.write("old.tex", "one\n")
         try repo.commit()
+        try repo.git(["config", "status.renames", "copies"])
         let copy = GitChange(path: "new.tex", originalPath: "old.tex", kind: .copied, staged: true)
         try repo.write("new.tex", "one\n")
         try repo.write("old.tex", "one\ntwo\n")
 
         try repo.git(["add", "--all"])
+        XCTAssertEqual(try repo.rows().staged.first, copy)
         try repo.git(GitSupport.unstageArgs(copy))
         XCTAssertEqual(try repo.status(), "M  old.tex\n?? new.tex\n")
         try repo.git(["add", "--all"])
         try repo.discard(copy)
         XCTAssertEqual(try repo.status(), "M  old.tex\n")
+    }
+
+    /// Every row action a stale or replaced row can reach.
+    private func assertEveryRowActionRefuses(_ repo: Repository, _ change: GitChange, file: StaticString = #filePath, line: UInt = #line) throws {
+        let before = try repo.snapshot()
+        for action in [repo.stage, repo.unstage, repo.discard, { try repo.resolve($0, ours: true) }] {
+            XCTAssertThrowsError(try action(change), file: file, line: line)
+            XCTAssertEqual(try repo.snapshot(), before, file: file, line: line)
+        }
+    }
+
+    /// MAC-01: a staged edit to `chapter` is replaced by a staged folder whose
+    /// draft was edited again. The old dialog's M row and the fresh D row both
+    /// leave the draft, the index and the staged patch as they were.
+    func testRowsRefuseAStagedReplacementFolder() throws {
+        let files = FileManager.default
+        let repo = try Repository()
+        defer { try? files.removeItem(at: repo.root) }
+        try repo.write("chapter", "base\n")
+        try repo.commit()
+        try repo.write("chapter", "edited\n")
+        try repo.git(["add", "chapter"])
+        let stale = try XCTUnwrap(repo.rows().staged.first)
+        XCTAssertEqual(stale, GitChange(path: "chapter", originalPath: nil, kind: .modified, staged: true))
+
+        try files.removeItem(at: repo.root.appendingPathComponent("chapter"))
+        try files.createDirectory(at: repo.root.appendingPathComponent("chapter"), withIntermediateDirectories: false)
+        try repo.write("chapter/draft.tex", "staged\n")
+        try repo.git(["add", "--all"])
+        try repo.write("chapter/draft.tex", "working\n")
+        XCTAssertEqual(try repo.git(["status", "--porcelain"]), "D  chapter\nAM chapter/draft.tex\n")
+        let fresh = try XCTUnwrap(repo.rows().staged.first { $0.path == "chapter" })
+        XCTAssertEqual(fresh, GitChange(path: "chapter", originalPath: nil, kind: .deleted, staged: true))
+
+        for row in [stale, fresh] {
+            try assertEveryRowActionRefuses(repo, row)
+            XCTAssertEqual(repo.read("chapter/draft.tex"), "working\n")
+        }
+        XCTAssertEqual(try repo.git(["show", ":chapter/draft.tex"]), "staged\n")
+    }
+
+    /// MAC-02: an untracked file row whose file became a folder refuses; a
+    /// folder row the user chose still stages and discards the whole folder.
+    func testUntrackedFileRowRefusesAFolderAndAFolderRowActsOnIt() throws {
+        let files = FileManager.default
+        let repo = try Repository()
+        defer { try? files.removeItem(at: repo.root) }
+        try repo.write("main.tex", "main\n")
+        try repo.commit()
+        try repo.write("chapter", "note\n")
+        let fileRow = try XCTUnwrap(repo.rows().unstaged.first)
+        XCTAssertEqual(fileRow, GitChange(path: "chapter", originalPath: nil, kind: .untracked, staged: false))
+
+        try files.moveItem(at: repo.root.appendingPathComponent("chapter"), to: repo.root.appendingPathComponent("moved"))
+        try files.createDirectory(at: repo.root.appendingPathComponent("chapter/section"), withIntermediateDirectories: true)
+        try repo.write("chapter/section/draft.tex", "draft\n")
+        try assertEveryRowActionRefuses(repo, fileRow)
+        XCTAssertEqual(repo.read("chapter/section/draft.tex"), "draft\n")
+
+        let folderRow = try XCTUnwrap(repo.rows().unstaged.first { $0.path == "chapter/" })
+        XCTAssertEqual(folderRow.kind, .untracked)
+        try repo.stage(folderRow)
+        XCTAssertEqual(try repo.git(["ls-files"]), "chapter/section/draft.tex\nmain.tex\n")
+
+        // A folder row shown before one of its files was staged elsewhere.
+        try repo.write("chapter/section/more.tex", "more\n")
+        try assertEveryRowActionRefuses(repo, folderRow)
+        XCTAssertEqual(repo.read("chapter/section/more.tex"), "more\n")
+
+        try repo.git(["rm", "-q", "--cached", "chapter/section/draft.tex"])
+        try repo.discard(folderRow)
+        XCTAssertFalse(files.fileExists(atPath: repo.root.appendingPathComponent("chapter").path))
+        XCTAssertEqual(repo.read("moved"), "note\n")
+    }
+
+    /// MAC-03: Stage of a deletion leaves a replacement folder's draft out of
+    /// the index, and Unstage, its fallbacks included, leaves a staged child
+    /// in it. An ordinary deletion still stages and unstages.
+    func testStageAndUnstageLeaveAReplacementFolderAlone() throws {
+        let files = FileManager.default
+        let repo = try Repository()
+        defer { try? files.removeItem(at: repo.root) }
+        let chapter = repo.root.appendingPathComponent("chapter")
+        try repo.write("chapter", "base\n")
+        try repo.commit()
+        let unstagedDeletion = GitChange(path: "chapter", originalPath: nil, kind: .deleted, staged: false)
+        let stagedDeletion = GitChange(path: "chapter", originalPath: nil, kind: .deleted, staged: true)
+
+        try files.removeItem(at: chapter)
+        try repo.stage(unstagedDeletion)
+        XCTAssertEqual(try repo.git(["status", "--porcelain"]), "D  chapter\n")
+        try repo.unstage(stagedDeletion)
+        XCTAssertEqual(try repo.git(["status", "--porcelain"]), " D chapter\n")
+
+        try files.createDirectory(at: chapter, withIntermediateDirectories: false)
+        try repo.write("chapter/draft.tex", "draft\n")
+        // Normal status hides the new folder under the tracked name.
+        XCTAssertEqual(try repo.rows().unstaged, [unstagedDeletion])
+        try assertEveryRowActionRefuses(repo, unstagedDeletion)
+        XCTAssertEqual(try repo.git(["ls-files"]), "chapter\n")
+
+        try repo.git(["rm", "-q", "--cached", "chapter"])
+        try repo.git(["add", "chapter/draft.tex"])
+        try repo.write("chapter/draft.tex", "draft, edited\n")
+        try assertEveryRowActionRefuses(repo, stagedDeletion)
+        XCTAssertEqual(try repo.git(["show", ":chapter/draft.tex"]), "draft\n")
+        XCTAssertEqual(repo.read("chapter/draft.tex"), "draft, edited\n")
+    }
+
+    /// Resolve runs only on a row that is still unmerged.
+    func testResolveRowNeedsTheFileStillUnmerged() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("main.tex", "base\n")
+        try repo.commit()
+        try repo.git(["switch", "-q", "-c", "other"])
+        try repo.write("main.tex", "theirs\n")
+        try repo.commit()
+        try repo.git(["switch", "-q", "main"])
+        try repo.write("main.tex", "ours\n")
+        try repo.commit()
+        XCTAssertThrowsError(try repo.git(["merge", "-q", "other"]))
+        let conflict = try XCTUnwrap(repo.rows().unstaged.first)
+        XCTAssertEqual(conflict.kind, .conflicted)
+
+        try repo.write("main.tex", "by hand\n")
+        try repo.git(["add", "main.tex"])
+        try assertEveryRowActionRefuses(repo, conflict)
+        XCTAssertEqual(repo.read("main.tex"), "by hand\n")
+
+        try repo.git(["checkout", "-m", "--", "main.tex"])
+        XCTAssertEqual(try repo.rows().unstaged, [conflict])
+        try repo.resolve(conflict, ours: false)
+        XCTAssertEqual(repo.read("main.tex"), "theirs\n")
+        XCTAssertEqual(try repo.git(["status", "--porcelain"]), "M  main.tex\n")
+    }
+
+    /// A link, a case-only twin and a differently normalized twin at the row's
+    /// name, and a large new folder.
+    func testRowCheckOnLinksTwinsAndLargeFolders() throws {
+        let files = FileManager.default
+        let repo = try Repository()
+        defer { try? files.removeItem(at: repo.root) }
+        try repo.write("chapter", "base\n")
+        try repo.commit()
+
+        // An edit row whose file became a link to a folder of files.
+        try repo.write("chapter", "edited\n")
+        let edit = try XCTUnwrap(repo.rows().unstaged.first)
+        let outside = repo.root.appendingPathComponent("outside")
+        try files.createDirectory(at: outside, withIntermediateDirectories: false)
+        try repo.write("outside/keep.tex", "keep\n")
+        try repo.git(["add", "outside"])
+        try files.removeItem(at: repo.root.appendingPathComponent("chapter"))
+        try files.createSymbolicLink(atPath: repo.root.appendingPathComponent("chapter").path, withDestinationPath: "outside")
+        try assertEveryRowActionRefuses(repo, edit)
+        let typeChange = try XCTUnwrap(repo.rows().unstaged.first { $0.path == "chapter" })
+        XCTAssertEqual(typeChange.kind, .typeChanged)
+        try repo.stage(typeChange)
+        XCTAssertEqual(try repo.git(["ls-files", "-s", "chapter"]).prefix(6), "120000")
+        XCTAssertEqual(try repo.git(["ls-files", "outside"]), "outside/keep.tex\n")
+        XCTAssertEqual(repo.read("outside/keep.tex"), "keep\n")
+        try repo.git(["reset", "-q", "--hard"])
+        try repo.git(["clean", "-qfd"])
+
+        // An untracked file row whose name now differs only by case.
+        try repo.write("Notes", "notes\n")
+        let notes = try XCTUnwrap(repo.rows().unstaged.first)
+        try files.removeItem(at: repo.root.appendingPathComponent("Notes"))
+        try files.createDirectory(at: repo.root.appendingPathComponent("notes"), withIntermediateDirectories: false)
+        try repo.write("notes/draft.tex", "draft\n")
+        try assertEveryRowActionRefuses(repo, notes)
+        XCTAssertEqual(repo.read("notes/draft.tex"), "draft\n")
+        try files.removeItem(at: repo.root.appendingPathComponent("notes"))
+
+        // A composed name next to a decomposed folder (distinct on Linux).
+        let composed = "\u{E9}t\u{E9}.tex", decomposed = "e\u{301}te\u{301}.tex"
+        try repo.write(composed, "composed\n")
+        let composedRow = try XCTUnwrap(repo.rows().unstaged.first)
+        let twin = repo.root.appendingPathComponent(decomposed)
+        if (try? files.createDirectory(at: twin, withIntermediateDirectories: false)) != nil,
+           (try? files.contentsOfDirectory(atPath: repo.root.path).filter { $0.unicodeScalars.elementsEqual(decomposed.unicodeScalars) }.count) == 1 {
+            try Data("twin\n".utf8).write(to: twin.appendingPathComponent("draft.tex"))
+            try repo.git(["add", "--", twin.appendingPathComponent("draft.tex").path])
+            let twinIndex = try repo.git(["ls-files", "-s"])
+            try repo.stage(composedRow)
+            XCTAssertEqual(try repo.git(["ls-files", "-s"]).split(separator: "\n").count, twinIndex.split(separator: "\n").count + 1)
+            try repo.unstage(GitChange(path: composed, originalPath: nil, kind: .added, staged: true))
+            XCTAssertEqual(try repo.git(["ls-files", "-s"]), twinIndex)
+            XCTAssertEqual(try Data(contentsOf: twin.appendingPathComponent("draft.tex")), Data("twin\n".utf8))
+        }
+
+        // A large new folder is one probe entry.
+        let big = repo.root.appendingPathComponent("big")
+        try files.createDirectory(at: big, withIntermediateDirectories: false)
+        for index in 0 ..< 2000 { try Data().write(to: big.appendingPathComponent("\(index).tex")) }
+        let folder = try XCTUnwrap(repo.rows().unstaged.first { $0.path == "big/" })
+        XCTAssertEqual(try repo.git(GitSupport.rowProbeArgs(folder)), "?? big/\0")
+        try repo.discard(folder)
+        XCTAssertFalse(files.fileExists(atPath: big.path))
     }
 
     func testFileDiffMetaOnlyForBinary() {

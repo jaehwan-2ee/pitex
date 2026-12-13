@@ -221,16 +221,22 @@
 "search.project.preview" = "%2$ld 個のファイルの %1$ld 件を置換しますか?";
 "search.project.replaced" = "%2$ld 個のファイルで %1$ld 件を置換しました。";
 "search.project.skipped" = "%ld 個のファイルをスキップしました(未保存の変更)";
+"search.project.outside" = "%ld 個のファイルをスキップしました(プロジェクト外を指しています)";
 "project.write_failed" = "読み込みまたは保存ができなかったため変更していません: %@";
+"project.write_outside" = "プロジェクト外を指しているため変更していません: %@";
 "search.project.changed" = "プレビュー後に変更されたため変更していません: %@";
 "project.read_only" = "このプロジェクトは読み取り専用で開かれているため、ファイルは変更していません。";
 "search.project.truncated" = "結果を省略しました(表示: %ld 件)";
 "search.project.unsaved" = "未保存の変更があるためスキップ";
+"search.project.outside_file" = "プロジェクト外を指しているためスキップ";
 "todos.add_help" = "カーソルに % TODO: コメントを追加";
 "todos.rename" = "名前を変更";
 "todos.delete" = "削除";
 "todos.toggle_help" = "完了を切り替え";
 "todos.stale" = "%@ のこの TODO は変更されています。一覧を現在のファイルの内容に更新しました。";
+"todos.dirty" = "%@ に未保存の変更があるため、TODO は変更していません。保存してからもう一度お試しください。";
+"todos.item_a11y" = "%1$@、%2$@";
+"todos.rename_a11y" = "TODO の名前を変更: %@";
 
 "issues.filter.all" = "すべて";
 "issues.filter.errors" = "エラー";
@@ -846,6 +852,9 @@
 "assistant.rewind.done_files" = "会話を巻き戻し、%@ を復元しました。";
 "assistant.rewind.failed" = "巻き戻せませんでした: %@";
 "save.failed_title" = "変更は保存されませんでした";
+"document.open_failed" = "%@ を開けませんでした";
+"document.save_as_failed" = "%@ を保存できませんでした";
+"document.create_failed" = "新しい文書を作成できませんでした";
 "save.read_only_detail" = "%@ は読み取り専用のため変更していません。変更内容はエディタに残っています。「別名で保存…」で新しいファイルに保存してください。";
 "save.failed_dismiss" = "OK";
 
@@ -905,6 +914,7 @@
 "navigation.rename_invalid" = "ラベルは空にできず、空白や { } , % \\ # を含められません。";
 "navigation.rename_exists" = "ラベル「%@」は既に存在します。";
 "navigation.rename_dirty" = "先に「%@」を保存してください。未保存の変更があり、このラベルを使っています。";
+"navigation.rename_changed" = "名前の変更中に変更されたか未保存の変更ができたため、名前を変更していません: %@";
 "navigation.renamed" = "%2$@ 個のファイルで %1$@ 箇所の名前を変更しました。";
 "navigation.rename_button" = "名前を変更";
 "navigation.cancel" = "キャンセル";
@@ -939,6 +949,7 @@
 "submission.missing_figures" = "見つからない図: %@";
 "submission.failed" = "書き出しに失敗しました: %@";
 "submission.stale_bibliography" = "%@ が文献データより古く、更新できませんでした。「生成ファイルを削除」を実行してプロジェクトをビルドし、もう一度書き出してください。";
+"submission.unreadable_input" = "%@ を読み込めませんでした。ファイルがまだあることを確認してから、もう一度書き出してください。";
 "submission.unsaved_title" = "書き出す前に変更を保存しますか？";
 "submission.unsaved_detail" = "未保存の編集があるドキュメントが開いています。最新の変更を提出バンドルに含めるために保存してください。";
 "submission.save_and_export" = "保存して書き出す";

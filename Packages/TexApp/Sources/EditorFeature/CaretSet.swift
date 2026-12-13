@@ -90,21 +90,26 @@ public struct CaretSet: Equatable {
         return CaretSet(ranges: ranges + [next], primaryIndex: ranges.count)
     }
 
-    /// Every non-overlapping occurrence of the primary's text (or of the word
-    /// around an empty primary); the one at the old primary stays primary.
+    /// Every occurrence of the primary's text (or of the word around an empty
+    /// primary) that does not overlap it or another chosen one; the primary
+    /// itself is kept first and stays primary.
     public func selectingAllOccurrences(in text: NSString) -> CaretSet {
         var primary = self.primary
         if primary.length == 0 {
             guard let word = Self.word(in: text, at: primary.location) else { return self }
             primary = word
         }
+        let found = Self.occurrences(of: text.substring(with: primary), in: text)
         var selected: [NSRange] = []
-        for range in Self.occurrences(of: text.substring(with: primary), in: text)
-        where range.location >= (selected.last.map(NSMaxRange) ?? 0) {
+        for range in found
+        where NSMaxRange(range) <= primary.location && range.location >= (selected.last.map(NSMaxRange) ?? 0) {
             selected.append(range)
         }
-        guard !selected.isEmpty else { return self }
-        let index = selected.firstIndex { $0.location <= primary.location && primary.location < NSMaxRange($0) } ?? 0
+        let index = selected.count
+        selected.append(primary)
+        for range in found where range.location >= NSMaxRange(selected[selected.count - 1]) {
+            selected.append(range)
+        }
         return CaretSet(ranges: selected, primaryIndex: index)
     }
 

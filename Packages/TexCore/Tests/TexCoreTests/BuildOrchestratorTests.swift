@@ -261,6 +261,54 @@ final class BuildOrchestratorTests: XCTestCase {
         )
     }
 
+    /// MAC-04: a failed or cancelled build puts back the PDF it found on
+    /// disk, not the bytes an earlier build of the same target produced.
+    /// That holds for an annotated, a deleted and a replaced PDF over the cap.
+    func testAFailedBuildRestoresThePDFAsThisBuildFoundIt() async throws {
+        enum Change: CaseIterable { case annotated, deleted, overCap }
+        let annotated = Data("%PDF-annotated".utf8)
+        let secondRuns: [(String, FakeExecutor.Behavior)] = [
+            ("missing", .toolMissing("pdflatex")),
+            ("partial", .failure(exitCode: 1, chunks: [], partialPDF: Data("%PDF-partial".utf8))),
+            ("cancel", .waitForCancellation(partialPDF: Data("%PDF-partial".utf8))),
+        ]
+        for (name, behavior) in secondRuns {
+            for change in Change.allCases {
+                let fixture = try Fixture()
+                let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF-original".utf8)), behavior])
+                let orchestrator = BuildOrchestrator(executor: executor)
+                try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+                _ = try await orchestrator.build(id: try BuildID(rawValue: "first"))
+                switch change {
+                case .annotated: try annotated.write(to: fixture.outputURL)
+                case .deleted: try FileManager.default.removeItem(at: fixture.outputURL)
+                case .overCap: try writeOversizedPDF(at: fixture.outputURL, head: Data("%PDF-big".utf8))
+                }
+
+                let second = Task { try await orchestrator.build(id: try BuildID(rawValue: "second")) }
+                if case .waitForCancellation = behavior {
+                    await executor.waitUntilStarted()
+                    try await orchestrator.cancel(gracePeriodMilliseconds: 0)
+                }
+                _ = try? await second.value
+
+                let label = "\(name), \(change)"
+                switch change {
+                case .annotated:
+                    XCTAssertEqual(try Data(contentsOf: fixture.outputURL), annotated, label)
+                case .deleted:
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outputURL.path), label)
+                case .overCap:
+                    XCTAssertEqual(try head(of: fixture.outputURL), Data("%PDF-big".utf8), label)
+                    XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1), label)
+                }
+                XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [], label)
+                let successfulPDF = await orchestrator.successfulPDF()
+                XCTAssertEqual(successfulPDF, Data("%PDF-original".utf8), label)
+            }
+        }
+    }
+
     func testCustomLoginShellCommandIsAuthoritativeAndRunsExactlyOnce() async throws {
         let fixture = try Fixture()
         let authority = try ShellAuthority(
@@ -688,7 +736,9 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(outcome.lifecycle.exitCode, 0)
         XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
         let successfulPDF = await orchestrator.successfulPDF()
+        // MAC-08: no bytes for an over-cap PDF, which is what sends the preview to the size note.
         XCTAssertNil(successfulPDF)
+        XCTAssertEqual(BuildOrchestrator.tooLargeToPreview("main.pdf"), "main.pdf is larger than 50 MB, too large to preview.")
         XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
     }
 
@@ -721,6 +771,40 @@ final class BuildOrchestratorTests: XCTestCase {
 
         XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
         XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
+    }
+
+    /// MAC-10 class: a PDF whose name is near the 255-byte limit still gets
+    /// its backup, and a failed build puts it back, over the cap or under it.
+    func testAFailedBuildRestoresAPDFWithALongName() async throws {
+        let stem = String(repeating: "a", count: 251)
+        for oversized in [true, false] {
+            let fixture = try Fixture()
+            try Data("source".utf8).write(to: fixture.root.appendingPathComponent("\(stem).tex"))
+            let target = try BuildTarget(
+                projectRoot: fixture.root,
+                sourcePath: "\(stem).tex",
+                outputPDFPath: "\(stem).pdf",
+                declaredGeneratedPaths: ["\(stem).pdf"]
+            )
+            let output = target.projectRoot.appendingPathComponent("\(stem).pdf")
+            if oversized {
+                try writeOversizedPDF(at: output, head: Data("ORIGINAL".utf8))
+            } else {
+                try Data("ORIGINAL".utf8).write(to: output)
+            }
+            let orchestrator = BuildOrchestrator(executor: FakeExecutor(behaviors: [
+                .failure(exitCode: 1, chunks: [], partialPDF: nil)
+            ]))
+            try await orchestrator.select(target: target, pipeline: .singlePass(.pdflatex))
+
+            await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "long")) { event in
+                guard case .stageStarted = event else { return }
+                try? Data("replaced".utf8).write(to: output)
+            }) { XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 1)) }
+
+            XCTAssertEqual(try head(of: output), Data("ORIGINAL".utf8), "oversized: \(oversized)")
+            XCTAssertEqual(try restoreFiles(next: output), [], "oversized: \(oversized)")
+        }
     }
 
     /// A restore that fails keeps its backup, and the next build moves it
@@ -794,8 +878,10 @@ final class BuildOrchestratorTests: XCTestCase {
         dead.waitUntilExit()
         let abandoned = "\(stem)\(dead.processIdentifier)"
         let inProgress = "\(stem)\(getppid())"
-        let elsewhere = ".\(fixture.outputURL.lastPathComponent).pitex-restore-another-machine-\(dead.processIdentifier)"
-        let unnamed = ".\(fixture.outputURL.lastPathComponent).pitex-restore-\(dead.processIdentifier)"
+        let tag = ".pitex-restore-"
+        let named = tag + own.dropFirst(tag.count).prefix { $0 != "-" } + "-"
+        let elsewhere = "\(named)another-machine-\(dead.processIdentifier)"
+        let unnamed = "\(named)\(dead.processIdentifier)"
         for name in [abandoned, inProgress, elsewhere] {
             try Data(name.utf8).write(to: directory.appendingPathComponent(name))
         }

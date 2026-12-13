@@ -221,16 +221,22 @@
 "search.project.preview" = "Thay thế %1$ld kết quả trong %2$ld tệp?";
 "search.project.replaced" = "Đã thay thế %1$ld kết quả trong %2$ld tệp.";
 "search.project.skipped" = "Đã bỏ qua %ld tệp (thay đổi chưa lưu)";
+"search.project.outside" = "Đã bỏ qua %ld tệp (trỏ ra ngoài dự án)";
 "project.write_failed" = "Không thay đổi được vì không đọc hoặc lưu được: %@";
+"project.write_outside" = "Không thay đổi vì tệp trỏ ra ngoài dự án: %@";
 "search.project.changed" = "Không thay đổi vì tệp đã thay đổi sau khi xem trước: %@";
 "project.read_only" = "Dự án được mở ở chế độ chỉ đọc nên không tệp nào bị thay đổi.";
 "search.project.truncated" = "Kết quả đã bị cắt bớt (hiển thị: %ld)";
 "search.project.unsaved" = "có thay đổi chưa lưu, sẽ bỏ qua";
+"search.project.outside_file" = "trỏ ra ngoài dự án, sẽ bỏ qua";
 "todos.add_help" = "Thêm chú thích % TODO: tại con trỏ";
 "todos.rename" = "Đổi tên";
 "todos.delete" = "Xóa";
 "todos.toggle_help" = "Chuyển trạng thái hoàn thành";
 "todos.stale" = "TODO này trong %@ đã thay đổi. Danh sách đã được cập nhật theo tệp hiện tại.";
+"todos.dirty" = "%@ có thay đổi chưa lưu nên TODO chưa được thay đổi. Hãy lưu rồi thử lại.";
+"todos.item_a11y" = "%1$@, %2$@";
+"todos.rename_a11y" = "Đổi tên TODO: %@";
 
 "console.terminal" = "Terminal";
 "issues.filter.all" = "Tất cả";
@@ -845,6 +851,9 @@
 "assistant.rewind.done_files" = "Đã tua lại cuộc trò chuyện và khôi phục %@.";
 "assistant.rewind.failed" = "Không thể tua lại: %@";
 "save.failed_title" = "Các thay đổi chưa được lưu";
+"document.open_failed" = "Không thể mở %@";
+"document.save_as_failed" = "Không thể lưu %@";
+"document.create_failed" = "Không thể tạo tài liệu mới";
 "save.read_only_detail" = "%@ chỉ đọc nên không bị thay đổi. Các thay đổi của bạn vẫn còn trong trình soạn thảo; chọn Lưu thành… để giữ chúng trong một tệp mới.";
 "save.failed_dismiss" = "OK";
 
@@ -904,6 +913,7 @@
 "navigation.rename_invalid" = "Nhãn không được để trống hoặc chứa khoảng trắng hay { } , % \\ #.";
 "navigation.rename_exists" = "Nhãn “%@” đã tồn tại.";
 "navigation.rename_dirty" = "Hãy lưu “%@” trước: tệp có thay đổi chưa lưu và dùng nhãn này.";
+"navigation.rename_changed" = "Không đổi tên vì tệp đã thay đổi hoặc có thay đổi chưa lưu trong lúc đổi tên: %@";
 "navigation.renamed" = "Đã đổi tên %1$@ chỗ trong %2$@ tệp.";
 "navigation.rename_button" = "Đổi tên";
 "navigation.cancel" = "Hủy";
@@ -938,6 +948,7 @@
 "submission.missing_figures" = "Hình bị thiếu: %@";
 "submission.failed" = "Xuất thất bại: %@";
 "submission.stale_bibliography" = "%@ cũ hơn tệp tài liệu tham khảo và không thể cập nhật. Hãy chọn “Xóa tệp đã tạo”, biên dịch dự án rồi xuất lại.";
+"submission.unreadable_input" = "Không thể đọc %@. Hãy kiểm tra tệp vẫn còn, rồi xuất lại.";
 "submission.unsaved_title" = "Lưu thay đổi trước khi xuất?";
 "submission.unsaved_detail" = "Một số tài liệu đang mở có chỉnh sửa chưa lưu. Hãy lưu chúng để gói nộp bài bao gồm các thay đổi mới nhất.";
 "submission.save_and_export" = "Lưu và xuất";

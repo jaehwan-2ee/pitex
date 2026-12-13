@@ -422,9 +422,10 @@ actor SyncTeXRunner {
     private func fileDigest(_ url: URL) throws -> String {
         let before = try Self.fileStamp(url)
         if let cached = digestCache[url], cached.stamp == before { return cached.digest }
-        let data = try Data(contentsOf: url)
-        guard !data.isEmpty else { throw SyncTeXSupportError.missingMetadata }
-        let digest = Self.hexDigest(data)
+        // Read in chunks: an uncompressed .synctex of a long paper can be far larger than its PDF.
+        var hasher = SHA256()
+        guard try FileChunks.read(url, { hasher.update(data: $0) }) > 0 else { throw SyncTeXSupportError.missingMetadata }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard try Self.fileStamp(url) == before else { throw SyncTeXQueryError.staleResult }
         digestCache[url] = (before, digest)
         return digest

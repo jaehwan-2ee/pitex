@@ -24,6 +24,8 @@ import SyncTeXCore
 
 @main struct Check {
     @MainActor static func main() async throws {
+        // stdout is a pipe: flush off the main actor so a hang still shows the last PASS line.
+        Task.detached { while true { fflush(nil); try? await Task.sleep(for: .milliseconds(200)) } }
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let workspace = WorkspaceModel()
@@ -264,6 +266,136 @@ import SyncTeXCore
         require(try String(contentsOf: otherB, encoding: .utf8).hasPrefix("% other\n"), "The background tab's save must land")
         print("PASS finished writes drain from the queue")
 
+        // Disk events, failures and late results stay with the project,
+        // document and text they began from.
+        do {
+            let owners = WorkspaceModel()
+            var failures: [String] = []
+            owners.failureAlertProbe = { failures.append($0) }
+            // A Save Changes prompt would wait for a click that never comes.
+            owners.saveChangesChoice = { names in print("FAIL unexpected Save Changes prompt for", names); fflush(nil); exit(1) }
+            let fm = FileManager.default
+            let ownersA = root.appendingPathComponent("owners/a/main.tex")
+            let otherA = root.appendingPathComponent("owners/a/other.tex")
+            let thirdA = root.appendingPathComponent("owners/a/third.tex")
+            let badA = root.appendingPathComponent("owners/a/bad.tex")
+            let ownersB = root.appendingPathComponent("owners/b/main.tex")
+            func text() -> String { owners.environment!.editor.textView.string }
+            func settle(_ what: String, _ condition: () -> Bool) async throws {
+                for _ in 0..<250 where !condition() { try await Task.sleep(for: .milliseconds(20)) }
+                require(condition(), "Timed out: \(what)")
+            }
+            func type(_ line: String) async throws {
+                owners.environment!.editor.textView.insertText(line, replacementRange: NSRange(location: 0, length: 0))
+                try await settle("edit published") { owners.documentSaveState == .dirty }
+            }
+            await owners.open(ownersA)
+            require(owners.activeDocumentURL == ownersA, "owners/a/main.tex did not open")
+
+            // A file deleted and then recreated at its path is watched again.
+            try fm.removeItem(at: ownersA)
+            try await Task.sleep(for: .milliseconds(500))
+            try "\\documentclass{article}\n\\begin{document}\nRecreated.\n\\end{document}\n"
+                .write(to: ownersA, atomically: false, encoding: .utf8)
+            try await settle("recreated file shown") { text().contains("Recreated.") }
+            try "\\documentclass{article}\n\\begin{document}\nEdited again.\n\\label{old}\n\\end{document}\n"
+                .write(to: ownersA, atomically: false, encoding: .utf8)
+            try await settle("edit of the recreated file shown") { text().contains("Edited again.") }
+            require(owners.documentSaveState == .clean, "The recreated file's clean tab must stay clean")
+            print("PASS a recreated file is watched again and its edits reach the clean tab")
+
+            // A tab that cannot be read leaves the workspace and its editor;
+            // a draft whose file disappeared still opens.
+            await owners.activateDocument(badA)
+            guard case .ready = owners.phase else { require(false, "An unreadable tab replaced the workspace: \(owners.phase)"); return }
+            require(owners.activeDocumentURL == ownersA && text().contains("Edited again."), "An unreadable tab replaced the editor")
+            require(failures == [String(format: String(localized: "document.open_failed"), "bad.tex")],
+                    "An unreadable tab must say which file failed: \(failures)")
+            await owners.activateDocument(otherA)
+            try await type("% draft\n")
+            await owners.activateDocument(ownersA)
+            try fm.removeItem(at: otherA)
+            await owners.activateDocument(otherA)
+            require(owners.activeDocumentURL == otherA && text().hasPrefix("% draft\n"),
+                    "A draft whose file disappeared must still open: \(text().debugDescription)")
+            require(failures.count == 1, "Opening a registered draft must not fail: \(failures)")
+            print("PASS a failing tab keeps the workspace, and a draft without its file still opens")
+
+            // A save that fails after a tab switch is still reported, naming its file.
+            await owners.activateDocument(ownersA)
+            try await type("% main edit\n")
+            let folderA = ownersA.deletingLastPathComponent()
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folderA.path)
+            await MirrorWrites.shared.beginSyncCommit()
+            let saving = Task { @MainActor in await owners.save() }
+            try await Task.sleep(for: .milliseconds(200))
+            await owners.activateDocument(thirdA)
+            await MirrorWrites.shared.endSyncCommit()
+            await saving.value
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folderA.path)
+            require(failures.count == 2 && failures[1] == String(format: String(localized: "save.read_only_detail"), "main.tex"),
+                    "A failed save after a tab switch must be reported: \(failures)")
+            require(owners.activeDocumentURL == thirdA && owners.documentSnapshot?.path.rawValue == "third.tex",
+                    "The failed save replaced the shown tab's snapshot")
+            print("PASS a save failing after a tab switch is reported for its own file")
+
+            // A Rename Label whose prompt closed, or whose project closed, while it scanned edits nothing.
+            await owners.resolveConflict(useDiskVersion: false, url: otherA)
+            await owners.activateDocument(ownersA)
+            await owners.flushEditors()  // as Save All does: the editor holds the latest text
+            require(await owners.persistDirtySessions() == nil, "Save All failed")
+            let dismissed = Task { @MainActor in await owners.renameLabel("old", to: "new") }
+            await Task.yield()
+            owners.cancelRenameLabel()
+            _ = await dismissed.value
+            require(text().contains("\\label{old}") && !text().contains("\\label{new}"), "A dismissed Rename Label edited the document")
+            // Retiring the generation is the first thing a close or reopen does to the project's requests.
+            let retired = Task { @MainActor in await owners.renameLabel("old", to: "new") }
+            await Task.yield()
+            owners.projectGeneration = UUID()
+            _ = await retired.value
+            require(text().contains("\\label{old}") && !text().contains("\\label{new}"),
+                    "A Rename Label begun before its project closed edited the document")
+            await owners.open(ownersB)
+            require(owners.activeDocumentURL == ownersB, "owners/b/main.tex did not open")
+            require(await owners.renameLabel("old", to: "new") == nil && text().contains("\\label{new}"), "An ordinary Rename Label failed")
+            await owners.flushEditors()  // as Save All does: the editor holds the latest text
+            require(await owners.persistDirtySessions() == nil, "Save All failed")
+            print("PASS Rename Label edits only for the open prompt in its own project")
+
+            // A disk read held past a switch to another project's main.tex publishes nothing there.
+            // Held by a continuation: the close cancels the disk check, and a cancelled
+            // Task.sleep returns at once, which would turn a polling hold into a spin.
+            actor Gate {
+                var entered = false
+                private var open = false
+                private var waiter: CheckedContinuation<Void, Never>?
+                func hold() async {
+                    entered = true
+                    if !open { await withCheckedContinuation { waiter = $0 } }
+                }
+                func release() { open = true; waiter?.resume(); waiter = nil }
+            }
+            await owners.open(ownersA)
+            let gate = Gate()
+            owners.diskReadProbe = { _ in await gate.hold() }
+            try "\\documentclass{article}\n\\begin{document}\nExternal A.\n\\end{document}\n"
+                .write(to: ownersA, atomically: false, encoding: .utf8)
+            var tries = 0
+            while await !gate.entered, tries < 250 { tries += 1; try await Task.sleep(for: .milliseconds(20)) }
+            require(await gate.entered, "The watcher did not read owners/a/main.tex")
+            owners.diskReadProbe = nil
+            await owners.open(ownersB)
+            let bText = text()
+            await gate.release()
+            try await Task.sleep(for: .milliseconds(500))
+            require(owners.activeDocumentURL == ownersB && text() == bText && owners.documentSnapshot?.text == bText
+                    && owners.documentSaveState == .clean,
+                    "Another project's disk read changed this tab: \(String(describing: owners.documentSnapshot?.text))")
+            print("PASS a late disk read publishes only into its own project")
+            await owners.close()
+        }
+
         let roots = root.appendingPathComponent("roots")
         let files = try WorkspaceModel.discoverTexFiles(root: roots, selected: roots, isDirectory: true).files
         var resolver = TeXProjectResolver()
@@ -317,7 +449,7 @@ import SyncTeXCore
                 variants.append(flattened)
             } else { print("NOTE latexpand did not flatten \(order).tex") }
             for flattened in variants {
-                let entries = SubmissionBundle.bundleEntries(root: figures, main: main, files: files, flattened: flattened, bbl: nil)
+                let entries = try SubmissionBundle.bundleEntries(root: figures, main: main, files: files, flattened: flattened, bbl: nil)
                 let names = Set(entries.map { $0.path })
                 require(names.isSuperset(of: ["A/plot.png", "B/plot.png", "current.png", "figs/logo.png"]),
                         "\(order).tex bundle must hold both plots, the linked name and the main graphicspath figure, got \(names.sorted())")
@@ -396,6 +528,11 @@ MainTarget.
     for name in ['a', 'b']:
         write('imports/' + name + '/main.tex', '\\documentclass{article}\n\\begin{document}\nBody.\n\\end{document}\n')
     write('imports/b/other.tex', 'Other.\n')
+    for name in ['a', 'b']:
+        write('owners/' + name + '/main.tex', '\\documentclass{article}\n\\begin{document}\nOwner ' + name + '.\n\\label{old}\n\\end{document}\n')
+    write('owners/a/other.tex', 'Other A.\n')
+    write('owners/a/third.tex', 'Third A.\n')
+    (root / 'owners/a/bad.tex').write_bytes(b'\xff\xfe not UTF-8\n')
     write('clean/main.tex', '\\documentclass{article}\n\\begin{document}\nClean.\n\\end{document}\n')
     for name in ['first', 'second']:
         write('roots/' + name + '.tex', '\\documentclass{article}\n\\begin{document}\n\\input{chapters/shared}\n\\end{document}\n')
@@ -432,4 +569,16 @@ MainTarget.
                     *[str(p) for p in (repo / 'Mac/Sources').rglob('*.swift') if p != app_main],
                     *[str(p) for p in products.glob('*.o')], '-o', str(executable)], check=True)
     env = {**os.environ, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'PI_AGENT_PATH': '/usr/bin/false', 'PI_CODING_AGENT_DIR': str(root / 'pi')}
-    subprocess.run([str(executable), str(root), *sys.argv[2:]], env=env, check=True, timeout=300)
+    harness = subprocess.Popen([str(executable), str(root), *sys.argv[2:]], env=env)
+    try:
+        status = harness.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        # Print where it hangs before it goes.
+        report = root / 'hang.txt'
+        subprocess.run(['/usr/bin/sample', str(harness.pid), '3', '-file', str(report)], timeout=60)
+        if report.exists():
+            print(report.read_text()[:20000])
+        harness.kill()
+        raise
+    if status:
+        sys.exit(status)

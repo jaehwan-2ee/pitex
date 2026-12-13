@@ -7,6 +7,12 @@ import ProjectFeature
 import RemoteCore
 import TexDomain
 
+/// A change refused because a folder on the way to `path` is now a link or gone.
+struct WorkspaceContainmentError: LocalizedError {
+    let path: String
+    var errorDescription: String? { "“\(path)” is no longer inside the project folder, so it was left alone." }
+}
+
 enum WorkspaceReferenceUpdateDecision: Equatable {
     case update
     case skip
@@ -76,7 +82,9 @@ extension WorkspaceModel {
         }
     }
 
-    private func ensureWritableProject() -> Bool {
+    /// Every command that changes project files asks here first: false,
+    /// with a notice, while the project is read-only or a copy still writes into it.
+    func ensureWritableProject() -> Bool {
         guard capabilityLease?.access == .readWrite else {
             workspaceOperationNotice = "This project was opened read-only."
             return false
@@ -309,11 +317,13 @@ extension WorkspaceModel {
         } else {
             await MirrorWrites.shared.enter()
             let written = Result {
-                try FileManager.default.createDirectory(
-                    at: targetURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try data.write(to: targetURL, options: .withoutOverwriting)
+                try Self.makeContainedFolders(directory, in: root)
+                let parent = try Self.containedParent(relativePath, in: root)
+                let descriptor = openat(parent.descriptor, parent.name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
+                guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                try handle.write(contentsOf: data)
+                try handle.close()
             }
             MirrorWrites.shared.leave()
             if case let .failure(error) = written {
@@ -359,7 +369,11 @@ extension WorkspaceModel {
         } else {
             await MirrorWrites.shared.enter()
             let created = Result {
-                try FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                try Self.makeContainedFolders(directory, in: root)
+                let parent = try Self.containedParent(relativePath, in: root)
+                guard mkdirat(parent.descriptor, parent.name, 0o777) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
             }
             MirrorWrites.shared.leave()
             if case let .failure(error) = created {
@@ -464,13 +478,7 @@ extension WorkspaceModel {
         } else {
             await MirrorWrites.shared.enter()
             let moved = Result {
-                if caseOnly {
-                    guard Darwin.rename(oldURL.path, newURL.path) == 0 else {
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                    }
-                } else {
-                    try FileManager.default.moveItem(at: oldURL, to: newURL)
-                }
+                try Self.containedRename(relativePath, to: newRelativePath, in: root, caseOnly: caseOnly)
             }
             MirrorWrites.shared.leave()
             if case let .failure(error) = moved {
@@ -549,7 +557,11 @@ extension WorkspaceModel {
             } else {
                 let destURL = root.appendingPathComponent(destRel).standardizedFileURL
                 await MirrorWrites.shared.enter()
-                let copied = Result { try FileManager.default.copyItem(at: sourceURL, to: destURL) }
+                let copied = Result {
+                    let parent = try Self.containedParent(destRel, in: root)
+                    // shortcut: copyItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+                    try withExtendedLifetime(parent) { try FileManager.default.copyItem(at: sourceURL, to: destURL) }
+                }
                 MirrorWrites.shared.leave()
                 switch copied {
                 case .success:
@@ -596,10 +608,8 @@ extension WorkspaceModel {
         for rel in targets {
             let url = root.appendingPathComponent(rel).standardizedFileURL
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
-            var resulting: NSURL?
             do {
-                try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
-                if let trashedURL = resulting as URL? {
+                if let trashedURL = try Self.trashContained(url, in: root) {
                     trashedPairs.append((url, trashedURL))
                 }
             } catch {
@@ -732,7 +742,6 @@ extension WorkspaceModel {
                 isDirectory: item.isDirectory
             ) else { continue }
 
-            let srcURL = root.appendingPathComponent(item.sourcePath).standardizedFileURL
             let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
             if let remote {
                 do {
@@ -750,15 +759,12 @@ extension WorkspaceModel {
             } else {
                 await MirrorWrites.shared.enter()
                 let result = Result {
-                    try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path) {
-                        var trashed: NSURL?
-                        try FileManager.default.trashItem(at: dstURL, resultingItemURL: &trashed)
-                        if let trashedURL = trashed as URL? {
-                            replacedTrashPairs.append((dstURL, trashedURL))
-                        }
+                    try Self.makeContainedFolders(WorkspacePathRules.parentDirectory(of: item.destinationPath), in: root)
+                    if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path),
+                       let trashedURL = try Self.trashContained(dstURL, in: root) {
+                        replacedTrashPairs.append((dstURL, trashedURL))
                     }
-                    try FileManager.default.moveItem(at: srcURL, to: dstURL)
+                    try Self.containedRename(item.sourcePath, to: item.destinationPath, in: root)
                 }
                 MirrorWrites.shared.leave()
                 switch result {
@@ -890,18 +896,22 @@ extension WorkspaceModel {
             let dstURL = root.appendingPathComponent(item.destinationPath).standardizedFileURL
             await MirrorWrites.shared.enter()
             var result = Result {
-                try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path) {
-                    var trashed: NSURL?
-                    try FileManager.default.trashItem(at: dstURL, resultingItemURL: &trashed)
-                    if let trashedURL = trashed as URL? {
-                        replacedTrashPairs.append((dstURL, trashedURL))
-                    }
+                try Self.makeContainedFolders(WorkspacePathRules.parentDirectory(of: item.destinationPath), in: root)
+                if item.replacesExisting, FileManager.default.fileExists(atPath: dstURL.path),
+                   let trashedURL = try Self.trashContained(dstURL, in: root) {
+                    replacedTrashPairs.append((dstURL, trashedURL))
                 }
             }
             if case .success = result {
                 // A large folder copies off the main actor so the window keeps responding.
-                result = await Task.detached { Result { try FileManager.default.copyItem(at: srcURL, to: dstURL) } }.value
+                let destination = item.destinationPath
+                result = await Task.detached {
+                    Result {
+                        let parent = try Self.containedParent(destination, in: root)
+                        // shortcut: copyItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+                        try withExtendedLifetime(parent) { try FileManager.default.copyItem(at: srcURL, to: dstURL) }
+                    }
+                }.value
             }
             MirrorWrites.shared.leave()
             switch result {
@@ -931,16 +941,25 @@ extension WorkspaceModel {
                 }
             } catch {
                 // Roll back the local mirror if the remote upload failed so mirror and device stay consistent.
+                var unrestored: [String] = []
                 await MirrorWrites.shared.enter()
                 for url in copiedURLs where FileManager.default.fileExists(atPath: url.path) {
-                    try? FileManager.default.removeItem(at: url)
+                    do {
+                        let parent = try Self.containedParent(try Self.relativePath(for: url, root: root).rawValue, in: root)
+                        // shortcut: removeItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+                        try withExtendedLifetime(parent) { try FileManager.default.removeItem(at: url) }
+                    } catch {
+                        unrestored.append(url.lastPathComponent)
+                    }
                 }
                 for pair in replacedTrashPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
                     && !FileManager.default.fileExists(atPath: pair.original.path) {
-                    try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+                    if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+                        unrestored.append(pair.original.lastPathComponent)
+                    }
                 }
                 MirrorWrites.shared.leave()
-                workspaceOperationNotice = error.localizedDescription
+                workspaceOperationNotice = ([error.localizedDescription] + Self.unrestoredNotice(unrestored)).joined(separator: " ")
                 await rescanProjectNow()
                 return false
             }
@@ -1134,10 +1153,10 @@ extension WorkspaceModel {
                 } else {
                     await MirrorWrites.shared.enter()
                     let written = FoundationAtomicDocumentStore().save(
-                        text: snapshot.text, to: url, expectedBaselineHash: snapshot.diskBaselineHash
+                        text: snapshot.text, to: url, expectedBaselineHash: snapshot.diskBaselineHash, inside: migration.root
                     )
                     MirrorWrites.shared.leave()
-                    guard case .saved = written else {
+                    guard case .saved? = written else {
                         // The draft stays in its session, so closing or quitting still asks about it.
                         workspaceOperationNotice = "The unsaved changes in \(oldPath.rawValue) could not be saved to \(url.lastPathComponent)."
                         continue
@@ -1231,51 +1250,32 @@ extension WorkspaceModel {
         moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
     ) async -> (updates: [TeXReferenceFileUpdate], originals: [String: String]) {
         guard let root = projectURL, !moves.isEmpty else { return ([], [:]) }
-        let texURLs = projectFiles.filter { $0.pathExtension.lowercased() == "tex" }
-        var workingTexts: [String: String] = [:]
-        var originalTexts: [String: String] = [:]
-        for url in texURLs {
+        let inventory = Set(projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue })
+        var openTexts: [String: String] = [:]
+        var closedFiles: [(path: String, url: URL)] = []
+        for url in projectFiles where url.pathExtension.lowercased() == "tex" {
             guard let rel = try? Self.relativePath(for: url, root: root).rawValue else { continue }
-            let text: String?
             if url.standardizedFileURL == activeDocumentURL?.standardizedFileURL,
                let live = environment?.editor.text {
-                text = live
+                openTexts[rel] = live
             } else if let openText = await openDocumentText(url) {
-                text = openText
+                openTexts[rel] = openText
             } else {
-                text = try? Self.readExactUTF8(url)
-            }
-            if let text {
-                workingTexts[rel] = text
-                originalTexts[rel] = text
+                closedFiles.append((rel, url))
             }
         }
-        let buildRootRel = buildSourceRelativePath() ?? ""
-        let buildRootDir = WorkspacePathRules.parentDirectory(of: buildRootRel)
-        var accumulatedEdits: [String: [TeXReferenceEdit]] = [:]
-
-        for move in moves {
-            let step = TeXReferenceUpdater.planUpdates(
-                files: workingTexts,
-                oldPath: move.oldPath,
-                newPath: move.newPath,
-                isDirectory: move.isDirectory,
-                buildRootDirectory: buildRootDir
+        let buildRootDir = WorkspacePathRules.parentDirectory(of: buildSourceRelativePath() ?? "")
+        // Closed files are read, and every source is scanned once for all the moves, off the main actor.
+        return await Task.detached(priority: .userInitiated) { [openTexts, closedFiles] in
+            var texts = openTexts
+            for file in closedFiles {
+                if let text = try? Self.readExactUTF8(file.url) { texts[file.path] = text }
+            }
+            let updates = TeXReferenceUpdater.planUpdates(
+                files: texts, moves: moves, existingPaths: inventory, buildRootDirectory: buildRootDir
             )
-            for update in step {
-                workingTexts[update.fileRelativePath] = update.updatedText
-                accumulatedEdits[update.fileRelativePath, default: []].append(contentsOf: update.edits)
-            }
-        }
-
-        let updates: [TeXReferenceFileUpdate] = accumulatedEdits.keys.sorted().compactMap { filePath in
-            guard let finalText = workingTexts[filePath],
-                  let original = originalTexts[filePath],
-                  finalText != original,
-                  let edits = accumulatedEdits[filePath], !edits.isEmpty else { return nil }
-            return TeXReferenceFileUpdate(fileRelativePath: filePath, edits: edits, updatedText: finalText)
-        }
-        return (updates, originalTexts)
+            return (updates: updates, originals: texts)
+        }.value
     }
 
     private func applyTeXReferenceUpdates(
@@ -1287,6 +1287,7 @@ extension WorkspaceModel {
         var modifiedPaths: Set<String> = []
         var skippedConflicted: [String] = []
         var skippedChanged: [String] = []
+        var skippedOutside: [String] = []
         var failed: [String] = []
         // A buffer with unsaved edits takes the update in memory only and stays unsaved, as on Linux.
         await environment?.editor.flushPendingChanges()
@@ -1325,6 +1326,12 @@ extension WorkspaceModel {
                 skippedChanged.append(currentRel)
                 continue
             }
+            // An open tab is saved later through a store that follows a leaf link:
+            // a file leading outside the project is left alone, as a closed one is.
+            guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else {
+                skippedOutside.append(currentRel)
+                continue
+            }
             await fileOperationProbe?("referencesChecked:\(currentRel)")
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
                 let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
@@ -1360,13 +1367,14 @@ extension WorkspaceModel {
                 // Checked again under the gate: the file may change while this write waits for a sync commit.
                 await MirrorWrites.shared.enter()
                 let written = FoundationAtomicDocumentStore().save(
-                    text: update.updatedText, to: url, expectedBaselineHash: .hashing(original)
+                    text: update.updatedText, to: url, expectedBaselineHash: .hashing(original), inside: root
                 )
                 MirrorWrites.shared.leave()
                 switch written {
-                case .saved: modifiedPaths.insert(currentRel)
-                case .staleBaseline: skippedChanged.append(currentRel)
-                case .permissionFailure, .interruptedWrite: failed.append(currentRel)
+                case .saved?: modifiedPaths.insert(currentRel)
+                case .staleBaseline?: skippedChanged.append(currentRel)
+                case .permissionFailure?, .interruptedWrite?: failed.append(currentRel)
+                case nil: skippedOutside.append(currentRel)
                 }
             }
         }
@@ -1399,6 +1407,9 @@ extension WorkspaceModel {
         }
         if !skippedChanged.isEmpty {
             problems.append("Skipped reference updates in file(s) that changed meanwhile: \(skippedChanged.joined(separator: ", ")).")
+        }
+        if !skippedOutside.isEmpty {
+            problems.append("Skipped reference updates in file(s) that lead outside the project folder: \(skippedOutside.joined(separator: ", ")).")
         }
         if !problems.isEmpty {
             workspaceOperationNotice = problems.joined(separator: " ")
@@ -1462,19 +1473,23 @@ extension WorkspaceModel {
         let rels = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
         guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return false }
         box.trashedCreatedPairs = []
+        var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for url in box.createdURLs where FileManager.default.fileExists(atPath: url.path) {
-            var res: NSURL?
-            if (try? FileManager.default.trashItem(at: url, resultingItemURL: &res)) != nil,
-               let trashedURL = res as URL? {
+            if let trashedURL = try? Self.trashContained(url, in: root) {
                 box.trashedCreatedPairs.append((url, trashedURL))
+            } else {
+                unrestored.append(url.lastPathComponent)
             }
         }
         for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
             && !FileManager.default.fileExists(atPath: pair.original.path) {
-            try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+            if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+                unrestored.append(pair.original.lastPathComponent)
+            }
         }
         MirrorWrites.shared.leave()
+        noteUnrestored(unrestored)
         await rescanProjectNow()
         refreshGit()
         return true
@@ -1485,22 +1500,25 @@ extension WorkspaceModel {
         let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
         guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root) else { return false }
         var restoredReplaced: [(original: URL, trashed: URL)] = []
+        var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
-            var res: NSURL?
-            if (try? FileManager.default.trashItem(at: pair.original, resultingItemURL: &res)) != nil,
-               let trashedURL = res as URL? {
+            if let trashedURL = try? Self.trashContained(pair.original, in: root) {
                 restoredReplaced.append((pair.original, trashedURL))
+            } else {
+                unrestored.append(pair.original.lastPathComponent)
             }
         }
         if !restoredReplaced.isEmpty { box.replacedPairs = restoredReplaced }
         for pair in box.trashedCreatedPairs {
             guard FileManager.default.fileExists(atPath: pair.trashed.path),
                   !FileManager.default.fileExists(atPath: pair.original.path) else { continue }
-            try? FileManager.default.createDirectory(at: pair.original.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+            if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+                unrestored.append(pair.original.lastPathComponent)
+            }
         }
         MirrorWrites.shared.leave()
+        noteUnrestored(unrestored)
         await rescanProjectNow()
         workspaceSelectRequest = box.createdURLs.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
         refreshGit()
@@ -1530,6 +1548,7 @@ extension WorkspaceModel {
     private func performRestoreFromTrash(_ box: UndoTrashedItemsBox) async -> Bool {
         guard let root = projectURL, remote == nil, ensureWritableProject() else { return false }
         var restored: [String] = []
+        var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for pair in box.pairs {
             guard FileManager.default.fileExists(atPath: pair.trashed.path) else { continue }
@@ -1540,16 +1559,15 @@ extension WorkspaceModel {
                 )
                 continue
             }
-            try? FileManager.default.createDirectory(
-                at: pair.original.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            if (try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)) != nil,
+            if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) != nil,
                let rel = try? Self.relativePath(for: pair.original, root: root).rawValue {
                 restored.append(rel)
+            } else {
+                unrestored.append(pair.original.lastPathComponent)
             }
         }
         MirrorWrites.shared.leave()
+        noteUnrestored(unrestored)
         await rescanProjectNow()
         if !restored.isEmpty { workspaceSelectRequest = restored }
         refreshGit()
@@ -1561,15 +1579,17 @@ extension WorkspaceModel {
         let rels = box.pairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
         guard await confirmAndCloseAffectedOpenDocuments(for: rels, root: root) else { return false }
         var updatedPairs: [(original: URL, trashed: URL)] = []
+        var unrestored: [String] = []
         await MirrorWrites.shared.enter()
         for pair in box.pairs where FileManager.default.fileExists(atPath: pair.original.path) {
-            var res: NSURL?
-            if (try? FileManager.default.trashItem(at: pair.original, resultingItemURL: &res)) != nil,
-               let trashedURL = res as URL? {
+            if let trashedURL = try? Self.trashContained(pair.original, in: root) {
                 updatedPairs.append((pair.original, trashedURL))
+            } else {
+                unrestored.append(pair.original.lastPathComponent)
             }
         }
         MirrorWrites.shared.leave()
+        noteUnrestored(unrestored)
         if !updatedPairs.isEmpty { box.pairs = updatedPairs }
         await rescanProjectNow()
         refreshGit()
@@ -1608,16 +1628,17 @@ extension WorkspaceModel {
 
         var executed: [(oldPath: String, newPath: String, isDirectory: Bool)] = []
         var newlyTrashedReplaced: [(original: URL, trashed: URL)] = []
+        var unrestored: [String] = []
 
         if forward {
             let replaced = box.replacedPairs.compactMap { try? Self.relativePath(for: $0.original, root: root).rawValue }
             guard await confirmAndCloseAffectedOpenDocuments(for: replaced, root: root, insideFileOperation: true) else { return false }
             await MirrorWrites.shared.enter()
             for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.original.path) {
-                var res: NSURL?
-                if (try? FileManager.default.trashItem(at: pair.original, resultingItemURL: &res)) != nil,
-                   let trashedURL = res as URL? {
+                if let trashedURL = try? Self.trashContained(pair.original, in: root) {
                     newlyTrashedReplaced.append((pair.original, trashedURL))
+                } else {
+                    unrestored.append(pair.original.lastPathComponent)
                 }
             }
             MirrorWrites.shared.leave()
@@ -1653,14 +1674,8 @@ extension WorkspaceModel {
             }
             await MirrorWrites.shared.enter()
             let moved = Result {
-                try FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if caseOnly {
-                    guard Darwin.rename(srcURL.path, dstURL.path) == 0 else {
-                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                    }
-                } else {
-                    try FileManager.default.moveItem(at: srcURL, to: dstURL)
-                }
+                try Self.makeContainedFolders(WorkspacePathRules.parentDirectory(of: step.to), in: root)
+                try Self.containedRename(step.from, to: step.to, in: root, caseOnly: caseOnly)
             }
             MirrorWrites.shared.leave()
             if case .success = moved {
@@ -1668,6 +1683,7 @@ extension WorkspaceModel {
                 executed.append((step.from, step.to, step.isDirectory))
             } else {
                 await restorePreparedOpenDocuments(migration, moved: false)
+                unrestored.append(step.from)
             }
         }
 
@@ -1675,10 +1691,13 @@ extension WorkspaceModel {
             await MirrorWrites.shared.enter()
             for pair in box.replacedPairs where FileManager.default.fileExists(atPath: pair.trashed.path)
                 && !FileManager.default.fileExists(atPath: pair.original.path) {
-                try? FileManager.default.moveItem(at: pair.trashed, to: pair.original)
+                if (try? Self.restoreContained(pair.trashed, to: pair.original, in: root)) == nil {
+                    unrestored.append(pair.original.lastPathComponent)
+                }
             }
             MirrorWrites.shared.leave()
         }
+        noteUnrestored(unrestored)
 
         await rescanProjectNow()
 
@@ -1789,6 +1808,71 @@ extension WorkspaceModel {
         var stA = stat(), stB = stat()
         return lstat(a.path, &stA) == 0 && lstat(b.path, &stB) == 0
             && stA.st_dev == stB.st_dev && stA.st_ino == stB.st_ino
+    }
+
+    private static func unrestoredNotice(_ names: [String]) -> [String] {
+        names.isEmpty ? [] : ["Could not move: \(names.joined(separator: ", "))."]
+    }
+
+    /// Names, in the notice, the items an Undo, Redo or rollback could not move.
+    private func noteUnrestored(_ names: [String]) {
+        if !names.isEmpty { workspaceOperationNotice = Self.unrestoredNotice(names).joined() }
+    }
+
+    /// The open folder that holds `relativePath`, reached from `root` without following a link,
+    /// so a folder swapped for a link since the sidebar listed it cannot lead a change outside.
+    private nonisolated static func containedParent(_ relativePath: String, in root: URL) throws -> ContainedParent {
+        guard let parent = ProjectContainment.openParent(of: relativePath, in: root) else {
+            throw WorkspaceContainmentError(path: relativePath)
+        }
+        return parent
+    }
+
+    /// Creates the missing folders of `relativeDirectory`, each inside the one before.
+    private nonisolated static func makeContainedFolders(_ relativeDirectory: String, in root: URL) throws {
+        var made = ""
+        for name in relativeDirectory.split(separator: "/").map(String.init) {
+            made = WorkspacePathRules.join(directory: made, name: name)
+            let parent = try containedParent(made, in: root)
+            guard mkdirat(parent.descriptor, parent.name, 0o777) == 0 || errno == EEXIST else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+    }
+
+    /// Renames within the project through folders opened without following links. Only a
+    /// case-only rename, which names the same file, may replace an existing destination.
+    private nonisolated static func containedRename(
+        _ source: String, to destination: String, in root: URL, caseOnly: Bool = false
+    ) throws {
+        let from = try containedParent(source, in: root)
+        let to = try containedParent(destination, in: root)
+        let renamed = caseOnly
+            ? renameat(from.descriptor, from.name, to.descriptor, to.name)
+            : renameatx_np(from.descriptor, from.name, to.descriptor, to.name, UInt32(RENAME_EXCL))
+        guard renamed == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    }
+
+    /// Moves a project item to the Trash after checking that its folders are still inside the project.
+    private nonisolated static func trashContained(_ url: URL, in root: URL) throws -> URL? {
+        let parent = try containedParent(try relativePath(for: url, root: root).rawValue, in: root)
+        var resulting: NSURL?
+        // shortcut: trashItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+        try withExtendedLifetime(parent) {
+            try FileManager.default.trashItem(at: url, resultingItemURL: &resulting)
+        }
+        return resulting as URL?
+    }
+
+    /// Moves `trashed` back to `original`, recreating its folders inside the project.
+    private nonisolated static func restoreContained(_ trashed: URL, to original: URL, in root: URL) throws {
+        let rel = try relativePath(for: original, root: root).rawValue
+        try makeContainedFolders(WorkspacePathRules.parentDirectory(of: rel), in: root)
+        let parent = try containedParent(rel, in: root)
+        // shortcut: moveItem acts by path; a swap inside the call window is not caught, upgrade if NSFileManager gains an fd form.
+        try withExtendedLifetime(parent) {
+            try FileManager.default.moveItem(at: trashed, to: original)
+        }
     }
 
     private static func collectRelativeEntries(under url: URL, root: URL) -> (files: [String], emptyDirectories: [String]) {

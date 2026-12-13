@@ -101,6 +101,60 @@ final class EditorMacAdapterLayoutTests: XCTestCase {
         XCTAssertTrue(scroll.isFindBarVisible)
     }
 
+    /// Caret chrome can remove a find wash off screen; it is back once the match scrolls into view.
+    @MainActor
+    func testFindWashReturnsWhenAClearedMatchScrollsIntoView() async throws {
+        _ = NSApplication.shared
+        let pasteboard = NSPasteboard(name: .find)
+        let saved = (pasteboard.types ?? []).compactMap { type in pasteboard.data(forType: type).map { (type, $0) } }
+        pasteboard.clearContents()
+        defer {
+            pasteboard.clearContents()
+            for (type, data) in saved { pasteboard.setData(data, forType: type) }
+        }
+        let adapter = try await EditorMacAdapter.make(session: EditableDocumentSession(text: String(repeating: "cat line\n", count: 400)))
+        let view = adapter.textView
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 200))
+        scroll.documentView = view
+        let window = NSWindow(contentRect: scroll.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = scroll
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        func fields(_ root: NSView) -> [NSTextField] {
+            (root as? NSTextField).map { [$0] } ?? root.subviews.flatMap { fields($0) }
+        }
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.tag = NSTextFinder.Action.showFindInterface.rawValue
+        view.performFindPanelAction(item)
+        try await Task.sleep(for: .milliseconds(100))
+        let bar = try XCTUnwrap(scroll.findBarView)
+        let query = try XCTUnwrap(fields(bar).first { $0.isEditable && !$0.isHiddenOrHasHiddenAncestor })
+        let count = try XCTUnwrap(fields(bar).first { $0.accessibilityIdentifier() == "pitex.search.count" })
+        query.selectText(nil)
+        let fieldEditor = try XCTUnwrap(query.currentEditor() as? NSTextView)
+        fieldEditor.insertText("cat", replacementRange: NSRange(location: 0, length: fieldEditor.string.utf16.count))
+        for _ in 0..<200 {
+            if count.stringValue.hasSuffix("/ 400") { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(count.stringValue.hasSuffix("/ 400"), count.stringValue)
+        let manager = try XCTUnwrap(view.layoutManager)
+        let last = (view.string as NSString).range(of: "cat", options: .backwards)
+        func background() -> Any? { manager.temporaryAttribute(.backgroundColor, atCharacterIndex: last.location, effectiveRange: nil) }
+        view.setSelectedRange(NSRange(location: 1, length: 0))
+        view.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNotNil(background(), "every match starts washed")
+        // As MultiCursorController.clearHighlights does for a secondary selection off screen.
+        manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: last)
+        view.setSelectedRange(NSRange(location: 2, length: 0))
+        try await Task.sleep(for: .milliseconds(100))
+        view.scrollRangeToVisible(last)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNotNil(background(), "the cleared match is washed again once visible")
+    }
+
     @MainActor
     func testNativeDigitsAndDeletionWithCapsLock() async throws {
         _ = NSApplication.shared

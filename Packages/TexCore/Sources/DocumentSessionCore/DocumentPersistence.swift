@@ -89,38 +89,77 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
     ) -> DocumentSaveOutcome {
         // Write through a symlinked file (refs.bib -> ~/bib/library.bib): the rename below would replace the link.
         // A failure names the file the user opened, not the link's target.
-        let opened = url
         let isLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
-        let url = isLink ? url.resolvingSymlinksInPath() : url
-        let local = PersistedDocument(text: text)
-        let parent = url.deletingLastPathComponent()
-        let temporaryURL = parent.appendingPathComponent(
-            ".\(url.lastPathComponent).texspark-\(UUID().uuidString).tmp",
-            isDirectory: false
+        let destination = isLink ? url.resolvingSymlinksInPath() : url
+        let folder = destination.deletingLastPathComponent().path.withCString { open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        guard folder >= 0 else { return saveFailure(POSIXPersistenceError(code: errno), path: url.path) }
+        defer { _ = close(folder) }
+        return save(
+            text: text, in: folder, name: destination.lastPathComponent,
+            expectedBaselineHash: expectedBaselineHash, reportedPath: url.path
         )
+    }
+
+    /// Saves an edit made across the project (Replace All, TODO and label
+    /// edits, reference updates) only where it stays inside `root`: nil,
+    /// with nothing written, when `url` or a folder on its way leads outside
+    /// `root` now, or a folder on the way turns into a link before the write.
+    /// A link to a file inside the project writes that file.
+    public func save(
+        text: String,
+        to url: URL,
+        expectedBaselineHash: DiskContentHash?,
+        inside root: URL
+    ) -> DocumentSaveOutcome? {
+        guard let relative = ProjectContainment.resolvedRelativePath(of: url, in: root),
+              let parent = ProjectContainment.openParent(of: relative, in: root) else { return nil }
+        var info = stat()
+        if fstatat(parent.descriptor, parent.name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFLNK {
+            return nil
+        }
+        return save(
+            text: text, in: parent.descriptor, name: parent.name,
+            expectedBaselineHash: expectedBaselineHash, reportedPath: url.path
+        )
+    }
+
+    /// Writes `name` inside the open folder `folder` through a temporary
+    /// sibling and a rename, never following a link at `name`.
+    private func save(
+        text: String,
+        in folder: Int32,
+        name: String,
+        expectedBaselineHash: DiskContentHash?,
+        reportedPath: String
+    ) -> DocumentSaveOutcome {
+        let local = PersistedDocument(text: text)
+        // Fixed length, so a legal name of up to 255 bytes still leaves room for its sibling.
+        let temporaryName = ".pitex-\(UUID().uuidString).tmp"
+        var existing = stat()
+        let exists = fstatat(folder, name, &existing, AT_SYMLINK_NOFOLLOW) == 0
         // The rename below needs only the folder's write permission; never replace a file the user cannot write.
-        if FileManager.default.fileExists(atPath: url.path), !FileManager.default.isWritableFile(atPath: url.path) {
-            return .permissionFailure(path: opened.path)
+        if exists, faccessat(folder, name, W_OK, 0) != 0 {
+            return .permissionFailure(path: reportedPath)
         }
         var ownsTemporaryFile = false
 
         defer {
             if ownsTemporaryFile {
-                try? FileManager.default.removeItem(at: temporaryURL)
+                _ = unlinkat(folder, temporaryName, 0)
             }
         }
 
         do {
-            try Data().write(to: temporaryURL, options: .withoutOverwriting)
+            let descriptor = openat(folder, temporaryName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
+            guard descriptor >= 0 else { throw POSIXPersistenceError(code: errno) }
             ownsTemporaryFile = true
-            // Give the still-empty file the destination's mode so the rename
-            // does not widen a private file's access or drop executable bits.
-            if let mode = try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] {
-                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: temporaryURL.path)
-            }
-
-            let handle = try FileHandle(forWritingTo: temporaryURL)
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             do {
+                // Give the file the destination's mode so the rename
+                // does not widen a private file's access or drop executable bits.
+                if exists, fchmod(descriptor, existing.st_mode & 0o7777) != 0 {
+                    throw POSIXPersistenceError(code: errno)
+                }
                 try handle.write(contentsOf: Data(text.utf8))
                 try handle.synchronize()
                 try handle.close()
@@ -129,12 +168,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 throw error
             }
 
-            let observedDisk: PersistedDocument?
-            if FileManager.default.fileExists(atPath: url.path) {
-                observedDisk = try readDocument(at: url)
-            } else {
-                observedDisk = nil
-            }
+            let observedDisk = try readDocument(named: name, in: folder)
 
             guard observedDisk?.hash == expectedBaselineHash,
                   (observedDisk != nil) == (expectedBaselineHash != nil) else {
@@ -147,13 +181,30 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
                 )
             }
 
-            try atomicRename(from: temporaryURL, to: url)
+            guard renameat(folder, temporaryName, folder, name) == 0 else {
+                throw POSIXPersistenceError(code: errno)
+            }
             ownsTemporaryFile = false
-            try synchronizeDirectory(parent)
+            try synchronizeDirectory(folder)
             return .saved(local)
         } catch {
-            return saveFailure(error, path: opened.path)
+            return saveFailure(error, path: reportedPath)
         }
+    }
+
+    /// The document at `name` in `folder`, or nil when there is none.
+    private func readDocument(named name: String, in folder: Int32) throws -> PersistedDocument? {
+        let descriptor = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXPersistenceError(code: errno)
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let data = try handle.readToEnd() ?? Data()
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw PersistenceInternalError.invalidUTF8
+        }
+        return PersistedDocument(text: text)
     }
 
     private func readDocument(at url: URL) throws -> PersistedDocument {
@@ -164,24 +215,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         return PersistedDocument(text: text)
     }
 
-    private func atomicRename(from source: URL, to destination: URL) throws {
-        let result = source.path.withCString { sourcePath in
-            destination.path.withCString { destinationPath in
-                rename(sourcePath, destinationPath)
-            }
-        }
-        guard result == 0 else {
-            throw POSIXPersistenceError(code: errno)
-        }
-    }
-
-    private func synchronizeDirectory(_ directory: URL) throws {
-        let descriptor = directory.path.withCString { open($0, O_RDONLY) }
-        guard descriptor >= 0 else {
-            throw POSIXPersistenceError(code: errno)
-        }
-        defer { _ = close(descriptor) }
-
+    private func synchronizeDirectory(_ descriptor: Int32) throws {
         guard fsync(descriptor) == 0 else {
             let code = errno
             #if canImport(Darwin)

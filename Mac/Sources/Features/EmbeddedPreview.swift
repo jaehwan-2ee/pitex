@@ -44,8 +44,10 @@ struct EmbeddedPreviewPublication: Sendable {
     /// whose metadata sits where the SyncTeX runner reads it.
     let synctex: URL?
     /// PDF bytes read off the main actor; nil when the artifact is missing,
-    /// not a PDF or outside the session directory.
+    /// not a PDF, outside the session directory or over the preview cap.
     let bytes: Data?
+    /// The artifact is over `WorkspaceModel.maxPreviewPDFBytes`, left unread.
+    var oversized = false
 }
 
 enum EmbeddedPreviewEvent: Sendable {
@@ -289,9 +291,13 @@ final class EmbeddedPreviewSession: @unchecked Sendable {
         case "published":
             guard let seq = wire.seq, let generation = wire.generation else { return nil }
             let pdf = URL(fileURLWithPath: wire.pdf ?? "").standardizedFileURL
-            let bytes: Data? = owns(pdf) ? (try? Data(contentsOf: pdf)).flatMap {
-                $0.starts(with: Data("%PDF".utf8)) ? $0 : nil
-            } : nil
+            var info = stat()
+            let found = owns(pdf) && stat(pdf.path, &info) == 0
+            let oversized = found && info.st_size > off_t(WorkspaceModel.maxPreviewPDFBytes)
+            let bytes: Data? = found && !oversized
+                ? (try? Data(contentsOf: pdf)).flatMap {
+                    $0.count <= WorkspaceModel.maxPreviewPDFBytes && $0.starts(with: Data("%PDF".utf8)) ? $0 : nil
+                } : nil
             // The SyncTeX runner reads `<pdf stem>.synctex`; anything else,
             // or a stale-tail (non-coherent) publication, binds nothing.
             let synctex: URL? = wire.synctex.map { URL(fileURLWithPath: $0).standardizedFileURL }.flatMap {
@@ -301,7 +307,7 @@ final class EmbeddedPreviewSession: @unchecked Sendable {
             return .published(EmbeddedPreviewPublication(
                 seq: seq, generation: generation, complete: wire.complete ?? false,
                 errors: wire.errors ?? 0, firstError: wire.firstError, warnings: wire.warnings, pdf: pdf,
-                synctex: synctex, bytes: bytes
+                synctex: synctex, bytes: bytes, oversized: oversized
             ))
         case "failed":
             return .failed(generation: wire.generation ?? 0, message: wire.message ?? "")
@@ -384,7 +390,7 @@ private final class EmbeddedPreviewEventSink: @unchecked Sendable {
 }
 
 /// What a flush sends, minus what cannot change the helper's result: the project and main file, the edit revision, and the content hash of every
-/// open source TeX reads from the editor (`liveCompileExtensions`). Dirtiness is not part of it (a save leaves the hash alone); the revision is (an edit
+/// open source TeX reads from the editor (`BuildInputs`). Dirtiness is not part of it (a save leaves the hash alone); the revision is (an edit
 /// followed by its undo restores the hash but is two edits). An update with the same key as the last SENT one tells the helper nothing new.
 struct EmbeddedFlushKey: Equatable {
     let root: String
@@ -563,7 +569,7 @@ extension WorkspaceModel {
             let revision = embeddedPreview.ledger.editRevision
             var sources: [EmbeddedSource] = []
             for session in registeredSessions
-            where Self.liveCompileExtensions.contains((session.path.rawValue as NSString).pathExtension.lowercased()) {
+            where BuildInputs.contains(session.path.rawValue) {
                 let snapshot: DocumentSessionCore.DocumentSnapshot
                 if let active, active.path == session.path {
                     snapshot = active
@@ -717,6 +723,8 @@ extension WorkspaceModel {
             }
             // seq 0: nothing publishable is current for it (a failed or
             // partial pass) — a failure message on screen stays.
+            // An over-cap PDF's note stays until the next edit is sent.
+            if case .unavailable = embeddedPreviewStatus { return }
             if seq != 0, generation >= state.ledger.generation, state.ledger.displayed?.complete ?? true {
                 setEmbeddedPreviewStatus(displayedEmbeddedStatus())
             }
@@ -754,6 +762,13 @@ extension WorkspaceModel {
               projectURL == session.root,
               buildSourceRelativePath() == session.mainRelative else {
             session.release(publication.seq)
+            // The older preview is not left on screen marked as updating with no reason.
+            if publication.oversized, projectURL == session.root, publication.generation >= state.ledger.generation {
+                setEmbeddedPreviewStatus(.unavailable(
+                    BuildOrchestrator.tooLargeToPreview(publication.pdf.lastPathComponent)
+                        + " Build it and open the PDF in another PDF viewer."
+                ))
+            }
             return
         }
         switch state.ledger.accept(seq: publication.seq, generation: publication.generation,

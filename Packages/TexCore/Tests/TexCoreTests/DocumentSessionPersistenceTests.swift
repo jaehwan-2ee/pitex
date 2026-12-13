@@ -623,6 +623,51 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "original")
     }
 
+    func testSaveWorksForNamesUpToTheFileSystemLimit() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = FoundationAtomicDocumentStore()
+        var names: [String] = []
+        for length in [184, 224, 255] {
+            names.append(String(repeating: "a", count: length - 4) + ".tex")
+            names.append(String(repeating: "π", count: (length - 4) / 2) + String(repeating: "b", count: length % 2) + ".tex")
+        }
+
+        for name in names {
+            XCTAssert([184, 224, 255].contains(name.utf8.count), "\(name.utf8.count)")
+            let fileURL = root.appendingPathComponent(name)
+            try "baseline".write(to: fileURL, atomically: false, encoding: .utf8)
+
+            XCTAssertEqual(
+                store.save(text: "edit", to: fileURL, expectedBaselineHash: .hashing("baseline")),
+                .saved(PersistedDocument(text: "edit")), "\(name.utf8.count) bytes"
+            )
+            XCTAssertEqual(
+                store.save(text: "second", to: fileURL, expectedBaselineHash: .hashing("edit"), inside: root),
+                .saved(PersistedDocument(text: "second")), "\(name.utf8.count) bytes inside root"
+            )
+            guard case .staleBaseline = store.save(text: "late", to: fileURL, expectedBaselineHash: .hashing("edit")) else {
+                return XCTFail("Expected stale baseline for \(name.utf8.count) bytes")
+            }
+            XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "second")
+        }
+
+        let longest = String(repeating: "c", count: 251) + ".bib"
+        let target = root.appendingPathComponent(longest)
+        let link = root.appendingPathComponent(String(repeating: "d", count: 251) + ".bib")
+        try "baseline".write(to: target, atomically: false, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: longest)
+        XCTAssertEqual(
+            store.save(text: "linked", to: link, expectedBaselineHash: .hashing("baseline")),
+            .saved(PersistedDocument(text: "linked"))
+        )
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "linked")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), longest)
+
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertEqual(Set(remaining), Set(names + [longest, link.lastPathComponent]))
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("texspark-tests-\(UUID().uuidString)", isDirectory: true)

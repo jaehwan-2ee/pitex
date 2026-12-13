@@ -221,16 +221,22 @@
 "search.project.preview" = "%2$ld개 파일의 %1$ld개 항목을 바꾸시겠습니까?";
 "search.project.replaced" = "%2$ld개 파일에서 %1$ld개 항목을 바꿨습니다.";
 "search.project.skipped" = "%ld개 파일 건너뜀(저장하지 않은 변경 사항)";
+"search.project.outside" = "%ld개 파일 건너뜀(프로젝트 밖을 가리킴)";
 "project.write_failed" = "읽거나 저장할 수 없어 변경하지 못했습니다: %@";
+"project.write_outside" = "프로젝트 밖을 가리켜 변경하지 않았습니다: %@";
 "search.project.changed" = "미리 보기 이후에 바뀌어서 변경하지 않았습니다: %@";
 "project.read_only" = "이 프로젝트는 읽기 전용으로 열려 있어 파일을 변경하지 않았습니다.";
 "search.project.truncated" = "결과 일부만 표시(표시됨: %ld개)";
 "search.project.unsaved" = "저장하지 않은 변경 사항, 건너뜀";
+"search.project.outside_file" = "프로젝트 밖을 가리킴, 건너뜀";
 "todos.add_help" = "커서에 % TODO: 주석 추가";
 "todos.rename" = "이름 바꾸기";
 "todos.delete" = "삭제";
 "todos.toggle_help" = "완료 전환";
 "todos.stale" = "%@의 이 TODO가 변경되었습니다. 목록을 현재 파일 내용으로 새로 고쳤습니다.";
+"todos.dirty" = "%@에 저장하지 않은 변경 사항이 있어 TODO를 변경하지 않았습니다. 저장한 뒤 다시 시도하세요.";
+"todos.item_a11y" = "%1$@, %2$@";
+"todos.rename_a11y" = "TODO 이름 바꾸기: %@";
 
 "issues.filter.all" = "전체";
 "issues.filter.errors" = "오류";
@@ -846,6 +852,9 @@
 "assistant.rewind.done_files" = "대화를 되감고 %@을(를) 복원했습니다.";
 "assistant.rewind.failed" = "되감지 못했습니다: %@";
 "save.failed_title" = "변경 내용이 저장되지 않았습니다";
+"document.open_failed" = "%@을(를) 열 수 없습니다";
+"document.save_as_failed" = "%@을(를) 저장할 수 없습니다";
+"document.create_failed" = "새 문서를 만들 수 없습니다";
 "save.read_only_detail" = "%@ 파일이 읽기 전용이라 변경하지 않았습니다. 변경 내용은 편집기에 그대로 있습니다. 다른 이름으로 저장…을 선택해 새 파일로 보관하세요.";
 "save.failed_dismiss" = "확인";
 
@@ -905,6 +914,7 @@
 "navigation.rename_invalid" = "레이블은 비어 있을 수 없고 공백이나 { } , % \\ #를 포함할 수 없습니다.";
 "navigation.rename_exists" = "“%@” 레이블이 이미 있습니다.";
 "navigation.rename_dirty" = "먼저 “%@”를 저장하세요. 저장하지 않은 변경이 있고 이 레이블을 사용합니다.";
+"navigation.rename_changed" = "이름을 바꾸는 동안 변경되었거나 저장하지 않은 변경 사항이 생겨 바꾸지 않았습니다: %@";
 "navigation.renamed" = "파일 %2$@개에서 %1$@곳의 이름을 변경했습니다.";
 "navigation.rename_button" = "이름 변경";
 "navigation.cancel" = "취소";
@@ -939,6 +949,7 @@
 "submission.missing_figures" = "누락된 그림: %@";
 "submission.failed" = "내보내기 실패: %@";
 "submission.stale_bibliography" = "%@ 파일이 참고문헌보다 오래되었고 자동으로 갱신하지 못했습니다. ‘생성된 파일 정리’를 실행하고 프로젝트를 빌드한 다음 다시 내보내세요.";
+"submission.unreadable_input" = "%@ 파일을 읽을 수 없습니다. 파일이 아직 있는지 확인한 다음 다시 내보내세요.";
 "submission.unsaved_title" = "내보내기 전에 변경 사항을 저장할까요?";
 "submission.unsaved_detail" = "저장되지 않은 편집 내용이 있는 열린 문서가 있습니다. 최신 변경 사항이 제출 번들에 포함되도록 저장하세요.";
 "submission.save_and_export" = "저장 후 내보내기";

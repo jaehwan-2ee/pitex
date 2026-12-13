@@ -1,5 +1,6 @@
 import AppKit
 import BuildCore
+import DocumentSessionCore
 import GitCore
 import RemoteCore
 import SwiftUI
@@ -353,7 +354,7 @@ extension WorkspaceModel {
 
     func resolveGitConflict(_ change: GitChange, ours: Bool) {
         let checkout = ours ? GitSupport.checkoutOursArgs(change.path) : GitSupport.checkoutTheirsArgs(change.path)
-        gitOperation([checkout, GitSupport.stageArgs(change.path)])
+        gitRowOperation(change, [checkout, GitSupport.stageArgs(change.path)])
     }
 
     func dismissLineBlame() {
@@ -391,9 +392,11 @@ extension WorkspaceModel {
         let id = UUID()
         gitRuntime.blameID = id
         let remoteSync = remote?.sync
+        let origin = RequestOrigin(generation: projectGeneration, snapshot: documentSnapshot)
         gitRuntime.blameTask = Task { [weak self] in
             let out = await GitRunner.run(GitSupport.blameLineArgs(relPath, line: line), in: dir, remote: remoteSync)
-            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL, self.documentSaveState == .clean else { return }
+            guard let self, self.gitRuntime.blameID == id, self.activeDocumentURL == docURL, self.documentSaveState == .clean,
+                  origin.isCurrent(generation: self.projectGeneration, snapshot: self.documentSnapshot) else { return }
             guard out.code == 0, let info = GitSupport.parseBlamePorcelain(out.stdout) else {
                 self.activeLineBlame = nil
                 return
@@ -421,14 +424,33 @@ extension WorkspaceModel {
     func gitOperationAny(_ candidates: [[String]]) {
         let remoteSync = remote?.sync
         runGit(pullRemoteChanges: candidates.contains(where: GitSupport.changesWorktree)) { root in
-            var lastError: String?
-            for args in candidates {
-                guard !Task.isCancelled else { return "Git request cancelled" }
-                let result = await GitRunner.run(args, in: root, remote: remoteSync)
-                if result.code == 0 { return nil }
-                lastError = result.errorText
-            }
-            return lastError
+            await Self.firstSuccess(candidates, in: root, remote: remoteSync)
+        }
+    }
+
+    private nonisolated static func firstSuccess(_ candidates: [[String]], in root: URL, remote: RemoteSync?) async -> String? {
+        var lastError: String?
+        for args in candidates {
+            guard !Task.isCancelled else { return "Git request cancelled" }
+            let result = await GitRunner.run(args, in: root, remote: remote)
+            if result.code == 0 { return nil }
+            lastError = result.errorText
+        }
+        return lastError
+    }
+
+    /// Every Changes row action: `GitSupport.rowRefusal` checks the row
+    /// against the repository that runs it before any step, and a refusal
+    /// runs nothing else. `anyOf` tries the steps as alternatives instead
+    /// of in sequence.
+    private func gitRowOperation(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, anyOf: Bool = false) {
+        let remoteSync = remote?.sync
+        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree)) { root in
+            let probe = await GitRunner.run(GitSupport.rowProbeArgs(change), in: root, remote: remoteSync)
+            guard probe.code == 0 else { return probe.errorText }
+            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout) { return refusal }
+            if anyOf { return await Self.firstSuccess(steps, in: root, remote: remoteSync) }
+            return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
     }
 
@@ -437,7 +459,7 @@ extension WorkspaceModel {
         onSuccess: (@MainActor () -> Void)? = nil,
         _ body: @Sendable @escaping (URL) async -> String?
     ) {
-        guard let status = gitStatus, !gitBusy else { return }
+        guard let status = gitStatus, !gitBusy, ensureWritableProject() else { return }
         let root = URL(fileURLWithPath: status.root)
         let generation = projectGeneration
         let remoteSync = remote?.sync
@@ -463,15 +485,15 @@ extension WorkspaceModel {
     }
 
     func stageGit(_ change: GitChange) {
-        gitOperation([GitSupport.stageArgs(change.path)])
+        gitRowOperation(change, [GitSupport.stageArgs(change.path)])
     }
 
     func unstageGit(_ change: GitChange) {
-        gitOperationAny([
+        gitRowOperation(change, [
             GitSupport.unstageArgs(change),
             GitSupport.unstageFallbackArgs(change),
             GitSupport.unstageNoHeadArgs(change.path),
-        ])
+        ], anyOf: true)
     }
 
     func stageAllGit() {
@@ -507,23 +529,13 @@ extension WorkspaceModel {
     }
 
     func discardGit(_ change: GitChange) {
-        let steps = GitSupport.discardSteps(change)
-        let rollback = GitSupport.discardRollbackArgs(change)
-        let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree)) { root in
-            if let probeArgs = GitSupport.discardProbeArgs(change) {
-                let probe = await GitRunner.run(probeArgs, in: root, remote: remoteSync)
-                guard probe.code == 0 else { return probe.errorText }
-                if let refusal = GitSupport.discardRefusal(change, probe: probe.stdout) { return refusal }
-            }
-            return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
-        }
+        gitRowOperation(change, GitSupport.discardSteps(change), rollback: GitSupport.discardRollbackArgs(change))
     }
 
     /// `git init` at the project root — `remoteRoot` on the device for a
     /// remote workspace.
     func initGit() {
-        guard let projectRoot = projectURL, !gitBusy, gitStatus == nil else { return }
+        guard let projectRoot = projectURL, !gitBusy, gitStatus == nil, ensureWritableProject() else { return }
         let generation = projectGeneration
         let remoteSync = remote?.sync
         let request = UUID()

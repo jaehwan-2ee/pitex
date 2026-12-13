@@ -1,3 +1,40 @@
+import Foundation
+
+/// Find matches are sorted and do not overlap, so lookups bisect them and a
+/// selection change repaints only the ranges whose color can change.
+enum FindMatches {
+    static func index(of range: NSRange, in matches: [NSRange]) -> Int? {
+        let i = firstIndex(endingAfter: range.location, in: matches)
+        return i < matches.count && matches[i] == range ? i : nil
+    }
+
+    static func indices(intersecting window: NSRange, in matches: [NSRange]) -> Range<Int> {
+        let low = firstIndex(endingAfter: window.location, in: matches)
+        var high = low
+        while high < matches.count, matches[high].location < NSMaxRange(window) { high += 1 }
+        return low..<high
+    }
+
+    /// The previous current matches return to the wash, as do the visible
+    /// ones (caret chrome may have cleared them); selected matches become current.
+    static func selectionRepaint(matches: [NSRange], previousCurrent: [NSRange], selected: [NSRange],
+                                 visible: NSRange) -> (wash: [NSRange], current: [NSRange]) {
+        let current = selected.filter { index(of: $0, in: matches) != nil }
+        let isCurrent = Set(current)
+        let wash = (previousCurrent + matches[indices(intersecting: visible, in: matches)]).filter { !isCurrent.contains($0) }
+        return (wash, current)
+    }
+
+    private static func firstIndex(endingAfter offset: Int, in matches: [NSRange]) -> Int {
+        var low = 0, high = matches.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(matches[mid]) <= offset { low = mid + 1 } else { high = mid }
+        }
+        return low
+    }
+}
+
 #if os(macOS)
 import AppKit
 
@@ -13,7 +50,9 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     private var countTask: Task<Void, Never>?
     private var countGeneration = 0
     private var counting = false
-    private var matches: [NSRange] = []
+    private var matches: [NSRange] = [] {
+        didSet { needsFullPaint = true }
+    }
     private var countedQuery = ""
     private var countedOptions: NSDictionary?
     private var contentRevision = 0
@@ -21,10 +60,16 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     /// Ranges last painted with a find wash. Cleared by range so a bracket
     /// match outside those ranges keeps its own temporary background.
     private var painted: [NSRange] = []
+    /// Painted ranges that carry the current-match color.
+    private var paintedCurrent: [NSRange] = []
+    /// A new match set or palette repaints every match; a selection change
+    /// repaints only what `FindMatches.selectionRepaint` names.
+    private var needsFullPaint = true
     /// Wash and current-match colors. The app supplies the theme accent;
     /// until it does, the fallback follows the editor background luminance.
     var highlightPalette: (@MainActor () -> (NSColor, NSColor))?
     nonisolated(unsafe) private var selectionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
 
     init(textView: NSTextView, scrollView: NSScrollView) {
         self.textView = textView
@@ -49,9 +94,18 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
         selectionObserver = NotificationCenter.default.addObserver(
             forName: NSTextView.didChangeSelectionNotification, object: textView, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.updateCount() } }
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.fillVisibleHoles() } }
     }
 
-    deinit { countTask?.cancel(); if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) } }
+    deinit {
+        countTask?.cancel()
+        for observer in [selectionObserver, scrollObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func perform(_ action: NSTextFinder.Action) {
         finder.performAction(action)
@@ -112,7 +166,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     }
 
     private func showCount() {
-        let current = textView.flatMap { matches.firstIndex(of: $0.selectedRange()) }.map { $0 + 1 } ?? 0
+        let current = textView.flatMap { FindMatches.index(of: $0.selectedRange(), in: matches) }.map { $0 + 1 } ?? 0
         counter.stringValue = "\(current) / \(matches.count)"
         counter.superview?.needsLayout = true
         applyHighlights()
@@ -120,6 +174,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
 
     func noteAppearanceChanged() {
         guard isFindBarVisible else { return }
+        needsFullPaint = true
         applyHighlights()
     }
 
@@ -156,6 +211,8 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
             manager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: range)
         }
         painted = []
+        paintedCurrent = []
+        needsFullPaint = true
     }
 
     /// Bracket matching also uses a temporary background. Repaint it after
@@ -172,19 +229,56 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
             if hadPaint { restoreCaretChrome() }
             return
         }
+        let colors = highlightColors()
+        let selectedRanges = view.selectedRanges.compactMap { ($0 as? NSValue)?.rangeValue }
+        let length = (view.string as NSString).length
+        guard needsFullPaint else {
+            restoreCaretChrome()
+            let visible = visibleCharacterRanges.first?.rangeValue ?? NSRange(location: 0, length: 0)
+            let repaint = FindMatches.selectionRepaint(matches: painted, previousCurrent: paintedCurrent,
+                                                       selected: selectedRanges, visible: visible)
+            for range in repaint.wash where NSMaxRange(range) <= length {
+                manager.addTemporaryAttribute(.backgroundColor, value: colors.wash, forCharacterRange: range)
+            }
+            for range in repaint.current where NSMaxRange(range) <= length {
+                manager.addTemporaryAttribute(.backgroundColor, value: colors.current, forCharacterRange: range)
+            }
+            paintedCurrent = repaint.current
+            return
+        }
         clearPaintedRanges()
         restoreCaretChrome()
-        let colors = highlightColors()
-        let selected = Set(view.selectedRanges.compactMap { ($0 as? NSValue)?.rangeValue })
-        let length = (view.string as NSString).length
+        let selected = Set(selectedRanges)
         var next: [NSRange] = []
+        var current: [NSRange] = []
         next.reserveCapacity(matches.count)
         for range in matches where range.length > 0 && NSMaxRange(range) <= length {
-            let color = selected.contains(range) ? colors.current : colors.wash
-            manager.addTemporaryAttribute(.backgroundColor, value: color, forCharacterRange: range)
+            let isCurrent = selected.contains(range)
+            manager.addTemporaryAttribute(.backgroundColor, value: isCurrent ? colors.current : colors.wash, forCharacterRange: range)
             next.append(range)
+            if isCurrent { current.append(range) }
         }
         painted = next
+        paintedCurrent = current
+        needsFullPaint = false
+    }
+
+    /// Caret chrome (multi-cursor selections, bracket matches) removes its
+    /// background by range, off screen too, and a selection change re-washes
+    /// only visible matches: a scroll gives back the wash of each match that
+    /// comes into view with no background, leaving other backgrounds alone.
+    private func fillVisibleHoles() {
+        guard isFindBarVisible, !needsFullPaint, let view = textView, let manager = view.layoutManager,
+              let visible = visibleCharacterRanges.first?.rangeValue else { return }
+        let colors = highlightColors()
+        let length = (view.string as NSString).length
+        let current = Set(paintedCurrent)
+        for range in painted[FindMatches.indices(intersecting: visible, in: painted)]
+        where range.length > 0 && NSMaxRange(range) <= length
+            && manager.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location, effectiveRange: nil) == nil {
+            manager.addTemporaryAttribute(.backgroundColor, value: current.contains(range) ? colors.current : colors.wash,
+                                          forCharacterRange: range)
+        }
     }
 
     // Explicit native client: NSTextView's internal find client is private.
