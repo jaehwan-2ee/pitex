@@ -8963,9 +8963,145 @@ fn clean_targets(stem: &str, sources: &[String]) -> Vec<String> {
     paths
 }
 
-/// Removes `targets` under `root`. A file target must be a regular file and
-/// a folder target a real folder: a link or another kind of entry with an
-/// output's name is the user's. Returns the targets it could not remove.
+/// Removes `targets` under `root` and returns the ones it could not remove.
+/// A file target must be a regular file and a folder target a real folder: a
+/// link or another kind of entry with an output's name is the user's, and so
+/// is anything behind a linked folder. Each folder on the way is opened with
+/// `O_DIRECTORY | O_NOFOLLOW` and the target removed relative to it, so a
+/// folder swapped for a link cannot lead outside the project. A root, or a
+/// folder on the way, that is there but cannot be opened fails the targets
+/// under it. Port of `BuildOutputCleaner.clean`.
+#[cfg(unix)]
+fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir(parent: Option<&OwnedFd>, name: &CString) -> Result<OwnedFd, i32> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: `name` is NUL-terminated and `parent` is an open folder.
+        let fd = unsafe {
+            match parent {
+                Some(parent) => libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW),
+                None => libc::open(name.as_ptr(), flags),
+            }
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        // SAFETY: `fd` was just opened and is owned here alone.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn mode_of(parent: &OwnedFd, name: &CString) -> Result<libc::mode_t, i32> {
+        // SAFETY: plain fstatat into a zeroed stat buffer.
+        let mut info: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+        }
+        Ok(info.st_mode & libc::S_IFMT)
+    }
+
+    /// Removes the real folder `name` in `parent` and everything in it,
+    /// removing a link inside it rather than what it points to.
+    fn remove_folder(parent: &OwnedFd, name: &CString) -> bool {
+        let Ok(folder) = open_dir(Some(parent), name) else { return false };
+        // Read every name first: removing entries while reading can skip some.
+        let mut children = Vec::new();
+        // SAFETY: fdopendir takes over a duplicate; closedir closes only that.
+        let dup = unsafe { libc::dup(folder.as_raw_fd()) };
+        let stream = if dup < 0 { std::ptr::null_mut() } else { unsafe { libc::fdopendir(dup) } };
+        if stream.is_null() {
+            if dup >= 0 {
+                unsafe { libc::close(dup) };
+            }
+            return false;
+        }
+        loop {
+            // SAFETY: `stream` is open; the entry stays valid until the next readdir.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            let child = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned();
+            if child.as_bytes() != b"." && child.as_bytes() != b".." {
+                children.push(child);
+            }
+        }
+        unsafe { libc::closedir(stream) };
+        let mut removed = true;
+        for child in &children {
+            if mode_of(&folder, child) == Ok(libc::S_IFDIR) {
+                removed = remove_folder(&folder, child) && removed;
+            } else if unsafe { libc::unlinkat(folder.as_raw_fd(), child.as_ptr(), 0) } != 0 {
+                removed = false;
+            }
+        }
+        unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) == 0 && removed }
+    }
+
+    let Ok(root_name) = CString::new(root.as_os_str().as_bytes()) else { return targets.to_vec() };
+    match open_dir(None, &root_name) {
+        Ok(_) => {}
+        Err(libc::ENOENT) => return Vec::new(),
+        Err(_) => return targets.to_vec(),
+    }
+    let mut kept = Vec::new();
+    for target in targets {
+        let folder_target = target.ends_with('/');
+        let mut components: Vec<&str> = target.trim_end_matches('/').split('/').collect();
+        let Some(last) = components.pop() else { continue };
+        if components.iter().chain([&last]).any(|c| c.is_empty() || *c == "." || *c == "..") {
+            continue;
+        }
+        let Ok(name) = CString::new(last) else { continue };
+        let mut parent = match open_dir(None, &root_name) {
+            Ok(fd) => fd,
+            Err(_) => {
+                kept.push(target.clone());
+                continue;
+            }
+        };
+        let mut reachable = true;
+        for component in components {
+            let Ok(component) = CString::new(component) else {
+                reachable = false;
+                break;
+            };
+            match open_dir(Some(&parent), &component) {
+                Ok(next) => parent = next,
+                // Missing, a file, or a link (ELOOP under O_NOFOLLOW): no output of this project there.
+                Err(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => {
+                    reachable = false;
+                    break;
+                }
+                // A folder that is there but cannot be opened may still hold the output.
+                Err(_) => {
+                    kept.push(target.clone());
+                    reachable = false;
+                    break;
+                }
+            }
+        }
+        if !reachable {
+            continue;
+        }
+        let removed = match mode_of(&parent, &name) {
+            Err(libc::ENOENT) => continue,
+            Err(_) => false,
+            Ok(libc::S_IFDIR) if folder_target => remove_folder(&parent, &name),
+            Ok(libc::S_IFREG) if !folder_target => unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) == 0 },
+            Ok(_) => continue,
+        };
+        if !removed {
+            kept.push(target.clone());
+        }
+    }
+    kept
+}
+
+/// Path-based fallback where the `*at` calls do not exist.
+#[cfg(not(unix))]
 fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
     let mut kept = Vec::new();
     for target in targets {
@@ -9053,6 +9189,72 @@ mod clean_outputs {
         }
         assert_eq!(kept, ["locked/main.aux", "locked/_minted-main/"]);
         assert!(!root.join("main.log").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// MAC-05 on Linux: a folder on the way that is a link, even one leading
+    /// outside the project, is never followed; the outputs out there and the
+    /// link itself stay.
+    #[test]
+    fn clean_never_reaches_through_a_linked_folder() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("pitex-clean-link-{}-{nanos}", std::process::id()));
+        let (root, outside) = (base.join("project"), base.join("outside"));
+        std::fs::create_dir_all(root.join("part")).unwrap();
+        std::fs::create_dir_all(outside.join("_minted-main")).unwrap();
+        for rel in ["main.pdf", "ch1.aux", "_minted-main/x.pygtex"] {
+            std::fs::write(outside.join(rel), "theirs").unwrap();
+        }
+        std::fs::write(root.join("part/ch2.aux"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("part/deeper")).unwrap();
+
+        let targets: Vec<String> = ["linked/main.pdf", "linked/_minted-main/", "part/deeper/ch1.aux", "part/ch2.aux", "../outside/main.pdf"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let kept = remove_build_outputs(&root, &targets);
+
+        assert!(kept.is_empty(), "{kept:?}");
+        for rel in ["main.pdf", "ch1.aux", "_minted-main/x.pygtex"] {
+            assert_eq!(std::fs::read_to_string(outside.join(rel)).unwrap(), "theirs", "{rel} outside is kept");
+        }
+        assert!(root.join("linked").is_symlink() && root.join("part/deeper").is_symlink());
+        assert!(!root.join("part/ch2.aux").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// MAC-07 on Linux: a folder on the way that cannot be opened (mode 000,
+    /// one and two levels down) is reported for every target under it; once
+    /// it opens again Clean removes them.
+    #[test]
+    fn clean_reports_targets_under_a_folder_it_cannot_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-clean-closed-{}-{nanos}", std::process::id()));
+        let closed = root.join("closed");
+        std::fs::create_dir_all(closed.join("chapters")).unwrap();
+        std::fs::write(closed.join("main.pdf"), "x").unwrap();
+        std::fs::write(closed.join("chapters/ch1.aux"), "x").unwrap();
+        std::fs::write(root.join("main.aux"), "x").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_ok() {
+            // Running as root ignores the folder's mode: nothing to check.
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let targets: Vec<String> = ["closed/main.pdf", "closed/chapters/ch1.aux", "main.aux", "gone/main.pdf"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let kept = remove_build_outputs(&root, &targets);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(kept, ["closed/main.pdf", "closed/chapters/ch1.aux"]);
+        assert!(!root.join("main.aux").exists());
+        assert!(remove_build_outputs(&root, &targets).is_empty());
+        assert!(!closed.join("chapters/ch1.aux").exists() && !closed.join("main.pdf").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

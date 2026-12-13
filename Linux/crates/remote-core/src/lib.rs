@@ -2911,11 +2911,18 @@ impl RemoteSync {
             return Ok(());
         }
         let mut inner = lock(&self.inner);
+        // `u` is true when a real folder on the way (reached before any link)
+        // cannot be searched: the output may be there, so it is reported.
         let script = format!(
-            "cd -- \"$1\" || exit 3; {ancestry}; while IFS= read -r p; do case $p in \
+            "cd -- \"$1\" || exit 3; {ancestry}; \
+             u() {{ q=.; z=$1; while :; do case $z in */*) q=$q/${{z%%/*}}; z=${{z#*/}} ;; *) return 1 ;; esac; \
+             [ -L \"$q\" ] && return 1; [ -d \"$q\" ] || return 1; [ -x \"$q\" ] || return 0; done; }}; \
+             while IFS= read -r p; do case $p in \
              /*|..|../*|*/..|*/../*) ;; \
-             */) d=${{p%/}}; a \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && {{ rm -rf -- \"$d\" || printf '%s\\n' \"$p\"; }} ;; \
-             *) a \"$p\" && [ -f \"$p\" ] && [ ! -L \"$p\" ] && {{ rm -f -- \"$p\" || printf '%s\\n' \"$p\"; }} ;; \
+             */) d=${{p%/}}; if a \"$d\"; then [ -d \"$d\" ] && [ ! -L \"$d\" ] && {{ rm -rf -- \"$d\" || printf '%s\\n' \"$p\"; }}; \
+             elif u \"$d\"; then printf '%s\\n' \"$p\"; fi ;; \
+             *) if a \"$p\"; then [ -f \"$p\" ] && [ ! -L \"$p\" ] && {{ rm -f -- \"$p\" || printf '%s\\n' \"$p\"; }}; \
+             elif u \"$p\"; then printf '%s\\n' \"$p\"; fi ;; \
              esac; done; exit 0",
             ancestry = remote_scripts::ANCESTRY_FN
         );
@@ -4567,6 +4574,61 @@ mod git_tests {
         assert!(!manifest.contains(&"thesis/main.pdf".to_string()));
         assert!(manifest.contains(&"thesis/locked/ch1.aux".to_string()));
         assert!(manifest.contains(&"thesis/_minted-main/locked/a.pygtex".to_string()));
+    }
+
+    /// A folder on the way that the device cannot search is reported for
+    /// every target under it, as on this machine; a linked folder, even one
+    /// leading outside the remote root, is neither followed nor reported.
+    #[cfg(unix)]
+    #[test]
+    fn remote_clean_reports_targets_under_a_folder_it_cannot_search() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("pitex-remote-clean-closed-{}-{nonce}", std::process::id()));
+        let remote_root = base.join("remote");
+        let outside = base.join("outside");
+        let fake_ssh = base.join("fake-ssh");
+        for rel in ["closed/main.pdf", "closed/chapters/ch1.aux", "main.aux"] {
+            std::fs::create_dir_all(remote_root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(remote_root.join(rel), "x").unwrap();
+        }
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("main.pdf"), "theirs").unwrap();
+        std::os::unix::fs::symlink(&outside, remote_root.join("linked")).unwrap();
+        let closed = remote_root.join("closed");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if std::fs::metadata(closed.join("main.pdf")).is_ok() {
+            // Root searches any folder: nothing can be unreachable.
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        std::fs::write(&fake_ssh, "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let conn = SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror =
+            RemoteMirror::prepare(RemoteProject::new(conn.clone(), remote_root.to_str().unwrap()), &base.join("store"))
+                .unwrap();
+        let mut client = SshClient::new(conn);
+        client.ssh_executable = fake_ssh;
+        client.control_directory = None;
+        let sync = RemoteSync::new(mirror, client, None);
+
+        let targets: Vec<String> = ["closed/main.pdf", "closed/chapters/", "main.aux", "linked/main.pdf", "gone/main.pdf"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let error = sync.remove_build_outputs(&targets).unwrap_err().to_string();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let kept_outside = std::fs::read_to_string(outside.join("main.pdf")).unwrap();
+        let closed_kept = closed.join("main.pdf").exists() && closed.join("chapters/ch1.aux").exists();
+        let main_gone = !remote_root.join("main.aux").exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(error.contains("closed/main.pdf") && error.contains("closed/chapters/"), "{error}");
+        assert!(!error.contains("linked/") && !error.contains("gone/") && !error.contains("main.aux"), "{error}");
+        assert_eq!(kept_outside, "theirs");
+        assert!(closed_kept && main_gone);
     }
 
     #[cfg(unix)]

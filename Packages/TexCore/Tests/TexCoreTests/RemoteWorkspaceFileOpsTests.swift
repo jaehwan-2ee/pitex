@@ -89,6 +89,35 @@ final class RemoteWorkspaceFileOpsTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("open/main.aux").path))
     }
 
+    /// An output under a folder the device cannot search is reported, as on
+    /// this machine; a linked folder, even one leading outside, is neither
+    /// followed nor reported.
+    func testRemoteCleanReportsOutputsUnderAFolderItCannotSearch() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("pitex-remclean-closed-\(UUID().uuidString)")
+        let root = base.appendingPathComponent("remote"), outside = base.appendingPathComponent("outside")
+        let closed = root.appendingPathComponent("closed")
+        try fm.createDirectory(at: closed.appendingPathComponent("chapters"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        for path in ["closed/main.pdf", "closed/chapters/ch1.aux", "main.aux"] {
+            try Data("x".utf8).write(to: root.appendingPathComponent(path))
+        }
+        try Data("theirs".utf8).write(to: outside.appendingPathComponent("main.pdf"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("linked"), withDestinationURL: outside)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: closed.path)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path)
+            try? fm.removeItem(at: base)
+        }
+        try XCTSkipIf(getuid() == 0, "root searches any folder")
+        let input = ["closed/main.pdf", "closed/chapters/", "main.aux", "linked/main.pdf", "gone/main.pdf"].map { $0 + "\n" }.joined()
+        let result = try runScript(RemoteScripts.removeBuildOutputs, arguments: [root.path], input: Data(input.utf8))
+        XCTAssertEqual(result.status, 0)
+        XCTAssertEqual(RemoteScripts.parseRemovalFailures(result.stdout), ["closed/main.pdf", "closed/chapters/"])
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.aux").path))
+        XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("main.pdf"), encoding: .utf8), "theirs")
+    }
+
     func testRemoteCreateMoveCopyAndExistsScriptsEnforceNoClobberSafety() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-remops-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
