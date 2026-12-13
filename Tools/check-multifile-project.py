@@ -329,7 +329,8 @@ import SyncTeXCore
             await MirrorWrites.shared.endSyncCommit()
             await saving.value
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folderA.path)
-            require(failures.count == 2 && failures[1].contains("main.tex"), "A failed save after a tab switch must be reported: \(failures)")
+            require(failures.count == 2 && failures[1] == String(format: String(localized: "save.read_only_detail"), "main.tex"),
+                    "A failed save after a tab switch must be reported: \(failures)")
             require(owners.activeDocumentURL == thirdA && owners.documentSnapshot?.path.rawValue == "third.tex",
                     "The failed save replaced the shown tab's snapshot")
             print("PASS a save failing after a tab switch is reported for its own file")

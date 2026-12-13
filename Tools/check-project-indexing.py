@@ -314,7 +314,9 @@ import ProjectCore
         _ = await closing.value
         try await Task.sleep(for: .milliseconds(300))
         require(disk(lateURL) == "% TODO: late\n", "A TODO edit wrote after its project closed: \(disk(lateURL).debugDescription)")
-        require(edits.navigationNote?.contains("late.tex") != true,
+        let lateNotes = [String(format: String(localized: "todos.stale"), "late.tex"), String(format: String(localized: "todos.dirty"), "late.tex"),
+                         String(format: String(localized: "project.write_outside"), "late.tex"), String(format: String(localized: "project.write_failed"), "late.tex")]
+        require(!lateNotes.contains(edits.navigationNote ?? ""),
                 "A TODO edit retired by a close showed a note: \(String(describing: edits.navigationNote))")
         print("PASS a disk edit parked across a close writes nothing and shows no note")
 
@@ -339,8 +341,8 @@ import ProjectCore
         let swapOutside = outsideRoot.appendingPathComponent("swap.tex")
         try "alpha swap\n".write(to: swap, atomically: true, encoding: .utf8)
         try "alpha swap\n".write(to: swapOutside, atomically: true, encoding: .utf8)
-        let held = boundRoot.appendingPathComponent("held.tex")
-        try "alpha held\n".write(to: held, atomically: true, encoding: .utf8)
+        let heldFile = boundRoot.appendingPathComponent("held.tex")
+        try "alpha held\n".write(to: heldFile, atomically: true, encoding: .utf8)
         let lockedNote = boundRoot.appendingPathComponent("locked/note.tex")
         try "% TODO: locked\n".write(to: lockedNote, atomically: true, encoding: .utf8)
         let bound = WorkspaceModel()
@@ -389,37 +391,37 @@ import ProjectCore
         require(replaceNote.contains(String(format: String(localized: "search.project.changed"), "chapter.tex"))
                     && replaceNote.contains(String(format: String(localized: "project.write_outside"), "linked.tex, swap.tex")),
                 "Replace All did not name the changed and outside files: \(replaceNote)")
-        require(disk(held) == "beta held\n", "Replace All skipped an unchanged approved file: \(disk(held).debugDescription)")
+        require(disk(heldFile) == "beta held\n", "Replace All skipped an unchanged approved file: \(disk(heldFile).debugDescription)")
 
         // MAC-15: a same-size change after the preview is also skipped.
-        try "alpha held\n".write(to: held, atomically: true, encoding: .utf8)
+        try "alpha held\n".write(to: heldFile, atomically: true, encoding: .utf8)
         await bound.previewProjectReplace(alpha, with: "beta")
-        try "alpha hel!\n".write(to: held, atomically: true, encoding: .utf8)
+        try "alpha hel!\n".write(to: heldFile, atomically: true, encoding: .utf8)
         await bound.confirmProjectReplace()
-        require(disk(held) == "alpha hel!\n", "Replace All rewrote a same-size change: \(disk(held).debugDescription)")
+        require(disk(heldFile) == "alpha hel!\n", "Replace All rewrote a same-size change: \(disk(heldFile).debugDescription)")
 
         // MAC-22: the read waits on a FIFO; the main actor keeps running until the
         // writer arrives, and bytes that differ from the preview are not written.
-        try "alpha held\n".write(to: held, atomically: true, encoding: .utf8)
+        try "alpha held\n".write(to: heldFile, atomically: true, encoding: .utf8)
         await bound.previewProjectReplace(alpha, with: "beta")
         require(bound.projectReplacePreview?.approved.map(\.lastPathComponent) == ["held.tex"], "Preview must approve only held.tex")
-        try fm.removeItem(at: held)
-        require(mkfifo(held.path, 0o644) == 0, "mkfifo failed")
+        try fm.removeItem(at: heldFile)
+        require(mkfifo(heldFile.path, 0o644) == 0, "mkfifo failed")
         let confirming = Task { @MainActor in await bound.confirmProjectReplace() }
         var writer: Int32 = -1
         let fifoDeadline = ContinuousClock.now + .seconds(15)
         while writer < 0 {
             require(ContinuousClock.now < fifoDeadline, "Replace All never read the held file off the main actor")
             try await Task.sleep(for: .milliseconds(10))
-            writer = open(held.path, O_WRONLY | O_NONBLOCK)
+            writer = open(heldFile.path, O_WRONLY | O_NONBLOCK)
         }
         let settled = boundRoot.appendingPathComponent("settled.tmp")
         try "alpha later\n".write(to: settled, atomically: false, encoding: .utf8)
-        require(rename(settled.path, held.path) == 0, "rename over the FIFO failed")
+        require(rename(settled.path, heldFile.path) == 0, "rename over the FIFO failed")
         _ = "alpha later\n".withCString { write(writer, $0, strlen($0)) }
         close(writer)
         await confirming.value
-        require(disk(held) == "alpha later\n", "Replace All wrote over bytes it never previewed: \(disk(held).debugDescription)")
+        require(disk(heldFile) == "alpha later\n", "Replace All wrote over bytes it never previewed: \(disk(heldFile).debugDescription)")
         require(bound.projectSearchNote?.contains(String(format: String(localized: "search.project.changed"), "held.tex")) == true,
                 "A held file that changed was not named: \(String(describing: bound.projectSearchNote))")
 

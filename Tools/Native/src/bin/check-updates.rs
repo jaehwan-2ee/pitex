@@ -82,7 +82,11 @@ import AppKit
         try await checker.verifyInstalledBundle(app, tag: "v1.1.4")
         print("PASS installed version is read from disk after upgrade")
 
-        try "old-only".write(to: app.appendingPathComponent("obsolete"), atomically: true, encoding: .utf8)
+        // A sealed marker: an unsealed file in the bundle root would fail `codesign --verify --strict` by itself.
+        let obsolete = app.appendingPathComponent("Contents/Resources/obsolete")
+        try files.createDirectory(at: obsolete.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "old-only".write(to: obsolete, atomically: true, encoding: .utf8)
+        try sign(app)
         let plistOnly = root.appendingPathComponent("PlistOnly.app")
         try bundle(plistOnly, "1.1.5", executable: false)
         let tampered = root.appendingPathComponent("Tampered.app")
@@ -98,7 +102,7 @@ import AppKit
             } catch { precondition(error is UpdateBundle.Failure, "\(invalid.lastPathComponent): \(error)") }
             let version = try installed()
             precondition(version == "1.1.4")
-            precondition(files.fileExists(atPath: app.appendingPathComponent("obsolete").path))
+            precondition(files.fileExists(atPath: obsolete.path))
             try await checker.verifyInstalledBundle(app, tag: "v1.1.4")
         }
         let leftovers = try files.contentsOfDirectory(atPath: root.path).filter { $0.contains("-update-") }
@@ -109,7 +113,7 @@ import AppKit
         try bundle(replacement, "1.1.5")
         try await checker.replaceBundle(at: app, with: replacement, tag: "v1.1.5")
         try await checker.verifyInstalledBundle(app, tag: "v1.1.5")
-        precondition(!files.fileExists(atPath: app.appendingPathComponent("obsolete").path))
+        precondition(!files.fileExists(atPath: obsolete.path))
         do {
             try await checker.replaceBundle(at: app, with: root.appendingPathComponent("Missing.app"), tag: "v1.1.6")
             preconditionFailure("Missing source must fail")
