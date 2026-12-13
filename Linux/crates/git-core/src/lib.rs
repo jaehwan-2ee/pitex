@@ -261,39 +261,69 @@ fn row_names(change: &GitChange) -> impl Iterator<Item = &String> {
     original.into_iter().chain([&change.path])
 }
 
-/// A pathspec selects a whole folder at a row's name, so a reset or
-/// checkout there also rewrites the files under that folder. The worker
-/// reads `status_args` before the first mutation and stops on `refusal`.
+/// Every Changes-row action acts on the row as the panel listed it, seconds
+/// ago: the file may since be a folder, staged, resolved or gone. The worker
+/// reads `status_args` right before the first mutation and stops on
+/// `refusal`. A pathspec selects a whole folder at a row's name, so a reset,
+/// checkout or add there would also take the files under that folder.
 /// Without `--untracked-files=all`, status hides an untracked folder whose
 /// name is still a file in the index.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathGuard {
-    names: Vec<String>,
+pub struct RowGuard {
+    row: GitChange,
     /// Unstage only touches the index, so only index entries count.
     indexed_only: bool,
 }
 
-/// Discard checks out over any file under the name, ignored ones too.
-/// Untracked rows mean to delete the folder.
-pub fn discard_guard(change: &GitChange) -> Option<PathGuard> {
-    (change.kind != GitChangeKind::Untracked)
-        .then(|| PathGuard { names: row_names(change).cloned().collect(), indexed_only: false })
+/// Discard checks out over any file under the name, ignored ones too; Stage
+/// and Accept Ours/Theirs read or write the worktree there as well.
+pub fn row_guard(change: &GitChange) -> RowGuard {
+    RowGuard { row: change.clone(), indexed_only: false }
 }
-pub fn unstage_guard(change: &GitChange) -> PathGuard {
-    PathGuard { names: row_names(change).cloned().collect(), indexed_only: true }
+pub fn unstage_guard(change: &GitChange) -> RowGuard {
+    RowGuard { row: change.clone(), indexed_only: true }
 }
 
-impl PathGuard {
+/// Status lists an untracked folder as one `dir/` row; its files are what
+/// the row deletes.
+fn is_untracked_folder(change: &GitChange) -> bool {
+    change.kind == GitChangeKind::Untracked && change.path.ends_with('/')
+}
+
+impl RowGuard {
+    /// A copy's source is read too, so status pairs the two names again.
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.row.original_path.iter().chain([&self.row.path])
+    }
+
     pub fn status_args(&self) -> Vec<String> {
         let mut args: Vec<String> =
             ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--"].map(String::from).to_vec();
-        args.extend(self.names.iter().map(|name| literal_pathspec(name)));
+        args.extend(self.names().map(|name| literal_pathspec(name)));
         args
     }
 
     /// The error to show when `status_args` output lists an entry under one
-    /// of the names.
+    /// of the names, or no longer lists the row as it was shown.
     pub fn refusal(&self, raw: &str) -> Option<String> {
+        let folder = is_untracked_folder(&self.row);
+        if !folder {
+            if let Some(error) = self.entry_inside(raw) {
+                return Some(error);
+            }
+        }
+        let now = parse_status(raw, "");
+        let listed = if folder {
+            now.unstaged.iter().any(|c| c.kind == GitChangeKind::Untracked && c.path.starts_with(&self.row.path))
+        } else {
+            (if self.row.staged { &now.staged } else { &now.unstaged }).contains(&self.row)
+        };
+        (!listed).then(|| {
+            format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
+        })
+    }
+
+    fn entry_inside(&self, raw: &str) -> Option<String> {
         let mut fields = raw.split('\0');
         while let Some(field) = fields.next() {
             let (Some(&x), Some(path)) = (field.as_bytes().first(), field.get(3..)) else { continue };
@@ -304,7 +334,7 @@ impl PathGuard {
                 continue;
             }
             let inside = |name: &&String| path.strip_prefix(name.as_str()).is_some_and(|rest| rest.starts_with('/'));
-            if let Some(name) = self.names.iter().find(inside) {
+            if let Some(name) = self.names().find(inside) {
                 return Some(format!("Cannot change '{name}': '{path}' is in its place. Move it first; nothing was changed."));
             }
         }
@@ -493,7 +523,7 @@ pub fn create_branch_args(name: &str, at: Option<&str>) -> Vec<String> {
 pub fn discard_steps(change: &GitChange) -> Vec<Vec<String>> {
     let path = &change.path;
     if change.kind == GitChangeKind::Untracked {
-        return vec![clean_args(path).to_vec()];
+        return vec![clean_args(path)];
     }
     if !change.staged {
         if change.kind == GitChangeKind::Deleted {
@@ -546,10 +576,15 @@ pub fn remove_file_args(path: &str) -> [String; 4] {
     ["rm".into(), "-f".into(), "--".into(), literal_pathspec(path)]
 }
 /// `-d` is required once status collapses an untracked directory to one
-/// `?? dir/` row. A file pathspec is still removed and nothing outside the
-/// pathspec is touched.
-pub fn clean_args(path: &str) -> [String; 4] {
-    ["clean".into(), "-fd".into(), "--".into(), literal_pathspec(path)]
+/// `?? dir/` row. A file row's pathspec would also match a folder that took
+/// the file's place, and clean deletes that with or without `-d`, so a file
+/// row excludes everything under its name.
+pub fn clean_args(path: &str) -> Vec<String> {
+    let mut args = vec!["clean".into(), "-fd".into(), "--".into(), literal_pathspec(path)];
+    if !path.ends_with('/') {
+        args.push(format!(":(exclude,literal){path}/"));
+    }
+    args
 }
 /// `--staged` describes the pending commit; plain `diff` covers the
 /// commit-everything fallback (untracked files produce no diff — the
@@ -1244,8 +1279,10 @@ fn parse_branch_header(header: &str) -> (String, Option<String>, u32, u32) {
 
 /// `git status --porcelain=v1 -z --branch` output → status fields.
 /// In `-z` format each record is `XY path\0`; renames/copies append the
-/// source path as the following bare field.
-pub fn parse_status(raw: &str, root: &str) -> GitStatus {
+/// source path as the following bare field. Paths stay bytes until here: a
+/// name that is not UTF-8 has no exact `String` spelling, and its lossy one
+/// may be a sibling's real name, so it gets no row for actions to name.
+pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
     let mut branch = String::new();
     let mut upstream = None;
     let mut ahead = 0;
@@ -1253,20 +1290,23 @@ pub fn parse_status(raw: &str, root: &str) -> GitStatus {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
 
-    let mut fields = raw.split('\0').filter(|f| !f.is_empty());
-    while let Some(field) = fields.next() {
-        if let Some(header) = field.strip_prefix("## ") {
-            (branch, upstream, ahead, behind) = parse_branch_header(header);
+    let mut fields = raw.as_ref().split(|&byte| byte == 0).filter(|f| !f.is_empty());
+    while let Some(bytes) = fields.next() {
+        if let Some(header) = bytes.strip_prefix(b"## ") {
+            (branch, upstream, ahead, behind) = parse_branch_header(&String::from_utf8_lossy(header));
             continue;
         }
-        let bytes = field.as_bytes();
         if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
             continue;
         }
         let x = bytes[0] as char;
         let y = bytes[1] as char;
-        let path = field[3..].to_string();
-        let original_path = if matches!(x, 'R' | 'C') { fields.next().map(str::to_string) } else { None };
+        let source = if matches!(x, 'R' | 'C') { fields.next() } else { None };
+        let (Ok(path), Ok(original_path)) = (std::str::from_utf8(&bytes[3..]), source.map(std::str::from_utf8).transpose()) else {
+            continue;
+        };
+        let path = path.to_string();
+        let original_path = original_path.map(str::to_string);
         if x == '?' && y == '?' {
             unstaged.push(GitChange {
                 path,
@@ -1944,6 +1984,16 @@ mod tests {
         assert_eq!(s.branch, "main");
         let s = parse_status("## HEAD (no branch)\0", "/r");
         assert_eq!(s.branch, "HEAD");
+    }
+
+    /// A row's path names the file every row action passes to git, so a name
+    /// that only decodes with U+FFFD in it would name its sibling instead.
+    #[test]
+    fn status_leaves_out_names_that_are_not_utf8() {
+        let raw: &[u8] = b"## main\0?? x\xff.tex\0?? x\xef\xbf\xbd.tex\0R  new.tex\0o\xffld.tex\0R  n\xffew.tex\0old.tex\0 M ok.tex\0";
+        let s = parse_status(raw, "/r");
+        assert!(s.staged.is_empty(), "{:?}", s.staged);
+        assert_eq!(s.unstaged.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["x\u{FFFD}.tex", "ok.tex"]);
     }
 
     #[test]
