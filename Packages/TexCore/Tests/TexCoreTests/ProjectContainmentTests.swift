@@ -111,6 +111,23 @@ final class ProjectContainmentTests: XCTestCase {
         }
     }
 
+    /// lookUpParent says why: nothing contained is there (refused paths,
+    /// missing or linked folders, a file where a folder would be), or a
+    /// folder is there that cannot be opened.
+    func testLookUpParentTellsAnAbsentFolderFromOneItCannotOpen() throws {
+        try fm.createSymbolicLink(at: url("linked"), withDestinationURL: outside)
+        for path in ["linked/ch.tex", "../outside/ch.tex", "/etc/passwd", "missing/ch.tex", "part/ch.tex/x", ""] {
+            guard case .failure(.absent) = ProjectContainment.lookUpParent(of: path, in: root) else {
+                return XCTFail("\(path) should be absent")
+            }
+        }
+        try XCTSkipIf(getuid() == 0, "root opens any folder")
+        try fm.setAttributes([.posixPermissions: 0o311], ofItemAtPath: url("part").path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url("part").path) }
+        XCTAssertEqual(ProjectContainment.lookUpParent(of: "part/ch.tex", in: root).map(\.name), .failure(.unopenable(errno: EACCES)))
+        XCTAssertNil(ProjectContainment.openParent(of: "part/ch.tex", in: root))
+    }
+
     /// The check and the operation are one step: a folder that turns into a
     /// link after the path was resolved is caught when the folder is opened.
     func testAFolderSwappedForALinkAfterResolutionIsRefusedAtUse() throws {

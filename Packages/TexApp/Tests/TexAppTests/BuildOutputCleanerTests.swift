@@ -125,6 +125,41 @@ final class BuildOutputCleanerTests: XCTestCase {
         XCTAssertEqual(BuildOutputCleaner.clean(["main.pdf"], in: root.appendingPathComponent("gone")), [])
     }
 
+    /// MAC-07: a folder on the way that Clean cannot open (no read
+    /// permission, one or two levels down) is reported for every target under
+    /// it; a missing folder, a linked folder or a file where a folder would be
+    /// holds no output of this project and is not reported.
+    func testCleanReportsTargetsUnderAFolderItCannotOpen() throws {
+        try XCTSkipIf(getuid() == 0, "root opens any folder")
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-\(UUID().uuidString)")
+        let closed = root.appendingPathComponent("closed")
+        let outside = fm.temporaryDirectory.appendingPathComponent("clean-outside-\(UUID().uuidString)")
+        try fm.createDirectory(at: closed.appendingPathComponent("chapters"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path)
+            try? fm.removeItem(at: root)
+            try? fm.removeItem(at: outside)
+        }
+        for path in ["closed/main.pdf", "closed/chapters/ch1.aux", "main.aux"] {
+            try Data("x".utf8).write(to: root.appendingPathComponent(path))
+        }
+        try Data("theirs".utf8).write(to: outside.appendingPathComponent("main.pdf"))
+        try fm.createSymbolicLink(at: root.appendingPathComponent("linked"), withDestinationURL: outside)
+        try Data("plain".utf8).write(to: root.appendingPathComponent("plain"))
+        try fm.setAttributes([.posixPermissions: 0o311], ofItemAtPath: closed.path)
+
+        let targets = ["closed/main.pdf", "closed/chapters/ch1.aux", "main.aux", "gone/main.pdf", "linked/main.pdf", "plain/main.pdf"]
+        XCTAssertEqual(BuildOutputCleaner.clean(targets, in: root), ["closed/main.pdf", "closed/chapters/ch1.aux"])
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("main.aux").path))
+        XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("main.pdf"), encoding: .utf8), "theirs")
+
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path)
+        XCTAssertEqual(BuildOutputCleaner.clean(targets, in: root), [])
+        XCTAssertFalse(fm.fileExists(atPath: closed.appendingPathComponent("chapters/ch1.aux").path))
+    }
+
     /// MAC-07: an output that cannot be removed is reported, not counted as
     /// cleaned; once its folder is writable again Clean removes it.
     func testCleanReportsTheOutputsItCouldNotRemove() throws {
