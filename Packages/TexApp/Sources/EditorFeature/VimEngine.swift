@@ -407,7 +407,8 @@ public struct VimState: Sendable, Equatable {
         let at = after && !t.atLineEnd(cursor) ? t.next(cursor) : cursor
         let edit = VimEdit(range: NSRange(location: at, length: 0), replacement: text)
         let applied = t.applying(edit)
-        let caret = text.contains("\n") ? at : applied.prev(at + text.utf16.count)
+        // By code unit: "\r\n" is one Character, so a Character search misses it on Darwin.
+        let caret = text.utf16.contains(10) ? at : applied.prev(at + text.utf16.count)
         return finish(t, caret: applied.normal(caret), edit: edit)
     }
 
