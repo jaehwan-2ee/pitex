@@ -34,7 +34,16 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 /// True when `file` lies inside `project` — the same test `show_if_owned`
 /// applies before it shows a file.
 fn owns(project: Option<&Path>, file: &Path) -> bool {
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // A file not on disk yet is placed by its folder, so both sides carry the
+    // same canonical spelling (on Windows a `\\?\` prefix).
+    let canonical = |p: &Path| {
+        std::fs::canonicalize(p)
+            .or_else(|e| match (p.parent(), p.file_name()) {
+                (Some(parent), Some(name)) => std::fs::canonicalize(parent).map(|d| d.join(name)),
+                _ => Err(e),
+            })
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
     project.is_some_and(|root| canonical(file).starts_with(canonical(root)))
 }
 
@@ -307,6 +316,29 @@ fn own_entry() -> PathBuf {
     window_dir().join(format!("{}.json", std::process::id()))
 }
 
+/// Whether the process named by a `<pid>.json` entry still runs. Unknown
+/// answers count as alive, so a live peer's entry is never removed.
+#[cfg(windows)]
+fn entry_process_alive(entry: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE: u32 = 259;
+    let Some(pid) = entry.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) else {
+        return true;
+    };
+    // SAFETY: plain Win32 calls on a handle this function opens and closes.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(process, &mut code) == 0 || code == STILL_ACTIVE;
+        CloseHandle(process);
+        alive
+    }
+}
+
 /// A `<pid>.json` regular file — the only kind of file this module ever
 /// removes.
 #[cfg(windows)]
@@ -417,9 +449,13 @@ fn peers(dir: &Path, file: &Path) -> Vec<((PathBuf, u16), String)> {
 fn connect((entry, port): &(PathBuf, u16), deadline: Instant) -> std::io::Result<Stream> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
     Stream::connect_timeout(&addr, remaining(deadline)?).map_err(|e| {
-        // Refused is the one conclusive sign that nobody listens: a crashed
-        // window left its entry behind. A timeout may be a busy live peer.
-        if e.kind() == std::io::ErrorKind::ConnectionRefused && is_app_entry(entry) {
+        // A crashed window left its entry behind when the connection is
+        // refused or the entry's process is gone. Windows retries a refused
+        // loopback connect for about two seconds, so a timeout alone may be
+        // that, or a busy live peer: the process decides.
+        if is_app_entry(entry)
+            && (e.kind() == std::io::ErrorKind::ConnectionRefused || !entry_process_alive(entry))
+        {
             let _ = std::fs::remove_file(entry);
         }
         e
@@ -724,7 +760,10 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let entry = dir.join("9999.json");
+        // An entry named after a process that has exited.
+        let mut child = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        let entry = dir.join(format!("{}.json", child.id()));
         write_entry(&entry, port, "deadbeef");
         let foreign = dir.join("other.json");
         write_entry(&foreign, port, "deadbeef");
