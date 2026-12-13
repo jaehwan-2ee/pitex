@@ -1,0 +1,246 @@
+import DocumentSessionCore
+import Foundation
+import ProjectCore
+import TexDomain
+import XCTest
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// The project-root containment every mutating file operation goes
+/// through, and the contained save built on it.
+final class ProjectContainmentTests: XCTestCase {
+    private let fm = FileManager.default
+    private let base = FileManager.default.temporaryDirectory
+        .appendingPathComponent("containment-\(UUID().uuidString)", isDirectory: true)
+    private var root: URL { base.appendingPathComponent("project", isDirectory: true) }
+    private var outside: URL { base.appendingPathComponent("outside", isDirectory: true) }
+
+    override func setUpWithError() throws {
+        try fm.createDirectory(at: root.appendingPathComponent("part"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try write("chapter", "part/ch.tex")
+        try Data("outside".utf8).write(to: outside.appendingPathComponent("ch.tex"))
+    }
+
+    override func tearDownWithError() throws {
+        try? fm.removeItem(at: base)
+    }
+
+    // MARK: - resolvedRelativePath
+
+    func testAFileInsideResolvesToItsProjectPath() {
+        XCTAssertEqual(ProjectContainment.resolvedRelativePath(of: url("part/ch.tex"), in: root), "part/ch.tex")
+        XCTAssertEqual(ProjectContainment.resolvedRelativePath(of: url("part/new.tex"), in: root), "part/new.tex")
+    }
+
+    func testALinkInsideResolvesToTheFileItNames() throws {
+        try fm.createSymbolicLink(at: url("alias.tex"), withDestinationURL: url("part/ch.tex"))
+        XCTAssertEqual(ProjectContainment.resolvedRelativePath(of: url("alias.tex"), in: root), "part/ch.tex")
+    }
+
+    func testEveryWayOutsideIsRefused() throws {
+        try fm.createSymbolicLink(at: url("leaf.tex"), withDestinationURL: outside.appendingPathComponent("ch.tex"))
+        try fm.createSymbolicLink(at: url("linked"), withDestinationURL: outside)
+        try fm.createDirectory(at: base.appendingPathComponent("project2"), withIntermediateDirectories: true)
+        try Data().write(to: base.appendingPathComponent("project2/x.tex"))
+        for path in [
+            url("leaf.tex"),
+            url("linked/ch.tex"),
+            url("linked/new.tex"),
+            url("../outside/ch.tex"),
+            base.appendingPathComponent("project2/x.tex"),
+            outside.appendingPathComponent("ch.tex"),
+            root,
+        ] {
+            XCTAssertNil(ProjectContainment.resolvedRelativePath(of: path, in: root), path.path)
+        }
+    }
+
+    /// A root reached through a link still contains its own files.
+    func testALinkedRootContainsItsFiles() throws {
+        let alias = base.appendingPathComponent("alias-root")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: root)
+        XCTAssertEqual(ProjectContainment.resolvedRelativePath(of: url("part/ch.tex"), in: alias), "part/ch.tex")
+        XCTAssertEqual(
+            ProjectContainment.resolvedRelativePath(of: alias.appendingPathComponent("part/ch.tex"), in: root),
+            "part/ch.tex"
+        )
+    }
+
+    /// `Part` beside `part`, or an NFD name beside its NFC twin, is a
+    /// different entry where the file system tells them apart; a link under
+    /// one never vouches for the other. Where it does not tell them apart,
+    /// both spellings name the one real folder inside.
+    func testCaseAndNormalizationTwinsAreJudgedByWhatTheyAreOnDisk() throws {
+        for (real, twin) in [("part", "Part"), ("caf\u{E9}", "cafe\u{301}")] {
+            try fm.createDirectory(at: url(real), withIntermediateDirectories: true)
+            try write("x", "\(real)/x.tex")
+            if fm.fileExists(atPath: url(twin).path) {
+                let resolved = ProjectContainment.resolvedRelativePath(of: url("\(twin)/x.tex"), in: root)
+                XCTAssertNotNil(resolved, twin)
+                XCTAssertNotNil(ProjectContainment.openParent(of: "\(twin)/x.tex", in: root), twin)
+            } else {
+                try fm.createSymbolicLink(at: url(twin), withDestinationURL: outside)
+                XCTAssertNil(ProjectContainment.resolvedRelativePath(of: url("\(twin)/ch.tex"), in: root), twin)
+                XCTAssertNil(ProjectContainment.openParent(of: "\(twin)/ch.tex", in: root), twin)
+                XCTAssertEqual(ProjectContainment.resolvedRelativePath(of: url("\(real)/x.tex"), in: root), "\(real)/x.tex")
+            }
+        }
+    }
+
+    // MARK: - openParent
+
+    func testOpenParentReachesNestedFoldersAndNamesTheEntry() throws {
+        try fm.createDirectory(at: url("a/b/c"), withIntermediateDirectories: true)
+        let parent = try XCTUnwrap(ProjectContainment.openParent(of: "a/b/c/x.tex", in: root))
+        XCTAssertEqual(parent.name, "x.tex")
+        XCTAssertEqual(ProjectContainment.openParent(of: "top.tex", in: root)?.name, "top.tex")
+        XCTAssertEqual(ProjectContainment.openParent(of: "a/b/c/", in: root)?.name, "c")
+    }
+
+    func testOpenParentRefusesLinkedFoldersClimbingAndAbsolutePaths() throws {
+        try fm.createSymbolicLink(at: url("linked"), withDestinationURL: outside)
+        // Even a link to a folder inside: the scan never descends into one.
+        try fm.createSymbolicLink(at: url("inner"), withDestinationURL: url("part"))
+        for path in ["linked/ch.tex", "inner/ch.tex", "../outside/ch.tex", "part/../../outside/ch.tex",
+                     "./part/ch.tex", "/etc/passwd", "missing/ch.tex", "part/ch.tex/x", "", "/"] {
+            XCTAssertNil(ProjectContainment.openParent(of: path, in: root), path)
+        }
+    }
+
+    /// The check and the operation are one step: a folder that turns into a
+    /// link after the path was resolved is caught when the folder is opened.
+    func testAFolderSwappedForALinkAfterResolutionIsRefusedAtUse() throws {
+        let resolved = try XCTUnwrap(ProjectContainment.resolvedRelativePath(of: url("part/ch.tex"), in: root))
+        try fm.removeItem(at: url("part"))
+        try fm.createSymbolicLink(at: url("part"), withDestinationURL: outside)
+        XCTAssertNil(ProjectContainment.openParent(of: resolved, in: root))
+    }
+
+    /// Once open, the folder stays the one that was checked: swapping its
+    /// path afterwards does not redirect an operation through it.
+    func testAnOpenParentKeepsActingOnTheFolderItOpened() throws {
+        let parent = try XCTUnwrap(ProjectContainment.openParent(of: "part/ch.tex", in: root))
+        try fm.moveItem(at: url("part"), to: url("moved"))
+        try fm.createSymbolicLink(at: url("part"), withDestinationURL: outside)
+        XCTAssertEqual(unlinkat(parent.descriptor, parent.name, 0), 0)
+        XCTAssertFalse(fm.fileExists(atPath: url("moved/ch.tex").path))
+        XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("ch.tex"), encoding: .utf8), "outside")
+    }
+
+    func testAVeryDeepProjectPathStillResolves() throws {
+        let deep = (0..<100).map { "d\($0)" }.joined(separator: "/")
+        try fm.createDirectory(at: url(deep), withIntermediateDirectories: true)
+        try write("deep", "\(deep)/x.tex")
+        XCTAssertEqual(ProjectContainment.resolvedRelativePath(of: url("\(deep)/x.tex"), in: root), "\(deep)/x.tex")
+        XCTAssertNotNil(ProjectContainment.openParent(of: "\(deep)/x.tex", in: root))
+    }
+
+    // MARK: - Contained save
+
+    func testContainedSaveWritesAFileInside() throws {
+        let outcome = FoundationAtomicDocumentStore().save(
+            text: "edited", to: url("part/ch.tex"), expectedBaselineHash: .hashing("chapter"), inside: root
+        )
+        guard case .saved = outcome else { return XCTFail("\(String(describing: outcome))") }
+        XCTAssertEqual(try read("part/ch.tex"), "edited")
+    }
+
+    /// MAC-16: a project file that is, or becomes, a link to a file outside
+    /// is never written, even when the outside bytes match the preview.
+    func testContainedSaveNeverWritesOutsideTheProject() throws {
+        try fm.createSymbolicLink(at: url("leaf.tex"), withDestinationURL: outside.appendingPathComponent("ch.tex"))
+        XCTAssertNil(FoundationAtomicDocumentStore().save(
+            text: "edited", to: url("leaf.tex"), expectedBaselineHash: .hashing("outside"), inside: root
+        ))
+
+        // Previewed as a regular file, then exchanged for a link to identical bytes.
+        try fm.removeItem(at: url("part/ch.tex"))
+        try Data("chapter".utf8).write(to: outside.appendingPathComponent("twin.tex"))
+        try fm.createSymbolicLink(at: url("part/ch.tex"), withDestinationURL: outside.appendingPathComponent("twin.tex"))
+        XCTAssertNil(FoundationAtomicDocumentStore().save(
+            text: "edited", to: url("part/ch.tex"), expectedBaselineHash: .hashing("chapter"), inside: root
+        ))
+
+        // A folder on the way exchanged for a link.
+        try fm.removeItem(at: url("part"))
+        try fm.createSymbolicLink(at: url("part"), withDestinationURL: outside)
+        XCTAssertNil(FoundationAtomicDocumentStore().save(
+            text: "edited", to: url("part/ch.tex"), expectedBaselineHash: .hashing("outside"), inside: root
+        ))
+
+        XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("ch.tex"), encoding: .utf8), "outside")
+        XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("twin.tex"), encoding: .utf8), "chapter")
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: outside.path)), ["ch.tex", "twin.tex"])
+    }
+
+    /// A link to another file of the project edits that file once and stays a link.
+    func testContainedSaveWritesThroughALinkInsideAndKeepsTheLink() throws {
+        try fm.createSymbolicLink(at: url("alias.tex"), withDestinationURL: url("part/ch.tex"))
+        let outcome = FoundationAtomicDocumentStore().save(
+            text: "edited", to: url("alias.tex"), expectedBaselineHash: .hashing("chapter"), inside: root
+        )
+        guard case .saved = outcome else { return XCTFail("\(String(describing: outcome))") }
+        XCTAssertEqual(try read("part/ch.tex"), "edited")
+        XCTAssertNotNil(try? fm.destinationOfSymbolicLink(atPath: url("alias.tex").path))
+    }
+
+    /// MAC-15: the baseline is the content the user approved; bytes added
+    /// on disk since then make the save stale instead of being rewritten.
+    func testContainedSaveRefusesContentChangedSinceTheApprovedBaseline() throws {
+        try write("chapter and more", "part/ch.tex")
+        let outcome = FoundationAtomicDocumentStore().save(
+            text: "edited", to: url("part/ch.tex"), expectedBaselineHash: .hashing("chapter"), inside: root
+        )
+        guard case .staleBaseline = outcome else { return XCTFail("\(String(describing: outcome))") }
+        XCTAssertEqual(try read("part/ch.tex"), "chapter and more")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: url("part").path), ["ch.tex"])
+    }
+
+    // MARK: - RequestOrigin
+
+    func testRequestOriginAppliesOnlyToItsProjectDocumentAndRevision() throws {
+        let generation = UUID()
+        let a1 = try snapshot("a", revision: 1)
+        let origin = RequestOrigin(generation: generation, snapshot: a1)
+
+        XCTAssertTrue(origin.isCurrent(generation: generation, snapshot: a1))
+        // Edited since: still the same document, no longer the same text.
+        XCTAssertTrue(origin.matches(generation: generation, snapshot: try snapshot("a", revision: 2)))
+        XCTAssertFalse(origin.isCurrent(generation: generation, snapshot: try snapshot("a", revision: 2)))
+        // Another tab, or the same relative path in a reopened or other project.
+        XCTAssertFalse(origin.matches(generation: generation, snapshot: try snapshot("b", revision: 1)))
+        XCTAssertFalse(origin.matches(generation: UUID(), snapshot: a1))
+        XCTAssertFalse(origin.matches(generation: generation, snapshot: nil))
+        XCTAssertFalse(RequestOrigin(generation: generation, snapshot: nil).matches(generation: generation, snapshot: a1))
+        XCTAssertTrue(RequestOrigin(generation: generation, snapshot: nil).isCurrent(generation: generation, snapshot: nil))
+    }
+
+    // MARK: - Helpers
+
+    private func url(_ path: String) -> URL { root.appendingPathComponent(path) }
+
+    private func write(_ text: String, _ path: String) throws {
+        try Data(text.utf8).write(to: url(path))
+    }
+
+    private func read(_ path: String) throws -> String {
+        try String(contentsOf: url(path), encoding: .utf8)
+    }
+
+    private func snapshot(_ id: String, revision: UInt64) throws -> DocumentSnapshot {
+        DocumentSnapshot(
+            documentID: try StableDocumentID(rawValue: id),
+            path: try NormalizedRelativePath(rawValue: "main.tex"),
+            revision: revision,
+            text: "",
+            diskBaselineHash: .hashing(""),
+            contentHash: .hashing(""),
+            saveState: .clean,
+            conflict: nil
+        )
+    }
+}
