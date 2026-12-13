@@ -547,6 +547,9 @@ jobs:
       - name: Drop Stash confirmation dialog and dirty blame UI
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_ui_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: The editor buffer never replaces text it cannot hold
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p gtk-editor-adapter --lib mount_tests::text_the_buffer_cannot_hold_is_never_replaced -- --ignored --exact --nocapture --test-threads=1
+        working-directory: Linux
       - name: Live Git gutter diff is debounced off the UI thread and drops stale results
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_gutter_perf_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
