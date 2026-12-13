@@ -3,11 +3,11 @@
 //
 // Protocol checked against ACP v1
 // (https://agentclientprotocol.com/protocol/v1/prompt-turn) and the wire of
-// `agy acp` 1.5.15: session/update variants agent_message_chunk,
+// `agy acp` 1.5.29: session/update variants agent_message_chunk,
 // agent_thought_chunk, tool_call, tool_call_update, and plan;
 // session/request_permission option kinds allow_once, allow_always,
 // reject_once, reject_always. agy tool calls carry `name` (run_command,
-// write_file, ...) and capitalised arguments (CommandLine, Path, Content).
+// write_file, edit_file, ...) and capitalised arguments (CommandLine, Path, Content).
 //
 // The event shape follows Pitex's earlier CLI adapters, which were adapted from
 // T3 Code v0.1.4 (MIT), Copyright (c) 2026 T3 Tools Inc.
@@ -331,16 +331,19 @@ export function acpToolDetail(update: Json): ToolDetail {
   const raw = asObject(update.rawInput) ?? asObject(update.args);
   const name = asString(update.name) ?? "";
   let kind: ToolKind = AGY_TOOL_KINDS[name] ?? ACP_KINDS[asString(update.kind) ?? ""] ?? "other";
-  const diffBlock = Array.isArray(update.content)
-    ? update.content.map((block) => asObject(block)).find((block) => block?.type === "diff") ?? null
-    : null;
+  const diffBlocks = Array.isArray(update.content)
+    ? update.content
+        .map((block) => asObject(block))
+        .filter((block): block is Json => block?.type === "diff" && typeof block.newText === "string")
+    : [];
+  const firstDiff = diffBlocks[0] ?? null;
   const location = asObject(Array.isArray(update.locations) ? update.locations[0] : null);
   const detail: ToolDetail = {
     kind,
     path:
       firstString(raw, ["Path", "AbsolutePath", "TargetFile", "File", "path", "file_path", "filePath"]) ??
       asString(location?.path) ??
-      asString(diffBlock?.path) ??
+      asString(firstDiff?.path) ??
       undefined,
     cwd: firstString(raw, ["Cwd", "cwd"]),
     query: firstString(raw, ["Query", "query", "Pattern", "pattern", "SearchPattern"]),
@@ -356,13 +359,26 @@ export function acpToolDetail(update: Json): ToolDetail {
     detail.subAgentType = firstString(raw, ["TypeName", "subagent_type"]);
     detail.label = detail.description ?? detail.subAgentType ?? detail.label;
   }
-  if (diffBlock && typeof diffBlock.newText === "string") {
-    const oldText = typeof diffBlock.oldText === "string" ? diffBlock.oldText : null;
-    kind = oldText === null ? "write" : "edit";
+  if (diffBlocks.length > 0) {
+    // agy 1.5.22+ sends one diff block per hunk for multi-hunk edit_file prompts.
+    const isNewFile = diffBlocks.length === 1 && typeof firstDiff?.oldText !== "string";
+    kind = isNewFile ? "write" : "edit";
     detail.kind = kind;
-    detail.newText = diffBlock.newText;
-    if (oldText !== null) detail.oldText = oldText;
-    detail.diff = unifiedDiff(oldText ?? "", diffBlock.newText);
+    if (diffBlocks.length === 1 && firstDiff) {
+      detail.newText = firstDiff.newText as string;
+      if (typeof firstDiff.oldText === "string") detail.oldText = firstDiff.oldText;
+    }
+    const diffs = diffBlocks
+      .map((block) => unifiedDiff(typeof block.oldText === "string" ? block.oldText : "", block.newText as string))
+      .filter(Boolean);
+    if (diffs.length > 0) detail.diff = diffs.join("\n");
+  } else if (kind === "edit" && typeof raw?.Target === "string" && typeof raw?.Replacement === "string") {
+    detail.oldText = raw.Target;
+    detail.newText = raw.Replacement;
+    detail.diff = unifiedDiff(raw.Target, raw.Replacement);
+  } else if (kind === "write" && typeof raw?.Content === "string") {
+    detail.newText = raw.Content;
+    detail.diff = unifiedDiff("", raw.Content);
   }
   return cleanDetail(detail);
 }
@@ -585,7 +601,7 @@ export function permissionResultForAction(actionId: string | undefined, decision
 export function approvalKey(params: Json): string {
   const tool = asObject(params.toolCall) ?? {};
   const command = commandText(tool);
-  const path = locationText(tool) || asString(toolArgs(tool).path) || "";
+  const path = locationText(tool) || acpToolDetail(tool).path || asString(toolArgs(tool).path) || "";
   if (!command && !path) return "";
   return JSON.stringify([toolName(tool), command, path]);
 }

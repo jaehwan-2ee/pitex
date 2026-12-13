@@ -132,8 +132,9 @@ public struct AgentPermissionMode: Equatable, Sendable {
     }
 
     /// `Localizable.strings` key for a known mode (Claude's or agy's id).
-    /// Only Claude's default asks before edits (the bridge labels it so);
-    /// agy's default edits project files without asking, so it reads "Default".
+    /// `default` labeled `"Ask before edits"` (Claude Code, and Antigravity CLI
+    /// with isolated `request-review` settings) asks before edits; an unisolated
+    /// CLI default reads `"Default"` so the picker stays tinted.
     public static func labelKey(id: String, label: String) -> String? {
         switch id {
         case "default": return label == "Ask before edits" ? "assistant.mode.default" : "assistant.mode.cli_default"
@@ -143,8 +144,8 @@ public struct AgentPermissionMode: Equatable, Sendable {
         }
     }
 
-    /// Edits apply without asking (accept-edits, or agy's default): the
-    /// picker is tinted so it stays visible.
+    /// Edits apply without asking (`accept-edits`, or an unisolated CLI default):
+    /// the picker is tinted so it stays visible.
     public var autoAppliesEdits: Bool {
         let label = options.first { $0.id == id }?.label ?? id
         let key = Self.labelKey(id: id, label: label)

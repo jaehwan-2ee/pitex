@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Stand-in for `agy acp`: the ACP shapes measured against Antigravity CLI
-// 1.5.15. No authenticate method is needed, the session starts in
-// accept-edits so the bridge has to switch it to default, run_command asks
-// with only allow_once and reject_once, session/list spans every folder, and
+// 1.5.29. No authenticate method is needed, the session starts in
+// accept-edits so the bridge has to switch it to default, --cli_dir_name
+// isolates toolPermission (request-review asks on edits and commands;
+// always-proceed edits without asking), run_command and edit_file ask with
+// allow_once and reject_once, session/list spans every folder, and
 // session/load replays history after its response.
 import readline from "node:readline";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { recordLine, recordNote, recordSpawn } from "./record.mjs";
 
@@ -15,6 +18,20 @@ const auth = process.env.FAKE_AUTH || "ok";
 // FAKE_AUTH_FILE is re-read on each session/new, so a run can sign in midway.
 const authNow = () => (process.env.FAKE_AUTH_FILE ? readFileSync(process.env.FAKE_AUTH_FILE, "utf8").trim() : auth);
 const project = process.env.FAKE_ROOT || process.cwd();
+const cliDirIndex = process.argv.indexOf("--cli_dir_name");
+const cliDirArg = cliDirIndex >= 0 ? process.argv[cliDirIndex + 1] : "";
+const homeDir = process.platform === "win32" ? process.env.USERPROFILE || process.env.HOME || "" : process.env.HOME || "";
+const resolvedCliDir = cliDirArg ? join(homeDir, ".gemini", "antigravity-cli", cliDirArg) : "";
+let toolPermission = "always-proceed";
+if (resolvedCliDir && existsSync(join(resolvedCliDir, "settings.json"))) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(resolvedCliDir, "settings.json"), "utf8"));
+    if (typeof parsed.toolPermission === "string") toolPermission = parsed.toolPermission;
+  } catch {
+    // Malformed settings stay on the unisolated default so a broken launch fails checks.
+  }
+}
+recordNote({ toolPermission, cliDirFlag: Boolean(cliDirArg) });
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const update = (u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess", update: u } });
 const say = (text) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
@@ -23,6 +40,7 @@ let mode = "accept-edits";
 let created = 0;
 let promptId = null;
 let permissionId = 70;
+let activeTool = null;
 
 function configOptions() {
   return [
@@ -55,6 +73,19 @@ const tool = (status) => ({
   rawInput: { CommandLine: "latexmk main.tex" },
 });
 
+const editPath = () => join(project, "main.tex");
+const editDiff = () => [{ type: "diff", path: editPath(), oldText: "Title", newText: "Updated title" }];
+const editTool = (status) => ({
+  sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update",
+  toolCallId: "call-edit-1",
+  name: "edit_file",
+  kind: "edit",
+  title: "File main.tex",
+  status,
+  locations: [{ path: editPath() }],
+  rawInput: { Path: editPath(), Target: "Title", Replacement: "Updated title" },
+});
+
 function startPrompt(msg) {
   promptId = msg.id;
   const text = (msg.params?.prompt ?? []).map((part) => part?.text ?? "").join("\n");
@@ -63,8 +94,34 @@ function startPrompt(msg) {
     finish("end_turn");
     return;
   }
+  if (text.includes("EDIT")) {
+    say("Editing");
+    update(editTool("in_progress"));
+    if (mode !== "accept-edits" && (toolPermission === "request-review" || toolPermission === "strict")) {
+      activeTool = "edit";
+      update(editTool("pending"));
+      send({
+        jsonrpc: "2.0",
+        id: permissionId++,
+        method: "session/request_permission",
+        params: {
+          sessionId: "sess",
+          toolCall: { ...editTool("pending"), sessionUpdate: "tool_call", content: editDiff() },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+      return;
+    }
+    update({ ...editTool("completed"), content: editDiff() });
+    finish("end_turn");
+    return;
+  }
   say(text.includes("HOLD") ? "Working" : "Hello");
   if (text.includes("HOLD")) return;
+  activeTool = "command";
   update(tool("in_progress"));
   send({
     jsonrpc: "2.0",
@@ -84,12 +141,21 @@ function startPrompt(msg) {
 function answered(msg) {
   const outcome = msg.result?.outcome;
   if (!outcome) return;
-  recordNote({ permission: outcome.optionId ?? outcome.outcome });
+  const kind = activeTool;
+  activeTool = null;
+  recordNote({ permission: outcome.optionId ?? outcome.outcome, tool: kind ?? "command" });
   if (outcome.outcome === "cancelled") {
     finish("cancelled");
     return;
   }
-  update({ ...tool(outcome.optionId === "allow" ? "completed" : "failed"), rawOutput: { output: "" } });
+  if (kind === "edit") {
+    update({
+      ...editTool(outcome.optionId === "allow" ? "completed" : "failed"),
+      ...(outcome.optionId === "allow" ? { content: editDiff() } : {}),
+    });
+  } else {
+    update({ ...tool(outcome.optionId === "allow" ? "completed" : "failed"), rawOutput: { output: "" } });
+  }
   finish("end_turn");
 }
 
@@ -102,7 +168,7 @@ function handle(msg) {
         agentCapabilities: {
           loadSession: true,
           sessionCapabilities: { list: {}, load: {}, resume: {}, close: {} },
-          _meta: { antigravity: { systemPrompt: { append: true } } },
+          _meta: { antigravity: { systemPrompt: { append: true }, autoReview: true } },
         },
         authMethods: [{ id: "oauth-personal" }],
       });

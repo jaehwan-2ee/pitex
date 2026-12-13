@@ -239,6 +239,7 @@ function bridgeEnv(run, mode) {
   const env = {
     PATH: dirname(process.execPath),
     HOME: run.home,
+    USERPROFILE: run.home,
     TMPDIR: "/tmp",
     LANG: "C.UTF-8",
     PITEX_SESSION_DIR: run.sessions,
@@ -368,19 +369,40 @@ function decisionSnippet(recorded) {
   return lines.slice(-4).join(" | ").slice(0, 500);
 }
 
-/** agy: mode forced to default, home sessions mirrored for this project only, and the session-only Always allow. */
+/** agy: isolated request-review settings, mode forced to default, edit approval with diff, home sessions mirrored for this project only, and the session-only Always allow. */
 async function agyTurn(bridge, run) {
   const recorded = recordText(run);
   const forced = /set_config_option[^\n]*configId[^\n]*mode[^\n]*default/.test(recorded);
+  const isolated = recorded.includes('"toolPermission":"request-review"') && recorded.includes('"cliDirFlag":true');
   const mirrors = readdirSync(run.sessions).filter((name) => name.endsWith(".jsonl"));
   const imported = existsSync(join(run.sessions, "agy-home-1.jsonl")) ? readFileSync(join(run.sessions, "agy-home-1.jsonl"), "utf8") : "";
+  const stateFrom = bridge.messages.length;
+  bridge.send({ type: "get_state", id: "agy-state" });
+  await bridge.waitFor(() => bridge.responses("get_state", stateFrom).length > 0, 10000, "get_state");
+  const mode = bridge.responses("get_state", stateFrom)[0]?.data?.mode;
+  const defaultLabel = mode?.options?.find((option) => option.id === "default")?.label ?? "";
+
+  const editFrom = bridge.messages.length;
+  bridge.send({ type: "prompt", id: "edit-deny", message: "EDIT main.tex" });
+  await bridge.waitFor(() => bridge.events("approval_request", editFrom).length > 0, 15000, "edit approval");
+  const editCard = bridge.events("approval_request", editFrom)[0];
+  bridge.send({ type: "approval_response", id: editCard.id, decision: "deny", actionId: "reject_once" });
+  await bridge.waitFor(() => bridge.events("agent_end", editFrom).length > 0, 10000, "edit turn end");
+  const editDenied = recordText(run).includes('"permission":"deny","tool":"edit"');
+
   const from = bridge.messages.length;
-  const allowsBefore = (recorded.match(/"permission":"allow"/g) ?? []).length;
+  const allowsBefore = (recordText(run).match(/"permission":"allow"/g) ?? []).length;
   bridge.send({ type: "prompt", id: "again", message: "ALWAYS allow the build" });
   await bridge.waitFor(() => bridge.events("agent_end", from).length > 0, 15000, "repeat turn");
   const allowsAfter = (recordText(run).match(/"permission":"allow"/g) ?? []).length;
   return [
-    check("agy-mode-default", forced, forced ? "session/set_config_option mode default" : "no mode switch on the CLI stdin"),
+    check("agy-isolated-settings", isolated, isolated ? "--cli_dir_name request-review" : "missing isolated toolPermission"),
+    check("agy-mode-default", forced && defaultLabel === "Ask before edits", `forced=${forced} defaultLabel=${defaultLabel}`),
+    check(
+      "agy-edit-approval",
+      editCard?.kind === "file" && String(editCard?.toolDetail?.diff ?? "").includes("+Updated title") && editDenied,
+      JSON.stringify({ kind: editCard?.kind, diff: editCard?.toolDetail?.diff, denied: editDenied })
+    ),
     check("agy-import", imported.includes("From the agy home") && !mirrors.includes("agy-home-2.jsonl"), mirrors.join(",")),
     check(
       "agy-always-allow-repeat",

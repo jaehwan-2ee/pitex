@@ -83,9 +83,18 @@ final class AgentApprovalCardTests: XCTestCase {
         XCTAssertEqual(mode?.options.map(\.id), ["default", "accept-edits", "plan"])
         XCTAssertEqual(mode?.options[1].label, "accept-edits")
         XCTAssertEqual(mode?.autoAppliesEdits, true)
-        var agyDefault = mode
-        agyDefault?.id = "default"
-        XCTAssertEqual(agyDefault?.autoAppliesEdits, true, "agy's default edits without asking")
+        var unisolatedDefault = mode
+        unisolatedDefault?.id = "default"
+        XCTAssertEqual(unisolatedDefault?.autoAppliesEdits, true, "unisolated CLI default edits without asking")
+        let agyAsk = AgentPermissionMode([
+            "id": "default",
+            "options": [
+                ["id": "default", "label": "Ask before edits"],
+                ["id": "accept-edits", "label": "Accept edits"],
+                ["id": "plan", "label": "Plan"],
+            ],
+        ])
+        XCTAssertEqual(agyAsk?.autoAppliesEdits, false, "isolated agy default asks before edits")
         let claude = AgentPermissionMode(["id": "default", "options": [["id": "default", "label": "Ask before edits"]]])
         XCTAssertEqual(claude?.autoAppliesEdits, false)
         XCTAssertNil(AgentPermissionMode(["id": "x", "options": [] as [Any]]), "no options: no picker")
