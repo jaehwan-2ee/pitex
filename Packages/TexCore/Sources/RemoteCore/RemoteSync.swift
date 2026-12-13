@@ -485,10 +485,13 @@ enum RemoteScripts {
     /// relative paths. A path ending in `/` is a folder, removed with its
     /// contents; any other path must be a regular file. Links, and paths
     /// behind a link or a missing folder (`a`), are left alone. A path that
-    /// is still there after removal is printed as `F/<path>`.
+    /// is still there after removal, or that lies under a real folder that
+    /// cannot be searched (`u`, reached before any link), is printed as
+    /// `F/<path>`.
     static var removeBuildOutputs: String {
         #"cd -- "$1" || exit 3; "# + ancestry
-            + #"; while IFS= read -r p; do case $p in /*|..|../*|*/..|*/../*) ;; */) d=${p%/}; if a "$d" && [ -d "$d" ] && [ ! -L "$d" ]; then rm -rf -- "$d"; [ -e "$d" ] && printf 'F/%s\n' "$p"; fi ;; *) if a "$p" && [ -f "$p" ] && [ ! -L "$p" ]; then rm -f -- "$p"; [ -e "$p" ] && printf 'F/%s\n' "$p"; fi ;; esac; done; exit 0"#
+            + #"; u() { q=.; z=$1; while :; do case $z in */*) q=$q/${z%%/*}; z=${z#*/} ;; *) return 1 ;; esac; [ -L "$q" ] && return 1; [ -d "$q" ] || return 1; [ -x "$q" ] || return 0; done; }"#
+            + #"; while IFS= read -r p; do case $p in /*|..|../*|*/..|*/../*) ;; */) d=${p%/}; if a "$d"; then if [ -d "$d" ] && [ ! -L "$d" ]; then rm -rf -- "$d"; [ -e "$d" ] && printf 'F/%s\n' "$p"; fi; elif u "$d"; then printf 'F/%s\n' "$p"; fi ;; *) if a "$p"; then if [ -f "$p" ] && [ ! -L "$p" ]; then rm -f -- "$p"; [ -e "$p" ] && printf 'F/%s\n' "$p"; fi; elif u "$p"; then printf 'F/%s\n' "$p"; fi ;; esac; done; exit 0"#
     }
 
     /// The `F/` lines of `removeBuildOutputs`: the paths it could not remove.
