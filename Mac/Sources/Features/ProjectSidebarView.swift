@@ -550,14 +550,14 @@ struct ProjectSidebarView: View {
             lines.append(String(localized: "search.project.invalid"))
         } else if workspace.projectSearchOptions != nil {
             let files = workspace.projectSearchResults.count
-            let matches = workspace.projectSearchResults.reduce(0) { $0 + $1.matches.count }
+            let matches = workspace.projectSearchResults.reduce(0) { $0 + $1.count }
             if files == 0 {
                 lines.append(String(localized: "search.project.none"))
             } else if let preview = workspace.projectReplacePreview {
                 // A preview counts only what Replace All will write.
                 let approved = workspace.projectSearchResults.filter { preview.approved.contains($0.url) }
                 lines.append(String(format: String(localized: "search.project.preview"),
-                                    approved.reduce(0) { $0 + $1.matches.count }, approved.count))
+                                    approved.reduce(0) { $0 + $1.count }, approved.count))
                 if !preview.skipped.isEmpty {
                     lines.append(String(format: String(localized: "search.project.skipped"), preview.skipped.count))
                 }
@@ -577,7 +577,7 @@ struct ProjectSidebarView: View {
     private func searchHeader(_ file: ProjectSearchFile) -> String {
         let root = workspace.projectURL.map { $0.standardizedFileURL.path + "/" } ?? ""
         let path = file.url.standardizedFileURL.path
-        var title = "\(path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path) (\(file.matches.count))"
+        var title = "\(path.hasPrefix(root) ? String(path.dropFirst(root.count)) : path) (\(file.count))"
         if workspace.projectReplacePreview?.skipped.contains(file.url) == true {
             title += " — " + String(localized: "search.project.unsaved")
         } else if workspace.projectReplacePreview?.outside.contains(file.url) == true {

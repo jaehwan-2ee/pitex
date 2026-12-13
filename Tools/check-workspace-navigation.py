@@ -888,6 +888,37 @@ import SyncTeXCore
         await raced.close()
         print("PASS binding to a PDF that is not on screen is refused")
 
+        // ── Build > Clean needs write access and names what it kept ──
+        let fm = FileManager.default
+        try original.write(to: pdfURL)
+        try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: synctexGZ.path)
+        let mainMode = try fm.attributesOfItem(atPath: main.path)[.posixPermissions] as! Int
+        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: main.path)
+        let readOnlyClean = WorkspaceModel()
+        await readOnlyClean.open(main)
+        try fm.setAttributes([.posixPermissions: mainMode], ofItemAtPath: main.path)
+        require(readOnlyClean.capabilityLease?.access == .readOnly, "A mode-0444 main.tex must open read-only")
+        readOnlyClean.cleanBuildArtifacts()
+        require(fm.fileExists(atPath: pdfURL.path) && fm.fileExists(atPath: synctexGZ.path),
+                "Clean in a read-only project removed build outputs")
+        require(readOnlyClean.workspaceOperationNotice != nil, "Clean in a read-only project must say why it did nothing")
+        await readOnlyClean.close()
+        print("PASS Build > Clean refuses a read-only project")
+
+        let folder = main.deletingLastPathComponent()
+        let folderMode = try fm.attributesOfItem(atPath: folder.path)[.posixPermissions] as! Int
+        let lockedClean = WorkspaceModel()
+        await lockedClean.open(main)
+        require(lockedClean.syncTeXBinding != nil, "lockedClean: open must bind SyncTeX")
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        lockedClean.cleanBuildArtifacts()
+        try fm.setAttributes([.posixPermissions: folderMode], ofItemAtPath: folder.path)
+        require(fm.fileExists(atPath: pdfURL.path), "fixture: a 0555 folder must keep its PDF")
+        require(lockedClean.latestBuiltPDFName != nil && lockedClean.syncTeXBinding != nil,
+                "A PDF Clean could not remove must stay the latest build")
+        await lockedClean.close()
+        print("PASS Build > Clean keeps the PDF state when the PDF remains")
+
         // ── Build > Clean drops the binding ──────────────────────────
         try original.write(to: pdfURL)
         try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: synctexGZ.path)

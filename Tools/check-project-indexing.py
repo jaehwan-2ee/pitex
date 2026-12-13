@@ -134,6 +134,27 @@ import ProjectCore
                 "Expected documentProject with 250 children, got \(workspace.documentProject.tree.first?.children?.count ?? -1)")
         await workspace.close()
 
+        // 3b. Dense hits past the row cap over parallel slices: exact totals, bounded rows (MAC-21).
+        let denseRoot = root.appendingPathComponent("dense_search")
+        try FileManager.default.createDirectory(at: denseRoot, withIntermediateDirectories: true)
+        for i in 0..<24 {
+            try "\\section{S\(i)} \(String(repeating: "q", count: 1_500))\n"
+                .write(to: denseRoot.appendingPathComponent("d\(i).tex"), atomically: true, encoding: .utf8)
+        }
+        let dense = WorkspaceModel()
+        await dense.open(denseRoot)
+        await dense.searchProject(SearchOptions(query: "q"))
+        let denseFiles = dense.projectSearchResults
+        require(denseFiles.count == 24 && denseFiles.allSatisfy { $0.count == 1_500 },
+                "Every dense file must report all 1500 hits: \(denseFiles.map(\.count))")
+        require(denseFiles.allSatisfy { $0.matches.count <= ProjectSearchFile.rowCap },
+                "A file kept more rows than the cap")
+        let keptRows = denseFiles.reduce(0) { $0 + $1.matches.count }
+        require(keptRows < 24 * 1_500 && keptRows <= 8 * ProjectSearchFile.rowCap,
+                "Rows past each slice's budget must not be retained: kept \(keptRows)")
+        await dense.close()
+        print("PASS dense project search counts every hit and keeps only capped rows")
+
         // 4. Sidebar TODO edits and Replace All touch only what the row or preview showed.
         let fm = FileManager.default
         var waitState: () -> String = { "" }
@@ -259,6 +280,24 @@ import ProjectCore
         require(disk(targetURL) == "greenest\n", "Replace All wrote under a dirty alias: \(disk(targetURL).debugDescription)")
         print("PASS aliases preview and replace once and share dirty protection")
         require(await edits.persistDirtySessions() == nil, "Save All failed")
+
+        // 4f. The conflict count runs after typing pauses, off the keystroke
+        // path; another document's or an older revision's count never shows (MAC-33).
+        await edits.activateDocument(draftURL)
+        let draftText = editor().string
+        let conflicted = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n"
+        try await setEditorText(conflicted)
+        try await waitUntil("conflict count") { edits.mergeConflictCount == 1 }
+        await edits.activateDocument(mainURL)
+        require(edits.mergeConflictCount == 0, "A tab switch kept the other document's conflict count")
+        await edits.activateDocument(draftURL)
+        try await waitUntil("conflict count after switching back") { edits.mergeConflictCount == 1 }
+        try await setEditorText(conflicted + conflicted)
+        try await setEditorText(draftText)
+        try await Task.sleep(for: .milliseconds(900))
+        require(edits.mergeConflictCount == 0, "An older revision's conflict count won: \(edits.mergeConflictCount)")
+        require(await edits.persistDirtySessions() == nil, "Save All failed")
+        print("PASS the conflict count is coalesced off the keystroke path and the latest revision wins")
 
         // 4g. A close while a TODO edit waits behind a sync commit writes nothing for the closed project.
         let lateURL = editsRoot.appendingPathComponent("late.tex")

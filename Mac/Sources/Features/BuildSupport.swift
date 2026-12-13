@@ -816,8 +816,6 @@ extension WorkspaceModel {
         "snm", "vrb", "xdv", "lof", "lot",
     ]
 
-    static let liveCompileExtensions = BuildInputs.extensions
-
     /// Builds the active document with the configured engine. The request
     /// goes through the live-compile scheduler — manual work never
     /// overlaps a live run, it queues behind its cancellation instead.

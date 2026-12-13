@@ -276,8 +276,11 @@ struct ProjectFileScan: Sendable {
 /// One file's project-search hits.
 struct ProjectSearchFile: Identifiable, Hashable, Sendable {
     let url: URL
+    /// Every hit in the file, including those past the row cap.
+    let count: Int
+    /// The first hits, as many as the scan's row budget kept.
     let matches: [SearchMatch]
-    /// What Replace all does to each match, for the rows the list shows.
+    /// What Replace all does to each kept match.
     /// Empty unless the scan was given a replacement.
     let replacements: [ReplacementPreview]
     /// The hash of the text the scan searched when it previewed a
@@ -377,8 +380,7 @@ final class WorkspaceModel: ObservableObject {
         didSet {
             if documentSaveState != documentSnapshot?.saveState { documentSaveState = documentSnapshot?.saveState }
             if documentSnapshot?.saveState != .clean { dismissLineBlame() }
-            let conflicts = documentSnapshot.map { GitSupport.findConflictBlocks($0.text).count } ?? 0
-            if mergeConflictCount != conflicts { mergeConflictCount = conflicts }
+            scheduleConflictCount(documentChanged: documentSnapshot?.documentID != oldValue?.documentID)
             if let documentSnapshot { noteSaveState(documentSnapshot) }
             if activeDocumentIsMarkdown {
                 liveText.text = documentSnapshot?.text ?? ""
@@ -2511,6 +2513,8 @@ final class WorkspaceModel: ObservableObject {
         resolverDiskCache = [:]
         structureTask?.cancel()
         structureTask = nil
+        conflictCountTask?.cancel()
+        conflictCountTask = nil
         phase = .noProject
         if let root {
             for session in sessions {
@@ -3057,10 +3061,10 @@ final class WorkspaceModel: ObservableObject {
               }) else { return }
         // Any observed change of an open file (edit, replace, delete): the
         // helper re-stats what TeX read from disk on every update. A source
-        // (`liveCompileExtensions`) is in the flush key through its content
+        // (`BuildInputs`) is in the flush key through its content
         // hash, so its change shows there; any other open file TeX may read
         // (a .md) is not, so its event forces the flush.
-        requestEmbeddedPreviewFlush(force: !Self.liveCompileExtensions.contains(url.pathExtension.lowercased()))
+        requestEmbeddedPreviewFlush(force: !BuildInputs.contains(url.path))
         // Hoisted: a trailing closure can't sit inside a guard condition.
         let disk = try? await Task.detached(priority: .userInitiated) {
             let text = try Self.readExactUTF8(url)
@@ -3238,6 +3242,25 @@ final class WorkspaceModel: ObservableObject {
     /// O(document) and bibliography reads hit disk, so neither belongs on
     /// the per-keystroke path.
     private var structureTask: Task<Void, Never>?
+    private var conflictCountTask: Task<Void, Never>?
+
+    /// Counts the active document's conflict blocks off the main actor, once
+    /// typing pauses; a count for an older revision or document is dropped.
+    private func scheduleConflictCount(documentChanged: Bool) {
+        conflictCountTask?.cancel()
+        // Another document's count is never shown while this one's is pending.
+        if documentChanged, mergeConflictCount != 0 { mergeConflictCount = 0 }
+        guard let snapshot = documentSnapshot else { return }
+        let origin = RequestOrigin(generation: projectGeneration, snapshot: snapshot)
+        conflictCountTask = Task { @MainActor [weak self] in
+            if !documentChanged { try? await Task.sleep(for: EditorTiming.analysisDebounce) }
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached(priority: .utility) { GitSupport.findConflictBlocks(snapshot.text).count }.value
+            guard let self, !Task.isCancelled,
+                  origin.isCurrent(generation: projectGeneration, snapshot: documentSnapshot) else { return }
+            if mergeConflictCount != count { mergeConflictCount = count }
+        }
+    }
 
     func scheduleStructureRefresh() {
         structureTask?.cancel()
@@ -3304,10 +3327,11 @@ final class WorkspaceModel: ObservableObject {
                 )
                 return (wordCount, markdown ? nil : disk.projectWordCount, disk)
             }.value
-            guard let self,
-                  projectGeneration == myProjectGen,
-                  structureGeneration == myStructureGen,
-                  projectURL == root,
+            guard let self, projectGeneration == myProjectGen, projectURL == root else { return }
+            // Parses check their own text or file date, so a superseded pass
+            // still spares the next one from parsing an unchanged draft again.
+            resolverDiskCache.merge(disk.diskCache) { _, parsed in parsed }
+            guard structureGeneration == myStructureGen,
                   projectFiles == files,
                   buildSourceURL() == indexMain,
                   documentSnapshot?.documentID == snapshot?.documentID,
@@ -4811,14 +4835,12 @@ final class WorkspaceModel: ObservableObject {
                         text = try? WorkspaceModel.readExactUTF8(url)
                     }
                     guard let text else { continue }
-                    let matches = ProjectSearch.search(text, query: compiled)
-                    if !matches.isEmpty {
-                        let replacements = replacement.map {
-                            ProjectSearch.previewReplacements(text, query: compiled, with: $0, limit: rows)
-                        } ?? []
-                        rows -= replacements.count
+                    // A file past the row budget still counts, so Replace all and the totals cover it.
+                    let hits = ProjectSearch.search(text, query: compiled, limit: rows, replacement: replacement)
+                    if hits.count > 0 {
+                        rows -= hits.matches.count
                         results.append(ProjectSearchFile(
-                            url: url, matches: matches, replacements: replacements,
+                            url: url, count: hits.count, matches: hits.matches, replacements: hits.replacements,
                             baseline: replacement == nil ? nil : .hashing(text)
                         ))
                     }
@@ -4950,19 +4972,30 @@ final class WorkspaceModel: ObservableObject {
             guard destinations.insert(destination).inserted else { continue }
             if isActiveDocument(url) {
                 guard let textView = environment?.editor.textView else { continue }
-                guard DiskContentHash.hashing(textView.string) == preview.baselines[url] else {
+                let text = textView.string
+                guard DiskContentHash.hashing(text) == preview.baselines[url] else {
                     changed.append(url)
                     continue
                 }
-                guard let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
-                      replaced.count > 0 else { continue }
-                let span = ProjectSearch.changedSpan(textView.string, replaced.text)
-                let range = NSRange(span.range)
-                guard textView.shouldChangeText(in: range, replacementString: span.replacement) else { continue }
-                textView.replaceCharacters(in: range, with: span.replacement)
+                // Off the main actor: a large file's rewrite and diff would stall typing.
+                let edit = await Task.detached(priority: .userInitiated) { () -> (span: (range: Range<Int>, replacement: String), count: Int)? in
+                    guard let replaced = try? ProjectSearch.replaceAll(text, options: options, with: replacement),
+                          replaced.count > 0 else { return nil }
+                    return (ProjectSearch.changedSpan(text, replaced.text), replaced.count)
+                }.value
+                guard projectGeneration == generation else { return }
+                guard let edit else { continue }
+                // An edit typed meanwhile, or a tab switch, invalidates the span.
+                guard isActiveDocument(url), environment?.editor.textView === textView, DiskContentHash.hashing(textView.string) == preview.baselines[url] else {
+                    changed.append(url)
+                    continue
+                }
+                let range = NSRange(edit.span.range)
+                guard textView.shouldChangeText(in: range, replacementString: edit.span.replacement) else { continue }
+                textView.replaceCharacters(in: range, with: edit.span.replacement)
                 textView.didChangeText()
                 files += 1
-                matches += replaced.count
+                matches += edit.count
                 continue
             }
             guard let baseline = preview.baselines[url] else { changed.append(url); continue }
@@ -5294,6 +5327,8 @@ final class WorkspaceModel: ObservableObject {
                 alert.alertStyle = .warning
                 let detail = (error as? SubmissionBundle.StaleBibliographyError).map {
                     String(format: String(localized: "submission.stale_bibliography"), $0.bbl)
+                } ?? (error as? SubmissionBundle.UnreadableInputError).map {
+                    String(format: String(localized: "submission.unreadable_input"), $0.path)
                 } ?? error.localizedDescription
                 alert.messageText = String(format: String(localized: "submission.failed"), detail)
                 alert.runModal()
@@ -5351,24 +5386,36 @@ final class WorkspaceModel: ObservableObject {
 
     /// Build → Clean: removes generated artifacts for the current target.
     func cleanBuildArtifacts() {
-        guard let root = projectURL, let relative = buildSourceRelativePath() else { return }
+        guard let root = projectURL, let relative = buildSourceRelativePath(), ensureWritableProject() else { return }
         let stem = (relative as NSString).deletingPathExtension
         let sources = projectFiles.compactMap { try? Self.relativePath(for: $0, root: root).rawValue }
         let targets = BuildOutputCleaner.targets(stem: stem, extensions: Self.generatedOutputExtensions, sources: sources)
-        BuildOutputCleaner.clean(targets, in: root)
+        let failed = BuildOutputCleaner.clean(targets, in: root)
         if let sync = remote?.sync {
             Task {
-                do { try await sync.removeBuildOutputs(targets) } catch {
+                do {
+                    let kept = try await sync.removeBuildOutputs(targets)
+                    if !kept.isEmpty {
+                        terminalSession.feed("\u{001B}[33mcould not remove on the device: \(kept.joined(separator: ", "))\u{001B}[0m\r\n")
+                    }
+                } catch {
                     terminalSession.feed("\u{001B}[33mcould not clean on the device: \(error.localizedDescription)\u{001B}[0m\r\n")
                 }
             }
         }
-        latestBuiltPDFName = nil
-        // The binding's PDF and .synctex are gone; an editing preview's live in its session.
-        if retainedPDF?.isEmbeddedPreview != true {
-            invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
+        // A PDF that could not be removed is still the latest build.
+        if !failed.contains("\(stem).pdf") {
+            latestBuiltPDFName = nil
+            // The binding's PDF and .synctex are gone; an editing preview's live in its session.
+            if retainedPDF?.isEmbeddedPreview != true {
+                invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
+            }
         }
-        terminalSession.feed("\u{001B}[90mcleaned generated files for \(stem)\u{001B}[0m\r\n")
+        if failed.isEmpty {
+            terminalSession.feed("\u{001B}[90mcleaned generated files for \(stem)\u{001B}[0m\r\n")
+        } else {
+            terminalSession.feed("\u{001B}[33mcould not remove: \(failed.joined(separator: ", "))\u{001B}[0m\r\n")
+        }
         consoleSection = .terminal
         bottomPanelVisible = true
     }
@@ -5810,7 +5857,7 @@ private struct WorkspaceCommandContent: Commands {
                 .keyboardShortcut(shortcut("cancelbuild"))
                 .disabled(!workspace.isBuilding)
             Button("command.clean") { workspace.cleanBuildArtifacts() }
-                .disabled(!workspace.hasProject)
+                .disabled(!workspace.hasProject || workspace.capabilityLease?.access != .readWrite)
             Divider()
             Button("command.run_custom") { Task { await workspace.runCustomCommand() } }
                 .keyboardShortcut(shortcut("runcustom"))
