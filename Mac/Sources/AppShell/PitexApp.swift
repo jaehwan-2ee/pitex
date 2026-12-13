@@ -4417,6 +4417,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Rewrites a comment line in a non-active file; true once written.
     private func editTodoOnDisk(_ item: DocumentTodoItem, edit: TodoEdit) async -> Bool {
+        let generation = projectGeneration
         let result = await transformFileOnDisk(item.url) { diskText in
             guard let change = TodoComments.edit(edit, line: item.line, done: item.done, text: item.text, in: diskText) else {
                 return nil
@@ -4425,6 +4426,8 @@ final class WorkspaceModel: ObservableObject {
             bytes.replaceSubrange(change.range, with: Array(change.replacement.utf8))
             return (String(decoding: bytes, as: UTF8.self), 1)
         }
+        // The project closed meanwhile: nothing to report or upload in the next one.
+        guard projectGeneration == generation else { return false }
         if let problem = todoProblem(result, file: item.file) { showNavigationNote(problem) }
         if result != .readOnly { await refreshTodosFromDisk() }
         guard case .saved = result else { return false }
@@ -4435,10 +4438,12 @@ final class WorkspaceModel: ObservableObject {
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
     /// target under the same session-clean rules as `editTodoOnDisk`.
     private func appendTodoComment(to url: URL) async {
+        let generation = projectGeneration
         let result = await transformFileOnDisk(url) { diskText in
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
             return (diskText + separator + "% TODO: \n", 1)
         }
+        guard projectGeneration == generation else { return }
         let file = projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.lastPathComponent
         if let problem = todoProblem(result, file: file) { showNavigationNote(problem) }
         if case .saved = result { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
