@@ -4360,31 +4360,47 @@ impl WorkspaceModel {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        let mut items = Vec::new();
-        for (index, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim_end_matches('\r');
-            if let Some((_, _, tail_start, done)) = Self::todo_marker(line) {
-                items.push(DocumentTodoItem {
-                    file: name.clone(),
-                    url: url.to_path_buf(),
-                    line: index + 1,
-                    text: line[tail_start..]
-                        .trim_start_matches([' ', '\t'])
-                        .to_string(),
-                    done,
-                });
-            }
-        }
-        items
+        Self::todo_markers(text)
+            .map(|(line, range, (_, _, tail_start, done))| DocumentTodoItem {
+                file: name.clone(),
+                url: url.to_path_buf(),
+                line,
+                text: text[range].trim_end_matches(['\r', '\n'])[tail_start..]
+                    .trim_start_matches([' ', '\t'])
+                    .to_string(),
+                done,
+            })
+            .collect()
     }
 
-    /// `todoMarker` — locates `% TODO:`/`% DONE:` in a line like the Swift
-    /// version: any `%` can introduce the comment (so trailing
-    /// `code % TODO: x` lines count), spaces/tabs may follow it. Returns
-    /// (percent, keyword and text-tail byte offsets, done flag).
-    fn todo_marker(line: &str) -> Option<(usize, usize, usize, bool)> {
+    /// Every task comment in `text` as (1-based line, byte range of the line
+    /// with its break, `todo_marker`). The pane and the edits both read this,
+    /// so an edit acts only on a row the pane can list.
+    fn todo_markers(
+        text: &str,
+    ) -> impl Iterator<Item = (usize, std::ops::Range<usize>, (usize, usize, usize, bool))> + '_
+    {
+        let mut comments = TexCommentScan::default();
+        let mut start = 0;
+        text.split_inclusive('\n')
+            .enumerate()
+            .filter_map(move |(index, chunk)| {
+                let range = start..start + chunk.len();
+                start = range.end;
+                let line = chunk.trim_end_matches(['\r', '\n']);
+                let comment = comments.comment_start(line)?;
+                Self::todo_marker(line, comment).map(|marker| (index + 1, range, marker))
+            })
+    }
+
+    /// `todoMarker` — locates `% TODO:`/`% DONE:` in the comment of a line
+    /// that starts at byte `comment`: any `%` in it can introduce the
+    /// marker (so trailing `code % TODO: x` lines count), spaces/tabs may
+    /// follow it. Returns (percent, keyword and text-tail byte offsets, done
+    /// flag).
+    fn todo_marker(line: &str, comment: usize) -> Option<(usize, usize, usize, bool)> {
         let bytes = line.as_bytes();
-        let mut search = 0usize;
+        let mut search = comment;
         while let Some(pos) = line[search..].find('%') {
             let at = search + pos;
             let mut cursor = at + 1;
@@ -4401,23 +4417,6 @@ impl WorkspaceModel {
         None
     }
 
-    /// `todoLineBounds` — byte range of the 1-based line plus its newline
-    /// (when present), matching the Swift helper's NSString semantics.
-    fn todo_line_bounds(text: &str, line: usize) -> Option<(usize, usize)> {
-        if line == 0 {
-            return None;
-        }
-        let mut start = 0usize;
-        for (n, chunk) in text.split_inclusive('\n').enumerate() {
-            let end = start + chunk.len();
-            if n + 1 == line {
-                return Some((start, end));
-            }
-            start = end;
-        }
-        None
-    }
-
     /// Ranged transform for a todo mutation: the byte range of `text` to
     /// replace and its replacement, like `toggleLineCommentTransform`.
     /// `None` when the line no longer holds the item's marker.
@@ -4426,11 +4425,11 @@ impl WorkspaceModel {
         item: &DocumentTodoItem,
         edit: &TodoLineEdit,
     ) -> Option<(std::ops::Range<usize>, String)> {
-        let (start, end) = Self::todo_line_bounds(text, item.line)?;
-        let line = &text[start..end];
+        let (_, range, (percent, keyword_start, tail_start, done)) =
+            Self::todo_markers(text).find(|(line, ..)| *line == item.line)?;
+        let (start, end) = (range.start, range.end);
+        let line = &text[range];
         let content_len = line.trim_end_matches(['\r', '\n']).len();
-        // The first marker wins — same scan order as `todo_marker`.
-        let (percent, keyword_start, tail_start, done) = Self::todo_marker(line)?;
         let body = line[tail_start..content_len].trim_start_matches([' ', '\t']);
         if done != item.done || body != item.text {
             return None;
@@ -7782,6 +7781,108 @@ fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
         return Err(WorkspaceOpenError::UnsupportedText);
     }
     String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
+}
+
+/// Environments whose body TeX prints as is, `%` included.
+const VERBATIM_ENVIRONMENTS: [&str; 7] = [
+    "verbatim",
+    "verbatim*",
+    "Verbatim",
+    "Verbatim*",
+    "lstlisting",
+    "minted",
+    "comment",
+];
+
+/// Where TeX starts a comment, one line at a time. A `%` starts one unless
+/// an odd run of backslashes escapes it or it is printed: inside `\verb`, a
+/// `\url`/`\href` address, or a verbatim environment, which can span lines.
+#[derive(Default)]
+pub(crate) struct TexCommentScan {
+    /// The open verbatim environment.
+    verbatim: Option<String>,
+}
+
+impl TexCommentScan {
+    /// Byte offset of the `%` that starts `line`'s comment. Feed every line
+    /// in order, without its line break.
+    pub(crate) fn comment_start(&mut self, line: &str) -> Option<usize> {
+        let bytes = line.as_bytes();
+        let mut p = 0;
+        while p < bytes.len() {
+            if let Some(open) = &self.verbatim {
+                let end = (bytes[p] == b'\\')
+                    .then(|| environment(line, p, "end"))
+                    .flatten();
+                match end {
+                    Some((name, next)) if name == open.as_str() => {
+                        self.verbatim = None;
+                        p = next;
+                    }
+                    _ => p += 1,
+                }
+                continue;
+            }
+            match bytes[p] {
+                b'%' => return Some(p),
+                b'\\' => p = self.skip_command(line, p),
+                _ => p += 1,
+            }
+        }
+        None
+    }
+
+    /// Past the command at `line[p]`, a backslash: its printed argument, or
+    /// the one character a control symbol like `\%` escapes.
+    fn skip_command(&mut self, line: &str, p: usize) -> usize {
+        let bytes = line.as_bytes();
+        let rest = &line[p + 1..];
+        if let Some((name, next)) = environment(line, p, "begin") {
+            if VERBATIM_ENVIRONMENTS.contains(&name) {
+                self.verbatim = Some(name.to_string());
+                return next;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("verb") {
+            let star = usize::from(after.starts_with('*'));
+            let open = p + 5 + star;
+            if let Some(&delimiter) = bytes.get(open).filter(|b| !b.is_ascii_alphabetic()) {
+                let close = bytes[open + 1..].iter().position(|&b| b == delimiter);
+                return close.map_or(bytes.len(), |at| open + 2 + at);
+            }
+        }
+        for address in ["url{", "href{"] {
+            if rest.starts_with(address) {
+                let mut q = p + address.len();
+                let mut depth = 0;
+                while q < bytes.len() {
+                    match bytes[q] {
+                        b'\\' => q += 1,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return q + 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    q += 1;
+                }
+                return bytes.len();
+            }
+        }
+        p + 1 + rest.chars().next().map_or(0, char::len_utf8)
+    }
+}
+
+/// `\begin{name}`/`\end{name}` (per `keyword`) at the backslash `line[p]`:
+/// the name and the offset after its `}`.
+fn environment<'a>(line: &'a str, p: usize, keyword: &str) -> Option<(&'a str, usize)> {
+    let after = line[p..].strip_prefix('\\')?.strip_prefix(keyword)?;
+    let after = after.trim_start_matches([' ', '\t']).strip_prefix('{')?;
+    let name = &after[..after.find('}')?];
+    Some((name, line.len() - after.len() + name.len() + 1))
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {

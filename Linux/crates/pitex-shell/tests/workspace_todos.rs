@@ -3,8 +3,11 @@
 //! disk-path edit helpers rewrite exactly the comment line — guarded by
 //! the same session-clean rules as the Swift `editTodoOnDisk`.
 
-use pitex_shell::model::{DocumentTodoItem, TodoEditOutcome, TodoLineEdit, WorkspaceModel};
+use pitex_shell::model::{
+    DocumentTodoItem, TodoEditOutcome, TodoLineEdit, WorkspaceMessage, WorkspaceModel,
+};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -31,6 +34,27 @@ fn model_for(file: &Path) -> WorkspaceModel {
     model.project_url = Some(file.parent().unwrap().to_path_buf());
     model.project_files = vec![file.to_path_buf()];
     model
+}
+
+/// Shows `url` in the editor, as a click on its tab does.
+fn activate(model: &mut WorkspaceModel, url: &Path) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    model.activate_document(url.to_path_buf(), tx);
+    match rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("activation reported back")
+    {
+        WorkspaceMessage::ActivateFinished {
+            generation,
+            root,
+            result,
+        } => {
+            assert!(model
+                .finish_activate(generation, root, result)
+                .is_some_and(|r| r.is_ok()));
+        }
+        other => panic!("expected ActivateFinished, got {other:?}"),
+    }
 }
 
 fn todo(file: &PathBuf, line: usize, text: &str, done: bool) -> DocumentTodoItem {
@@ -221,5 +245,124 @@ fn todo_disk_edits_report_what_happened() {
     assert_eq!(model.edit_todo(&row, TodoLineEdit::ToggleDone), TodoEditOutcome::Stale);
     assert_eq!(model.edit_todo(&rows(&file)[0], TodoLineEdit::ToggleDone), TodoEditOutcome::Saved);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "% DONE: y\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// LW-07: TeX prints `\%`, and `\verb`, `\url` and verbatim environments
+/// print `%` too. Only a real comment holds a task.
+#[test]
+fn only_a_real_comment_holds_a_task() {
+    let file = PathBuf::from("/p/main.tex");
+    let listed = |text: &str| -> Vec<(usize, String)> {
+        WorkspaceModel::parse_todos(text, &file, Some(Path::new("/p")))
+            .into_iter()
+            .map(|item| (item.line, item.text))
+            .collect()
+    };
+    for printed in [
+        "We printed 50\\% TODO: compare \\ref{old}.\n",
+        "a break and a percent \\\\\\% TODO: odd run\n",
+        "\\verb|50% TODO: x| tail\n",
+        "\\verb*+% TODO: x+\n",
+        "\\url{https://example.org/50%TODO:x}\n",
+        "\\href{https://example.org/%TODO:x}{site}\n",
+        "\\begin{verbatim}\n% TODO: printed\n\\end{verbatim}\n",
+        "\\begin{lstlisting}[language=TeX]\n  % TODO: listed code\n\\end{lstlisting}\n",
+        "\\begin{verbatim} 50% TODO: same line\n\\end{verbatim}\n",
+    ] {
+        assert_eq!(listed(printed), [], "{printed:?}");
+    }
+    for (text, line, task) in [
+        ("line\\\\% TODO: after a break\n", 1, "after a break"),
+        ("Rate 50\\% here % TODO: check\n", 1, "check"),
+        ("\\verb|%| and % TODO: real\n", 1, "real"),
+        (
+            "\\href{https://example.org/%}{site} % TODO: real\n",
+            1,
+            "real",
+        ),
+        (
+            "\\begin{verbatim}\n%\n\\end{verbatim} % TODO: after\n",
+            3,
+            "after",
+        ),
+        (
+            "% \\begin{verbatim}\n% TODO: still a comment\n",
+            2,
+            "still a comment",
+        ),
+        (
+            "% note % TODO: later in the comment\n",
+            1,
+            "later in the comment",
+        ),
+    ] {
+        assert_eq!(listed(text), [(line, task.to_string())], "{text:?}");
+    }
+}
+
+/// LW-07: a row for printed text (as the old scanner listed it) cuts
+/// nothing, on a closed file or in the editor; a row the pane lists acts.
+#[test]
+fn a_row_for_printed_text_changes_nothing() {
+    let root = temp_dir("printed");
+    let file = root.join("main.tex");
+    let printed = "We printed 50\\% TODO: compare \\ref{old}.\n\\begin{verbatim}\n% TODO: printed\n\\end{verbatim}\n";
+    let forged = [
+        todo(&file, 1, "compare \\ref{old}.", false),
+        todo(&file, 3, "printed", false),
+    ];
+    let edits = || {
+        [
+            TodoLineEdit::Delete,
+            TodoLineEdit::ToggleDone,
+            TodoLineEdit::Rename("renamed".into()),
+        ]
+    };
+    std::fs::write(&file, printed).unwrap();
+    let mut model = model_for(&file);
+    for row in &forged {
+        for edit in edits() {
+            assert_eq!(
+                model.edit_todo(row, edit),
+                TodoEditOutcome::Stale,
+                "{row:?}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
+    activate(&mut model, &file);
+    for row in &forged {
+        for edit in edits() {
+            assert_eq!(
+                model.edit_todo(row, edit),
+                TodoEditOutcome::Stale,
+                "{row:?}"
+            );
+        }
+    }
+
+    let closed = root.join("closed.tex");
+    for (before, after) in [
+        ("\\verb|%| and % TODO: real\n", "\\verb|%| and\n"),
+        ("line\\\\% TODO: after a break\n", "line\\\\%\n"),
+        (
+            "\\begin{verbatim}\n%\n\\end{verbatim} % TODO: after\n",
+            "\\begin{verbatim}\n%\n\\end{verbatim}\n",
+        ),
+    ] {
+        std::fs::write(&closed, before).unwrap();
+        let row = rows(&closed).remove(0);
+        assert_eq!(
+            model.edit_todo(&row, TodoLineEdit::Delete),
+            TodoEditOutcome::Saved,
+            "{before:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&closed).unwrap(),
+            after,
+            "{before:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
