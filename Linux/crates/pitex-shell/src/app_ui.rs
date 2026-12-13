@@ -13907,6 +13907,7 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
         entry.set_hexpand(true);
         a11y(&entry, id, key);
         entry.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
+        entry.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
         files.append(&entry);
         entry
     };
@@ -13960,7 +13961,9 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     });
     scroll.set_child(Some(&results));
     query.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
-    // The previewed replacement must be the one applied.
+    // The preview applies only to the fields it showed: an edit withdraws
+    // it at once, ahead of the debounced scan.
+    query.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
     replace.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
     for widget in [query.upcast_ref::<gtk4::Widget>(), replace.upcast_ref(), files.upcast_ref(), options.upcast_ref(), status.upcast_ref(), confirm.upcast_ref(), scroll.upcast_ref()] {
         page.append(widget);
@@ -13995,18 +13998,23 @@ impl AppState {
         self.run_project_search();
     }
 
-    /// Scans the project off the main thread; open documents contribute
-    /// their live text.
-    fn run_project_search(&mut self) {
-        let Some(widgets) = Self::project_search_widgets() else { return };
-        let options = SearchOptions {
+    /// What the Search page's fields ask for now.
+    fn project_search_options(widgets: &ProjectSearchWidgets) -> SearchOptions {
+        SearchOptions {
             query: widgets.query.text().to_string(),
             case_sensitive: widgets.toggles[0].is_active(),
             whole_word: widgets.toggles[1].is_active(),
             regex: widgets.toggles[2].is_active(),
             include: widgets.include.text().to_string(),
             exclude: widgets.exclude.text().to_string(),
-        };
+        }
+    }
+
+    /// Scans the project off the main thread; open documents contribute
+    /// their live text.
+    fn run_project_search(&mut self) {
+        let Some(widgets) = Self::project_search_widgets() else { return };
+        let options = Self::project_search_options(&widgets);
         let search = &mut self.project_search;
         search.generation += 1;
         search.preview = None;
@@ -14195,11 +14203,17 @@ impl AppState {
     /// Applies the confirmed preview: the active document through the
     /// editor (one undo step), other files through the safe disk path.
     fn confirm_project_replace(&mut self) {
+        let Some(widgets) = Self::project_search_widgets() else { return };
         let (Some(replacement), Some(options)) =
             (self.project_search.preview.take(), self.project_search.options.clone())
         else {
             return;
         };
+        // Fields edited since the preview, even unheard, withdraw it.
+        if Self::project_search_options(&widgets) != options || widgets.replace.text().as_str() != replacement {
+            self.run_project_search();
+            return;
+        }
         let search = &self.project_search;
         let files: Vec<_> = search
             .results
@@ -17223,6 +17237,63 @@ mod project_search_tests {
         assert!(note.contains("Matches: 1 · Files: 1"), "{note}");
         assert!(note.contains("Not changed because it changed after the preview: other.tex"), "{note}");
         assert!(!note.contains("could not be read or saved"), "{note}");
+
+        // LW-08: a preview is bound to the fields it showed. An edit to the
+        // query, include or exclude field withdraws it at once, ahead of the
+        // debounced scan, so a Replace in the same turn writes nothing. Replace
+        // also compares the fields with the previewed ones, for an edit the
+        // page never heard of.
+        let filtered = root.join("filtered");
+        std::fs::create_dir_all(&filtered).unwrap();
+        let files = ["a", "b", "c"].map(|name| filtered.join(format!("{name}.tex")));
+        let texts = || files.iter().map(|url| std::fs::read_to_string(url).unwrap()).collect::<Vec<_>>();
+        for url in &files {
+            std::fs::write(url, format!("red {}\n", url.file_stem().unwrap().to_string_lossy())).unwrap();
+        }
+        show(&filtered, files.to_vec());
+        let quietly = |edit: &dyn Fn()| {
+            STATE.with(|slot| slot.replace(None));
+            edit();
+            let typed = std::time::Instant::now();
+            pump(&|| typed.elapsed() > Duration::from_millis(400));
+            STATE.with(|slot| slot.replace(Some(state.clone())));
+        };
+        let preview = || {
+            quietly(&|| {
+                widgets.include.set_text("");
+                widgets.exclude.set_text("");
+            });
+            set("red", "GREEN");
+            state.borrow_mut().request_replace_preview();
+            pump(&|| state.borrow().project_search.preview.is_some());
+            assert!(widgets.confirm.is_visible());
+        };
+        let untouched = vec!["red a\n", "red b\n", "red c\n"];
+        for (field, edit) in [(&widgets.exclude, "b.tex"), (&widgets.include, "a.tex"), (&widgets.query, "red b")] {
+            preview();
+            field.set_text(edit);
+            assert!(!widgets.confirm.is_visible(), "Replace is still offered after {edit:?} was typed");
+            state.borrow_mut().confirm_project_replace();
+            assert_eq!(texts(), untouched, "Replace wrote what the edited {edit:?} no longer selects");
+        }
+        preview();
+        quietly(&|| widgets.exclude.set_text("b.tex"));
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(texts(), untouched, "Replace used the previewed fields, not the ones shown");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(texts(), ["GREEN a\n", "red b\n", "GREEN c\n"]);
+
+        // LW-06: a project opened read-only takes no Replace, and says why.
+        state.borrow_mut().model.read_write = false;
+        set("GREEN", "BLUE");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(texts(), ["GREEN a\n", "red b\n", "GREEN c\n"]);
+        assert_eq!(state.borrow().project_search.note.as_deref(), Some(READ_ONLY_PROJECT));
+        state.borrow_mut().model.read_write = true;
         STATE.with(|slot| slot.replace(None));
         let _ = std::fs::remove_dir_all(&root);
     }
