@@ -658,6 +658,54 @@ fn invalid_override_cannot_modify_outside_project_and_can_recover() {
     peer.quit();
 }
 
+fn published_body(peer: &mut Peer, generation: u64, files: Value, closed: Value) -> String {
+    peer.update(generation, files, closed);
+    let publication = peer.published(generation);
+    let text = body(&publication);
+    peer.release(&publication);
+    text
+}
+
+#[test]
+fn names_that_change_between_file_and_directory_keep_publishing() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let chapter = root.join("chapter.tex");
+    let renamed = root.join("Chapter.tex");
+    fs::write(root.join("main.tex"), "main without includes").unwrap();
+    let nest = |path: &Path| {
+        fs::create_dir_all(path.join("deep")).unwrap();
+        fs::write(path.join("deep").join("x.tex"), "nested").unwrap();
+    };
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+    assert!(published_body(&mut peer, 1, json!([]), json!([])).contains("disk chapter"));
+
+    fs::remove_file(&chapter).unwrap();
+    nest(&chapter);
+    assert!(!published_body(&mut peer, 2, json!([]), json!([])).contains("disk chapter"));
+
+    fs::remove_dir_all(&chapter).unwrap();
+    fs::write(&chapter, "file again").unwrap();
+    assert!(published_body(&mut peer, 3, json!([]), json!([])).contains("file again"));
+
+    // NTFS resolves the compiler's chapter.tex to Chapter.tex.
+    fs::rename(&chapter, &renamed).unwrap();
+    assert_eq!(
+        published_body(&mut peer, 4, json!([]), json!([])).contains("file again"),
+        cfg!(windows)
+    );
+
+    fs::remove_file(&renamed).unwrap();
+    nest(&chapter);
+    assert!(!published_body(&mut peer, 5, json!([]), json!([])).contains("file again"));
+
+    fs::remove_dir_all(&chapter).unwrap();
+    let buffer = json!([{ "path":chapter, "text":"unsaved chapter" }]);
+    assert!(published_body(&mut peer, 6, buffer, json!([])).contains("unsaved chapter"));
+    assert!(!published_body(&mut peer, 7, json!([]), json!([chapter])).contains("unsaved"));
+    peer.quit();
+}
+
 #[cfg(unix)]
 #[test]
 fn file_symlink_alias_uses_canonical_buffer_override_and_closes_to_disk() {
