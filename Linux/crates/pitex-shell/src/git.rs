@@ -692,7 +692,8 @@ impl WorkspaceModel {
 
     pub fn git_stage(&mut self, change: &GitChange) {
         let stage = vec![git_core::stage_args(&change.path).to_vec()];
-        self.git_operation_with_rollback(stage, None, Some(git_core::row_guard(change)), false);
+        let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
+        self.git_operation_with_rollback(stage, None, guard, false);
     }
 
     pub fn git_unstage(&mut self, change: &GitChange) {
@@ -799,7 +800,8 @@ impl WorkspaceModel {
             git_core::checkout_theirs_args(&change.path).to_vec()
         };
         let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
-        self.git_operation_with_rollback(vec![checkout, stage], None, Some(git_core::row_guard(change)), false);
+        let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
+        self.git_operation_with_rollback(vec![checkout, stage], None, guard, false);
     }
 
     pub fn blame_line(&mut self, line_1based: usize) {
@@ -942,7 +944,7 @@ impl WorkspaceModel {
         self.git_operation_with_rollback(
             git_core::discard_steps(change),
             git_core::discard_rollback_args(change),
-            Some(git_core::row_guard(change)),
+            self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown)),
             false,
         );
     }
@@ -2110,6 +2112,26 @@ mod tests {
         .is_some());
         assert_eq!(read("main.tex"), "resolved and edited\n");
         run_git(root, ["commit", "-qam", "merged"]).unwrap();
+
+        // A staged row whose file was saved again after the list: Discard
+        // checks HEAD out over it (modified) or deletes it (added), and the
+        // new bytes were never on any row.
+        std::fs::write(root.join("main.tex"), "staged\n").unwrap();
+        std::fs::write(root.join("added.tex"), "added\n").unwrap();
+        run_git(root, ["add", "main.tex", "added.tex"]).unwrap();
+        for path in ["main.tex", "added.tex"] {
+            let listed = listed_row(&project, path, true);
+            std::fs::write(root.join(path), "saved after the list\n").unwrap();
+            let before = index();
+            assert!(act_on_row(&project, listed, discard).is_some(), "{path}");
+            assert_eq!(read(path), "saved after the list\n");
+            assert_eq!(index(), before);
+        }
+        // Listed with its worktree change and unchanged since: Discard acts.
+        let listed = listed_row(&project, "main.tex", true);
+        assert_eq!(act_on_row(&project, listed, discard), None);
+        assert_eq!(read("main.tex"), "resolved and edited\n");
+        run_git(root, ["rm", "-qf", "--", "added.tex"]).unwrap();
 
         // Rows that still match the list act as before: a loose file, and
         // an untracked folder the dialog named with its trailing slash.

@@ -273,21 +273,32 @@ pub struct RowGuard {
     row: GitChange,
     /// Unstage only touches the index, so only index entries count.
     indexed_only: bool,
+    /// A staged row's worktree column as `shown` listed it. Discard checks
+    /// HEAD out over the file or deletes it, so worktree bytes saved after
+    /// the list, which no row displayed, would be lost.
+    worktree: Option<GitChangeKind>,
 }
 
 /// Discard checks out over any file under the name, ignored ones too; Stage
-/// and Accept Ours/Theirs read or write the worktree there as well.
-pub fn row_guard(change: &GitChange) -> RowGuard {
+/// and Accept Ours/Theirs read or write the worktree there as well. `shown`
+/// is the status the row was listed from.
+pub fn row_guard(change: &GitChange, shown: &GitStatus) -> RowGuard {
     RowGuard {
         row: change.clone(),
         indexed_only: false,
+        worktree: worktree_column(shown, &change.path),
     }
 }
 pub fn unstage_guard(change: &GitChange) -> RowGuard {
     RowGuard {
         row: change.clone(),
         indexed_only: true,
+        worktree: None,
     }
+}
+
+fn worktree_column(status: &GitStatus, path: &str) -> Option<GitChangeKind> {
+    status.unstaged.iter().find(|change| change.path == path).map(|change| change.kind)
 }
 
 /// Status lists a wholly untracked folder as one `dir/` row; its files are
@@ -321,12 +332,14 @@ impl RowGuard {
             }
         }
         let now = parse_status(raw, "");
+        let worktree_changed =
+            self.row.staged && !self.indexed_only && worktree_column(&now, &self.row.path) != self.worktree;
         let rows = if self.row.staged {
             now.staged
         } else {
             now.unstaged
         };
-        (!rows.contains(&self.row)).then(|| {
+        (worktree_changed || !rows.contains(&self.row)).then(|| {
             format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
         })
     }
