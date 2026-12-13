@@ -3131,7 +3131,7 @@ impl AppState {
             LocalCloseTarget::Project => self.close_after_save(),
             LocalCloseTarget::Document(url) => self.close_document_after_save(url),
             LocalCloseTarget::Open(path) => self.open_selected_after_save(path),
-            LocalCloseTarget::Exit => std::process::exit(0),
+            LocalCloseTarget::Exit => crate::update::exit_for_update(),
         }
         self.record_recovery();
     }
@@ -6782,7 +6782,7 @@ impl AppState {
                 }
                 RemoteSaveAction::ExitForUpdate => {
                     self.finish_recovery();
-                    std::process::exit(0)
+                    crate::update::exit_for_update()
                 }
             }
         }
@@ -8893,7 +8893,7 @@ pub(crate) fn request_exit_for_update() {
     glib::idle_add_local_once(|| {
         let retry = STATE.with(|slot| {
             let slot = slot.borrow();
-            let Some(state) = slot.as_ref() else { std::process::exit(0) };
+            let Some(state) = slot.as_ref() else { crate::update::exit_for_update() };
             let Ok(mut st) = state.try_borrow_mut() else { return true };
             st.leave_for_update();
             false

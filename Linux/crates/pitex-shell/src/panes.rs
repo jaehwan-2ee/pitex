@@ -4503,13 +4503,12 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
             check_row.set_sensitive(false);
             row.set_subtitle(&tr(lang, "settings.updates.downloading"));
             std::thread::spawn(move || {
-                let outcome = crate::update::download(&info)
-                    .and_then(|path| crate::update::install(&path, &info));
+                let outcome = crate::update::download_and_install(&info);
                 gtk4::glib::MainContext::default().invoke(move || {
+                    let exit = matches!(outcome, Ok(crate::update::InstallOutcome::ExitRequested));
                     // The installer must be released even if Settings was closed.
-                    if matches!(outcome, Ok(crate::update::InstallOutcome::ExitRequested)) {
+                    if exit {
                         crate::app_ui::request_exit_for_update();
-                        return;
                     }
                     UPDATE_ROWS.with(|t| {
                         let rows = t.borrow();
@@ -4518,9 +4517,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                         if let Some(check) = rows.check.upgrade() {
                             check.set_sensitive(true);
                         }
-                        row.set_sensitive(outcome.is_err());
+                        // An exit for the update can still be canceled at
+                        // the unsaved-changes prompt; Install stays usable.
+                        row.set_sensitive(exit || outcome.is_err());
                         match outcome {
-                            Ok(crate::update::InstallOutcome::ExitRequested) => {},
+                            Ok(crate::update::InstallOutcome::ExitRequested) => row.set_subtitle(""),
                             Ok(crate::update::InstallOutcome::AwaitingRestart) => {
                                 row.set_subtitle(&tr(lang, "settings.updates.installed"));
                             }
