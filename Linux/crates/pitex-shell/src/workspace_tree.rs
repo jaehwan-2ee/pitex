@@ -56,18 +56,6 @@ fn drag_action_for_target(target: &gtk4::DropTarget) -> gdk::DragAction {
     }
 }
 
-fn collect_subdirectories_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
-    out.push(dir.to_path_buf());
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            collect_subdirectories_recursive(&entry.path(), out);
-        }
-    }
-}
-
 // ─── Tree rendering ─────────────────────────────────────────────────────────
 
 #[derive(Default)]
@@ -1794,6 +1782,10 @@ impl AppState {
             return;
         }
         let abs_paths: Vec<PathBuf> = top.iter().map(|r| join_rel(&root, r)).collect();
+        let seen: Vec<_> = abs_paths
+            .iter()
+            .map(|p| workspace_ops::entry_stamp(p))
+            .collect();
         let dirty = self.model.dirty_open_documents_under(&abs_paths);
 
         let heading = if top.len() == 1 {
@@ -1834,9 +1826,21 @@ impl AppState {
         dialog.set_default_response(gtk4::ResponseType::Cancel);
         dialog.connect_response(move |d, response| {
             if response == gtk4::ResponseType::Accept {
-                let top = top.clone();
+                // Only the entries the dialog named, as they were when it opened.
+                let mut kept = Vec::new();
+                let mut changed = None;
+                for ((rel, abs), seen) in top.iter().zip(&abs_paths).zip(&seen) {
+                    if workspace_ops::entry_stamp(abs) == *seen {
+                        kept.push(rel.clone());
+                    } else {
+                        changed.get_or_insert_with(|| {
+                            workspace_ops::WorkspaceOpError::ChangedSinceShown(abs.clone())
+                        });
+                    }
+                }
                 with_app_state_mut(move |st| {
-                    if let Err(msg) = st.workspace_trash_entries(&top) {
+                    let trashed = st.workspace_trash_entries(&kept);
+                    if let Some(msg) = changed.map(|e| e.to_string()).or(trashed.err()) {
                         st.toast(&msg);
                     }
                 });
@@ -2224,7 +2228,6 @@ impl AppState {
         self.run_file_op(
             true,
             move || {
-                let root = work_root;
                 let Some(sync) = remote else {
                     let (created, error) = workspace_ops::execute_copy_in(&ops, policy, &mut |existing| {
                         PlatformWorkspaceOpener
@@ -2233,57 +2236,9 @@ impl AppState {
                     });
                     return Ok((created, error.map(|e| e.to_string())));
                 };
-                // Trash replaced items first: `trash_entry` commits to the
-                // mirror, which waits for every write ticket, ours included.
-                let mut error = None;
-                let mut untrashed = HashSet::new();
-                if policy == ConflictChoice::Replace {
-                    for op in ops.iter().filter(|o| {
-                        std::fs::symlink_metadata(&o.dest).is_ok()
-                            && workspace_ops::lexical_normalize(&o.source) != workspace_ops::lexical_normalize(&o.dest)
-                    }) {
-                        let trashed = workspace_ops::relative_posix_path(&op.dest, &root)
-                            .ok_or_else(|| "Conflicting path is outside the project.".to_string())
-                            .and_then(|rel| sync.trash_entry(&rel).map_err(|e| e.to_string()));
-                        if let Err(message) = trashed {
-                            error.get_or_insert(message);
-                            untrashed.insert(op.dest.clone());
-                        }
-                    }
-                }
-                let (created, copy_error) = {
-                    let _write_gate = remote_core::MirrorWrites::shared().ticket();
-                    workspace_ops::execute_copy_in(&ops, policy, &mut |existing| {
-                        if untrashed.contains(existing) {
-                            return Err("The item to replace could not be moved to the trash.".to_string());
-                        }
-                        // An earlier item of this batch with the same name: not on
-                        // the device yet, so the later one takes its place here.
-                        if existing.is_dir() {
-                            std::fs::remove_dir_all(existing)
-                        } else {
-                            std::fs::remove_file(existing)
-                        }
-                        .map_err(|e| e.to_string())
-                    })
-                };
-                if let Some(copy_error) = copy_error {
-                    error.get_or_insert(copy_error.to_string());
-                }
-                let mut dirs = Vec::new();
-                for path in &created {
-                    if path.is_dir() {
-                        collect_subdirectories_recursive(path, &mut dirs);
-                    }
-                }
-                for dir in dirs {
-                    if let Some(rel) = workspace_ops::relative_posix_path(&dir, &root) {
-                        let _ = sync.create_directory(&rel);
-                    }
-                }
-                if let Err(push) = sync.push() {
-                    error.get_or_insert(push.to_string());
-                }
+                let ((created, error), pushed) =
+                    workspace_ops::execute_remote_copy_in(&sync, &work_root, &ops, policy);
+                let error = error.map(|e| e.to_string()).or(pushed.and_then(Result::err));
                 Ok((created, error))
             },
             move |st, (created, error)| {
@@ -2340,43 +2295,17 @@ impl AppState {
         self.run_file_op(
             remote.is_some(),
             move || {
-                let root = work_root;
-                let Some(sync) = remote else {
-                    let (moved, error) = workspace_ops::execute_move(&ops, policy, &mut |existing| {
+                let (moved, error) = match remote {
+                    Some(sync) => {
+                        workspace_ops::execute_remote_move(&sync, &work_root, &ops, policy)
+                    }
+                    None => workspace_ops::execute_move(&ops, policy, &mut |existing| {
                         PlatformWorkspaceOpener
                             .trash_items(&[existing.to_path_buf()])
                             .map_err(|e| e.to_string())
-                    });
-                    return Ok((moved, error.map(|e| e.to_string())));
+                    }),
                 };
-                let mut moved = Vec::new();
-                let mut error = None;
-                for op in &ops {
-                    let Some(from_rel) = workspace_ops::relative_posix_path(&op.source, &root) else {
-                        continue;
-                    };
-                    let (dest_path, replace) = if op.conflict || std::fs::symlink_metadata(&op.dest).is_ok() {
-                        match policy {
-                            ConflictChoice::Cancel => break,
-                            ConflictChoice::Skip => continue,
-                            ConflictChoice::KeepBoth => {
-                                (workspace_ops::next_available_conflict_name(&op.dest, op.is_dir), false)
-                            }
-                            ConflictChoice::Replace => (op.dest.clone(), true),
-                        }
-                    } else {
-                        (op.dest.clone(), false)
-                    };
-                    let Some(to_rel) = workspace_ops::relative_posix_path(&dest_path, &root) else {
-                        continue;
-                    };
-                    if let Err(e) = sync.move_entry(&from_rel, &to_rel, replace) {
-                        error.get_or_insert(e.to_string());
-                        continue;
-                    }
-                    moved.push((op.source.clone(), dest_path));
-                }
-                Ok((moved, error))
+                Ok((moved, error.map(|e| e.to_string())))
             },
             move |st, (moved, error)| {
                 for (old, new) in &moved {
@@ -3026,8 +2955,67 @@ mod gtk_tests {
             "expected trashed copy in XDG Trash, got {trash_files:?}"
         );
 
+        // 9b. The trash prompt acts on the entry it named: one swapped for a
+        // folder while it waits stays in place.
+        std::fs::write(project.join("swap.tex"), "file").unwrap();
+        state
+            .borrow_mut()
+            .confirm_and_trash_entries(vec!["swap.tex".to_string()]);
+        drive("swap trash confirm open", Duration::from_secs(5), &|| {
+            !dialogs().is_empty()
+        });
+        std::fs::remove_file(project.join("swap.tex")).unwrap();
+        std::fs::create_dir_all(project.join("swap.tex")).unwrap();
+        std::fs::write(project.join("swap.tex/real.tex"), "child").unwrap();
+        crate::app_ui::LAST_TOAST.take();
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Accept);
+        drive("swap refused", Duration::from_secs(5), &|| {
+            !file_op_running() && crate::app_ui::LAST_TOAST.with(|t| t.borrow().contains("changed"))
+        });
+        assert_eq!(
+            std::fs::read_to_string(project.join("swap.tex/real.tex")).unwrap(),
+            "child"
+        );
+        std::fs::remove_dir_all(project.join("swap.tex")).unwrap();
+
+        // 9c. Replace in the conflict prompt covers the collisions it showed:
+        // a name taken while it waits keeps its file.
+        std::fs::write(external.join("plot.png"), "incoming-png").unwrap();
+        std::fs::write(external.join("late.png"), "incoming-late").unwrap();
+        state.borrow_mut().handle_workspace_drop(
+            vec![external.join("plot.png"), external.join("late.png")],
+            project.join("figures"),
+        );
+        drive("late conflict dialog open", Duration::from_secs(5), &|| {
+            !dialogs().is_empty()
+        });
+        std::fs::write(project.join("figures/late.png"), "theirs-late").unwrap();
+        crate::app_ui::LAST_TOAST.take();
+        #[allow(deprecated)]
+        dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
+        drive("late conflict settled", Duration::from_secs(5), &|| {
+            !file_op_running()
+                && std::fs::read_to_string(project.join("figures/plot.png"))
+                    .is_ok_and(|t| t == "incoming-png")
+        });
+        assert_eq!(
+            std::fs::read_to_string(project.join("figures/late.png")).unwrap(),
+            "theirs-late"
+        );
+        assert!(
+            !crate::app_ui::LAST_TOAST.take().is_empty(),
+            "the late collision must be reported"
+        );
+
         // 10. A batch that fails halfway still rebinds and rescans what it finished.
-        let op = |source: PathBuf, dest: PathBuf| TransferOp { source, dest, conflict: false, is_dir: false };
+        let op = |source: PathBuf, dest: PathBuf| TransferOp {
+            source,
+            dest,
+            conflict: false,
+            is_dir: false,
+            seen: None,
+        };
         let moved = state.borrow_mut().apply_workspace_move(
             &[
                 op(project.join("chapters/vanished.tex"), project.join("appendix/vanished.tex")),
@@ -3293,11 +3281,13 @@ mod gtk_tests {
         landed("replaced", &|| {
             std::fs::read_to_string(remote_root.join("sections/fig.png")).is_ok_and(|text| text == "png2")
         });
-        // Two dropped items share a name: Replace keeps the later one, as on a local project.
+        // Two dropped items share a name: Replace never lets one take the
+        // other's place, as on the Mac and on a local project.
         for dir in ["a", "b"] {
             std::fs::create_dir_all(external.join(dir)).unwrap();
             std::fs::write(external.join(dir).join("twin.png"), dir).unwrap();
         }
+        crate::app_ui::LAST_TOAST.take();
         state.borrow_mut().handle_workspace_drop(
             vec![external.join("a/twin.png"), external.join("b/twin.png")],
             mirror_root.join("sections"),
@@ -3305,9 +3295,12 @@ mod gtk_tests {
         drive("twin prompt open", Duration::from_secs(5), &|| !dialogs().is_empty());
         #[allow(deprecated)]
         dialogs()[0].response(gtk4::ResponseType::Other(2)); // Replace
-        landed("later twin kept", &|| {
-            std::fs::read_to_string(remote_root.join("sections/twin.png")).is_ok_and(|text| text == "b")
+        landed("first twin kept", &|| {
+            std::fs::read_to_string(remote_root.join("sections/twin.png"))
+                .is_ok_and(|text| text == "a")
         });
+        let toast = crate::app_ui::LAST_TOAST.take();
+        assert!(toast.contains("Keep Both"), "{toast}");
         quick("move", &|| {
             state
                 .borrow_mut()

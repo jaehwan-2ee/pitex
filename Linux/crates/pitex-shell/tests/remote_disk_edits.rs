@@ -9,6 +9,7 @@
 
 use pitex_shell::model::{DocumentTodoItem, TodoLineEdit, WorkspaceMessage, WorkspaceModel};
 use pitex_shell::remote::{RemoteStatus, RemoteWorkspace, SharedGate};
+use pitex_shell::workspace_ops::{self, ConflictChoice};
 use project_core::search::SearchOptions;
 use remote_core::{RemoteMirror, RemoteProject, RemoteSync, SshClient, SshConnection};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,18 @@ impl Fixture {
         let device = base.join("device");
         std::fs::create_dir_all(&device).unwrap();
         for (name, text) in files {
-            std::fs::write(device.join(name), text).unwrap();
+            write(&device.join(name), text);
         }
+        // The device's Trash stays inside the fixture.
         let fake_ssh = base.join("fake-ssh");
-        std::fs::write(&fake_ssh, "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n").unwrap();
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nexport HOME={0}\nexport XDG_DATA_HOME={0}/xdg\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                SshClient::quote(base.to_str().unwrap())
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&fake_ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let connection = SshConnection::new("lab", "unused.test", None, None, None);
         let mirror = RemoteMirror::prepare(
@@ -75,6 +84,14 @@ impl Fixture {
         std::fs::read_to_string(self.device.join(name)).unwrap()
     }
 
+    fn sync(&self) -> Arc<RemoteSync> {
+        self.model.remote.as_ref().unwrap().sync.clone()
+    }
+
+    fn root(&self) -> PathBuf {
+        self.model.project_url.clone().unwrap()
+    }
+
     /// Lands the upload result the way the GTK dispatch does.
     fn wait_for_upload(&mut self) {
         loop {
@@ -89,6 +106,11 @@ impl Fixture {
             }
         }
     }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
 }
 
 fn todo(url: &Path, line: usize, text: &str) -> DocumentTodoItem {
@@ -147,4 +169,51 @@ fn imported_bibliography_entries_upload_to_the_device() {
     assert_eq!(fx.model.append_bibliography(&created, &["@book{c,\n}".to_string()]), Ok(true));
     fx.wait_for_upload();
     assert!(fx.device("new.bib").contains("@book{c,"), "{}", fx.device("new.bib"));
+}
+
+/// LW-23 and LW-24 on an SSH project: Replace acts on the collision the
+/// prompt showed, and never on a folder holding the item being moved.
+#[test]
+fn a_remote_move_replaces_only_what_the_prompt_showed() {
+    let fx = Fixture::new(
+        "remote-move",
+        &[
+            ("src/first.tex", "my first\n"),
+            ("src/second.tex", "my second\n"),
+            ("dst/first.tex", "their first\n"),
+            ("docs/docs/draft.tex", "draft\n"),
+            ("docs/sibling.tex", "sibling\n"),
+        ],
+    );
+    let root = fx.root();
+    let ops = workspace_ops::plan_move(
+        &[fx.mirror("src/first.tex"), fx.mirror("src/second.tex")],
+        &fx.mirror("dst"),
+        &root,
+    )
+    .unwrap();
+    assert!(ops[0].conflict && !ops[1].conflict);
+    // A collaborator's second.tex arrives (device and mirror) while the prompt waits.
+    write(&fx.device.join("dst/second.tex"), "their late second\n");
+    write(&fx.mirror("dst/second.tex"), "their late second\n");
+    let (moved, error) =
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert_eq!(
+        moved,
+        vec![(fx.mirror("src/first.tex"), fx.mirror("dst/first.tex"))]
+    );
+    assert!(error.is_some());
+    assert_eq!(fx.device("dst/first.tex"), "my first\n");
+    assert_eq!(fx.device("dst/second.tex"), "their late second\n");
+    assert_eq!(fx.device("src/second.tex"), "my second\n");
+
+    let ops = workspace_ops::plan_move(&[fx.mirror("docs/docs")], &root, &root).unwrap();
+    let (moved, error) =
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
+    assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
+    assert_eq!(fx.device("docs/sibling.tex"), "sibling\n");
+    // The device-side refusal holds on its own too.
+    assert!(fx.sync().move_entry("docs/docs", "docs", true).is_err());
+    assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
 }

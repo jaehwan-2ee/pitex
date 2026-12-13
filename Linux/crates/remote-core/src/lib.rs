@@ -2732,7 +2732,8 @@ impl RemoteSync {
     pub fn move_entry(&self, from: &str, to: &str, replace: bool) -> Result<(), SshError> {
         self.validate_workspace_path(from)?;
         self.validate_workspace_path(to)?;
-        if from == to || is_descendant_rel(to, from) {
+        // A destination holding the source would go to the Trash with it.
+        if from == to || is_descendant_rel(to, from) || is_descendant_rel(from, to) {
             return Err(SshError::Remote {
                 status: -1,
                 message: format!("Cannot move {from} into {to}."),
@@ -4566,6 +4567,14 @@ mod git_tests {
         // Refuses moving into an existing file unless replace is explicitly requested.
         assert!(sync.move_entry("chapters/background.tex", "chapters/intro.tex", false).is_err());
         assert!(remote_root.join("chapters/background.tex").is_file());
+
+        // Never replaces a folder that holds the source.
+        sync.create_directory("docs/docs").unwrap();
+        sync.create_file("docs/docs/draft.tex").unwrap();
+        assert!(sync.move_entry("docs/docs", "docs", true).is_err());
+        assert!(remote_root.join("docs/docs/draft.tex").is_file());
+        assert!(mirror.root().join("docs/docs/draft.tex").is_file());
+        assert!(!trash_dir.join("Trash/files").exists(), "nothing went to the Trash");
 
         // Trash moves to XDG Trash, never rm.
         sync.trash_entry("chapters/background.tex").unwrap();
