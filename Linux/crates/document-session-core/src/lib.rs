@@ -847,59 +847,13 @@ impl AtomicDocumentStore {
             .flatten();
         let url = resolved.as_deref().unwrap_or(url);
         let local = PersistedDocument::new(text.to_string(), None);
-        let parent = url.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let file_name = url
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let temp_name = format!(".{file_name}.texspark-{}.tmp", uuid_v4());
-        let temporary_url = parent.join(&temp_name);
-        // The rename below needs only the folder's write permission; never replace a file the user cannot write.
-        if url.exists() && !is_writable(url) {
-            return DocumentSaveOutcome::PermissionFailure { path: shown.to_string_lossy().into_owned() };
-        }
-
-        let result = (|| -> Result<DocumentSaveOutcome, StoreError> {
-            // O_EXCL create of the temporary file — write(withoutOverwriting).
-            {
-                use std::io::Write;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary_url)
-                    .map_err(classify_io)?;
-                adopt_permissions(&file, url)?;
-                file.write_all(text.as_bytes()).map_err(classify_io)?;
-                file.sync_all().map_err(classify_io)?;
-            }
-
-            let observed_disk = if url.exists() {
-                Some(read_document(url)?)
-            } else {
-                None
-            };
-
-            let baseline_ok = observed_disk.as_ref().map(|d| d.hash) == expected_baseline_hash
-                && observed_disk.is_some() == expected_baseline_hash.is_some();
-            if !baseline_ok {
-                return Ok(DocumentSaveOutcome::StaleBaseline(DocumentPersistenceConflict {
-                    expected_baseline_hash,
-                    local,
-                    observed_disk,
-                }));
-            }
-
-            std::fs::rename(&temporary_url, url).map_err(classify_io)?;
-            synchronize_directory(&parent)?;
-            Ok(DocumentSaveOutcome::Saved(local))
-        })();
-
-        // `defer { try? removeItem(temporaryURL) }` — on success the rename
-        // consumed the path so removal is a no-op anyway.
-        let _ = std::fs::remove_file(&temporary_url);
-
-        match result {
-            Ok(outcome) => outcome,
+        match replace(text.as_bytes(), url, Destination::Baseline(expected_baseline_hash)) {
+            Ok(Replaced::Done) => DocumentSaveOutcome::Saved(local),
+            Ok(Replaced::Stale(observed_disk)) => DocumentSaveOutcome::StaleBaseline(DocumentPersistenceConflict {
+                expected_baseline_hash,
+                local,
+                observed_disk,
+            }),
             // The path the user opened, not Windows' `\\?\` form of the target.
             Err(StoreError::Permission) => DocumentSaveOutcome::PermissionFailure {
                 path: shown.to_string_lossy().into_owned(),
@@ -910,16 +864,47 @@ impl AtomicDocumentStore {
         }
     }
 
-    /// Replaces `url` by writing a temp file, syncing it, and renaming it
-    /// over the destination. A failed write leaves the destination as it was.
+    /// Replaces whatever is at `url`, the name the user chose (Save As,
+    /// exports). A failed write leaves the destination as it was.
     pub fn replace_bytes(bytes: &[u8], url: &Path) -> Result<(), String> {
-        let parent = url.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        let file_name = url
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "document".to_string());
-        let temporary = parent.join(format!(".{file_name}.pitex-{}.tmp", uuid_v4()));
-        let written = (|| -> Result<(), StoreError> {
+        match replace(bytes, url, Destination::Chosen) {
+            Ok(_) => Ok(()),
+            Err(StoreError::Permission) => {
+                Err(format!("The file {} could not be saved because access was denied.", url.display()))
+            }
+            Err(_) => Err(format!("The file {} could not be saved.", url.display())),
+        }
+    }
+}
+
+/// What a write may replace at its destination.
+enum Destination {
+    /// Whatever is there: the user chose this name.
+    Chosen,
+    /// Only the version the caller last read; `None` is no entry at all.
+    Baseline(Option<DiskContentHash>),
+}
+
+enum Replaced {
+    Done,
+    /// The destination no longer holds the baseline; this is what it holds.
+    Stale(Option<PersistedDocument>),
+}
+
+/// Every store write: the bytes go to an exclusive temporary file beside
+/// `url`, take the destination's mode and reach the disk, then take the
+/// destination's name. The rename needs only the folder's write permission,
+/// so a file the user cannot write is refused first.
+fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replaced, StoreError> {
+    if url.exists() && !is_writable(url) {
+        return Err(StoreError::Permission);
+    }
+    let parent = url.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    // Not derived from the destination's name, which may already fill the
+    // filesystem's 255-byte limit for one name.
+    let temporary = parent.join(format!(".pitex-{}.tmp", uuid_v4()));
+    let result = (|| {
+        {
             use std::io::Write;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -929,12 +914,53 @@ impl AtomicDocumentStore {
             adopt_permissions(&file, url)?;
             file.write_all(bytes).map_err(classify_io)?;
             file.sync_all().map_err(classify_io)?;
-            std::fs::rename(&temporary, url).map_err(classify_io)?;
-            synchronize_directory(&parent)?;
-            Ok(())
-        })();
-        let _ = std::fs::remove_file(&temporary);
-        written.map_err(|_| format!("The file {} could not be saved.", url.display()))
+        }
+        let absent = match destination {
+            Destination::Chosen => false,
+            Destination::Baseline(expected) => {
+                let observed = observe(url)?;
+                if observed.as_ref().map(|disk| disk.hash) != expected {
+                    return Ok(Replaced::Stale(observed));
+                }
+                observed.is_none()
+            }
+        };
+        if !publish(&temporary, url, absent)? {
+            return Ok(Replaced::Stale(observe(url)?));
+        }
+        synchronize_directory(&parent)?;
+        Ok(Replaced::Done)
+    })();
+    // A rename consumed the temporary name; after a hard link or a failure
+    // it is still there.
+    let _ = std::fs::remove_file(&temporary);
+    result
+}
+
+/// What is at `url`. Absence is proven without following a final link: a
+/// link that points nowhere is an entry nothing can read, not a free name.
+fn observe(url: &Path) -> Result<Option<PersistedDocument>, StoreError> {
+    match std::fs::symlink_metadata(url) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(classify_io(error)),
+        Ok(_) => read_document(url).map(Some),
+    }
+}
+
+/// Moves `temporary` to `url`; into an absence only without clobbering, so
+/// an entry that arrived since `observe` stays. `false` when one did.
+fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreError> {
+    if !absent {
+        std::fs::rename(temporary, url).map_err(classify_io)?;
+        return Ok(true);
+    }
+    match std::fs::hard_link(temporary, url) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        // shortcut: a filesystem without hard links (FAT, some shares) gets a
+        // last absence check, leaving a race only with the rename itself.
+        Err(_) if observe(url)?.is_none() => std::fs::rename(temporary, url).map(|()| true).map_err(classify_io),
+        Err(_) => Ok(false),
     }
 }
 
