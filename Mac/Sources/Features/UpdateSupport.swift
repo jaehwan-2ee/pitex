@@ -48,7 +48,7 @@ final class UpdateChecker: ObservableObject {
         detail = ""
         do {
             let (tag, asset) = try await latestRelease()
-            if isNewer(tag: tag, than: currentVersion) {
+            if UpdateBundle.isNewer(tag: tag, than: currentVersion) {
                 availableTag = tag
                 pendingAsset = asset
                 phase = .available
@@ -84,7 +84,7 @@ final class UpdateChecker: ObservableObject {
     func autoUpdate() async {
         do {
             let (tag, asset) = try await latestRelease()
-            guard isNewer(tag: tag, than: currentVersion) else { return }
+            guard UpdateBundle.isNewer(tag: tag, than: currentVersion) else { return }
             try await install(tag: tag, asset: asset)
         } catch {
             // Auto-update failures stay silent; the manual check in Settings
@@ -150,23 +150,6 @@ final class UpdateChecker: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: "Bad nightly manifest"])
         }
         return version
-    }
-
-    /// `v1.0.3` vs `1.0.2` — numeric component compare, same rule as the
-    /// Rust `version_newer`.
-    func isNewer(tag: String, than current: String) -> Bool {
-        func parts(_ s: String) -> [Int] {
-            s.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
-                .split(separator: ".")
-                .map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
-        }
-        let (new, old) = (parts(tag), parts(current))
-        for i in 0..<max(new.count, old.count) {
-            let n = i < new.count ? new[i] : 0
-            let o = i < old.count ? old[i] : 0
-            if n != o { return n > o }
-        }
-        return false
     }
 
     // MARK: - download / install
@@ -240,18 +223,15 @@ final class UpdateChecker: ObservableObject {
             }
         }
         // Read the plist from disk: Bundle caches the running version.
-        try verifyInstalledBundle(bundle, tag: tag)
+        try await verifyInstalledBundle(bundle, tag: tag)
     }
 
-    func verifyInstalledBundle(_ bundle: URL, tag: String) throws {
-        let data = try Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
-        let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        guard info?["CFBundleIdentifier"] as? String == Self.bundleIdentifier,
-              let version = info?["CFBundleShortVersionString"] as? String,
-              !isNewer(tag: tag, than: version) else {
-            throw NSError(domain: "PitexUpdate", code: 8, userInfo: [
-                NSLocalizedDescriptionKey: "\(tag) was not installed. The Homebrew cask or downloaded app may not be updated yet. Try again later."
-            ])
+    /// Throws unless `bundle` is `tag` or newer, has its executable, and
+    /// its code signature seals every file, so a relaunch can run it.
+    func verifyInstalledBundle(_ bundle: URL, tag: String) async throws {
+        try UpdateBundle.verify(bundle, identifier: Self.bundleIdentifier, tag: tag)
+        guard try await Self.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.path]) == 0 else {
+            throw UpdateBundle.Failure.incomplete("its code signature is missing or does not match its files")
         }
     }
 
@@ -276,27 +256,28 @@ final class UpdateChecker: ObservableObject {
             throw NSError(domain: "PitexUpdate", code: 5,
                           userInfo: [NSLocalizedDescriptionKey: "The downloaded image has no \(AppIdentity.current.appName).app"])
         }
-        try verifyInstalledBundle(source, tag: tag)
         do {
-            try replaceBundle(at: Bundle.main.bundleURL, with: source)
+            try await replaceBundle(at: Bundle.main.bundleURL, with: source, tag: tag)
+        } catch let failure as UpdateBundle.Failure {
+            throw failure
         } catch {
             // /Applications needs admin — hand the mounted image to the user.
             NSWorkspace.shared.open(dmg)
             phase = .manual
             detail = String(localized: "settings.updates.manual")
-            return
         }
-        try verifyInstalledBundle(Bundle.main.bundleURL, tag: tag)
     }
 
-    func replaceBundle(at destination: URL, with source: URL) throws {
+    /// Replaces the app at `destination` with `source` only once a copy
+    /// beside it passes `verifyInstalledBundle`: a failed copy or an
+    /// incomplete release leaves the installed version untouched.
+    func replaceBundle(at destination: URL, with source: URL, tag: String) async throws {
         let files = FileManager.default
         let staged = destination.deletingLastPathComponent()
             .appendingPathComponent(".\(AppIdentity.current.tempPrefix)-update-\(UUID().uuidString).app")
         defer { try? files.removeItem(at: staged) }
-        // Finish the copy before replacing the old app, so a copy failure
-        // (permissions, disk space) cannot delete the installed version.
         try files.copyItem(at: source, to: staged)
+        try await verifyInstalledBundle(staged, tag: tag)
         _ = try files.replaceItemAt(destination, withItemAt: staged, options: .usingNewMetadataOnly)
     }
 
@@ -360,5 +341,82 @@ extension NSApplication {
     /// terminate called from a Task would wait forever for applicationShouldTerminate's reply.
     func quitFromRunLoop() {
         RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+    }
+}
+
+// MARK: - staged bundle verification
+// Foundation only: Tools/Native/src/bin/check-updates.rs compiles this part
+// on Linux as well.
+
+/// The checks a downloaded or upgraded bundle passes before it replaces
+/// the installed app or the app quits to relaunch it.
+enum UpdateBundle {
+    enum Failure: LocalizedError {
+        case notInstalled(tag: String)
+        case incomplete(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notInstalled(let tag):
+                "\(tag) was not installed. The Homebrew cask or downloaded app may not be updated yet. Try again later."
+            case .incomplete(let reason):
+                "The downloaded app is incomplete: \(reason). Try again later."
+            }
+        }
+    }
+
+    /// `v1.0.3` vs `1.0.2` — numeric component compare, same rule as the
+    /// Rust `version_newer`.
+    static func isNewer(tag: String, than current: String) -> Bool {
+        func parts(_ s: String) -> [Int] {
+            s.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+                .split(separator: ".")
+                .map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        }
+        let (new, old) = (parts(tag), parts(current))
+        for i in 0..<max(new.count, old.count) {
+            let n = i < new.count ? new[i] : 0
+            let o = i < old.count ? old[i] : 0
+            if n != o { return n > o }
+        }
+        return false
+    }
+
+    /// Throws unless `bundle` is `identifier` at `tag` or newer and its
+    /// `CFBundleExecutable` is an executable Mach-O file inside it.
+    static func verify(_ bundle: URL, identifier: String, tag: String) throws {
+        let data = try Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
+        let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        guard info?["CFBundleIdentifier"] as? String == identifier,
+              let version = info?["CFBundleShortVersionString"] as? String,
+              !isNewer(tag: tag, than: version) else {
+            throw Failure.notInstalled(tag: tag)
+        }
+        guard let name = info?["CFBundleExecutable"] as? String,
+              !name.isEmpty, name != ".", name != "..", !name.contains("/") else {
+            throw Failure.incomplete("it names no executable")
+        }
+        // No link on the way: the executable must ship inside the bundle.
+        var path = bundle.path
+        for (component, type) in [("Contents", S_IFDIR), ("MacOS", S_IFDIR), (name, S_IFREG)] {
+            path += "/" + component
+            var entry = stat()
+            guard lstat(path, &entry) == 0 else { throw Failure.incomplete("Contents/MacOS/\(name) is missing") }
+            guard entry.st_mode & S_IFMT == type else {
+                throw Failure.incomplete("Contents/MacOS/\(name) is not a file inside the app")
+            }
+        }
+        guard access(path, X_OK) == 0,
+              let handle = FileHandle(forReadingAtPath: path) else {
+            throw Failure.incomplete("Contents/MacOS/\(name) cannot be run")
+        }
+        defer { try? handle.close() }
+        let magic = try? handle.read(upToCount: 4)
+        let machOMagic: Set<[UInt8]> = [
+            [0xCF, 0xFA, 0xED, 0xFE], [0xCE, 0xFA, 0xED, 0xFE], [0xCA, 0xFE, 0xBA, 0xBE], [0xCA, 0xFE, 0xBA, 0xBF],
+        ]
+        guard let magic, machOMagic.contains(Array(magic)) else {
+            throw Failure.incomplete("Contents/MacOS/\(name) is not a Mac program")
+        }
     }
 }
