@@ -228,8 +228,10 @@ impl Engine {
     }
 
     /// WebView2's own print path — same paginated output the shared print
-    /// CSS produces. `failed_message` covers the bare `is_successful =
-    /// false` case which carries no HRESULT text.
+    /// CSS produces. It prints into a private folder; the finished PDF then
+    /// replaces `path` through the store's checked replace, like every other
+    /// PDF export. `failed_message` covers the bare `is_successful = false`
+    /// case which carries no HRESULT text.
     pub(super) fn print_to_pdf(&self, path: &Path, failed_message: &str) {
         let webview = self
             .inner
@@ -243,7 +245,13 @@ impl Engine {
         let Ok(webview) = webview.cast::<ICoreWebView2_7>() else {
             return;
         };
-        let result = HSTRING::from(path);
+        let dir = match crate::embedded_preview::create_export_dir() {
+            Ok(dir) => dir,
+            Err(error) => return self.inner.toast(error.to_string()),
+        };
+        let printed = dir.join("print.pdf");
+        let path = path.to_path_buf();
+        let result = HSTRING::from(printed.as_path());
         let inner = Rc::downgrade(&self.inner);
         let failed = failed_message.to_string();
         let _ = unsafe {
@@ -254,8 +262,14 @@ impl Engine {
                     let message = match result {
                         Err(error) => Some(error.message().to_string()),
                         Ok(()) if !success => Some(failed.clone()),
-                        Ok(()) => None,
+                        Ok(()) => std::fs::read(&printed)
+                            .map_err(|_| format!("The file {} could not be saved.", path.display()))
+                            .and_then(|bytes| {
+                                document_session_core::AtomicDocumentStore::replace_bytes(&bytes, &path)
+                            })
+                            .err(),
                     };
+                    let _ = std::fs::remove_dir_all(&dir);
                     if let (Some(inner), Some(message)) = (inner.upgrade(), message) {
                         inner.toast(message);
                     }

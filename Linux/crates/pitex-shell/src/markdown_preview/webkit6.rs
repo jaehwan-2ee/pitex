@@ -4,8 +4,9 @@
 //! the shared contract (`pitexRender`, `pitexScrollToLine`, `pitexScroll`,
 //! `NavigationPolicy`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::rc::Rc;
 
 use gtk4::prelude::*;
 use webkit6::prelude::*;
@@ -106,21 +107,46 @@ impl Engine {
             .evaluate_javascript(script, None, None, gtk4::gio::Cancellable::NONE, |_| {});
     }
 
-    /// GTK's "Print to File" — paginated PDF, no dialog. `failed_message`
+    /// GTK's "Print to File" — paginated PDF, no dialog. WebKit prints into
+    /// a private folder; the finished PDF then replaces `path` through the
+    /// store's checked replace, like every other PDF export, so a link or a
+    /// read-only file at `path` is never written through. `failed_message`
     /// is unused: the print operation reports its own error text.
     pub(super) fn print_to_pdf(&self, path: &Path, failed_message: &str) {
         let _ = failed_message;
+        let toast = self.hooks.toast.clone();
+        let dir = match crate::embedded_preview::create_export_dir() {
+            Ok(dir) => dir,
+            Err(error) => return toast(error.to_string()),
+        };
+        let printed = dir.join("print.pdf");
         let settings = gtk4::PrintSettings::new();
         settings.set_printer("Print to File");
         settings.set(&gtk4::PRINT_SETTINGS_OUTPUT_FILE_FORMAT, Some("pdf"));
         settings.set(
             &gtk4::PRINT_SETTINGS_OUTPUT_URI,
-            Some(&gtk4::gio::File::for_path(path).uri()),
+            Some(&gtk4::gio::File::for_path(&printed).uri()),
         );
         let operation = webkit6::PrintOperation::new(&self.view);
         operation.set_print_settings(&settings);
-        let toast = self.hooks.toast.clone();
-        operation.connect_failed(move |_, error| toast(error.message().to_string()));
+        let failed = Rc::new(Cell::new(false));
+        {
+            let (failed, toast) = (failed.clone(), toast.clone());
+            operation.connect_failed(move |_, error| {
+                failed.set(true);
+                toast(error.message().to_string());
+            });
+        }
+        let path = path.to_path_buf();
+        // WebKit emits `finished` after `failed` too.
+        operation.connect_finished(move |_| {
+            if !failed.get() {
+                if let Err(error) = publish_printed(&printed, &path) {
+                    toast(error);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
         operation.print();
     }
 
@@ -129,4 +155,83 @@ impl Engine {
 
     /// A GTK widget follows its toplevel by itself.
     pub(super) fn follow_parent(&self) {}
+}
+
+/// The printed PDF at `printed` replaces `path`, the name the user chose.
+fn publish_printed(printed: &Path, path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(printed)
+        .map_err(|_| format!("The file {} could not be saved.", path.display()))?;
+    document_session_core::AtomicDocumentStore::replace_bytes(&bytes, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publish_printed;
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-md-pdf-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn printed(dir: &Path) -> PathBuf {
+        let printed = dir.join("print.pdf");
+        std::fs::write(&printed, b"%PDF new").unwrap();
+        printed
+    }
+
+    #[test]
+    fn a_printed_pdf_replaces_the_chosen_file() {
+        let dir = temp_dir("plain");
+        let chosen = dir.join("notes.pdf");
+        std::fs::write(&chosen, b"old").unwrap();
+        publish_printed(&printed(&dir), &chosen).unwrap();
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"%PDF new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link at the chosen name is replaced; the file it points at is not
+    /// written through.
+    #[test]
+    fn a_link_at_the_chosen_name_is_not_written_through() {
+        let dir = temp_dir("link");
+        let target = dir.join("elsewhere.pdf");
+        std::fs::write(&target, b"keep").unwrap();
+        let chosen = dir.join("notes.pdf");
+        std::os::unix::fs::symlink(&target, &chosen).unwrap();
+        publish_printed(&printed(&dir), &chosen).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(!std::fs::symlink_metadata(&chosen).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"%PDF new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read-only file at the chosen name is refused like Save As, and
+    /// keeps its bytes.
+    #[test]
+    fn a_read_only_chosen_file_is_refused_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("readonly");
+        let chosen = dir.join("notes.pdf");
+        std::fs::write(&chosen, b"old").unwrap();
+        std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let error = publish_printed(&printed(&dir), &chosen).unwrap_err();
+        assert!(error.contains("access was denied"), "{error}");
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A print that left no file reports the chosen name, not the temp one.
+    #[test]
+    fn a_missing_print_is_reported_and_the_chosen_file_kept() {
+        let dir = temp_dir("missing");
+        let chosen = dir.join("notes.pdf");
+        std::fs::write(&chosen, b"old").unwrap();
+        let error = publish_printed(&dir.join("print.pdf"), &chosen).unwrap_err();
+        assert!(error.contains("notes.pdf"), "{error}");
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
