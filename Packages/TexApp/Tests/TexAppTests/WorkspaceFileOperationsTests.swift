@@ -242,6 +242,25 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         XCTAssertTrue(bibUpdates[0].updatedText.contains("\\addbibresource[location=local]{refs/primary.bib}"))
     }
 
+    // A folder move follows files inside it that the sidebar inventory does not list.
+    func testReferenceUpdaterFolderMoveRewritesUnlistedFilesInside() {
+        let mainTex = """
+        \\input{figs/plot.pgf}
+        \\input{figs/drawing.pdf_tex}
+        \\includegraphics{figs/d.ps}
+        \\includegraphics{figs/a.png}
+        \\input{other/x.pgf}
+        """
+        let updates = plan(["main.tex": mainTex], "figs", "assets", isDirectory: true, existing: ["main.tex", "figs/a.png"])
+        XCTAssertEqual(updates.first?.updatedText, """
+        \\input{assets/plot.pgf}
+        \\input{assets/drawing.pdf_tex}
+        \\includegraphics{assets/d.ps}
+        \\includegraphics{assets/a.png}
+        \\input{other/x.pgf}
+        """)
+    }
+
     func testReferenceUpdaterResolvesRelativeToNonRootBuildDirectory() {
         let paperMain = "\\input{chapters/ch1}\n"
         let updates = plan(

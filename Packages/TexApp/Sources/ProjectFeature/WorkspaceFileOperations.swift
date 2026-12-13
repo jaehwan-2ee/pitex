@@ -272,7 +272,7 @@ public enum TeXReferenceUpdater {
         func exists(_ path: String, before step: Int) -> Bool {
             originalPath(of: path, before: step, moves: moves).map(existing.contains) ?? false
         }
-        func reads(_ target: String, _ kind: CommandKind, before step: Int) -> [String] {
+        func lookup(_ target: String, _ kind: CommandKind, before step: Int) -> [String] {
             let exists = { exists($0, before: step) }
             switch kind {
             case .texInclude:
@@ -285,6 +285,17 @@ public enum TeXReferenceUpdater {
                     target, mainDirectory: buildRootDirectory, graphicsPaths: graphicsPaths, exists: exists
                 )
             }
+        }
+        func reads(_ target: String, _ kind: CommandKind, before step: Int) -> [String] {
+            let found = lookup(target, kind, before: step)
+            guard found.isEmpty else { return found }
+            // The inventory leaves out files the sidebar does not list (.pgf, .pdf_tex,
+            // hidden, past the scan caps). Inside a moved folder such a file is read
+            // by the name as written, as a moved file is.
+            guard let direct = resolve(target, relativeTo: buildRootDirectory),
+                  let original = originalPath(of: direct, before: step, moves: moves),
+                  moves.contains(where: { $0.isDirectory && original.hasPrefix($0.oldPath + "/") }) else { return [] }
+            return [direct]
         }
         func rewrite(_ target: String, _ kind: CommandKind) -> String? {
             guard !target.isEmpty, !target.hasPrefix("/") else { return nil }
