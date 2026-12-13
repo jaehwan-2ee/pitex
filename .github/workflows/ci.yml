@@ -282,6 +282,27 @@ jobs:
           PITEX_CHECK_SSH_PORT=22322 PITEX_CHECK_SSH_IDENTITY_FILE="$preview_ssh_dir/identity" \
             PITEX_PREVIEW_HELPER="$preview_ssh_dir/dmg/Pitex.app/Contents/Helpers/PreviewEngine/pitex-preview" \
             swift Tools/check-remote-autosave.swift 127.0.0.1
+      # The editing preview end to end, the over-cap note (S5b) included, on
+      # the virtual Mac only. As in the SSH step, the frontend is this commit's
+      # and the helper payload is the one in the latest checksum-verified release.
+      - name: Embedded editing preview checks
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.tex.outcome == 'success' && runner.environment == 'self-hosted' }}
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          preview_dir=$(mktemp -d "$RUNNER_TEMP/pitex-embedded-preview.XXXXXX")
+          trap 'hdiutil detach "$preview_dir/dmg" >/dev/null 2>&1 || true' EXIT
+          gh release download --repo "$GITHUB_REPOSITORY" \
+            --pattern 'Pitex-v*-macos-arm64.dmg' --pattern SHA256SUMS --dir "$preview_dir"
+          preview_dmg=$(cd "$preview_dir" && ls Pitex-v*-macos-arm64.dmg)
+          (cd "$preview_dir" && grep " $preview_dmg\$" SHA256SUMS | shasum -a 256 -c -)
+          mkdir "$preview_dir/dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$preview_dir/dmg" \
+            "$preview_dir/$preview_dmg" > "$preview_dir/mount.log"
+          python3 Tools/check-embedded-preview-macos.py build/Build/Products/Release \
+            "$preview_dir/dmg/Pitex.app/Contents/Helpers/PreviewEngine" "$GITHUB_WORKSPACE"
       - name: Native completion checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 Tools/check-native-completion.py build/Build/Products/Release

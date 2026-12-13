@@ -646,7 +646,7 @@ enum LaunchFlag {
         // Part 1: every embedded status, forced; frame + position EXACTLY the baseline.
         let statuses: [(String, EmbeddedPreviewStatus)] = [
             ("updating", .updating), ("errors", .errors("E1")), ("failed", .failed("F1")),
-            ("unavailable", .unavailable("U1")), ("unsupportedRemote", .unsupportedRemote), ("current", .current)]
+            ("unavailable", .unavailable("U1")), ("warnings", .warnings("W1")), ("current", .current)]
         var failures: [String] = []
         for (name, status) in statuses {
             workspace.embeddedPreviewStatus = status
