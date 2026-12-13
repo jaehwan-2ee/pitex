@@ -323,4 +323,36 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("|😀a", "x"), "|a")
         XCTAssertEqual(vim("a|😀", "aX<Esc>"), "a😀|X")
     }
+
+    func testCRLFLinesKeepTheirTerminatorWhole() {
+        XCTAssertEqual(vim("|abc\r\ndef", "J"), "abc| def")
+        XCTAssertEqual(vim("|abc\r\ndef", "jdd"), "|abc")
+        XCTAssertEqual(vim("|abc\r\ndef", "D"), "|\r\ndef")
+        XCTAssertEqual(vim("|abc\r\ndef", "$x"), "a|b\r\ndef")
+        XCTAssertEqual(vim("|abc\r\ndef", "AX<Esc>"), "abc|X\r\ndef")
+        XCTAssertEqual(vim("|abc\r\ndef", "oX<Esc>"), "abc\r\n|X\r\ndef")
+        XCTAssertEqual(vim("abc\r\n|def", "yyp"), "abc\r\ndef\r\n|def")
+
+        var harness = Harness("|abc\r\ndef")
+        harness.type("A")
+        XCTAssertEqual(harness.selection, NSRange(location: 3, length: 0))
+        harness.type("<Esc>jdd")
+        XCTAssertEqual(Array(harness.text.utf8), Array("abc".utf8))
+    }
+
+    /// Every command treats "\r\n" exactly as it treats "\n": the result is the
+    /// LF result with each terminator written back as "\r\n".
+    func testCRLFTextBehavesLikeLFText() {
+        let crlf = { (text: String) in text.replacingOccurrences(of: "\n", with: "\r\n") }
+        let texts = ["|abc\ndef", "abc\n|def", "a|bc\n  def\nghi", "abc\ndef\n|", "|\n\nx", "ab|c\ndef\n", "x\n  a\n|b"]
+        let commands = ["J", "3J", "dd", "2dd", "jdd", "kdd", "yyp", "yyP", "ddp", "yjP", "D", "C!<Esc>", "x", "$x", "3x",
+                        "AX<Esc>", "aX<Esc>", "oX<Esc>", "OX<Esc>", "IX<Esc>", "w", "e", "b", "2w", "3e", "2b", "dw", "d2w",
+                        "cwZ<Esc>", "de", "db", "j", "k", "jj", "$", "j$", "0", "^", "G", "gg", "l", "3l", "h",
+                        "dj", "dk", "dG", "dgg", "d$", "Vd", "Vjd", "vjd", "v$d", "vjJ", "Vjy", "v$y$p", "r!", ":2<CR>"]
+        for text in texts {
+            for keys in commands {
+                XCTAssertEqual(vim(crlf(text), keys), crlf(vim(text, keys)), "\(text.debugDescription) \(keys)")
+            }
+        }
+    }
 }

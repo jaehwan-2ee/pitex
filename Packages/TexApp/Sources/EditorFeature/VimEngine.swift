@@ -1,7 +1,8 @@
 import Foundation
 
 // The Mac editor's Vim mode: a pure key → edit state machine. Positions are
-// UTF-16 offsets; lines end at "\n". Word, line and operator rules follow
+// UTF-16 offsets; lines end at "\n" or "\r\n", and a line's end is the
+// offset before its terminator. Word, line and operator rules follow
 // Vim's own (fwd_word, bck_word, end_word, the exclusive-motion exceptions).
 
 public enum VimMode: Sendable, Equatable {
@@ -54,7 +55,7 @@ public struct VimState: Sendable, Equatable {
     public private(set) var commandLine: String?
     /// Keys of an unfinished command, such as `2d`.
     public private(set) var pendingKeys = ""
-    /// The unnamed register; linewise text ends with "\n".
+    /// The unnamed register; linewise text ends with a line break.
     public var register = ""
     public var registerIsLinewise = false
     private var count: Int?
@@ -177,12 +178,14 @@ public struct VimState: Sendable, Equatable {
         case "A": return enterInsert(t, at: t.lineEnd(cursor))
         case "o", "O":
             let indent = t.string(t.lineStart(cursor), t.firstNonBlank(cursor))
+            let lineBreak = t.lineBreak
             if c == "o" {
                 let at = t.lineEnd(cursor)
-                return enterInsert(t, at: at + 1 + indent.utf16.count, edit: VimEdit(range: NSRange(location: at, length: 0), replacement: "\n" + indent))
+                return enterInsert(t, at: at + lineBreak.utf16.count + indent.utf16.count,
+                                   edit: VimEdit(range: NSRange(location: at, length: 0), replacement: lineBreak + indent))
             }
             let at = t.lineStart(cursor)
-            return enterInsert(t, at: at + indent.utf16.count, edit: VimEdit(range: NSRange(location: at, length: 0), replacement: indent + "\n"))
+            return enterInsert(t, at: at + indent.utf16.count, edit: VimEdit(range: NSRange(location: at, length: 0), replacement: indent + lineBreak))
         case "v", "V":
             mode = c == "v" ? .visual : .visualLine
             anchor = cursor
@@ -260,7 +263,7 @@ public struct VimState: Sendable, Equatable {
             if low <= t.firstNonBlank(low) {
                 return applyLinewise(op, low: low, high: high - 1, caret: low, t: t)
             }
-            high -= 1
+            high = t.lineEnd(high - 1)
         }
         low = min(low, high)
         return applyCharwise(op, from: low, to: high, t: t)
@@ -336,7 +339,7 @@ public struct VimState: Sendable, Equatable {
     private mutating func applyLinewise(_ op: Character, low: Int, high: Int, caret: Int, t: VimText) -> VimOutcome {
         let first = t.lineStart(low)
         let lastEnd = t.lineEnd(high)
-        register = t.string(first, lastEnd) + "\n"
+        register = t.string(first, lastEnd) + t.lineBreak
         registerIsLinewise = true
         switch op {
         case "y":
@@ -347,10 +350,11 @@ public struct VimState: Sendable, Equatable {
             let range: NSRange
             let landing: Int
             if lastEnd < t.length {
-                range = NSRange(location: first, length: lastEnd + 1 - first)
+                range = NSRange(location: first, length: t.nextLineStart(lastEnd) - first)
                 landing = first
             } else if first > 0 {
-                range = NSRange(location: first - 1, length: t.length - first + 1)
+                let previousEnd = t.lineEnd(first - 1)
+                range = NSRange(location: previousEnd, length: t.length - previousEnd)
                 landing = t.lineStart(first - 1)
             } else {
                 range = NSRange(location: 0, length: t.length)
@@ -390,11 +394,13 @@ public struct VimState: Sendable, Equatable {
                 landing = t.lineStart(cursor)
                 edit = VimEdit(range: NSRange(location: landing, length: 0), replacement: text)
             } else if end < t.length {
-                landing = end + 1
+                landing = t.nextLineStart(end)
                 edit = VimEdit(range: NSRange(location: landing, length: 0), replacement: text)
             } else {
-                landing = end + 1
-                edit = VimEdit(range: NSRange(location: end, length: 0), replacement: "\n" + (text as NSString).substring(to: (text as NSString).length - 1))
+                // The register's final break (one Character, "\n" or "\r\n") moves before it.
+                let lineBreak = String(text.last!)
+                landing = end + lineBreak.utf16.count
+                edit = VimEdit(range: NSRange(location: end, length: 0), replacement: lineBreak + String(text.dropLast()))
             }
             return finish(t, caret: t.applying(edit).firstNonBlank(landing), edit: edit)
         }
@@ -410,8 +416,9 @@ public struct VimState: Sendable, Equatable {
         guard let last = t.lineDown(from: first, lines - 1) else { return finish(t, caret: cursor) }
         var result = t.string(first, t.lineEnd(first))
         var joinPoint = 0
-        var start = t.lineEnd(first) + 1
-        while start <= last {
+        var start = first
+        while start < last {
+            start = t.nextLineStart(start)
             let part = t.string(t.firstNonBlank(start), t.lineEnd(start))
             joinPoint = result.utf16.count
             let previous = result.unicodeScalars.last
@@ -419,7 +426,6 @@ public struct VimState: Sendable, Equatable {
                 result += " "
             }
             result += part
-            start = t.lineEnd(start) + 1
         }
         let edit = VimEdit(range: NSRange(location: first, length: t.lineEnd(last) - first), replacement: result)
         return finish(t, caret: t.applying(edit).normal(first + joinPoint), edit: edit)
@@ -473,7 +479,7 @@ public struct VimState: Sendable, Equatable {
         case .visualLine:
             let first = t.lineStart(min(anchor, head))
             let end = t.lineEnd(max(anchor, head))
-            return NSRange(location: first, length: min(end + 1, t.length) - first)
+            return NSRange(location: first, length: t.nextLineStart(end) - first)
         default:
             return NSRange(location: cursor, length: 0)
         }
@@ -510,7 +516,14 @@ struct VimText {
     }
 
     /// The line terminator or the end of text: Vim's NUL position.
-    func atLineEnd(_ i: Int) -> Bool { i >= length || s.character(at: i) == 0x0A }
+    func atLineEnd(_ i: Int) -> Bool { i >= length || s.character(at: i) == 0x0A || isCRLF(i) }
+
+    private func isCRLF(_ i: Int) -> Bool {
+        i + 1 < length && s.character(at: i) == 0x0D && s.character(at: i + 1) == 0x0A
+    }
+
+    /// The text's line break, taken from its first line; "\n" when it has none.
+    var lineBreak: String { isCRLF(lineEnd(0)) ? "\r\n" : "\n" }
 
     func lineStart(_ i: Int) -> Int {
         var j = min(max(i, 0), length)
@@ -518,14 +531,29 @@ struct VimText {
         return j
     }
 
+    /// End of the line's content: its "\n", the "\r" of its "\r\n", or the end of text.
     func lineEnd(_ i: Int) -> Int {
         var j = min(max(i, 0), length)
         while j < length, s.character(at: j) != 0x0A { j += 1 }
-        return j
+        return j > 0 && isCRLF(j - 1) ? j - 1 : j
     }
 
-    func next(_ i: Int) -> Int { i >= length ? length : NSMaxRange(s.rangeOfComposedCharacterSequence(at: i)) }
-    func prev(_ i: Int) -> Int { i <= 0 ? 0 : s.rangeOfComposedCharacterSequence(at: min(i, length) - 1).location }
+    /// Start of the following line, past the whole terminator; the end of text on the last line.
+    func nextLineStart(_ i: Int) -> Int {
+        let end = lineEnd(i)
+        return end >= length ? length : end + (isCRLF(end) ? 2 : 1)
+    }
+
+    func next(_ i: Int) -> Int {
+        if i >= length { return length }
+        return isCRLF(i) ? i + 2 : NSMaxRange(s.rangeOfComposedCharacterSequence(at: i))
+    }
+
+    func prev(_ i: Int) -> Int {
+        if i <= 0 { return 0 }
+        let j = min(i, length)
+        return j >= 2 && isCRLF(j - 2) ? j - 2 : s.rangeOfComposedCharacterSequence(at: j - 1).location
+    }
 
     func forward(_ i: Int, _ n: Int, limit: Int) -> Int {
         var j = i
@@ -556,9 +584,8 @@ struct VimText {
     func lineStart(ofLine line: Int) -> Int {
         var start = 0, current = 0
         while current < line {
-            let end = lineEnd(start)
-            guard end < length else { break }
-            start = end + 1
+            guard lineEnd(start) < length else { break }
+            start = nextLineStart(start)
             current += 1
         }
         return start
@@ -569,9 +596,8 @@ struct VimText {
         var start = lineStart(i)
         if n > 0, lineEnd(start) >= length { return nil }
         for _ in 0..<max(n, 0) {
-            let end = lineEnd(start)
-            guard end < length else { break }
-            start = end + 1
+            guard lineEnd(start) < length else { break }
+            start = nextLineStart(start)
         }
         return start
     }
@@ -600,12 +626,12 @@ struct VimText {
 
     /// Vim's inc(): -1 at the end of text, 1 onto the next line, 2 onto a line end, else 0.
     func inc(_ p: inout Int) -> Int {
-        if p < length, s.character(at: p) != 0x0A {
+        if p < length, !atLineEnd(p) {
             p = next(p)
             return atLineEnd(p) ? 2 : 0
         }
         guard p < length else { return -1 }
-        p += 1
+        p = nextLineStart(p)
         return 1
     }
 
@@ -616,7 +642,7 @@ struct VimText {
             return 0
         }
         guard p > 0 else { return -1 }
-        p -= 1
+        p = lineEnd(p - 1)
         return 1
     }
 
