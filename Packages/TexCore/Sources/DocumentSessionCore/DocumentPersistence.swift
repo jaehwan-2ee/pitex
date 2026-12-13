@@ -133,7 +133,8 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         reportedPath: String
     ) -> DocumentSaveOutcome {
         let local = PersistedDocument(text: text)
-        let temporaryName = ".\(name).texspark-\(UUID().uuidString).tmp"
+        // Fixed length, so a legal name of up to 255 bytes still leaves room for its sibling.
+        let temporaryName = ".pitex-\(UUID().uuidString).tmp"
         var existing = stat()
         let exists = fstatat(folder, name, &existing, AT_SYMLINK_NOFOLLOW) == 0
         // The rename below needs only the folder's write permission; never replace a file the user cannot write.
