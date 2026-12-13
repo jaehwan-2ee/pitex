@@ -1500,39 +1500,51 @@ fn rewrite_target_for_move(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| default_exts.iter().any(|known| e.eq_ignore_ascii_case(known)));
-    for base in search_bases {
-        let mut candidates: Vec<(PathBuf, Option<&str>)> =
-            vec![(lexical_normalize(&base.join(trimmed)), None)];
-        if !has_known_ext {
-            for ext in default_exts {
-                candidates.push((
-                    lexical_normalize(&base.join(format!("{trimmed}.{ext}"))),
-                    Some(*ext),
-                ));
-            }
-        }
-        for (resolved, implied_ext) in candidates {
-            for (old_path, new_path) in moves {
-                let mapped = if resolved == *old_path {
-                    Some(new_path.clone())
-                } else if let Ok(tail) = resolved.strip_prefix(old_path) {
-                    Some(new_path.join(tail))
-                } else {
-                    None
-                };
-                if let Some(new_resolved) = mapped {
-                    let mut new_rel = relative_path_between(base, &new_resolved)?;
-                    if let Some(ext) = implied_ext {
-                        new_rel = strip_extension_ci(&new_rel, ext).to_string();
-                    }
-                    if new_rel != trimmed {
-                        return Some(new_rel);
-                    }
-                }
-            }
-        }
+    let mut names: Vec<(String, Option<&str>)> = Vec::new();
+    if !has_known_ext {
+        names.extend(
+            default_exts
+                .iter()
+                .map(|ext| (format!("{trimmed}.{ext}"), Some(*ext))),
+        );
     }
-    None
+    names.push((trimmed.to_string(), None));
+    let moved_to = |path: &Path| {
+        moves.iter().find_map(|(old_path, new_path)| {
+            if path == old_path {
+                Some(new_path.clone())
+            } else {
+                path.strip_prefix(old_path)
+                    .ok()
+                    .map(|tail| new_path.join(tail))
+            }
+        })
+    };
+    // The file the compiler read before the move: each name in suffix order
+    // across every folder, as TeX and graphicx search. A moved file was there;
+    // one a move put in place was not.
+    let (base, new_resolved, implied_ext) = names
+        .iter()
+        .flat_map(|(name, ext)| {
+            search_bases
+                .iter()
+                .map(move |base| (base, lexical_normalize(&base.join(name)), *ext))
+        })
+        .find_map(|(base, resolved, ext)| match moved_to(&resolved) {
+            Some(new_resolved) => Some((base, Some(new_resolved), ext)),
+            None if moves
+                .iter()
+                .any(|(_, new_path)| resolved.starts_with(new_path)) =>
+            {
+                None
+            }
+            None => resolved.is_file().then_some((base, None, ext)),
+        })?;
+    let mut new_rel = relative_path_between(base, &new_resolved?)?;
+    if let Some(ext) = implied_ext {
+        new_rel = strip_extension_ci(&new_rel, ext).to_string();
+    }
+    (new_rel != trimmed).then_some(new_rel)
 }
 
 /// Scans `.tex` files for references to any moved/renamed file or directory and
@@ -2494,5 +2506,54 @@ mod tests {
         symlink(&outside.0, root.join("escape")).unwrap();
         assert!(plan_move(&[root.join("escape/out.tex")], &root.join("dir"), &root).is_err());
         assert_eq!(read(&outside.0.join("out.tex")), "outside");
+    }
+
+    /// LW-09: only a reference that read the moved file is rewritten.
+    #[test]
+    fn reference_updates_follow_the_file_the_compiler_read() {
+        let dir = TempDir::new("ref-winner");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        let text = "\\includegraphics{plot}\n\\input{chapter}\n";
+        write(&root.join("plot.pdf"), "pdf");
+        write(&root.join("plot.png"), "png");
+        write(&root.join("chapter.tex"), "tex");
+        write(&root.join("chapter"), "bare");
+        let plan = |moves: &[(&str, &str)]| {
+            let moves: Vec<(PathBuf, PathBuf)> = moves
+                .iter()
+                .map(|(from, to)| {
+                    std::fs::rename(root.join(from), root.join(to)).unwrap();
+                    (root.join(from), root.join(to))
+                })
+                .collect();
+            plan_reference_updates(&moves, &root, &[(main.clone(), text.to_string())])
+        };
+
+        // The shadowed bitmap and the extensionless file were never read.
+        assert_eq!(
+            plan(&[("plot.png", "chart.png"), ("chapter", "notes")]),
+            Vec::new()
+        );
+        // Renaming what the compiler read moves its reference.
+        let updates = plan(&[("plot.pdf", "chart.pdf"), ("chapter.tex", "part.tex")]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            updates[0].updated_text,
+            "\\includegraphics{chart}\n\\input{part}\n"
+        );
+
+        // graphicx tries each extension across the whole graphics path first.
+        let figs = TempDir::new("ref-winner-path");
+        let root = figs.0.canonicalize().unwrap();
+        write(&root.join("figs/plot.pdf"), "pdf");
+        write(&root.join("plot.png"), "png");
+        std::fs::rename(root.join("plot.png"), root.join("chart.png")).unwrap();
+        let text = "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n";
+        let moves = [(root.join("plot.png"), root.join("chart.png"))];
+        assert_eq!(
+            plan_reference_updates(&moves, &root, &[(root.join("main.tex"), text.to_string())]),
+            Vec::new()
+        );
     }
 }
