@@ -34,14 +34,21 @@ public enum BuildOutputCleaner {
     /// failed. A file target must be a regular file and a folder target a
     /// real folder: a link or a different kind of entry with an output's name
     /// is the user's, and so is anything reached through a linked folder.
+    /// A root that exists but cannot be opened fails every target.
     @discardableResult
     public static func clean(_ targets: [String], in root: URL) -> [String] {
+        let rootDescriptor = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard rootDescriptor >= 0 else { return errno == ENOENT ? [] : targets }
+        close(rootDescriptor)
         var failed: [String] = []
         for target in targets {
             let isFolder = target.hasSuffix("/")
             guard let parent = ProjectContainment.openParent(of: target, in: root) else { continue }
             var info = stat()
-            guard fstatat(parent.descriptor, parent.name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            guard fstatat(parent.descriptor, parent.name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno != ENOENT { failed.append(target) }
+                continue
+            }
             let kind = info.st_mode & S_IFMT
             if isFolder, kind == S_IFDIR {
                 if !removeFolder(Array(parent.name.utf8CString), in: parent.descriptor) { failed.append(target) }

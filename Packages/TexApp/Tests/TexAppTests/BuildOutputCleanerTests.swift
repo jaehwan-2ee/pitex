@@ -61,7 +61,8 @@ final class BuildOutputCleanerTests: XCTestCase {
 
     /// MAC-05: a folder on the way to a target that became a link after the
     /// project was scanned leads outside the project. Clean leaves what it
-    /// reaches alone, files and minted folders alike.
+    /// reaches alone, files and minted folders alike, and still removes the
+    /// .aux of a chapter in a real folder.
     func testCleanNeverReachesThroughALinkedFolder() throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent("clean-\(UUID().uuidString)")
@@ -74,7 +75,12 @@ final class BuildOutputCleanerTests: XCTestCase {
         for path in outsideFiles { try Data("outside".utf8).write(to: outside.appendingPathComponent(path)) }
         try Data("x".utf8).write(to: root.appendingPathComponent("part/ch.tex"))
         try Data("x".utf8).write(to: root.appendingPathComponent("part/ch.aux"))
-        let chapterTargets = BuildOutputCleaner.targets(stem: "main", extensions: ["pdf"], sources: ["part/ch.tex"])
+        try fm.createDirectory(at: root.appendingPathComponent("real/deep"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: root.appendingPathComponent("real/deep/ch2.tex"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("real/deep/ch2.aux"))
+        let chapterTargets = BuildOutputCleaner.targets(
+            stem: "main", extensions: ["pdf"], sources: ["part/ch.tex", "real/deep/ch2.tex"]
+        )
         let paperTargets = BuildOutputCleaner.targets(stem: "paper/main", extensions: ["pdf", "aux"], sources: ["paper/main.tex"])
 
         try fm.removeItem(at: root.appendingPathComponent("part"))
@@ -85,6 +91,38 @@ final class BuildOutputCleanerTests: XCTestCase {
         for path in outsideFiles {
             XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent(path), encoding: .utf8), "outside", path)
         }
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("real/deep/ch2.aux").path))
+        XCTAssertTrue(fm.fileExists(atPath: root.appendingPathComponent("real/deep/ch2.tex").path))
+    }
+
+    /// MAC-07: an output Clean cannot even look at, in a folder it may list
+    /// but not search or in a project root it cannot open, is reported too.
+    /// A project root that no longer exists has nothing left to clean.
+    func testCleanReportsOutputsItCannotReach() throws {
+        try XCTSkipIf(getuid() == 0, "root searches any folder")
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("clean-\(UUID().uuidString)")
+        let hidden = root.appendingPathComponent("hidden")
+        try fm.createDirectory(at: hidden, withIntermediateDirectories: true)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hidden.path)
+            try? fm.removeItem(at: root)
+        }
+        try Data("x".utf8).write(to: hidden.appendingPathComponent("main.pdf"))
+        try Data("x".utf8).write(to: root.appendingPathComponent("main.aux"))
+
+        try fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: hidden.path)
+        XCTAssertEqual(BuildOutputCleaner.clean(["hidden/main.pdf", "main.aux"], in: root), ["hidden/main.pdf"])
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hidden.path)
+        XCTAssertTrue(fm.fileExists(atPath: hidden.appendingPathComponent("main.pdf").path))
+
+        try fm.setAttributes([.posixPermissions: 0o311], ofItemAtPath: root.path)
+        XCTAssertEqual(BuildOutputCleaner.clean(["hidden/main.pdf", "main.log"], in: root), ["hidden/main.pdf", "main.log"])
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+        XCTAssertTrue(fm.fileExists(atPath: hidden.appendingPathComponent("main.pdf").path))
+
+        XCTAssertEqual(BuildOutputCleaner.clean(["main.pdf"], in: root.appendingPathComponent("gone")), [])
     }
 
     /// MAC-07: an output that cannot be removed is reported, not counted as
