@@ -20,7 +20,8 @@ const authNow = () => (process.env.FAKE_AUTH_FILE ? readFileSync(process.env.FAK
 const project = process.env.FAKE_ROOT || process.cwd();
 const cliDirIndex = process.argv.indexOf("--cli_dir_name");
 const cliDirArg = cliDirIndex >= 0 ? process.argv[cliDirIndex + 1] : "";
-const resolvedCliDir = cliDirArg ? join(process.env.HOME || "", ".gemini", "antigravity-cli", cliDirArg) : "";
+const homeDir = process.platform === "win32" ? process.env.USERPROFILE || process.env.HOME || "" : process.env.HOME || "";
+const resolvedCliDir = cliDirArg ? join(homeDir, ".gemini", "antigravity-cli", cliDirArg) : "";
 let toolPermission = "always-proceed";
 if (resolvedCliDir && existsSync(join(resolvedCliDir, "settings.json"))) {
   try {

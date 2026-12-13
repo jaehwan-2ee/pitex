@@ -47,7 +47,8 @@ const newDelay = Number(process.env.FAKE_NEW_DELAY_MS || 0);
 const noAppend = process.env.FAKE_NO_APPEND === "1";
 const cliDirIndex = process.argv.indexOf("--cli_dir_name");
 const cliDirArg = cliDirIndex >= 0 ? process.argv[cliDirIndex + 1] : "";
-const resolvedCliDir = cliDirArg ? join(process.env.HOME || "", ".gemini", "antigravity-cli", cliDirArg) : "";
+const homeDir = process.platform === "win32" ? process.env.USERPROFILE || process.env.HOME || "" : process.env.HOME || "";
+const resolvedCliDir = cliDirArg ? join(homeDir, ".gemini", "antigravity-cli", cliDirArg) : "";
 let toolPermission = "always-proceed";
 if (resolvedCliDir && existsSync(join(resolvedCliDir, "settings.json"))) {
   try {
@@ -393,6 +394,7 @@ function prepare(extra: Record<string, string> = {}): Omit<Boot, "adapter" | "ho
     ...process.env,
     AGY_PATH: binary,
     HOME: dir,
+    USERPROFILE: dir,
     PATH: process.env.PATH ?? "",
     FAKE_RECORD: record,
     ...extra,

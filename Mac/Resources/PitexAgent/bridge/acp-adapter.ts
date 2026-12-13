@@ -21,7 +21,7 @@
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, posix, resolve, win32 } from "node:path";
 
@@ -138,6 +138,11 @@ function prepareCliSettings(
     try {
       mkdirSync(base, { recursive: true });
       dir = mkdtempSync(join(base, "pitex-agy-"));
+      try {
+        dir = realpathSync(dir);
+      } catch {
+        // Keep the created path if realpath is unavailable.
+      }
       const rel = cliSettingsRelativePath(home, dir, spec.appDataDepth, platform);
       if (!rel) {
         rmSync(dir, { recursive: true, force: true });

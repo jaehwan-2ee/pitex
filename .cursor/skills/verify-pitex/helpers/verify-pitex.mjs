@@ -239,6 +239,7 @@ function bridgeEnv(run, mode) {
   const env = {
     PATH: dirname(process.execPath),
     HOME: run.home,
+    USERPROFILE: run.home,
     TMPDIR: "/tmp",
     LANG: "C.UTF-8",
     PITEX_SESSION_DIR: run.sessions,
