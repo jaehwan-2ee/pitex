@@ -124,7 +124,9 @@ fn rel_for_target(target: Option<&Path>, root: Option<&Path>) -> Option<String> 
 
 fn fast_relative_posix(url: &Path, root: &Path) -> Option<String> {
     if let Ok(rel) = url.strip_prefix(root) {
-        let s = rel.to_string_lossy().replace('\\', "/");
+        // No row for a name that is not valid Unicode: every action rejoins
+        // the row's string, and a lossy one names a different file.
+        let s = rel.to_str()?.replace('\\', "/");
         if !s.is_empty() {
             return Some(s);
         }
@@ -2609,6 +2611,20 @@ mod gtk_tests {
             }
             out
         })
+    }
+
+    /// A name that is not valid Unicode gets no row: its lossy spelling is
+    /// the name of another file, which every row action would act on.
+    #[test]
+    fn a_non_unicode_name_gets_no_tree_row() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new("/project");
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"x\xff.tex"));
+        assert_eq!(fast_relative_posix(&raw, root), None);
+        let inside = root.join(std::ffi::OsStr::from_bytes(b"d\xff")).join("a.tex");
+        assert_eq!(fast_relative_posix(&inside, root), None);
+        let real = root.join("x\u{FFFD}.tex");
+        assert_eq!(fast_relative_posix(&real, root).as_deref(), Some("x\u{FFFD}.tex"));
     }
 
     fn isolate_xdg(root: &Path) -> PathBuf {

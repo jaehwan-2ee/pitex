@@ -599,6 +599,8 @@ fn ensure_dir_within_root(dir: &Path, project_root: &Path) -> Result<PathBuf, Wo
 
 /// The project-relative name of the entry at `path`: its folders are
 /// resolved, its own name is kept, so a link names itself, never its target.
+/// A name that is not valid Unicode has none: a lossy spelling would name
+/// `x<ff>.tex` like a real `x\u{FFFD}.tex`, and actions on it would land there.
 pub fn relative_posix_path(path: &Path, root: &Path) -> Option<String> {
     let norm_root = lexical_normalize(
         &root
@@ -616,8 +618,8 @@ pub fn relative_posix_path(path: &Path, root: &Path) -> Option<String> {
     let rel = norm_path.strip_prefix(&norm_root).ok()?;
     let joined = rel
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?
         .join("/");
     (!joined.is_empty()).then_some(joined)
 }
@@ -952,6 +954,12 @@ pub fn plan_move(
     for src in sources {
         let checked = ensure_within_root(src, project_root)?;
         let Some(rel) = relative_posix_path(&checked, project_root) else {
+            if checked.to_str().is_none() {
+                return Err(WorkspaceOpError::InvalidName(format!(
+                    "{} is not a valid Unicode name. Rename it outside Pitex first.",
+                    checked.display()
+                )));
+            }
             return Err(WorkspaceOpError::OutsideProject(src.clone()));
         };
         rels.push(rel);
@@ -2453,6 +2461,29 @@ mod tests {
         );
         assert_eq!(read(&root.join("docs (1)/draft.tex")), "draft");
         assert_eq!(read(&root.join("docs/sibling.tex")), "sibling");
+    }
+
+    /// A source whose name is not valid Unicode has no project-relative
+    /// name, and a move of it is refused instead of acting on the file its
+    /// lossy spelling names.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_unicode_name_is_never_moved_by_its_lossy_spelling() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TempDir::new("non-unicode-move");
+        let root = dir.0.canonicalize().unwrap();
+        let raw = root.join(std::ffi::OsStr::from_bytes(b"x\xff.tex"));
+        let lossy = root.join("x\u{FFFD}.tex");
+        write(&raw, "raw");
+        write(&lossy, "lossy");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        assert_eq!(relative_posix_path(&raw, &root), None);
+        assert_eq!(relative_posix_path(&lossy, &root).as_deref(), Some("x\u{FFFD}.tex"));
+
+        let refused = plan_move(&[raw.clone()], &root.join("dir"), &root);
+        assert!(matches!(refused, Err(WorkspaceOpError::InvalidName(_))), "{refused:?}");
+        assert_eq!(read(&lossy), "lossy");
+        assert_eq!(read(&raw), "raw");
     }
 
     /// LW-15: a move acts on the link itself, never on the file it names.
