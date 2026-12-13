@@ -58,8 +58,9 @@ public enum SubmissionBundle {
     private static let includegraphicsRegex = try? NSRegularExpression(pattern: #"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#)
     private static let graphicspathRegex = try? NSRegularExpression(pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#)
     private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
+    /// A class or package read here may set a list too (a thesis class often does).
     private static let readsFileRegex = try? NSRegularExpression(
-        pattern: #"\\(?:input|include|subfile|(?:sub)?(?:import|includefrom|inputfrom))\b"#
+        pattern: #"\\(?:input|include|subfile|(?:sub)?(?:import|includefrom|inputfrom)|documentclass|usepackage|RequirePackage(?:WithOptions)?|LoadClass(?:WithOptions)?)\b"#
     )
 
     /// The figures comment-free `source` includes, in source order, and each

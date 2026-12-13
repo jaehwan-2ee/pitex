@@ -95,6 +95,20 @@ enum WorkspaceModel {
         ])
         require(inputs(after).files == ["B/logo.pdf", "chapter.tex", "figs/logo.pdf", "main.tex"], "a list set by another file: \(inputs(after))")
 
+        // A list set by a local class or package reaches the main file's figures.
+        let styled = try project("styled", [
+            "main.tex": "\\documentclass{article}\n\\usepackage{figs}\n\\begin{document}\n\\includegraphics{plot}\n\\end{document}\n",
+            "figs.sty": "\\RequirePackage{graphicx}\n\\graphicspath{{figures/}}\n", "figures/plot.pdf": "pdf",
+        ])
+        require(inputs(styled).files == ["figs.sty", "figures/plot.pdf", "main.tex"] && inputs(styled).missing.isEmpty,
+                "a list set by a local package: \(inputs(styled))")
+        let classed = try project("classed", [
+            "main.tex": "\\documentclass{thesis}\n\\begin{document}\n\\includegraphics{plot}\n\\end{document}\n",
+            "thesis.cls": "\\LoadClass{report}\n\\RequirePackage{graphicx}\n\\graphicspath{{figures/}}\n", "figures/plot.pdf": "pdf",
+        ])
+        require(inputs(classed).files == ["figures/plot.pdf", "main.tex", "thesis.cls"] && inputs(classed).missing.isEmpty,
+                "a list set by a local class: \(inputs(classed))")
+
         // MAC-28: linked sources and bibliographies keep the names TeX opens.
         let linked = try project("linked", [
             "main.tex": head + "\\begin{document}\n\\input{chapter}\n\\bibliography{link}\n\\end{document}\n",

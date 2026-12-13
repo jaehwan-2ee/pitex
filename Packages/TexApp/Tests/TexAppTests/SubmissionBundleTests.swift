@@ -411,6 +411,11 @@ final class SubmissionBundleTests: XCTestCase {
         // `\includegraphics` reads no source the way `\include` does.
         XCTAssertEqual(SubmissionBundle.graphics(in: "\\graphicspath{{A/}}\\includegraphics{x}").references,
                        [.init(name: "x", graphicsPath: .declared(["A/"]))])
+        // A class or package may set the list: what follows it is unknown.
+        for reader in ["\\documentclass{thesis}", "\\usepackage{figs}", "\\RequirePackage{figs}", "\\LoadClass{thesis}"] {
+            XCTAssertEqual(SubmissionBundle.graphics(in: reader + "\n\\includegraphics{plot}").references,
+                           [.init(name: "plot", graphicsPath: .unknown)], reader)
+        }
     }
 
     /// Writes `files` under a fresh root and returns what `graphicFiles` picks
