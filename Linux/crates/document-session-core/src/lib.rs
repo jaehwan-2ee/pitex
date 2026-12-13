@@ -711,11 +711,40 @@ impl DocumentSessionRegistry {
                     requested: file.document_id.clone(),
                 });
             }
-            return Ok(existing.clone());
+            // Only a session that holds what the caller just read, or one
+            // with unsaved edits or a conflict, is shared. A clean one
+            // holding other bytes was left by a request that was superseded
+            // before its reply arrived: handing it out would show those
+            // older bytes as clean.
+            let held = existing.snapshot();
+            let baseline =
+                disk_baseline_hash.unwrap_or_else(|| DiskContentHash::hashing(&initial_text));
+            if held.save_state != DocumentSaveState::Clean
+                || (held.text == initial_text && held.disk_baseline_hash == baseline)
+            {
+                return Ok(existing.clone());
+            }
         }
         let session = DocumentSession::new(file, initial_text, disk_baseline_hash);
         sessions.insert(key, session.clone());
         Ok(session)
+    }
+
+    /// Registers `session` under its path, replacing whatever entry is
+    /// there. The caller calls this when it accepts a reply, so the session
+    /// it shows stays registered even when a superseded reply released the
+    /// entry they shared first.
+    pub fn register(
+        &self,
+        project_root: &Path,
+        session: &DocumentSession,
+    ) -> Result<(), DocumentSessionRegistryError> {
+        let key = RegistryKey {
+            canonical_project_root: canonical_root(project_root)?,
+            path: session.path().clone(),
+        };
+        self.sessions.lock().unwrap().insert(key, session.clone());
+        Ok(())
     }
 
     pub fn close(

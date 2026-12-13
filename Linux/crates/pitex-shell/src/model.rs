@@ -2808,6 +2808,9 @@ impl WorkspaceModel {
         self.project_dirs = opened.directories;
         self.project_scan_limited = opened.scan_limited;
         self.files_revision += 1;
+        // A superseded open of the same file may have released the entry
+        // this session shares with it.
+        let _ = self.registry.register(&opened.root, &opened.session);
         self.registered_sessions = vec![opened.session.clone()];
         // `capabilityBroker`/`capabilityLease` (PitexApp.swift:369-383):
         // issue readWrite for the selected path, fall back to readOnly, then
@@ -3010,7 +3013,17 @@ impl WorkspaceModel {
             return None;
         }
         self.activating = None;
-        Some(result.map(|activated| {
+        Some(result.map(|mut activated| {
+            // A tab that opened this path meanwhile owns it: show that
+            // session, never a second one for the same file.
+            if let Some(open) = self
+                .registered_sessions
+                .iter()
+                .find(|s| s.path() == activated.session.path())
+            {
+                activated.session = open.clone();
+            }
+            let _ = self.registry.register(&root, &activated.session);
             let session = activated.session.clone();
             self.apply_activate(activated);
             session
@@ -3559,11 +3572,7 @@ impl WorkspaceModel {
         let Some(root) = self.project_url.clone() else { return };
         // A reply for this tab still in flight holds its session: make it
         // stale so it cannot reopen the discarded draft.
-        if self.activating.as_deref() == Some(url) {
-            self.activation_generation += 1;
-            self.activating = None;
-            self.pending_jump = None;
-        }
+        self.drop_activation_under(&[url.to_path_buf()]);
         if let Some(index) = self.registered_sessions.iter().position(|s| {
             Self::relative_path(url, &root)
                 .map(|p| s.path() == &p)
@@ -3598,6 +3607,24 @@ impl WorkspaceModel {
                     cb();
                 }
             }
+        }
+    }
+
+    /// Makes the activation in flight stale when its file is one of
+    /// `targets` or inside one. Its reply holds the path and session from
+    /// before the close or move and would bring them back; a jump parked
+    /// for it goes with it.
+    fn drop_activation_under(&mut self, targets: &[PathBuf]) {
+        let Some(activating) = self.activating.clone().map(standardize) else {
+            return;
+        };
+        if targets
+            .iter()
+            .any(|t| activating.starts_with(standardize(t.clone())))
+        {
+            self.activation_generation += 1;
+            self.activating = None;
+            self.pending_jump = None;
         }
     }
 
@@ -3766,6 +3793,12 @@ impl WorkspaceModel {
                     self.project_files.push(url.clone());
                     sort_files(&mut self.project_files);
                     self.files_revision += 1;
+                }
+                // An open tab of the destination still holds what the file
+                // held before: a clean one takes the saved text, one with
+                // unsaved edits gets a conflict to resolve.
+                if Self::relative_path(&url, &root).is_ok_and(|rel| rel != snapshot.path) {
+                    self.process_disk_change(&url, true);
                 }
                 self.activate_document(url, sink);
             }
@@ -6197,6 +6230,8 @@ impl WorkspaceModel {
     /// main file.
     pub fn close_documents_under(&mut self, targets: &[PathBuf]) {
         let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        // Also a file that has no tab yet but is still being opened.
+        self.drop_activation_under(&std_targets);
         let to_close: Vec<PathBuf> = self
             .open_documents
             .iter()
@@ -6226,6 +6261,10 @@ impl WorkspaceModel {
             .iter()
             .map(|(old, new)| (standardize(old.clone()), standardize(new.clone())))
             .collect();
+        // Before any session is rekeyed: a reply for a moved file would
+        // reopen it under its old path.
+        let moved_from: Vec<PathBuf> = norm_moves.iter().map(|(old, _)| old.clone()).collect();
+        self.drop_activation_under(&moved_from);
         let remap_path = |url: &Path| -> Option<PathBuf> {
             let norm = standardize(url.to_path_buf());
             for (old, new) in &norm_moves {

@@ -49,12 +49,7 @@ fn canonical_project_and_relative_path_aliases_coalesce() {
         .open(&root, &canonical_file, "first".to_string(), None)
         .unwrap();
     let second = registry
-        .open(
-            &nested.join(".."),
-            &aliased_file,
-            "ignored duplicate".to_string(),
-            None,
-        )
+        .open(&nested.join(".."), &aliased_file, "first".to_string(), None)
         .unwrap();
     assert!(first.same_session(&second));
     assert_eq!(registry.count(), 1);
@@ -74,6 +69,93 @@ fn canonical_project_and_relative_path_aliases_coalesce() {
         .unwrap()
         .unwrap();
     assert!(registered.same_session(&reopened));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// LW-17: a clean session left by a superseded request is not handed to
+/// a later open that read other bytes; a session with unsaved edits or a
+/// conflict always is. `register` keeps an accepted session registered
+/// after a stale release.
+#[test]
+fn registry_shares_only_a_session_that_holds_the_read_or_unsaved_edits() {
+    let root = temp_root();
+    let registry = DocumentSessionRegistry::new();
+    let file = main_file();
+    let open = |text: &str| {
+        registry
+            .open(
+                &root,
+                &file,
+                text.into(),
+                Some(DiskContentHash::hashing(text)),
+            )
+            .unwrap()
+    };
+
+    let stale = open("old bytes");
+    assert!(
+        open("old bytes").same_session(&stale),
+        "the same read shares its session"
+    );
+    let fresh = open("new bytes");
+    assert!(
+        !fresh.same_session(&stale),
+        "a newer read got the older bytes"
+    );
+    assert_eq!(fresh.snapshot().text, "new bytes");
+    assert_eq!(registry.count(), 1);
+    assert!(
+        !registry.close(&root, &stale).unwrap(),
+        "a stale release removed the newer session"
+    );
+    assert!(registry
+        .session(&root, &file.path)
+        .unwrap()
+        .unwrap()
+        .same_session(&fresh));
+
+    // Same bytes, other baseline: not the session the caller read.
+    let other_baseline = registry
+        .open(
+            &root,
+            &file,
+            "new bytes".into(),
+            Some(DiskContentHash::new(7)),
+        )
+        .unwrap();
+    assert!(!other_baseline.same_session(&fresh));
+
+    let draft = open("disk");
+    draft
+        .apply(DocumentMutation::ReplaceText("unsaved".into()), 0)
+        .unwrap();
+    assert!(
+        open("other disk").same_session(&draft),
+        "unsaved edits were dropped"
+    );
+    draft
+        .apply_text_neutral(DocumentMutation::RecordExternalChange {
+            observed_disk_hash: Some(DiskContentHash::new(9)),
+        })
+        .unwrap();
+    assert_eq!(draft.snapshot().save_state, DocumentSaveState::Conflicted);
+    assert!(
+        open("third disk").same_session(&draft),
+        "a conflicted session was replaced"
+    );
+
+    // A stale release before acceptance; the accepted reply registers again.
+    let accepted = open("accepted");
+    assert!(registry.close(&root, &accepted).unwrap());
+    assert_eq!(registry.count(), 0);
+    registry.register(&root, &accepted).unwrap();
+    assert!(registry
+        .session(&root, &file.path)
+        .unwrap()
+        .unwrap()
+        .same_session(&accepted));
+    assert_eq!(registry.count(), 1);
 
     let _ = std::fs::remove_dir_all(&root);
 }
