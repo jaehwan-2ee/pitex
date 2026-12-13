@@ -128,6 +128,7 @@ import Darwin
 import PDFKit
 import SwiftUI
 import SyncTeXCore
+import TexDomain
 
 enum LaunchFlag {
     nonisolated(unsafe) static var didFinishLaunching = false
@@ -1111,7 +1112,7 @@ enum LaunchFlag {
                 "export is not labeled as an editing preview")
         require((try? Data(contentsOf: exported)) == bytes,
                 "exported bytes differ from displayed bytes")
-        require(exported.path.contains("Pitex Editing Previews"),
+        require(exported.path.contains("\(AppIdentity.current.appFolderName) Editing Previews"),
                 "export left the owned temp area")
         workspace.detachPreview()
         require(await until { workspace.detachedPreviewWindow != nil },
