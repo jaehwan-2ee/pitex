@@ -473,8 +473,9 @@ fn a_source_with_nul_bytes_is_refused_and_never_written() {
 
 /// LW-04: on Linux a file name is bytes. `x<ff>.tex` and a real
 /// `x\u{FFFD}.tex` shared one lossy session key, so Save All wrote an edit
-/// of the first into the second. The undecodable name gets no session; the
-/// sibling and a Korean name each save as themselves.
+/// of the first into the second. The undecodable name gets no session;
+/// every decodable name, including NFC/NFD and case-only twins, saves its
+/// own edit to its own file.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_undecodable_file_name_never_aliases_its_lossy_sibling() {
@@ -482,9 +483,16 @@ fn an_undecodable_file_name_never_aliases_its_lossy_sibling() {
     let refused = WorkspaceOpenError::UnsupportedFileName.to_string();
     let (mut model, dir, _) = project("lossy-name");
     let raw = dir.0.join(std::ffi::OsStr::from_bytes(b"x\xff.tex"));
-    let lossy = dir.0.join("x\u{FFFD}.tex");
-    let korean = dir.0.join("\u{B17C}\u{BB38}.tex");
-    for url in [&raw, &lossy, &korean] {
+    let decodable = [
+        "x\u{FFFD}.tex",
+        "\u{B17C}\u{BB38}.tex",
+        "caf\u{E9}.tex",
+        "cafe\u{301}.tex",
+        "Main.tex",
+        "main.tex",
+    ]
+    .map(|name| dir.0.join(name));
+    for url in decodable.iter().chain([&raw]) {
         std::fs::write(url, "paper\n").unwrap();
         model.project_files.push(url.clone());
     }
@@ -495,7 +503,7 @@ fn an_undecodable_file_name_never_aliases_its_lossy_sibling() {
     );
     assert_eq!(open_error(&raw), Some(refused));
 
-    for url in [&lossy, &korean] {
+    for url in &decodable {
         activate(&mut model, url);
         let draft = model.document_snapshot.clone().unwrap();
         let session = model
@@ -504,17 +512,18 @@ fn an_undecodable_file_name_never_aliases_its_lossy_sibling() {
             .find(|s| s.path() == &draft.path)
             .unwrap()
             .clone();
+        let edit = format!("{}\n", draft.path.raw_value());
         session
-            .apply(
-                DocumentMutation::ReplaceText("modified\n".into()),
-                draft.revision,
-            )
+            .apply(DocumentMutation::ReplaceText(edit), draft.revision)
             .unwrap();
         assert_eq!(model.persist_dirty_sessions(), None);
         model.wait_for_pending_writes();
+    }
+    for url in &decodable {
+        let name = url.file_name().unwrap().to_str().unwrap();
         assert_eq!(
             std::fs::read_to_string(url).unwrap(),
-            "modified\n",
+            format!("{name}\n"),
             "{url:?}"
         );
     }

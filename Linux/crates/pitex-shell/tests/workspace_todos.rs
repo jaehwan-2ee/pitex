@@ -270,6 +270,7 @@ fn only_a_real_comment_holds_a_task() {
         "\\begin{verbatim}\n% TODO: printed\n\\end{verbatim}\n",
         "\\begin{lstlisting}[language=TeX]\n  % TODO: listed code\n\\end{lstlisting}\n",
         "\\begin{verbatim} 50% TODO: same line\n\\end{verbatim}\n",
+        "\\begin {verbatim}\n\u{E9}t\u{E9} 50% TODO: spaced begin\n\\end {verbatim}\n",
     ] {
         assert_eq!(listed(printed), [], "{printed:?}");
     }
@@ -296,6 +297,21 @@ fn only_a_real_comment_holds_a_task() {
             "% note % TODO: later in the comment\n",
             1,
             "later in the comment",
+        ),
+        ("Rate 50\\% here\r\n% TODO: crlf\r\n", 2, "crlf"),
+        ("\\\u{E9}% TODO: after a control symbol\n", 1, "after a control symbol"),
+        // `\verb` ends with its line.
+        ("\\verb|50% TODO: unclosed\n% TODO: next line\n", 2, "next line"),
+        // Only its own `\end` closes a verbatim environment.
+        (
+            "\\begin{verbatim*}\n\\end{verbatim}\n% TODO: inside\n\\end{verbatim*}\n% TODO: after\n",
+            5,
+            "after",
+        ),
+        (
+            "\\begin{verbatim}\n\u{E9}t\u{E9} % TODO: no\n\\end{verbatim}\n% TODO: yes\n",
+            4,
+            "yes",
         ),
     ] {
         assert_eq!(listed(text), [(line, task.to_string())], "{text:?}");
@@ -377,8 +393,18 @@ fn a_background_tab_lists_its_unsaved_tasks() {
     let (a, b) = (root.join("a.tex"), root.join("b.tex"));
     std::fs::write(&a, "% TODO: saved task\nbody\n").unwrap();
     std::fs::write(&b, "b\n").unwrap();
+    // The project is reached through a link while its files are listed by
+    // their real paths: a tab's text must still find its file.
+    #[cfg(unix)]
+    let opened = {
+        let link = root.with_extension("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let opened = root.clone();
     let mut model = WorkspaceModel::new();
-    model.project_url = Some(root.clone());
+    model.project_url = Some(opened.clone());
     model.project_files = vec![a.clone(), b.clone()];
     activate(&mut model, &a);
     let session = model.registered_sessions[0].clone();
@@ -432,5 +458,6 @@ fn a_background_tab_lists_its_unsaved_tasks() {
     model.close_document(&a);
     model.refresh_structure();
     assert_eq!(tasks(&model), ["kept"]);
+    let _ = std::fs::remove_file(&opened);
     let _ = std::fs::remove_dir_all(&root);
 }
