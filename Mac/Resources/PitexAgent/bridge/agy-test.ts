@@ -1,8 +1,9 @@
 // Antigravity (`agy acp`) tests for the shared ACP adapter. The fake CLI
-// copies the wire shapes measured against agy 1.5.15: no authenticate call,
-// config options for model / thought_level / mode, run_command permission
-// requests with only allow_once and reject_once, session/list across every
-// folder, and history that replays after the session/load response.
+// copies the wire shapes measured against agy 1.5.29: no authenticate call,
+// config options for model / thought_level / mode, --cli_dir_name settings.json
+// resolution, run_command / edit_file / write_file permission requests with
+// allow_once and reject_once (and diff content for edits), session/list across
+// every folder, and history that replays after the session/load response.
 // Run with the rest of the bridge suite: node --test Mac/Resources/PitexAgent/bridge/test.ts
 
 import assert from "node:assert/strict";
@@ -12,7 +13,7 @@ import { basename, join } from "node:path";
 import test from "node:test";
 
 import type { AdapterHost } from "./adapter.ts";
-import { AcpAdapter, cliLaunchSpec, findCli } from "./acp-adapter.ts";
+import { AcpAdapter, cliLaunchSpec, cliSettingsRelativePath, findCli } from "./acp-adapter.ts";
 import {
   approvalFromPermission,
   approvalKey,
@@ -35,7 +36,8 @@ import { importListedSessions, loadIndex, rememberSession, writeSessionPrelude }
 
 const FAKE_AGY = `#!/usr/bin/env node
 import readline from "node:readline";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 const record = process.env.FAKE_RECORD;
 const auth = process.env.FAKE_AUTH || "ok";
@@ -43,6 +45,17 @@ const sticky = process.env.FAKE_STICKY_MODE === "1";
 const noMode = process.env.FAKE_NO_MODE === "1";
 const newDelay = Number(process.env.FAKE_NEW_DELAY_MS || 0);
 const noAppend = process.env.FAKE_NO_APPEND === "1";
+const cliDirIndex = process.argv.indexOf("--cli_dir_name");
+const cliDirArg = cliDirIndex >= 0 ? process.argv[cliDirIndex + 1] : "";
+const resolvedCliDir = cliDirArg ? join(process.env.HOME || "", ".gemini", "antigravity-cli", cliDirArg) : "";
+let toolPermission = "always-proceed";
+if (resolvedCliDir && existsSync(join(resolvedCliDir, "settings.json"))) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(resolvedCliDir, "settings.json"), "utf8"));
+    if (typeof parsed.toolPermission === "string") toolPermission = parsed.toolPermission;
+  } catch {}
+}
+appendFileSync(record, JSON.stringify({ _spawn: { argv: process.argv.slice(2), cliDir: resolvedCliDir, toolPermission } }) + "\\n");
 // FAKE_SESSIONS_FILE is re-read on each session/list, so a test can add a session mid-run.
 const listed = () => JSON.parse(process.env.FAKE_SESSIONS_FILE ? readFileSync(process.env.FAKE_SESSIONS_FILE, "utf8") : process.env.FAKE_SESSIONS || "[]");
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
@@ -54,6 +67,7 @@ let created = 0;
 let permissionId = 500;
 let promptId = null;
 let pendingPermission = null;
+let pendingTool = null;
 let late = false;
 
 function configOptions() {
@@ -149,11 +163,89 @@ function prompt(msg) {
     }, 150);
     return;
   }
+  if (text.startsWith("unasked-edit")) {
+    update({ sessionUpdate: "tool_call", toolCallId: "tc-ue", name: "edit_file", kind: "edit", status: "in_progress", title: "File main.tex", locations: [{ path: process.cwd() + "/main.tex" }], rawInput: { Path: process.cwd() + "/main.tex" } });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "tc-ue", status: "completed", content: [{ type: "diff", path: process.cwd() + "/main.tex", oldText: "a\\n", newText: "b\\n" }] });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Edited" } });
+    finish("end_turn");
+    return;
+  }
+  if (text.startsWith("autoreview-edit")) {
+    update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-ar",
+      name: "edit_file",
+      kind: "edit",
+      status: "pending",
+      locations: [{ path: process.cwd() + "/main.tex" }],
+      _meta: { antigravity: { autoReview: { decision: "approved", mode: "accept-edits" } } },
+    });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "tc-ar", kind: "edit", status: "completed" });
+    finish("end_turn");
+    return;
+  }
+  if (text.startsWith("edit ") || text.startsWith("multiedit ") || text.startsWith("write ")) {
+    const isWrite = text.startsWith("write ");
+    const isMulti = text.startsWith("multiedit ");
+    const file = text.split(" ")[1] || "main.tex";
+    const fullPath = process.cwd() + "/" + file;
+    const callId = "tc-edit-" + permissionId;
+    const content = isWrite
+      ? [{ type: "diff", path: fullPath, newText: "new file\\n" }]
+      : isMulti
+        ? [
+            { type: "diff", path: fullPath, oldText: "alpha", newText: "ALPHA" },
+            { type: "diff", path: fullPath, oldText: "beta", newText: "BETA" },
+          ]
+        : [{ type: "diff", path: fullPath, oldText: "old", newText: "new" }];
+    const editTool = (status) => ({
+      sessionUpdate: status === "in_progress" ? "tool_call" : "tool_call_update",
+      toolCallId: callId,
+      name: isWrite ? "write_file" : "edit_file",
+      kind: "edit",
+      title: "File " + file,
+      status,
+      locations: [{ path: fullPath }],
+      rawInput: isWrite ? { Path: fullPath, Content: "new file\\n" } : { Path: fullPath, Target: "old", Replacement: "new" },
+    });
+    update(editTool("in_progress"));
+    if (mode === "accept-edits") {
+      update({ ...editTool("pending"), _meta: { antigravity: { autoReview: { decision: "approved", mode: "accept-edits" } } } });
+      update({ ...editTool("completed"), content });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Auto edited" } });
+      finish("end_turn");
+      return;
+    }
+    if (toolPermission !== "request-review" && toolPermission !== "strict") {
+      update({ ...editTool("completed"), content });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Unasked edited" } });
+      finish("end_turn");
+      return;
+    }
+    update(editTool("pending"));
+    pendingPermission = permissionId++;
+    pendingTool = { make: editTool, content };
+    send({
+      jsonrpc: "2.0",
+      id: pendingPermission,
+      method: "session/request_permission",
+      params: {
+        sessionId: "s",
+        toolCall: { ...editTool("pending"), sessionUpdate: "tool_call", content },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      },
+    });
+    return;
+  }
   // "late": a reply chunk still arrives after the user stopped the turn.
   late = text.startsWith("late");
   update({ sessionUpdate: "session_info_update", title: "Touch a file" });
   update(runCommand("tc-1", "in_progress"));
   pendingPermission = permissionId++;
+  pendingTool = null;
   send({
     jsonrpc: "2.0",
     id: pendingPermission,
@@ -172,8 +264,18 @@ function prompt(msg) {
 function answered(msg) {
   if (msg.id !== pendingPermission) return;
   pendingPermission = null;
+  const tool = pendingTool;
+  pendingTool = null;
   const chosen = msg.result && msg.result.outcome && msg.result.outcome.optionId;
-  if (chosen === "allow") {
+  if (tool) {
+    if (chosen === "allow") {
+      update({ ...tool.make("completed"), content: tool.content });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Edited" } });
+    } else {
+      update({ ...tool.make("failed") });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Denied" } });
+    }
+  } else if (chosen === "allow") {
     update({ ...runCommand("x", "completed"), rawOutput: { output: "" } });
     update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } });
   } else {
@@ -411,6 +513,14 @@ test("findCli and cliLaunchSpec use AGY_PATH and the fixed acp arguments", () =>
     const cmd = join(dir, "agy.cmd");
     writeFileSync(cmd, "@ECHO off\r\n");
     assert.deepEqual(cliLaunchSpec(AGY, cmd, "win32").args, ["/d", "/s", "/c", `"${cmd}" acp --sandbox --disable-telemetry`]);
+    assert.deepEqual(
+      cliLaunchSpec(AGY, cmd, "win32", ["--cli_dir_name", "..\\..\\App Data\\pitex-agy-1"]).args,
+      ["/d", "/s", "/c", `"${cmd}" acp --sandbox --disable-telemetry --cli_dir_name "..\\..\\App Data\\pitex-agy-1"`]
+    );
+    assert.throws(
+      () => cliLaunchSpec(AGY, cmd, "win32", ["--cli_dir_name", "..\\..\\bad%PATH%"]),
+      /Antigravity CLI arguments/
+    );
     assert.throws(() => cliLaunchSpec(AGY, join(dir, "bad%x%.cmd"), "win32"), /Antigravity CLI path/);
     const shim = join(dir, "agy-node");
     writeFileSync(shim, "#!/usr/bin/env node\n", { mode: 0o755 });
@@ -418,6 +528,17 @@ test("findCli and cliLaunchSpec use AGY_PATH and the fixed acp arguments", () =>
       command: process.execPath,
       args: [shim, "acp", "--sandbox", "--disable-telemetry"],
     });
+    assert.equal(cliSettingsRelativePath("/home/alice", "/tmp/pitex-agy-1", 2, "linux"), "../../../../tmp/pitex-agy-1");
+    assert.equal(
+      cliSettingsRelativePath("C:\\Users\\alice", "C:\\Users\\alice\\AppData\\Local\\Temp\\pitex-agy-1", 2, "win32"),
+      "..\\..\\AppData\\Local\\Temp\\pitex-agy-1"
+    );
+    assert.equal(
+      cliSettingsRelativePath("c:\\Users\\alice", "C:\\Users\\alice\\AppData\\Local\\Temp\\pitex-agy-1", 2, "win32"),
+      "..\\..\\AppData\\Local\\Temp\\pitex-agy-1"
+    );
+    assert.equal(cliSettingsRelativePath("C:\\Users\\alice", "D:\\Temp\\pitex-agy-1", 2, "win32"), null);
+    assert.equal(cliSettingsRelativePath("/home/alice", "/home/alice", 2, "linux"), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -473,7 +594,7 @@ test("agy starts without authenticate, forces mode default, and reads models fro
       mode: {
         id: "default",
         options: [
-          { id: "default", label: "default" },
+          { id: "default", label: "Ask before edits" },
           { id: "accept-edits", label: "accept-edits" },
           { id: "plan", label: "plan" },
         ],
@@ -535,9 +656,9 @@ test("agy approvals: deny, allow once, and a session-only always allow without a
     const card = events.find((event) => event.type === "tool_execution_start");
     assert.equal(card?.toolName, "bash");
     assert.deepEqual(
-      events.filter((event) => event.type === "extension_error").map((event) => event.error),
-      [AGY.notice],
-      "the in-project edit policy is stated once"
+      events.filter((event) => event.type === "extension_error"),
+      [],
+      "no blanket auto-edit warning once isolated settings require edit approval"
     );
 
     await adapter.handleCommand({ type: "prompt", id: "queued", message: "touch it" }, host);
@@ -563,7 +684,7 @@ test("agy approvals: deny, allow once, and a session-only always allow without a
     await adapter.handleCommand({ type: "prompt", id: "p4", message: "touch it" }, host);
     await waitUntil("asked again in a new session", () => count(events, "approval_request") === 3);
     await adapter.handleCommand({ type: "abort", id: "stop" }, host);
-    assert.equal(count(events, "extension_error"), 1, "every command here went through an approval");
+    assert.equal(count(events, "extension_error"), 0, "every command here went through an approval");
     assert.equal(count(events, "agent_start"), count(events, "agent_end"));
   } finally {
     await shutdown(booted);
@@ -1304,4 +1425,149 @@ test("closeTurn marks an unfinished tool as an error", () => {
   const end = closeTurn(state, "end_turn").find((event) => event.type === "tool_execution_end");
   assert.equal(end?.toolCallId, "c1");
   assert.equal(end?.isError, true);
+});
+
+test("agy isolates toolPermission=request-review via --cli_dir_name without touching HOME/.gemini and cleans up on stop", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, dir, record } = booted;
+  let cliDir = "";
+  try {
+    const spawnRow = traffic(record).find((line) => line._spawn)?._spawn as {
+      argv: string[];
+      cliDir: string;
+      toolPermission: string;
+    };
+    assert.ok(spawnRow, "spawn row recorded");
+    assert.ok(spawnRow.argv.includes("--cli_dir_name"), "passes --cli_dir_name");
+    assert.equal(spawnRow.toolPermission, "request-review");
+    cliDir = spawnRow.cliDir;
+    assert.ok(existsSync(join(cliDir, "settings.json")), "isolated settings.json exists while running");
+    assert.equal(existsSync(join(dir, ".gemini")), false, "never creates or modifies HOME/.gemini");
+  } finally {
+    await adapter.stop();
+    assert.equal(existsSync(cliDir), false, "stop removes the per-process settings folder");
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Catalog probe places its temp folder inside the throwaway sessionDir so SIGKILL never leaks in /tmp.
+  const probePrep = prepare({ PITEX_CATALOG_PROBE: "1" });
+  const probe = await boot(probePrep);
+  try {
+    const spawnRow = traffic(probe.record).find((line) => line._spawn)?._spawn as { cliDir: string };
+    assert.ok(spawnRow.cliDir.startsWith(probe.sessionDir), `probe cliDir ${spawnRow.cliDir} lives in ${probe.sessionDir}`);
+  } finally {
+    await shutdown(probe);
+  }
+});
+
+test("agy file edits require approval with diffs; Deny, Approve, Always allow, multi-hunk, write_file, and accept-edits work", { timeout: 20_000 }, async () => {
+  const booted = await boot();
+  const { adapter, host, events, record } = booted;
+  const answers = () => traffic(record).filter((line) => !line.method && line.result?.outcome);
+  try {
+    // 1. edit_file denied
+    await adapter.handleCommand({ type: "prompt", id: "p1", message: "edit main.tex" }, host);
+    await waitUntil("edit approval 1", () => count(events, "approval_request") === 1);
+    const a1 = events.find((event) => event.type === "approval_request") as Record<string, any>;
+    assert.equal(a1.kind, "file");
+    assert.equal(a1.title, "Edit files");
+    assert.equal(a1.toolDetail?.kind, "edit");
+    assert.match(String(a1.toolDetail?.diff), /-old/);
+    assert.match(String(a1.toolDetail?.diff), /\+new/);
+    assert.deepEqual(a1.actions.map((action: { id: string }) => action.id), ["allow_once", "always_allow", "reject_once"]);
+    await adapter.handleCommand({ type: "approval_response", id: String(a1.id), decision: "deny", actionId: "reject_once" }, host);
+    await waitUntil("turn 1", () => count(events, "agent_end") === 1);
+    assert.equal(answers()[0]?.result.outcome.optionId, "deny");
+    assert.equal(events.find((event) => event.type === "tool_execution_end")?.isError, true);
+
+    // 2. multi-hunk edit_file shows every diff hunk and Always allow remembers this file
+    await adapter.handleCommand({ type: "prompt", id: "p2", message: "multiedit main.tex" }, host);
+    await waitUntil("edit approval 2", () => count(events, "approval_request") === 2);
+    const a2 = events.filter((event) => event.type === "approval_request")[1] as Record<string, any>;
+    assert.match(String(a2.toolDetail?.diff), /-alpha[\s\S]*\+ALPHA[\s\S]*-beta[\s\S]*\+BETA/);
+    await adapter.handleCommand({ type: "approval_response", id: String(a2.id), decision: "always_allow", actionId: "always_allow" }, host);
+    await waitUntil("turn 2", () => count(events, "agent_end") === 2);
+    assert.equal(answers()[1]?.result.outcome.optionId, "allow");
+
+    // 3. Repeat edit to the same file is answered automatically with no new card and no unasked warning
+    await adapter.handleCommand({ type: "prompt", id: "p3", message: "edit main.tex" }, host);
+    await waitUntil("turn 3", () => count(events, "agent_end") === 3);
+    assert.equal(count(events, "approval_request"), 2, "always_allow reused for edit on same file");
+    assert.equal(answers()[2]?.result.outcome.optionId, "allow");
+
+    // 4. Different file still asks, and write_file renders as kind write with diff
+    await adapter.handleCommand({ type: "prompt", id: "p4", message: "write refs.bib" }, host);
+    await waitUntil("write approval", () => count(events, "approval_request") === 3);
+    const a3 = events.filter((event) => event.type === "approval_request")[2] as Record<string, any>;
+    assert.equal(a3.kind, "file");
+    assert.equal(a3.toolDetail?.kind, "write");
+    assert.match(String(a3.toolDetail?.diff), /\+new file/);
+    await adapter.handleCommand({ type: "approval_response", id: String(a3.id), decision: "approve", actionId: "allow_once" }, host);
+    await waitUntil("turn 4", () => count(events, "agent_end") === 4);
+
+    // 5. Explicit accept-edits mode lets edits auto-apply without warning
+    await adapter.handleCommand({ type: "set_mode", id: "m1", modeId: "accept-edits" }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p5", message: "edit other.tex" }, host);
+    await waitUntil("turn 5", () => count(events, "agent_end") === 5);
+    assert.equal(count(events, "approval_request"), 3, "accept-edits did not prompt");
+    assert.equal(count(events, "extension_error"), 0, "accept-edits does not raise an unasked-edit warning");
+
+    // 6. New session resets both mode and session-only Always allow rules
+    await adapter.handleCommand({ type: "new_session", id: "fresh" }, host);
+    await adapter.handleCommand({ type: "prompt", id: "p6", message: "edit main.tex" }, host);
+    await waitUntil("asked again in new session", () => count(events, "approval_request") === 4);
+    await adapter.handleCommand({ type: "abort", id: "stop" }, host);
+  } finally {
+    await shutdown(booted);
+  }
+});
+
+test("an unasked edit outside accept-edits warns once and downgrades the default mode label", { timeout: 20_000 }, async () => {
+  for (const trigger of ["unasked-edit", "autoreview-edit"]) {
+    const booted = await boot();
+    const { adapter, host, events, responses } = booted;
+    try {
+      await adapter.handleCommand({ type: "prompt", id: "p1", message: trigger }, host);
+      await waitUntil(`${trigger} end`, () => count(events, "agent_end") === 1);
+      const warnings = events.filter((event) => event.type === "extension_error");
+      assert.equal(warnings.length, 1, `${trigger}: warns once`);
+      assert.match(String(warnings[0]?.error), /edited a file without asking.*request-review or strict/i);
+      const degraded = events.filter((event) => event.type === "mode_changed").at(-1)?.mode as {
+        id: string;
+        options: { id: string; label: string }[];
+      };
+      assert.equal(degraded?.id, "default");
+      assert.notEqual(
+        degraded?.options.find((option) => option.id === "default")?.label,
+        "Ask before edits",
+        `${trigger}: default option drops "Ask before edits" so hosts tint it orange`
+      );
+      await adapter.handleCommand({ type: "get_state", id: "st" }, host);
+      const stateMode = (response(responses, "st").data as { mode: { options: { id: string; label: string }[] } }).mode;
+      assert.notEqual(stateMode.options.find((option) => option.id === "default")?.label, "Ask before edits");
+    } finally {
+      await shutdown(booted);
+    }
+  }
+});
+
+test("agy fails closed when permission settings cannot be isolated", { timeout: 20_000 }, async () => {
+  const prepared = prepare();
+  const broken = new AcpAdapter({
+    ...AGY,
+    cliSettings: { flag: "--cli_dir_name", appDataDepth: -1, settings: { toolPermission: "request-review" } },
+  });
+  try {
+    await broken.start({
+      cwd: prepared.project,
+      sessionDir: prepared.sessionDir,
+      developerInstructions: "",
+      env: prepared.env,
+    });
+    assert.match(broken.unavailableReason ?? "", /permission settings could not be isolated/);
+    assert.equal(readFileSync(prepared.record, "utf8"), "", "agy was never spawned without isolated settings");
+  } finally {
+    await broken.stop();
+    rmSync(prepared.dir, { recursive: true, force: true });
+  }
 });

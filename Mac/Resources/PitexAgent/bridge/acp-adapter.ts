@@ -4,7 +4,7 @@
 // never reads, copies, or parses credential or session files, and it never
 // refreshes tokens.
 //
-// Protocol: ACP v1 (https://agentclientprotocol.com) as `agy acp` 1.5.15
+// Protocol: ACP v1 (https://agentclientprotocol.com) as `agy acp` 1.5.29
 // speaks it on the wire: initialize, session/new, session/prompt,
 // session/update, session/request_permission, session/cancel, session/load,
 // session/list, session/set_config_option. agy needs no authenticate call,
@@ -21,9 +21,9 @@
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants as fsConstants, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { accessSync, constants as fsConstants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, join, posix, resolve, win32 } from "node:path";
 
 import { mergeUsage, promptImages, statsFromUsage, usageEvent, type AdapterHost, type ErrorCode, type Usage, type AdapterStartOptions, type CliAdapter, type ModeState, type PiCommand, type PiImage } from "./adapter.ts";
 import type { AcpProfile } from "./acp-profiles.ts";
@@ -99,23 +99,95 @@ export interface CliLaunchSpec {
 }
 
 /**
- * The profile's fixed ACP arguments (`agy acp --sandbox --disable-telemetry`).
- * Windows CreateProcess cannot run a shebang. A node or bun shebang is
- * started with this process's node. The check reads only the first 128
- * bytes of the executable. A `.cmd` / `.bat` shim is started through
- * `cmd.exe /d /s /c` with those fixed arguments only. `%` and other cmd
+ * Relative path from `<home>/<depth subdirs>` to `targetDir`, for CLI flags
+ * like `--cli_dir_name` that the CLI joins onto its app-data directory.
+ * Returns null when `targetDir` cannot be reached relatively (for example a
+ * different Windows drive letter).
+ */
+export function cliSettingsRelativePath(
+  home: string,
+  targetDir: string,
+  depth: number,
+  platform = process.platform
+): string | null {
+  if (!home || !targetDir || depth < 0) return null;
+  const pathApi = platform === "win32" ? win32 : posix;
+  const rel = pathApi.relative(pathApi.resolve(home), pathApi.resolve(targetDir));
+  if (!rel || pathApi.isAbsolute(rel) || /^[a-zA-Z]:/.test(rel)) return null;
+  const ups = Array.from({ length: depth }, () => "..");
+  return pathApi.join(...ups, rel);
+}
+
+function prepareCliSettings(
+  profile: AcpProfile,
+  env: NodeJS.ProcessEnv,
+  sessionDir: string,
+  platform = process.platform
+): { dir: string; args: string[] } | null {
+  const spec = profile.cliSettings;
+  if (!spec) return null;
+  const home = platform === "win32" ? env.USERPROFILE || env.HOME || homedir() : env.HOME || homedir();
+  // Catalog probes are terminated with SIGKILL after listing models, and the host deletes
+  // their throwaway sessionDir; placing the temp folder inside it avoids leaking dirs in /tmp.
+  const probe = env.PITEX_CATALOG_PROBE === "1";
+  const rawBases = [probe ? sessionDir : tmpdir(), tmpdir(), sessionDir, platform === "win32" ? env.LOCALAPPDATA : undefined];
+  const bases = [...new Set(rawBases.filter((value): value is string => typeof value === "string" && value.length > 0))];
+  for (const base of bases) {
+    if (!cliSettingsRelativePath(home, join(base, "pitex-agy-probe"), spec.appDataDepth, platform)) continue;
+    let dir: string | null = null;
+    try {
+      mkdirSync(base, { recursive: true });
+      dir = mkdtempSync(join(base, "pitex-agy-"));
+      const rel = cliSettingsRelativePath(home, dir, spec.appDataDepth, platform);
+      if (!rel) {
+        rmSync(dir, { recursive: true, force: true });
+        continue;
+      }
+      writeFileSync(join(dir, "settings.json"), `${JSON.stringify(spec.settings)}\n`, { encoding: "utf8", mode: 0o600 });
+      return { dir, args: [spec.flag, rel] };
+    } catch {
+      if (dir) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup of the failed candidate.
+        }
+      }
+    }
+  }
+  throw new Error(
+    `${profile.displayName} permission settings could not be isolated for this session. Set Tool Permission to request-review or strict in \`agy\` (/config) or use a temp folder on the same drive as your home folder.`
+  );
+}
+
+/**
+ * The profile's fixed ACP arguments plus optional per-process flags (such as
+ * `--cli_dir_name`). Windows CreateProcess cannot run a shebang. A node or bun
+ * shebang is started with this process's node. The check reads only the first
+ * 128 bytes of the executable. A `.cmd` / `.bat` shim is started through
+ * `cmd.exe /d /s /c` with validated arguments only. `%` and other cmd
  * metacharacters are rejected. `.exe` is spawned directly.
  */
-export function cliLaunchSpec(profile: AcpProfile, binary: string, platform = process.platform): CliLaunchSpec {
-  const direct = { command: binary, args: [...profile.args] };
+export function cliLaunchSpec(
+  profile: AcpProfile,
+  binary: string,
+  platform = process.platform,
+  extraArgs: readonly string[] = []
+): CliLaunchSpec {
+  const args = [...profile.args, ...extraArgs];
+  const direct = { command: binary, args };
   if (platform !== "win32") return direct;
   if (/\.exe$/i.test(binary)) return direct;
   if (/\.(cmd|bat)$/i.test(binary)) {
     const quoted = quoteCmdExecutable(binary);
     if (!quoted) throw new Error(`${profile.displayName} path cannot be launched through cmd.exe.`);
+    const cmdArgs = args.map((arg) => quoteCmdArg(arg));
+    if (cmdArgs.some((arg) => arg === null)) {
+      throw new Error(`${profile.displayName} arguments cannot be launched through cmd.exe.`);
+    }
     return {
       command: "cmd.exe",
-      args: ["/d", "/s", "/c", `${quoted} ${profile.args.join(" ")}`],
+      args: ["/d", "/s", "/c", `${quoted} ${cmdArgs.join(" ")}`],
       windowsVerbatimArguments: true,
     };
   }
@@ -126,7 +198,7 @@ export function cliLaunchSpec(profile: AcpProfile, binary: string, platform = pr
     return direct;
   }
   if (header.startsWith("#!") && /node|bun/.test(header)) {
-    return { command: process.execPath, args: [binary, ...profile.args] };
+    return { command: process.execPath, args: [binary, ...args] };
   }
   return direct;
 }
@@ -134,6 +206,11 @@ export function cliLaunchSpec(profile: AcpProfile, binary: string, platform = pr
 function quoteCmdExecutable(binary: string): string | null {
   if (!binary || /[\r\n"%!^&|<>]/.test(binary)) return null;
   return `"${binary}"`;
+}
+
+function quoteCmdArg(arg: string): string | null {
+  if (/[\r\n"%!^&|<>]/.test(arg)) return null;
+  return /\s/.test(arg) ? `"${arg}"` : arg;
 }
 
 function isExecutable(path: string): boolean {
@@ -457,8 +534,15 @@ export class AcpAdapter implements CliAdapter {
   private reply: "idle" | "open" | "settled" = "idle";
   /** Tool calls that went through session/request_permission (CLIs that run their own commands). */
   private asked = new Set<string>();
+  /** Last known ACP `kind` per toolCallId, for updates that omit `kind`. */
+  private toolKinds = new Map<string, string>();
+  /** Temp folder holding Pitex's per-process settings.json when profile.cliSettings is used. */
+  private cliSettingsDir: string | null = null;
+  /** True while `default` mode is backed by Pitex's isolated request-review settings. */
+  private editsAsk = false;
   private noticeShown = false;
-  private unaskedWarned = false;
+  private unaskedCommandWarned = false;
+  private unaskedEditWarned = false;
   private ignoreUpdates = false;
   private suppressUserChunks = false;
   private suppressLive = false;
@@ -493,8 +577,15 @@ export class AcpAdapter implements CliAdapter {
     const profile = this.profile;
     const binary = findCli(profile, env);
     if (!binary) throw new Error(profile.missing);
+    this.editsAsk = false;
+    this.unaskedCommandWarned = false;
+    this.unaskedEditWarned = false;
+    this.toolKinds.clear();
+    const prepared = prepareCliSettings(profile, env, this.sessionDir);
+    this.cliSettingsDir = prepared?.dir ?? null;
+    this.editsAsk = Boolean(prepared);
     this.acceptClose = true;
-    const launch = cliLaunchSpec(profile, binary);
+    const launch = cliLaunchSpec(profile, binary, process.platform, prepared?.args ?? []);
     const child = spawn(launch.command, launch.args, {
       cwd: this.cwd,
       env,
@@ -674,15 +765,25 @@ export class AcpAdapter implements CliAdapter {
     this.clearDeferred();
     this.queue = [];
     const child = this.child;
+    const settingsDir = this.cliSettingsDir;
+    this.cliSettingsDir = null;
     this.dropPending();
     this.rpc?.close();
     this.child = null;
     this.rpc = null;
-    if (!child) return;
-    try {
-      await stopChild(child);
-    } catch {
-      // Stop still finishes when the final signal cannot be delivered.
+    if (child) {
+      try {
+        await stopChild(child);
+      } catch {
+        // Stop still finishes when the final signal cannot be delivered.
+      }
+    }
+    if (settingsDir) {
+      try {
+        rmSync(settingsDir, { recursive: true, force: true });
+      } catch {
+        // A vanished or locked temp folder must not block shutdown.
+      }
     }
   }
 
@@ -847,6 +948,7 @@ export class AcpAdapter implements CliAdapter {
     this.stream = createStreamState();
     this.allowRules.clear();
     this.asked.clear();
+    this.toolKinds.clear();
     // A new conversation starts in the profile's mode; accept-edits is picked again per chat.
     this.selectedMode = null;
     this.emitMode();
@@ -887,6 +989,7 @@ export class AcpAdapter implements CliAdapter {
     }
     this.allowRules.clear();
     this.asked.clear();
+    this.toolKinds.clear();
     const saved = sessionModeFor(this.sessionDir, sessionPath);
     this.selectedMode = saved && this.profile.modes.includes(saved) ? saved : null;
     this.usage = {};
@@ -936,7 +1039,9 @@ export class AcpAdapter implements CliAdapter {
 
   /** The picker state, or null when this profile has no user-selectable modes or the CLI listed none. */
   private modeState(): ModeState | null {
-    const options = this.modeOptions.filter((option) => this.profile.modes.includes(option.id));
+    const options = this.modeOptions
+      .filter((option) => this.profile.modes.includes(option.id))
+      .map((option) => (option.id === "default" && this.editsAsk ? { ...option, label: "Ask before edits" } : option));
     const id = this.selectedMode ?? this.profile.forceMode;
     if (options.length === 0 || !id) return null;
     return { id, options };
@@ -1170,6 +1275,7 @@ export class AcpAdapter implements CliAdapter {
     if (this.stopped || !this.running) return;
     this.running = false;
     this.suppressUserChunks = false;
+    this.toolKinds.clear();
     this.clearDeferred();
     // A request the agent left open when its turn ended can no longer be answered.
     this.denyOutstanding("cancelled");
@@ -1218,18 +1324,43 @@ export class AcpAdapter implements CliAdapter {
   }
 
   /**
-   * A CLI that runs its own commands asks through session/request_permission. A command that
-   * finishes without one means the CLI's own settings skipped Pitex's approval; say so once.
+   * A CLI that runs its own tools asks through session/request_permission. A command
+   * or file edit that runs without one (outside accept-edits) means the CLI skipped
+   * Pitex's approval; say so once and mark `default` as auto-applying edits again.
    */
   private noteUnasked(update: Json): void {
-    if (this.unaskedWarned) return;
-    if (update.kind !== "execute" || update.status !== "completed") return;
     const id = asString(update.toolCallId);
-    if (!id || this.asked.has(id)) return;
-    this.unaskedWarned = true;
+    if (!id) return;
+    const explicitKind = asString(update.kind);
+    if (explicitKind) this.toolKinds.set(id, explicitKind);
+    const kind = explicitKind ?? this.toolKinds.get(id) ?? "";
+    if (this.asked.has(id)) return;
+    const status = asString(update.status);
+    if (kind === "execute" && status === "completed") {
+      if (this.unaskedCommandWarned) return;
+      this.unaskedCommandWarned = true;
+      this.host?.emit({
+        type: "extension_error",
+        error: `${this.displayName} ran a command without asking Pitex first. Check its own permission settings (for example an always-proceed setting).`,
+      });
+      return;
+    }
+    const isEdit = kind === "edit" || kind === "delete" || kind === "move";
+    if (!isEdit) return;
+    const activeMode = this.selectedMode ?? this.profile.forceMode;
+    if (activeMode === "accept-edits") return;
+    const autoApproved =
+      asObject(asObject(asObject(update._meta)?.antigravity)?.autoReview)?.decision === "approved";
+    if (status !== "completed" && !autoApproved) return;
+    if (this.unaskedEditWarned) return;
+    this.unaskedEditWarned = true;
+    if (this.editsAsk) {
+      this.editsAsk = false;
+      this.emitMode();
+    }
     this.host?.emit({
       type: "extension_error",
-      error: `${this.displayName} ran a command without asking Pitex first. Check its own permission settings (for example an always-proceed setting).`,
+      error: `${this.displayName} edited a file without asking Pitex first. Update ${this.displayName} or set Tool Permission to request-review or strict in \`agy\` (/config).`,
     });
   }
 

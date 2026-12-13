@@ -1173,8 +1173,9 @@ impl AgentMode {
     }
 
     /// Localization key for a mode (Claude's or agy's spelling), if known.
-    /// Only Claude's default asks before edits (the bridge labels it so);
-    /// agy's default edits project files without asking, so it reads "Default".
+    /// `default` labeled `"Ask before edits"` (Claude Code, and Antigravity CLI
+    /// with isolated `request-review` settings) asks before edits; an unisolated
+    /// CLI default reads `"Default"` so the picker stays tinted.
     pub fn label_key(id: &str, label: &str) -> Option<&'static str> {
         match id {
             "default" if label == "Ask before edits" => Some("assistant.mode.default"),
@@ -1185,8 +1186,8 @@ impl AgentMode {
         }
     }
 
-    /// Edits apply without asking (accept-edits, or agy's default): the
-    /// picker is tinted so it stays visible.
+    /// Edits apply without asking (`accept-edits`, or an unisolated CLI default):
+    /// the picker is tinted so it stays visible.
     pub fn auto_applies_edits(&self) -> bool {
         let label = self.options.iter().find(|(id, _)| *id == self.id).map_or("", |(_, label)| label.as_str());
         matches!(
@@ -6970,10 +6971,19 @@ mod session_history_tests {
         assert!(agent.mode.as_ref().unwrap().auto_applies_edits());
         assert_eq!(AgentMode::label_key("acceptEdits", "Accept edits"), Some("assistant.mode.accept_edits"));
         assert_eq!(AgentMode::label_key("default", "Ask before edits"), Some("assistant.mode.default"));
-        assert_eq!(AgentMode::label_key("default", "Default"), Some("assistant.mode.cli_default"), "agy's default");
+        assert_eq!(AgentMode::label_key("default", "Default"), Some("assistant.mode.cli_default"), "unisolated CLI default");
         assert_eq!(AgentMode::label_key("auto", "Auto"), None);
-        let agy = AgentMode { id: "default".into(), options: vec![("default".into(), "Default".into())] };
-        assert!(agy.auto_applies_edits(), "agy's default edits without asking");
+        let agy_ask = AgentMode {
+            id: "default".into(),
+            options: vec![
+                ("default".into(), "Ask before edits".into()),
+                ("accept-edits".into(), "Accept edits".into()),
+                ("plan".into(), "Plan".into()),
+            ],
+        };
+        assert!(!agy_ask.auto_applies_edits(), "isolated agy default asks before edits");
+        let agy_unisolated = AgentMode { id: "default".into(), options: vec![("default".into(), "Default".into())] };
+        assert!(agy_unisolated.auto_applies_edits(), "unisolated CLI default edits without asking");
         assert_eq!(
             PiRPCCommand::SetMode { mode_id: "plan".into() }.object(),
             json!({"type": "set_mode", "modeId": "plan"})

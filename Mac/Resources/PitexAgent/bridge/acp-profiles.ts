@@ -17,6 +17,16 @@ export interface AcpProfile {
   pathEnv: string;
   args: readonly string[];
   /**
+   * Per-process CLI settings folder written before launch and passed through `flag`,
+   * computed relative to `appDataDepth` segments beneath HOME so the user's global
+   * CLI settings stay untouched while enforcing edit approval.
+   */
+  cliSettings?: {
+    flag: string;
+    appDataDepth: number;
+    settings: Record<string, unknown>;
+  };
+  /**
    * Permission mode forced (and checked) after session/new, session/load and before every
    * prompt, unless the user picked another one of `modes` for this conversation.
    */
@@ -40,8 +50,11 @@ export interface AcpProfile {
 /**
  * `agy acp` (Antigravity CLI 1.5 or later). agy runs its own tools and asks
  * through session/request_permission, so Pitex advertises no fs or terminal
- * methods. `--sandbox` keeps the CLI's own containment on. Pitex never
- * passes `--dangerously-skip-permissions`.
+ * methods. `--sandbox` keeps the CLI's own containment on. `--cli_dir_name`
+ * points at a per-process temp folder with `toolPermission: "request-review"`
+ * so file edits ask before applying in `default` mode without touching the
+ * user's global settings or sign-in. Pitex never passes
+ * `--dangerously-skip-permissions`.
  */
 export const AGY: AcpProfile = {
   id: "agy",
@@ -49,16 +62,21 @@ export const AGY: AcpProfile = {
   binary: "agy",
   pathEnv: "AGY_PATH",
   args: ["acp", "--sandbox", "--disable-telemetry"],
+  // Measured on agy 1.5.29: --cli_dir_name joins onto two subdirectories under HOME,
+  // redirecting settings.json while keeping sign-in, conversations, and MCP config shared.
+  // "request-review" lets workspace reads proceed and routes edit_file/write_file/run_command
+  // through session/request_permission with diffs in default mode, while still honoring accept-edits.
+  cliSettings: {
+    flag: "--cli_dir_name",
+    appDataDepth: 2,
+    settings: { toolPermission: "request-review" },
+  },
   forceMode: "default",
-  // agy acp advertises exactly these; its `auto` and --dangerously-skip-permissions are never offered.
+  // agy acp advertises these plus `auto`; `auto` and --dangerously-skip-permissions are never offered.
   modes: ["default", "accept-edits", "plan"],
   importSessions: true,
   replayQuietMs: 200,
   deferTurnOnRunningTools: true,
-  // Measured on agy 1.5.15 in mode default: write_file inside the project runs without
-  // session/request_permission, and ACP offers no stricter mode. Say so instead of hiding it.
-  notice:
-    "Antigravity CLI asks before it runs a command, but it edits files in this project without asking. That follows agy's own permission settings, which Pitex cannot change.",
   missing:
     "Antigravity CLI was not found. Install the official Antigravity CLI, then run `agy` and sign in.",
   signedOut: "Antigravity CLI is not logged in. Run `agy` in a terminal and sign in, then try again.",
