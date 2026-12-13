@@ -1559,9 +1559,8 @@ impl TeXProjectResolver {
                     push(target, dirs.clone());
                 }
             }
-            let source = std::fs::read_to_string(&file).unwrap_or_default();
             // A list may break its lines with `%`, which `strip_comments` keeps.
-            let stripped = crate::submission::strip_comments(&source).replace("%\r\n", "\n").replace("%\n", "\n");
+            let stripped = crate::submission::strip_comments(&parsed.source).replace("%\r\n", "\n").replace("%\n", "\n");
             for found in import.captures_iter(&stripped) {
                 let (path, name) = (Path::new(found[2].trim()), found[3].trim());
                 let Some(target) = Self::named_target(&lookup, &path.join(name).to_string_lossy(), "tex") else { continue };
@@ -1989,9 +1988,35 @@ impl TeXProjectResolver {
 }
 
 fn is_readable_file(path: &Path) -> bool {
-    std::fs::File::open(path)
-        .and_then(|file| file.metadata())
-        .is_ok_and(|meta| meta.is_file())
+    open_regular_file(path).is_ok()
+}
+
+/// Opens `path` for reading only if it is a regular file, so a FIFO or a
+/// device a project names cannot block the caller: on Unix the open does not
+/// wait for a FIFO writer, and the opened file is checked again in case the
+/// entry was replaced meanwhile.
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let not_regular = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )
+    };
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
 }
 
 /// Modification time and size — the size also catches a rewrite within a
@@ -7952,10 +7977,12 @@ fn environment<'a>(line: &'a str, p: usize, keyword: &str) -> Option<(&'a str, u
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    if file_len(path)? > limit {
+    let file = open_regular_file(path).ok()?;
+    if file.metadata().ok()?.len() > limit {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut data).ok()?;
     (data.len() as u64 <= limit).then_some(data)
 }
 

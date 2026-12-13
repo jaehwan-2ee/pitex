@@ -6,7 +6,7 @@ use crate::model::TeXProjectResolver;
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
@@ -240,6 +240,13 @@ pub fn strip_comments(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+/// The bytes of `path`, read only if it is a regular file.
+fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    crate::model::open_regular_file(path)?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// Finds the newest `<stem>.bbl` next to `main` or in
 /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than any of
 /// the TeX `sources` or a `.bib`/`.bst` in `files`, whose citations and
@@ -299,13 +306,13 @@ pub fn bbl_path(
 /// when the last build did not finish or predates `newest_tex`, whose
 /// citations it then may lack, or when the run fails.
 fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path_env: &str) -> Option<()> {
-    let log = String::from_utf8_lossy(&std::fs::read(bbl.with_extension("blg")).ok()?).into_owned();
+    let log = String::from_utf8_lossy(&read_file(&bbl.with_extension("blg")).ok()?).into_owned();
     let (tool, input) = match log.lines().next()? {
         line if line.starts_with("This is BibTeX,") => ("bibtex", "aux"),
         line if line.contains("This is Biber") => ("biber", "bcf"),
         _ => return None,
     };
-    let aux = std::fs::read_to_string(bbl.with_extension("aux")).ok()?;
+    let aux = String::from_utf8(read_file(&bbl.with_extension("aux")).ok()?).ok()?;
     if !aux.contains("\\@abspage@last") {
         return None; // the run stopped early, so citations may be missing
     }
@@ -320,15 +327,24 @@ fn rebuild_bbl(bbl: &Path, main_dir: &Path, newest_tex: Option<SystemTime>, path
             // the .bib names to the main file's, where BibTeX runs.
             let mut flat = String::new();
             for line in aux.lines() {
-                match line.strip_prefix("\\@input{").and_then(|rest| rest.strip_suffix('}')) {
-                    Some(chapter) => flat.push_str(&std::fs::read_to_string(bbl.with_file_name(chapter)).ok()?),
+                match line
+                    .strip_prefix("\\@input{")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                {
+                    Some(chapter) => flat.push_str(
+                        &String::from_utf8(read_file(&bbl.with_file_name(chapter)).ok()?).ok()?,
+                    ),
                     None => flat.push_str(line),
                 }
                 flat.push('\n');
             }
             std::fs::write(job.with_extension(input), flat).ok()?;
         } else {
-            std::fs::copy(bbl.with_extension(input), job.with_extension(input)).ok()?;
+            std::fs::write(
+                job.with_extension(input),
+                read_file(&bbl.with_extension(input)).ok()?,
+            )
+            .ok()?;
         }
         let mut cmd = Command::new(tool);
         cmd.arg(&job)
@@ -598,7 +614,7 @@ pub fn flatten(
             continue;
         }
         let rel = canon.strip_prefix(&base_dir).ok()?.to_path_buf();
-        let bytes = std::fs::read(canon).ok()?;
+        let bytes = read_file(canon).ok()?;
         let text = String::from_utf8_lossy(&bytes);
         let rel_dir = rel.parent().unwrap_or(Path::new(""));
         if !includes_stay_within_base(&text, main_rel_dir, rel_dir) {
@@ -622,7 +638,7 @@ pub fn flatten(
             if !bbl_canon.starts_with(&root_canon) {
                 return None;
             }
-            let bytes = std::fs::read(&bbl_canon).ok()?;
+            let bytes = read_file(&bbl_canon).ok()?;
             let bbl_path = stage.join("__pitex_staged.bbl");
             std::fs::write(&bbl_path, bytes).ok()?;
             Some(bbl_path)
@@ -667,7 +683,7 @@ pub fn flatten(
         });
         let needs_sources = !sources.is_empty()
             && (includes_any(&flattened, &sources)
-                || kept.filter_map(|p| std::fs::read(p).ok())
+                || kept.filter_map(|p| read_file(p).ok())
                     .any(|bytes| includes_any(&String::from_utf8_lossy(&bytes), &sources)));
         (!needs_sources).then_some(flattened)
     })();
@@ -737,7 +753,7 @@ pub fn bundle_entries(
         if flattened.is_some() && is_tex {
             continue;
         }
-        let raw = std::fs::read(canon).map_err(|e| failed(canon, e))?;
+        let raw = read_file(canon).map_err(|e| failed(canon, e))?;
         if is_tex {
             let text = String::from_utf8_lossy(&raw);
             map.insert(rel, strip_comments(&text).into_bytes());
@@ -750,7 +766,7 @@ pub fn bundle_entries(
         let bbl_canon = canonical(bbl);
         if bbl_canon.starts_with(&root_canon) {
             if let Some(stem) = main_canon.file_stem() {
-                let data = std::fs::read(&bbl_canon).map_err(|e| failed(&bbl_canon, e))?;
+                let data = read_file(&bbl_canon).map_err(|e| failed(&bbl_canon, e))?;
                 let bbl_target = main_canon.with_file_name(format!("{}.bbl", stem.to_string_lossy()));
                 if let Some(rel) = rel_string(&bbl_target) {
                     map.insert(rel, data);

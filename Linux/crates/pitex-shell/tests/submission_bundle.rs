@@ -944,3 +944,27 @@ fn export_keeps_the_previous_archive_when_main_disappears() {
         other => panic!("{other:?}"),
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn export_skips_a_figure_that_is_a_fifo() {
+    let (dir, main) = project(
+        "fifo-figure",
+        &[("main.tex", "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{pipe}\n\\end{document}\n")],
+    );
+    assert!(Command::new("mkfifo")
+        .arg(dir.0.join("pipe.pdf"))
+        .status()
+        .unwrap()
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (root, zip) = (dir.0.clone(), dir.0.join("out.zip"));
+    std::thread::spawn(move || {
+        let _ = tx.send(export(&root, &main, &zip));
+    });
+    let report = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("export waited for a FIFO writer")
+        .unwrap();
+    assert_eq!(report.missing_figures, ["pipe"]);
+}
