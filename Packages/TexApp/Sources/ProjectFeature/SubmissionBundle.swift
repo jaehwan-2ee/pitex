@@ -1,3 +1,4 @@
+import DocumentSessionCore
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -23,6 +24,93 @@ public enum SubmissionBundle {
     /// The `.bbl` is older than the bibliography and could not be rebuilt.
     public struct StaleBibliographyError: Error, Equatable {
         public let bbl: String
+    }
+
+    /// A file the paper reads could not be read, so the bundle would lack it.
+    public struct UnreadableInputError: LocalizedError, Equatable {
+        public let path: String
+        public var errorDescription: String? { "\(path) could not be read." }
+    }
+
+    /// The `\graphicspath` list in force where a figure is included, as far
+    /// as its own file tells (graphicx keeps one list, set by any file).
+    public enum GraphicsPathInForce: Equatable, Sendable {
+        /// The file set none and read no other file before: the list in
+        /// force where the file began.
+        case inherited
+        /// The file set this list and read no other file since.
+        case declared([String])
+        /// The file read another file since, which may have set one.
+        case unknown
+    }
+
+    /// One `\includegraphics{name}` and the `\graphicspath` in force there.
+    public struct Graphic: Equatable, Sendable {
+        public let name: String
+        public let graphicsPath: GraphicsPathInForce
+
+        public init(name: String, graphicsPath: GraphicsPathInForce) {
+            self.name = name
+            self.graphicsPath = graphicsPath
+        }
+    }
+
+    private static let includegraphicsRegex = try? NSRegularExpression(pattern: #"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#)
+    private static let graphicspathRegex = try? NSRegularExpression(pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#)
+    private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
+    private static let readsFileRegex = try? NSRegularExpression(
+        pattern: #"\\(?:input|include|subfile|(?:sub)?(?:import|includefrom|inputfrom))\b"#
+    )
+
+    /// The figures comment-free `source` includes, in source order, and each
+    /// `\graphicspath` list it sets; a later list replaces the earlier one.
+    public static func graphics(in source: String) -> (references: [Graphic], graphicsPaths: [[String]]) {
+        enum Event { case figure(String), list([String]), readsFile }
+        let text = source as NSString
+        let full = NSRange(location: 0, length: text.length)
+        func matches(_ regex: NSRegularExpression?, in range: NSRange = full) -> [NSTextCheckingResult] {
+            regex?.matches(in: source, range: range) ?? []
+        }
+        func group(_ match: NSTextCheckingResult) -> String {
+            text.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lists = matches(graphicspathRegex).map { (match: $0, paths: matches(bracedPathRegex, in: $0.range(at: 1)).map(group)) }
+        let events = matches(includegraphicsRegex).map { ($0.range.location, Event.figure(group($0))) }
+            + lists.map { ($0.match.range.location, Event.list($0.paths)) }
+            + matches(readsFileRegex).map { ($0.range.location, Event.readsFile) }
+        var inForce = GraphicsPathInForce.inherited
+        var references: [Graphic] = []
+        for (_, event) in events.sorted(by: { $0.0 < $1.0 }) {
+            switch event {
+            case let .figure(name): references.append(Graphic(name: name, graphicsPath: inForce))
+            case let .list(paths): inForce = .declared(paths)
+            case .readsFile: inForce = .unknown
+            }
+        }
+        return (references, lists.map(\.paths))
+    }
+
+    /// The files `\includegraphics{name}` can read, relative to the same root
+    /// as `mainDirectory`: under each `\graphicspath` list that may be in
+    /// force, the first candidate `exists` accepts in pdfTeX's and in XeTeX's
+    /// order. Neither the engine nor the list is known for certain here, so
+    /// every file a build could read ships.
+    public static func graphicFiles(
+        _ name: String,
+        mainDirectory: String,
+        graphicsPaths: [[String]],
+        exists: (String) -> Bool
+    ) -> [String] {
+        var found: [String] = []
+        for list in graphicsPaths {
+            for extensions in [TeXLookupOrder.pdfTeXGraphicExtensions, TeXLookupOrder.xeTeXGraphicExtensions] {
+                let candidates = TeXLookupOrder.graphicCandidates(
+                    name, mainDirectory: mainDirectory, graphicsPaths: list, extensions: extensions
+                )
+                if let file = candidates.first(where: exists), !found.contains(file) { found.append(file) }
+            }
+        }
+        return found
     }
 
     /// A file that the import package reads: `name` includes `path`, which
@@ -271,8 +359,9 @@ public enum SubmissionBundle {
     }
 
     /// Finds the newest `<stem>.bbl` next to `main` or in
-    /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than a
-    /// `.tex`/`.bib`/`.bst` in `files`, whose citations and entries it holds.
+    /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than
+    /// `main` or any input in `files` other than a figure: a source, style or
+    /// class can hold a citation, a `.bib` or `.bst` the entries.
     /// When every candidate is, rebuilds the newest: its references would
     /// silently replace the edited ones, and latexmk keeps it when only the
     /// `.bib`'s time changed.
@@ -298,13 +387,12 @@ public enum SubmissionBundle {
         live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
         let candidates = [beside, live].filter(insideRoot)
             .sorted { (modified($0) ?? .distantPast) > (modified($1) ?? .distantPast) }
-        func newestModified(_ extensions: [String]) -> Date? {
-            files.filter { extensions.contains($0.pathExtension.lowercased()) }.compactMap(modified).max()
-        }
-        guard let newestInput = newestModified(["tex", "bib", "bst"]) else { return candidates.first }
+        let inputs = ([main] + files).filter { !figureExtensions.contains($0.pathExtension.lowercased()) }
+        let sources = inputs.filter { !["bib", "bst"].contains($0.pathExtension.lowercased()) }
+        guard let newestInput = inputs.compactMap(modified).max() else { return candidates.first }
         if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
         guard let newest = candidates.first else { return nil }
-        guard rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), newestTeX: newestModified(["tex"]), path: path) else {
+        guard rebuildBBL(newest, mainDirectory: mainStd.deletingLastPathComponent(), newestTeX: sources.compactMap(modified).max(), path: path) else {
             throw StaleBibliographyError(bbl: beside.lastPathComponent)
         }
         return newest
@@ -315,7 +403,7 @@ public enum SubmissionBundle {
     /// `bbl` only on success, since a failing BibTeX leaves a partial file.
     /// False when the program is neither plain BibTeX nor Biber, whose options
     /// are unknown, when the last build did not finish or predates `newestTeX`,
-    /// whose citations it then may lack, or when the run fails.
+    /// the newest source, whose citations it then may lack, or when the run fails.
     private static func rebuildBBL(_ bbl: URL, mainDirectory: URL, newestTeX: Date?, path: String) -> Bool {
         let fm = FileManager.default
         let stem = bbl.deletingPathExtension()
@@ -370,6 +458,18 @@ public enum SubmissionBundle {
         } catch {
             return false
         }
+    }
+
+    /// What `\includegraphics` reads; a figure holds no citation and no
+    /// `.tex` file name.
+    private static let figureExtensions = Set(
+        (TeXLookupOrder.pdfTeXGraphicExtensions + TeXLookupOrder.xeTeXGraphicExtensions).map { $0.lowercased() } + ["svg"]
+    )
+
+    /// A file under `root` by name whose target is outside it: it ships
+    /// under no name. A missing file does not leave; reading it fails.
+    private static func leavesRoot(_ url: URL, _ root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path) && ProjectContainment.resolvedRelativePath(of: url, in: root) == nil
     }
 
     private static func modified(_ url: URL) -> Date? {
@@ -536,9 +636,10 @@ public enum SubmissionBundle {
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
         guard mainStd.path.hasPrefix(rootPrefix) else { return nil }
 
+        // Each file under the name the sources use, with its target's bytes.
         var inRoot = files
-            .map { $0.resolvingSymlinksInPath().standardizedFileURL }
-            .filter { $0.path.hasPrefix(rootPrefix) }
+            .map(\.standardizedFileURL)
+            .filter { $0.path.hasPrefix(rootPrefix) && !leavesRoot($0, root) }
         if !inRoot.contains(mainStd) {
             inRoot.append(mainStd)
         }
@@ -643,7 +744,7 @@ public enum SubmissionBundle {
         // Styles and `\input` files of other types ship as they are, so the
         // `.tex` files they read must ship too.
         for url in inRoot
-        where !["tex", "bib", "bst", "pdf", "png", "jpg", "jpeg", "eps", "svg"].contains(url.pathExtension.lowercased()) {
+        where !(["tex", "bib", "bst"] + figureExtensions).contains(url.pathExtension.lowercased()) {
             if let data = try? Data(contentsOf: url),
                includesAny(String(decoding: data, as: UTF8.self), sources: sources) { return nil }
         }
@@ -657,22 +758,24 @@ public enum SubmissionBundle {
     /// references project assets in parent directories (e.g. `../plot.pdf`),
     /// the archive base widens to their common ancestor inside `root`. TeX
     /// files are comment-stripped; when `flattened` is provided, only `main`
-    /// is emitted as `.tex` (stripped).
+    /// is emitted as `.tex` (stripped). Throws `UnreadableInputError` when
+    /// `main`, a file or `bbl` cannot be read, so no bundle lacks one.
     public static func bundleEntries(
         root: URL,
         main: URL,
         files: [URL],
         flattened: String?,
         bbl: URL?
-    ) -> [(path: String, data: Data)] {
+    ) throws -> [(path: String, data: Data)] {
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let mainStd = main.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
-        guard mainStd.path.hasPrefix(rootPrefix) else { return [] }
+        guard mainStd.path.hasPrefix(rootPrefix) else { throw UnreadableInputError(path: main.lastPathComponent) }
 
-        let inRoot = files
+        var inRoot = files
             .map(\.standardizedFileURL)
-            .filter { $0.path.hasPrefix(rootPrefix) && $0.resolvingSymlinksInPath().path.hasPrefix(rootPrefix) }
+            .filter { $0.path.hasPrefix(rootPrefix) && !leavesRoot($0, root) }
+        if !inRoot.contains(mainStd) { inRoot.append(mainStd) }
 
         var baseDir = mainStd.deletingLastPathComponent()
         for url in inRoot {
@@ -705,7 +808,7 @@ public enum SubmissionBundle {
             if flattened != nil && ext == "tex" {
                 continue
             }
-            guard let raw = try? Data(contentsOf: std) else { continue }
+            guard let raw = try? Data(contentsOf: std) else { throw UnreadableInputError(path: rel) }
             if ext == "tex" {
                 let text = String(decoding: raw, as: UTF8.self)
                 map[rel] = Data(stripComments(text).utf8)
@@ -716,10 +819,13 @@ public enum SubmissionBundle {
 
         if let bbl {
             let bblStd = bbl.resolvingSymlinksInPath().standardizedFileURL
-            if bblStd.path.hasPrefix(rootPrefix), let data = try? Data(contentsOf: bblStd) {
+            if bblStd.path.hasPrefix(rootPrefix) {
                 let bblTarget = mainStd
                     .deletingLastPathComponent()
                     .appendingPathComponent(mainStd.deletingPathExtension().lastPathComponent + ".bbl")
+                guard let data = try? Data(contentsOf: bblStd) else {
+                    throw UnreadableInputError(path: relativePath(for: bblTarget) ?? bblTarget.lastPathComponent)
+                }
                 if let rel = relativePath(for: bblTarget) {
                     map[rel] = data
                 }
@@ -747,13 +853,11 @@ public enum SubmissionBundle {
     ) throws -> Report {
         let bbl = try bblURL(main: main, root: root, files: files, path: path)
         let flattened = flatten(root: root, main: main, files: files, bbl: bbl, path: path)
-        let entries = bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
+        let entries = try bundleEntries(root: root, main: main, files: files, flattened: flattened, bbl: bbl)
         // A link inside the root to a file outside it is left out of the bundle.
         let rootStd = root.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = rootStd.path.hasSuffix("/") ? rootStd.path : rootStd.path + "/"
-        let leaving = files.map(\.standardizedFileURL).filter {
-            $0.path.hasPrefix(rootPrefix) && !$0.resolvingSymlinksInPath().path.hasPrefix(rootPrefix)
-        }
+        let leaving = files.map(\.standardizedFileURL).filter { $0.path.hasPrefix(rootPrefix) && leavesRoot($0, root) }
 
         let fm = FileManager.default
         let stage = fm.temporaryDirectory.appendingPathComponent("pitex-bundle-\(UUID().uuidString)", isDirectory: true)
@@ -768,7 +872,7 @@ public enum SubmissionBundle {
 
         let tempZip = destination
             .deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).pitex-\(UUID().uuidString).tmp")
+            .appendingPathComponent(".pitex-\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: tempZip) }
 
         let process = Process()
