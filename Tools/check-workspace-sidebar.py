@@ -398,7 +398,7 @@ import SwiftUI
             print("PASS a reference update skips a file changed during its write and reports an unwritable one")
         }
 
-        // 3i. MAC-16: a closed citing file that is a link to a file outside the project keeps the
+        // 3i. MAC-16: a citing file, closed or open, that is a link to a file outside the project keeps the
         // outside file untouched and is named in the notice; a link to a file inside is written once.
         if !skipSteps.contains("3i") {
             let outside = tempBase.appendingPathComponent("outside_citing.tex")
@@ -427,9 +427,28 @@ import SwiftUI
             await workspace.waitForWorkspaceUndo()
             require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo must restore intro.tex")
             require(try String(contentsOf: outside, encoding: .utf8) == outsideText, "Undo wrote through the outside link")
+            // The same with the link open in the active tab, whose save would follow the link.
+            let previous = workspace.activeDocumentURL
+            await workspace.activateDocument(linkOut)
+            let renamedOpenLink = await workspace.renameWorkspaceItem(
+                at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .update }
+            )
+            require(renamedOpenLink, "Renaming intro.tex with an open linked citing file failed")
+            await workspace.waitForPendingWrites()
+            require(try String(contentsOf: outside, encoding: .utf8) == outsideText,
+                    "A reference update wrote through an open tab's link to a file outside the project")
+            let openNotice = workspace.workspaceOperationNotice ?? ""
+            require(openNotice.contains("linked.tex"), "The notice must name the open link that leads outside: \(openNotice)")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            await workspace.waitForPendingWrites()
+            require(try String(contentsOf: outside, encoding: .utf8) == outsideText, "Undo wrote through the open outside link")
+            await workspace.closeDocument(linkOut)
+            if let previous { await workspace.activateDocument(previous) }
             for url in [linkOut, linkIn, target, outside] { try fm.removeItem(at: url) }
             await workspace.rescanProjectNow()
-            print("PASS a reference update skips a link that leads outside and writes an in-project link once")
+            print("PASS a reference update skips a link that leads outside, open or closed, and writes an in-project link once")
         }
 
         // 3j. fs-containment: a folder swapped for a link to an outside folder after the sidebar listed

@@ -1326,6 +1326,12 @@ extension WorkspaceModel {
                 skippedChanged.append(currentRel)
                 continue
             }
+            // An open tab is saved later through a store that follows a leaf link:
+            // a file leading outside the project is left alone, as a closed one is.
+            guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else {
+                skippedOutside.append(currentRel)
+                continue
+            }
             await fileOperationProbe?("referencesChecked:\(currentRel)")
             if url == activeDocumentURL?.standardizedFileURL, let textView = environment?.editor.textView {
                 let fullRange = NSRange(location: 0, length: (textView.string as NSString).length)
