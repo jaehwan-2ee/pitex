@@ -7680,7 +7680,7 @@ impl WorkspaceModel {
             .map(|rel| rel.raw_value().to_string())
             .collect();
         let targets = clean_targets(&stem, &sources);
-        remove_build_outputs(&root, &targets);
+        let kept = remove_build_outputs(&root, &targets);
         if let (Some(remote), Some(sink)) = (&self.remote, self.sink()) {
             let sync = remote.sync.clone();
             let root = remote.sync.mirror.directory.clone();
@@ -7696,6 +7696,12 @@ impl WorkspaceModel {
         self.terminal_feed(format!(
             "\u{1b}[90mcleaned generated files for {stem}\u{1b}[0m\r\n"
         ));
+        if !kept.is_empty() {
+            self.terminal_feed(format!(
+                "\u{1b}[31mcould not remove: {}\u{1b}[0m\r\n",
+                kept.join(", ")
+            ));
+        }
         self.console_section = ConsoleSection::Terminal;
         self.bottom_panel_visible = true;
     }
@@ -8813,18 +8819,25 @@ fn clean_targets(stem: &str, sources: &[String]) -> Vec<String> {
 
 /// Removes `targets` under `root`. A file target must be a regular file and
 /// a folder target a real folder: a link or another kind of entry with an
-/// output's name is the user's.
-fn remove_build_outputs(root: &Path, targets: &[String]) {
+/// output's name is the user's. Returns the targets it could not remove.
+fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
     for target in targets {
         let folder = target.strip_suffix('/');
         let path = root.join(folder.unwrap_or(target));
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if folder.is_some() && meta.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
+        let removed = if folder.is_some() && meta.is_dir() {
+            std::fs::remove_dir_all(&path)
         } else if folder.is_none() && meta.is_file() {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path)
+        } else {
+            continue;
+        };
+        if removed.is_err() {
+            kept.push(target.clone());
         }
     }
+    kept
 }
 
 #[cfg(all(test, unix))] // the test links a file, which needs privileges on Windows
@@ -8870,6 +8883,30 @@ mod clean_outputs {
             assert!(root.join(rel).exists(), "{rel} is kept");
         }
         assert!(root.join("thesis/main.log").is_symlink(), "a link is the user's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Clean names every output it could not remove instead of dropping it.
+    #[test]
+    fn clean_reports_outputs_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-clean-kept-{}-{nanos}", std::process::id()));
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("_minted-main")).unwrap();
+        std::fs::write(locked.join("main.aux"), "x").unwrap();
+        std::fs::write(root.join("main.log"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let targets = ["locked/main.aux".to_string(), "locked/_minted-main/".to_string(), "main.log".to_string(), "gone.pdf".to_string()];
+        let kept = remove_build_outputs(&root, &targets);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !locked.join("main.aux").exists() {
+            // Running as root ignores the folder's mode: nothing to check.
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        assert_eq!(kept, ["locked/main.aux", "locked/_minted-main/"]);
+        assert!(!root.join("main.log").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
