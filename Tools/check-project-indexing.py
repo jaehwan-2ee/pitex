@@ -287,12 +287,14 @@ import ProjectCore
         let draftText = editor().string
         let conflicted = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n"
         try await setEditorText(conflicted)
+        require(edits.mergeConflictCount == 0, "The conflict count ran on the keystroke path, before typing paused")
         try await waitUntil("conflict count") { edits.mergeConflictCount == 1 }
         await edits.activateDocument(mainURL)
         require(edits.mergeConflictCount == 0, "A tab switch kept the other document's conflict count")
         await edits.activateDocument(draftURL)
         try await waitUntil("conflict count after switching back") { edits.mergeConflictCount == 1 }
         try await setEditorText(conflicted + conflicted)
+        require(edits.mergeConflictCount == 1, "The conflict count did not wait for typing to pause: \(edits.mergeConflictCount)")
         try await setEditorText(draftText)
         try await Task.sleep(for: .milliseconds(900))
         require(edits.mergeConflictCount == 0, "An older revision's conflict count won: \(edits.mergeConflictCount)")
@@ -312,7 +314,9 @@ import ProjectCore
         _ = await closing.value
         try await Task.sleep(for: .milliseconds(300))
         require(disk(lateURL) == "% TODO: late\n", "A TODO edit wrote after its project closed: \(disk(lateURL).debugDescription)")
-        print("PASS a disk edit parked across a close writes nothing")
+        require(edits.navigationNote?.contains("late.tex") != true,
+                "A TODO edit retired by a close showed a note: \(String(describing: edits.navigationNote))")
+        print("PASS a disk edit parked across a close writes nothing and shows no note")
 
         // 4h. Sidebar and bulk edits act only on real comments, on the bytes the
         // preview showed and inside the project root, do their disk work off the
