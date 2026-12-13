@@ -61,6 +61,10 @@ struct Shared {
     desired_text: RefCell<DocumentText>,
     unsent: RefCell<Unsent>,
     is_submitting: Cell<bool>,
+    /// The buffer holds the committed text. GTK cannot hold a NUL, so text
+    /// with one stays out of it, and an edit of what the buffer shows
+    /// instead must not replace that text.
+    mounted: Cell<bool>,
     /// Suppresses the next buffer-changed callback during programmatic apply.
     suppress_change: Cell<bool>,
     /// Input-method preedit (marked text) presence — updated from the view's
@@ -214,6 +218,7 @@ impl GtkEditorAdapter {
             desired_text: RefCell::new(snapshot.text.clone()),
             unsent: RefCell::new(Unsent::Nothing),
             is_submitting: Cell::new(false),
+            mounted: Cell::new(!snapshot.text.contains('\0')),
             suppress_change: Cell::new(false),
             has_preedit: Cell::new(false),
             find_indicator_generation: Cell::new(0),
@@ -225,11 +230,16 @@ impl GtkEditorAdapter {
         view.set_wrap_mode(gtk4::WrapMode::Word);
         let (start, end) = buffer.bounds();
         let current_text = buffer.text(&start, &end, true);
-        if current_text.as_str() != snapshot.text.as_str() {
+        let shown = if shared.mounted.get() {
+            snapshot.text.as_str()
+        } else {
+            ""
+        };
+        if current_text.as_str() != shown {
             // Not undoable — the initial fill must not land on the user's undo
             // stack (`disableUndoRegistration` around `textView.string` on Mac).
             buffer.begin_irreversible_action();
-            buffer.set_text(&snapshot.text);
+            buffer.set_text(shown);
             buffer.end_irreversible_action();
         }
 
@@ -540,7 +550,7 @@ impl GtkEditorAdapter {
         buffer: &sourceview5::Buffer,
         view: &sourceview5::View,
     ) {
-        if shared.is_submitting.get() {
+        if shared.is_submitting.get() || !shared.mounted.get() {
             return;
         }
         let mut mutation = {
@@ -638,7 +648,16 @@ impl GtkEditorAdapter {
         shared.unsent.replace(if merging { Unsent::Diff } else { Unsent::Nothing });
         let shown = pending.map(DocumentText::from).unwrap_or_else(|| snapshot.text.clone());
         *shared.desired_text.borrow_mut() = shown.clone();
-        if shown != current {
+        // `DocumentMutation::between` hands back the UTF-16 span that
+        // differs; the buffer edits just that range.
+        let mutation = (shown != current).then(|| DocumentMutation::between(&current, &shown, 0));
+        let mounted = mutation
+            .as_ref()
+            .map_or(true, |m| !m.replacement.contains('\0'));
+        shared.mounted.set(mounted);
+        let mutation = mutation.filter(|_| mounted);
+        let changed = mutation.is_some();
+        if let Some(mutation) = mutation {
             // Discard an in-flight IM composition first — replacing storage
             // under marked text makes the input method re-commit its preedit
             // at a stale range, duplicating it.
@@ -650,9 +669,6 @@ impl GtkEditorAdapter {
             shared.suppress_change.set(true);
             shared.painter.borrow_mut().take();
             buffer.begin_irreversible_action();
-            // `DocumentMutation::between` hands back the UTF-16 span that
-            // differs; the buffer edits just that range.
-            let mutation = DocumentMutation::between(&current, &shown, 0);
             let start_char =
                 utf16_offset_to_char_offset(&current, mutation.range.location.max(0) as usize);
             let end_char = utf16_offset_to_char_offset(
@@ -671,7 +687,6 @@ impl GtkEditorAdapter {
             buffer.end_irreversible_action();
             shared.suppress_change.set(false);
         }
-        let changed = shown != current;
         if !changed && !merging {
             // A save bumps the revision of the same text: the painter of the
             // old revision still describes it, so retagging goes on.
@@ -966,5 +981,85 @@ mod subtract_tests {
         assert_eq!(subtract(&[(0, 10), (20, 30)], &[(5, 25)]), vec![(0, 5), (25, 30)]);
         assert_eq!(subtract(&[(0, 10)], &[(0, 10)]), vec![]);
         assert_eq!(subtract(&[(5, 10)], &[(0, 6), (8, 20)]), vec![(6, 8)]);
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    /// A session that applies what the editor submits, as the app's does.
+    fn session(text: &str) -> (Rc<RefCell<DocumentSnapshot>>, Rc<dyn SessionClient>) {
+        let state = Rc::new(RefCell::new(DocumentSnapshot {
+            revision: 0,
+            text: text.into(),
+        }));
+        let (read, write) = (state.clone(), state.clone());
+        let client = FnSessionClient::new(
+            move || read.borrow().clone(),
+            move |mutation: &DocumentMutation| {
+                let mut snapshot = write.borrow_mut();
+                if snapshot.revision != mutation.base_revision {
+                    return DocumentMutationResult::Rejected {
+                        current: snapshot.clone(),
+                    };
+                }
+                let mut units: Vec<u16> = snapshot.text.encode_utf16().collect();
+                let range =
+                    mutation.range.location..mutation.range.location + mutation.range.length;
+                units.splice(range, mutation.replacement.encode_utf16());
+                snapshot.text = String::from_utf16(&units).unwrap().into();
+                snapshot.revision += 1;
+                DocumentMutationResult::Applied(snapshot.clone())
+            },
+        );
+        (state, Rc::new(client))
+    }
+
+    /// LW-01: GTK refuses text holding a NUL, so such a snapshot leaves the
+    /// buffer blank. Typing there must not replace the document with what
+    /// the blank buffer holds, whether the text came at mount or at a reload.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn text_the_buffer_cannot_hold_is_never_replaced() {
+        gtk4::init().unwrap();
+        let held = "part one\0part two";
+        let (state, client) = session(held);
+        let adapter = GtkEditorAdapter::make(client);
+        adapter
+            .buffer()
+            .insert(&mut adapter.buffer().start_iter(), "!");
+        assert_eq!(
+            state.borrow().text,
+            held,
+            "an edit of the blank mount replaced the document"
+        );
+
+        let (state, client) = session("fine");
+        let adapter = GtkEditorAdapter::make(client);
+        *state.borrow_mut() = DocumentSnapshot {
+            revision: 1,
+            text: held.into(),
+        };
+        adapter.refresh_from_session();
+        adapter
+            .buffer()
+            .insert(&mut adapter.buffer().end_iter(), "!");
+        assert_eq!(
+            state.borrow().text,
+            held,
+            "an edit of the blank reload replaced the document"
+        );
+
+        // A snapshot the buffer can hold takes edits again.
+        *state.borrow_mut() = DocumentSnapshot {
+            revision: 2,
+            text: "fine".into(),
+        };
+        adapter.refresh_from_session();
+        adapter
+            .buffer()
+            .insert(&mut adapter.buffer().end_iter(), "!");
+        assert_eq!(state.borrow().text, "fine!");
     }
 }

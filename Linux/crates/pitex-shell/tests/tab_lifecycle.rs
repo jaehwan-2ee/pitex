@@ -2,7 +2,10 @@
 //! registry, and which activation wins when results arrive late.
 
 use document_session_core::{DiskContentHash, DocumentMutation, DocumentSaveState};
-use pitex_shell::model::{OpenFailure, OpenedProject, WorkspaceMessage, WorkspaceModel, WorkspacePhase};
+use pitex_shell::model::{
+    OpenFailure, OpenedProject, WorkspaceMessage, WorkspaceModel, WorkspaceOpenError,
+    WorkspacePhase,
+};
 use pitex_shell::settings::{Preferences, SettingsStore};
 use project_core::search::SearchOptions;
 use std::path::PathBuf;
@@ -55,6 +58,25 @@ fn activate(model: &mut WorkspaceModel, url: &PathBuf) {
     let rx = request(model, url);
     assert!(deliver(model, rx), "the latest activation applies");
     assert_eq!(model.active_document_url.as_ref(), Some(url));
+}
+
+/// The error an activation of `url` reports, `None` when it opened.
+fn activation_error(model: &mut WorkspaceModel, url: &PathBuf) -> Option<String> {
+    let rx = request(model, url);
+    match rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("activation reported back")
+    {
+        WorkspaceMessage::ActivateFinished {
+            generation,
+            root,
+            result,
+        } => model
+            .finish_activate(generation, root, result)
+            .expect("the latest activation applies")
+            .err(),
+        other => panic!("expected ActivateFinished, got {other:?}"),
+    }
 }
 
 /// R11: Don't Save on an inactive tab must drop its draft, so reopening
@@ -173,6 +195,15 @@ fn deliver_open(model: &mut WorkspaceModel, (generation, result): OpenReply) -> 
             model.open_failed("open failed".into());
             true
         }
+    }
+}
+
+/// The error opening `path` reports, `None` when it opened.
+fn open_error(path: &PathBuf) -> Option<String> {
+    match open_reply(&mut WorkspaceModel::new(), path).1 {
+        Ok(_) => None,
+        Err(OpenFailure::Error(error)) => Some(error),
+        Err(OpenFailure::RemoteOpen { error, .. }) => Some(error),
     }
 }
 
@@ -377,4 +408,119 @@ fn an_unreadable_file_records_no_conflict() {
     }
     assert_eq!(state, DocumentSaveState::Dirty);
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+}
+
+/// LW-01: the editor cannot hold a NUL. A source with one (a stray NUL, or
+/// UTF-16 saved without a BOM) mounted blank, and the first keystroke then
+/// replaced the whole file. Activation, reload and open refuse it by name,
+/// so no session exists to save and the bytes stay as they were.
+#[test]
+fn a_source_with_nul_bytes_is_refused_and_never_written() {
+    let refused = WorkspaceOpenError::UnsupportedText.to_string();
+    let utf16: Vec<u8> = "\\section{A}\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (tag, bytes) in [("nul", b"part one\0part two\n".to_vec()), ("utf16", utf16)] {
+        let (mut model, _dir, [a, b, c]) = project(tag);
+        std::fs::write(&a, &bytes).unwrap();
+        activate(&mut model, &b);
+        assert_eq!(
+            activation_error(&mut model, &a),
+            Some(refused.clone()),
+            "{tag}"
+        );
+        assert!(
+            model
+                .registered_sessions
+                .iter()
+                .all(|s| s.path().raw_value() != "a.tex"),
+            "{tag}: a tab was mounted for a.tex"
+        );
+        // Search reads through the same rule: no hit for Replace All to refuse.
+        let options = SearchOptions {
+            query: "o".into(),
+            ..Default::default()
+        };
+        let hits = WorkspaceModel::search_project_files(
+            model.project_search_inputs(&options),
+            &options,
+            None,
+        )
+        .unwrap();
+        let searched: Vec<_> = hits.iter().map(|file| file.url.clone()).collect();
+        assert_eq!(searched, [b.clone(), c], "{tag}");
+        // A clean open tab keeps its text when the disk gains a NUL.
+        std::fs::write(&b, &bytes).unwrap();
+        model.process_disk_change(&b, true);
+        assert_eq!(
+            model.document_snapshot.as_ref().unwrap().text,
+            "b on disk\n",
+            "{tag}"
+        );
+        assert_eq!(model.persist_dirty_sessions(), None, "{tag}");
+        model.wait_for_pending_writes();
+        assert_eq!(std::fs::read(&a).unwrap(), bytes, "{tag}");
+        assert_eq!(std::fs::read(&b).unwrap(), bytes, "{tag}");
+
+        let dir = tex_project(&format!("{tag}-open"));
+        let main = dir.0.join("main.tex");
+        std::fs::write(&main, &bytes).unwrap();
+        assert_eq!(open_error(&main), Some(refused.clone()), "{tag}");
+        assert_eq!(std::fs::read(&main).unwrap(), bytes, "{tag}");
+    }
+}
+
+/// LW-04: on Linux a file name is bytes. `x<ff>.tex` and a real
+/// `x\u{FFFD}.tex` shared one lossy session key, so Save All wrote an edit
+/// of the first into the second. The undecodable name gets no session; the
+/// sibling and a Korean name each save as themselves.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_undecodable_file_name_never_aliases_its_lossy_sibling() {
+    use std::os::unix::ffi::OsStrExt;
+    let refused = WorkspaceOpenError::UnsupportedFileName.to_string();
+    let (mut model, dir, _) = project("lossy-name");
+    let raw = dir.0.join(std::ffi::OsStr::from_bytes(b"x\xff.tex"));
+    let lossy = dir.0.join("x\u{FFFD}.tex");
+    let korean = dir.0.join("\u{B17C}\u{BB38}.tex");
+    for url in [&raw, &lossy, &korean] {
+        std::fs::write(url, "paper\n").unwrap();
+        model.project_files.push(url.clone());
+    }
+    assert_eq!(activation_error(&mut model, &raw), Some(refused.clone()));
+    assert!(
+        model.registered_sessions.is_empty(),
+        "the undecodable name got a session"
+    );
+    assert_eq!(open_error(&raw), Some(refused));
+
+    for url in [&lossy, &korean] {
+        activate(&mut model, url);
+        let draft = model.document_snapshot.clone().unwrap();
+        let session = model
+            .registered_sessions
+            .iter()
+            .find(|s| s.path() == &draft.path)
+            .unwrap()
+            .clone();
+        session
+            .apply(
+                DocumentMutation::ReplaceText("modified\n".into()),
+                draft.revision,
+            )
+            .unwrap();
+        assert_eq!(model.persist_dirty_sessions(), None);
+        model.wait_for_pending_writes();
+        assert_eq!(
+            std::fs::read_to_string(url).unwrap(),
+            "modified\n",
+            "{url:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&raw).unwrap(),
+        "paper\n",
+        "Save All wrote the undecodable name"
+    );
 }

@@ -395,6 +395,10 @@ pub enum WorkspaceOpenError {
     /// The directory exists and this process cannot list it.
     AccessDenied(String),
     InvalidUtf8,
+    /// Valid UTF-8 holding a NUL, which the editor cannot show.
+    UnsupportedText,
+    /// A file name a session cannot key exactly: not valid Unicode.
+    UnsupportedFileName,
     OutsideProject,
     ChangedWhileOpening,
     SavePermissionDenied(String),
@@ -417,6 +421,14 @@ impl std::fmt::Display for WorkspaceOpenError {
                 "Pitex cannot access {path}. Choose the folder again with Open."
             ),
             Self::InvalidUtf8 => write!(f, "The selected source is not valid UTF-8."),
+            Self::UnsupportedText => write!(
+                f,
+                "The selected source contains NUL bytes, so Pitex cannot edit it as text."
+            ),
+            Self::UnsupportedFileName => write!(
+                f,
+                "The selected file name is not valid Unicode. Rename the file to open it in Pitex."
+            ),
             Self::OutsideProject => {
                 write!(f, "The selected source is outside the project root.")
             }
@@ -7688,10 +7700,16 @@ impl WorkspaceModel {
             .map_err(|_| WorkspaceOpenError::OutsideProject)?;
         // `NormalizedRelativePath` is a POSIX path and rejects '\', so the
         // components rejoin with '/' regardless of the platform separator.
+        // A lossy spelling would give `x<ff>.tex` the key of a real
+        // `x\u{FFFD}.tex`, and its save would land on that file.
         let raw = relative
             .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
+            .map(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .ok_or(WorkspaceOpenError::UnsupportedFileName)
+            })
+            .collect::<Result<Vec<_>, _>>()?
             .join("/");
         NormalizedRelativePath::new(&raw).map_err(|_| WorkspaceOpenError::OutsideProject)
     }
@@ -7704,7 +7722,7 @@ impl WorkspaceModel {
         if data.len() as u64 > MAX_TEXT_BYTES {
             return Err(WorkspaceOpenError::UnreadableProject);
         }
-        String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
+        decode_text(data)
     }
 
     fn project_file(url: &Path, root: &Path) -> Result<ProjectFile, WorkspaceOpenError> {
@@ -7749,11 +7767,21 @@ fn file_len(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.len())
 }
 
-/// `None` when the file is missing, unreadable, not UTF-8, or larger than
-/// `MAX_TEXT_BYTES`. Callers that lex a whole project must not allocate a
-/// multi-gigabyte `.tex` or `.bib`.
+/// `None` when the file is missing, unreadable, not text by `decode_text`,
+/// or larger than `MAX_TEXT_BYTES`. Callers that lex a whole project must
+/// not allocate a multi-gigabyte `.tex` or `.bib`.
 fn read_text_capped(path: &Path) -> Option<String> {
-    String::from_utf8(read_bytes_capped(path, MAX_TEXT_BYTES)?).ok()
+    decode_text(read_bytes_capped(path, MAX_TEXT_BYTES)?).ok()
+}
+
+/// The text a source holds: UTF-8 without a NUL. The editor cannot show a
+/// NUL, so such a file (UTF-16 saved without a BOM is full of them) would
+/// open blank and its first save would replace it.
+fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
+    if data.contains(&0) {
+        return Err(WorkspaceOpenError::UnsupportedText);
+    }
+    String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {
