@@ -770,7 +770,6 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
         (*p).forked = false_0 != 0;
         (*p).pinned = false_0 != 0;
         (*self_0).root_pid = (*p).pid;
-        touch_query_clock(self_0);
         if !channel_handshake((*self_0).c, (*p).fd) {
             fprintf(
                 stderr,
@@ -780,6 +779,9 @@ unsafe extern "C" fn prepare_process(mut self_0: *mut tex_engine) {
             print_backtrace();
             abort();
         }
+        // The handshake waits out format generation; the watchdog's idle
+        // interval starts once the engine is ready to query.
+        touch_query_clock(self_0);
     }
 }
 unsafe extern "C" fn close_process(mut p: *mut process_t) {
