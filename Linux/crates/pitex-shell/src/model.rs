@@ -4904,6 +4904,64 @@ impl WorkspaceModel {
         Ok(done)
     }
 
+    /// `replace_in_project`'s write of one file that is not the active
+    /// document, from plain data so a worker thread can run it: the reads,
+    /// hashing and syncs stay off the main loop. The caller checks the
+    /// write lease (and stops when the project closes) and calls
+    /// `process_disk_change` on the main thread for a written file
+    /// (`files == 1`). The checks are `transform_file_on_disk`'s, made as
+    /// the file is written: `url` still resolves to itself inside `root`,
+    /// its open session among `sessions` has no unsaved or conflicted
+    /// edits, and its text still has the `previewed` hash.
+    /// shortcut: `sessions` are those open when Replace all started; a file
+    /// opened later is left to `process_disk_change`'s external-change pass.
+    pub fn replace_in_closed_file(
+        root: &Path,
+        url: &Path,
+        previewed: &DiskContentHash,
+        compiled: &CompiledSearch,
+        replacement: &str,
+        sessions: &[DocumentSession],
+    ) -> ProjectReplace {
+        let mut done = ProjectReplace::default();
+        if standardize(url.to_path_buf()) != url {
+            done.changed.push(url.to_path_buf());
+            return done;
+        }
+        let Ok(relative) = Self::relative_path(url, root) else {
+            done.failed.push(url.to_path_buf());
+            return done;
+        };
+        let session = sessions.iter().find(|session| session.path() == &relative);
+        let _write_gate = remote_core::MirrorWrites::shared().ticket();
+        if session.is_some_and(|session| session.snapshot().save_state != DocumentSaveState::Clean)
+        {
+            done.skipped.push(url.to_path_buf());
+            return done;
+        }
+        let Ok(disk) = Self::read_exact_utf8(url) else {
+            done.failed.push(url.to_path_buf());
+            return done;
+        };
+        let baseline = DiskContentHash::hashing(&disk);
+        if baseline != *previewed {
+            done.changed.push(url.to_path_buf());
+            return done;
+        }
+        let (new_text, count) = compiled.replace_all(&disk, replacement);
+        if count == 0 {
+            return done;
+        }
+        match AtomicDocumentStore::new().save(&new_text, url, Some(baseline)) {
+            DocumentSaveOutcome::Saved(_) => {
+                done.files = 1;
+                done.matches = count;
+            }
+            _ => done.failed.push(url.to_path_buf()),
+        }
+        done
+    }
+
     /// Go to Definition for the reference at `utf8_offset` of the active
     /// document's live `text`, against the last project index. None when
     /// the caret is on no reference.
