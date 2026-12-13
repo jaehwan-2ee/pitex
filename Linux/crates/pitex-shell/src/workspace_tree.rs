@@ -1868,6 +1868,7 @@ impl AppState {
                 .map_err(|e| e.to_string())?;
             abs_paths.push(abs);
         }
+        let agreed = self.model.open_revisions_under(&abs_paths);
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         self.run_file_op(
             remote.is_some(),
@@ -1893,7 +1894,7 @@ impl AppState {
             },
             move |st, (trashed, error)| {
                 if !trashed.is_empty() {
-                    st.model.close_documents_under(&trashed);
+                    st.model.close_documents_under(&trashed, &agreed);
                     st.drop_split_under(&trashed);
                     st.model.rescan_project();
                     st.restart_embedded_preview();
@@ -2225,6 +2226,7 @@ impl AppState {
         } else {
             Vec::new()
         };
+        let agreed = self.model.open_revisions_under(&replaced_dests);
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         let sink = self.model.sink();
         let (ops, work_root) = (ops.to_vec(), root.clone());
@@ -2257,7 +2259,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !replaced.is_empty() {
-                    st.model.close_documents_under(&replaced);
+                    st.model.close_documents_under(&replaced, &agreed);
                     st.drop_split_under(&replaced);
                 }
                 if !created.is_empty() {
@@ -2298,6 +2300,7 @@ impl AppState {
         } else {
             Vec::new()
         };
+        let agreed = self.model.open_revisions_under(&replaced_dests);
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
         let (ops, work_root) = (ops.to_vec(), root.clone());
         self.run_file_op(
@@ -2333,7 +2336,7 @@ impl AppState {
                     .cloned()
                     .collect();
                 if !replaced.is_empty() {
-                    st.model.close_documents_under(&replaced);
+                    st.model.close_documents_under(&replaced, &agreed);
                     st.drop_split_under(&replaced);
                 }
                 if !moved.is_empty() {

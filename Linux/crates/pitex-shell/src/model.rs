@@ -6360,13 +6360,30 @@ impl WorkspaceModel {
             .collect()
     }
 
+    /// Open documents under `targets` with their revisions: the state the
+    /// user agreed to discard when they confirmed replacing or trashing them.
+    pub fn open_revisions_under(&self, targets: &[PathBuf]) -> Vec<(PathBuf, u64)> {
+        let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        self.open_documents
+            .iter()
+            .filter(|url| {
+                let norm = standardize((*url).clone());
+                std_targets.iter().any(|t| norm == *t || norm.starts_with(t))
+            })
+            .filter_map(|url| Some((url.clone(), self.open_session_snapshot(url)?.revision)))
+            .collect()
+    }
+
     /// Closes open documents matching or inside `targets` and unpins a trashed
-    /// main file.
-    pub fn close_documents_under(&mut self, targets: &[PathBuf]) {
+    /// main file. `agreed` is what `open_revisions_under` returned when the
+    /// user confirmed: a document with unsaved edits made after that (the
+    /// window stays editable while a worker runs) stays open with the disk
+    /// change recorded as a conflict, never dropped.
+    pub fn close_documents_under(&mut self, targets: &[PathBuf], agreed: &[(PathBuf, u64)]) {
         let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
         // Also a file that has no tab yet but is still being opened.
         self.drop_activation_under(&std_targets);
-        let to_close: Vec<PathBuf> = self
+        let under: Vec<PathBuf> = self
             .open_documents
             .iter()
             .filter(|url| {
@@ -6375,8 +6392,16 @@ impl WorkspaceModel {
             })
             .cloned()
             .collect();
-        for url in to_close {
-            self.close_document(&url);
+        for url in under {
+            let edited_since = self.open_session_snapshot(&url).is_some_and(|s| {
+                s.save_state != DocumentSaveState::Clean
+                    && !agreed.iter().any(|(seen, revision)| *seen == url && *revision == s.revision)
+            });
+            if edited_since {
+                self.process_disk_change(&url, true);
+            } else {
+                self.close_document(&url);
+            }
         }
         if let Some(pinned) = &self.pinned_build_target {
             let norm = standardize(pinned.clone());

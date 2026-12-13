@@ -630,7 +630,7 @@ fn a_move_or_trash_drops_the_activation_in_flight() {
             }
             _ => {
                 std::fs::remove_dir_all(&sub).unwrap();
-                model.close_documents_under(std::slice::from_ref(&sub));
+                model.close_documents_under(std::slice::from_ref(&sub), &[]);
                 a.clone()
             }
         };
@@ -788,4 +788,64 @@ fn save_as_onto_an_open_file_rebinds_or_protects_its_tab() {
             "b edited after save as\n"
         );
     }
+}
+
+fn open_state(model: &WorkspaceModel, url: &std::path::Path) -> Option<DocumentSaveState> {
+    let root = model.project_url.clone().unwrap();
+    let rel = WorkspaceModel::relative_path(url, &root).unwrap();
+    model.registered_sessions.iter().find(|s| s.path() == &rel).map(|s| s.snapshot().save_state)
+}
+
+/// A trash or a replacing copy or move runs on a worker while the window
+/// stays editable. When it finishes, a tab edited after the user confirmed
+/// keeps its text as a conflict with the disk; what the user agreed to
+/// discard (clean, or unsaved and unchanged since the prompt) closes.
+#[test]
+fn a_worker_finish_keeps_a_tab_edited_after_the_prompt() {
+    let (mut model, _dir, [a, b, c]) = project("finish-dirty");
+    for url in [&a, &b, &c] {
+        activate(&mut model, url);
+    }
+    edit(&mut model, &c, "agreed draft\n");
+    let targets = vec![a.clone(), b.clone(), c.clone()];
+    let agreed = model.open_revisions_under(&targets);
+    assert_eq!(agreed.len(), 3);
+
+    // While the worker runs: a typed into, b untouched; a is trashed,
+    // b and c are replaced.
+    edit(&mut model, &a, "typed during the trash\n");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::write(&b, "replacement b\n").unwrap();
+    std::fs::write(&c, "replacement c\n").unwrap();
+    model.close_documents_under(&targets, &agreed);
+
+    assert_eq!(model.open_documents, vec![a.clone()]);
+    assert_eq!(open_state(&model, &a), Some(DocumentSaveState::Conflicted));
+    assert_eq!(open_state(&model, &b), None);
+    assert_eq!(open_state(&model, &c), None);
+    assert!(!a.exists());
+
+    // Closing the active c left a, the one tab, active. Keep Mine brings
+    // the typed text back.
+    assert_eq!(model.active_document_url.as_ref(), Some(&a));
+    assert_eq!(model.document_snapshot.as_ref().map(|s| s.save_state), Some(DocumentSaveState::Conflicted));
+    model.resolve_conflict(false);
+    assert_eq!(model.save_failure, None);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "typed during the trash\n");
+}
+
+/// The same for a replaced file: an agreed draft edited again during the
+/// copy stays open against the new disk text, which it does not overwrite.
+#[test]
+fn a_worker_finish_keeps_a_draft_edited_again_after_the_prompt() {
+    let (mut model, _dir, [a, _, _]) = project("finish-redirty");
+    activate(&mut model, &a);
+    edit(&mut model, &a, "agreed draft\n");
+    let agreed = model.open_revisions_under(std::slice::from_ref(&a));
+    edit(&mut model, &a, "agreed draft, then more\n");
+    std::fs::write(&a, "replacement a\n").unwrap();
+    model.close_documents_under(std::slice::from_ref(&a), &agreed);
+    assert_eq!(model.open_documents, vec![a.clone()]);
+    assert_eq!(open_state(&model, &a), Some(DocumentSaveState::Conflicted));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "replacement a\n");
 }
