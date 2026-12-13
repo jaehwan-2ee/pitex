@@ -160,6 +160,19 @@ final class WorkspaceFileOperationsTests: XCTestCase {
 
     // MARK: - TeX reference updater
 
+    private func plan(
+        _ files: [String: String],
+        _ oldPath: String,
+        _ newPath: String,
+        isDirectory: Bool = false,
+        existing: Set<String>,
+        buildRoot: String = ""
+    ) -> [TeXReferenceFileUpdate] {
+        TeXReferenceUpdater.planUpdates(
+            files: files, moves: [(oldPath, newPath, isDirectory)], existingPaths: existing, buildRootDirectory: buildRoot
+        )
+    }
+
     func testReferenceUpdaterRewritesIncludesGraphicsAndBibWhileIgnoringCommentsAndVerbatim() {
         let mainTex = """
         \\documentclass{article}
@@ -176,12 +189,9 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         \\input{chapters/intro2}
         \\end{document}
         """
-        let updates = TeXReferenceUpdater.planUpdates(
-            files: ["main.tex": mainTex],
-            oldPath: "chapters/intro.tex",
-            newPath: "sections/overview.tex",
-            isDirectory: false,
-            buildRootDirectory: ""
+        let updates = plan(
+            ["main.tex": mainTex], "chapters/intro.tex", "sections/overview.tex",
+            existing: ["main.tex", "chapters/intro.tex", "chapters/intro2.tex"]
         )
         XCTAssertEqual(updates.count, 1)
         XCTAssertEqual(updates[0].fileRelativePath, "main.tex")
@@ -206,13 +216,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
 
     func testReferenceUpdaterRewritesNonTexInputsLikeTikz() {
         let mainTex = "\\input{figures/diagram.tikz}\n"
-        let updates = TeXReferenceUpdater.planUpdates(
-            files: ["main.tex": mainTex],
-            oldPath: "figures/diagram.tikz",
-            newPath: "figures/chart.tikz",
-            isDirectory: false,
-            buildRootDirectory: ""
-        )
+        let updates = plan(["main.tex": mainTex], "figures/diagram.tikz", "figures/chart.tikz", existing: ["main.tex"])
         XCTAssertEqual(updates.count, 1)
         XCTAssertEqual(updates[0].updatedText, "\\input{figures/chart.tikz}\n")
     }
@@ -224,25 +228,14 @@ final class WorkspaceFileOperationsTests: XCTestCase {
         \\bibliography{refs/core, refs/extra}
         \\addbibresource[location=local]{refs/core.bib}
         """
-        let folderUpdates = TeXReferenceUpdater.planUpdates(
-            files: ["main.tex": mainTex],
-            oldPath: "figs",
-            newPath: "assets/figures",
-            isDirectory: true,
-            buildRootDirectory: ""
-        )
+        let existing: Set<String> = ["main.tex", "figs/plot.png", "figs/diagram.pdf", "refs/core.bib", "refs/extra.bib"]
+        let folderUpdates = plan(["main.tex": mainTex], "figs", "assets/figures", isDirectory: true, existing: existing)
         XCTAssertEqual(folderUpdates.count, 1)
         XCTAssertEqual(folderUpdates[0].replacementCount, 2)
         XCTAssertTrue(folderUpdates[0].updatedText.contains("\\includegraphics[width=0.8\\textwidth]{assets/figures/plot.png}"))
         XCTAssertTrue(folderUpdates[0].updatedText.contains("\\includegraphics{assets/figures/diagram}"))
 
-        let bibUpdates = TeXReferenceUpdater.planUpdates(
-            files: ["main.tex": mainTex],
-            oldPath: "refs/core.bib",
-            newPath: "refs/primary.bib",
-            isDirectory: false,
-            buildRootDirectory: ""
-        )
+        let bibUpdates = plan(["main.tex": mainTex], "refs/core.bib", "refs/primary.bib", existing: existing)
         XCTAssertEqual(bibUpdates.count, 1)
         XCTAssertEqual(bibUpdates[0].replacementCount, 2)
         XCTAssertTrue(bibUpdates[0].updatedText.contains("\\bibliography{refs/primary, refs/extra}"))
@@ -251,12 +244,9 @@ final class WorkspaceFileOperationsTests: XCTestCase {
 
     func testReferenceUpdaterResolvesRelativeToNonRootBuildDirectory() {
         let paperMain = "\\input{chapters/ch1}\n"
-        let updates = TeXReferenceUpdater.planUpdates(
-            files: ["paper/main.tex": paperMain],
-            oldPath: "paper/chapters/ch1.tex",
-            newPath: "paper/chapters/background.tex",
-            isDirectory: false,
-            buildRootDirectory: "paper"
+        let updates = plan(
+            ["paper/main.tex": paperMain], "paper/chapters/ch1.tex", "paper/chapters/background.tex",
+            existing: ["paper/main.tex"], buildRoot: "paper"
         )
         XCTAssertEqual(updates.count, 1)
         XCTAssertEqual(updates[0].updatedText, "\\input{chapters/background}\n")
@@ -265,10 +255,7 @@ final class WorkspaceFileOperationsTests: XCTestCase {
     func testReferenceUpdaterMatchesExtensionlessGraphicsOnlyForGraphicsFiles() {
         let mainTex = "\\input{plot}\n\\includegraphics{plot}\n\\includegraphics{data}\n"
         func plan(_ oldPath: String, _ newPath: String) -> String? {
-            TeXReferenceUpdater.planUpdates(
-                files: ["main.tex": mainTex], oldPath: oldPath, newPath: newPath,
-                isDirectory: false, buildRootDirectory: ""
-            ).first?.updatedText
+            self.plan(["main.tex": mainTex], oldPath, newPath, existing: ["main.tex", "data.csv"]).first?.updatedText
         }
         XCTAssertEqual(plan("plot.tex", "chart.tex"), "\\input{chart}\n\\includegraphics{plot}\n\\includegraphics{data}\n")
         XCTAssertNil(plan("data.csv", "table.csv"))
@@ -277,24 +264,84 @@ final class WorkspaceFileOperationsTests: XCTestCase {
     }
 
     func testReferenceUpdaterIgnoresTargetsAboveTheProject() {
-        let local = TeXReferenceUpdater.planUpdates(
-            files: ["main.tex": "\\input{../plot}\n\\input{plot}\n"],
-            oldPath: "plot.tex", newPath: "chart.tex", isDirectory: false, buildRootDirectory: ""
-        )
+        let local = plan(["main.tex": "\\input{../plot}\n\\input{plot}\n"], "plot.tex", "chart.tex", existing: ["main.tex"])
         XCTAssertEqual(local.first?.updatedText, "\\input{../plot}\n\\input{chart}\n")
         XCTAssertEqual(local.first?.replacementCount, 1)
 
-        let nested = TeXReferenceUpdater.planUpdates(
-            files: ["build/main.tex": "\\input{../fig}\n\\input{../../fig}\n"],
-            oldPath: "fig.tex", newPath: "figure.tex", isDirectory: false, buildRootDirectory: "build"
+        let nested = plan(
+            ["build/main.tex": "\\input{../fig}\n\\input{../../fig}\n"], "fig.tex", "figure.tex",
+            existing: ["build/main.tex"], buildRoot: "build"
         )
         XCTAssertEqual(nested.first?.updatedText, "\\input{../figure}\n\\input{../../fig}\n")
 
-        let folder = TeXReferenceUpdater.planUpdates(
-            files: ["build/main.tex": "\\includegraphics{../figs/a.png}\n\\includegraphics{../../figs/a.png}\n"],
-            oldPath: "figs", newPath: "assets", isDirectory: true, buildRootDirectory: "build"
+        let folder = plan(
+            ["build/main.tex": "\\includegraphics{../figs/a.png}\n\\includegraphics{../../figs/a.png}\n"], "figs", "assets",
+            isDirectory: true, existing: ["build/main.tex", "figs/a.png"], buildRoot: "build"
         )
         XCTAssertEqual(folder.first?.updatedText, "\\includegraphics{../assets/a.png}\n\\includegraphics{../../figs/a.png}\n")
+    }
+
+    // MAC-23: TeX reads `\input{old}` from the main document's folder, so moving a
+    // same-named file beside the including file changes nothing the paper reads.
+    func testReferenceUpdaterLeavesAShadowedInputAlone() {
+        let files = ["main.tex": "\\input{sub/body}\n", "sub/body.tex": "\\input{old}\n"]
+        let existing: Set<String> = ["main.tex", "sub/body.tex", "old.tex", "sub/old.tex"]
+        XCTAssertEqual(plan(files, "sub/old.tex", "sub/new.tex", existing: existing), [])
+        XCTAssertEqual(plan(files, "old.tex", "new.tex", existing: existing).map(\.updatedText), ["\\input{new}\n"])
+        // Without a root `old.tex` the nested one is still not what TeX reads.
+        XCTAssertEqual(plan(files, "sub/old.tex", "sub/new.tex", existing: ["main.tex", "sub/body.tex", "sub/old.tex"]), [])
+    }
+
+    // MAC-23: an extensionless figure follows only the file both engines would pick.
+    func testReferenceUpdaterFollowsTheFigureTheCompilerPicks() {
+        let files = ["main.tex": "\\includegraphics{plot}\n"]
+        let both: Set<String> = ["main.tex", "plot.pdf", "plot.png"]
+        XCTAssertEqual(plan(files, "plot.png", "chart.png", existing: both), [])
+        XCTAssertEqual(plan(files, "plot.pdf", "chart.pdf", existing: both).first?.updatedText, "\\includegraphics{chart}\n")
+        // The new bare name would read another file, so the extension is written out.
+        XCTAssertEqual(
+            plan(files, "plot.png", "chart.png", existing: ["main.tex", "plot.png", "chart.pdf"]).first?.updatedText,
+            "\\includegraphics{chart.png}\n"
+        )
+        // A `\graphicspath` entry holding `plot.pdf` wins over `plot.png` beside the main document.
+        let withPath = ["main.tex": "\\graphicspath{{figs/}}\n\\includegraphics{plot}\n"]
+        XCTAssertEqual(plan(withPath, "plot.png", "chart.png", existing: ["main.tex", "plot.png", "figs/plot.pdf"]), [])
+        XCTAssertEqual(
+            plan(withPath, "plot.png", "chart.png", existing: ["main.tex", "plot.png"]).first?.updatedText,
+            "\\graphicspath{{figs/}}\n\\includegraphics{chart}\n"
+        )
+    }
+
+    // MAC-24: one call plans every move in order, each result feeding the next.
+    func testReferenceUpdaterFollowsChainedMovesInOneCall() {
+        let files = ["main.tex": "\\input{a}\n\\input{b}\n\\includegraphics{figs/p}\n"]
+        let existing: Set<String> = ["main.tex", "a.tex", "b.tex", "figs/p.png"]
+        let updates = TeXReferenceUpdater.planUpdates(
+            files: files,
+            moves: [
+                ("a.tex", "tmp.tex", false), ("b.tex", "a.tex", false), ("tmp.tex", "b.tex", false),
+                ("figs", "assets", true), ("assets/p.png", "assets/q.png", false),
+            ],
+            existingPaths: existing,
+            buildRootDirectory: ""
+        )
+        XCTAssertEqual(updates.map(\.updatedText), ["\\input{b}\n\\input{a}\n\\includegraphics{assets/q}\n"])
+        XCTAssertEqual(updates.first?.edits.map(\.oldTarget), ["a", "b", "figs/p"])
+    }
+
+    // MAC-24: moving many figures plans once and touches only the files that name them.
+    func testReferenceUpdaterPlansManyMovesTogether() {
+        let names = (0..<64).map { "fig\($0).png" }
+        var files = ["main.tex": "\\includegraphics{fig7}\n"]
+        for index in 0..<50 { files["ch\(index).tex"] = String(repeating: "text \\input{other}\n", count: 200) }
+        let updates = TeXReferenceUpdater.planUpdates(
+            files: files,
+            moves: names.map { ($0, "figures/" + $0, false) },
+            existingPaths: Set(names + Array(files.keys)),
+            buildRootDirectory: ""
+        )
+        XCTAssertEqual(updates.map(\.fileRelativePath), ["main.tex"])
+        XCTAssertEqual(updates.first?.updatedText, "\\includegraphics{figures/fig7}\n")
     }
 
     // MARK: - Conflict planning

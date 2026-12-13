@@ -248,26 +248,78 @@ public enum TeXReferenceUpdater {
         "lstlisting", "lstlisting*", "minted", "comment",
     ]
 
+    /// The reference edits for `moves`, applied in order: each file is
+    /// scanned once and each reference followed through every move.
+    /// `existingPaths` lists the project's files before the first move. A
+    /// reference is changed only when every file a build could read for it,
+    /// in the compiler's lookup order from the main document's folder
+    /// `buildRootDirectory`, is one being moved, and the new text reads the
+    /// same moved files afterwards.
     public static func planUpdates(
         files: [String: String],
-        oldPath: String,
-        newPath: String,
-        isDirectory: Bool,
+        moves: [(oldPath: String, newPath: String, isDirectory: Bool)],
+        existingPaths: Set<String>,
         buildRootDirectory: String
     ) -> [TeXReferenceFileUpdate] {
-        guard oldPath != newPath else { return [] }
+        let moves = moves.filter { $0.oldPath != $0.newPath }
+        guard !moves.isEmpty else { return [] }
+        var existing = existingPaths
+        for (step, move) in moves.enumerated() where !move.isDirectory {
+            if let original = originalPath(of: move.oldPath, before: step, moves: moves) { existing.insert(original) }
+        }
+        let graphicsPaths: [[String]] = [[]] + files.values.filter { $0.contains("\\graphicspath") }
+            .flatMap { SubmissionBundle.graphics(in: $0).graphicsPaths }
+        func exists(_ path: String, before step: Int) -> Bool {
+            originalPath(of: path, before: step, moves: moves).map(existing.contains) ?? false
+        }
+        func reads(_ target: String, _ kind: CommandKind, before step: Int) -> [String] {
+            let exists = { exists($0, before: step) }
+            switch kind {
+            case .texInclude:
+                return TeXLookupOrder.inputCandidates(target, mainDirectory: buildRootDirectory).first(where: exists).map { [$0] } ?? []
+            case .bibliographyList, .bibResource:
+                let names = kind == .bibResource || target.hasSuffix(".bib") ? [target] : [target + ".bib", target]
+                return names.compactMap { resolve($0, relativeTo: buildRootDirectory) }.first(where: exists).map { [$0] } ?? []
+            case .graphics:
+                return SubmissionBundle.graphicFiles(
+                    target, mainDirectory: buildRootDirectory, graphicsPaths: graphicsPaths, exists: exists
+                )
+            }
+        }
+        func rewrite(_ target: String, _ kind: CommandKind) -> String? {
+            guard !target.isEmpty, !target.hasPrefix("/") else { return nil }
+            var current = target
+            guard var direct = resolve(current, relativeTo: buildRootDirectory) else { return nil }
+            for (step, move) in moves.enumerated() {
+                // Only the name as written, or it plus the extension TeX adds, can be rewritten.
+                guard move.isDirectory ? direct.hasPrefix(move.oldPath + "/")
+                          : move.oldPath == direct || move.oldPath.hasPrefix(direct + ".") else { continue }
+                let before = reads(current, kind, before: step)
+                let after = before.compactMap { moved($0, by: move) }
+                guard let file = before.first, after.count == before.count else { continue }
+                var choices: [String] = []
+                if file == direct {
+                    choices = [after[0]]
+                } else if file.hasPrefix(direct), case let added = String(file.dropFirst(direct.count)), added.hasPrefix(".") {
+                    // TeX added `added` to the name as written; keep it implied when the new name has it too.
+                    if after[0].lowercased().hasSuffix(added.lowercased()) { choices.append(String(after[0].dropLast(added.count))) }
+                    choices.append(after[0])
+                }
+                let dotSlash = current.hasPrefix("./")
+                if let next = choices.map({ formatReplacement($0, relativeTo: buildRootDirectory, dotSlash: dotSlash) })
+                    .first(where: { reads($0, kind, before: step + 1) == after }),
+                   let resolved = resolve(next, relativeTo: buildRootDirectory) {
+                    current = next
+                    direct = resolved
+                }
+            }
+            return current == target ? nil : current
+        }
+
         var updates: [TeXReferenceFileUpdate] = []
         for filePath in files.keys.sorted() {
             guard let text = files[filePath] else { continue }
-            let fileDir = WorkspacePathRules.parentDirectory(of: filePath)
-            let edits = findEdits(
-                in: text,
-                fileDirectory: fileDir,
-                buildRootDirectory: buildRootDirectory,
-                oldPath: oldPath,
-                newPath: newPath,
-                isDirectory: isDirectory
-            )
+            let edits = findEdits(in: text, rewrite: rewrite)
             guard !edits.isEmpty else { continue }
             let ns = NSMutableString(string: text)
             for edit in edits.sorted(by: { $0.utf16Location > $1.utf16Location }) {
@@ -282,13 +334,34 @@ public enum TeXReferenceUpdater {
         return updates
     }
 
+    /// Where `path` is moved to by `move`, or nil when the move leaves it alone.
+    private static func moved(_ path: String, by move: (oldPath: String, newPath: String, isDirectory: Bool)) -> String? {
+        if path == move.oldPath { return move.newPath }
+        guard move.isDirectory, path.hasPrefix(move.oldPath + "/") else { return nil }
+        return move.newPath + path.dropFirst(move.oldPath.count)
+    }
+
+    /// The path, before any of `moves`, of what is at `path` once the
+    /// first `step` moves are done; nil when one of them emptied that path.
+    private static func originalPath(
+        of path: String,
+        before step: Int,
+        moves: [(oldPath: String, newPath: String, isDirectory: Bool)]
+    ) -> String? {
+        var path = path
+        for move in moves[..<step].reversed() {
+            if let back = moved(path, by: (move.newPath, move.oldPath, move.isDirectory)) {
+                path = back
+            } else if moved(path, by: move) != nil {
+                return nil
+            }
+        }
+        return path
+    }
+
     private static func findEdits(
         in source: String,
-        fileDirectory: String,
-        buildRootDirectory: String,
-        oldPath: String,
-        newPath: String,
-        isDirectory: Bool
+        rewrite: (String, CommandKind) -> String?
     ) -> [TeXReferenceEdit] {
         let bytes = Array(source.utf8)
         var edits: [TeXReferenceEdit] = []
@@ -378,12 +451,7 @@ public enum TeXReferenceUpdater {
                         while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
                         if trimStart < trimEnd {
                             let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
-                            if let replacement = rewriteTarget(
-                                target, kind: kind,
-                                buildRootDirectory: buildRootDirectory,
-                                fileDirectory: fileDirectory,
-                                oldPath: oldPath, newPath: newPath, isDirectory: isDirectory
-                            ), replacement != target {
+                            if let replacement = rewrite(target, kind), replacement != target {
                                 let utf16Start = utf16Offset(in: source, utf8Offset: trimStart)
                                 let utf16End = utf16Offset(in: source, utf8Offset: trimEnd)
                                 edits.append(TeXReferenceEdit(
@@ -406,12 +474,7 @@ public enum TeXReferenceUpdater {
                 while trimEnd > trimStart, isWhitespace(bytes[trimEnd - 1]) { trimEnd -= 1 }
                 if trimStart < trimEnd, !rawContent.contains("\\") {
                     let target = String(decoding: bytes[trimStart..<trimEnd], as: UTF8.self)
-                    if let replacement = rewriteTarget(
-                        target, kind: kind,
-                        buildRootDirectory: buildRootDirectory,
-                        fileDirectory: fileDirectory,
-                        oldPath: oldPath, newPath: newPath, isDirectory: isDirectory
-                    ), replacement != target {
+                    if let replacement = rewrite(target, kind), replacement != target {
                         let utf16Start = utf16Offset(in: source, utf8Offset: trimStart)
                         let utf16End = utf16Offset(in: source, utf8Offset: trimEnd)
                         edits.append(TeXReferenceEdit(
@@ -428,100 +491,6 @@ public enum TeXReferenceUpdater {
         }
         return edits
     }
-
-    private static func rewriteTarget(
-        _ target: String,
-        kind: CommandKind,
-        buildRootDirectory: String,
-        fileDirectory: String,
-        oldPath: String,
-        newPath: String,
-        isDirectory: Bool
-    ) -> String? {
-        guard !target.isEmpty, !target.hasPrefix("/") else { return nil }
-        let hasDotSlash = target.hasPrefix("./")
-        let bases = buildRootDirectory == fileDirectory ? [buildRootDirectory] : [buildRootDirectory, fileDirectory]
-
-        switch kind {
-        case .texInclude:
-            return rewriteWithDefaultExtension(
-                target, defaultExt: "tex", hasDotSlash: hasDotSlash, bases: bases,
-                oldPath: oldPath, newPath: newPath, isDirectory: isDirectory
-            )
-        case .bibliographyList, .bibResource:
-            return rewriteWithDefaultExtension(
-                target, defaultExt: "bib", hasDotSlash: hasDotSlash, bases: bases,
-                oldPath: oldPath, newPath: newPath, isDirectory: isDirectory
-            )
-        case .graphics:
-            let oldExt = (oldPath as NSString).pathExtension
-            let hasExt = !(target as NSString).pathExtension.isEmpty
-            for base in bases {
-                guard let resolved = resolve(target, relativeTo: base) else { continue }
-                if isDirectory {
-                    if resolved.hasPrefix(oldPath + "/") {
-                        let suffix = String(resolved.dropFirst(oldPath.count + 1))
-                        let updatedFull = newPath + "/" + suffix
-                        return formatReplacement(updatedFull, relativeTo: base, dotSlash: hasDotSlash)
-                    }
-                } else {
-                    let oldStem = oldExt.isEmpty ? oldPath : String(oldPath.dropLast(oldExt.count + 1))
-                    if resolved == oldPath {
-                        return formatReplacement(newPath, relativeTo: base, dotSlash: hasDotSlash)
-                    }
-                    if !hasExt && resolved == oldStem && graphicsExtensions.contains(oldExt.lowercased()) {
-                        let newExt = (newPath as NSString).pathExtension
-                        let newStem = newExt.isEmpty ? newPath : String(newPath.dropLast(newExt.count + 1))
-                        return formatReplacement(newStem, relativeTo: base, dotSlash: hasDotSlash)
-                    }
-                }
-            }
-            return nil
-        }
-    }
-
-    private static func rewriteWithDefaultExtension(
-        _ target: String,
-        defaultExt: String,
-        hasDotSlash: Bool,
-        bases: [String],
-        oldPath: String,
-        newPath: String,
-        isDirectory: Bool
-    ) -> String? {
-        let dotExt = "." + defaultExt
-        let hadDefaultExt = target.lowercased().hasSuffix(dotExt)
-        let candidates: [(path: String, stripDefaultExt: Bool)] = hadDefaultExt
-            ? [(target, false)]
-            : [(target, false), (target + dotExt, true)]
-        for base in bases {
-            for candidate in candidates {
-                guard let resolved = resolve(candidate.path, relativeTo: base) else { continue }
-                if isDirectory {
-                    guard resolved.hasPrefix(oldPath + "/") else { continue }
-                    let suffix = String(resolved.dropFirst(oldPath.count + 1))
-                    let updatedFull = newPath + "/" + suffix
-                    let formatted = formatReplacement(updatedFull, relativeTo: base, dotSlash: hasDotSlash)
-                    if candidate.stripDefaultExt && formatted.lowercased().hasSuffix(dotExt) {
-                        return String(formatted.dropLast(dotExt.count))
-                    }
-                    return formatted
-                } else if resolved == oldPath {
-                    let formatted = formatReplacement(newPath, relativeTo: base, dotSlash: hasDotSlash)
-                    if candidate.stripDefaultExt && formatted.lowercased().hasSuffix(dotExt) {
-                        return String(formatted.dropLast(dotExt.count))
-                    }
-                    return formatted
-                }
-            }
-        }
-        return nil
-    }
-
-    /// Extensions graphicx tries for an extensionless `\includegraphics` target.
-    private static let graphicsExtensions: Set<String> = [
-        "pdf", "png", "jpg", "jpeg", "mps", "jbig2", "jb2", "eps", "ps", "bmp",
-    ]
 
     /// The project-relative path `target` names from `baseDirectory`, or nil when it climbs above the project.
     private static func resolve(_ target: String, relativeTo baseDirectory: String) -> String? {
