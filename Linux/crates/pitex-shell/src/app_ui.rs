@@ -38,7 +38,7 @@ use project_core::search::SearchOptions;
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
     ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectSearchFile, ReferencePreview, RenameError,
-    SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP,
+    ReplaceError, SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP, READ_ONLY_PROJECT,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -3499,6 +3499,7 @@ impl AppState {
                 let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 tr1(lang, "navigation.rename_dirty", &name)
             }
+            RenameError::ReadOnly => READ_ONLY_PROJECT.into(),
         }
     }
 
@@ -3943,6 +3944,7 @@ impl AppState {
                     self.toast(&note);
                 }
             }
+            TodoEditOutcome::ReadOnly => self.toast(READ_ONLY_PROJECT),
             TodoEditOutcome::Buffer(..) | TodoEditOutcome::Saved => {}
         }
     }
@@ -14210,7 +14212,12 @@ impl AppState {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
-        if let Ok(done) = self.model.replace_in_project(&files, &options, &replacement, editor_text) {
+        let replaced = self.model.replace_in_project(&files, &options, &replacement, editor_text);
+        if let Err(ReplaceError::ReadOnly) = replaced {
+            self.toast(READ_ONLY_PROJECT);
+            self.project_search.note = Some(READ_ONLY_PROJECT.into());
+        }
+        if let Ok(done) = replaced {
             if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
                 crate::search::apply_utf16_edits(editor.buffer(), &done.active_edits);
                 self.refresh_after_document_change();

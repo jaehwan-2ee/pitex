@@ -270,6 +270,8 @@ pub enum RenameError {
     /// An open file other than the active one uses the label and has
     /// unsaved changes.
     Dirty(PathBuf),
+    /// The project was opened read-only.
+    ReadOnly,
 }
 
 /// The last project index with each source ID's file, the root's ID and
@@ -326,6 +328,8 @@ pub enum TodoEditOutcome {
     Dirty,
     /// The file could not be read, or the save did not land.
     Failed,
+    /// The project was opened read-only: nothing was written.
+    ReadOnly,
 }
 
 impl From<DiskTransform> for TodoEditOutcome {
@@ -334,7 +338,8 @@ impl From<DiskTransform> for TodoEditOutcome {
             DiskTransform::Saved => Self::Saved,
             DiskTransform::Dirty => Self::Dirty,
             DiskTransform::Unchanged => Self::Stale,
-            DiskTransform::Failed => Self::Failed,
+            DiskTransform::Failed | DiskTransform::Outside => Self::Failed,
+            DiskTransform::ReadOnly => Self::ReadOnly,
         }
     }
 }
@@ -349,6 +354,11 @@ enum DiskTransform {
     Unchanged,
     /// The file could not be read, or the save did not land.
     Failed,
+    /// The project was opened read-only: never written.
+    ReadOnly,
+    /// The path leads out of the project, through a link or a linked
+    /// folder put in place since the file was listed: never written.
+    Outside,
 }
 
 /// What a file's cached TODO rows were parsed from.
@@ -394,6 +404,17 @@ pub struct ProjectReplace {
     /// Files whose text changed after the preview, left alone.
     pub changed: Vec<PathBuf>,
 }
+
+/// Why Replace all wrote nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceError {
+    InvalidPattern(InvalidPattern),
+    /// The project was opened read-only.
+    ReadOnly,
+}
+
+/// What every project-wide write answers in a project opened read-only.
+pub const READ_ONLY_PROJECT: &str = "This project was opened read-only.";
 
 #[derive(Debug)]
 pub enum WorkspaceOpenError {
@@ -3512,6 +3533,9 @@ impl WorkspaceModel {
     /// Returns why the file could not be written.
     pub fn create_document(&mut self, format: NewDocumentFormat, sink: Sender<WorkspaceMessage>) -> Option<String> {
         let root = self.project_url.clone()?;
+        if !self.read_write {
+            return Some(READ_ONLY_PROJECT.into());
+        }
         // Name choice and write as one step against a remote sync commit —
         // the ticket ends with the write so `activate_document` can take
         // its own later.
@@ -3754,6 +3778,9 @@ impl WorkspaceModel {
             }
             if snapshot.save_state != DocumentSaveState::Dirty {
                 continue;
+            }
+            if !self.read_write {
+                return Some(READ_ONLY_PROJECT.into());
             }
             // Synchronous — builds and agent runs need the files on disk
             // before they start — but serialized behind any in-flight save.
@@ -4474,11 +4501,30 @@ impl WorkspaceModel {
         })
     }
 
-    /// Rewrites a non-active file: reads disk, applies `transform` (`None`
-    /// leaves the file alone), saves atomically against the read baseline,
-    /// then runs the usual external-change pass so a clean open session
-    /// adopts it. A dirty session for the file refuses the write.
+    /// Rewrites a non-active project file: the one write step of Replace
+    /// all, Rename Label, TODO rows and reference updates. It checks, as it
+    /// writes, the project's write lease and that `url`, links and linked
+    /// folders resolved, still leads into the project: one put in place
+    /// since the file was listed would carry the write out of it.
     fn transform_file_on_disk(
+        &mut self,
+        url: &Path,
+        transform: impl FnOnce(&str) -> Option<String>,
+    ) -> DiskTransform {
+        if !self.read_write {
+            return DiskTransform::ReadOnly;
+        }
+        if !self.project_url.as_ref().is_some_and(|root| Self::relative_path(url, root).is_ok()) {
+            return DiskTransform::Outside;
+        }
+        self.rewrite_on_disk(url, transform)
+    }
+
+    /// Reads `url`, applies `transform` (`None` leaves the file alone),
+    /// saves atomically against the read baseline, then runs the usual
+    /// external-change pass so a clean open session adopts it. A dirty
+    /// session for the file refuses the write.
+    fn rewrite_on_disk(
         &mut self,
         url: &Path,
         transform: impl FnOnce(&str) -> Option<String>,
@@ -4589,22 +4635,31 @@ impl WorkspaceModel {
     /// Replace all in `files`, each with the `text_hash` of the text its
     /// preview searched. A file whose current text no longer has that hash
     /// is left alone and reported as changed, so only previewed text changes.
+    /// So is a file whose listed path no longer resolves to itself: files
+    /// are listed by their real paths, so a link put in place since the
+    /// preview leads to another file, even one with the previewed bytes.
     /// The active document comes back as one editor edit; every other
     /// file goes through the safe disk path, which skips unsaved sessions.
     /// `editor_text` is the active buffer's text: its edit's offsets must
     /// match the buffer, which can run ahead of the session snapshot while
-    /// an edit is pending.
+    /// an edit is pending. A project opened read-only changes nothing.
     pub fn replace_in_project(
         &mut self,
         files: &[(PathBuf, DiskContentHash)],
         options: &SearchOptions,
         replacement: &str,
         editor_text: Option<String>,
-    ) -> Result<ProjectReplace, InvalidPattern> {
-        let compiled = CompiledSearch::compile(options)?;
+    ) -> Result<ProjectReplace, ReplaceError> {
+        if !self.read_write {
+            return Err(ReplaceError::ReadOnly);
+        }
+        let compiled = CompiledSearch::compile(options).map_err(ReplaceError::InvalidPattern)?;
         let mut done = ProjectReplace::default();
         // A preview can outlive its project: write only the open project's files.
-        let files: Vec<_> = files.iter().filter(|(url, _)| self.project_files.contains(url)).collect();
+        let files: Vec<_> = {
+            let listed: HashSet<&PathBuf> = self.project_files.iter().collect();
+            files.iter().filter(|(url, _)| listed.contains(url)).collect()
+        };
         for (url, previewed) in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
@@ -4618,6 +4673,10 @@ impl WorkspaceModel {
                     done.files += 1;
                     done.matches += count;
                 }
+                continue;
+            }
+            if standardize(url.clone()) != *url {
+                done.changed.push(url.clone());
                 continue;
             }
             let (mut count, mut changed) = (0, false);
@@ -4635,7 +4694,7 @@ impl WorkspaceModel {
                     done.matches += count;
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
-                DiskTransform::Failed => done.failed.push(url.clone()),
+                DiskTransform::Failed | DiskTransform::ReadOnly | DiskTransform::Outside => done.failed.push(url.clone()),
                 DiskTransform::Unchanged if changed => done.changed.push(url.clone()),
                 DiskTransform::Unchanged => {}
             }
@@ -4774,6 +4833,9 @@ impl WorkspaceModel {
     /// Rename Label, first step: the checks that read no file, then every
     /// project .tex file but the active one with its `live_text`.
     pub fn rename_label_inputs(&self, old: &str, new: &str) -> Result<Vec<(PathBuf, Option<String>)>, RenameError> {
+        if !self.read_write {
+            return Err(RenameError::ReadOnly);
+        }
         if !ProjectLanguageIndex::is_valid_label(new) {
             return Err(RenameError::Invalid);
         }
@@ -4852,7 +4914,7 @@ impl WorkspaceModel {
                     done.skipped.push(url);
                     continue;
                 }
-                DiskTransform::Failed => {
+                DiskTransform::Failed | DiskTransform::ReadOnly | DiskTransform::Outside => {
                     done.failed.push(url);
                     continue;
                 }
@@ -4931,7 +4993,12 @@ impl WorkspaceModel {
     /// Appends BibTeX `entries` to `url`, which the editor is not showing:
     /// into its session while that holds unsaved edits, else on disk,
     /// creating the file when missing. True when the file was created.
+    /// The library may lie outside the project (linked, or found on
+    /// BIBINPUTS), so of the project's write checks only the lease applies.
     pub fn append_bibliography(&mut self, url: &Path, entries: &[String]) -> Result<bool, String> {
+        if !self.read_write {
+            return Err(READ_ONLY_PROJECT.into());
+        }
         let failed = || format!("{} could not be written", url.display());
         if let Some(snapshot) = self.open_session_snapshot(url).filter(|s| s.save_state != DocumentSaveState::Clean) {
             let session = self.session_for_url(url).filter(|_| snapshot.save_state == DocumentSaveState::Dirty);
@@ -4943,12 +5010,12 @@ impl WorkspaceModel {
             return Ok(false);
         }
         if url.exists() {
-            return match self.transform_file_on_disk(url, |disk| Some(BibliographyImport::appending(entries, disk))) {
+            return match self.rewrite_on_disk(url, |disk| Some(BibliographyImport::appending(entries, disk))) {
                 DiskTransform::Saved => {
                     self.push_remote();
                     Ok(false)
                 }
-                DiskTransform::Dirty | DiskTransform::Unchanged | DiskTransform::Failed => Err(failed()),
+                _ => Err(failed()),
             };
         }
         let outcome = {
