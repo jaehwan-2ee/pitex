@@ -2785,8 +2785,17 @@ impl AppState {
         if self.show_if_owned(&path) {
             return;
         }
-        // Another Pitex window (a separate process) may own the project.
-        if crate::window_ipc::offer_to_other_windows(&path) {
+        // Another Pitex window (a separate process) may own the project;
+        // ask off the GTK thread and come back only when none took it.
+        crate::window_ipc::offer_to_other_windows(path, |path| {
+            with_app_state_mut(move |st| st.open_unclaimed(path))
+        });
+    }
+
+    /// `open_routed` after no other window took `path`; this window may
+    /// have opened its project while the lookup ran, so ask it again.
+    fn open_unclaimed(&mut self, path: PathBuf) {
+        if self.show_if_owned(&path) {
             return;
         }
         let loading = matches!(self.model.phase, WorkspacePhase::Loading(_));
