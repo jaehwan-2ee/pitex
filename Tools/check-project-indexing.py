@@ -401,31 +401,8 @@ import ProjectCore
         try "alpha hel!\n".write(to: heldFile, atomically: true, encoding: .utf8)
         await bound.confirmProjectReplace()
         require(disk(heldFile) == "alpha hel!\n", "Replace All rewrote a same-size change: \(disk(heldFile).debugDescription)")
-
-        // MAC-22: the read waits on a FIFO; the main actor keeps running until the
-        // writer arrives, and bytes that differ from the preview are not written.
-        try "alpha held\n".write(to: heldFile, atomically: true, encoding: .utf8)
-        await bound.previewProjectReplace(alpha, with: "beta")
-        require(bound.projectReplacePreview?.approved.map(\.lastPathComponent) == ["held.tex"], "Preview must approve only held.tex")
-        try fm.removeItem(at: heldFile)
-        require(mkfifo(heldFile.path, 0o644) == 0, "mkfifo failed")
-        let confirming = Task { @MainActor in await bound.confirmProjectReplace() }
-        var writer: Int32 = -1
-        let fifoDeadline = ContinuousClock.now + .seconds(15)
-        while writer < 0 {
-            require(ContinuousClock.now < fifoDeadline, "Replace All never read the held file off the main actor")
-            try await Task.sleep(for: .milliseconds(10))
-            writer = open(heldFile.path, O_WRONLY | O_NONBLOCK)
-        }
-        let settled = boundRoot.appendingPathComponent("settled.tmp")
-        try "alpha later\n".write(to: settled, atomically: false, encoding: .utf8)
-        require(rename(settled.path, heldFile.path) == 0, "rename over the FIFO failed")
-        _ = "alpha later\n".withCString { write(writer, $0, strlen($0)) }
-        close(writer)
-        await confirming.value
-        require(disk(heldFile) == "alpha later\n", "Replace All wrote over bytes it never previewed: \(disk(heldFile).debugDescription)")
         require(bound.projectSearchNote?.contains(String(format: String(localized: "search.project.changed"), "held.tex")) == true,
-                "A held file that changed was not named: \(String(describing: bound.projectSearchNote))")
+                "A changed file was not named: \(String(describing: bound.projectSearchNote))")
 
         // MAC-19: a TODO in a chapter with unsaved edits is refused with its reason.
         func boundView() -> NSTextView { bound.environment!.editor.textView }

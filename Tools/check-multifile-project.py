@@ -272,6 +272,8 @@ import SyncTeXCore
             let owners = WorkspaceModel()
             var failures: [String] = []
             owners.failureAlertProbe = { failures.append($0) }
+            // A Save Changes prompt would wait for a click that never comes.
+            owners.saveChangesChoice = { names in print("FAIL unexpected Save Changes prompt for", names); fflush(nil); exit(1) }
             let fm = FileManager.default
             let ownersA = root.appendingPathComponent("owners/a/main.tex")
             let otherA = root.appendingPathComponent("owners/a/other.tex")
@@ -562,4 +564,16 @@ MainTarget.
                     *[str(p) for p in (repo / 'Mac/Sources').rglob('*.swift') if p != app_main],
                     *[str(p) for p in products.glob('*.o')], '-o', str(executable)], check=True)
     env = {**os.environ, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'PI_AGENT_PATH': '/usr/bin/false', 'PI_CODING_AGENT_DIR': str(root / 'pi')}
-    subprocess.run([str(executable), str(root), *sys.argv[2:]], env=env, check=True, timeout=300)
+    harness = subprocess.Popen([str(executable), str(root), *sys.argv[2:]], env=env)
+    try:
+        status = harness.wait(timeout=300)
+    except subprocess.TimeoutExpired:
+        # Print where it hangs before it goes.
+        report = root / 'hang.txt'
+        subprocess.run(['/usr/bin/sample', str(harness.pid), '3', '-file', str(report)], timeout=60)
+        if report.exists():
+            print(report.read_text()[:20000])
+        harness.kill()
+        raise
+    if status:
+        sys.exit(status)
