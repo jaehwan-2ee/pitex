@@ -153,14 +153,18 @@ struct TeXProjectResolver {
         let isMain: Bool
         let rootHint: String?
         let rawLinks: [RawLink]
-        let graphicsNames: [String]
-        let graphicsPaths: [String]
+        let graphics: [SubmissionBundle.Graphic]
+        /// Every `\graphicspath` list the file sets, in source order.
+        let graphicsPaths: [[String]]
     }
 
+    /// A parse of a file on disk, or, with `source`, of an open tab's
+    /// unsaved text (its `mtime` is NaN, so it never matches a disk date).
     struct DiskEntry: Sendable {
         let mtime: Double
         let size: Int
         let info: FileInfo
+        var source: String? = nil
     }
 
     private var infos: [URL: FileInfo] = [:]
@@ -216,17 +220,14 @@ struct TeXProjectResolver {
             }
         }
         rawLinks += captures(addbibresourceRegex, in: commentFree).map { RawLink(name: $0, ext: "bib") }
-        let graphicsNames = captures(includegraphicsRegex, in: commentFree)
-        let graphicsPaths = captures(graphicspathRegex, in: commentFree).flatMap {
-            captures(bracedPathRegex, in: $0)
-        }
+        let graphics = SubmissionBundle.graphics(in: commentFree)
         return FileInfo(
             snapshot: parsed,
             isMain: hasDocumentClass,
             rootHint: rootHint,
             rawLinks: rawLinks,
-            graphicsNames: graphicsNames,
-            graphicsPaths: graphicsPaths
+            graphics: graphics.references,
+            graphicsPaths: graphics.graphicsPaths
         )
     }
 
@@ -239,13 +240,19 @@ struct TeXProjectResolver {
             return info
         }
         if let text = bufferTexts[file] {
+            // An unchanged draft is not parsed again on the next refresh.
+            if let entry = diskCache[file], entry.source == text {
+                infos[file] = entry.info
+                return entry.info
+            }
             guard let info = Self.parseFileInfo(file: file, text: text) else { return nil }
             infos[file] = info
+            diskCache[file] = DiskEntry(mtime: .nan, size: text.utf8.count, info: info, source: text)
             return info
         }
         let key = Self.diskKey(file)
         if let key, key.size > WorkspaceModel.maxTextBytes { return nil }
-        if let key, let entry = diskCache[file], entry.mtime == key.mtime, entry.size == key.size {
+        if let key, let entry = diskCache[file], entry.source == nil, entry.mtime == key.mtime, entry.size == key.size {
             infos[file] = entry.info
             return entry.info
         }
@@ -327,10 +334,11 @@ struct TeXProjectResolver {
     /// TeX resolves nested \input paths from the main document's working
     /// directory `base`. subfiles can additionally use local paths.
     private mutating func linkTarget(of name: String, ext: String, in file: URL, base: URL) -> URL? {
-        namedTarget(name, ext: ext, in: [base, file.deletingLastPathComponent()])
+        namedTarget(name, ext: ext, in: [base, file.deletingLastPathComponent()]).map { canonical($0) }
     }
 
-    /// The canonical first `name` in `directories`.
+    /// The first `name` in `directories`, under the name TeX opens it by: a
+    /// link keeps its own name, which a submission must ship it under.
     private mutating func namedTarget(_ name: String, ext: String, in directories: [URL]) -> URL? {
         guard !name.isEmpty, !(name as NSString).isAbsolutePath else { return nil }
         let pathExt = (name as NSString).pathExtension.lowercased()
@@ -339,7 +347,10 @@ struct TeXProjectResolver {
         for path in names {
             for directory in directories {
                 let candidate = directory.appendingPathComponent(path)
-                if Self.isReadableFile(candidate) { return canonical(candidate) }
+                guard Self.isReadableFile(candidate) else { continue }
+                let lexical = candidate.standardizedFileURL
+                // `..` after a linked folder leads elsewhere than its text says.
+                return canonical(lexical) == canonical(candidate) ? lexical : canonical(candidate)
             }
         }
         return nil
@@ -348,7 +359,7 @@ struct TeXProjectResolver {
     /// `direct_links` — include/bibliography targets of one file, resolved
     /// against the main document's directory first, then the including
     /// file's. Only existing files are returned, canonicalized.
-    private mutating func directLinks(of file: URL, base: URL, graphicsPaths: [String]? = nil) -> [URL] {
+    private mutating func directLinks(of file: URL, base: URL, graphicsPath: [String]? = nil, main: URL? = nil) -> [URL] {
         guard let info = fileInfo(file) else { return [] }
         var targets: [URL] = []
         var seenTargets = Set<URL>()
@@ -356,9 +367,9 @@ struct TeXProjectResolver {
             if let target = linkTarget(of: link.name, ext: link.ext, in: file, base: base),
                seenTargets.insert(target).inserted { targets.append(target) }
         }
-        if let graphicsPaths {
-            for name in info.graphicsNames {
-                if let target = graphic(name, in: file, base: base, mainGraphicsPaths: graphicsPaths),
+        if let graphicsPath {
+            for graphic in info.graphics {
+                if let target = self.graphic(graphic, in: file, base: base, mainGraphicsPath: graphicsPath, isMain: file == main),
                    seenTargets.insert(target).inserted { targets.append(target) }
             }
         }
@@ -382,10 +393,13 @@ struct TeXProjectResolver {
         var seen: Set<Visit> = [Visit(file: main, path: base)]
         var sources: [(file: URL, directories: [URL])] = []
         var bibStyles: [URL] = []
-        var graphicsPaths: [String] = []
+        // Every list a file sets, and none: where a figure's own file does
+        // not tell, any of them may be the one set last.
+        var graphicsPaths: [[String]] = [[]]
 
         while let (file, directories) = queue.popLast() {
-            let lookup = directories + [file.deletingLastPathComponent()]
+            // The folder the file really lies in: a linked folder cannot nest names without end.
+            let lookup = directories + [canonical(file).deletingLastPathComponent()]
             sources.append((file, lookup))
             guard let info = fileInfo(file) else { continue }
             for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
@@ -426,20 +440,25 @@ struct TeXProjectResolver {
         for (file, directories) in sources {
             guard let info = fileInfo(file) else { continue }
             for link in info.rawLinks where link.ext != "tex" {
-                if let target = linkTarget(of: link.name, ext: link.ext, in: file, base: base) {
+                if let target = namedTarget(link.name, ext: link.ext, in: [base, canonical(file).deletingLastPathComponent()]) {
                     push(target)
                 }
             }
             // `\includegraphics{#1}` in a style defines a macro; it names no figure.
             let isStyle = ["sty", "cls"].contains(file.pathExtension.lowercased())
-            // The file's own `\graphicspath` is the one in force where it is
-            // read; the others are a fallback for chapters that set none.
-            let searched = directories + (info.graphicsPaths + graphicsPaths).map { base.appendingPathComponent($0) }
-            for name in info.graphicsNames {
-                if let target = graphic(name, in: searched) {
-                    push(target)
-                } else if !missing.contains(name), !(isStyle && (name.contains("#") || name.contains("\\"))) {
-                    missing.append(name)
+            for graphic in info.graphics {
+                let lists: [[String]] = switch graphic.graphicsPath {
+                case let .declared(list): [list]
+                // TeX reads the main file first, with no list set.
+                case .inherited where file == main: [[]]
+                case .inherited, .unknown: graphicsPaths
+                }
+                let targets = graphicFiles(graphic.name, base: base, graphicsPaths: lists, directories: directories)
+                if !targets.isEmpty {
+                    targets.forEach(push)
+                } else if !missing.contains(graphic.name),
+                          !(isStyle && (graphic.name.contains("#") || graphic.name.contains("\\"))) {
+                    missing.append(graphic.name)
                 }
             }
         }
@@ -447,34 +466,53 @@ struct TeXProjectResolver {
     }
 
     /// Where TeX finds `\includegraphics{name}` written in `file` (Go to
-    /// Definition): the main document's and the file's directories, then
-    /// both files' `\graphicspath` entries.
+    /// Definition): under the `\graphicspath` in force at its first use
+    /// there, else the main document's last one.
     mutating func graphic(_ name: String, in file: URL, main: URL) -> URL? {
         let main = canonical(main)
-        return graphic(name, in: canonical(file), base: main.deletingLastPathComponent(),
-                       mainGraphicsPaths: fileInfo(main)?.graphicsPaths ?? [])
+        let file = canonical(file)
+        let graphic = fileInfo(file)?.graphics.first { $0.name == name }
+            ?? SubmissionBundle.Graphic(name: name, graphicsPath: .unknown)
+        return self.graphic(graphic, in: file, base: main.deletingLastPathComponent(),
+                            mainGraphicsPath: fileInfo(main)?.graphicsPaths.last ?? [], isMain: file == main)
     }
 
-    private mutating func graphic(_ name: String, in file: URL, base: URL, mainGraphicsPaths: [String]) -> URL? {
-        let searchDirectories = [base, file.deletingLastPathComponent()]
-            + mainGraphicsPaths.map { base.appendingPathComponent($0) }
-            + (fileInfo(file)?.graphicsPaths ?? []).map { base.appendingPathComponent($0) }
-        return graphic(name, in: searchDirectories).map { canonical($0) }
+    /// The one file a figure opens to: TeX's first candidate under the list
+    /// its file sets, else under `mainGraphicsPath`, the main file's last.
+    private mutating func graphic(
+        _ graphic: SubmissionBundle.Graphic, in file: URL, base: URL, mainGraphicsPath: [String], isMain: Bool
+    ) -> URL? {
+        let list = switch graphic.graphicsPath {
+        case let .declared(declared): declared
+        case .inherited where isMain: [String]()
+        case .inherited, .unknown: mainGraphicsPath
+        }
+        return graphicFiles(graphic.name, base: base, graphicsPaths: [list],
+                            directories: [file.deletingLastPathComponent()]).first.map { canonical($0) }
     }
 
-    /// The first file TeX would read for `name`, under the name it reads it
-    /// by: a link keeps its own name, which a flattened paper still uses.
-    private func graphic(_ name: String, in searchDirectories: [URL]) -> URL? {
-        let extensions = ["pdf", "png", "jpg", "jpeg", "eps", "svg"]
-        let known = extensions.contains((name as NSString).pathExtension.lowercased())
-        let names = known ? [name] : extensions.map { name + "." + $0 } + [name]
-        let candidates = searchDirectories.flatMap { directory in names.map { directory.appendingPathComponent($0) } }
-        return candidates.first { Self.isReadableFile($0) }?.standardizedFileURL
+    /// The files TeX may read for `\includegraphics{name}` with the main
+    /// document in `base`, in TeX's order (`TeXLookupOrder`), under the name it
+    /// reads them by: a link keeps its own name, which a flattened paper
+    /// still uses. `directories` (import paths, the including file's folder)
+    /// are searched after the `\graphicspath` entries.
+    private func graphicFiles(_ name: String, base: URL, graphicsPaths: [[String]], directories: [URL]) -> [URL] {
+        let prefixes = directories.filter { $0.standardizedFileURL != base.standardizedFileURL }.map { directory in
+            let from = base.standardizedFileURL.pathComponents
+            let to = directory.standardizedFileURL.pathComponents
+            let common = zip(from, to).prefix { $0 == $1 }.count
+            return (Array(repeating: "..", count: from.count - common) + to.dropFirst(common)).map { $0 + "/" }.joined()
+        }
+        var seen = Set<String>()
+        let unique = prefixes.filter { seen.insert($0).inserted }
+        // Paths relative to `/`, the root TeXLookupOrder keeps candidates under.
+        return SubmissionBundle.graphicFiles(
+            name,
+            mainDirectory: String(base.standardizedFileURL.path.dropFirst()),
+            graphicsPaths: graphicsPaths.map { $0 + unique },
+            exists: { Self.isReadableFile(URL(fileURLWithPath: "/" + $0)) }
+        ).map { URL(fileURLWithPath: "/" + $0) }
     }
-
-    private static let includegraphicsRegex = try? NSRegularExpression(pattern: #"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}"#)
-    private static let graphicspathRegex = try? NSRegularExpression(pattern: #"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}"#)
-    private static let bracedPathRegex = try? NSRegularExpression(pattern: #"\{([^}]+)\}"#)
 
     mutating func documentProject(active: URL?, main: URL?, root: URL?, files: [URL]) -> DocumentProject {
         guard let active, let root else { return DocumentProject() }
@@ -494,11 +532,12 @@ struct TeXProjectResolver {
         var links: [String: [String]] = [:]
         var seen = Set<URL>()
         var pending = [main]
-        let graphicsPaths = fileInfo(main)?.graphicsPaths ?? []
+        let graphicsPath = fileInfo(main)?.graphicsPaths.last ?? []
         while let file = pending.popLast() {
             guard seen.insert(file).inserted, file.pathExtension.lowercased() == "tex",
                   let path = relative(file) else { continue }
-            let children = directLinks(of: file, base: base, graphicsPaths: graphicsPaths).filter { available.contains($0) }
+            let children = directLinks(of: file, base: base, graphicsPath: graphicsPath, main: main)
+                .filter { available.contains($0) }
             links[path] = children.compactMap(relative)
             pending.append(contentsOf: children)
         }
