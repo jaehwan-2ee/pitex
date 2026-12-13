@@ -44,8 +44,10 @@ struct EmbeddedPreviewPublication: Sendable {
     /// whose metadata sits where the SyncTeX runner reads it.
     let synctex: URL?
     /// PDF bytes read off the main actor; nil when the artifact is missing,
-    /// not a PDF or outside the session directory.
+    /// not a PDF, outside the session directory or over the preview cap.
     let bytes: Data?
+    /// The artifact is over `WorkspaceModel.maxPreviewPDFBytes`, left unread.
+    var oversized = false
 }
 
 enum EmbeddedPreviewEvent: Sendable {
@@ -290,8 +292,9 @@ final class EmbeddedPreviewSession: @unchecked Sendable {
             guard let seq = wire.seq, let generation = wire.generation else { return nil }
             let pdf = URL(fileURLWithPath: wire.pdf ?? "").standardizedFileURL
             var info = stat()
-            let bytes: Data? = owns(pdf) && stat(pdf.path, &info) == 0
-                && info.st_size <= off_t(WorkspaceModel.maxPreviewPDFBytes)
+            let found = owns(pdf) && stat(pdf.path, &info) == 0
+            let oversized = found && info.st_size > off_t(WorkspaceModel.maxPreviewPDFBytes)
+            let bytes: Data? = found && !oversized
                 ? (try? Data(contentsOf: pdf)).flatMap {
                     $0.count <= WorkspaceModel.maxPreviewPDFBytes && $0.starts(with: Data("%PDF".utf8)) ? $0 : nil
                 } : nil
@@ -304,7 +307,7 @@ final class EmbeddedPreviewSession: @unchecked Sendable {
             return .published(EmbeddedPreviewPublication(
                 seq: seq, generation: generation, complete: wire.complete ?? false,
                 errors: wire.errors ?? 0, firstError: wire.firstError, warnings: wire.warnings, pdf: pdf,
-                synctex: synctex, bytes: bytes
+                synctex: synctex, bytes: bytes, oversized: oversized
             ))
         case "failed":
             return .failed(generation: wire.generation ?? 0, message: wire.message ?? "")
@@ -720,6 +723,8 @@ extension WorkspaceModel {
             }
             // seq 0: nothing publishable is current for it (a failed or
             // partial pass) — a failure message on screen stays.
+            // An over-cap PDF's note stays until the next edit is sent.
+            if case .unavailable = embeddedPreviewStatus { return }
             if seq != 0, generation >= state.ledger.generation, state.ledger.displayed?.complete ?? true {
                 setEmbeddedPreviewStatus(displayedEmbeddedStatus())
             }
@@ -757,6 +762,13 @@ extension WorkspaceModel {
               projectURL == session.root,
               buildSourceRelativePath() == session.mainRelative else {
             session.release(publication.seq)
+            // The older preview is not left on screen marked as updating with no reason.
+            if publication.oversized, projectURL == session.root, publication.generation >= state.ledger.generation {
+                setEmbeddedPreviewStatus(.unavailable(
+                    "\(publication.pdf.lastPathComponent) is larger than \(WorkspaceModel.maxPreviewPDFBytes / (1024 * 1024)) MB, "
+                        + "too large to preview. Build it and open the PDF in another PDF viewer."
+                ))
+            }
             return
         }
         switch state.ledger.accept(seq: publication.seq, generation: publication.generation,

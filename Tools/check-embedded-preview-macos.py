@@ -17,6 +17,7 @@ installation:
    the session artifact; an unsaved diverging edit refuses stale mapping.
 5. Open Externally writes a labeled copy of the displayed preview bytes;
    the detached preview renders the same artifact identity.
+   An over-cap publication sets an unavailable note that its idle keeps.
 6. Backend switch to compiler stops the session: helper process group and
    session directory die; SIGSTOP'd helper leaves the UI responsive with a
    bounded writer; resume+stop cleans up.
@@ -1121,6 +1122,24 @@ enum LaunchFlag {
         require(await until { workspace.detachedPreviewWindow == nil },
                 "preview did not reattach")
         stage("S5 ok: labeled export + same-artifact detach/attach")
+
+        // --- S5b: an over-cap publication says why the preview stopped -----
+        // The helper's bytes stay unread above the cap; the old preview must
+        // not sit under "Updating" with no reason, even after its idle.
+        let bigSession = workspace.embeddedPreview.session!
+        let bigGeneration = workspace.embeddedPreview.ledger.generation
+        let bigSeq = UInt64(1) << 40
+        workspace.applyEmbeddedPreviewEvent(.published(EmbeddedPreviewPublication(
+            seq: bigSeq, generation: bigGeneration, complete: true, errors: 0, firstError: nil, warnings: nil,
+            pdf: URL(fileURLWithPath: "/nonexistent/main.pdf"), synctex: nil, bytes: nil, oversized: true
+        )), session: bigSession.id)
+        workspace.applyEmbeddedPreviewEvent(.idle(generation: bigGeneration, seq: bigSeq), session: bigSession.id)
+        if case let .unavailable(reason) = workspace.embeddedPreviewStatus {
+            require(reason.contains("main.pdf") && reason.contains("larger than"), "over-cap note names the PDF: \(reason)")
+        } else {
+            require(false, "an over-cap publication left status \(workspace.embeddedPreviewStatus)")
+        }
+        stage("S5b ok: over-cap publication reported, not left updating")
 
         // --- S6: backend switch + SIGSTOP bounded writer ----------------
         // SIGSTOP the helper: the writer must stay bounded and the main
