@@ -811,13 +811,17 @@ pub(crate) fn install_editor_image_paste(view: &sourceview5::View) {
             return;
         }
         view.stop_signal_emission_by_name("paste-clipboard");
-        clipboard.read_texture_async(gio::Cancellable::NONE, |result| {
-            if let Ok(Some(texture)) = result {
-                let png = texture.save_to_png_bytes();
-                crate::app_ui::with_app_state_mut(move |s| {
-                    s.paste_image_into_editor(&png);
-                });
-            }
+        // The image goes into the document Ctrl+V was pressed in, or nowhere.
+        crate::app_ui::with_app_state_mut(move |s| {
+            let origin = s.callback_origin();
+            clipboard.read_texture_async(gio::Cancellable::NONE, move |result| {
+                if let Ok(Some(texture)) = result {
+                    let png = texture.save_to_png_bytes();
+                    crate::app_ui::with_origin_state_mut(origin, move |s| {
+                        s.paste_image_into_editor(&png);
+                    });
+                }
+            });
         });
     });
 }

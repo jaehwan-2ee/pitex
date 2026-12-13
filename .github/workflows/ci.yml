@@ -583,6 +583,9 @@ jobs:
       - name: Routed Open asks before replacing a dirty workspace
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib routed_open_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: A pasted image lands only in the document it was pasted into
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_image_paste_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Actions that hit a busy state are queued, not dropped
         # GTK initialises once per process, so each window test runs alone.
         run: |

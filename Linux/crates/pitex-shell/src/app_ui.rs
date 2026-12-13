@@ -8840,7 +8840,7 @@ impl AppState {
 
 /// `with_app_state_mut` for a callback that edits the document it started
 /// from: dropped once that document is no longer the active one.
-fn with_origin_state_mut(origin: CallbackOrigin, action: impl FnOnce(&mut AppState) + 'static) {
+pub(crate) fn with_origin_state_mut(origin: CallbackOrigin, action: impl FnOnce(&mut AppState) + 'static) {
     with_app_state_mut(move |st| {
         if st.origin_is_active(&origin) {
             action(st)
@@ -15170,6 +15170,81 @@ mod routed_open_tests {
         assert!(matches!(&state.model.phase, WorkspacePhase::Loading(path) if *path == b));
         state.shutdown_agent();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod editor_image_paste_tests {
+    use super::symbol_insert_tests::{drive_until, workspace};
+    use super::*;
+
+    /// A pasted screenshot goes into the document Ctrl+V was pressed in.
+    /// The clipboard read is async: once another tab is active when it
+    /// lands, nothing is saved into the project and nothing is inserted.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_pasted_image_lands_only_in_the_document_it_was_pasted_into() {
+        adw::init().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pitex-paste-origin-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("main.tex"), "A text.").unwrap();
+        std::fs::write(dir.join("b.tex"), "B text.").unwrap();
+        let (state, _column) = workspace("A text.");
+        let session_a = state.borrow().active_session.clone().unwrap();
+        {
+            let mut st = state.borrow_mut();
+            st.model.project_url = Some(dir.clone());
+            st.model.project_files = vec![dir.join("main.tex"), dir.join("b.tex")];
+            st.model.active_document_url = Some(dir.join("main.tex"));
+            st.model.read_write = true;
+        }
+        let view = state.borrow().editor.as_ref().unwrap().view().clone();
+        let texture = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_static(&[0, 0, 0, 255]),
+            4,
+        );
+        view.clipboard().set_texture(&texture);
+        let show = |name: &str, session: &DocumentSession| {
+            let mut st = state.borrow_mut();
+            st.model.active_document_url = Some(dir.join(name));
+            st.model.document_snapshot = Some(session.snapshot());
+            st.attach_session(session.clone());
+        };
+        let editor_text = || state.borrow().editor.as_ref().unwrap().text();
+        let pasted = dir.join("figures/pasted-1.png");
+
+        // Pasted in A; B is active when the clipboard answers.
+        view.emit_paste_clipboard();
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("b").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("b.tex").unwrap(),
+        };
+        show("b.tex", &DocumentSession::new(&file, "B text.".into(), None));
+        let read = Rc::new(Cell::new(false));
+        {
+            let read = read.clone();
+            view.clipboard().read_texture_async(gio::Cancellable::NONE, move |_| read.set(true));
+        }
+        drive_until("clipboard answered", || read.get());
+        let settle = std::time::Instant::now() + Duration::from_millis(500);
+        drive_until("late paste settled", || std::time::Instant::now() > settle);
+        assert!(!pasted.exists(), "a paste for A saved an image while B was active");
+        assert_eq!(editor_text(), "B text.", "a paste for A was inserted into B");
+
+        // Pasted in A and A still active: saved and inserted.
+        show("main.tex", &session_a);
+        view.emit_paste_clipboard();
+        drive_until("pasted image inserted", || {
+            editor_text().contains("\\includegraphics{figures/pasted-1.png}")
+        });
+        assert!(pasted.is_file());
+        state.borrow_mut().shutdown_agent();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
