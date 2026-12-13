@@ -113,6 +113,8 @@ jobs:
         working-directory: Packages/TexCore
       - run: swift test
         working-directory: Packages/TexApp
+      - name: Submission resolver lookup order and linked names
+        run: python3 Tools/check-submission-resolver.py
 
   macos:
     name: macOS app and native editor checks
