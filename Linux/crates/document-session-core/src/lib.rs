@@ -10,7 +10,7 @@ use tex_domain::{fnv1a64, NormalizedRelativePath, StableDocumentID};
 
 mod recovery;
 mod text;
-pub use recovery::{Orphans, RecoveredBuffer, RecoveryStore};
+pub use recovery::{lock as try_lock_file, Orphans, RecoveredBuffer, RecoveryStore};
 pub use text::DocumentText;
 
 // ---------------------------------------------------------------------------

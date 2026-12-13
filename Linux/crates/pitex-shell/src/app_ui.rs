@@ -16,7 +16,8 @@ use linux_platform::LinuxEnvironment as PlatformEnvironment;
 #[cfg(windows)]
 use windows_platform::WindowsEnvironment as PlatformEnvironment;
 use document_session_core::{
-    close_step, CloseChoice, CloseStep, DocumentMutation, DocumentSaveState, DocumentSession, DocumentText,
+    close_step, CloseChoice, CloseStep, DiskContentHash, DocumentMutation, DocumentSaveState, DocumentSession,
+    DocumentText,
 };
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
@@ -28,7 +29,7 @@ use crate::compat;
 use settings_feature::{BuildPreferences, EditorPreferences, PersistedSettings, ShellExecutionPreference};
 
 use gtk_editor_adapter::{FnSessionClient, GtkEditorAdapter, SessionClient};
-use language_core::{BibliographyImport, LanguageIndex, ReferenceIdentifier, ReferenceToken, ReferenceTokenKind, TeXDialect};
+use language_core::{BibliographyImport, LanguageIndex, ProjectLanguageIndex, ReferenceIdentifier, ReferenceToken, ReferenceTokenKind, TeXDialect};
 use crate::bib_import::ZoteroPick;
 
 use crate::agent::{AgentCoordinator, AgentSelectionAttachment};
@@ -37,8 +38,8 @@ use crate::l10n::{resolve_language, tr, tr1, trn};
 use project_core::search::SearchOptions;
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
-    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectSearchFile, ReferencePreview, RenameError,
-    ReplaceError, SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP, READ_ONLY_PROJECT,
+    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectReplace, ProjectSearchFile, ReferencePreview,
+    RenameError, ReplaceError, Rewrite, SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP, READ_ONLY_PROJECT,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -3496,37 +3497,51 @@ impl AppState {
     }
 
     /// The answer of scan number `scan`, on the main thread: edits the active
-    /// document through the editor, rewrites the other `users` and reports
-    /// the count. Nothing happens when its prompt was closed meanwhile.
+    /// document through the editor, rewrites the other `users` on a worker
+    /// and reports the count. Nothing happens when its prompt was closed
+    /// meanwhile.
     fn finish_rename_label(&mut self, scan: u64, old: &str, new: &str, users: Vec<PathBuf>) {
         if self.rename_prompt.as_ref().map(|(waiting, ..)| *waiting) != Some(scan) {
             return;
         }
         let Some((_, dialog, problem)) = self.rename_prompt.take() else { return };
-        let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
-        let outcome = match self.model.rename_label_apply(old, new, editor_text, users) {
+        let outcome = match self.model.rename_label_active(old, new, editor_text, &users) {
             Err(error) => Some(self.rename_problem(error)),
             Ok(_) if new == old => None,
-            Ok(done) => {
+            Ok(mut done) => {
                 if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
-                    crate::search::apply_utf16_edits(editor.buffer(), &done.active_edits);
+                    crate::search::apply_utf16_edits(editor.buffer(), &std::mem::take(&mut done.active_edits));
                     self.refresh_after_document_change();
                 }
-                self.model.refresh_structure();
-                self.refresh_sidebar();
-                let mut note = trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]);
-                if let Some(failed) = self.write_failed_note(&done.failed) {
-                    note = format!("{note} {failed}");
-                }
-                self.toast(&note);
+                // The other files are rewritten off the main loop, as Replace all's.
+                let (old, new) = (old.to_string(), new.to_string());
+                self.spawn_disk_rewrites(
+                    users,
+                    move |_, disk| match ProjectLanguageIndex::rename_label(disk, &old, &new) {
+                        (_, 0) => Rewrite::Unchanged,
+                        (text, count) => Rewrite::Write(text, count),
+                    },
+                    done,
+                    Self::report_rename_label,
+                );
                 None
             }
         };
         Self::show_rename_outcome(&dialog, &problem, outcome);
+    }
+
+    fn report_rename_label(&mut self, done: ProjectReplace) {
+        self.model.refresh_structure();
+        self.refresh_sidebar();
+        let mut note = trn(self.language, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]);
+        if let Some(failed) = self.write_failed_note(&done.failed) {
+            note = format!("{note} {failed}");
+        }
+        self.toast(&note);
     }
 
     /// The warning for files a Rename Label or Replace all could not
@@ -14376,8 +14391,8 @@ impl AppState {
 
     /// Applies the confirmed preview: the active document through the
     /// editor (one undo step), other files through the safe disk path on a
-    /// worker, so their reads and syncs never hold up the main loop. A
-    /// remote project replaces in one pass: the model uploads what it wrote.
+    /// worker (`spawn_disk_rewrites`), so their reads and syncs never hold
+    /// up the main loop, on an SSH project as on a local one.
     fn confirm_project_replace(&mut self) {
         let Some(widgets) = Self::project_search_widgets() else { return };
         let (Some(replacement), Some(options)) =
@@ -14402,12 +14417,8 @@ impl AppState {
             .active_document_url
             .clone()
             .map(crate::model::standardize);
-        let (in_editor, closed): (Vec<_>, Vec<_>) = match self.model.remote {
-            Some(_) => (files, Vec::new()),
-            None => files
-                .into_iter()
-                .partition(|(url, _)| active.as_ref() == Some(url)),
-        };
+        let (in_editor, closed): (Vec<_>, Vec<_>) =
+            files.into_iter().partition(|(url, _)| active.as_ref() == Some(url));
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
@@ -14433,67 +14444,83 @@ impl AppState {
             crate::search::apply_utf16_edits(editor.buffer(), &edits);
             self.refresh_after_document_change();
         }
+        let Ok(compiled) = project_core::search::CompiledSearch::compile(&options) else {
+            return self.report_project_replace(done);
+        };
+        let previews: HashMap<PathBuf, DiskContentHash> = closed.into_iter().collect();
+        let files = previews.keys().cloned().collect();
+        self.spawn_disk_rewrites(
+            files,
+            move |url, disk| {
+                if previews.get(url) != Some(&DiskContentHash::hashing(disk)) {
+                    return Rewrite::Changed;
+                }
+                match compiled.replace_all(disk, &replacement) {
+                    (_, 0) => Rewrite::Unchanged,
+                    (text, count) => Rewrite::Write(text, count),
+                }
+            },
+            done,
+            Self::report_project_replace,
+        );
+    }
+
+    /// Rewrites `files`, project files that are not the active document, on
+    /// a worker: `rewrite` makes each one's new text from its disk text,
+    /// through `WorkspaceModel::rewrite_closed_file`, which skips one with
+    /// unsaved edits at that moment, a file opened after the confirmation
+    /// included. Back on the main thread the open sessions of written files
+    /// adopt their new text, an SSH project uploads them, and `report` gets
+    /// the totals added to `done`. Closing the project stops the worker and
+    /// drops its report: the next project reads its own files.
+    fn spawn_disk_rewrites(
+        &mut self,
+        files: Vec<PathBuf>,
+        rewrite: impl Fn(&Path, &str) -> Rewrite + Send + 'static,
+        mut done: ProjectReplace,
+        report: fn(&mut AppState, ProjectReplace),
+    ) {
         let origin = self.callback_origin();
         // A preview can outlive its project: write only the open project's files.
         let listed: std::collections::HashSet<&PathBuf> = self.model.project_files.iter().collect();
-        let closed: Vec<_> = closed
-            .into_iter()
-            .filter(|(url, _)| listed.contains(url))
-            .collect();
-        let (Some(root), false) = (self.model.project_url.clone(), closed.is_empty()) else {
-            return self.finish_project_replace(&origin, None, done, Vec::new());
+        let files: Vec<_> = files.into_iter().filter(|url| listed.contains(url)).collect();
+        let (Some(root), false) = (self.model.project_url.clone(), files.is_empty()) else {
+            return self.finish_disk_rewrites(&origin, None, done, Vec::new(), report);
         };
-        let sessions = self.model.registered_sessions.clone();
+        let registry = self.model.registry.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.project_search.replacing = Some(stop.clone());
         std::thread::spawn(move || {
             let mut written = Vec::new();
-            if let Ok(compiled) = project_core::search::CompiledSearch::compile(&options) {
-                for (url, previewed) in &closed {
-                    // The project closed: nothing more of it is written.
-                    if stop.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let one = WorkspaceModel::replace_in_closed_file(
-                        &root,
-                        url,
-                        previewed,
-                        &compiled,
-                        &replacement,
-                        &sessions,
-                    );
-                    if let Some(relative) = WorkspaceModel::relative_path(url, &root)
-                        .ok()
-                        .filter(|_| one.files > 0)
-                    {
-                        written.push((url.clone(), relative));
-                    }
-                    done.files += one.files;
-                    done.matches += one.matches;
-                    done.skipped.extend(one.skipped);
-                    done.failed.extend(one.failed);
-                    done.changed.extend(one.changed);
+            for url in &files {
+                // The project closed: nothing more of it is written.
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
                 }
+                let one = WorkspaceModel::rewrite_closed_file(&root, url, &registry, |disk| rewrite(url, disk));
+                if one.files > 0 {
+                    written.push(url.clone());
+                }
+                done.files += one.files;
+                done.matches += one.matches;
+                done.skipped.extend(one.skipped);
+                done.failed.extend(one.failed);
+                done.changed.extend(one.changed);
             }
             // `invoke` needs `Send`: only plain data crosses back.
             glib::MainContext::default().invoke(move || {
-                with_app_state_mut(move |st| {
-                    st.finish_project_replace(&origin, Some(stop), done, written)
-                });
+                with_app_state_mut(move |st| st.finish_disk_rewrites(&origin, Some(stop), done, written, report));
             });
         });
     }
 
-    /// Reports a Replace all and lets the open sessions of the `written`
-    /// files (path, project-relative path) adopt their new text. Nothing
-    /// happens once the project it started in has closed: the next project
-    /// reads its own files.
-    fn finish_project_replace(
+    fn finish_disk_rewrites(
         &mut self,
         origin: &CallbackOrigin,
         worker: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        done: crate::model::ProjectReplace,
-        written: Vec<(PathBuf, tex_domain::NormalizedRelativePath)>,
+        done: ProjectReplace,
+        written: Vec<PathBuf>,
+        report: fn(&mut AppState, ProjectReplace),
     ) {
         if !self.origin_workspace_is_open(origin) {
             return;
@@ -14506,17 +14533,20 @@ impl AppState {
         }) {
             self.project_search.replacing = None;
         }
+        self.model.record_disk_writes(&written);
         // Only open files have a session to update: no disk access for the rest.
-        for (url, relative) in &written {
-            if self
-                .model
-                .registered_sessions
-                .iter()
-                .any(|session| session.path() == relative)
-            {
+        let root = self.model.project_url.clone().unwrap_or_default();
+        for url in &written {
+            let Ok(relative) = WorkspaceModel::relative_path(url, &root) else { continue };
+            if self.model.registered_sessions.iter().any(|session| session.path() == &relative) {
                 self.model.process_disk_change(url, true);
             }
         }
+        report(self, done);
+    }
+
+    /// Reports a Replace all.
+    fn report_project_replace(&mut self, done: ProjectReplace) {
         let lang = self.language;
         let mut note = trn(
             lang,
@@ -18121,6 +18151,22 @@ mod project_search_tests {
             "alpha 0\n",
             "a write passed the held gate"
         );
+        // Opened only after Confirm: one typed into, one left clean.
+        let open_late = |name: &str, text: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new(name).unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(&format!("{name}.tex")).unwrap(),
+            };
+            let mut st = state.borrow_mut();
+            let session = st.model.registry.open(&many, &file, text.into(), None).unwrap();
+            st.model.registered_sessions.push(session.clone());
+            session
+        };
+        let (opened_typed, opened_clean) = (open_late("f0900", "alpha 900\n"), open_late("f0950", "alpha 950\n"));
+        let revision = opened_typed.snapshot().revision;
+        opened_typed
+            .apply(DocumentMutation::ReplaceText("alpha 900 typed\n".into()), revision)
+            .unwrap();
         // Late edits: unsaved text in an open file, new bytes from a delayed writer.
         let revision = late_session.snapshot().revision;
         late_session
@@ -18158,10 +18204,17 @@ mod project_search_tests {
             .clone()
             .unwrap_or_default();
         assert!(
-            note.contains(&format!("Matches: {} · Files: {}", count - 2, count - 2)),
+            note.contains(&format!("Matches: {} · Files: {}", count - 3, count - 3)),
             "{note}"
         );
-        assert!(note.contains("Skipped (unsaved changes): 1"), "{note}");
+        assert!(note.contains("Skipped (unsaved changes): 2"), "{note}");
+        assert_eq!(
+            std::fs::read_to_string(&files[900]).unwrap(),
+            "alpha 900\n",
+            "a file opened after Confirm lost its unsaved edits"
+        );
+        assert_eq!(opened_typed.snapshot().text.to_string(), "alpha 900 typed\n");
+        assert_eq!(opened_clean.snapshot().text.to_string(), "omega 950\n", "the clean tab kept old text");
         assert!(
             note.contains("Not changed because it changed after the preview: f0800.tex"),
             "{note}"
@@ -18178,13 +18231,39 @@ mod project_search_tests {
         for (i, url) in files
             .iter()
             .enumerate()
-            .filter(|(i, _)| ![700, 800].contains(i))
+            .filter(|(i, _)| ![700, 800, 900].contains(i))
         {
             assert_eq!(
                 std::fs::read_to_string(url).unwrap(),
                 format!("omega {i}\n")
             );
         }
+
+        // Rename Label rewrites the other files on the same worker: a held
+        // sync commit does not hold up the main loop.
+        std::fs::write(&files[1], "\\label{sec:a}\n").unwrap();
+        std::fs::write(&files[2], "See \\ref{sec:a}.\n").unwrap();
+        gate.begin_sync_commit();
+        #[allow(deprecated)]
+        let dialog = gtk4::MessageDialog::new(
+            None::<&gtk4::Window>,
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            "",
+        );
+        state.borrow_mut().rename_prompt = Some((7, dialog, gtk4::Label::new(None)));
+        let started = std::time::Instant::now();
+        state
+            .borrow_mut()
+            .finish_rename_label(7, "sec:a", "sec:b", vec![files[1].clone(), files[2].clone()]);
+        assert!(started.elapsed() < Duration::from_secs(1), "Rename Label waited for the writes");
+        assert!(state.borrow().project_search.replacing.is_some());
+        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:a}\n");
+        gate.end_sync_commit();
+        pump(&|| state.borrow().project_search.replacing.is_none());
+        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:b}\n");
+        assert_eq!(std::fs::read_to_string(&files[2]).unwrap(), "See \\ref{sec:b}.\n");
 
         // A project closed while its Replace all runs gets no more writes,
         // and its report never reaches the next project.

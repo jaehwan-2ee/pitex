@@ -405,6 +405,15 @@ pub struct ProjectReplace {
     pub changed: Vec<PathBuf>,
 }
 
+/// What a project-wide rewrite makes of one file's disk text.
+pub enum Rewrite {
+    /// The text is not the one the rewrite was planned from.
+    Changed,
+    Unchanged,
+    /// The new text and how many places it changed.
+    Write(String, usize),
+}
+
 /// Why Replace all wrote nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplaceError {
@@ -4980,24 +4989,21 @@ impl WorkspaceModel {
         Ok(done)
     }
 
-    /// `replace_in_project`'s write of one file that is not the active
-    /// document, from plain data so a worker thread can run it: the reads,
-    /// hashing and syncs stay off the main loop. The caller checks the
-    /// write lease (and stops when the project closes) and calls
-    /// `process_disk_change` on the main thread for a written file
-    /// (`files == 1`). The checks are `transform_file_on_disk`'s, made as
-    /// the file is written: `url` still resolves to itself inside `root`,
-    /// its open session among `sessions` has no unsaved or conflicted
-    /// edits, and its text still has the `previewed` hash.
-    /// shortcut: `sessions` are those open when Replace all started; a file
-    /// opened later is left to `process_disk_change`'s external-change pass.
-    pub fn replace_in_closed_file(
+    /// One file of a project-wide rewrite (Replace all, Rename Label) that
+    /// is not the active document, from plain data so a worker thread can
+    /// run it: the reads, hashing and syncs stay off the main loop. The
+    /// caller checks the write lease, stops when the project closes, and on
+    /// the main thread runs `record_disk_writes` and `process_disk_change`
+    /// for a written file (`files == 1`). The checks are
+    /// `transform_file_on_disk`'s, made as the file is written: `url` still
+    /// resolves to itself inside `root`, and the session `registry` holds
+    /// for it now, one opened after the rewrite started included, has no
+    /// unsaved or conflicted edits.
+    pub fn rewrite_closed_file(
         root: &Path,
         url: &Path,
-        previewed: &DiskContentHash,
-        compiled: &CompiledSearch,
-        replacement: &str,
-        sessions: &[DocumentSession],
+        registry: &DocumentSessionRegistry,
+        rewrite: impl FnOnce(&str) -> Rewrite,
     ) -> ProjectReplace {
         let mut done = ProjectReplace::default();
         if standardize(url.to_path_buf()) != url {
@@ -5008,10 +5014,9 @@ impl WorkspaceModel {
             done.failed.push(url.to_path_buf());
             return done;
         };
-        let session = sessions.iter().find(|session| session.path() == &relative);
         let _write_gate = remote_core::MirrorWrites::shared().ticket();
-        if session.is_some_and(|session| session.snapshot().save_state != DocumentSaveState::Clean)
-        {
+        let open = registry.session(root, &relative).ok().flatten();
+        if open.is_some_and(|session| session.snapshot().save_state != DocumentSaveState::Clean) {
             done.skipped.push(url.to_path_buf());
             return done;
         }
@@ -5019,16 +5024,15 @@ impl WorkspaceModel {
             done.failed.push(url.to_path_buf());
             return done;
         };
-        let baseline = DiskContentHash::hashing(&disk);
-        if baseline != *previewed {
-            done.changed.push(url.to_path_buf());
-            return done;
-        }
-        let (new_text, count) = compiled.replace_all(&disk, replacement);
-        if count == 0 {
-            return done;
-        }
-        match AtomicDocumentStore::new().save(&new_text, url, Some(baseline)) {
+        let (new_text, count) = match rewrite(&disk) {
+            Rewrite::Changed => {
+                done.changed.push(url.to_path_buf());
+                return done;
+            }
+            Rewrite::Unchanged => return done,
+            Rewrite::Write(new_text, count) => (new_text, count),
+        };
+        match AtomicDocumentStore::new().save(&new_text, url, Some(DiskContentHash::hashing(&disk))) {
             DocumentSaveOutcome::Saved(_) => {
                 done.files = 1;
                 done.matches = count;
@@ -5036,6 +5040,15 @@ impl WorkspaceModel {
             _ => done.failed.push(url.to_path_buf()),
         }
         done
+    }
+
+    /// Files a worker rewrote outside the model: an SSH project uploads
+    /// them, as it does `rewrite_on_disk`'s.
+    pub fn record_disk_writes(&mut self, urls: &[PathBuf]) {
+        if self.remote.is_some() {
+            self.pending_disk_uploads.extend(urls.iter().cloned());
+        }
+        self.push_remote();
     }
 
     /// Go to Definition for the reference at `utf8_offset` of the active
@@ -5210,6 +5223,44 @@ impl WorkspaceModel {
         editor_text: Option<String>,
         users: Vec<PathBuf>,
     ) -> Result<ProjectReplace, RenameError> {
+        let mut done = self.rename_label_active(old, new, editor_text, &users)?;
+        if new == old {
+            return Ok(done);
+        }
+        for url in users {
+            let mut count = 0;
+            match self.transform_file_on_disk(&url, |disk| {
+                let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
+                count = n;
+                (n > 0).then_some(new_text)
+            }) {
+                DiskTransform::Saved => {}
+                DiskTransform::Dirty => {
+                    done.skipped.push(url);
+                    continue;
+                }
+                DiskTransform::Failed | DiskTransform::ReadOnly | DiskTransform::Outside => {
+                    done.failed.push(url);
+                    continue;
+                }
+                DiskTransform::Unchanged => continue,
+            }
+            done.files += 1;
+            done.matches += count;
+        }
+        self.push_remote();
+        Ok(done)
+    }
+
+    /// Rename Label's checks and the active document's edits, without the
+    /// disk writes of `users`, which the app runs off the main thread.
+    pub fn rename_label_active(
+        &self,
+        old: &str,
+        new: &str,
+        editor_text: Option<String>,
+        users: &[PathBuf],
+    ) -> Result<ProjectReplace, RenameError> {
         let mut done = ProjectReplace::default();
         if new == old {
             return Ok(done);
@@ -5237,28 +5288,6 @@ impl WorkspaceModel {
                 done.matches += done.active_edits.len();
             }
         }
-        for url in users {
-            let mut count = 0;
-            match self.transform_file_on_disk(&url, |disk| {
-                let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
-                count = n;
-                (n > 0).then_some(new_text)
-            }) {
-                DiskTransform::Saved => {}
-                DiskTransform::Dirty => {
-                    done.skipped.push(url);
-                    continue;
-                }
-                DiskTransform::Failed | DiskTransform::ReadOnly | DiskTransform::Outside => {
-                    done.failed.push(url);
-                    continue;
-                }
-                DiskTransform::Unchanged => continue,
-            }
-            done.files += 1;
-            done.matches += count;
-        }
-        self.push_remote();
         Ok(done)
     }
 

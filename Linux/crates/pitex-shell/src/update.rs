@@ -211,16 +211,53 @@ pub fn check_for_update(current: &str) -> Result<Option<UpdateInfo>, String> {
 
 static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// This process's claim on the update, a lock on one file every window
+/// shares: held from the download to the end of the install, and while an
+/// armed Windows helper waits for this process to exit (a window at its
+/// exit prompt still owns the update; it ends with the process).
+static CLAIM: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+const ANOTHER_WINDOW: &str = "Another window is already installing this update.";
+
+/// Takes the cross-window claim under `root`, or keeps the one this
+/// process already holds. Fails while another window holds it.
+fn claim_install(root: &Path) -> Result<(), String> {
+    let mut claim = CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if claim.is_some() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    match document_session_core::try_lock_file(&root.join("install.lock"), true) {
+        Ok(Some(file)) => {
+            *claim = Some(file);
+            Ok(())
+        }
+        Ok(None) => Err(ANOTHER_WINDOW.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn release_install() {
+    CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+}
+
 /// Download the asset and install it. Every call downloads into its own
 /// request directory, so another window fetching the same release — or
-/// failing halfway — never rewrites the file this call installs; only one
-/// install runs in this process at a time.
+/// failing halfway — never rewrites the file this call installs. One
+/// install runs at a time, across every window: the others are told it is
+/// in progress.
 pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome, String> {
     let Ok(_installing) = INSTALLING.try_lock() else {
         return Err("Another update is already being installed.".to_string());
     };
-    let downloaded = download_into(&download_directory()?, info)?;
-    let outcome = install(&downloaded, info);
+    let root = download_directory()?;
+    claim_install(&root)?;
+    let downloaded = download_into(&root, info);
+    let outcome = downloaded.as_ref().map_err(String::clone).and_then(|downloaded| install(downloaded, info));
+    if !matches!(outcome, Ok(InstallOutcome::ExitRequested)) {
+        release_install();
+    }
+    let downloaded = downloaded?;
     // Linux installs from its own /tmp copy. On Windows the helper (or the
     // user, after a reveal) still needs the file; the helper removes it.
     #[cfg(not(windows))]
@@ -740,6 +777,27 @@ mod tests {
         let _running = INSTALLING.lock().unwrap();
         let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "x.deb".into(), asset_url: "file:///nonexistent".into() };
         assert!(download_and_install(&info).unwrap_err().contains("already"));
+    }
+
+    /// One window owns an update: while another holds the claim, this
+    /// one's install is refused before it downloads; this one's claim, once
+    /// taken, refuses the others until it is released.
+    #[test]
+    fn only_one_window_claims_an_install() {
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = scratch("claim");
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("install.lock");
+        let other_window = document_session_core::try_lock_file(&lock, true).unwrap().unwrap();
+        assert_eq!(claim_install(&root), Err(ANOTHER_WINDOW.to_string()));
+        drop(other_window);
+        assert_eq!(claim_install(&root), Ok(()));
+        // Claiming again in this process keeps the claim it holds.
+        assert_eq!(claim_install(&root), Ok(()));
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_none(), "another window took it too");
+        release_install();
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// LW-28: the installer helper runs only when the exit is final. A

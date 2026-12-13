@@ -209,9 +209,13 @@ impl Drop for Orphans {
     }
 }
 
-/// The lock a live process holds on its folder. `None`: someone holds it.
+/// An exclusive lock on the file at `path` that another process (or another
+/// open of the same file) cannot take while it is held; dropping the file
+/// releases it, as does the process ending. `None`: someone holds it. The
+/// lock a live process holds on its recovery folder, and the claim one
+/// window holds on an update or an agent install.
 #[cfg(unix)]
-fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
+pub fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
     use std::os::unix::io::AsRawFd;
     let file = std::fs::OpenOptions::new().read(true).write(true).create(create).open(path)?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -227,7 +231,7 @@ fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
 
 /// Windows: an open that shares nothing but delete is the lock.
 #[cfg(windows)]
-fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
+pub fn lock(path: &Path, create: bool) -> io::Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_SHARE_DELETE: u32 = 4;
     const ERROR_SHARING_VIOLATION: i32 = 32;

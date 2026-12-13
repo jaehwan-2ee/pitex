@@ -7,7 +7,7 @@
 
 #![cfg(unix)]
 
-use pitex_shell::model::{DocumentTodoItem, TodoLineEdit, WorkspaceMessage, WorkspaceModel};
+use pitex_shell::model::{DocumentTodoItem, Rewrite, TodoLineEdit, WorkspaceMessage, WorkspaceModel};
 use pitex_shell::remote::{RemoteStatus, RemoteWorkspace, SharedGate};
 use pitex_shell::workspace_ops::{self, ConflictChoice};
 use project_core::search::SearchOptions;
@@ -145,6 +145,51 @@ fn todo_edits_upload_to_the_device() {
     fx.model.append_todo_to_target();
     fx.wait_for_upload();
     assert_eq!(fx.device("main.tex"), "body\n% TODO: \n");
+}
+
+/// The worker path Replace all and Rename Label take on an SSH project:
+/// closed files are rewritten off the main thread, a file opened after the
+/// confirmation that has unsaved edits by then is skipped, and only what
+/// was written reaches the device.
+#[test]
+fn a_worker_rewrite_uploads_what_it_wrote_and_skips_a_file_opened_since() {
+    let mut fx = Fixture::new(
+        "worker",
+        &[("chapter.tex", "old word\n"), ("notes.tex", "old note\n"), ("main.tex", "\\input{chapter}\n")],
+    );
+    std::fs::write(fx.mirror("main.tex"), "local draft\n").unwrap();
+    // Opened and typed into after Replace all was confirmed.
+    let notes = project_core::ProjectFile {
+        document_id: tex_domain::StableDocumentID::new("notes").unwrap(),
+        path: tex_domain::NormalizedRelativePath::new("notes.tex").unwrap(),
+    };
+    let session = fx.model.registry.open(&fx.root(), &notes, "old note\n".into(), None).unwrap();
+    let revision = session.snapshot().revision;
+    session
+        .apply(document_session_core::DocumentMutation::ReplaceText("old note, typed\n".into()), revision)
+        .unwrap();
+    let (root, registry) = (fx.root(), fx.model.registry.clone());
+    let files = vec![fx.mirror("chapter.tex"), fx.mirror("notes.tex")];
+    let results = std::thread::spawn(move || {
+        files
+            .iter()
+            .map(|url| {
+                WorkspaceModel::rewrite_closed_file(&root, url, &registry, |disk| {
+                    Rewrite::Write(disk.replace("old", "new"), 1)
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(results[0].files, 1);
+    assert_eq!(results[1].skipped, vec![fx.mirror("notes.tex")]);
+    assert_eq!(std::fs::read_to_string(fx.mirror("notes.tex")).unwrap(), "old note\n");
+    fx.model.record_disk_writes(&[fx.mirror("chapter.tex")]);
+    fx.wait_for_upload();
+    assert_eq!(fx.device("chapter.tex"), "new word\n");
+    assert_eq!(fx.device("notes.tex"), "old note\n");
+    assert_eq!(fx.device("main.tex"), "\\input{chapter}\n");
 }
 
 #[test]
