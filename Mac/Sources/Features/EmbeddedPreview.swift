@@ -289,9 +289,12 @@ final class EmbeddedPreviewSession: @unchecked Sendable {
         case "published":
             guard let seq = wire.seq, let generation = wire.generation else { return nil }
             let pdf = URL(fileURLWithPath: wire.pdf ?? "").standardizedFileURL
-            let bytes: Data? = owns(pdf) ? (try? Data(contentsOf: pdf)).flatMap {
-                $0.starts(with: Data("%PDF".utf8)) ? $0 : nil
-            } : nil
+            var info = stat()
+            let bytes: Data? = owns(pdf) && stat(pdf.path, &info) == 0
+                && info.st_size <= off_t(WorkspaceModel.maxPreviewPDFBytes)
+                ? (try? Data(contentsOf: pdf)).flatMap {
+                    $0.count <= WorkspaceModel.maxPreviewPDFBytes && $0.starts(with: Data("%PDF".utf8)) ? $0 : nil
+                } : nil
             // The SyncTeX runner reads `<pdf stem>.synctex`; anything else,
             // or a stale-tail (non-coherent) publication, binds nothing.
             let synctex: URL? = wire.synctex.map { URL(fileURLWithPath: $0).standardizedFileURL }.flatMap {
@@ -384,7 +387,7 @@ private final class EmbeddedPreviewEventSink: @unchecked Sendable {
 }
 
 /// What a flush sends, minus what cannot change the helper's result: the project and main file, the edit revision, and the content hash of every
-/// open source TeX reads from the editor (`liveCompileExtensions`). Dirtiness is not part of it (a save leaves the hash alone); the revision is (an edit
+/// open source TeX reads from the editor (`BuildInputs`). Dirtiness is not part of it (a save leaves the hash alone); the revision is (an edit
 /// followed by its undo restores the hash but is two edits). An update with the same key as the last SENT one tells the helper nothing new.
 struct EmbeddedFlushKey: Equatable {
     let root: String
@@ -563,7 +566,7 @@ extension WorkspaceModel {
             let revision = embeddedPreview.ledger.editRevision
             var sources: [EmbeddedSource] = []
             for session in registeredSessions
-            where Self.liveCompileExtensions.contains((session.path.rawValue as NSString).pathExtension.lowercased()) {
+            where BuildInputs.contains(session.path.rawValue) {
                 let snapshot: DocumentSessionCore.DocumentSnapshot
                 if let active, active.path == session.path {
                     snapshot = active

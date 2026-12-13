@@ -894,9 +894,7 @@ extension WorkspaceModel {
         guard let snapshot = documentSnapshot,
               oldValue?.documentID == snapshot.documentID,
               oldValue?.contentHash != snapshot.contentHash,
-              Self.liveCompileExtensions.contains(
-                  (snapshot.path.rawValue as NSString).pathExtension.lowercased()
-              ) else { return }
+              BuildInputs.contains(snapshot.path.rawValue) else { return }
         noteEmbeddedPreviewEdit()
         // Power state can change between edits; the next deadline uses it.
         liveScheduler.setDelay(liveCompileDelayMs)
@@ -928,7 +926,7 @@ extension WorkspaceModel {
         // Backend changes and the end of an SSH save must preview a draft
         // already waiting in the editor, even without another keystroke.
         if resumed, let snapshot = documentSnapshot, snapshot.saveState == .dirty,
-           Self.liveCompileExtensions.contains((snapshot.path.rawValue as NSString).pathExtension.lowercased()) {
+           BuildInputs.contains(snapshot.path.rawValue) {
             performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
         }
         syncEmbeddedPreview()
@@ -1335,16 +1333,23 @@ extension WorkspaceModel {
             switch outcome.lifecycle {
             case .succeeded:
                 guard runStillCurrent(token, context: context, root: root) else { break }
-                // nil above the in-memory cap: only the preview's own copy is read, off the main actor.
-                let builtPDF = root.appendingPathComponent(outputPDF)
-                let pdfData = if let kept = await orchestrator.successfulPDF() { kept } else {
-                    await Task.detached { (try? Data(contentsOf: builtPDF)) ?? Data() }.value
-                }
+                let kept = await orchestrator.successfulPDF()
                 // The await may have raced cancellation or a context change —
                 // verify ownership again before publishing this run's PDF.
                 guard runStillCurrent(token, context: context, root: root) else { break }
-                buildState = .succeeded(pdf: pdfData, log: buildLogText)
                 latestBuiltPDFName = outputPDF
+                // nil above the in-memory cap: the PDF stays on disk, unread.
+                guard let pdfData = kept else {
+                    // An older PDF is not left on screen as this build's.
+                    if sourceURL == buildSourceURL() && (live || !keepEmbeddedPreviewOverFinalBuild()) { retainedPDF = nil }
+                    buildState = .unavailable(
+                        "\(outputPDF) is larger than \(BuildOrchestrator.maxBuildPDFBytes / (1024 * 1024)) MB, "
+                            + "too large to preview. Open it in another PDF viewer."
+                    )
+                    if !live { rescanProject() }
+                    break
+                }
+                buildState = .succeeded(pdf: pdfData, log: buildLogText)
                 // Bytes + artifact + source identity survive the next
                 // build's status churn — this is what the preview retains.
                 // An editing preview already showing an edit made after
