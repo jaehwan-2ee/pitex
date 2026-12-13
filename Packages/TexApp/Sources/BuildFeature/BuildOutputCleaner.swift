@@ -29,21 +29,67 @@ public enum BuildOutputCleaner {
         return paths.filter { seen.insert($0).inserted }
     }
 
-    /// Removes `targets` under `root`. A file target must be a regular file
-    /// and a folder target a real folder: a link or a different kind of entry
-    /// with an output's name is the user's.
-    public static func clean(_ targets: [String], in root: URL) {
+    /// Removes `targets` under `root` and returns the ones whose removal
+    /// failed. A file target must be a regular file and a folder target a
+    /// real folder: a link or a different kind of entry with an output's name
+    /// is the user's, and so is anything reached through a linked folder.
+    @discardableResult
+    public static func clean(_ targets: [String], in root: URL) -> [String] {
+        let rootFD = open(root.path, O_RDONLY | O_DIRECTORY)
+        guard rootFD >= 0 else { return targets }
+        defer { close(rootFD) }
+        var failed: [String] = []
         for target in targets {
             let isFolder = target.hasSuffix("/")
-            let url = root.appendingPathComponent(isFolder ? String(target.dropLast()) : target)
+            var components = target.split(separator: "/").map(String.init)
+            guard let leaf = components.popLast(), !components.contains(".."), leaf != ".." else { continue }
+            // Each folder on the way is opened without following a link, and
+            // the leaf is examined and removed relative to the last one.
+            var parent = dup(rootFD)
+            for component in components where parent >= 0 {
+                let next = openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                close(parent)
+                parent = next
+            }
+            guard parent >= 0 else { continue }
+            defer { close(parent) }
             var info = stat()
-            guard lstat(url.path, &info) == 0 else { continue }
+            guard fstatat(parent, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
             let kind = info.st_mode & S_IFMT
             if isFolder, kind == S_IFDIR {
-                try? FileManager.default.removeItem(at: url)
-            } else if !isFolder, kind == S_IFREG {
-                unlink(url.path)
+                if !removeFolder(Array(leaf.utf8CString), in: parent) { failed.append(target) }
+            } else if !isFolder, kind == S_IFREG, unlinkat(parent, leaf, 0) != 0 {
+                failed.append(target)
             }
         }
+        return failed
+    }
+
+    /// Removes the folder `name` inside `parent` and everything in it,
+    /// removing a link inside it rather than what it points to.
+    private static func removeFolder(_ name: [CChar], in parent: Int32) -> Bool {
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        guard let folder = fdopendir(fd) else {
+            close(fd)
+            return false
+        }
+        defer { closedir(folder) }
+        // Read every name first: removing entries while reading the folder can skip some.
+        var children: [[CChar]] = []
+        while let entry = readdir(folder) {
+            let child = withUnsafeBytes(of: entry.pointee.d_name) { Array($0.bindMemory(to: CChar.self).prefix { $0 != 0 }) }
+            if child != [46], child != [46, 46] { children.append(child + [0]) }
+        }
+        var removed = true
+        for child in children {
+            var info = stat()
+            if fstatat(fd, child, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFDIR {
+                removed = removeFolder(child, in: fd) && removed
+            } else if unlinkat(fd, child, 0) != 0 {
+                removed = false
+            }
+        }
+        return unlinkat(parent, name, AT_REMOVEDIR) == 0 && removed
     }
 }
