@@ -1078,8 +1078,10 @@ pub fn execute_remote_move(
 }
 
 /// `execute_copy_in` into an SSH project's mirror. A replaced entry goes to
-/// the device's Trash first, then the mirror is uploaded. The upload's
-/// result comes back; `None` when nothing was created.
+/// the device's Trash first, then only what this batch created is uploaded:
+/// other pending mirror changes wait for an explicit Save. The upload's
+/// result (every current conflict, or its failure) comes back for the main
+/// loop to apply; `None` when nothing was created.
 pub fn execute_remote_copy_in(
     sync: &remote_core::RemoteSync,
     root: &Path,
@@ -1117,6 +1119,7 @@ pub fn execute_remote_copy_in(
     if created.is_empty() {
         return ((created, first_error), None);
     }
+    let mut files = Vec::new();
     let mut pending = created.clone();
     while let Some(path) = pending.pop() {
         let rel = match remote_rel(&path, root) {
@@ -1127,6 +1130,7 @@ pub fn execute_remote_copy_in(
             }
         };
         if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            files.push(rel);
             continue;
         }
         match sync.create_directory(&rel) {
@@ -1141,7 +1145,7 @@ pub fn execute_remote_copy_in(
         }
     }
     let pushed = sync
-        .push()
+        .push_paths(&files)
         .map(|report| report.conflicts)
         .map_err(|e| e.to_string());
     ((created, first_error), Some(pushed))

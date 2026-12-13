@@ -2224,6 +2224,7 @@ impl AppState {
             Vec::new()
         };
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
+        let sink = self.model.sink();
         let (ops, work_root) = (ops.to_vec(), root.clone());
         self.run_file_op(
             true,
@@ -2238,8 +2239,13 @@ impl AppState {
                 };
                 let ((created, error), pushed) =
                     workspace_ops::execute_remote_copy_in(&sync, &work_root, &ops, policy);
-                let error = error.map(|e| e.to_string()).or(pushed.and_then(Result::err));
-                Ok((created, error))
+                // The upload's conflicts and failure land like any other push.
+                if let (Some(result), Some(sink)) = (pushed, sink) {
+                    let root = sync.mirror.directory.clone();
+                    let _ = sink
+                        .send(crate::model::WorkspaceMessage::RemotePushFinished { root, result });
+                }
+                Ok((created, error.map(|e| e.to_string())))
             },
             move |st, (created, error)| {
                 // Replaced by this batch, or trashed before its copy failed.
@@ -3301,6 +3307,26 @@ mod gtk_tests {
         });
         let toast = crate::app_ui::LAST_TOAST.take();
         assert!(toast.contains("Keep Both"), "{toast}");
+        // The device gained a file of that name since the last pull: it
+        // keeps its bytes, and the conflict reaches the window.
+        std::fs::write(remote_root.join("sections/clash.tex"), "theirs").unwrap();
+        std::fs::write(external.join("clash.tex"), "mine").unwrap();
+        state.borrow_mut().handle_workspace_drop(
+            vec![external.join("clash.tex")],
+            mirror_root.join("sections"),
+        );
+        landed("device conflict shown", &|| {
+            state.borrow().model.remote.as_ref().is_some_and(|remote| {
+                remote
+                    .conflicts
+                    .iter()
+                    .any(|path| path == "sections/clash.tex")
+            })
+        });
+        assert_eq!(
+            std::fs::read_to_string(remote_root.join("sections/clash.tex")).unwrap(),
+            "theirs"
+        );
         quick("move", &|| {
             state
                 .borrow_mut()

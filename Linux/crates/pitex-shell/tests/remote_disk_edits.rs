@@ -171,6 +171,80 @@ fn imported_bibliography_entries_upload_to_the_device() {
     assert!(fx.device("new.bib").contains("@book{c,"), "{}", fx.device("new.bib"));
 }
 
+/// LW-25: a drop or a paste uploads what it imported, and only that: a
+/// pending mirror draft waits for an explicit Save.
+#[test]
+fn importing_files_uploads_only_what_the_import_created() {
+    let fx = Fixture::new("import", &[("main.tex", "original\n")]);
+    write(&fx.mirror("main.tex"), "pending mirror draft\n");
+    let external = fx.base.join("external");
+    write(&external.join("chapter.tex"), "my chapter\n");
+    write(&external.join("figs/a.png"), "a");
+    write(&external.join("figs/deep/b.png"), "b");
+    let root = fx.root();
+    let ops = workspace_ops::plan_copy_in(
+        &[external.join("chapter.tex"), external.join("figs")],
+        &root,
+        &root,
+    )
+    .unwrap();
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+    assert_eq!(error, None);
+    assert_eq!(created, vec![root.join("chapter.tex"), root.join("figs")]);
+    assert_eq!(pushed, Some(Ok(Vec::new())));
+    assert_eq!(fx.device("chapter.tex"), "my chapter\n");
+    assert_eq!(fx.device("figs/a.png"), "a");
+    assert_eq!(fx.device("figs/deep/b.png"), "b");
+    assert_eq!(fx.device("main.tex"), "original\n");
+
+    // A pasted image lands beside a namesake under its own name.
+    write(&external.join("paste/a.png"), "pasted");
+    let ops =
+        workspace_ops::plan_copy_in(&[external.join("paste/a.png")], &root.join("figs"), &root)
+            .unwrap();
+    let ((created, error), _) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::KeepBoth);
+    assert_eq!((created, error), (vec![root.join("figs/a (1).png")], None));
+    assert_eq!(fx.device("figs/a (1).png"), "pasted");
+    assert_eq!(fx.device("figs/a.png"), "a");
+    assert_eq!(fx.device("main.tex"), "original\n");
+}
+
+/// LW-26: a file the device gained since the last pull is not overwritten
+/// by an import of the same name, and the conflict reaches the window.
+#[test]
+fn an_import_that_collides_on_the_device_reports_the_conflict() {
+    let mut fx = Fixture::new("import-conflict", &[("main.tex", "body\n")]);
+    write(&fx.device.join("chapter.tex"), "their chapter\n");
+    let external = fx.base.join("external");
+    write(&external.join("chapter.tex"), "my chapter\n");
+    let root = fx.root();
+    let ops = workspace_ops::plan_copy_in(&[external.join("chapter.tex")], &root, &root).unwrap();
+    assert!(!ops[0].conflict, "the mirror has no chapter.tex yet");
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+    assert_eq!((created, error), (vec![root.join("chapter.tex")], None));
+    let pushed = pushed.expect("the import was uploaded");
+    assert_eq!(pushed, Ok(vec!["chapter.tex".to_string()]));
+    let mirror_dir = fx.sync().mirror.directory.clone();
+    fx.model.apply_remote_push(&mirror_dir, pushed);
+    assert_eq!(fx.model.remote.as_ref().unwrap().conflicts, ["chapter.tex"]);
+    assert_eq!(fx.device("chapter.tex"), "their chapter\n");
+    assert_eq!(
+        std::fs::read_to_string(fx.mirror("chapter.tex")).unwrap(),
+        "my chapter\n"
+    );
+    // Keep Mine settles it; the next upload of that file then replaces theirs.
+    assert_eq!(
+        fx.sync().accept_local_conflict("chapter.tex").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(fx.device("chapter.tex"), "their chapter\n");
+    fx.sync().push_paths(&["chapter.tex".to_string()]).unwrap();
+    assert_eq!(fx.device("chapter.tex"), "my chapter\n");
+}
+
 /// LW-23 and LW-24 on an SSH project: Replace acts on the collision the
 /// prompt showed, and never on a folder holding the item being moved.
 #[test]
