@@ -736,7 +736,9 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(outcome.lifecycle.exitCode, 0)
         XCTAssertEqual(try fileSize(fixture.outputURL), UInt64(BuildOrchestrator.maxBuildPDFBytes + 1))
         let successfulPDF = await orchestrator.successfulPDF()
+        // MAC-08: no bytes for an over-cap PDF, which is what sends the preview to the size note.
         XCTAssertNil(successfulPDF)
+        XCTAssertEqual(BuildOrchestrator.tooLargeToPreview("main.pdf"), "main.pdf is larger than 50 MB, too large to preview.")
         XCTAssertEqual(try restoreFiles(next: fixture.outputURL), [])
     }
 

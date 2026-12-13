@@ -765,8 +765,8 @@ extension WorkspaceModel {
             // The older preview is not left on screen marked as updating with no reason.
             if publication.oversized, projectURL == session.root, publication.generation >= state.ledger.generation {
                 setEmbeddedPreviewStatus(.unavailable(
-                    "\(publication.pdf.lastPathComponent) is larger than \(WorkspaceModel.maxPreviewPDFBytes / (1024 * 1024)) MB, "
-                        + "too large to preview. Build it and open the PDF in another PDF viewer."
+                    BuildOrchestrator.tooLargeToPreview(publication.pdf.lastPathComponent)
+                        + " Build it and open the PDF in another PDF viewer."
                 ))
             }
             return

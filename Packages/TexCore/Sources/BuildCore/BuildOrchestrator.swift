@@ -863,6 +863,11 @@ public actor BuildOrchestrator {
     /// on disk and backs them up by file copy (the Rust `MAX_BUILD_PDF_BYTES`).
     public static let maxBuildPDFBytes = 50 * 1024 * 1024
 
+    /// What the preview says instead of showing a PDF over the cap.
+    public static func tooLargeToPreview(_ pdfName: String) -> String {
+        "\(pdfName) is larger than \(maxBuildPDFBytes / (1024 * 1024)) MB, too large to preview."
+    }
+
     /// The output PDF as a build found it: its bytes, or, above the cap, only
     /// its size and date plus a backup copy on disk.
     private struct PDFSnapshot {

@@ -2,6 +2,7 @@ import Darwin
 import BuildCore
 import CryptoKit
 import Foundation
+import MacPlatform
 import SyncTeXCore
 
 enum SyncTeXSupportError: LocalizedError {
@@ -423,16 +424,7 @@ actor SyncTeXRunner {
         let before = try Self.fileStamp(url)
         if let cached = digestCache[url], cached.stamp == before { return cached.digest }
         // Read in chunks: an uncompressed .synctex of a long paper can be far larger than its PDF.
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        var length = 0
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-            length += chunk.count
-        }
-        guard length > 0 else { throw SyncTeXSupportError.missingMetadata }
-        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard let digest = try FileDigest.sha256Hex(of: url) else { throw SyncTeXSupportError.missingMetadata }
         guard try Self.fileStamp(url) == before else { throw SyncTeXQueryError.staleResult }
         digestCache[url] = (before, digest)
         return digest

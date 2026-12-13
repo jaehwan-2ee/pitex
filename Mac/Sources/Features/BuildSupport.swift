@@ -1340,10 +1340,7 @@ extension WorkspaceModel {
                 guard let pdfData = kept else {
                     // An older PDF is not left on screen as this build's.
                     if sourceURL == buildSourceURL() && (live || !keepEmbeddedPreviewOverFinalBuild()) { retainedPDF = nil }
-                    buildState = .unavailable(
-                        "\(outputPDF) is larger than \(BuildOrchestrator.maxBuildPDFBytes / (1024 * 1024)) MB, "
-                            + "too large to preview. Open it in another PDF viewer."
-                    )
+                    buildState = .unavailable(BuildOrchestrator.tooLargeToPreview(outputPDF) + " Open it in another PDF viewer.")
                     if !live { rescanProject() }
                     break
                 }

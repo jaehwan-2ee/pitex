@@ -5464,7 +5464,7 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static let maxListedSources = FolderScanLimits.maxListedSources
     nonisolated static let maxListedFigures = FolderScanLimits.maxListedFigures
     nonisolated static let maxTextBytes = 32 * 1024 * 1024
-    nonisolated static let maxPreviewPDFBytes = 50 * 1024 * 1024
+    nonisolated static let maxPreviewPDFBytes = BuildOrchestrator.maxBuildPDFBytes  // the size note names this cap
     nonisolated static let prunedDirectoryNames: Set<String> = ["node_modules", "__pycache__", "venv", ".venv"]
 
     nonisolated static func discoverTexFiles(
