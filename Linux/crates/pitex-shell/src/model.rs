@@ -1227,6 +1227,22 @@ fn scan_tex_directives(source: &str, need_stripped: bool) -> (bool, String) {
     (has_documentclass, stripped)
 }
 
+/// What a submission bundle of one main document holds, as
+/// `TeXProjectResolver::submission_inputs` finds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubmissionInputs {
+    /// Every file to ship, by the path the build reads it at: its lookup
+    /// directory joined with the name as written.
+    pub files: Vec<PathBuf>,
+    /// The files of `files` TeX reads as input: `main`, what it includes, and
+    /// local packages and classes.
+    pub sources: Vec<PathBuf>,
+    pub missing_figures: Vec<String>,
+    /// Inputs no project directory has, as written, except those an
+    /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
+    pub missing_inputs: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
@@ -1516,59 +1532,106 @@ impl TeXProjectResolver {
     }
 
     /// Collects every file reachable from `main` for a submission bundle:
-    /// included `.tex` files, `\includegraphics` figures (resolving
+    /// included `.tex` files (`\InputIfFileExists` ones too), files
+    /// `\IfFileExists` tests, `\includegraphics` figures (resolving
     /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
     /// referenced by the sources. Local styles and classes are sources too:
-    /// their own dependencies are followed. Returns `(files, sources,
-    /// missing_figures)`, where `sources` are the files of `files` that TeX
-    /// reads as input: `main`, what it includes, and local packages and classes.
-    pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<String>) {
+    /// their own dependencies are followed. Each file is named the way the
+    /// build reads it, so a link keeps its own name.
+    pub fn submission_inputs(&mut self, main: &Path) -> SubmissionInputs {
         let main = Self::canonical(main);
         let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
         let import = regex::Regex::new(
             r"\\(sub)?(?:import|includefrom|inputfrom)\b\*?\s*\{([^}]*)\}\s*\{([^}]+)\}",
         )
         .unwrap();
+        let conditional = regex::Regex::new(r"\\(Input)?IfFileExists\s*\{([^}]*)\}").unwrap();
+        // The primitive `\input name`; the parser reads only `\input{name}`.
+        let plain_input = regex::Regex::new(r"\\input[ \t]+([^\s{}%\\]+)").unwrap();
         // Each source with the directories its names are looked up in. The
         // import package puts the import path first, then the importing
         // file's directories, so `dirs[0]` is the path `\subimport` extends.
         let mut queue = vec![(main.clone(), vec![base.clone()])];
-        let mut seen = HashSet::from([(main, base.clone())]);
+        let mut seen = HashSet::from([(main.clone(), base.clone())]);
         let mut sources: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        // Every name a source is read by: two links to one file are two inputs.
+        let mut source_names = vec![main.clone()];
+        let mut checked: Vec<PathBuf> = Vec::new();
         let mut bib_styles: Vec<PathBuf> = Vec::new();
-        let mut graphics_paths: Vec<String> = Vec::new();
+        let mut graphics_scopes: Vec<Vec<String>> = Vec::new();
+        let mut missing_inputs: Vec<String> = Vec::new();
 
         while let Some((file, dirs)) = queue.pop() {
             let mut lookup = dirs.clone();
             lookup.extend(file.parent().map(Path::to_path_buf));
-            sources.push((file.clone(), lookup.clone()));
+            sources.push((file.clone(), dirs.clone()));
             let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
-            for gp in &scan.graphics_paths {
-                if !graphics_paths.contains(gp) {
-                    graphics_paths.push(gp.clone());
-                }
+            if !scan.graphics_paths.is_empty() && !graphics_scopes.contains(&scan.graphics_paths) {
+                graphics_scopes.push(scan.graphics_paths.clone());
             }
             let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
-                if seen.insert((target.clone(), dirs[0].clone())) {
+                if !source_names.contains(&target) {
+                    source_names.push(target.clone());
+                }
+                if seen.insert((Self::canonical(&target), dirs[0].clone())) {
                     queue.push((target, dirs));
                 }
             };
-            let subfiles = scan.extra_links.iter().filter(|(_, ext)| *ext == "tex").map(|(name, _)| name);
-            for name in parsed.includes.iter().map(|inc| &inc.target).chain(subfiles) {
-                if let Some(target) = Self::named_target(&lookup, name, "tex") {
-                    push(target, dirs.clone());
+            // A list may break its lines with `%`, which `strip_comments` keeps.
+            let stripped = crate::submission::strip_comments(&parsed.source)
+                .replace("%\r\n", "\n")
+                .replace("%\n", "\n");
+            let stripped = crate::submission::strip_verbatim(&stripped);
+            // A file `\IfFileExists` tests may be absent on purpose.
+            let mut optional = HashSet::new();
+            for found in conditional.captures_iter(&stripped) {
+                let name = found[2].trim();
+                optional.insert(name.strip_suffix(".tex").unwrap_or(name).to_string());
+                if let Some(target) = Self::find_named(&lookup, name, "tex") {
+                    if found.get(1).is_some() {
+                        push(target, dirs.clone());
+                    } else {
+                        checked.push(target);
+                    }
                 }
             }
-            // A list may break its lines with `%`, which `strip_comments` keeps.
-            let stripped = crate::submission::strip_comments(&parsed.source).replace("%\r\n", "\n").replace("%\n", "\n");
+            let subfiles = scan
+                .extra_links
+                .iter()
+                .filter(|(_, ext)| *ext == "tex")
+                .map(|(name, _)| name.as_str());
+            let plain = plain_input
+                .captures_iter(&stripped)
+                .filter_map(|found| found.get(1))
+                .map(|m| m.as_str());
+            let mut required: Vec<(String, Vec<PathBuf>)> = parsed
+                .includes
+                .iter()
+                .map(|inc| inc.target.as_str())
+                .chain(subfiles)
+                .chain(plain)
+                .map(|name| (name.to_string(), dirs.clone()))
+                .collect();
             for found in import.captures_iter(&stripped) {
                 let (path, name) = (Path::new(found[2].trim()), found[3].trim());
-                let Some(target) = Self::named_target(&lookup, &path.join(name).to_string_lossy(), "tex") else { continue };
                 let from = if found.get(1).is_some() { &dirs[0] } else { &base };
                 // TeX itself stops at 15 nested files.
                 if dirs.len() < 15 {
-                    let path = Self::canonical(&from.join(path));
-                    push(target, std::iter::once(path).chain(dirs.iter().cloned()).collect());
+                    let path_dir = lexical(&from.join(path));
+                    let dirs = std::iter::once(path_dir)
+                        .chain(dirs.iter().cloned())
+                        .collect();
+                    required.push((path.join(name).to_string_lossy().into_owned(), dirs));
+                }
+            }
+            for (name, dirs) in required {
+                if let Some(target) = Self::find_named(&lookup, &name, "tex") {
+                    push(target, dirs);
+                } else if !name.contains(['#', '\\'])
+                    && !optional.contains(name.strip_suffix(".tex").unwrap_or(&name))
+                    && !missing_inputs.contains(&name)
+                {
+                    missing_inputs.push(name);
                 }
             }
             for (pattern, ext) in [
@@ -1578,7 +1641,9 @@ impl TeXProjectResolver {
             ] {
                 for group in Self::captures(pattern, &stripped) {
                     for name in group.split(',').map(str::trim) {
-                        let Some(target) = Self::named_target(&lookup, name, ext) else { continue };
+                        let Some(target) = Self::find_named(&lookup, name, ext) else {
+                            continue;
+                        };
                         if ext == "bst" {
                             bib_styles.push(target);
                         } else {
@@ -1591,45 +1656,86 @@ impl TeXProjectResolver {
 
         let mut files: Vec<PathBuf> = Vec::new();
         let mut file_set: HashSet<PathBuf> = HashSet::new();
-        let mut missing: Vec<String> = Vec::new();
+        let mut missing_figures: Vec<String> = Vec::new();
         let mut push_file = |p: PathBuf| {
             if file_set.insert(p.clone()) {
                 files.push(p);
             }
         };
-        let source_files: Vec<PathBuf> = sources.iter().map(|(file, _)| file.clone()).collect();
-        source_files.iter().cloned().chain(bib_styles).for_each(&mut push_file);
+        source_names
+            .iter()
+            .cloned()
+            .chain(bib_styles)
+            .chain(checked)
+            .for_each(&mut push_file);
 
-        for (file, mut dirs) in sources {
-            let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
+        // Which `\graphicspath` is in force where a figure is read depends on
+        // expansion order, so each one a source sets is tried: every file a
+        // build could pick ships.
+        let unscoped = [Vec::new()];
+        let scopes = if graphics_scopes.is_empty() {
+            &unscoped[..]
+        } else {
+            &graphics_scopes[..]
+        };
+        for (file, dirs) in &sources {
+            let Some((_, _, scan)) = self.snapshot_entry(file) else {
+                continue;
+            };
+            let parent = file.parent().unwrap_or(&base);
             for (name, ext) in &scan.extra_links {
                 if !ext.eq_ignore_ascii_case("tex") {
-                    if let Some(target) = Self::link_target(&file, &base, name, ext) {
+                    if let Some(target) = Self::find_named(&[base.as_path(), parent], name, ext) {
                         push_file(target);
                     }
                 }
             }
-            if !scan.graphics.is_empty() {
-                // `\includegraphics{#1}` in a style defines a macro; it names no figure.
-                let is_style = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-                dirs.extend(graphics_paths.iter().map(|p| base.join(p)));
-                for name in &scan.graphics {
-                    if let Some(target) = Self::graphic_target(&dirs, name) {
+            // `\includegraphics{#1}` in a style defines a macro; it names no figure.
+            let is_style = file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
+            for name in &scan.graphics {
+                let mut found = false;
+                for scope in scopes {
+                    // The including file's own directory is not on graphicx's
+                    // path; it is only a last resort.
+                    let directories: Vec<PathBuf> = dirs
+                        .iter()
+                        .cloned()
+                        .chain(scope.iter().map(|p| base.join(p)))
+                        .chain(std::iter::once(parent.to_path_buf()))
+                        .collect();
+                    if let Some(target) = Self::find_graphic(&directories, name) {
                         push_file(target);
-                    } else if !missing.contains(name) && !(is_style && name.contains(['#', '\\'])) {
-                        missing.push(name.clone());
+                        found = true;
                     }
+                }
+                if !found
+                    && !missing_figures.contains(name)
+                    && !(is_style && name.contains(['#', '\\']))
+                {
+                    missing_figures.push(name.clone());
                 }
             }
         }
 
-        (files, source_files, missing)
+        SubmissionInputs {
+            files,
+            sources: source_names,
+            missing_figures,
+            missing_inputs,
+        }
     }
 
     /// The first readable `name` in `directories`, canonical, trying the
     /// image extensions the build accepts, in order and each across every
     /// directory, unless `name` already ends in one.
     fn graphic_target(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
+        Self::find_graphic(directories, name).map(|p| Self::canonical(&p))
+    }
+
+    /// `graphic_target`, named the way the build reads it.
+    fn find_graphic(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
         const EXTS: [&str; 6] = ["pdf", "png", "jpg", "jpeg", "eps", "svg"];
         let known = Path::new(name)
             .extension()
@@ -1646,7 +1752,21 @@ impl TeXProjectResolver {
         // graphicx tries each suffix across the whole search path before the next one.
         names.iter().flat_map(|name| directories.iter().map(move |dir| dir.join(name)))
             .find(|p| is_readable_file(p))
-            .map(|p| Self::canonical(&p))
+            .map(|p| Self::read_as(&p))
+    }
+
+    /// `found`, a joined lookup path, with `.` and `..` resolved by name
+    /// unless a `..` after a link leads elsewhere: then the file itself.
+    fn read_as(found: &Path) -> PathBuf {
+        let named = lexical(found);
+        if found
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+            && Self::canonical(&named) != Self::canonical(found)
+        {
+            return Self::canonical(found);
+        }
+        named
     }
 
     /// The canonical file `name` in `file` names. TeX resolves nested \input
@@ -1662,6 +1782,11 @@ impl TeXProjectResolver {
     /// `sections/3.1` find `sections/3.1.tex` while `figs/plot.tikz` still
     /// resolves.
     fn named_target<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
+        Self::find_named(directories, name, ext).map(|p| Self::canonical(&p))
+    }
+
+    /// `named_target`, named the way the build reads it.
+    fn find_named<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
         let raw = Path::new(name);
         if name.is_empty()
             || raw.is_absolute()
@@ -1687,7 +1812,7 @@ impl TeXProjectResolver {
         };
         names.iter().flat_map(|name| directories.iter().map(move |dir| dir.as_ref().join(name)))
             .find(|p| is_readable_file(p))
-            .map(|p| Self::canonical(&p))
+            .map(|p| Self::read_as(&p))
     }
 
     fn graphic_paths(source: &str) -> Vec<String> {
@@ -2017,6 +2142,24 @@ pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
         return Err(not_regular());
     }
     Ok(file)
+}
+
+/// `path` with `.` and `..` resolved by its components alone, so a link in
+/// it keeps its name.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Modification time and size — the size also catches a rewrite within a

@@ -3,8 +3,10 @@
 //! .sty/.cls/.bst, .bib), the zip writer, and the whole export on a
 //! fixture project.
 
-use pitex_shell::model::TeXProjectResolver;
-use pitex_shell::submission::{bundle_entries, export, strip_comments, write_zip, ExportError};
+use pitex_shell::model::{SubmissionInputs, TeXProjectResolver};
+use pitex_shell::submission::{
+    bundle_entries, export, layout, strip_comments, write_zip, ExportError, Member,
+};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -128,9 +130,9 @@ fn relative(root: &Path, files: &[PathBuf]) -> Vec<String> {
 #[test]
 fn submission_inputs_follow_the_include_graph_figures_and_local_styles() {
     let (dir, main) = fixture("inputs");
-    let (files, _, missing) = TeXProjectResolver::new().submission_inputs(&main);
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
     assert_eq!(
-        relative(&dir.0, &files),
+        relative(&dir.0, &inputs.files),
         [
             "custom.bst",
             "figs/diagram.png",
@@ -142,15 +144,25 @@ fn submission_inputs_follow_the_include_graph_figures_and_local_styles() {
             "sections/intro.tex",
         ]
     );
-    assert_eq!(missing, ["missing-fig"]);
+    assert_eq!(inputs.missing_figures, ["missing-fig"]);
+    assert!(
+        inputs.missing_inputs.is_empty(),
+        "{:?}",
+        inputs.missing_inputs
+    );
 }
 
 #[test]
 fn bundle_entries_strip_every_tex_file_without_latexpand() {
     let (dir, main) = fixture("entries");
-    let (files, _, _) = TeXProjectResolver::new().submission_inputs(&main);
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    let layout = layout(&dir.0, &main, &inputs).unwrap();
     let entries: BTreeMap<String, Vec<u8>> =
-        bundle_entries(&dir.0, &main, &files, None, Some(&dir.0.join("main.bbl"))).unwrap().into_iter().collect();
+        bundle_entries(&layout, None, Some(&dir.0.join("main.bbl")))
+            .unwrap()
+            .into_iter()
+            .map(|(name, member)| (name, member.read().unwrap()))
+            .collect();
     let names: Vec<&str> = entries.keys().map(String::as_str).collect();
     assert_eq!(
         names,
@@ -194,7 +206,11 @@ fn zip_round_trips_through_a_standard_reader() {
         ("empty.bib".to_string(), Vec::new()),
     ];
     let path = dir.0.join("bundle.zip");
-    write_zip(&path, &entries).unwrap();
+    let members: Vec<(String, Member)> = entries
+        .iter()
+        .map(|(name, bytes)| (name.clone(), Member::Bytes(bytes.clone())))
+        .collect();
+    write_zip(&path, &members).unwrap();
     let Some(read) = read_zip(&path) else { return };
     assert_eq!(read, entries.into_iter().collect::<BTreeMap<_, _>>());
     if let Ok(status) = Command::new("unzip").arg("-tq").arg(&path).status() {
@@ -327,8 +343,17 @@ fn export_follows_local_styles_and_classes_through_their_own_dependencies() {
             ("inner.sty", "\\ProvidesPackage{inner}\n\\RequirePackage{outer}\n\\newcommand\\innertext{Innerbody}\n"),
         ],
     );
-    let (files, _, _) = TeXProjectResolver::new().submission_inputs(&main);
-    assert_eq!(relative(&dir.0, &files), ["house.cls", "housebase.cls", "inner.sty", "main.tex", "outer.sty"]);
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(
+        relative(&dir.0, &inputs.files),
+        [
+            "house.cls",
+            "housebase.cls",
+            "inner.sty",
+            "main.tex",
+            "outer.sty"
+        ]
+    );
 
     let zip = dir.0.join("out.zip");
     let report = export(&dir.0, &main, &zip).unwrap();
@@ -599,12 +624,16 @@ fn submission_inputs_resolve_figures_on_the_import_path() {
             ("loop.tex", "\\subimport{./}{loop}\n\\subimport{nowhere/}{loop}\n"),
         ],
     );
-    let (files, _, missing) = TeXProjectResolver::new().submission_inputs(&main);
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
     assert_eq!(
-        relative(&dir.0, &files),
+        relative(&dir.0, &inputs.files),
         ["loop.tex", "main.tex", "parts/chapter.tex", "parts/plot.pdf", "parts/sub/inner.tex"]
     );
-    assert!(missing.is_empty(), "{missing:?}");
+    assert!(
+        inputs.missing_figures.is_empty(),
+        "{:?}",
+        inputs.missing_figures
+    );
 }
 
 #[test]
@@ -625,8 +654,12 @@ fn submission_inputs_read_package_lists_broken_by_comments() {
             "comment-list",
             &[("main.tex", &main_text), ("first.sty", ""), ("second.sty", ""), ("third.sty", "")],
         );
-        let (files, _, _) = TeXProjectResolver::new().submission_inputs(&main);
-        assert_eq!(relative(&dir.0, &files), ["first.sty", "main.tex", "second.sty"], "{newline:?}");
+        let inputs = TeXProjectResolver::new().submission_inputs(&main);
+        assert_eq!(
+            relative(&dir.0, &inputs.files),
+            ["first.sty", "main.tex", "second.sty"],
+            "{newline:?}"
+        );
     }
 }
 
@@ -638,11 +671,25 @@ fn write_zip_replaces_existing_archive_atomically() {
     let dir = TempDir::new("atomic-zip");
     let dest = dir.0.join("submission.zip");
     let backup = dir.0.join("hardlink-to-old.zip");
-    write_zip(&dest, &[("old.tex".to_string(), b"old archive\n".to_vec())]).unwrap();
+    write_zip(
+        &dest,
+        &[(
+            "old.tex".to_string(),
+            Member::Bytes(b"old archive\n".to_vec()),
+        )],
+    )
+    .unwrap();
     std::fs::hard_link(&dest, &backup).unwrap();
     let old_ino = std::fs::metadata(&dest).unwrap().ino();
 
-    write_zip(&dest, &[("new.tex".to_string(), b"new archive\n".to_vec())]).unwrap();
+    write_zip(
+        &dest,
+        &[(
+            "new.tex".to_string(),
+            Member::Bytes(b"new archive\n".to_vec()),
+        )],
+    )
+    .unwrap();
     let new_ino = std::fs::metadata(&dest).unwrap().ino();
     assert_ne!(new_ino, old_ino, "write_zip must atomically rename a temp file instead of truncating in place");
     let Some(old_read) = read_zip(&backup) else { return };
@@ -679,6 +726,15 @@ fn export_never_flattens_files_outside_project_root() {
     let dir = TempDir::new("outside-flatten");
     let secret = dir.0.join("secret_notes.tex");
     std::fs::write(&secret, "TOP SECRET PRIVATE NOTES\n").unwrap();
+    // An input outside the project cannot ship, so the export names it and
+    // writes nothing rather than a paper that lacks it.
+    let refused = |root: &Path, main: &Path, zip: &Path, name: &str| {
+        match export(root, main, zip) {
+            Err(ExportError::Failed(detail)) => assert!(detail.contains(name), "{detail}"),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(!zip.exists(), "{name}: an archive was written");
+    };
 
     // Case 1: relative ../ include outside project root.
     let proj_rel = dir.0.join("proj-rel");
@@ -689,16 +745,10 @@ fn export_never_flattens_files_outside_project_root() {
         "\\documentclass{article}\n\\begin{document}\n\\input{../secret_notes}\n\\end{document}\n",
     )
     .unwrap();
-    let zip_rel = dir.0.join("rel.zip");
-    export(&proj_rel, &main_rel, &zip_rel).unwrap();
-    if let Some(read) = read_zip(&zip_rel) {
-        for (name, bytes) in &read {
-            let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains("TOP SECRET"), "outside relative file leaked into {name}: {text}");
-        }
-    }
+    refused(&proj_rel, &main_rel, &dir.0.join("rel.zip"), "secret_notes");
 
-    // Case 2: absolute include outside project root.
+    // Case 2: absolute include outside project root: TeX's own search finds
+    // it, so it is left to the reader like a package, never copied.
     let proj_abs = dir.0.join("proj-abs");
     std::fs::create_dir_all(&proj_abs).unwrap();
     let main_abs = proj_abs.join("main.tex");
@@ -709,11 +759,15 @@ fn export_never_flattens_files_outside_project_root() {
     )
     .unwrap();
     let zip_abs = dir.0.join("abs.zip");
-    export(&proj_abs, &main_abs, &zip_abs).unwrap();
-    if let Some(read) = read_zip(&zip_abs) {
-        for (name, bytes) in &read {
-            let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains("TOP SECRET"), "outside absolute file leaked into {name}: {text}");
+    if export(&proj_abs, &main_abs, &zip_abs).is_ok() {
+        if let Some(read) = read_zip(&zip_abs) {
+            for (name, bytes) in &read {
+                let text = String::from_utf8_lossy(bytes);
+                assert!(
+                    !text.contains("TOP SECRET"),
+                    "outside absolute file leaked into {name}: {text}"
+                );
+            }
         }
     }
 
@@ -730,14 +784,7 @@ fn export_never_flattens_files_outside_project_root() {
             "\\documentclass{article}\n\\begin{document}\n\\input{notes}\n\\end{document}\n",
         )
         .unwrap();
-        let zip_sym = dir.0.join("sym.zip");
-        export(&proj_sym, &main_sym, &zip_sym).unwrap();
-        if let Some(read) = read_zip(&zip_sym) {
-            for (name, bytes) in &read {
-                let text = String::from_utf8_lossy(bytes);
-                assert!(!text.contains("TOP SECRET"), "symlinked outside file leaked into {name}: {text}");
-            }
-        }
+        refused(&proj_sym, &main_sym, &dir.0.join("sym.zip"), "notes.tex");
     }
 
     // Case 4: nested chapter attempting ../ traversal relative to main.tex's cwd,
@@ -750,20 +797,24 @@ fn export_never_flattens_files_outside_project_root() {
         "\\documentclass{article}\n\\begin{document}\n\\input{a/b/ch}\n\\end{document}\n",
     )
     .unwrap();
+    std::fs::write(proj_nested.join("a/b/ch.tex"), "\\input{../secret_notes}\n").unwrap();
+    refused(
+        &proj_nested,
+        &main_nested,
+        &dir.0.join("nested.zip"),
+        "secret_notes",
+    );
     std::fs::write(
         proj_nested.join("a/b/ch.tex"),
-        format!("\\input{{../secret_notes}}\n\\input{{\"{secret_str}\"}}\n"),
+        format!("\\input{{\"{secret_str}\"}}\n"),
     )
     .unwrap();
-    let zip_nested = dir.0.join("nested.zip");
-    let report = export(&proj_nested, &main_nested, &zip_nested).unwrap();
-    assert!(!report.latexpand, "nested traversal and quoted path must refuse flattening");
-    if let Some(read) = read_zip(&zip_nested) {
-        for (name, bytes) in &read {
-            let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains("TOP SECRET"), "nested/quoted outside file leaked into {name}: {text}");
-        }
-    }
+    refused(
+        &proj_nested,
+        &main_nested,
+        &dir.0.join("quoted.zip"),
+        "secret_notes",
+    );
 }
 
 #[test]
@@ -939,10 +990,280 @@ fn export_keeps_the_previous_archive_when_main_disappears() {
     // A resolved input that cannot be read is named, not left out.
     std::fs::rename(dir.0.join("moved.tex"), &main).unwrap();
     let gone = dir.0.join("gone.tex");
-    match bundle_entries(&dir.0, &main, &[main.clone(), gone], None, None) {
+    let inputs = SubmissionInputs {
+        files: vec![main.clone(), gone],
+        sources: vec![main.clone()],
+        ..Default::default()
+    };
+    match layout(&dir.0, &main, &inputs) {
         Err(ExportError::Failed(detail)) => assert!(detail.contains("gone.tex"), "{detail}"),
         other => panic!("{other:?}"),
     }
+}
+
+/// A one-page PDF that shows `text` where a paper includes it, and whether
+/// pdfLaTeX made it; a stand-in otherwise.
+fn text_pdf(text: &str) -> (Vec<u8>, bool) {
+    let dir = TempDir::new("text-pdf");
+    let source = format!("\\documentclass{{article}}\n\\pagestyle{{empty}}\n\\begin{{document}}\n{text}\n\\end{{document}}\n");
+    std::fs::write(dir.0.join("fig.tex"), source).unwrap();
+    match run(&dir.0, "pdflatex", &["-interaction=nonstopmode", "fig.tex"]) {
+        Some(()) => (std::fs::read(dir.0.join("fig.pdf")).unwrap(), true),
+        None => (format!("%PDF-1.4 {text}").into_bytes(), false),
+    }
+}
+
+#[test]
+fn export_follows_conditional_inputs_and_keeps_absent_ones_optional() {
+    let (dir, main) = project(
+        "conditional",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\n\\InputIfFileExists{chapter.tex}{}{Missingchapter}\n\\InputIfFileExists{optional}{}{Fallbacktext}\n\\IfFileExists{flag.tex}{Flagon}{Flagoff}\n\\end{document}\n",
+            ),
+            ("chapter.tex", "Chapterbody \\input{sections/inner}\n"),
+            ("sections/inner.tex", "Innerbody\n"),
+            ("flag.tex", "% a marker\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(
+        !report.latexpand,
+        "latexpand leaves \\InputIfFileExists in place"
+    );
+    let Some(read) = read_zip(&zip) else { return };
+    for path in ["chapter.tex", "sections/inner.tex", "flag.tex"] {
+        assert!(
+            read.contains_key(path),
+            "{path} missing from {:?}",
+            read.keys()
+        );
+    }
+    if let Some(text) = compiled_text(&read) {
+        for shown in ["Chapterbody", "Innerbody", "Fallbacktext", "Flagon"] {
+            assert!(text.contains(shown), "{shown} missing from {text}");
+        }
+        assert!(
+            !text.contains("Missingchapter") && !text.contains("Flagoff"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn export_refuses_a_missing_required_input_and_keeps_the_previous_archive() {
+    let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{chapters/gone}\n\\InputIfFileExists{optional}{}{Fallbacktext}\n\\IfFileExists{draft.tex}{\\input{draft}}{}\n\\begin{verbatim}\n\\input chapters/shown\n\\end{verbatim}\n\\verb|\\input chapters/inline|\n\\end{document}\n";
+    let (dir, main) = project(
+        "missing-input",
+        &[
+            ("main.tex", main_text),
+            ("chapters/gone.tex", "Necessaryparagraph\n"),
+        ],
+    );
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let previous = std::fs::read(&zip).unwrap();
+    if let Some(text) = read_zip(&zip).as_ref().and_then(compiled_text) {
+        assert!(
+            text.contains("Necessaryparagraph") && text.contains("Fallbacktext"),
+            "{text}"
+        );
+    }
+
+    // Moved while the destination chooser was open.
+    std::fs::rename(dir.0.join("chapters/gone.tex"), dir.0.join("elsewhere.tex")).unwrap();
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("chapters/gone"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&zip).unwrap(), previous);
+
+    for (tag, line) in [
+        ("include", "\\include{chapters/gone}"),
+        ("primitive", "\\input chapters/gone "),
+        ("import", "\\import{chapters/}{gone}"),
+        ("subfile", "\\subfile{chapters/gone}"),
+        ("nested", "\\input{chapters/present}"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n\\begin{{document}}\n{line}\n\\end{{document}}\n");
+        let (dir, main) = project(
+            tag,
+            &[
+                ("main.tex", &main_text),
+                ("chapters/present.tex", "\\input{chapters/gone}\n"),
+            ],
+        );
+        match export(&dir.0, &main, &dir.0.join("out.zip")) {
+            Err(ExportError::Failed(detail)) => {
+                assert!(detail.contains("chapters/gone"), "{tag}: {detail}")
+            }
+            other => panic!("{tag}: {other:?}"),
+        }
+    }
+
+    // A bare name may come from TeX's own tree; only TeX can tell.
+    if Command::new("kpsewhich")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let bare = "\\documentclass{article}\n\\input{glyphtounicode}\n\\begin{document}\n\\input{gone}\n\\end{document}\n";
+        let (dir, main) = project("bare-input", &[("main.tex", bare)]);
+        match export(&dir.0, &main, &dir.0.join("out.zip")) {
+            Err(ExportError::Failed(detail)) => assert!(
+                detail.contains("gone") && !detail.contains("glyphtounicode"),
+                "{detail}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn export_keeps_the_figure_each_graphics_path_can_pick() {
+    let (first, compiled) = text_pdf("Firstfigure");
+    let (second, _) = text_pdf("Secondfigure");
+    let (dir, main) = project(
+        "graphics-scopes",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{first}\n\\input{second}\n\\end{document}\n",
+            ),
+            ("first.tex", "\\graphicspath{{A/}}\\includegraphics[width=2cm]{plot}\n\n"),
+            ("second.tex", "\\graphicspath{{B/}}\\includegraphics[width=2cm]{plot}\n"),
+        ],
+    );
+    for (path, bytes) in [("A/plot.pdf", &first), ("B/plot.pdf", &second)] {
+        std::fs::create_dir_all(dir.0.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.0.join(path), bytes).unwrap();
+    }
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(
+        report.missing_figures.is_empty(),
+        "{:?}",
+        report.missing_figures
+    );
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(
+        read.contains_key("A/plot.pdf") && read.contains_key("B/plot.pdf"),
+        "{:?}",
+        read.keys()
+    );
+    if compiled {
+        let text = compiled_text(&read).unwrap();
+        assert!(
+            text.contains("Firstfigure") && text.contains("Secondfigure"),
+            "{text}"
+        );
+    }
+
+    // A chapter's own directory is not on the graphics path: a namesake there
+    // does not stand in for the figure the build takes.
+    let (expected, _) = text_pdf("Expectedfigure");
+    let (namesake, _) = text_pdf("Namesakefigure");
+    let (dir, main) = project(
+        "graphics-namesake",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{graphicx}\n\\graphicspath{{correct/}}\n\\begin{document}\n\\input{a/section}\n\\end{document}\n",
+            ),
+            ("a/section.tex", "\\includegraphics[width=2cm]{plot}\n"),
+        ],
+    );
+    for (path, bytes) in [("correct/plot.pdf", &expected), ("a/plot.pdf", &namesake)] {
+        std::fs::create_dir_all(dir.0.join(path).parent().unwrap()).unwrap();
+        std::fs::write(dir.0.join(path), bytes).unwrap();
+    }
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(read.contains_key("correct/plot.pdf"), "{:?}", read.keys());
+    if compiled {
+        let text = compiled_text(&read).unwrap();
+        assert!(
+            text.contains("Expectedfigure") && !text.contains("Namesakefigure"),
+            "{text}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn export_ships_linked_files_under_the_names_the_paper_reads() {
+    use std::os::unix::fs::symlink;
+    let (figure, compiled) = text_pdf("Linkedfigure");
+    let main_text = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{alias}\n\\input{chapters/real}\n\\includegraphics[width=2cm]{current}\n\\includegraphics[width=2cm]{latest.pdf}\n\\includegraphics[width=2cm]{shelf/plot}\n\\end{document}\n";
+    let (dir, main) = project(
+        "linked-names",
+        &[
+            ("main.tex", main_text),
+            ("chapters/real.tex", "Chapterbody\n"),
+        ],
+    );
+    std::fs::create_dir_all(dir.0.join("A")).unwrap();
+    std::fs::write(dir.0.join("A/plot.pdf"), &figure).unwrap();
+    symlink("A/plot.pdf", dir.0.join("current.pdf")).unwrap();
+    symlink("A/plot.pdf", dir.0.join("latest.pdf")).unwrap();
+    symlink("A", dir.0.join("shelf")).unwrap();
+    symlink("chapters/real.tex", dir.0.join("alias.tex")).unwrap();
+    let figures = ["current.pdf", "latest.pdf", "shelf/plot.pdf"];
+
+    // Direct: every file under its own name.
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    let entries = bundle_entries(&layout(&dir.0, &main, &inputs).unwrap(), None, None).unwrap();
+    let direct = dir.0.join("direct.zip");
+    write_zip(&direct, &entries).unwrap();
+    // Flattened when latexpand is installed.
+    let flattened = dir.0.join("flattened.zip");
+    let report = export(&dir.0, &main, &flattened).unwrap();
+    assert!(
+        report.missing_figures.is_empty(),
+        "{:?}",
+        report.missing_figures
+    );
+    for zip in [&direct, &flattened] {
+        let Some(read) = read_zip(zip) else { return };
+        for path in figures {
+            assert_eq!(read.get(path), Some(&figure), "{path} in {:?}", read.keys());
+        }
+        if zip == &direct || !report.latexpand {
+            assert!(
+                read.contains_key("alias.tex") && read.contains_key("chapters/real.tex"),
+                "{:?}",
+                read.keys()
+            );
+        }
+        if compiled {
+            let text = compiled_text(&read).unwrap();
+            assert_eq!(text.matches("Chapterbody").count(), 2, "{text}");
+            assert!(text.contains("Linkedfigure"), "{text}");
+        }
+    }
+
+    // A link out of the project is reported, and its bytes stay out.
+    let outside = TempDir::new("linked-outside");
+    std::fs::write(outside.0.join("private.pdf"), b"%PDF-1.4 private figure").unwrap();
+    let main_text = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\includegraphics{current}\n\\includegraphics{escape}\n\\end{document}\n";
+    std::fs::write(&main, main_text).unwrap();
+    symlink(outside.0.join("private.pdf"), dir.0.join("escape.pdf")).unwrap();
+    let zip = dir.0.join("outside.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert_eq!(report.missing_figures, ["escape.pdf"]);
+    let Some(read) = read_zip(&zip) else { return };
+    assert!(
+        read.contains_key("current.pdf") && !read.contains_key("escape.pdf"),
+        "{:?}",
+        read.keys()
+    );
+    assert!(read
+        .values()
+        .all(|bytes| bytes.as_slice() != b"%PDF-1.4 private figure"));
 }
 
 #[cfg(unix)]
@@ -967,4 +1288,125 @@ fn export_skips_a_figure_that_is_a_fifo() {
         .expect("export waited for a FIFO writer")
         .unwrap();
     assert_eq!(report.missing_figures, ["pipe"]);
+}
+
+#[test]
+fn write_zip_keeps_the_previous_archive_when_a_member_cannot_be_read() {
+    let dir = TempDir::new("zip-rollback");
+    let dest = dir.0.join("bundle.zip");
+    write_zip(
+        &dest,
+        &[(
+            "old.tex".to_string(),
+            Member::Bytes(b"old archive\n".to_vec()),
+        )],
+    )
+    .unwrap();
+    let previous = std::fs::read(&dest).unwrap();
+    std::fs::write(dir.0.join("first.pdf"), b"first").unwrap();
+    let entries = [
+        (
+            "first.pdf".to_string(),
+            Member::File(dir.0.join("first.pdf")),
+        ),
+        ("gone.pdf".to_string(), Member::File(dir.0.join("gone.pdf"))),
+    ];
+    let error = write_zip(&dest, &entries).unwrap_err();
+    assert!(error.to_string().contains("gone.pdf"), "{error}");
+    assert_eq!(std::fs::read(&dest).unwrap(), previous);
+    let mut left: Vec<String> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["bundle.zip", "first.pdf"],
+        "a partial archive was left behind"
+    );
+}
+
+/// Peak resident memory of an export whose figures are incompressible: it
+/// must not grow with the number of figures, only with the largest one.
+/// Each export runs in a fresh process, this test run again with `PROBE` set.
+#[cfg(target_os = "linux")]
+#[test]
+fn export_memory_tracks_one_member_not_the_bundle() {
+    const PROBE: &str = "PITEX_EXPORT_MEMORY_PROBE";
+    const FIGURE: usize = 1 << 20;
+    if let Some(dir) = std::env::var_os(PROBE) {
+        let dir = PathBuf::from(dir);
+        let report = export(&dir, &dir.join("main.tex"), &dir.join("out.zip")).unwrap();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let peak = status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .unwrap()
+            .trim()
+            .trim_end_matches("kB")
+            .trim()
+            .to_string();
+        println!("export-probe files={} peak_kib={peak}", report.files);
+        return;
+    }
+    let peak_kib = |count: usize| -> u64 {
+        let body: String = (0..count)
+            .map(|i| format!("\\includegraphics{{fig{i}}}\n"))
+            .collect();
+        let main_text = format!("\\documentclass{{article}}\n\\usepackage{{graphicx}}\n\\begin{{document}}\n{body}\\end{{document}}\n");
+        let (dir, _) = project("memory", &[("main.tex", &main_text)]);
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in 0..count {
+            let bytes: Vec<u8> = (0..FIGURE)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 32) as u8
+                })
+                .collect();
+            std::fs::write(dir.0.join(format!("fig{i}.pdf")), bytes).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "export_memory_tracks_one_member_not_the_bundle",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, &dir.0)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(line) = stdout
+            .lines()
+            .find_map(|l| Some(l.split_once("export-probe ")?.1))
+        else {
+            panic!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        };
+        assert!(line.starts_with(&format!("files={} ", count + 1)), "{line}");
+        let script = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nprint(len(z.namelist()))";
+        if let Ok(check) = Command::new("python3")
+            .args(["-c", script])
+            .arg(dir.0.join("out.zip"))
+            .output()
+        {
+            assert!(
+                check.status.success(),
+                "{}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&check.stdout).trim(),
+                (count + 1).to_string()
+            );
+        }
+        line.rsplit('=').next().unwrap().parse().unwrap()
+    };
+    let (few, many) = (peak_kib(8), peak_kib(32));
+    // Holding every figure, raw and compressed, would add twice 24 MiB.
+    assert!(
+        many < few + 8 * 1024,
+        "peak {few} KiB with 8 figures, {many} KiB with 32"
+    );
 }

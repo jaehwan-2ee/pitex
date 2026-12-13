@@ -432,10 +432,19 @@ fn resolver_skips_fifos_without_waiting_for_a_writer() {
     assert_eq!(project.tree[0].path, "main.tex");
 
     let named = main.clone();
-    let (files, _, missing) = within("submission_inputs", move || {
+    let inputs = within("submission_inputs", move || {
         TeXProjectResolver::new().submission_inputs(&named)
     });
-    assert_eq!(missing, ["figure"]);
-    assert!(files.contains(&chapter), "{files:?}");
+    assert_eq!(inputs.missing_inputs, ["pipe"]);
+    assert_eq!(inputs.missing_figures, ["figure"]);
+    for linked in ["linked.tex", "picture.pdf"] {
+        assert!(
+            inputs
+                .files
+                .contains(&standardize(root.clone()).join(linked)),
+            "{linked} not in {:?}",
+            inputs.files
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
