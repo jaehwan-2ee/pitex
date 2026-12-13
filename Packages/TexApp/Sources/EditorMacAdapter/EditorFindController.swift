@@ -69,6 +69,7 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
     /// until it does, the fallback follows the editor background luminance.
     var highlightPalette: (@MainActor () -> (NSColor, NSColor))?
     nonisolated(unsafe) private var selectionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var scrollObserver: NSObjectProtocol?
 
     init(textView: NSTextView, scrollView: NSScrollView) {
         self.textView = textView
@@ -93,9 +94,18 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
         selectionObserver = NotificationCenter.default.addObserver(
             forName: NSTextView.didChangeSelectionNotification, object: textView, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.updateCount() } }
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.fillVisibleHoles() } }
     }
 
-    deinit { countTask?.cancel(); if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) } }
+    deinit {
+        countTask?.cancel()
+        for observer in [selectionObserver, scrollObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     func perform(_ action: NSTextFinder.Action) {
         finder.performAction(action)
@@ -251,6 +261,24 @@ final class EditorFindController: NSObject, @preconcurrency NSTextFinderBarConta
         painted = next
         paintedCurrent = current
         needsFullPaint = false
+    }
+
+    /// Caret chrome (multi-cursor selections, bracket matches) removes its
+    /// background by range, off screen too, and a selection change re-washes
+    /// only visible matches: a scroll gives back the wash of each match that
+    /// comes into view with no background, leaving other backgrounds alone.
+    private func fillVisibleHoles() {
+        guard isFindBarVisible, !needsFullPaint, let view = textView, let manager = view.layoutManager,
+              let visible = visibleCharacterRanges.first?.rangeValue else { return }
+        let colors = highlightColors()
+        let length = (view.string as NSString).length
+        let current = Set(paintedCurrent)
+        for range in painted[FindMatches.indices(intersecting: visible, in: painted)]
+        where range.length > 0 && NSMaxRange(range) <= length
+            && manager.temporaryAttribute(.backgroundColor, atCharacterIndex: range.location, effectiveRange: nil) == nil {
+            manager.addTemporaryAttribute(.backgroundColor, value: current.contains(range) ? colors.current : colors.wash,
+                                          forCharacterRange: range)
+        }
     }
 
     // Explicit native client: NSTextView's internal find client is private.
