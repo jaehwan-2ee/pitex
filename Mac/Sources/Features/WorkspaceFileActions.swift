@@ -76,7 +76,9 @@ extension WorkspaceModel {
         }
     }
 
-    private func ensureWritableProject() -> Bool {
+    /// Every command that changes project files asks here first: false,
+    /// with a notice, while the project is read-only or a copy still writes into it.
+    func ensureWritableProject() -> Bool {
         guard capabilityLease?.access == .readWrite else {
             workspaceOperationNotice = "This project was opened read-only."
             return false
