@@ -284,8 +284,8 @@ pub fn unstage_guard(change: &GitChange) -> RowGuard {
     RowGuard { row: change.clone(), indexed_only: true }
 }
 
-/// Status lists an untracked folder as one `dir/` row; its files are what
-/// the row deletes.
+/// Status lists a wholly untracked folder as one `dir/` row; its files are
+/// what the row deletes.
 fn is_untracked_folder(change: &GitChange) -> bool {
     change.kind == GitChangeKind::Untracked && change.path.ends_with('/')
 }
@@ -296,9 +296,12 @@ impl RowGuard {
         self.row.original_path.iter().chain([&self.row.path])
     }
 
+    /// A folder row needs only its own `dir/` line back; listing every file
+    /// under it is the walk `status_args` avoids.
     pub fn status_args(&self) -> Vec<String> {
+        let untracked = if is_untracked_folder(&self.row) { "--untracked-files=normal" } else { "--untracked-files=all" };
         let mut args: Vec<String> =
-            ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--"].map(String::from).to_vec();
+            ["--no-optional-locks", "status", "--porcelain=v1", "-z", untracked, "--ignored", "--"].map(String::from).to_vec();
         args.extend(self.names().map(|name| literal_pathspec(name)));
         args
     }
@@ -306,18 +309,13 @@ impl RowGuard {
     /// The error to show when `status_args` output lists an entry under one
     /// of the names, or no longer lists the row as it was shown.
     pub fn refusal(&self, raw: &str) -> Option<String> {
-        let folder = is_untracked_folder(&self.row);
-        if !folder {
+        if !is_untracked_folder(&self.row) {
             if let Some(error) = self.entry_inside(raw) {
                 return Some(error);
             }
         }
         let now = parse_status(raw, "");
-        let listed = if folder {
-            now.unstaged.iter().any(|c| c.kind == GitChangeKind::Untracked && c.path.starts_with(&self.row.path))
-        } else {
-            (if self.row.staged { &now.staged } else { &now.unstaged }).contains(&self.row)
-        };
+        let listed = if self.row.staged { now.staged } else { now.unstaged }.contains(&self.row);
         (!listed).then(|| {
             format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
         })

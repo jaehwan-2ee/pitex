@@ -2009,6 +2009,33 @@ mod tests {
             std::fs::remove_file(root.join(replacement)).unwrap();
         }
 
+        // A link to a folder elsewhere now holds a file row's name: the
+        // folder it points to keeps its files.
+        #[cfg(unix)]
+        {
+            let outside = TestProject::new();
+            std::fs::write(outside.0.join("keep.tex"), "keep\n").unwrap();
+            std::fs::write(root.join("draft"), "draft\n").unwrap();
+            let listed = listed_row(&project, "draft", false);
+            std::fs::remove_file(root.join("draft")).unwrap();
+            std::os::unix::fs::symlink(&outside.0, root.join("draft")).unwrap();
+            let _ = act_on_row(&project, listed, discard);
+            assert_eq!(std::fs::read_to_string(outside.0.join("keep.tex")).unwrap(), "keep\n");
+            let _ = std::fs::remove_file(root.join("draft"));
+        }
+
+        // An untracked folder row whose folder now holds a staged file is no
+        // longer the folder the dialog named.
+        std::fs::create_dir_all(root.join("dump")).unwrap();
+        std::fs::write(root.join("dump/a.log"), "a\n").unwrap();
+        let listed = listed_row(&project, "dump/", false);
+        std::fs::write(root.join("dump/b.log"), "b\n").unwrap();
+        run_git(root, ["add", "dump/b.log"]).unwrap();
+        assert!(act_on_row(&project, listed, discard).is_some());
+        assert_eq!(read("dump/a.log"), "a\n");
+        run_git(root, ["rm", "-q", "--cached", "dump/b.log"]).unwrap();
+        std::fs::remove_dir_all(root.join("dump")).unwrap();
+
         // A conflict resolved and edited again after the list: Accept Ours
         // would check the staged resolution out over the new edits.
         run_git(root, ["checkout", "-qb", "theirs"]).unwrap();
