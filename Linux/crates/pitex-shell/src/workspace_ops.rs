@@ -1242,11 +1242,15 @@ fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        a.parent() == b.parent()
-            && a.file_name()
-                .and_then(|n| n.to_str())
-                .zip(b.file_name().and_then(|n| n.to_str()))
-                .is_some_and(|(x, y)| x.eq_ignore_ascii_case(y) && x != y)
+        // By identity, not by name: a case-sensitive folder holds `a.tex`
+        // and `A.tex` as two files, and the rename would replace the other.
+        match (
+            crate::model::windows_entry_identity(a),
+            crate::model::windows_entry_identity(b),
+        ) {
+            (Some(ia), Some(ib)) => ia == ib,
+            _ => false,
+        }
     }
 }
 

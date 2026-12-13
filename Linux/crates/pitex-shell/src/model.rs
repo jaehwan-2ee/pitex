@@ -8414,13 +8414,29 @@ fn directory_identity(path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64
     }
 }
 
+// Required to open a directory. Without it `CreateFile` rejects the path.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
 #[cfg(windows)]
 fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
+    windows_handle_identity(path, FILE_FLAG_BACKUP_SEMANTICS)
+}
+
+/// Volume serial and file index of the entry at `path` itself, a link or
+/// junction included (never its target), so two names are one entry only
+/// when the file system says so: a case-sensitive folder can hold both
+/// `a.tex` and `A.tex`.
+#[cfg(windows)]
+pub(crate) fn windows_entry_identity(path: &Path) -> Option<(u64, u64)> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    windows_handle_identity(path, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+}
+
+#[cfg(windows)]
+fn windows_handle_identity(path: &Path, flags: u32) -> Option<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-
-    // Required to open a directory. Without it `CreateFile` rejects the path.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
     #[repr(C)]
     struct Filetime {
@@ -8451,7 +8467,7 @@ fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
 
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .custom_flags(flags)
         .open(path)
         .ok()?;
     let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
