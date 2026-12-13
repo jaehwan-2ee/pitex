@@ -1021,10 +1021,7 @@ pub fn present_open_via_ssh(lang: &'static str) {
                 }
                 Err(error) => {
                     let message = error.to_string();
-                    with_app_state_mut(move |st| {
-                        st.model.open_failed(message);
-                        st.refresh_phase();
-                    });
+                    with_app_state_mut(move |st| st.report_open_failure(message));
                 }
             }
         }

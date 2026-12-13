@@ -111,16 +111,27 @@ fn check() -> Result<(), Box<dyn Error>> {
         )?;
     }
     if !args.iter().any(|arg| arg == "--swift-only") {
+        // update.rs takes its cross-window install lock from the session core.
         fs::write(
             root.join("Cargo.toml"),
-            r#"[package]
+            format!(
+                r#"[package]
 name = "pitex-update-check"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
 serde_json = "1"
 dirs = "5"
+document-session-core = {{ path = {} }}
 "#,
+                python_json(
+                    &repo
+                        .join("Linux/crates/document-session-core")
+                        .to_string_lossy()
+                        .into_owned()
+                        .into()
+                )
+            ),
         )?;
         fs::create_dir(root.join("src"))?;
         let source = format!(

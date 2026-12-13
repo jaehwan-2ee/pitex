@@ -16,7 +16,8 @@ use linux_platform::LinuxEnvironment as PlatformEnvironment;
 #[cfg(windows)]
 use windows_platform::WindowsEnvironment as PlatformEnvironment;
 use document_session_core::{
-    close_step, CloseChoice, CloseStep, DocumentMutation, DocumentSaveState, DocumentSession, DocumentText,
+    close_step, CloseChoice, CloseStep, DiskContentHash, DocumentMutation, DocumentSaveState, DocumentSession,
+    DocumentText,
 };
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
@@ -28,7 +29,7 @@ use crate::compat;
 use settings_feature::{BuildPreferences, EditorPreferences, PersistedSettings, ShellExecutionPreference};
 
 use gtk_editor_adapter::{FnSessionClient, GtkEditorAdapter, SessionClient};
-use language_core::{BibliographyImport, LanguageIndex, ReferenceIdentifier, ReferenceToken, ReferenceTokenKind, TeXDialect};
+use language_core::{BibliographyImport, LanguageIndex, ProjectLanguageIndex, ReferenceIdentifier, ReferenceToken, ReferenceTokenKind, TeXDialect};
 use crate::bib_import::ZoteroPick;
 
 use crate::agent::{AgentCoordinator, AgentSelectionAttachment};
@@ -37,8 +38,8 @@ use crate::l10n::{resolve_language, tr, tr1, trn};
 use project_core::search::SearchOptions;
 use crate::markdown_preview::MarkdownPreview;
 use crate::model::{
-    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectSearchFile, ReferencePreview, RenameError,
-    SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP,
+    ConsoleSection, Definition, DocumentTodoItem, NewDocumentFormat, ProjectReplace, ProjectSearchFile, ReferencePreview,
+    RenameError, ReplaceError, Rewrite, SidebarSection, TodoEditOutcome, TodoLineEdit, PROJECT_SEARCH_ROW_CAP, READ_ONLY_PROJECT,
     WorkspaceBuildState, WorkspaceMessage, WorkspaceModel, WorkspacePhase, WorkspaceSyncTeXState,
 };
 use crate::pdf::{PdfInfo, PdfRenderer};
@@ -1889,34 +1890,71 @@ impl AppState {
         self.refresh_build_ui();
     }
 
-    /// `scheduleAutosave` — every edit cancels the pending timer and re-arms
-    /// a fresh one, so the save lands `autoSaveDelay` seconds after the last
-    /// change. The timer is armed only while autosave is enabled and the
-    /// document is dirty with read-write access; `save()` re-checks `canSave`
-    /// at fire time exactly like the Swift task.
+    /// `scheduleAutosave` — every edit cancels the active document's
+    /// pending timer and re-arms a fresh one, so the save lands
+    /// `autoSaveDelay` seconds after its last change. The timer is armed
+    /// only while autosave is enabled and the document is dirty with
+    /// read-write access, and it saves the document that armed it even
+    /// after another tab became active.
     fn schedule_autosave(&self) {
-        // `autosaveTask?.cancel()` — the pending source is destroyed so a new
-        // edit always restarts the full delay.
-        AUTOSAVE_SOURCE.with(|s| {
-            if let Some(id) = s.borrow_mut().take() {
-                id.remove();
-            }
-        });
+        let Some(session) = self.active_session.clone() else {
+            return;
+        };
+        // `autosaveTask?.cancel()` — a new edit always restarts the full delay.
+        cancel_autosaves(|armed| armed.same_session(&session));
         // guard settings.autoSave && saveState == .dirty && lease == .readWrite
         if !(self.store.auto_save() && self.model.remote.is_none() && self.model.can_save()) {
             return;
         }
         let delay = self.store.auto_save_delay().max(1) as u64;
+        let origin = self.callback_origin();
+        let armed = session.clone();
         let id = glib::timeout_add_local_once(Duration::from_secs(delay), move || {
-            AUTOSAVE_SOURCE.with(|s| s.borrow_mut().take());
-            with_app_state_mut(|st| {
-                if st.model.remote.is_none() && st.store.auto_save() {
-                    st.model.save();
-                    st.refresh_after_document_change();
-                }
+            AUTOSAVE_SOURCES.with(|s| {
+                s.borrow_mut()
+                    .retain(|(pending, _)| !pending.same_session(&armed))
             });
+            with_app_state_mut(move |st| st.autosave(&origin));
         });
-        AUTOSAVE_SOURCE.with(|s| *s.borrow_mut() = Some(id));
+        AUTOSAVE_SOURCES.with(|s| s.borrow_mut().push((session, id)));
+    }
+
+    /// The save an autosave timer armed for `origin`'s document. The active
+    /// document saves as usual (`save()` re-checks `canSave`); a background
+    /// one only while its workspace and session are still open and it is
+    /// still dirty, so a discarded, closed or conflicted draft is never
+    /// written back.
+    fn autosave(&mut self, origin: &CallbackOrigin) {
+        if !self.origin_workspace_is_open(origin)
+            || self.model.remote.is_some()
+            || !self.store.auto_save()
+        {
+            return;
+        }
+        if self.origin_is_active(origin) {
+            self.model.save();
+            self.refresh_after_document_change();
+            return;
+        }
+        let (Some(session), Some(root)) = (&origin.session, self.model.project_url.clone()) else {
+            return;
+        };
+        let open = self
+            .model
+            .registered_sessions
+            .iter()
+            .any(|open| open.same_session(session));
+        if !open || session.snapshot().save_state != DocumentSaveState::Dirty {
+            return;
+        }
+        let url = root.join(session.path().raw_value());
+        if let Some(error) = self
+            .model
+            .persist_dirty_sessions_matching(|file| file == url)
+        {
+            self.toast(&error);
+        }
+        self.refresh_after_document_change();
     }
 
     /// Attach a session to the (single) editor adapter — mirrors the macOS
@@ -2748,8 +2786,17 @@ impl AppState {
         if self.show_if_owned(&path) {
             return;
         }
-        // Another Pitex window (a separate process) may own the project.
-        if crate::window_ipc::offer_to_other_windows(&path) {
+        // Another Pitex window (a separate process) may own the project;
+        // ask off the GTK thread and come back only when none took it.
+        crate::window_ipc::offer_to_other_windows(path, |path| {
+            with_app_state_mut(move |st| st.open_unclaimed(path))
+        });
+    }
+
+    /// `open_routed` after no other window took `path`; this window may
+    /// have opened its project while the lookup ran, so ask it again.
+    fn open_unclaimed(&mut self, path: PathBuf) {
+        if self.show_if_owned(&path) {
             return;
         }
         let loading = matches!(self.model.phase, WorkspacePhase::Loading(_));
@@ -2757,6 +2804,20 @@ impl AppState {
             self.open_selected(path);
         } else if let Err(e) = open_in_new_window(&path) {
             self.toast(&e.to_string());
+        }
+    }
+
+    /// An open that failed before it reached this window (an SSH mirror that
+    /// could not be prepared). Like `open_unclaimed`, it never replaces what
+    /// this window has open or is opening: the failure screen shows only in
+    /// an empty window, a toast otherwise.
+    pub(crate) fn report_open_failure(&mut self, message: String) {
+        let loading = matches!(self.model.phase, WorkspacePhase::Loading(_));
+        if self.model.project_url.is_none() && !loading {
+            self.model.open_failed(message);
+            self.refresh_phase();
+        } else {
+            self.toast(&message);
         }
     }
 
@@ -2927,8 +2988,9 @@ impl AppState {
             .active_document_url
             .as_ref()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-        compat::save_file(Some(window.upcast_ref()), "Save As", name.as_deref(), |path| {
-            with_app_state_mut(move |st| {
+        let origin = self.callback_origin();
+        compat::save_file(Some(window.upcast_ref()), "Save As", name.as_deref(), move |path| {
+            with_origin_state_mut(origin.clone(), move |st| {
                 st.publish_session_snapshot();
                 let save_remote = st.model.remote.is_some()
                     && st.model.project_url.as_ref().is_some_and(|root| path.starts_with(root));
@@ -3084,7 +3146,7 @@ impl AppState {
             LocalCloseTarget::Project => self.close_after_save(),
             LocalCloseTarget::Document(url) => self.close_document_after_save(url),
             LocalCloseTarget::Open(path) => self.open_selected_after_save(path),
-            LocalCloseTarget::Exit => std::process::exit(0),
+            LocalCloseTarget::Exit => crate::update::exit_for_update(),
         }
         self.record_recovery();
     }
@@ -3435,37 +3497,51 @@ impl AppState {
     }
 
     /// The answer of scan number `scan`, on the main thread: edits the active
-    /// document through the editor, rewrites the other `users` and reports
-    /// the count. Nothing happens when its prompt was closed meanwhile.
+    /// document through the editor, rewrites the other `users` on a worker
+    /// and reports the count. Nothing happens when its prompt was closed
+    /// meanwhile.
     fn finish_rename_label(&mut self, scan: u64, old: &str, new: &str, users: Vec<PathBuf>) {
         if self.rename_prompt.as_ref().map(|(waiting, ..)| *waiting) != Some(scan) {
             return;
         }
         let Some((_, dialog, problem)) = self.rename_prompt.take() else { return };
-        let lang = self.language;
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
-        let outcome = match self.model.rename_label_apply(old, new, editor_text, users) {
+        let outcome = match self.model.rename_label_active(old, new, editor_text, &users) {
             Err(error) => Some(self.rename_problem(error)),
             Ok(_) if new == old => None,
-            Ok(done) => {
+            Ok(mut done) => {
                 if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
-                    crate::search::apply_utf16_edits(editor.buffer(), &done.active_edits);
+                    crate::search::apply_utf16_edits(editor.buffer(), &std::mem::take(&mut done.active_edits));
                     self.refresh_after_document_change();
                 }
-                self.model.refresh_structure();
-                self.refresh_sidebar();
-                let mut note = trn(lang, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]);
-                if let Some(failed) = self.write_failed_note(&done.failed) {
-                    note = format!("{note} {failed}");
-                }
-                self.toast(&note);
+                // The other files are rewritten off the main loop, as Replace all's.
+                let (old, new) = (old.to_string(), new.to_string());
+                self.spawn_disk_rewrites(
+                    users,
+                    move |_, disk| match ProjectLanguageIndex::rename_label(disk, &old, &new) {
+                        (_, 0) => Rewrite::Unchanged,
+                        (text, count) => Rewrite::Write(text, count),
+                    },
+                    done,
+                    Self::report_rename_label,
+                );
                 None
             }
         };
         Self::show_rename_outcome(&dialog, &problem, outcome);
+    }
+
+    fn report_rename_label(&mut self, done: ProjectReplace) {
+        self.model.refresh_structure();
+        self.refresh_sidebar();
+        let mut note = trn(self.language, "navigation.renamed", &[&done.matches.to_string(), &done.files.to_string()]);
+        if let Some(failed) = self.write_failed_note(&done.failed) {
+            note = format!("{note} {failed}");
+        }
+        self.toast(&note);
     }
 
     /// The warning for files a Rename Label or Replace all could not
@@ -3499,6 +3575,7 @@ impl AppState {
                 let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 tr1(lang, "navigation.rename_dirty", &name)
             }
+            RenameError::ReadOnly => READ_ONLY_PROJECT.into(),
         }
     }
 
@@ -3672,6 +3749,20 @@ impl AppState {
         });
     }
 
+    /// Hides the note if it still says `shown`: a dropped reply takes back
+    /// its own progress note, not a newer one.
+    fn clear_bibliography_note_if(&self, shown: &str) {
+        let showing = UI.with(|ui| {
+            ui.bib_note
+                .borrow()
+                .as_ref()
+                .is_some_and(|(row, label)| row.is_visible() && label.text() == shown)
+        });
+        if showing {
+            self.set_bibliography_note(None);
+        }
+    }
+
     /// Shows the BibTeX pane, where import notes appear. Imports cite into
     /// the active .tex document, so without one they stop here.
     fn begin_reference_import(&mut self) -> bool {
@@ -3730,13 +3821,14 @@ impl AppState {
             .add_button(&tr(lang, "bibimport.add"), gtk4::ResponseType::Accept)
             .add_css_class("suggested-action");
         dialog.set_default_response(gtk4::ResponseType::Accept);
+        let origin = self.callback_origin();
         dialog.connect_response(move |d, response| {
             if response == gtk4::ResponseType::Accept {
                 let Some(id) = ReferenceIdentifier::parse(&entry.text()) else {
                     invalid.set_visible(true);
                     return;
                 };
-                with_app_state_mut(move |st| st.import_reference(id));
+                with_origin_state_mut(origin.clone(), move |st| st.import_reference(id));
             }
             d.close();
         });
@@ -3758,24 +3850,31 @@ impl AppState {
         }
         self.set_bibliography_note(Some(&tr(self.language, "bibimport.fetching")));
         let version = self.app_version.clone();
+        let origin = self.callback_origin();
         std::thread::spawn(move || {
             let (url, accept) = id.request();
             let response = crate::bib_import::fetch(&url, Some(accept), 20, &version);
             // `invoke` needs `Send`: only plain data crosses back.
             glib::MainContext::default().invoke(move || {
-                with_app_state_mut(move |st| st.finish_reference_import(&id, &target, response));
+                with_app_state_mut(move |st| st.finish_reference_import(&origin, &id, &target, response));
             });
         });
     }
 
-    /// `target` is the .bib and whether the document declares it.
+    /// `target` is the .bib and whether the document declares it. The
+    /// reply is dropped once `origin`'s document is no longer active: its
+    /// .bib and citation belong to that document.
     fn finish_reference_import(
         &mut self,
+        origin: &CallbackOrigin,
         id: &ReferenceIdentifier,
         (target, declared): &(PathBuf, bool),
         response: Result<String, String>,
     ) {
         let lang = self.language;
+        if !self.origin_is_active(origin) {
+            return self.clear_bibliography_note_if(&tr(lang, "bibimport.fetching"));
+        }
         // Another import may have added this reference while the request ran.
         let bib = self.import_target_text(target);
         if let Some(key) = id.doi().and_then(|doi| BibliographyImport::key_for_doi(&bib, &doi)) {
@@ -3810,16 +3909,22 @@ impl AppState {
             return;
         }
         let version = self.app_version.clone();
+        let origin = self.callback_origin();
         std::thread::spawn(move || {
             let pick = crate::bib_import::zotero_pick(|url, timeout| crate::bib_import::fetch(url, None, timeout, &version));
-            glib::MainContext::default().invoke(move || with_app_state_mut(move |st| st.finish_zotero_pick(pick)));
+            glib::MainContext::default().invoke(move || with_app_state_mut(move |st| st.finish_zotero_pick(&origin, pick)));
         });
     }
 
-    fn finish_zotero_pick(&mut self, pick: ZoteroPick) {
+    /// A pick made for `origin`'s document is dropped once that document
+    /// is no longer active.
+    fn finish_zotero_pick(&mut self, origin: &CallbackOrigin, pick: ZoteroPick) {
         self.zotero_pick_pending = false;
-        self.set_bibliography_note(None);
         let lang = self.language;
+        if !self.origin_is_active(origin) {
+            return self.clear_bibliography_note_if(&tr(lang, "bibimport.zotero_waiting"));
+        }
+        self.set_bibliography_note(None);
         let picked = match pick {
             ZoteroPick::NotRunning => {
                 return self.set_bibliography_note(Some(&tr(lang, "bibimport.zotero_not_running")));
@@ -3943,6 +4048,7 @@ impl AppState {
                     self.toast(&note);
                 }
             }
+            TodoEditOutcome::ReadOnly => self.toast(READ_ONLY_PROJECT),
             TodoEditOutcome::Buffer(..) | TodoEditOutcome::Saved => {}
         }
     }
@@ -4119,10 +4225,11 @@ impl AppState {
             .add_css_class("suggested-action");
         dialog.set_default_response(gtk4::ResponseType::Accept);
         let entry_cb = entry.clone();
+        let origin = self.callback_origin();
         dialog.connect_response(move |d, response| {
             let name = entry_cb.text().trim().to_string();
             if response == gtk4::ResponseType::Accept && !name.is_empty() {
-                with_app_state_mut(move |st| {
+                with_origin_state_mut(origin.clone(), move |st| {
                     st.surround_action(&format!("\\begin{{{name}}}\n"), &format!("\n\\end{{{name}}}"))
                 });
             }
@@ -4225,6 +4332,7 @@ impl AppState {
             .add_button(&tr(lang, "insert.insert"), gtk4::ResponseType::Accept)
             .add_css_class("suggested-action");
         dialog.set_default_response(gtk4::ResponseType::Accept);
+        let origin = self.callback_origin();
         dialog.connect_response(move |d, response| {
             if response == gtk4::ResponseType::Accept {
                 let alignment = match align.selected() {
@@ -4240,7 +4348,7 @@ impl AppState {
                     caption.text().trim(),
                     label.text().trim(),
                 );
-                with_app_state_mut(move |st| st.insert_at_caret_action(&snippet));
+                with_origin_state_mut(origin.clone(), move |st| st.insert_at_caret_action(&snippet));
             }
             d.close();
         });
@@ -4327,6 +4435,7 @@ impl AppState {
             .add_button(&tr(lang, "insert.insert"), gtk4::ResponseType::Accept)
             .add_css_class("suggested-action");
         dialog.set_default_response(gtk4::ResponseType::Accept);
+        let origin = self.callback_origin();
         dialog.connect_response(move |d, response| {
             if response == gtk4::ResponseType::Accept {
                 let path = path_entry.text().trim().to_string();
@@ -4338,7 +4447,7 @@ impl AppState {
                         label.text().trim(),
                         placement.text().trim(),
                     );
-                    with_app_state_mut(move |st| st.insert_at_caret_action(&snippet));
+                    with_origin_state_mut(origin.clone(), move |st| st.insert_at_caret_action(&snippet));
                 }
             }
             d.close();
@@ -4538,6 +4647,7 @@ impl AppState {
     fn close_after_save(&mut self) {
         crate::panes::attach_preview();
         self.watchers.clear();
+        cancel_autosaves(|_| true);
         self.closed_documents.clear();
         self.editor = None;
         self.active_session = None;
@@ -6701,7 +6811,7 @@ impl AppState {
                 }
                 RemoteSaveAction::ExitForUpdate => {
                     self.finish_recovery();
-                    std::process::exit(0)
+                    crate::update::exit_for_update()
                 }
             }
         }
@@ -7976,9 +8086,14 @@ impl AppState {
                         old.remove();
                     }
                     let p = path.clone();
+                    let origin = st.callback_origin();
                     let id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
                         with_app_state_mut(move |st| {
                             st.disk_pending.borrow_mut().remove(&p);
+                            // The watched project closed (or was reopened) meanwhile.
+                            if !st.origin_workspace_is_open(&origin) {
+                                return;
+                            }
                             let confirm = st.store.confirm_overwrite();
                             st.model.process_disk_change(&p, confirm);
                             // An unopened \input or .bib has no session to adopt the change.
@@ -8631,9 +8746,10 @@ thread_local! {
 thread_local! {
     pub(crate) static UI: UiHandles = UiHandles::default();
     pub(crate) static STATE: RefCell<Option<Rc<RefCell<AppState>>>> = const { RefCell::new(None) };
-    /// The pending autosave `glib` source — removed and re-armed on every
-    /// edit, which is the `autosaveTask?.cancel()` half of Swift's debounce.
-    static AUTOSAVE_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
+    /// The pending autosave `glib` source of each document session — removed
+    /// and re-armed on every edit of that document, which is the
+    /// `autosaveTask?.cancel()` half of Swift's debounce.
+    static AUTOSAVE_SOURCES: RefCell<Vec<(DocumentSession, glib::SourceId)>> = const { RefCell::new(Vec::new()) };
     /// The pending live-compile debounce source — re-armed on every real
     /// edit and after each fire/completion until no work is pending.
     static LIVE_SOURCE: RefCell<Option<glib::SourceId>> = const { RefCell::new(None) };
@@ -8697,11 +8813,68 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Removes the pending autosaves of the sessions `matching` picks.
+fn cancel_autosaves(matching: impl Fn(&DocumentSession) -> bool) {
+    let cancelled: Vec<glib::SourceId> = AUTOSAVE_SOURCES.with(|s| {
+        let mut sources = s.borrow_mut();
+        let (cancelled, kept) = sources
+            .drain(..)
+            .partition(|(session, _)| matching(session));
+        *sources = kept;
+        cancelled.into_iter().map(|(_, id)| id).collect()
+    });
+    cancelled.into_iter().for_each(glib::SourceId::remove);
+}
+
 /// `with_state_mut` on the app state, for handlers that reach it via STATE.
 pub(crate) fn with_app_state_mut(action: impl FnOnce(&mut AppState) + 'static) {
     if let Some(state) = STATE.with(|s| s.borrow().clone()) {
         with_state_mut(&state, action);
     }
+}
+
+/// Where a delayed callback (a worker's reply, a dialog or picker answer,
+/// a timer) started: the workspace, by its epoch, and the document session
+/// then active. The callback acts on that origin, never on whichever
+/// project or document is current when it lands.
+#[derive(Clone)]
+pub(crate) struct CallbackOrigin {
+    epoch: u64,
+    session: Option<DocumentSession>,
+}
+
+impl AppState {
+    pub(crate) fn callback_origin(&self) -> CallbackOrigin {
+        CallbackOrigin {
+            epoch: self.workspace_epoch,
+            session: self.active_session.clone(),
+        }
+    }
+
+    /// The workspace `origin` started in is still the open one: no close,
+    /// reopen or other project since.
+    fn origin_workspace_is_open(&self, origin: &CallbackOrigin) -> bool {
+        origin.epoch == self.workspace_epoch
+    }
+
+    /// The workspace is still open and `origin`'s document is the active one.
+    fn origin_is_active(&self, origin: &CallbackOrigin) -> bool {
+        self.origin_workspace_is_open(origin)
+            && match (&origin.session, &self.active_session) {
+                (Some(started), Some(active)) => started.same_session(active),
+                (started, active) => started.is_none() && active.is_none(),
+            }
+    }
+}
+
+/// `with_app_state_mut` for a callback that edits the document it started
+/// from: dropped once that document is no longer the active one.
+pub(crate) fn with_origin_state_mut(origin: CallbackOrigin, action: impl FnOnce(&mut AppState) + 'static) {
+    with_app_state_mut(move |st| {
+        if st.origin_is_active(&origin) {
+            action(st)
+        }
+    });
 }
 
 fn schedule_drain(busy: bool) {
@@ -8749,7 +8922,7 @@ pub(crate) fn request_exit_for_update() {
     glib::idle_add_local_once(|| {
         let retry = STATE.with(|slot| {
             let slot = slot.borrow();
-            let Some(state) = slot.as_ref() else { std::process::exit(0) };
+            let Some(state) = slot.as_ref() else { crate::update::exit_for_update() };
             let Ok(mut st) = state.try_borrow_mut() else { return true };
             st.leave_for_update();
             false
@@ -11840,6 +12013,15 @@ pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version:
     {
         let version = version.clone();
         app.connect_activate(move |app| {
+            // One window and state pair per process: a second plain launch
+            // reaching this instance shows the window it already has.
+            if let Some(window) = UI
+                .with(|ui| ui.window.borrow().clone())
+                .filter(|_| window_running())
+            {
+                window.present();
+                return;
+            }
             // A plain launch always shows Open. Stored recents remain
             // available for an explicit selection in the welcome screen.
             build_window(app, &version);
@@ -11848,8 +12030,7 @@ pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version:
     // `application(_:open:)` — files passed on the command line (or via the
     // desktop file) open as projects, mirroring the macOS entry point.
     app.connect_open(move |app, files, _hint| {
-        let running = STATE.with(|s| s.borrow().is_some());
-        if !running {
+        if !window_running() {
             build_window(app, &version);
         }
         for file in files {
@@ -11858,6 +12039,11 @@ pub(crate) fn connect_workspace_open_events(app: &adw::Application, app_version:
             }
         }
     });
+}
+
+/// This process already built its window and state.
+fn window_running() -> bool {
+    STATE.with(|s| s.borrow().is_some())
 }
 
 fn build_window(app: &adw::Application, app_version: &str) {
@@ -13883,6 +14069,8 @@ struct ProjectSearchState {
     skipped: std::collections::HashSet<PathBuf>,
     /// The last Replace all summary, kept until the query changes.
     note: Option<String>,
+    /// Set to stop a Replace all still writing closed files on its worker.
+    replacing: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
@@ -13905,6 +14093,7 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
         entry.set_hexpand(true);
         a11y(&entry, id, key);
         entry.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
+        entry.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
         files.append(&entry);
         entry
     };
@@ -13958,7 +14147,9 @@ fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
     });
     scroll.set_child(Some(&results));
     query.connect_search_changed(|_| with_app_state_mut(move |st| st.new_project_search()));
-    // The previewed replacement must be the one applied.
+    // The preview applies only to the fields it showed: an edit withdraws
+    // it at once, ahead of the debounced scan.
+    query.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
     replace.connect_changed(|_| with_app_state_mut(move |st| st.cancel_replace_preview()));
     for widget in [query.upcast_ref::<gtk4::Widget>(), replace.upcast_ref(), files.upcast_ref(), options.upcast_ref(), status.upcast_ref(), confirm.upcast_ref(), scroll.upcast_ref()] {
         page.append(widget);
@@ -13993,18 +14184,23 @@ impl AppState {
         self.run_project_search();
     }
 
-    /// Scans the project off the main thread; open documents contribute
-    /// their live text.
-    fn run_project_search(&mut self) {
-        let Some(widgets) = Self::project_search_widgets() else { return };
-        let options = SearchOptions {
+    /// What the Search page's fields ask for now.
+    fn project_search_options(widgets: &ProjectSearchWidgets) -> SearchOptions {
+        SearchOptions {
             query: widgets.query.text().to_string(),
             case_sensitive: widgets.toggles[0].is_active(),
             whole_word: widgets.toggles[1].is_active(),
             regex: widgets.toggles[2].is_active(),
             include: widgets.include.text().to_string(),
             exclude: widgets.exclude.text().to_string(),
-        };
+        }
+    }
+
+    /// Scans the project off the main thread; open documents contribute
+    /// their live text.
+    fn run_project_search(&mut self) {
+        let Some(widgets) = Self::project_search_widgets() else { return };
+        let options = Self::project_search_options(&widgets);
         let search = &mut self.project_search;
         search.generation += 1;
         search.preview = None;
@@ -14171,6 +14367,9 @@ impl AppState {
     /// Results, a pending preview and a scan still running all belong to
     /// the project being closed or replaced.
     fn reset_project_search(&mut self) {
+        if let Some(replacing) = self.project_search.replacing.take() {
+            replacing.store(true, std::sync::atomic::Ordering::Release);
+        }
         let generation = self.project_search.generation + 1;
         self.project_search = ProjectSearchState { generation, ..Default::default() };
         self.render_project_search();
@@ -14191,13 +14390,21 @@ impl AppState {
     }
 
     /// Applies the confirmed preview: the active document through the
-    /// editor (one undo step), other files through the safe disk path.
+    /// editor (one undo step), other files through the safe disk path on a
+    /// worker (`spawn_disk_rewrites`), so their reads and syncs never hold
+    /// up the main loop, on an SSH project as on a local one.
     fn confirm_project_replace(&mut self) {
+        let Some(widgets) = Self::project_search_widgets() else { return };
         let (Some(replacement), Some(options)) =
             (self.project_search.preview.take(), self.project_search.options.clone())
         else {
             return;
         };
+        // Fields edited since the preview, even unheard, withdraw it.
+        if Self::project_search_options(&widgets) != options || widgets.replace.text().as_str() != replacement {
+            self.run_project_search();
+            return;
+        }
         let search = &self.project_search;
         let files: Vec<_> = search
             .results
@@ -14205,33 +14412,165 @@ impl AppState {
             .filter(|found| !search.skipped.contains(&found.url))
             .map(|found| (found.url.clone(), found.text_hash))
             .collect();
-        let lang = self.language;
+        let active = self
+            .model
+            .active_document_url
+            .clone()
+            .map(crate::model::standardize);
+        let (in_editor, closed): (Vec<_>, Vec<_>) =
+            files.into_iter().partition(|(url, _)| active.as_ref() == Some(url));
         let editor_text = self.editor.as_ref().map(|editor| {
             let buffer = editor.buffer();
             buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string()
         });
-        if let Ok(done) = self.model.replace_in_project(&files, &options, &replacement, editor_text) {
-            if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
-                crate::search::apply_utf16_edits(editor.buffer(), &done.active_edits);
-                self.refresh_after_document_change();
+        let replaced = self
+            .model
+            .replace_in_project(&in_editor, &options, &replacement, editor_text);
+        let mut done = match replaced {
+            Ok(done) => done,
+            Err(error) => {
+                if error == ReplaceError::ReadOnly {
+                    self.toast(READ_ONLY_PROJECT);
+                    self.project_search.note = Some(READ_ONLY_PROJECT.into());
+                }
+                self.model.refresh_structure();
+                self.refresh_sidebar();
+                self.run_project_search();
+                return;
             }
-            let mut note = trn(
-                lang,
-                "search.project.replaced",
-                &[&done.matches.to_string(), &done.files.to_string()],
-            );
-            if !done.skipped.is_empty() {
-                note = format!("{note}\n{}", trn(lang, "search.project.skipped", &[&done.skipped.len().to_string()]));
-            }
-            if let Some(failed) = self.write_failed_note(&done.failed) {
-                note = format!("{note}\n{failed}");
-            }
-            if let Some(changed) = self.project_files_note("search.project.changed", &done.changed) {
-                note = format!("{note}\n{changed}");
-            }
-            self.toast(&note.replace('\n', " "));
-            self.project_search.note = Some(note);
+        };
+        if let Some(editor) = self.editor.clone().filter(|_| !done.active_edits.is_empty()) {
+            let edits = std::mem::take(&mut done.active_edits);
+            crate::search::apply_utf16_edits(editor.buffer(), &edits);
+            self.refresh_after_document_change();
         }
+        let Ok(compiled) = project_core::search::CompiledSearch::compile(&options) else {
+            return self.report_project_replace(done);
+        };
+        let previews: HashMap<PathBuf, DiskContentHash> = closed.into_iter().collect();
+        let files = previews.keys().cloned().collect();
+        self.spawn_disk_rewrites(
+            files,
+            move |url, disk| {
+                if previews.get(url) != Some(&DiskContentHash::hashing(disk)) {
+                    return Rewrite::Changed;
+                }
+                match compiled.replace_all(disk, &replacement) {
+                    (_, 0) => Rewrite::Unchanged,
+                    (text, count) => Rewrite::Write(text, count),
+                }
+            },
+            done,
+            Self::report_project_replace,
+        );
+    }
+
+    /// Rewrites `files`, project files that are not the active document, on
+    /// a worker: `rewrite` makes each one's new text from its disk text,
+    /// through `WorkspaceModel::rewrite_closed_file`, which skips one with
+    /// unsaved edits at that moment, a file opened after the confirmation
+    /// included. Back on the main thread the open sessions of written files
+    /// adopt their new text, an SSH project uploads them, and `report` gets
+    /// the totals added to `done`. Closing the project stops the worker and
+    /// drops its report: the next project reads its own files.
+    fn spawn_disk_rewrites(
+        &mut self,
+        files: Vec<PathBuf>,
+        rewrite: impl Fn(&Path, &str) -> Rewrite + Send + 'static,
+        mut done: ProjectReplace,
+        report: fn(&mut AppState, ProjectReplace),
+    ) {
+        let origin = self.callback_origin();
+        // A preview can outlive its project: write only the open project's files.
+        let listed: std::collections::HashSet<&PathBuf> = self.model.project_files.iter().collect();
+        let files: Vec<_> = files.into_iter().filter(|url| listed.contains(url)).collect();
+        let (Some(root), false) = (self.model.project_url.clone(), files.is_empty()) else {
+            return self.finish_disk_rewrites(&origin, None, done, Vec::new(), report);
+        };
+        let registry = self.model.registry.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.project_search.replacing = Some(stop.clone());
+        std::thread::spawn(move || {
+            let mut written = Vec::new();
+            for url in &files {
+                // The project closed: nothing more of it is written.
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let one = WorkspaceModel::rewrite_closed_file(&root, url, &registry, |disk| rewrite(url, disk));
+                if one.files > 0 {
+                    written.push(url.clone());
+                }
+                done.files += one.files;
+                done.matches += one.matches;
+                done.skipped.extend(one.skipped);
+                done.failed.extend(one.failed);
+                done.changed.extend(one.changed);
+            }
+            // `invoke` needs `Send`: only plain data crosses back.
+            glib::MainContext::default().invoke(move || {
+                with_app_state_mut(move |st| st.finish_disk_rewrites(&origin, Some(stop), done, written, report));
+            });
+        });
+    }
+
+    fn finish_disk_rewrites(
+        &mut self,
+        origin: &CallbackOrigin,
+        worker: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        done: ProjectReplace,
+        written: Vec<PathBuf>,
+        report: fn(&mut AppState, ProjectReplace),
+    ) {
+        if !self.origin_workspace_is_open(origin) {
+            return;
+        }
+        if worker.is_some_and(|worker| {
+            self.project_search
+                .replacing
+                .as_ref()
+                .is_some_and(|replacing| std::sync::Arc::ptr_eq(replacing, &worker))
+        }) {
+            self.project_search.replacing = None;
+        }
+        self.model.record_disk_writes(&written);
+        // Only open files have a session to update: no disk access for the rest.
+        let root = self.model.project_url.clone().unwrap_or_default();
+        for url in &written {
+            let Ok(relative) = WorkspaceModel::relative_path(url, &root) else { continue };
+            if self.model.registered_sessions.iter().any(|session| session.path() == &relative) {
+                self.model.process_disk_change(url, true);
+            }
+        }
+        report(self, done);
+    }
+
+    /// Reports a Replace all.
+    fn report_project_replace(&mut self, done: ProjectReplace) {
+        let lang = self.language;
+        let mut note = trn(
+            lang,
+            "search.project.replaced",
+            &[&done.matches.to_string(), &done.files.to_string()],
+        );
+        if !done.skipped.is_empty() {
+            note = format!(
+                "{note}\n{}",
+                trn(
+                    lang,
+                    "search.project.skipped",
+                    &[&done.skipped.len().to_string()]
+                )
+            );
+        }
+        if let Some(failed) = self.write_failed_note(&done.failed) {
+            note = format!("{note}\n{failed}");
+        }
+        if let Some(changed) = self.project_files_note("search.project.changed", &done.changed) {
+            note = format!("{note}\n{changed}");
+        }
+        self.toast(&note.replace('\n', " "));
+        self.project_search.note = Some(note);
         self.model.refresh_structure();
         self.refresh_sidebar();
         self.run_project_search();
@@ -14638,6 +14977,119 @@ for line in sys.stdin:
         eprintln!("diff screenshot written to {out}");
         window.close();
     }
+
+    /// LW-37: a second plain activation of a running instance shows the
+    /// window it has. It used to build a second window and replace the
+    /// global state, leaving the first editor typing into a dead model.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_second_activation_presents_the_running_window() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "pitex-second-activation-{}-{stamp}",
+            std::process::id()
+        ));
+        for (name, directory) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("PI_CODING_AGENT_DIR", "pi"),
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+            std::fs::set_permissions(root.join(directory), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::env::set_var(name, root.join(directory));
+        }
+        std::env::set_var("PI_AGENT_PATH", "/usr/bin/false");
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let main = project.join("main.tex");
+        std::fs::write(
+            &main,
+            "\\documentclass{article}\n\\begin{document}\nB\n\\end{document}\n",
+        )
+        .unwrap();
+        let main = main.canonicalize().unwrap();
+        let mut prefs = Preferences::standard();
+        prefs.set("pitex.pref.update.autoInstall", false);
+        adw::init().unwrap();
+        let app = adw::Application::builder()
+            .application_id("app.pitex.SecondActivationTest")
+            .flags(gio::ApplicationFlags::HANDLES_OPEN | gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        connect_workspace_open_events(&app, "second-activation-test");
+        app.register(None::<&gio::Cancellable>).unwrap();
+        app.activate();
+        let state = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        let window = UI.with(|ui| ui.window.borrow().as_ref().unwrap().clone());
+        let context = glib::MainContext::default();
+        let drive = |label: &str, condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                for _ in 0..100 {
+                    if !context.pending() {
+                        break;
+                    }
+                    context.iteration(false);
+                }
+                if condition() {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        state.borrow_mut().open_selected(main.clone());
+        drive("project opened", &|| {
+            matches!(state.borrow().model.phase, WorkspacePhase::Ready)
+                && state.borrow().editor.is_some()
+        });
+        let windows = app.windows().len();
+
+        app.activate();
+        let settled = std::time::Instant::now();
+        drive("second activation handled", &|| {
+            settled.elapsed() > Duration::from_millis(300)
+        });
+        assert_eq!(app.windows().len(), windows, "a second window was built");
+        let current = STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+        assert!(
+            Rc::ptr_eq(&current, &state),
+            "the global state was replaced"
+        );
+        assert_eq!(
+            UI.with(|ui| ui.window.borrow().clone()),
+            Some(window.clone())
+        );
+
+        // The first window's editor still reaches its model, Save and disk.
+        let buffer = state.borrow().editor.as_ref().unwrap().buffer().clone();
+        buffer.begin_user_action();
+        buffer.insert(&mut buffer.end_iter(), "EDIT\n");
+        buffer.end_user_action();
+        let save = UI.with(|ui| ui.save_action.borrow().as_ref().unwrap().clone());
+        drive("the edit reached the model", &|| {
+            state
+                .borrow()
+                .model
+                .document_snapshot
+                .as_ref()
+                .is_some_and(|s| s.text.to_string().ends_with("EDIT\n"))
+        });
+        assert!(save.is_enabled(), "Save is disabled after an edit");
+        save.activate(None);
+        drive("the edit was saved", &|| {
+            std::fs::read_to_string(&main).unwrap().ends_with("EDIT\n")
+        });
+        state.borrow_mut().shutdown_agent();
+        window.close();
+        app.quit();
+        cleanup_startup_scratch(&root);
+    }
 }
 
 #[cfg(test)]
@@ -14766,6 +15218,127 @@ mod routed_open_tests {
 }
 
 #[cfg(test)]
+mod remote_open_failure_tests {
+    use super::symbol_insert_tests::workspace;
+    use super::*;
+
+    /// Open via SSH whose mirror could not be prepared closed the project
+    /// this window had open, past the unsaved-changes prompt. The failure
+    /// screen is for an empty window only; otherwise it is a toast.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_failed_remote_open_leaves_the_open_project_alone() {
+        adw::init().unwrap();
+        let (state, _column) = workspace("a on disk\n");
+        let session = state.borrow().active_session.clone().unwrap();
+        session.apply(DocumentMutation::ReplaceText("a edited\n".into()), 0).unwrap();
+        let root = std::path::PathBuf::from("/tmp");
+        state.borrow_mut().model.project_url = Some(root.clone());
+        let epoch = state.borrow().workspace_epoch;
+
+        state.borrow_mut().report_open_failure("no route to host".into());
+        {
+            let st = state.borrow();
+            assert_eq!(st.model.project_url.as_ref(), Some(&root), "the open project was closed");
+            assert!(st.active_session.as_ref().is_some_and(|s| s.same_session(&session)));
+            assert_eq!(session.snapshot().save_state, DocumentSaveState::Dirty);
+            assert!(!matches!(st.model.phase, WorkspacePhase::Failed(_)));
+            assert_eq!(st.workspace_epoch, epoch);
+        }
+        assert_eq!(LAST_TOAST.with(|t| t.take()), "no route to host");
+
+        // A project still opening is left to finish.
+        let opening = std::path::PathBuf::from("/tmp/opening");
+        state.borrow_mut().model.project_url = None;
+        state.borrow_mut().model.phase = WorkspacePhase::Loading(opening.clone());
+        state.borrow_mut().report_open_failure("timed out".into());
+        assert!(matches!(&state.borrow().model.phase, WorkspacePhase::Loading(p) if *p == opening));
+        assert_eq!(LAST_TOAST.with(|t| t.take()), "timed out");
+
+        // An empty window shows the failure screen, as before.
+        state.borrow_mut().model.phase = WorkspacePhase::NoProject;
+        state.borrow_mut().report_open_failure("permission denied".into());
+        assert!(matches!(&state.borrow().model.phase, WorkspacePhase::Failed(m) if m == "permission denied"));
+        state.borrow_mut().shutdown_agent();
+    }
+}
+
+#[cfg(test)]
+mod editor_image_paste_tests {
+    use super::symbol_insert_tests::{drive_until, workspace};
+    use super::*;
+
+    /// A pasted screenshot goes into the document Ctrl+V was pressed in.
+    /// The clipboard read is async: once another tab is active when it
+    /// lands, nothing is saved into the project and nothing is inserted.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_pasted_image_lands_only_in_the_document_it_was_pasted_into() {
+        adw::init().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("pitex-paste-origin-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::write(dir.join("main.tex"), "A text.").unwrap();
+        std::fs::write(dir.join("b.tex"), "B text.").unwrap();
+        let (state, _column) = workspace("A text.");
+        let session_a = state.borrow().active_session.clone().unwrap();
+        {
+            let mut st = state.borrow_mut();
+            st.model.project_url = Some(dir.clone());
+            st.model.project_files = vec![dir.join("main.tex"), dir.join("b.tex")];
+            st.model.active_document_url = Some(dir.join("main.tex"));
+            st.model.read_write = true;
+        }
+        let view = state.borrow().editor.as_ref().unwrap().view().clone();
+        let texture = gdk::MemoryTexture::new(
+            1,
+            1,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_static(&[0, 0, 0, 255]),
+            4,
+        );
+        view.clipboard().set_texture(&texture);
+        let show = |name: &str, session: &DocumentSession| {
+            let mut st = state.borrow_mut();
+            st.model.active_document_url = Some(dir.join(name));
+            st.model.document_snapshot = Some(session.snapshot());
+            st.attach_session(session.clone());
+        };
+        let editor_text = || state.borrow().editor.as_ref().unwrap().text();
+        let pasted = dir.join("figures/pasted-1.png");
+
+        // Pasted in A; B is active when the clipboard answers.
+        view.emit_paste_clipboard();
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("b").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("b.tex").unwrap(),
+        };
+        show("b.tex", &DocumentSession::new(&file, "B text.".into(), None));
+        let read = Rc::new(Cell::new(false));
+        {
+            let read = read.clone();
+            view.clipboard().read_texture_async(gio::Cancellable::NONE, move |_| read.set(true));
+        }
+        drive_until("clipboard answered", || read.get());
+        let settle = std::time::Instant::now() + Duration::from_millis(500);
+        drive_until("late paste settled", || std::time::Instant::now() > settle);
+        assert!(!pasted.exists(), "a paste for A saved an image while B was active");
+        assert_eq!(editor_text(), "B text.", "a paste for A was inserted into B");
+
+        // Pasted in A and A still active: saved and inserted.
+        show("main.tex", &session_a);
+        view.emit_paste_clipboard();
+        drive_until("pasted image inserted", || {
+            editor_text().contains("\\includegraphics{figures/pasted-1.png}")
+        });
+        assert!(pasted.is_file());
+        state.borrow_mut().shutdown_agent();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod state_borrow_tests {
     use super::*;
 
@@ -14890,6 +15463,7 @@ mod state_borrow_tests {
         st.model.registered_sessions.push(session.clone());
         st.model.active_document_url = Some(a.clone());
         st.model.document_snapshot = Some(session.snapshot());
+        st.active_session = Some(session.clone());
         let state = Rc::new(RefCell::new(st));
         STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
         state.borrow().schedule_autosave();
@@ -14908,6 +15482,115 @@ mod state_borrow_tests {
         drop(held);
         drive(Duration::from_millis(500));
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "edited\n", "the autosave was dropped");
+        STATE.with(|s| s.borrow_mut().take());
+        state.borrow_mut().shutdown_agent();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LW-36: the autosave timer belongs to the tab whose edit armed it.
+    /// Switching to a clean tab before it fires still saves the edited one
+    /// and leaves the clean one alone; a draft discarded, or a workspace
+    /// closed, before it fires is not written back.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn autosave_saves_the_tab_that_armed_it() {
+        let root = std::env::temp_dir().join(format!("pitex-autosave-tab-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        adw::init().unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let (a, b) = (root.join("a.tex"), root.join("b.tex"));
+        std::fs::write(&a, "A on disk\n").unwrap();
+        std::fs::write(&b, "B on disk\n").unwrap();
+        let mut store =
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard());
+        store.set_auto_save(true);
+        store.set_auto_save_delay(1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut st = AppState::new(store, tx, "test".into());
+        st.model.project_url = Some(root.clone());
+        st.model.project_files = vec![a.clone(), b.clone()];
+        let state = Rc::new(RefCell::new(st));
+        STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
+        let open = |name: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new(name.trim_end_matches(".tex"))
+                    .unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(name).unwrap(),
+            };
+            let text = std::fs::read_to_string(root.join(name)).unwrap();
+            let mut st = state.borrow_mut();
+            let session = st.model.registry.open(&root, &file, text, None).unwrap();
+            st.model.registered_sessions.push(session.clone());
+            session
+        };
+        let activate = |name: &str, session: &DocumentSession| {
+            let mut st = state.borrow_mut();
+            st.model.active_document_url = Some(root.join(name));
+            st.model.document_snapshot = Some(session.snapshot());
+            st.active_session = Some(session.clone());
+            // What every snapshot sync does, the activation's included.
+            st.schedule_autosave();
+        };
+        let edit = |session: &DocumentSession, text: &str| {
+            let revision = session.snapshot().revision;
+            session
+                .apply(DocumentMutation::ReplaceText(text.into()), revision)
+                .unwrap();
+        };
+        let context = glib::MainContext::default();
+        let drive = |d: Duration| {
+            let until = std::time::Instant::now() + d;
+            while std::time::Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let disk = |url: &Path| std::fs::read_to_string(url).unwrap();
+        let (session_a, session_b) = (open("a.tex"), open("b.tex"));
+
+        // Edit A, then activate clean B within the delay: A still saves.
+        activate("a.tex", &session_a);
+        edit(&session_a, "A DRAFT\n");
+        activate("a.tex", &session_a);
+        activate("b.tex", &session_b);
+        drive(Duration::from_millis(2500));
+        assert_eq!(
+            disk(&a),
+            "A DRAFT\n",
+            "the tab that armed the autosave was not saved"
+        );
+        assert_eq!(disk(&b), "B on disk\n");
+        assert_eq!(session_a.snapshot().save_state, DocumentSaveState::Clean);
+
+        // A draft discarded (its tab closed without saving) before the
+        // timer fires is not brought back.
+        activate("a.tex", &session_a);
+        edit(&session_a, "A DISCARDED\n");
+        activate("a.tex", &session_a);
+        activate("b.tex", &session_b);
+        {
+            let mut st = state.borrow_mut();
+            st.model
+                .registered_sessions
+                .retain(|open| !open.same_session(&session_a));
+            let _ = st.model.registry.close(&root, &session_a);
+        }
+        drive(Duration::from_millis(2500));
+        assert_eq!(disk(&a), "A DRAFT\n", "a discarded draft was written");
+
+        // A workspace closed and reopened before the timer fires.
+        let session_a = open("a.tex");
+        activate("a.tex", &session_a);
+        edit(&session_a, "A OLD WORKSPACE\n");
+        activate("a.tex", &session_a);
+        activate("b.tex", &session_b);
+        state.borrow_mut().workspace_epoch += 1;
+        drive(Duration::from_millis(2500));
+        assert_eq!(disk(&a), "A DRAFT\n", "a timer of a closed workspace wrote");
+        assert_eq!(disk(&b), "B on disk\n");
         STATE.with(|s| s.borrow_mut().take());
         state.borrow_mut().shutdown_agent();
         let _ = std::fs::remove_dir_all(&root);
@@ -15282,6 +15965,25 @@ mod reference_import_tests {
         fn lang(&self) -> &'static str {
             self.state.borrow().language
         }
+
+        /// A Zotero pick answering a request made now.
+        fn pick(&self, pick: ZoteroPick) {
+            let origin = self.state.borrow().callback_origin();
+            self.state.borrow_mut().finish_zotero_pick(&origin, pick);
+        }
+
+        /// A reference lookup answering a request made now.
+        fn fetched(
+            &self,
+            id: &ReferenceIdentifier,
+            target: &(PathBuf, bool),
+            response: Result<String, String>,
+        ) {
+            let origin = self.state.borrow().callback_origin();
+            self.state
+                .borrow_mut()
+                .finish_reference_import(&origin, id, target, response);
+        }
     }
 
     fn note() -> String {
@@ -15305,19 +16007,128 @@ mod reference_import_tests {
         a_declared_bib_is_created_without_the_preamble_hint();
         failures_and_a_missing_tex_document_are_reported();
         a_second_zotero_command_waits_for_the_pending_pick();
+        replies_for_another_document_or_workspace_are_dropped();
+    }
+
+    /// LW-11: a lookup or pick answers the document that asked. Once another
+    /// tab is active, or the project was closed and reopened, the reply
+    /// appends nothing, cites nothing and takes back only its own note.
+    fn replies_for_another_document_or_workspace_are_dropped() {
+        let project = Project::new(
+            "origin",
+            "\\addbibresource{refs.bib}",
+            Some("@book{knuth1984, title = {TAOCP}}\n"),
+        );
+        let lang = project.lang();
+        let id = ReferenceIdentifier::Arxiv("1706.03762".into());
+        let target = (project.dir.join("refs.bib"), true);
+        let picked = "@article{lamport1994,\n  title = {LaTeX}\n}\n";
+        let bib = project.file("refs.bib");
+        let editor_text = || project.state.borrow().editor.as_ref().unwrap().text();
+        let in_a = project.state.borrow().callback_origin();
+        let session_a = project.state.borrow().active_session.clone().unwrap();
+        let show = |name: &str, session: &DocumentSession| {
+            let mut st = project.state.borrow_mut();
+            st.model.active_document_url = Some(project.dir.join(name));
+            st.model.document_snapshot = Some(session.snapshot());
+            st.attach_session(session.clone());
+        };
+        let new_session = |name: &str, text: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new(name.trim_end_matches(".tex"))
+                    .unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(name).unwrap(),
+            };
+            DocumentSession::new(&file, text.to_string(), None)
+        };
+        let late_replies = |expect_text: &str| {
+            let st = &project.state;
+            st.borrow()
+                .set_bibliography_note(Some(&tr(lang, "bibimport.fetching")));
+            st.borrow_mut()
+                .finish_reference_import(&in_a, &id, &target, Ok(DATACITE.into()));
+            assert_eq!(
+                note(),
+                "",
+                "a dropped lookup takes back its own progress note"
+            );
+            st.borrow().set_bibliography_note(Some("newer note"));
+            st.borrow_mut()
+                .finish_reference_import(&in_a, &id, &target, Ok(DATACITE.into()));
+            st.borrow_mut().zotero_pick_pending = true;
+            st.borrow_mut()
+                .finish_zotero_pick(&in_a, ZoteroPick::Picked(picked.into()));
+            assert!(
+                !st.borrow().zotero_pick_pending,
+                "a dropped pick still lets the next one start"
+            );
+            assert_eq!(
+                note(),
+                "newer note",
+                "a dropped reply leaves another note alone"
+            );
+            assert_eq!(
+                project.file("refs.bib"),
+                bib,
+                "a dropped reply appended to the .bib"
+            );
+            assert_eq!(
+                editor_text(),
+                expect_text,
+                "a dropped reply cited in another document"
+            );
+        };
+
+        // A → B: B is untouched, and so is A's .bib.
+        show("b.tex", &new_session("b.tex", "B text."));
+        late_replies("B text.");
+        // A → A reopen: a new workspace and a new session for the same file.
+        project.state.borrow_mut().workspace_epoch += 1;
+        let reopened = new_session("main.tex", &session_a.snapshot().text);
+        show("main.tex", &reopened);
+        let a_text = editor_text();
+        late_replies(&a_text);
+        // The same document in the same workspace still takes its reply.
+        let in_a = project.state.borrow().callback_origin();
+        show("b.tex", &new_session("b.tex", "B text."));
+        show("main.tex", &reopened);
+        let buffer = project
+            .state
+            .borrow()
+            .editor
+            .as_ref()
+            .unwrap()
+            .buffer()
+            .clone();
+        buffer.place_cursor(&buffer.iter_at_offset(a_text.chars().count() as i32 - 1));
+        project.state.borrow_mut().finish_reference_import(
+            &in_a,
+            &id,
+            &target,
+            Ok(DATACITE.into()),
+        );
+        assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
+        assert_eq!(
+            note(),
+            trn(
+                lang,
+                "bibimport.added",
+                &["vaswani2017attention", "refs.bib"]
+            )
+        );
     }
 
     fn a_zotero_pick_appends_new_entries_and_cites_every_key() {
         let project = Project::new("zotero", "\\addbibresource{refs.bib}", Some("@book{knuth1984, title = {TAOCP}}\n"));
         let picked = "@book{knuth1984,\n  title = {TAOCP}\n}\n\n@article{lamport1994,\n  title = {LaTeX}\n}\n";
-        project.state.borrow_mut().finish_zotero_pick(ZoteroPick::Picked(picked.into()));
+        project.pick(ZoteroPick::Picked(picked.into()));
         assert_eq!(project.editor_tail(), "See \\cite{knuth1984,lamport1994}.");
         assert_eq!(
             project.file("refs.bib"),
             "@book{knuth1984, title = {TAOCP}}\n\n@article{lamport1994,\n  title = {LaTeX}\n}\n"
         );
         assert_eq!(note(), trn(project.lang(), "bibimport.zotero_added", &["2", "refs.bib"]));
-        project.state.borrow_mut().finish_zotero_pick(ZoteroPick::Picked(String::new()));
+        project.pick(ZoteroPick::Picked(String::new()));
         assert_eq!(project.editor_tail(), "See \\cite{knuth1984,lamport1994}.", "a cancelled pick changes nothing");
         assert_eq!(note(), "", "and leaves no note behind");
     }
@@ -15327,12 +16138,12 @@ mod reference_import_tests {
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
         let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap();
         assert_eq!(target, (project.dir.join("refs.bib"), true));
-        project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
+        project.fetched(&id, &target, Ok(DATACITE.into()));
         assert_eq!(project.editor_tail(), "See \\cite{vaswani2017attention}.");
         assert!(project.file("refs.bib").starts_with("@book{knuth1984, title = {TAOCP}}\n\n@misc{vaswani2017attention,\n"));
         assert_eq!(note(), trn(project.lang(), "bibimport.added", &["vaswani2017attention", "refs.bib"]));
         // The same lookup answered twice (two overlapping imports) adds one entry.
-        project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
+        project.fetched(&id, &target, Ok(DATACITE.into()));
         assert_eq!(project.file("refs.bib").matches("@misc{").count(), 1);
         assert_eq!(note(), "");
     }
@@ -15351,7 +16162,7 @@ mod reference_import_tests {
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
         let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap();
         assert_eq!(target, (project.dir.join("references.bib"), false));
-        project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
+        project.fetched(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("references.bib").starts_with("@misc{vaswani2017attention,\n"));
         let lang = project.lang();
         assert_eq!(
@@ -15369,7 +16180,7 @@ mod reference_import_tests {
         let id = ReferenceIdentifier::Arxiv("1706.03762".into());
         let target = project.state.borrow_mut().model.bibliography_import_target(|_, _| crate::model::TexLibrary::Missing).unwrap();
         assert_eq!(target, (project.dir.join("refs.bib"), true));
-        project.state.borrow_mut().finish_reference_import(&id, &target, Ok(DATACITE.into()));
+        project.fetched(&id, &target, Ok(DATACITE.into()));
         assert!(project.file("refs.bib").starts_with("@misc{vaswani2017attention,\n"));
         let lang = project.lang();
         assert_eq!(
@@ -15402,13 +16213,13 @@ mod reference_import_tests {
     fn failures_and_a_missing_tex_document_are_reported() {
         let project = Project::new("failures", "\\addbibresource{refs.bib}", Some(""));
         let lang = project.lang();
-        project.state.borrow_mut().finish_zotero_pick(ZoteroPick::NotRunning);
+        project.pick(ZoteroPick::NotRunning);
         assert_eq!(note(), tr(lang, "bibimport.zotero_not_running"));
         let id = ReferenceIdentifier::Doi("10.1145/3292500.3330701".into());
         let target = (project.dir.join("refs.bib"), true);
-        project.state.borrow_mut().finish_reference_import(&id, &target, Err("curl: (6) Could not resolve host".into()));
+        project.fetched(&id, &target, Err("curl: (6) Could not resolve host".into()));
         assert_eq!(note(), tr1(lang, "bibimport.failed", "curl: (6) Could not resolve host"));
-        project.state.borrow_mut().finish_reference_import(&id, &target, Ok("<html>DOI Not Found</html>".into()));
+        project.fetched(&id, &target, Ok("<html>DOI Not Found</html>".into()));
         assert_eq!(note(), tr1(lang, "bibimport.failed", "the response holds no reference"));
         assert_eq!((project.file("refs.bib"), project.editor_tail()), (String::new(), "See .".to_string()));
         project.state.borrow_mut().model.active_document_url = Some(target.0);
@@ -15761,7 +16572,7 @@ mod remote_save_lifecycle_tests {
         }
 
         let first = edit(&state, "% waiting for manual Save\n");
-        assert!(AUTOSAVE_SOURCE.with(|source| source.borrow().is_none()));
+        assert!(AUTOSAVE_SOURCES.with(|sources| sources.borrow().is_empty()));
         drive_for(Duration::from_secs(2));
         assert_eq!(
             read(mirror.root().join("main.tex")),
@@ -17110,6 +17921,8 @@ mod project_search_tests {
             rows
         };
         let searched = || state.borrow().project_search.options.as_ref().is_some_and(|o| widgets.query.text() == o.query);
+        // Closed files are written on a worker; its report lands on the main loop.
+        let replaced = || pump(&|| state.borrow().project_search.replacing.is_none());
 
         // A hit far into a long line shows its surroundings, not the whole line.
         set("0.75", "");
@@ -17134,6 +17947,7 @@ mod project_search_tests {
         pump(&|| state.borrow().project_search.preview.is_some());
         assert_eq!(row_labels(), [["1: \\emph{red↵blue} tail", "1: \\emph{blue and red} tail"]]);
         state.borrow_mut().confirm_project_replace();
+        replaced();
         assert_eq!(std::fs::read_to_string(&text).unwrap(), "\\emph{blue and red} tail\n");
         pump(&|| state.borrow().project_search.results.is_empty());
 
@@ -17210,12 +18024,270 @@ mod project_search_tests {
         assert!(state.borrow_mut().model.persist_dirty_sessions().is_none());
         assert!(!state.borrow().model.unsaved_in_background(&chapter));
         state.borrow_mut().confirm_project_replace();
+        replaced();
         assert_eq!(std::fs::read_to_string(&chapter).unwrap(), "alpha chapter UNSAVED\n", "a skipped chapter was written");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "alpha other\nalpha from a collaborator\n");
         let note = state.borrow().project_search.note.clone().unwrap_or_default();
         assert!(note.contains("Matches: 1 · Files: 1"), "{note}");
         assert!(note.contains("Not changed because it changed after the preview: other.tex"), "{note}");
         assert!(!note.contains("could not be read or saved"), "{note}");
+
+        // LW-08: a preview is bound to the fields it showed. An edit to the
+        // query, include or exclude field withdraws it at once, ahead of the
+        // debounced scan, so a Replace in the same turn writes nothing. Replace
+        // also compares the fields with the previewed ones, for an edit the
+        // page never heard of.
+        let filtered = root.join("filtered");
+        std::fs::create_dir_all(&filtered).unwrap();
+        let files = ["a", "b", "c"].map(|name| filtered.join(format!("{name}.tex")));
+        let texts = || files.iter().map(|url| std::fs::read_to_string(url).unwrap()).collect::<Vec<_>>();
+        for url in &files {
+            std::fs::write(url, format!("red {}\n", url.file_stem().unwrap().to_string_lossy())).unwrap();
+        }
+        show(&filtered, files.to_vec());
+        let quietly = |edit: &dyn Fn()| {
+            STATE.with(|slot| slot.replace(None));
+            edit();
+            let typed = std::time::Instant::now();
+            pump(&|| typed.elapsed() > Duration::from_millis(400));
+            STATE.with(|slot| slot.replace(Some(state.clone())));
+        };
+        let preview = || {
+            quietly(&|| {
+                widgets.include.set_text("");
+                widgets.exclude.set_text("");
+            });
+            set("red", "GREEN");
+            state.borrow_mut().request_replace_preview();
+            pump(&|| state.borrow().project_search.preview.is_some());
+            assert!(widgets.confirm.is_visible());
+        };
+        let untouched = vec!["red a\n", "red b\n", "red c\n"];
+        for (field, edit) in [(&widgets.exclude, "b.tex"), (&widgets.include, "a.tex"), (&widgets.query, "red b")] {
+            preview();
+            field.set_text(edit);
+            assert!(!widgets.confirm.is_visible(), "Replace is still offered after {edit:?} was typed");
+            state.borrow_mut().confirm_project_replace();
+            assert_eq!(texts(), untouched, "Replace wrote what the edited {edit:?} no longer selects");
+        }
+        preview();
+        quietly(&|| widgets.exclude.set_text("b.tex"));
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(texts(), untouched, "Replace used the previewed fields, not the ones shown");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        state.borrow_mut().confirm_project_replace();
+        replaced();
+        assert_eq!(texts(), ["GREEN a\n", "red b\n", "GREEN c\n"]);
+
+        // LW-06: a project opened read-only takes no Replace, and says why.
+        state.borrow_mut().model.read_write = false;
+        set("GREEN", "BLUE");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        state.borrow_mut().confirm_project_replace();
+        assert_eq!(texts(), ["GREEN a\n", "red b\n", "GREEN c\n"]);
+        assert_eq!(state.borrow().project_search.note.as_deref(), Some(READ_ONLY_PROJECT));
+        state.borrow_mut().model.read_write = true;
+
+        // LW-33: Replace all reads, hashes and syncs closed files on a
+        // worker, so the main loop keeps running. Each file is checked as
+        // it is written: a file given unsaved edits, or changed on disk by
+        // another program, after Confirm is left alone and the counts say so.
+        use remote_core::MirrorWriteGate;
+        let many = root.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        let count = 1000;
+        let files: Vec<PathBuf> = (0..count)
+            .map(|i| many.join(format!("f{i:04}.tex")))
+            .collect();
+        for (i, url) in files.iter().enumerate() {
+            std::fs::write(url, format!("alpha {i}\n")).unwrap();
+        }
+        show(&many, files.clone());
+        let (late_edit, late_disk) = (&files[700], &files[800]);
+        let late_session = {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new("f0700").unwrap(),
+                path: tex_domain::NormalizedRelativePath::new("f0700.tex").unwrap(),
+            };
+            let mut st = state.borrow_mut();
+            let session = st
+                .model
+                .registry
+                .open(&many, &file, "alpha 700\n".into(), None)
+                .unwrap();
+            st.model.registered_sessions.push(session.clone());
+            session
+        };
+        set("alpha", "omega");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        assert!(widgets
+            .status
+            .text()
+            .contains(&format!("Matches: {count} · Files: {count}")));
+        // A sync commit holds every write back, the worker's included.
+        let gate = remote_core::MirrorWrites::shared();
+        gate.begin_sync_commit();
+        let started = std::time::Instant::now();
+        state.borrow_mut().confirm_project_replace();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Confirm waited for the writes"
+        );
+        let beats = Rc::new(Cell::new(0u32));
+        let heartbeat = {
+            let beats = beats.clone();
+            glib::timeout_add_local(Duration::from_millis(10), move || {
+                beats.set(beats.get() + 1);
+                glib::ControlFlow::Continue
+            })
+        };
+        pump(&|| beats.get() >= 5);
+        assert!(state.borrow().project_search.replacing.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&files[0]).unwrap(),
+            "alpha 0\n",
+            "a write passed the held gate"
+        );
+        // Opened only after Confirm: one typed into, one left clean.
+        let open_late = |name: &str, text: &str| {
+            let file = project_core::ProjectFile {
+                document_id: tex_domain::StableDocumentID::new(name).unwrap(),
+                path: tex_domain::NormalizedRelativePath::new(&format!("{name}.tex")).unwrap(),
+            };
+            let mut st = state.borrow_mut();
+            let session = st.model.registry.open(&many, &file, text.into(), None).unwrap();
+            st.model.registered_sessions.push(session.clone());
+            session
+        };
+        let (opened_typed, opened_clean) = (open_late("f0900", "alpha 900\n"), open_late("f0950", "alpha 950\n"));
+        let revision = opened_typed.snapshot().revision;
+        opened_typed
+            .apply(DocumentMutation::ReplaceText("alpha 900 typed\n".into()), revision)
+            .unwrap();
+        // Late edits: unsaved text in an open file, new bytes from a delayed writer.
+        let revision = late_session.snapshot().revision;
+        late_session
+            .apply(
+                DocumentMutation::ReplaceText("alpha 700 typed\n".into()),
+                revision,
+            )
+            .unwrap();
+        std::fs::write(late_disk, "alpha 800 by another program\n").unwrap();
+        gate.end_sync_commit();
+        let (mut last, mut longest) = (std::time::Instant::now(), Duration::ZERO);
+        let mut seen = beats.get();
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        while state.borrow().project_search.replacing.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Replace all did not finish"
+            );
+            glib::MainContext::default().iteration(true);
+            if beats.get() != seen {
+                seen = beats.get();
+                longest = longest.max(last.elapsed());
+                last = std::time::Instant::now();
+            }
+        }
+        heartbeat.remove();
+        assert!(
+            longest < Duration::from_millis(500),
+            "the main loop stalled for {longest:?}"
+        );
+        let note = state
+            .borrow()
+            .project_search
+            .note
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            note.contains(&format!("Matches: {} · Files: {}", count - 3, count - 3)),
+            "{note}"
+        );
+        assert!(note.contains("Skipped (unsaved changes): 2"), "{note}");
+        assert_eq!(
+            std::fs::read_to_string(&files[900]).unwrap(),
+            "alpha 900\n",
+            "a file opened after Confirm lost its unsaved edits"
+        );
+        assert_eq!(opened_typed.snapshot().text.to_string(), "alpha 900 typed\n");
+        assert_eq!(opened_clean.snapshot().text.to_string(), "omega 950\n", "the clean tab kept old text");
+        assert!(
+            note.contains("Not changed because it changed after the preview: f0800.tex"),
+            "{note}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(late_edit).unwrap(),
+            "alpha 700\n",
+            "unsaved edits were overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(late_disk).unwrap(),
+            "alpha 800 by another program\n"
+        );
+        for (i, url) in files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ![700, 800, 900].contains(i))
+        {
+            assert_eq!(
+                std::fs::read_to_string(url).unwrap(),
+                format!("omega {i}\n")
+            );
+        }
+
+        // Rename Label rewrites the other files on the same worker: a held
+        // sync commit does not hold up the main loop.
+        std::fs::write(&files[1], "\\label{sec:a}\n").unwrap();
+        std::fs::write(&files[2], "See \\ref{sec:a}.\n").unwrap();
+        gate.begin_sync_commit();
+        #[allow(deprecated)]
+        let dialog = gtk4::MessageDialog::new(
+            None::<&gtk4::Window>,
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            "",
+        );
+        state.borrow_mut().rename_prompt = Some((7, dialog, gtk4::Label::new(None)));
+        let started = std::time::Instant::now();
+        state
+            .borrow_mut()
+            .finish_rename_label(7, "sec:a", "sec:b", vec![files[1].clone(), files[2].clone()]);
+        assert!(started.elapsed() < Duration::from_secs(1), "Rename Label waited for the writes");
+        assert!(state.borrow().project_search.replacing.is_some());
+        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:a}\n");
+        gate.end_sync_commit();
+        pump(&|| state.borrow().project_search.replacing.is_none());
+        assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:b}\n");
+        assert_eq!(std::fs::read_to_string(&files[2]).unwrap(), "See \\ref{sec:b}.\n");
+
+        // A project closed while its Replace all runs gets no more writes,
+        // and its report never reaches the next project.
+        set("omega", "delta");
+        state.borrow_mut().request_replace_preview();
+        pump(&|| state.borrow().project_search.preview.is_some());
+        gate.begin_sync_commit();
+        state.borrow_mut().confirm_project_replace();
+        state.borrow_mut().close_after_save();
+        gate.end_sync_commit();
+        let settle = std::time::Instant::now();
+        pump(&|| settle.elapsed() > Duration::from_millis(500));
+        let delta = files
+            .iter()
+            .filter(|url| std::fs::read_to_string(url).unwrap().starts_with("delta"))
+            .count();
+        assert!(
+            delta <= 1,
+            "{delta} files written after their project closed"
+        );
+        assert!(
+            state.borrow().project_search.note.is_none(),
+            "the closed project's report was shown"
+        );
         STATE.with(|slot| slot.replace(None));
         let _ = std::fs::remove_dir_all(&root);
     }

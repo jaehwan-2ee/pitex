@@ -2732,7 +2732,8 @@ impl RemoteSync {
     pub fn move_entry(&self, from: &str, to: &str, replace: bool) -> Result<(), SshError> {
         self.validate_workspace_path(from)?;
         self.validate_workspace_path(to)?;
-        if from == to || is_descendant_rel(to, from) {
+        // A destination holding the source would go to the Trash with it.
+        if from == to || is_descendant_rel(to, from) || is_descendant_rel(from, to) {
             return Err(SshError::Remote {
                 status: -1,
                 message: format!("Cannot move {from} into {to}."),
@@ -2892,7 +2893,9 @@ impl RemoteSync {
     /// with its contents; any other path must be a regular file. Links, and
     /// paths behind a link or a missing folder, are left alone. The listed
     /// paths leave the manifest, so the next sync does not treat them as
-    /// local deletions; one the device kept is downloaded again.
+    /// local deletions; one the device kept is downloaded again. A listed
+    /// output the device could not remove stays in the manifest and is
+    /// reported as an error naming it.
     pub fn remove_build_outputs(&self, paths: &[String]) -> Result<(), SshError> {
         let safe: Vec<&str> = paths
             .iter()
@@ -2909,22 +2912,31 @@ impl RemoteSync {
         let script = format!(
             "cd -- \"$1\" || exit 3; {ancestry}; while IFS= read -r p; do case $p in \
              /*|..|../*|*/..|*/../*) ;; \
-             */) d=${{p%/}}; a \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && rm -rf -- \"$d\" ;; \
-             *) a \"$p\" && [ -f \"$p\" ] && [ ! -L \"$p\" ] && rm -f -- \"$p\" ;; \
+             */) d=${{p%/}}; a \"$d\" && [ -d \"$d\" ] && [ ! -L \"$d\" ] && {{ rm -rf -- \"$d\" || printf '%s\\n' \"$p\"; }} ;; \
+             *) a \"$p\" && [ -f \"$p\" ] && [ ! -L \"$p\" ] && {{ rm -f -- \"$p\" || printf '%s\\n' \"$p\"; }} ;; \
              esac; done; exit 0",
             ancestry = remote_scripts::ANCESTRY_FN
         );
         let input: String = safe.iter().map(|p| format!("{p}\n")).collect();
         let result = self.client.run(&script, &[self.remote_root().to_string()], Some(input.as_bytes()), None)?;
         self.check_workspace_status(&result, self.remote_root(), "clean build outputs in")?;
-        for path in safe {
+        let stdout = result.stdout_text();
+        let kept: Vec<&str> = stdout.lines().filter(|line| safe.contains(line)).collect();
+        for path in safe.iter().filter(|path| !kept.contains(path)) {
             let path = path.strip_suffix('/').unwrap_or(path);
             remove_prefix_from_map(&mut inner.manifest, path);
             remove_prefix_from_set(&mut inner.conflicts, path);
             remove_prefix_from_map(&mut inner.remote_stats, path);
             remove_prefix_from_map(&mut lock(&self.local_cache), path);
         }
-        self.save_manifest(&mut inner)
+        self.save_manifest(&mut inner)?;
+        if kept.is_empty() {
+            return Ok(());
+        }
+        Err(SshError::Remote {
+            status: 1,
+            message: format!("Could not remove {} on {}.", kept.join(", "), self.device_name()),
+        })
     }
 
     /// Interactive `ssh` command line opening a login shell in `relative_dir`
@@ -4499,6 +4511,62 @@ mod git_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// An output the device could not remove (a read-only folder) is named
+    /// in the error and stays in the manifest; the rest are still removed.
+    #[cfg(unix)]
+    #[test]
+    fn remote_clean_reports_outputs_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("pitex-remote-clean-fail-{}-{nonce}", std::process::id()));
+        let remote_root = base.join("remote");
+        let fake_ssh = base.join("fake-ssh");
+        for rel in ["thesis/main.pdf", "thesis/locked/ch1.aux", "thesis/_minted-main/locked/a.pygtex"] {
+            std::fs::create_dir_all(remote_root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(remote_root.join(rel), "x").unwrap();
+        }
+        let read_only = [remote_root.join("thesis/locked"), remote_root.join("thesis/_minted-main/locked")];
+        for dir in &read_only {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        if std::fs::write(read_only[0].join(".probe"), "").is_ok() {
+            // Root ignores the folders' mode: nothing can fail to be removed.
+            for dir in &read_only {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        std::fs::write(&fake_ssh, "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n").unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let conn = SshConnection::new("lab", "unused.test", None, None, None);
+        let mirror =
+            RemoteMirror::prepare(RemoteProject::new(conn.clone(), remote_root.to_str().unwrap()), &base.join("store"))
+                .unwrap();
+        let mut client = SshClient::new(conn);
+        client.ssh_executable = fake_ssh;
+        client.control_directory = None;
+        let sync = RemoteSync::new(mirror, client, None);
+        for rel in ["thesis/main.pdf", "thesis/locked/ch1.aux", "thesis/_minted-main/locked/a.pygtex"] {
+            lock(&sync.inner).manifest.insert(rel.to_string(), "hash".to_string());
+        }
+
+        let targets: Vec<String> =
+            ["thesis/main.pdf", "thesis/locked/ch1.aux", "thesis/_minted-main/"].iter().map(|p| p.to_string()).collect();
+        let error = sync.remove_build_outputs(&targets).unwrap_err().to_string();
+        for dir in &read_only {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+        }
+        let manifest: Vec<String> = lock(&sync.inner).manifest.keys().cloned().collect();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(error.contains("thesis/locked/ch1.aux") && error.contains("thesis/_minted-main/"), "{error}");
+        assert!(!error.contains("thesis/main.pdf"), "{error}");
+        assert!(!manifest.contains(&"thesis/main.pdf".to_string()));
+        assert!(manifest.contains(&"thesis/locked/ch1.aux".to_string()));
+        assert!(manifest.contains(&"thesis/_minted-main/locked/a.pygtex".to_string()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn remote_workspace_ops_create_move_duplicate_and_trash_without_permanent_delete() {
@@ -4566,6 +4634,14 @@ mod git_tests {
         // Refuses moving into an existing file unless replace is explicitly requested.
         assert!(sync.move_entry("chapters/background.tex", "chapters/intro.tex", false).is_err());
         assert!(remote_root.join("chapters/background.tex").is_file());
+
+        // Never replaces a folder that holds the source.
+        sync.create_directory("docs/docs").unwrap();
+        sync.create_file("docs/docs/draft.tex").unwrap();
+        assert!(sync.move_entry("docs/docs", "docs", true).is_err());
+        assert!(remote_root.join("docs/docs/draft.tex").is_file());
+        assert!(mirror.root().join("docs/docs/draft.tex").is_file());
+        assert!(!trash_dir.join("Trash/files").exists(), "nothing went to the Trash");
 
         // Trash moves to XDG Trash, never rm.
         sync.trash_entry("chapters/background.tex").unwrap();

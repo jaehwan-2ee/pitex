@@ -7,7 +7,7 @@ mod synctex;
 use flate2::read::GzDecoder;
 use process_tree::ProcessTree;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
@@ -28,7 +28,7 @@ const MAX_SNAPSHOT_BYTES: u64 = 1 << 30;
 /// What one snapshot walk has seen and counted against the caps.
 #[derive(Default)]
 struct Walk {
-    seen: HashSet<PathBuf>,
+    tree: BTreeMap<PathBuf, Entry>,
     entries: usize,
     directories: usize,
     bytes: u64,
@@ -191,6 +191,13 @@ enum Stamp {
     Buffer(String),
 }
 
+/// One project-relative name in the source snapshot.
+#[derive(Clone, PartialEq, Eq)]
+enum Entry {
+    Directory,
+    File(Stamp),
+}
+
 struct Running {
     tree: ProcessTree,
     generation: u64,
@@ -211,7 +218,7 @@ impl Drop for PublicationStage {
 struct Session {
     cfg: Config,
     overrides: BTreeMap<PathBuf, String>,
-    stamps: HashMap<PathBuf, Stamp>,
+    materialized: HashMap<PathBuf, Entry>,
     generation: u64,
     pending: bool,
     running: Option<Running>,
@@ -237,7 +244,7 @@ impl Session {
             warm_start: false,
             cfg,
             overrides: BTreeMap::new(),
-            stamps: HashMap::new(),
+            materialized: HashMap::new(),
             generation: 0,
             pending: false,
             running: None,
@@ -311,11 +318,7 @@ impl Session {
         true
     }
 
-    fn snapshot_directory(
-        &mut self,
-        directory: &Path,
-        walk: &mut Walk,
-    ) -> io::Result<()> {
+    fn snapshot_directory(&self, directory: &Path, walk: &mut Walk) -> io::Result<()> {
         walk.directories += 1;
         walk.check()?;
         for entry in fs::read_dir(directory)? {
@@ -346,10 +349,9 @@ impl Session {
             // Do not traverse directory symlinks/junctions (cycles and large
             // unrelated trees). File symlinks are materialized as normal files.
             if kind.is_dir() && !kind.is_symlink() {
-                fs::create_dir_all(self.work.join(&relative))?;
                 self.snapshot_directory(&path, walk)?;
+                walk.tree.insert(relative, Entry::Directory);
             } else if path.is_file() {
-                walk.seen.insert(relative.clone());
                 // Under the canonical root only a symlink can resolve elsewhere.
                 let canonical_relative = kind
                     .is_symlink()
@@ -360,46 +362,26 @@ impl Session {
                             .ok()
                             .map(Path::to_path_buf)
                     });
+                // A file symlink is materialized in the snapshot. Every
+                // alias must use the override for its canonical target.
                 let override_text = self.overrides.get(&relative).or_else(|| {
                     canonical_relative
                         .as_ref()
                         .and_then(|path| self.overrides.get(path))
                 });
-                if let Some(text) = override_text {
-                    walk.bytes += text.len() as u64;
-                    walk.check()?;
-                    // A file symlink is materialized in the snapshot. Every
-                    // alias must use the override for its canonical target.
-                    let stamp = Stamp::Buffer(text.clone());
-                    if self.stamps.get(&relative) != Some(&stamp) {
-                        let target = self.work.join(&relative);
-                        if let Some(parent) = target.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(target, text)?;
-                        self.stamps.insert(relative, stamp);
+                let stamp = match override_text {
+                    Some(text) => {
+                        walk.bytes += text.len() as u64;
+                        Stamp::Buffer(text.clone())
                     }
-                    continue;
-                }
-                let meta = fs::metadata(&path)?;
-                walk.bytes += meta.len();
+                    None => {
+                        let meta = fs::metadata(&path)?;
+                        walk.bytes += meta.len();
+                        Stamp::Disk(meta.len(), meta.modified().ok())
+                    }
+                };
                 walk.check()?;
-                let stamp = Stamp::Disk(meta.len(), meta.modified().ok());
-                if self.stamps.get(&relative) != Some(&stamp) {
-                    let target = self.work.join(&relative);
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::copy(&path, &target)?;
-                    // A read-only source must not make closing an override fail.
-                    #[cfg(windows)]
-                    {
-                        let mut permissions = fs::metadata(&target)?.permissions();
-                        permissions.set_readonly(false);
-                        fs::set_permissions(&target, permissions)?;
-                    }
-                    self.stamps.insert(relative, stamp);
-                }
+                walk.tree.insert(relative, Entry::File(stamp));
             }
         }
         Ok(())
@@ -408,33 +390,63 @@ impl Session {
     fn snapshot(&mut self) -> io::Result<()> {
         fs::create_dir_all(&self.work)?;
         let mut walk = Walk::default();
-        self.snapshot_directory(&self.cfg.root.clone(), &mut walk)?;
-        let mut seen = walk.seen;
+        self.snapshot_directory(&self.cfg.root, &mut walk)?;
+        let mut tree = walk.tree;
+        // A buffer with no file on disk brings its folders along; a directory
+        // on disk keeps its name.
         for (path, text) in &self.overrides {
-            seen.insert(path.clone());
-            let stamp = Stamp::Buffer(text.clone());
-            if self.stamps.get(path) != Some(&stamp) {
-                let target = self.work.join(path);
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
+            for folder in path.ancestors().skip(1) {
+                if !folder.as_os_str().is_empty() {
+                    tree.entry(folder.to_path_buf()).or_insert(Entry::Directory);
                 }
-                fs::write(target, text)?;
-                self.stamps.insert(path.clone(), stamp);
             }
+            tree.entry(path.clone())
+                .or_insert_with(|| Entry::File(Stamp::Buffer(text.clone())));
         }
-        let deleted: Vec<_> = self
-            .stamps
-            .keys()
-            .filter(|p| !seen.contains(*p))
-            .cloned()
+        // A name that is gone, or changed between file and directory, leaves
+        // the snapshot before anything is written in its place.
+        let stale: Vec<_> = self
+            .materialized
+            .iter()
+            .filter(|(path, old)| {
+                tree.get(*path).map(std::mem::discriminant) != Some(std::mem::discriminant(*old))
+            })
+            .map(|(path, _)| path.clone())
             .collect();
-        for path in deleted {
-            match fs::remove_file(self.work.join(&path)) {
+        for path in stale {
+            let target = self.work.join(&path);
+            let removed = match self.materialized[&path] {
+                Entry::Directory => fs::remove_dir_all(target),
+                Entry::File(_) => fs::remove_file(target),
+            };
+            match removed {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            self.stamps.remove(&path);
+            self.materialized.remove(&path);
+        }
+        // A directory sorts before the names inside it.
+        for (path, entry) in tree {
+            if self.materialized.get(&path) == Some(&entry) {
+                continue;
+            }
+            let target = self.work.join(&path);
+            match &entry {
+                Entry::Directory => fs::create_dir_all(&target)?,
+                Entry::File(Stamp::Buffer(text)) => fs::write(&target, text)?,
+                Entry::File(Stamp::Disk(..)) => {
+                    fs::copy(self.cfg.root.join(&path), &target)?;
+                    // A read-only source must not make closing an override fail.
+                    #[cfg(windows)]
+                    {
+                        let mut permissions = fs::metadata(&target)?.permissions();
+                        permissions.set_readonly(false);
+                        fs::set_permissions(&target, permissions)?;
+                    }
+                }
+            }
+            self.materialized.insert(path, entry);
         }
         self.warm_start = self.warm.take() == Some(self.engine());
         if self.warm_start {
@@ -751,7 +763,10 @@ impl Session {
             &source,
             &self.work,
             &self.cfg.root,
-            self.stamps.keys().map(PathBuf::as_path),
+            self.materialized
+                .iter()
+                .filter(|(_, entry)| matches!(entry, Entry::File(_)))
+                .map(|(path, _)| path.as_path()),
             synctex::legacy_path,
         ))
     }

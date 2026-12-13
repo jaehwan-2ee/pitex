@@ -4,10 +4,15 @@
 //! comes back as one editor edit that undoes in one step. A file that
 //! could not be written is named, not counted as a no-op.
 
-use document_session_core::{DiskContentHash, DocumentMutation};
-use pitex_shell::model::{WorkspaceMessage, WorkspaceModel};
+use document_session_core::{DiskContentHash, DocumentMutation, DocumentSaveState};
+use pitex_shell::model::{
+    NewDocumentFormat, RenameError, ReplaceError, TodoEditOutcome, TodoLineEdit, WorkspaceMessage, WorkspaceModel,
+    READ_ONLY_PROJECT,
+};
+use pitex_shell::settings::{Preferences, SettingsStore};
+use pitex_shell::templates::ProjectTemplate;
 use project_core::search::SearchOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -279,4 +284,164 @@ fn search_keeps_rows_under_the_cap_and_replace_reaches_files_past_it() {
     let done = model.replace_in_project(&previewed(&model, &x), &x, "y", None).unwrap();
     assert_eq!(std::fs::read_to_string(&late).unwrap(), "late y\n");
     assert_eq!((done.files, done.matches), (2, (4 << 20) + 1));
+}
+
+fn read(url: &Path) -> String {
+    std::fs::read_to_string(url).unwrap()
+}
+
+/// LW-05: Replace all writes the file its preview read, inside the project.
+/// A previewed chapter whose path now leads elsewhere, through a link to a
+/// copy with the very bytes the preview hashed or through a linked folder,
+/// in or out of the project, is left alone and named as changed.
+#[test]
+fn replace_all_leaves_a_previewed_file_whose_path_now_leads_elsewhere() {
+    use std::os::unix::fs::symlink;
+    let (mut model, dir, _active, _dirty, _closed) = project("alias");
+    let outside = TempDir(dir.0.with_extension("outside"));
+    std::fs::create_dir_all(&outside.0).unwrap();
+    let chapters = dir.0.join("chapters");
+    let chapter = chapters.join("Résumé.tex");
+    let body = "a bird\n";
+    let restore = || {
+        let _ = std::fs::remove_file(&chapters);
+        std::fs::create_dir_all(&chapters).unwrap();
+        let _ = std::fs::remove_file(&chapter);
+        std::fs::write(&chapter, body).unwrap();
+    };
+    restore();
+    model.project_files.push(chapter.clone());
+    let bird = SearchOptions { query: "bird".into(), ..Default::default() };
+    // Twins with the previewed bytes: outside the project, and inside it
+    // under the same name in another case and in decomposed Unicode.
+    let outside_twin = outside.0.join("Résumé.tex");
+    let case_twin = chapters.join("résumé.tex");
+    let nfd_twin = chapters.join("Re\u{301}sume\u{301}.tex");
+    let swaps: [(&str, &PathBuf, &dyn Fn()); 4] = [
+        ("a link to an outside copy", &outside_twin, &|| symlink(&outside_twin, &chapter).unwrap()),
+        ("a linked folder", &outside_twin, &|| {
+            std::fs::remove_dir_all(&chapters).unwrap();
+            symlink(&outside.0, &chapters).unwrap();
+        }),
+        ("a link to a case twin", &case_twin, &|| symlink(&case_twin, &chapter).unwrap()),
+        ("a link to a decomposed twin", &nfd_twin, &|| symlink(&nfd_twin, &chapter).unwrap()),
+    ];
+    for (swap, twin, link) in swaps {
+        restore();
+        let preview = previewed(&model, &bird);
+        assert_eq!(preview.iter().map(|(url, ..)| url).collect::<Vec<_>>(), [&chapter]);
+        std::fs::write(twin, body).unwrap();
+        std::fs::remove_file(&chapter).unwrap();
+        link();
+        let done = model.replace_in_project(&preview, &bird, "dog", None).unwrap();
+        assert_eq!(read(twin), body, "{swap}: the write left the previewed file");
+        assert_eq!((&done.changed, done.files, &done.failed), (&vec![chapter.clone()], 0, &vec![]), "{swap}");
+        if twin.starts_with(&chapters) {
+            std::fs::remove_file(twin).unwrap();
+        }
+    }
+
+    // A fresh preview of the file in place replaces it.
+    restore();
+    let done = model.replace_in_project(&previewed(&model, &bird), &bird, "dog", None).unwrap();
+    assert_eq!((read(&chapter), done.files, done.changed), ("a dog\n".to_string(), 1, vec![]));
+    assert_eq!(read(&outside_twin), body);
+}
+
+fn open(model: &mut WorkspaceModel, selected: &Path) {
+    let (tx, rx) = channel();
+    model.open(selected.to_path_buf(), tx);
+    match rx.recv_timeout(Duration::from_secs(10)).expect("open reported back") {
+        WorkspaceMessage::OpenFinished { generation, result } => {
+            let Some(Ok(opened)) = model.finish_open(generation, result) else {
+                panic!("{} did not open", selected.display())
+            };
+            model.apply_open(&mut SettingsStore::new(Preferences::default()), opened);
+        }
+        other => panic!("expected OpenFinished, got {other:?}"),
+    }
+}
+
+/// LW-06: a project opened read-only takes no project-wide write, even to
+/// a chapter that is writable itself. Replace all, Rename Label, a TODO
+/// row, an appended TODO, a reference update, a reference import, Save
+/// All of another dirty tab, File > New (plain or from a template) and Keep
+/// Mine of a conflict refuse and leave every file as it was. Opened
+/// writable, the same edits land.
+#[test]
+fn a_read_only_project_refuses_every_project_wide_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir(std::env::temp_dir().join(format!("pitex-replace-lease-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let [main, chapter, draft, refs] =
+        ["main.tex", "chapter.tex", "draft.tex", "refs.bib"].map(|name| dir.0.join(name));
+    let texts = [
+        (
+            &main,
+            "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\bibliography{refs}\n\\end{document}\n",
+        ),
+        (&chapter, "A cat.\\label{sec:one} % TODO: check\n"),
+        (&draft, "draft on disk\n"),
+        (&refs, "@book{a, title={A}}\n"),
+    ];
+    for (url, text) in texts {
+        std::fs::write(url, text).unwrap();
+    }
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&main).is_ok() {
+        return;
+    }
+    let mut model = WorkspaceModel::new();
+    open(&mut model, &main);
+    assert!(!model.read_write, "a mode 0444 main opens read-only");
+    activate(&mut model, &draft);
+    let session = model.registered_sessions.iter().find(|s| s.path().raw_value() == "draft.tex").unwrap().clone();
+    session.apply(DocumentMutation::ReplaceText("draft typed\n".into()), session.snapshot().revision).unwrap();
+    activate(&mut model, &main);
+    let unchanged = || {
+        for (url, text) in texts {
+            assert_eq!(read(url), text, "{} was written", url.display());
+        }
+    };
+
+    let preview = previewed(&model, &cat());
+    assert_eq!(model.replace_in_project(&preview, &cat(), "dog", None), Err(ReplaceError::ReadOnly));
+    unchanged();
+    assert_eq!(model.rename_label("sec:one", "sec:two", None), Err(RenameError::ReadOnly));
+    unchanged();
+    let todo = WorkspaceModel::parse_todos(&read(&chapter), &chapter, Some(&dir.0)).remove(0);
+    assert_eq!(model.edit_todo(&todo, TodoLineEdit::ToggleDone), TodoEditOutcome::ReadOnly);
+    assert_eq!(model.append_todo_to_target(), TodoEditOutcome::ReadOnly);
+    assert!(!model.apply_file_text_update(&chapter, texts[1].1, "planned\n".into()));
+    assert_eq!(model.append_bibliography(&refs, &["@book{b, title={B}}".into()]), Err(READ_ONLY_PROJECT.into()));
+    assert_eq!(model.persist_dirty_sessions().as_deref(), Some(READ_ONLY_PROJECT));
+    let (tx, _rx) = channel();
+    assert_eq!(model.create_document(NewDocumentFormat::Latex, tx).as_deref(), Some(READ_ONLY_PROJECT));
+    let (tx, _rx) = channel();
+    let thesis = ProjectTemplate::named("thesis").unwrap();
+    assert_eq!(model.create_document_from_template(thesis, tx).as_deref(), Some(READ_ONLY_PROJECT));
+    unchanged();
+    // Neither an untitled file nor a template companion was written.
+    let entries = std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>();
+    assert_eq!(entries.len(), texts.len(), "{entries:?}");
+
+    // Keep Mine of a conflicted tab is a session write too.
+    activate(&mut model, &draft);
+    std::fs::write(&draft, "external\n").unwrap();
+    model.process_disk_change(&draft, true);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, DocumentSaveState::Conflicted);
+    model.resolve_conflict(false);
+    assert_eq!(model.save_failure.take().as_deref(), Some(READ_ONLY_PROJECT));
+    assert_eq!(read(&draft), "external\n");
+    assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, DocumentSaveState::Conflicted);
+
+    // The same project opened from its writable folder takes them.
+    open(&mut model, &dir.0);
+    assert!(model.read_write);
+    let done = model.replace_in_project(&previewed(&model, &cat()), &cat(), "dog", None).unwrap();
+    assert_eq!((read(&chapter), done.files), ("A dog.\\label{sec:one} % TODO: check\n".to_string(), 1));
+    let todo = WorkspaceModel::parse_todos(&read(&chapter), &chapter, Some(&dir.0)).remove(0);
+    assert_eq!(model.edit_todo(&todo, TodoLineEdit::ToggleDone), TodoEditOutcome::Saved);
+    assert_eq!(model.append_bibliography(&refs, &["@book{b, title={B}}".into()]), Ok(false));
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o644)).unwrap();
 }

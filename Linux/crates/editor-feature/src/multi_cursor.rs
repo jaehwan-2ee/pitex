@@ -116,7 +116,8 @@ impl CaretSet {
     }
 
     /// Every non-overlapping occurrence of the primary's text (or of the word
-    /// around an empty primary); the one at the old primary stays primary.
+    /// around an empty primary); the primary is reserved first and stays
+    /// primary, and an occurrence overlapping it or an earlier pick is skipped.
     pub fn select_all_occurrences(&self, text: &str) -> Self {
         let mut primary = self.primary();
         if primary.is_empty() {
@@ -124,19 +125,20 @@ impl CaretSet {
             primary = word;
         }
         let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut index = None;
         for range in occurrences(text, slice(text, &primary)) {
-            if ranges.last().map_or(true, |last| range.start >= last.end) {
-                ranges.push(range);
+            let free = range.end <= primary.start || range.start >= primary.end;
+            if range == primary {
+                index = Some(ranges.len());
+            } else if !free || ranges.last().is_some_and(|last| range.start < last.end) {
+                continue;
             }
+            ranges.push(range);
         }
-        if ranges.is_empty() {
-            return self.clone();
+        match index {
+            Some(index) => Self::new(ranges, index),
+            None => self.clone(),
         }
-        let index = ranges
-            .iter()
-            .position(|r| r.start <= primary.start && primary.start < r.end)
-            .unwrap_or(0);
-        Self::new(ranges, index)
     }
 
     pub fn insert(&self, string: &str) -> (Vec<CaretEdit>, Self) {
@@ -323,6 +325,34 @@ mod tests {
         let set = CaretSet::single(4..7).select_all_occurrences(text);
         assert_eq!(set.ranges(), &[4..7, 12..15]);
         assert_eq!(set.primary(), 4..7);
+    }
+
+    #[test]
+    fn select_all_occurrences_reserves_the_primary_among_overlapping_hits() {
+        // The second `aba` of `ababa` stays selected, not the first.
+        let set = CaretSet::single(2..5).select_all_occurrences("ababa");
+        assert_eq!(set.ranges(), &[2..5]);
+        assert_eq!(set.primary(), 2..5);
+        let (edits, _) = set.insert("X");
+        assert_eq!(apply("ababa", &edits), "abX");
+        let set = CaretSet::single(0..3).select_all_occurrences("ababa");
+        assert_eq!((set.ranges(), set.primary()), (&[0..3][..], 0..3));
+
+        let set = CaretSet::single(1..2).select_all_occurrences("aaa");
+        assert_eq!(set.ranges(), &[0..1, 1..2, 2..3]);
+        assert_eq!(set.primary(), 1..2);
+        let set = CaretSet::single(1..3).select_all_occurrences("aaa");
+        assert_eq!((set.ranges(), set.primary()), (&[1..3][..], 1..3));
+
+        // Non-overlapping hits on both sides join, adjacent ones included.
+        let set = CaretSet::single(2..4).select_all_occurrences("aaaaaa");
+        assert_eq!(set.ranges(), &[0..2, 2..4, 4..6]);
+        assert_eq!(set.primary(), 2..4);
+        let set = CaretSet::single(3..5).select_all_occurrences("aaaaaaaa");
+        assert_eq!(set.ranges(), &[0..2, 3..5, 5..7]);
+        assert_eq!(set.primary(), 3..5);
+        let (edits, _) = set.insert("-");
+        assert_eq!(apply("aaaaaaaa", &edits), "-a--a");
     }
 
     #[test]

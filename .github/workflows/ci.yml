@@ -547,6 +547,9 @@ jobs:
       - name: Drop Stash confirmation dialog and dirty blame UI
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_ui_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: The editor buffer never replaces text it cannot hold
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p gtk-editor-adapter --lib mount_tests::text_the_buffer_cannot_hold_is_never_replaced -- --ignored --exact --nocapture --test-threads=1
+        working-directory: Linux
       - name: Live Git gutter diff is debounced off the UI thread and drops stale results
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib git_gutter_perf_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
@@ -580,10 +583,16 @@ jobs:
       - name: Routed Open asks before replacing a dirty workspace
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib routed_open_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: A failed Open via SSH leaves the open project alone
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib remote_open_failure_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
+      - name: A pasted image lands only in the document it was pasted into
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib editor_image_paste_tests -- --ignored --nocapture --test-threads=1
+        working-directory: Linux
       - name: Actions that hit a busy state are queued, not dropped
         # GTK initialises once per process, so each window test runs alone.
         run: |
-          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved; do
+          for test in open_via_ssh_menu_item_opens_the_sheet autosave_held_off_by_a_borrow_still_saves panes_settings_switch_flipped_under_a_borrow_is_saved autosave_saves_the_tab_that_armed_it; do
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "app_ui::state_borrow_tests::$test" -- --ignored --exact --nocapture
           done
         working-directory: Linux
@@ -602,7 +611,7 @@ jobs:
         working-directory: Linux
       - name: Window, card and parity checks that each need their own GTK process
         run: |
-          for test in app_ui::startup_tests::saved_workspace_starts_at_open_and_os_files_still_open app_ui::startup_tests::git_diff_surface_renders_to_png app_ui::tool_card_tests::untyped_card_shows_its_command_and_stays_open_across_updates app_ui::approval_card_tests::approval_cards_render_and_gate_submit app_ui::parity_shots::header_bar_visible_on_every_page app_ui::parity_shots::pickers_use_native_widgets app_ui::parity_shots::markdown_preview_renders_scrolls_and_exports chat_view::tests::nested_lists_with_long_items_measure_in_linear_time; do
+          for test in app_ui::startup_tests::saved_workspace_starts_at_open_and_os_files_still_open app_ui::startup_tests::a_second_activation_presents_the_running_window app_ui::startup_tests::git_diff_surface_renders_to_png app_ui::tool_card_tests::untyped_card_shows_its_command_and_stays_open_across_updates app_ui::approval_card_tests::approval_cards_render_and_gate_submit app_ui::parity_shots::header_bar_visible_on_every_page app_ui::parity_shots::pickers_use_native_widgets app_ui::parity_shots::markdown_preview_renders_scrolls_and_exports chat_view::tests::nested_lists_with_long_items_measure_in_linear_time; do
             echo "::group::$test"
             GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib "$test" -- --ignored --exact --nocapture
             echo "::endgroup::"

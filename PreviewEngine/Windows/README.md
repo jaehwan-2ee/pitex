@@ -8,8 +8,9 @@ for this preview backend regardless of the project's final build recipe.
 
 The helper maintains a private source snapshot, overlays unsaved buffers,
 restores saved/closed buffers from disk, and notices changed or removed files
-on every update. Sources and compiler outputs stay in the session directory;
-the project is never modified. VCS metadata, `.pitex-live`, `.pitex-preview`,
+on every update, including a name that turns from file into folder or back.
+Sources and compiler outputs stay in the session directory; the project is
+never modified. VCS metadata, `.pitex-live`, `.pitex-preview`,
 `node_modules`, and Python environment/cache directories are excluded.
 Directory symlinks/junctions are not traversed; file symlinks are copied.
 Only files whose size or modification time changed are copied again. A

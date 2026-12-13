@@ -7,8 +7,9 @@
 
 #![cfg(unix)]
 
-use pitex_shell::model::{DocumentTodoItem, TodoLineEdit, WorkspaceMessage, WorkspaceModel};
+use pitex_shell::model::{DocumentTodoItem, Rewrite, TodoLineEdit, WorkspaceMessage, WorkspaceModel};
 use pitex_shell::remote::{RemoteStatus, RemoteWorkspace, SharedGate};
+use pitex_shell::workspace_ops::{self, ConflictChoice};
 use project_core::search::SearchOptions;
 use remote_core::{RemoteMirror, RemoteProject, RemoteSync, SshClient, SshConnection};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,18 @@ impl Fixture {
         let device = base.join("device");
         std::fs::create_dir_all(&device).unwrap();
         for (name, text) in files {
-            std::fs::write(device.join(name), text).unwrap();
+            write(&device.join(name), text);
         }
+        // The device's Trash stays inside the fixture.
         let fake_ssh = base.join("fake-ssh");
-        std::fs::write(&fake_ssh, "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n").unwrap();
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nexport HOME={0}\nexport XDG_DATA_HOME={0}/xdg\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n",
+                SshClient::quote(base.to_str().unwrap())
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&fake_ssh, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let connection = SshConnection::new("lab", "unused.test", None, None, None);
         let mirror = RemoteMirror::prepare(
@@ -75,6 +84,14 @@ impl Fixture {
         std::fs::read_to_string(self.device.join(name)).unwrap()
     }
 
+    fn sync(&self) -> Arc<RemoteSync> {
+        self.model.remote.as_ref().unwrap().sync.clone()
+    }
+
+    fn root(&self) -> PathBuf {
+        self.model.project_url.clone().unwrap()
+    }
+
     /// Lands the upload result the way the GTK dispatch does.
     fn wait_for_upload(&mut self) {
         loop {
@@ -89,6 +106,11 @@ impl Fixture {
             }
         }
     }
+}
+
+fn write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
 }
 
 fn todo(url: &Path, line: usize, text: &str) -> DocumentTodoItem {
@@ -125,6 +147,51 @@ fn todo_edits_upload_to_the_device() {
     assert_eq!(fx.device("main.tex"), "body\n% TODO: \n");
 }
 
+/// The worker path Replace all and Rename Label take on an SSH project:
+/// closed files are rewritten off the main thread, a file opened after the
+/// confirmation that has unsaved edits by then is skipped, and only what
+/// was written reaches the device.
+#[test]
+fn a_worker_rewrite_uploads_what_it_wrote_and_skips_a_file_opened_since() {
+    let mut fx = Fixture::new(
+        "worker",
+        &[("chapter.tex", "old word\n"), ("notes.tex", "old note\n"), ("main.tex", "\\input{chapter}\n")],
+    );
+    std::fs::write(fx.mirror("main.tex"), "local draft\n").unwrap();
+    // Opened and typed into after Replace all was confirmed.
+    let notes = project_core::ProjectFile {
+        document_id: tex_domain::StableDocumentID::new("notes").unwrap(),
+        path: tex_domain::NormalizedRelativePath::new("notes.tex").unwrap(),
+    };
+    let session = fx.model.registry.open(&fx.root(), &notes, "old note\n".into(), None).unwrap();
+    let revision = session.snapshot().revision;
+    session
+        .apply(document_session_core::DocumentMutation::ReplaceText("old note, typed\n".into()), revision)
+        .unwrap();
+    let (root, registry) = (fx.root(), fx.model.registry.clone());
+    let files = vec![fx.mirror("chapter.tex"), fx.mirror("notes.tex")];
+    let results = std::thread::spawn(move || {
+        files
+            .iter()
+            .map(|url| {
+                WorkspaceModel::rewrite_closed_file(&root, url, &registry, |disk| {
+                    Rewrite::Write(disk.replace("old", "new"), 1)
+                })
+            })
+            .collect::<Vec<_>>()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(results[0].files, 1);
+    assert_eq!(results[1].skipped, vec![fx.mirror("notes.tex")]);
+    assert_eq!(std::fs::read_to_string(fx.mirror("notes.tex")).unwrap(), "old note\n");
+    fx.model.record_disk_writes(&[fx.mirror("chapter.tex")]);
+    fx.wait_for_upload();
+    assert_eq!(fx.device("chapter.tex"), "new word\n");
+    assert_eq!(fx.device("notes.tex"), "old note\n");
+    assert_eq!(fx.device("main.tex"), "\\input{chapter}\n");
+}
+
 #[test]
 fn rename_label_uploads_the_rewritten_files_to_the_device() {
     let mut fx = Fixture::new("rename", &[("chapter.tex", "\\label{sec:a}\n"), ("main.tex", "See \\ref{sec:a}.\n")]);
@@ -147,4 +214,125 @@ fn imported_bibliography_entries_upload_to_the_device() {
     assert_eq!(fx.model.append_bibliography(&created, &["@book{c,\n}".to_string()]), Ok(true));
     fx.wait_for_upload();
     assert!(fx.device("new.bib").contains("@book{c,"), "{}", fx.device("new.bib"));
+}
+
+/// LW-25: a drop or a paste uploads what it imported, and only that: a
+/// pending mirror draft waits for an explicit Save.
+#[test]
+fn importing_files_uploads_only_what_the_import_created() {
+    let fx = Fixture::new("import", &[("main.tex", "original\n")]);
+    write(&fx.mirror("main.tex"), "pending mirror draft\n");
+    let external = fx.base.join("external");
+    write(&external.join("chapter.tex"), "my chapter\n");
+    write(&external.join("figs/a.png"), "a");
+    write(&external.join("figs/deep/b.png"), "b");
+    let root = fx.root();
+    let ops = workspace_ops::plan_copy_in(
+        &[external.join("chapter.tex"), external.join("figs")],
+        &root,
+        &root,
+    )
+    .unwrap();
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+    assert_eq!(error, None);
+    assert_eq!(created, vec![root.join("chapter.tex"), root.join("figs")]);
+    assert_eq!(pushed, Some(Ok(Vec::new())));
+    assert_eq!(fx.device("chapter.tex"), "my chapter\n");
+    assert_eq!(fx.device("figs/a.png"), "a");
+    assert_eq!(fx.device("figs/deep/b.png"), "b");
+    assert_eq!(fx.device("main.tex"), "original\n");
+
+    // A pasted image lands beside a namesake under its own name.
+    write(&external.join("paste/a.png"), "pasted");
+    let ops =
+        workspace_ops::plan_copy_in(&[external.join("paste/a.png")], &root.join("figs"), &root)
+            .unwrap();
+    let ((created, error), _) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::KeepBoth);
+    assert_eq!((created, error), (vec![root.join("figs/a (1).png")], None));
+    assert_eq!(fx.device("figs/a (1).png"), "pasted");
+    assert_eq!(fx.device("figs/a.png"), "a");
+    assert_eq!(fx.device("main.tex"), "original\n");
+}
+
+/// LW-26: a file the device gained since the last pull is not overwritten
+/// by an import of the same name, and the conflict reaches the window.
+#[test]
+fn an_import_that_collides_on_the_device_reports_the_conflict() {
+    let mut fx = Fixture::new("import-conflict", &[("main.tex", "body\n")]);
+    write(&fx.device.join("chapter.tex"), "their chapter\n");
+    let external = fx.base.join("external");
+    write(&external.join("chapter.tex"), "my chapter\n");
+    let root = fx.root();
+    let ops = workspace_ops::plan_copy_in(&[external.join("chapter.tex")], &root, &root).unwrap();
+    assert!(!ops[0].conflict, "the mirror has no chapter.tex yet");
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+    assert_eq!((created, error), (vec![root.join("chapter.tex")], None));
+    let pushed = pushed.expect("the import was uploaded");
+    assert_eq!(pushed, Ok(vec!["chapter.tex".to_string()]));
+    let mirror_dir = fx.sync().mirror.directory.clone();
+    fx.model.apply_remote_push(&mirror_dir, pushed);
+    assert_eq!(fx.model.remote.as_ref().unwrap().conflicts, ["chapter.tex"]);
+    assert_eq!(fx.device("chapter.tex"), "their chapter\n");
+    assert_eq!(
+        std::fs::read_to_string(fx.mirror("chapter.tex")).unwrap(),
+        "my chapter\n"
+    );
+    // Keep Mine settles it; the next upload of that file then replaces theirs.
+    assert_eq!(
+        fx.sync().accept_local_conflict("chapter.tex").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(fx.device("chapter.tex"), "their chapter\n");
+    fx.sync().push_paths(&["chapter.tex".to_string()]).unwrap();
+    assert_eq!(fx.device("chapter.tex"), "my chapter\n");
+}
+
+/// LW-23 and LW-24 on an SSH project: Replace acts on the collision the
+/// prompt showed, and never on a folder holding the item being moved.
+#[test]
+fn a_remote_move_replaces_only_what_the_prompt_showed() {
+    let fx = Fixture::new(
+        "remote-move",
+        &[
+            ("src/first.tex", "my first\n"),
+            ("src/second.tex", "my second\n"),
+            ("dst/first.tex", "their first\n"),
+            ("docs/docs/draft.tex", "draft\n"),
+            ("docs/sibling.tex", "sibling\n"),
+        ],
+    );
+    let root = fx.root();
+    let ops = workspace_ops::plan_move(
+        &[fx.mirror("src/first.tex"), fx.mirror("src/second.tex")],
+        &fx.mirror("dst"),
+        &root,
+    )
+    .unwrap();
+    assert!(ops[0].conflict && !ops[1].conflict);
+    // A collaborator's second.tex arrives (device and mirror) while the prompt waits.
+    write(&fx.device.join("dst/second.tex"), "their late second\n");
+    write(&fx.mirror("dst/second.tex"), "their late second\n");
+    let (moved, error) =
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert_eq!(
+        moved,
+        vec![(fx.mirror("src/first.tex"), fx.mirror("dst/first.tex"))]
+    );
+    assert!(error.is_some());
+    assert_eq!(fx.device("dst/first.tex"), "my first\n");
+    assert_eq!(fx.device("dst/second.tex"), "their late second\n");
+    assert_eq!(fx.device("src/second.tex"), "my second\n");
+
+    let ops = workspace_ops::plan_move(&[fx.mirror("docs/docs")], &root, &root).unwrap();
+    let (moved, error) =
+        workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
+    assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
+    assert_eq!(fx.device("docs/sibling.tex"), "sibling\n");
+    // The device-side refusal holds on its own too.
+    assert!(fx.sync().move_entry("docs/docs", "docs", true).is_err());
+    assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
 }

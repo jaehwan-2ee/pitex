@@ -5123,6 +5123,18 @@ pub mod pi_installer {
         INSTALL_LOCK.try_lock().is_err()
     }
 
+    /// Every window shares one `runtime_directory`, and an install renames
+    /// it aside and puts a new one in place, so two at once would wreck
+    /// each other's. This lock, on a file beside it, lets one window install
+    /// at a time. `None`: another window holds it.
+    fn claim_runtime() -> Result<Option<std::fs::File>, String> {
+        let lock = pi_paths::runtime_directory().with_file_name("pi-runtime.install.lock");
+        if let Some(parent) = lock.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        document_session_core::try_lock_file(&lock, true).map_err(|e| e.to_string())
+    }
+
     /// `InstallError.runtimeMissing` — shared with `PiToolchain.launch`.
     pub const RUNTIME_MISSING: &str =
         "Pitex Agent's JavaScript runtime is not installed yet. Click Install Pitex Agent in the Assistant or in Settings → AI.";
@@ -5177,8 +5189,12 @@ pub mod pi_installer {
     /// Returns the npm output on failure for the settings pane.
     pub fn ensure_installed() -> Result<Option<String>, String> {
         // A second caller (the Install button during the launch-time
-        // install) waits for the running install instead of failing.
+        // install, another window's launch) waits for the running install
+        // instead of failing.
         drop(INSTALL_LOCK.lock());
+        while matches!(claim_runtime(), Ok(None)) {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         let needs_install = if !app_local_runtime_installed() {
             true
         } else if let Some(installed) = installed_version() {
@@ -5216,6 +5232,8 @@ pub mod pi_installer {
     fn install_managed(latest: bool, tools: Option<&PiToolchain>) -> Result<String, String> {
         let _guard = INSTALL_LOCK.try_lock()
             .map_err(|_| "An agent installation is already in progress.".to_string())?;
+        let _runtime = claim_runtime()?
+            .ok_or_else(|| "Another window is already installing Pitex Agent.".to_string())?;
         let discovered;
         let tools = match tools {
             Some(tools) => tools,
@@ -5858,6 +5876,32 @@ pub mod pi_installer {
                 "the existing launcher must survive a failed install"
             );
             assert_eq!(std::fs::read_to_string(&legacy).unwrap(), "#!/bin/sh\necho old\n");
+            leave_sandbox(&dir);
+        }
+
+        /// One window installs the shared runtime at a time: while another
+        /// holds its lock, an install is refused and the runtime is left as
+        /// it was; once released, the next install takes the lock itself.
+        #[test]
+        fn another_windows_install_holds_off_this_one() {
+            let _guard = env_lock();
+            let dir = sandbox("claim");
+            let marker = pi_paths::runtime_directory().join("kept.txt");
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, "old runtime").unwrap();
+            let other_window = claim_runtime().unwrap().expect("the lock was free");
+            let tools = PiToolchain {
+                environment: HashMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+                bun: None,
+                node: None,
+                npm: None,
+            };
+            let error = install_with_tools(&tools).unwrap_err();
+            assert!(error.contains("Another window"), "{error}");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "old runtime");
+            assert!(claim_runtime().unwrap().is_none());
+            drop(other_window);
+            assert!(claim_runtime().unwrap().is_some());
             leave_sandbox(&dir);
         }
 

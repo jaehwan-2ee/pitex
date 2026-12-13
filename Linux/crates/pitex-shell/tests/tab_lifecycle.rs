@@ -2,7 +2,10 @@
 //! registry, and which activation wins when results arrive late.
 
 use document_session_core::{DiskContentHash, DocumentMutation, DocumentSaveState};
-use pitex_shell::model::{OpenFailure, OpenedProject, WorkspaceMessage, WorkspaceModel, WorkspacePhase};
+use pitex_shell::model::{
+    OpenFailure, OpenedProject, WorkspaceMessage, WorkspaceModel, WorkspaceOpenError,
+    WorkspacePhase,
+};
 use pitex_shell::settings::{Preferences, SettingsStore};
 use project_core::search::SearchOptions;
 use std::path::PathBuf;
@@ -55,6 +58,25 @@ fn activate(model: &mut WorkspaceModel, url: &PathBuf) {
     let rx = request(model, url);
     assert!(deliver(model, rx), "the latest activation applies");
     assert_eq!(model.active_document_url.as_ref(), Some(url));
+}
+
+/// The error an activation of `url` reports, `None` when it opened.
+fn activation_error(model: &mut WorkspaceModel, url: &PathBuf) -> Option<String> {
+    let rx = request(model, url);
+    match rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("activation reported back")
+    {
+        WorkspaceMessage::ActivateFinished {
+            generation,
+            root,
+            result,
+        } => model
+            .finish_activate(generation, root, result)
+            .expect("the latest activation applies")
+            .err(),
+        other => panic!("expected ActivateFinished, got {other:?}"),
+    }
 }
 
 /// R11: Don't Save on an inactive tab must drop its draft, so reopening
@@ -173,6 +195,15 @@ fn deliver_open(model: &mut WorkspaceModel, (generation, result): OpenReply) -> 
             model.open_failed("open failed".into());
             true
         }
+    }
+}
+
+/// The error opening `path` reports, `None` when it opened.
+fn open_error(path: &PathBuf) -> Option<String> {
+    match open_reply(&mut WorkspaceModel::new(), path).1 {
+        Ok(_) => None,
+        Err(OpenFailure::Error(error)) => Some(error),
+        Err(OpenFailure::RemoteOpen { error, .. }) => Some(error),
     }
 }
 
@@ -377,4 +408,444 @@ fn an_unreadable_file_records_no_conflict() {
     }
     assert_eq!(state, DocumentSaveState::Dirty);
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+}
+
+/// LW-01: the editor cannot hold a NUL. A source with one (a stray NUL, or
+/// UTF-16 saved without a BOM) mounted blank, and the first keystroke then
+/// replaced the whole file. Activation, reload and open refuse it by name,
+/// so no session exists to save and the bytes stay as they were.
+#[test]
+fn a_source_with_nul_bytes_is_refused_and_never_written() {
+    let refused = WorkspaceOpenError::UnsupportedText.to_string();
+    let utf16: Vec<u8> = "\\section{A}\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (tag, bytes) in [("nul", b"part one\0part two\n".to_vec()), ("utf16", utf16)] {
+        let (mut model, _dir, [a, b, c]) = project(tag);
+        std::fs::write(&a, &bytes).unwrap();
+        activate(&mut model, &b);
+        assert_eq!(
+            activation_error(&mut model, &a),
+            Some(refused.clone()),
+            "{tag}"
+        );
+        assert!(
+            model
+                .registered_sessions
+                .iter()
+                .all(|s| s.path().raw_value() != "a.tex"),
+            "{tag}: a tab was mounted for a.tex"
+        );
+        // Search reads through the same rule: no hit for Replace All to refuse.
+        let options = SearchOptions {
+            query: "o".into(),
+            ..Default::default()
+        };
+        let hits = WorkspaceModel::search_project_files(
+            model.project_search_inputs(&options),
+            &options,
+            None,
+        )
+        .unwrap();
+        let searched: Vec<_> = hits.iter().map(|file| file.url.clone()).collect();
+        assert_eq!(searched, [b.clone(), c], "{tag}");
+        // A clean open tab keeps its text when the disk gains a NUL.
+        std::fs::write(&b, &bytes).unwrap();
+        model.process_disk_change(&b, true);
+        assert_eq!(
+            model.document_snapshot.as_ref().unwrap().text,
+            "b on disk\n",
+            "{tag}"
+        );
+        assert_eq!(model.persist_dirty_sessions(), None, "{tag}");
+        model.wait_for_pending_writes();
+        assert_eq!(std::fs::read(&a).unwrap(), bytes, "{tag}");
+        assert_eq!(std::fs::read(&b).unwrap(), bytes, "{tag}");
+
+        let dir = tex_project(&format!("{tag}-open"));
+        let main = dir.0.join("main.tex");
+        std::fs::write(&main, &bytes).unwrap();
+        assert_eq!(open_error(&main), Some(refused.clone()), "{tag}");
+        assert_eq!(std::fs::read(&main).unwrap(), bytes, "{tag}");
+    }
+}
+
+/// LW-04: on Linux a file name is bytes. `x<ff>.tex` and a real
+/// `x\u{FFFD}.tex` shared one lossy session key, so Save All wrote an edit
+/// of the first into the second. The undecodable name gets no session;
+/// every decodable name, including NFC/NFD and case-only twins, saves its
+/// own edit to its own file.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_undecodable_file_name_never_aliases_its_lossy_sibling() {
+    use std::os::unix::ffi::OsStrExt;
+    let refused = WorkspaceOpenError::UnsupportedFileName.to_string();
+    let (mut model, dir, _) = project("lossy-name");
+    let raw = dir.0.join(std::ffi::OsStr::from_bytes(b"x\xff.tex"));
+    let decodable = [
+        "x\u{FFFD}.tex",
+        "\u{B17C}\u{BB38}.tex",
+        "caf\u{E9}.tex",
+        "cafe\u{301}.tex",
+        "Main.tex",
+        "main.tex",
+    ]
+    .map(|name| dir.0.join(name));
+    for url in decodable.iter().chain([&raw]) {
+        std::fs::write(url, "paper\n").unwrap();
+        model.project_files.push(url.clone());
+    }
+    assert_eq!(activation_error(&mut model, &raw), Some(refused.clone()));
+    assert!(
+        model.registered_sessions.is_empty(),
+        "the undecodable name got a session"
+    );
+    assert_eq!(open_error(&raw), Some(refused));
+
+    for url in &decodable {
+        activate(&mut model, url);
+        let draft = model.document_snapshot.clone().unwrap();
+        let session = model
+            .registered_sessions
+            .iter()
+            .find(|s| s.path() == &draft.path)
+            .unwrap()
+            .clone();
+        let edit = format!("{}\n", draft.path.raw_value());
+        session
+            .apply(DocumentMutation::ReplaceText(edit), draft.revision)
+            .unwrap();
+        assert_eq!(model.persist_dirty_sessions(), None);
+        model.wait_for_pending_writes();
+    }
+    for url in &decodable {
+        let name = url.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(url).unwrap(),
+            format!("{name}\n"),
+            "{url:?}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&raw).unwrap(),
+        "paper\n",
+        "Save All wrote the undecodable name"
+    );
+}
+
+/// Replaces the text of the session for `url` with the draft `text`.
+fn edit(model: &mut WorkspaceModel, url: &std::path::Path, text: &str) {
+    let root = model.project_url.clone().unwrap();
+    let rel = WorkspaceModel::relative_path(url, &root).unwrap();
+    let session = model
+        .registered_sessions
+        .iter()
+        .find(|s| s.path() == &rel)
+        .unwrap()
+        .clone();
+    let draft = session
+        .apply(
+            DocumentMutation::ReplaceText(text.into()),
+            session.snapshot().revision,
+        )
+        .unwrap();
+    if model
+        .document_snapshot
+        .as_ref()
+        .is_some_and(|s| s.path == rel)
+    {
+        model.document_snapshot = Some(draft);
+    }
+}
+
+/// Every tab, session and registry entry names a file that exists, one each.
+fn assert_tabs_match_disk(model: &WorkspaceModel) {
+    let root = model.project_url.clone().unwrap();
+    for url in &model.open_documents {
+        assert!(url.exists(), "a tab for a missing file: {url:?}");
+    }
+    let mut paths: Vec<String> = model
+        .registered_sessions
+        .iter()
+        .map(|s| s.path().raw_value().to_string())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    assert_eq!(
+        paths.len(),
+        model.open_documents.len(),
+        "{paths:?} vs {:?}",
+        model.open_documents
+    );
+    assert_eq!(model.registry.count(), paths.len());
+    for session in &model.registered_sessions {
+        let held = model
+            .registry
+            .session(&root, session.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            held.same_session(session),
+            "{} is not the registered session",
+            session.path().raw_value()
+        );
+    }
+}
+
+/// LW-16: an activation in flight while its file is renamed, its folder
+/// moved, or its folder trashed. The late reply must not bring the old
+/// path back, nor its parked jump fire; the one draft saves to the new path.
+#[test]
+fn a_move_or_trash_drops_the_activation_in_flight() {
+    for case in ["rename", "parent-move", "trash-unopened"] {
+        let (mut model, dir, [_, b, _]) = project(&format!("move-activating-{case}"));
+        let sub = dir.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let a = sub.join("a.tex");
+        std::fs::write(&a, "sub a on disk\n").unwrap();
+        model.project_files.push(a.clone());
+        let jumps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = jumps.clone();
+        model.on_jump_to = Some(Box::new(move |_, _| seen.set(seen.get() + 1)));
+        if case != "trash-unopened" {
+            activate(&mut model, &a);
+            edit(&mut model, &a, "draft\n");
+        }
+        activate(&mut model, &b);
+        let (tx, from_a) = channel();
+        model.activate_document_at_line(a.clone(), 1, 0, tx);
+        let new_a = match case {
+            "rename" => {
+                let new_a = sub.join("new.tex");
+                std::fs::rename(&a, &new_a).unwrap();
+                model.adopt_moved_paths(&[(a.clone(), new_a.clone())]);
+                new_a
+            }
+            "parent-move" => {
+                let moved = dir.0.join("moved");
+                std::fs::rename(&sub, &moved).unwrap();
+                model.adopt_moved_paths(&[(sub.clone(), moved.clone())]);
+                moved.join("a.tex")
+            }
+            _ => {
+                std::fs::remove_dir_all(&sub).unwrap();
+                model.close_documents_under(std::slice::from_ref(&sub), &[]);
+                a.clone()
+            }
+        };
+        model.rescan_project();
+        assert!(
+            !deliver(&mut model, from_a),
+            "{case}: the moved file's activation was applied"
+        );
+        assert_eq!(
+            jumps.get(),
+            0,
+            "{case}: a jump parked for the old path fired"
+        );
+        assert_eq!(model.active_document_url.as_ref(), Some(&b), "{case}");
+        assert_tabs_match_disk(&model);
+        if case == "trash-unopened" {
+            assert_eq!(model.open_documents, vec![b.clone()]);
+            continue;
+        }
+        assert_eq!(
+            model.open_documents.len(),
+            2,
+            "{case}: {:?}",
+            model.open_documents
+        );
+        assert!(model.open_documents.contains(&new_a), "{case}");
+        assert_eq!(model.persist_dirty_sessions(), None, "{case}");
+        model.wait_for_pending_writes();
+        assert_eq!(
+            std::fs::read_to_string(&new_a).unwrap(),
+            "draft\n",
+            "{case}"
+        );
+        assert!(!a.exists(), "{case}: the old path came back");
+        activate(&mut model, &new_a);
+        assert_eq!(
+            model.document_snapshot.as_ref().unwrap().save_state,
+            DocumentSaveState::Clean
+        );
+        assert_tabs_match_disk(&model);
+    }
+}
+
+/// LW-17: an open held while the project closes, the file changes on disk
+/// and the same path opens again. In either delivery order the new project
+/// shows the newest bytes, clean, against a matching baseline, with its
+/// session the only registry entry. Same bytes too: the stale release must
+/// not take the shared session from the accepted open.
+#[test]
+fn reopening_a_file_never_shows_the_closed_opens_bytes() {
+    for (newer, stale_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = tex_project(&format!("reopen-{newer}-{stale_first}"));
+        let main = dir.0.join("main.tex");
+        let mut model = WorkspaceModel::new();
+        let first = open_reply(&mut model, &main);
+        model.close();
+        let expected = if newer {
+            "NEW BYTES\n".to_string()
+        } else {
+            std::fs::read_to_string(&main).unwrap()
+        };
+        std::fs::write(&main, &expected).unwrap();
+        let second = open_reply(&mut model, &main);
+        if stale_first {
+            assert!(!deliver_open(&mut model, first));
+            assert!(deliver_open(&mut model, second));
+        } else {
+            assert!(deliver_open(&mut model, second));
+            assert!(!deliver_open(&mut model, first));
+        }
+        let label = format!("newer {newer}, stale first {stale_first}");
+        let snapshot = model.document_snapshot.clone().unwrap();
+        assert_eq!(snapshot.text, expected.as_str(), "{label}");
+        assert_eq!(snapshot.save_state, DocumentSaveState::Clean, "{label}");
+        assert_eq!(
+            snapshot.disk_baseline_hash,
+            DiskContentHash::hashing(&expected),
+            "{label}"
+        );
+        assert_tabs_match_disk(&model);
+    }
+}
+
+/// LW-17, activation: B's read held while C activates, B changes on disk
+/// and B activates again. The newer read wins whichever reply lands first.
+#[test]
+fn reactivating_a_file_never_shows_a_superseded_reads_bytes() {
+    for stale_first in [true, false] {
+        let (mut model, _dir, [_, b, c]) = project(&format!("reactivate-{stale_first}"));
+        let first_b = request(&mut model, &b);
+        // Wait until the first read registered its session.
+        let first_b = {
+            let message = first_b.recv_timeout(Duration::from_secs(10)).unwrap();
+            let (tx, rx) = channel();
+            tx.send(message).unwrap();
+            rx
+        };
+        activate(&mut model, &c);
+        std::fs::write(&b, "NEW BYTES\n").unwrap();
+        let second_b = request(&mut model, &b);
+        if stale_first {
+            assert!(!deliver(&mut model, first_b));
+            assert!(deliver(&mut model, second_b));
+        } else {
+            assert!(deliver(&mut model, second_b));
+            assert!(!deliver(&mut model, first_b));
+        }
+        let snapshot = model.document_snapshot.clone().unwrap();
+        assert_eq!(snapshot.text, "NEW BYTES\n", "stale first {stale_first}");
+        assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+        assert_eq!(
+            snapshot.disk_baseline_hash,
+            DiskContentHash::hashing("NEW BYTES\n")
+        );
+        assert_tabs_match_disk(&model);
+    }
+}
+
+/// LW-18: Save As from A onto an open B. A clean B shows what was saved,
+/// clean, and its next edit saves; a B with unsaved edits keeps them and
+/// gets a conflict instead of a silent overwrite of either version.
+#[test]
+fn save_as_onto_an_open_file_rebinds_or_protects_its_tab() {
+    for dirty in [false, true] {
+        let (mut model, _dir, [a, b, _]) = project(&format!("save-as-open-{dirty}"));
+        activate(&mut model, &b);
+        if dirty {
+            edit(&mut model, &b, "b draft\n");
+        }
+        activate(&mut model, &a);
+        let (tx, rx) = channel();
+        assert_eq!(model.save_as(b.clone(), tx), None);
+        assert!(deliver(&mut model, rx), "dirty {dirty}");
+        assert_eq!(model.active_document_url.as_ref(), Some(&b));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "a on disk\n");
+        let snapshot = model.document_snapshot.clone().unwrap();
+        assert_tabs_match_disk(&model);
+        if dirty {
+            assert_eq!(snapshot.text, "b draft\n");
+            assert_eq!(snapshot.save_state, DocumentSaveState::Conflicted);
+            continue;
+        }
+        assert_eq!(snapshot.text, "a on disk\n");
+        assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+        assert_eq!(
+            snapshot.disk_baseline_hash,
+            DiskContentHash::hashing("a on disk\n")
+        );
+        edit(&mut model, &b, "b edited after save as\n");
+        model.phase = WorkspacePhase::Ready;
+        assert_eq!(model.persist_dirty_sessions(), None);
+        model.wait_for_pending_writes();
+        assert_eq!(
+            std::fs::read_to_string(&b).unwrap(),
+            "b edited after save as\n"
+        );
+    }
+}
+
+fn open_state(model: &WorkspaceModel, url: &std::path::Path) -> Option<DocumentSaveState> {
+    let root = model.project_url.clone().unwrap();
+    let rel = WorkspaceModel::relative_path(url, &root).unwrap();
+    model.registered_sessions.iter().find(|s| s.path() == &rel).map(|s| s.snapshot().save_state)
+}
+
+/// A trash or a replacing copy or move runs on a worker while the window
+/// stays editable. When it finishes, a tab edited after the user confirmed
+/// keeps its text as a conflict with the disk; what the user agreed to
+/// discard (clean, or unsaved and unchanged since the prompt) closes.
+#[test]
+fn a_worker_finish_keeps_a_tab_edited_after_the_prompt() {
+    let (mut model, _dir, [a, b, c]) = project("finish-dirty");
+    for url in [&a, &b, &c] {
+        activate(&mut model, url);
+    }
+    edit(&mut model, &c, "agreed draft\n");
+    let targets = vec![a.clone(), b.clone(), c.clone()];
+    let agreed = model.open_revisions_under(&targets);
+    assert_eq!(agreed.len(), 3);
+
+    // While the worker runs: a typed into, b untouched; a is trashed,
+    // b and c are replaced.
+    edit(&mut model, &a, "typed during the trash\n");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::write(&b, "replacement b\n").unwrap();
+    std::fs::write(&c, "replacement c\n").unwrap();
+    model.close_documents_under(&targets, &agreed);
+
+    assert_eq!(model.open_documents, vec![a.clone()]);
+    assert_eq!(open_state(&model, &a), Some(DocumentSaveState::Conflicted));
+    assert_eq!(open_state(&model, &b), None);
+    assert_eq!(open_state(&model, &c), None);
+    assert!(!a.exists());
+
+    // Closing the active c left a, the one tab, active. Keep Mine brings
+    // the typed text back.
+    assert_eq!(model.active_document_url.as_ref(), Some(&a));
+    assert_eq!(model.document_snapshot.as_ref().map(|s| s.save_state), Some(DocumentSaveState::Conflicted));
+    model.resolve_conflict(false);
+    assert_eq!(model.save_failure, None);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "typed during the trash\n");
+}
+
+/// The same for a replaced file: an agreed draft edited again during the
+/// copy stays open against the new disk text, which it does not overwrite.
+#[test]
+fn a_worker_finish_keeps_a_draft_edited_again_after_the_prompt() {
+    let (mut model, _dir, [a, _, _]) = project("finish-redirty");
+    activate(&mut model, &a);
+    edit(&mut model, &a, "agreed draft\n");
+    let agreed = model.open_revisions_under(std::slice::from_ref(&a));
+    edit(&mut model, &a, "agreed draft, then more\n");
+    std::fs::write(&a, "replacement a\n").unwrap();
+    model.close_documents_under(std::slice::from_ref(&a), &agreed);
+    assert_eq!(model.open_documents, vec![a.clone()]);
+    assert_eq!(open_state(&model, &a), Some(DocumentSaveState::Conflicted));
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "replacement a\n");
 }

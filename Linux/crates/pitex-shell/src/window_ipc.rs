@@ -2,8 +2,13 @@
 //! window is its own process (`STATE` holds one window), and only the
 //! first instance receives OS opens, so every process advertises itself to
 //! the others and a window asked to open a file outside its own project
-//! offers it around with `OPEN <path>`; the owner shows it and answers
-//! `OK`, anyone else `NO`.
+//! offers it around with `OPEN <path>`. A window whose project holds the
+//! file answers `MINE` and shows it only once the asker confirms with
+//! `SHOW`; anyone else answers `NO`. The asker offers to every window at
+//! once off the GTK thread, confirms the first `MINE` inside one deadline
+//! and never confirms after it, so a late owner cannot take a file the
+//! asker has already opened itself. (`OK` is an older window that showed
+//! the file straight away.)
 //!
 //! The transport differs per platform. Unix gives every process a socket
 //! at `$XDG_RUNTIME_DIR/pitex/<pid>.sock` (the runtime dir is per-user, so
@@ -15,32 +20,199 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(windows)]
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as Listener, TcpStream as Stream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 
-/// Bounds a round trip — two windows offering to each other at once would
-/// otherwise wait on each other's busy main thread.
+/// Bounds one whole lookup across every window, and each listener's wait
+/// for a request or a confirmation.
 const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The window-ownership check runs on the GTK thread, where `STATE` lives;
-/// the reply hop is bounded by TIMEOUT like the socket read.
-fn show_in_window(file: &Path) -> bool {
+/// True when `file` lies inside `project` — the same test `show_if_owned`
+/// applies before it shows a file.
+fn owns(project: Option<&Path>, file: &Path) -> bool {
+    // A file not on disk yet is placed by its folder, so both sides carry the
+    // same canonical spelling (on Windows a `\\?\` prefix).
+    let canonical = |p: &Path| {
+        std::fs::canonicalize(p)
+            .or_else(|e| match (p.parent(), p.file_name()) {
+                (Some(parent), Some(name)) => std::fs::canonicalize(parent).map(|d| d.join(name)),
+                _ => Err(e),
+            })
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    project.is_some_and(|root| canonical(file).starts_with(canonical(root)))
+}
+
+/// The ownership check runs on the GTK thread, where `STATE` lives; the
+/// reply hop is bounded by TIMEOUT like the socket read.
+fn owned_by_window(file: &Path) -> bool {
     let (reply, owned) = std::sync::mpsc::channel();
     let file = file.to_path_buf();
-    let deadline = std::time::Instant::now() + TIMEOUT;
     gtk4::glib::MainContext::default().invoke(move || {
         // A busy state queues the check; no window drops the sender, a "no".
         crate::app_ui::with_app_state_mut(move |state| {
-            // Past the deadline the asker has already opened the file itself.
-            let shown = std::time::Instant::now() < deadline && state.show_if_owned(&file);
-            let _ = reply.send(shown);
+            let _ = reply.send(owns(state.model.project_url.as_deref(), &file));
         });
     });
     owned.recv_timeout(TIMEOUT).unwrap_or(false)
+}
+
+/// The asker confirmed: show the file, rechecking ownership on the GTK
+/// thread in case the project changed meanwhile.
+fn show_in_window(file: PathBuf) {
+    gtk4::glib::MainContext::default().invoke(move || {
+        crate::app_ui::with_app_state_mut(move |state| {
+            state.show_if_owned(&file);
+        });
+    });
+}
+
+/// `<pid>.<extension>` — the only names this module creates. Anything
+/// else in the directory belongs to someone else and is never touched.
+fn is_pid_entry(path: &Path, extension: &str) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some(extension)
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Time left before `deadline`, or `TimedOut` once it has passed (a zero
+/// socket timeout would mean "wait forever" or be rejected).
+fn remaining(deadline: Instant) -> std::io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+/// Listener side of one connection: `accepts` turns the request line into
+/// a path (None = malformed or unauthorized, left unanswered).
+fn answer_with(
+    stream: Stream,
+    accepts: impl FnOnce(&str) -> Option<PathBuf>,
+    owns: impl FnOnce(&Path) -> bool,
+    show: impl FnOnce(PathBuf),
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let Some(file) = accepts(&line) else {
+        return Ok(());
+    };
+    if !owns(&file) {
+        return (&stream).write_all(b"NO\n");
+    }
+    (&stream).write_all(b"MINE\n")?;
+    // No `SHOW` within TIMEOUT: the asker took another window or opened
+    // the file itself.
+    line.clear();
+    reader.read_line(&mut line)?;
+    if line.trim_end() == "SHOW" {
+        show(file);
+    }
+    Ok(())
+}
+
+/// Accept loop: every connection gets its own thread, so a peer that
+/// connects and stays silent only burns its own TIMEOUT — real `OPEN`s
+/// keep being answered.
+fn serve(
+    listener: Listener,
+    accepts: impl Fn(&str) -> Option<PathBuf> + Clone + Send + 'static,
+    owns: fn(&Path) -> bool,
+    show: fn(PathBuf),
+) {
+    for stream in listener.incoming().flatten() {
+        let accepts = accepts.clone();
+        std::thread::spawn(move || {
+            let _ = answer_with(stream, accepts, owns, show);
+        });
+    }
+}
+
+enum Reply {
+    No,
+    /// An older window that already showed the file.
+    Shown,
+    /// The owner, waiting for `SHOW`.
+    Mine(Stream),
+}
+
+fn ask(stream: Stream, request: &str, deadline: Instant) -> std::io::Result<Reply> {
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    (&stream).write_all(request.as_bytes())?;
+    stream.set_read_timeout(Some(remaining(deadline)?))?;
+    let mut reply = String::new();
+    BufReader::new(&stream).read_line(&mut reply)?;
+    Ok(match reply.trim_end() {
+        "MINE" => Reply::Mine(stream),
+        "OK" => Reply::Shown,
+        _ => Reply::No,
+    })
+}
+
+/// Offers `file` to every other window in `dir` at once; true when one of
+/// them owns its project and was told to show it. Only the first owner to
+/// answer before `deadline` is confirmed — the others, and any answer
+/// after it, see their connection close without `SHOW`.
+fn offer_in_dir(dir: &Path, file: &Path, deadline: Instant) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (peer, request) in peers(dir, file) {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let reply = connect(&peer, deadline)
+                .and_then(|stream| ask(stream, &request, deadline))
+                .unwrap_or(Reply::No);
+            let _ = tx.send(reply);
+        });
+    }
+    drop(tx);
+    loop {
+        let Ok(left) = remaining(deadline) else {
+            return false;
+        };
+        match rx.recv_timeout(left) {
+            Ok(Reply::Shown) => return true,
+            Ok(Reply::Mine(stream)) => {
+                if Instant::now() < deadline && (&stream).write_all(b"SHOW\n").is_ok() {
+                    return true;
+                }
+            }
+            Ok(Reply::No) => {}
+            // Every window answered, or the deadline passed.
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Offers `file` to the other Pitex windows on a worker thread; when none
+/// takes it, `unclaimed` runs on the GTK thread. The whole lookup is
+/// bounded by one TIMEOUT, so the GTK thread never waits on a busy peer.
+pub fn offer_to_other_windows(file: PathBuf, unclaimed: impl FnOnce(PathBuf) + Send + 'static) {
+    #[cfg(unix)]
+    let dir = socket_dir();
+    #[cfg(windows)]
+    let dir = window_dir();
+    offer_in_background(dir, file, unclaimed);
+}
+
+fn offer_in_background(
+    dir: PathBuf,
+    file: PathBuf,
+    unclaimed: impl FnOnce(PathBuf) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        if !offer_in_dir(&dir, &file, Instant::now() + TIMEOUT) {
+            gtk4::glib::MainContext::default().invoke(move || unclaimed(file));
+        }
+    });
 }
 
 // ─── Unix ────────────────────────────────────────────────────────────────
@@ -55,6 +227,29 @@ fn own_socket() -> PathBuf {
     socket_dir().join(format!("{}.sock", std::process::id()))
 }
 
+/// A `<pid>.sock` that really is a socket — the only kind of file this
+/// module ever removes.
+#[cfg(unix)]
+fn is_app_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    is_pid_entry(path, "sock")
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+}
+
+#[cfg(unix)]
+fn remove_app_socket(path: &Path) {
+    if is_app_socket(path) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(unix)]
+fn parse_request(line: &str) -> Option<PathBuf> {
+    line.trim_end_matches('\n')
+        .strip_prefix("OPEN ")
+        .map(PathBuf::from)
+}
+
 /// Starts this process's listener (once). Requests are answered on the GTK
 /// thread, where the window state lives.
 #[cfg(unix)]
@@ -63,79 +258,45 @@ pub fn listen() {
     STARTED.call_once(|| {
         let _ = std::fs::create_dir_all(socket_dir());
         let path = own_socket();
-        let _ = std::fs::remove_file(&path);
-        let Ok(listener) = UnixListener::bind(&path) else { return };
-        std::thread::spawn(move || serve(listener, show_in_window));
+        // A dead process with this pid may have left its socket behind.
+        remove_app_socket(&path);
+        let Ok(listener) = Listener::bind(&path) else {
+            return;
+        };
+        std::thread::spawn(move || serve(listener, parse_request, owned_by_window, show_in_window));
     });
-}
-
-/// Accept loop: every connection gets its own thread, so a peer that
-/// connects and stays silent only burns its own TIMEOUT — real `OPEN`s
-/// keep being answered.
-#[cfg(unix)]
-fn serve(listener: UnixListener, owns: fn(&Path) -> bool) {
-    for stream in listener.incoming().flatten() {
-        std::thread::spawn(move || {
-            let _ = answer_with(stream, owns);
-        });
-    }
 }
 
 /// Removes this process's socket; called at shutdown.
 #[cfg(unix)]
 pub fn stop() {
-    let _ = std::fs::remove_file(own_socket());
+    remove_app_socket(&own_socket());
 }
 
 #[cfg(unix)]
-fn answer_with(
-    stream: UnixStream,
-    owns: impl Fn(&Path) -> bool,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
-    let Some(file) = line.trim_end_matches('\n').strip_prefix("OPEN ") else {
-        return Ok(());
-    };
-    let owned = owns(&PathBuf::from(file));
-    (&stream).write_all(if owned { b"OK\n" } else { b"NO\n" })
-}
-
-/// Offers `file` to every other Pitex window; true when one of them owns
-/// its project and showed it.
-#[cfg(unix)]
-pub fn offer_to_other_windows(file: &Path) -> bool {
-    offer_in_dir(&socket_dir(), file)
-}
-
-#[cfg(unix)]
-fn offer_in_dir(dir: &Path, file: &Path) -> bool {
+fn peers(dir: &Path, file: &Path) -> Vec<(PathBuf, String)> {
     let own = own_socket();
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    for socket in entries.flatten().map(|e| e.path()).filter(|p| *p != own) {
-        match UnixStream::connect(&socket) {
-            Ok(stream) => {
-                if offer(stream, file).unwrap_or(false) {
-                    return true;
-                }
-            }
-            // A crashed window leaves its socket file behind.
-            Err(_) => {
-                let _ = std::fs::remove_file(&socket);
-            }
-        }
-    }
-    false
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| *p != own && is_app_socket(p))
+        .map(|p| (p, format!("OPEN {}\n", file.display())))
+        .collect()
 }
 
 #[cfg(unix)]
-fn offer(mut stream: UnixStream, file: &Path) -> std::io::Result<bool> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    writeln!(stream, "OPEN {}", file.display())?;
-    let mut reply = String::new();
-    BufReader::new(&stream).read_line(&mut reply)?;
-    Ok(reply == "OK\n")
+fn connect(socket: &Path, _deadline: Instant) -> std::io::Result<Stream> {
+    Stream::connect(socket).map_err(|e| {
+        // Refused is the one conclusive sign that nobody listens: a crashed
+        // window left its socket behind. Anything else may be a live peer.
+        if e.kind() == std::io::ErrorKind::ConnectionRefused {
+            remove_app_socket(socket);
+        }
+        e
+    })
 }
 
 // ─── Windows ─────────────────────────────────────────────────────────────
@@ -155,6 +316,36 @@ fn own_entry() -> PathBuf {
     window_dir().join(format!("{}.json", std::process::id()))
 }
 
+/// Whether the process named by a `<pid>.json` entry still runs. Unknown
+/// answers count as alive, so a live peer's entry is never removed.
+#[cfg(windows)]
+fn entry_process_alive(entry: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE: u32 = 259;
+    let Some(pid) = entry.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) else {
+        return true;
+    };
+    // SAFETY: plain Win32 calls on a handle this function opens and closes.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(process, &mut code) == 0 || code == STILL_ACTIVE;
+        CloseHandle(process);
+        alive
+    }
+}
+
+/// A `<pid>.json` regular file — the only kind of file this module ever
+/// removes.
+#[cfg(windows)]
+fn is_app_entry(path: &Path) -> bool {
+    is_pid_entry(path, "json") && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
 /// Starts this process's listener (once): an ephemeral loopback port whose
 /// `{port, token}` entry lets peers reach it. Requests are answered on the
 /// GTK thread, where the window state lives.
@@ -163,25 +354,23 @@ pub fn listen() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::fs::create_dir_all(window_dir());
-        let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) else { return };
-        let Ok(port) = listener.local_addr().map(|a| a.port()) else { return };
+        let Ok(listener) = Listener::bind((Ipv4Addr::LOCALHOST, 0)) else {
+            return;
+        };
+        let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+            return;
+        };
         let token = new_token();
         write_entry(&own_entry(), port, &token);
-        std::thread::spawn(move || serve(listener, token, show_in_window));
-    });
-}
-
-/// Accept loop: every connection gets its own thread, so a peer that
-/// connects and stays silent only burns its own TIMEOUT — real `OPEN`s
-/// keep being answered.
-#[cfg(windows)]
-fn serve(listener: TcpListener, token: String, owns: fn(&Path) -> bool) {
-    for stream in listener.incoming().flatten() {
-        let token = token.clone();
         std::thread::spawn(move || {
-            let _ = answer_with(stream, &token, owns);
+            serve(
+                listener,
+                accepts_token(token),
+                owned_by_window,
+                show_in_window,
+            )
         });
-    }
+    });
 }
 
 /// Removes this process's entry file; called at shutdown.
@@ -219,24 +408,15 @@ fn read_entry(path: &Path) -> Option<(u16, String)> {
 }
 
 /// `OPEN <token> <path>` — the token leads so spaces in paths survive the
-/// split. A wrong or missing token still gets `NO`: a same-box process
+/// split. A wrong or missing token gets no answer: a same-box process
 /// that guessed the port never gets to drive the window.
 #[cfg(windows)]
-fn answer_with(
-    stream: TcpStream,
-    token: &str,
-    owns: impl Fn(&Path) -> bool,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
-    let reply = match parse_request(&line) {
-        Some((presented, file)) if presented == token => {
-            if owns(&file) { "OK\n" } else { "NO\n" }
-        }
-        _ => "NO\n",
-    };
-    (&stream).write_all(reply.as_bytes())
+fn accepts_token(token: String) -> impl Fn(&str) -> Option<PathBuf> + Clone + Send + 'static {
+    move |line: &str| {
+        parse_request(line)
+            .filter(|(presented, _)| *presented == token)
+            .map(|(_, file)| file)
+    }
 }
 
 #[cfg(windows)]
@@ -248,76 +428,111 @@ fn parse_request(line: &str) -> Option<(&str, PathBuf)> {
     Some((token, PathBuf::from(path)))
 }
 
-/// Offers `file` to every other Pitex window; true when one of them owns
-/// its project and showed it.
 #[cfg(windows)]
-pub fn offer_to_other_windows(file: &Path) -> bool {
-    offer_in_dir(&window_dir(), file)
-}
-
-#[cfg(windows)]
-fn offer_in_dir(dir: &Path, file: &Path) -> bool {
+fn peers(dir: &Path, file: &Path) -> Vec<((PathBuf, u16), String)> {
     let own = own_entry();
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    for entry in entries.flatten().map(|e| e.path()) {
-        if entry == own
-            || entry.extension().and_then(|e| e.to_str()) != Some("json")
-        {
-            continue;
-        }
-        let Some((port, token)) = read_entry(&entry) else { continue };
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        match TcpStream::connect_timeout(&addr, TIMEOUT) {
-            Ok(stream) => {
-                if offer(stream, &token, file).unwrap_or(false) {
-                    return true;
-                }
-            }
-            // A crashed window leaves its entry file behind.
-            Err(_) => {
-                let _ = std::fs::remove_file(&entry);
-            }
-        }
-    }
-    false
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| *p != own && is_app_entry(p))
+        .filter_map(|entry| {
+            let (port, token) = read_entry(&entry)?;
+            Some(((entry, port), format!("OPEN {token} {}\n", file.display())))
+        })
+        .collect()
 }
 
 #[cfg(windows)]
-fn offer(mut stream: TcpStream, token: &str, file: &Path) -> std::io::Result<bool> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    writeln!(stream, "OPEN {token} {}", file.display())?;
-    let mut reply = String::new();
-    BufReader::new(&stream).read_line(&mut reply)?;
-    Ok(reply.trim_end() == "OK")
+fn connect((entry, port): &(PathBuf, u16), deadline: Instant) -> std::io::Result<Stream> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
+    Stream::connect_timeout(&addr, remaining(deadline)?).map_err(|e| {
+        // A crashed window left its entry behind when the connection is
+        // refused or the entry's process is gone. Windows retries a refused
+        // loopback connect for about two seconds, so a timeout alone may be
+        // that, or a busy live peer: the process decides.
+        if is_app_entry(entry)
+            && (e.kind() == std::io::ErrorKind::ConnectionRefused || !entry_process_alive(entry))
+        {
+            let _ = std::fs::remove_file(entry);
+        }
+        e
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     fn test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "pitex-ipc-{name}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("pitex-ipc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    /// A live peer that owns the file answers OK.
-    #[cfg(unix)]
+    fn soon() -> Instant {
+        Instant::now() + TIMEOUT
+    }
+
     #[test]
-    fn offer_to_live_peer_gets_ok() {
-        let dir = test_dir("ok");
-        let listener = UnixListener::bind(dir.join("peer.sock")).unwrap();
+    fn only_pid_names_are_app_entries() {
+        assert!(is_pid_entry(Path::new("/x/1234.sock"), "sock"));
+        assert!(!is_pid_entry(Path::new("/x/anything.txt"), "sock"));
+        assert!(!is_pid_entry(Path::new("/x/peer.sock"), "sock"));
+        assert!(!is_pid_entry(Path::new("/x/.sock"), "sock"));
+        assert!(!is_pid_entry(Path::new("/x/12a.sock"), "sock"));
+        assert!(!is_pid_entry(Path::new("/x/1234.json"), "sock"));
+    }
+
+    #[test]
+    fn ownership_is_containment_in_the_project() {
+        let dir = test_dir("owns");
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        assert!(owns(Some(&dir.join("project")), &dir.join("project/a.tex")));
+        assert!(!owns(
+            Some(&dir.join("project")),
+            &dir.join("projectile/a.tex")
+        ));
+        assert!(!owns(None, &dir.join("project/a.tex")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One listener thread that answers with `owns` and counts `show`s.
+    #[cfg(unix)]
+    fn peer(
+        dir: &Path,
+        name: &str,
+        owns: impl Fn(&Path) -> bool + Send + 'static,
+    ) -> (Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let listener = Listener::bind(dir.join(name)).unwrap();
+        let shown = Arc::new(AtomicUsize::new(0));
+        let counter = shown.clone();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            answer_with(stream, |_| true).unwrap();
+            let _ = answer_with(stream, parse_request, owns, |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
         });
-        assert!(offer_in_dir(&dir, Path::new("/tmp/doc.tex")));
+        (shown, server)
+    }
+
+    /// A live peer that owns the file answers MINE, gets SHOW and shows it.
+    #[cfg(unix)]
+    #[test]
+    fn offer_to_live_peer_is_confirmed() {
+        let dir = test_dir("ok");
+        let (shown, server) = peer(&dir, "1.sock", |_| true);
+        assert!(offer_in_dir(&dir, Path::new("/tmp/doc.tex"), soon()));
         server.join().unwrap();
+        assert_eq!(shown.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -326,13 +541,92 @@ mod tests {
     #[test]
     fn peer_without_the_file_says_no() {
         let dir = test_dir("no");
-        let listener = UnixListener::bind(dir.join("peer.sock")).unwrap();
+        let (shown, server) = peer(&dir, "1.sock", |_| false);
+        assert!(!offer_in_dir(&dir, Path::new("/tmp/doc.tex"), soon()));
+        server.join().unwrap();
+        assert_eq!(shown.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An older window answers OK after showing the file itself.
+    #[cfg(unix)]
+    #[test]
+    fn older_peer_ok_counts_as_taken() {
+        let dir = test_dir("old");
+        let listener = Listener::bind(dir.join("1.sock")).unwrap();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            answer_with(stream, |_| false).unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            (&stream).write_all(b"OK\n").unwrap();
         });
-        assert!(!offer_in_dir(&dir, Path::new("/tmp/doc.tex")));
+        assert!(offer_in_dir(&dir, Path::new("/tmp/doc.tex"), soon()));
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two owners answer: exactly one of them is told to show the file.
+    #[cfg(unix)]
+    #[test]
+    fn only_one_owner_is_confirmed() {
+        let dir = test_dir("two-owners");
+        let (first, a) = peer(&dir, "1.sock", |_| true);
+        let (second, b) = peer(&dir, "2.sock", |_| true);
+        assert!(offer_in_dir(&dir, Path::new("/tmp/doc.tex"), soon()));
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(
+            first.load(Ordering::SeqCst) + second.load(Ordering::SeqCst),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// LW-34: two busy windows cost one deadline in total, not one each,
+    /// and an owner that answers after the deadline never shows the file
+    /// the asker has meanwhile opened itself.
+    #[cfg(unix)]
+    #[test]
+    fn busy_peers_share_one_deadline_and_late_owner_is_not_confirmed() {
+        let dir = test_dir("busy");
+        let budget = Duration::from_millis(300);
+        let slow = move |_: &Path| {
+            std::thread::sleep(budget * 2);
+            true
+        };
+        let (first, a) = peer(&dir, "1.sock", slow);
+        let (second, b) = peer(&dir, "2.sock", slow);
+        let start = Instant::now();
+        assert!(!offer_in_dir(
+            &dir,
+            Path::new("/tmp/doc.tex"),
+            start + budget
+        ));
+        let took = start.elapsed();
+        assert!(
+            took < budget + Duration::from_millis(200),
+            "lookup took {took:?}"
+        );
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(
+            first.load(Ordering::SeqCst) + second.load(Ordering::SeqCst),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// LW-34: the GTK-side entry point returns at once; the lookup runs on
+    /// a worker thread even when every peer is silent.
+    #[cfg(unix)]
+    #[test]
+    fn background_offer_returns_immediately() {
+        let dir = test_dir("background");
+        let _silent_a = Listener::bind(dir.join("1.sock")).unwrap();
+        let _silent_b = Listener::bind(dir.join("2.sock")).unwrap();
+        let start = Instant::now();
+        offer_in_background(dir.clone(), PathBuf::from("/tmp/doc.tex"), |_| {});
+        assert!(start.elapsed() < Duration::from_millis(100));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -341,23 +635,35 @@ mod tests {
     /// cleanup pass occasionally loses the connect race. The file's stay
     /// is still bounded — the process exits the fd on exec.
     fn poll_removed(dir: &Path, file: &Path, path: &Path) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while path.exists() && std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
-            let _ = offer_in_dir(dir, file);
+            let _ = offer_in_dir(dir, file, Instant::now() + Duration::from_millis(200));
         }
     }
 
-    /// A socket file nobody listens on gets cleaned up.
+    /// LW-31: routing removes only a refused `<pid>.sock` socket. A marker
+    /// file, a regular file with a socket's name, a stale socket under a
+    /// foreign name and a live socket all stay.
     #[cfg(unix)]
     #[test]
-    fn stale_socket_is_removed() {
+    fn only_stale_app_sockets_are_removed() {
         let dir = test_dir("stale");
-        let socket = dir.join("dead.sock");
-        drop(UnixListener::bind(&socket).unwrap());
-        assert!(!offer_in_dir(&dir, Path::new("/tmp/doc.tex")));
-        poll_removed(&dir, Path::new("/tmp/doc.tex"), &socket);
-        assert!(!socket.exists());
+        let marker = dir.join("anything.txt");
+        std::fs::write(&marker, "keep").unwrap();
+        let regular = dir.join("4242.sock");
+        std::fs::write(&regular, "keep").unwrap();
+        let foreign = dir.join("other.sock");
+        drop(Listener::bind(&foreign).unwrap());
+        let stale = dir.join("9999.sock");
+        drop(Listener::bind(&stale).unwrap());
+        let (_, live) = peer(&dir, "1.sock", |_| false);
+        assert!(!offer_in_dir(&dir, Path::new("/tmp/doc.tex"), soon()));
+        live.join().unwrap();
+        assert!(marker.exists() && regular.exists() && foreign.exists());
+        assert!(dir.join("1.sock").exists(), "live socket was removed");
+        poll_removed(&dir, Path::new("/tmp/doc.tex"), &stale);
+        assert!(!stale.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -366,12 +672,12 @@ mod tests {
     #[test]
     fn malformed_request_gets_no_reply() {
         let dir = test_dir("garbage");
-        let listener = UnixListener::bind(dir.join("peer.sock")).unwrap();
+        let listener = Listener::bind(dir.join("1.sock")).unwrap();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            answer_with(stream, |_| true).unwrap();
+            answer_with(stream, parse_request, |_| true, |_| panic!("shown")).unwrap();
         });
-        let mut stream = UnixStream::connect(dir.join("peer.sock")).unwrap();
+        let mut stream = Stream::connect(dir.join("1.sock")).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -389,11 +695,11 @@ mod tests {
     #[test]
     fn silent_connection_does_not_block_peers() {
         let dir = test_dir("silent");
-        let listener = UnixListener::bind(dir.join("peer.sock")).unwrap();
-        std::thread::spawn(move || serve(listener, |_| true));
-        let _silent = UnixStream::connect(dir.join("peer.sock")).unwrap();
-        let start = std::time::Instant::now();
-        assert!(offer_in_dir(&dir, Path::new("/tmp/doc.tex")));
+        let listener = Listener::bind(dir.join("1.sock")).unwrap();
+        std::thread::spawn(move || serve(listener, parse_request, |_| true, |_| {}));
+        let _silent = Stream::connect(dir.join("1.sock")).unwrap();
+        let start = Instant::now();
+        assert!(offer_in_dir(&dir, Path::new("/tmp/doc.tex"), soon()));
         assert!(
             start.elapsed() < TIMEOUT,
             "offer waited on the silent connection"
@@ -401,58 +707,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A live peer that owns the file answers OK.
+    /// A live peer that owns the file is confirmed.
     #[cfg(windows)]
     #[test]
     fn offer_to_live_peer_gets_ok() {
         let dir = test_dir("ok");
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let token = "0123456789abcdeffedcba9876543210";
-        write_entry(&dir.join("peer.json"), port, token);
+        write_entry(&dir.join("1.json"), port, token);
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            answer_with(stream, token, |_| true).unwrap();
+            answer_with(stream, accepts_token(token.into()), |_| true, |_| {}).unwrap();
         });
-        assert!(offer_in_dir(&dir, Path::new("C:\\doc.tex")));
+        assert!(offer_in_dir(&dir, Path::new("C:\\doc.tex"), soon()));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A request whose token isn't the listener's gets NO, not OK.
+    /// A request whose token isn't the listener's is never taken.
     #[cfg(windows)]
     #[test]
     fn wrong_token_is_rejected() {
         let dir = test_dir("token");
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         // The entry advertises a token the listener doesn't accept.
-        write_entry(&dir.join("peer.json"), port, "00000000000000000000000000000000");
+        write_entry(
+            &dir.join("1.json"),
+            port,
+            "00000000000000000000000000000000",
+        );
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            answer_with(stream, "ffffffffffffffffffffffffffffffff", |_| true).unwrap();
+            let accepts = accepts_token("ffffffffffffffffffffffffffffffff".into());
+            answer_with(stream, accepts, |_| true, |_| panic!("shown")).unwrap();
         });
-        assert!(!offer_in_dir(&dir, Path::new("C:\\doc.tex")));
+        assert!(!offer_in_dir(&dir, Path::new("C:\\doc.tex"), soon()));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An entry whose port answers nothing gets cleaned up.
+    /// LW-31: only a refused `<pid>.json` entry is removed; a foreign file
+    /// stays.
     #[cfg(windows)]
     #[test]
     fn stale_entry_is_removed() {
         let dir = test_dir("stale");
         // Bind-then-drop leaves a port nothing listens on.
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        let port = Listener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        let entry = dir.join("9999.json");
+        // An entry named after a process that has exited.
+        let mut child = std::process::Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        let entry = dir.join(format!("{}.json", child.id()));
         write_entry(&entry, port, "deadbeef");
-        assert!(!offer_in_dir(&dir, Path::new("C:\\doc.tex")));
+        let foreign = dir.join("other.json");
+        write_entry(&foreign, port, "deadbeef");
+        assert!(!offer_in_dir(&dir, Path::new("C:\\doc.tex"), soon()));
         poll_removed(&dir, Path::new("C:\\doc.tex"), &entry);
         assert!(!entry.exists());
+        assert!(foreign.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -462,17 +780,14 @@ mod tests {
     #[test]
     fn silent_connection_does_not_block_peers() {
         let dir = test_dir("silent");
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let token = "0123456789abcdeffedcba9876543210";
-        write_entry(&dir.join("peer.json"), port, token);
-        std::thread::spawn({
-            let token = token.to_string();
-            move || serve(listener, token, |_| true)
-        });
-        let _silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        let start = std::time::Instant::now();
-        assert!(offer_in_dir(&dir, Path::new("C:\\doc.tex")));
+        write_entry(&dir.join("1.json"), port, token);
+        std::thread::spawn(move || serve(listener, accepts_token(token.into()), |_| true, |_| {}));
+        let _silent = Stream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let start = Instant::now();
+        assert!(offer_in_dir(&dir, Path::new("C:\\doc.tex"), soon()));
         assert!(
             start.elapsed() < TIMEOUT,
             "offer waited on the silent connection"
@@ -484,8 +799,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn request_parses_token_and_spaced_path() {
-        let (token, path) =
-            parse_request("OPEN deadbeef C:\\My Docs\\a b.tex\r\n").unwrap();
+        let (token, path) = parse_request("OPEN deadbeef C:\\My Docs\\a b.tex\r\n").unwrap();
         assert_eq!(token, "deadbeef");
         assert_eq!(path, PathBuf::from("C:\\My Docs\\a b.tex"));
         assert!(parse_request("NOPE x").is_none());

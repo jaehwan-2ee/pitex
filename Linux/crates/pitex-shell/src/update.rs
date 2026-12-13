@@ -209,16 +209,75 @@ pub fn check_for_update(current: &str) -> Result<Option<UpdateInfo>, String> {
     }
 }
 
-/// Download the asset to the app's cache directory. The file name is kept
-/// so installers see the versioned name.
-pub fn download(info: &UpdateInfo) -> Result<PathBuf, String> {
-    let dir = download_directory()?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(&info.asset_name);
-    curl(
-        &["-fSL", "-o", &path.to_string_lossy(), &info.asset_url],
-        600,
-    )?;
+static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// This process's claim on the update, a lock on one file every window
+/// shares: held from the download to the end of the install, and while an
+/// armed Windows helper waits for this process to exit (a window at its
+/// exit prompt still owns the update; it ends with the process).
+static CLAIM: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+const ANOTHER_WINDOW: &str = "Another window is already installing this update.";
+
+/// Takes the cross-window claim under `root`, or keeps the one this
+/// process already holds. Fails while another window holds it.
+fn claim_install(root: &Path) -> Result<(), String> {
+    let mut claim = CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if claim.is_some() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    match document_session_core::try_lock_file(&root.join("install.lock"), true) {
+        Ok(Some(file)) => {
+            *claim = Some(file);
+            Ok(())
+        }
+        Ok(None) => Err(ANOTHER_WINDOW.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn release_install() {
+    CLAIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+}
+
+/// Download the asset and install it. Every call downloads into its own
+/// request directory, so another window fetching the same release — or
+/// failing halfway — never rewrites the file this call installs. One
+/// install runs at a time, across every window: the others are told it is
+/// in progress.
+pub fn download_and_install(info: &UpdateInfo) -> Result<InstallOutcome, String> {
+    let Ok(_installing) = INSTALLING.try_lock() else {
+        return Err("Another update is already being installed.".to_string());
+    };
+    let root = download_directory()?;
+    claim_install(&root)?;
+    let downloaded = download_into(&root, info);
+    let outcome = downloaded.as_ref().map_err(String::clone).and_then(|downloaded| install(downloaded, info));
+    if !matches!(outcome, Ok(InstallOutcome::ExitRequested)) {
+        release_install();
+    }
+    let downloaded = downloaded?;
+    // Linux installs from its own /tmp copy. On Windows the helper (or the
+    // user, after a reveal) still needs the file; the helper removes it.
+    #[cfg(not(windows))]
+    if let Some(request) = downloaded.parent() {
+        let _ = std::fs::remove_dir_all(request);
+    }
+    outcome
+}
+
+/// Download into a fresh `<root>/<uuid>/` directory; the file name is kept
+/// so installers see the versioned name. A failed download removes its
+/// own directory and nothing else.
+fn download_into(root: &Path, info: &UpdateInfo) -> Result<PathBuf, String> {
+    let request = root.join(crate::model::uuid_v4());
+    std::fs::create_dir_all(&request).map_err(|e| e.to_string())?;
+    let path = request.join(&info.asset_name);
+    if let Err(error) = curl(&["-fSL", "-o", &path.to_string_lossy(), &info.asset_url], 600) {
+        let _ = std::fs::remove_dir_all(&request);
+        return Err(error);
+    }
     Ok(path)
 }
 
@@ -229,7 +288,7 @@ fn download_directory() -> Result<PathBuf, String> {
 }
 
 /// Install a downloaded asset — per-platform mechanics.
-pub fn install(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
+fn install(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, String> {
     install_impl(downloaded, info)
 }
 
@@ -325,7 +384,7 @@ fn install_setup(setup: &Path) -> Result<InstallOutcome, String> {
         powershell_quote(&format!("/S /D={}", install_root.display()))
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
-    launch_windows_update(staging, &exe, &action)
+    launch_windows_update(staging, staging, &exe, &action)
 }
 
 /// Portable zip: a running exe cannot overwrite itself, so a helper script
@@ -392,7 +451,8 @@ fn install_zip(downloaded: &Path, info: &UpdateInfo) -> Result<InstallOutcome, S
         powershell_quote(&install_root.to_string_lossy())
     );
     let exe = install_root.join("bin").join(crate::identity::current().windows_exe_name);
-    launch_windows_update(&staging, &exe, &action)
+    let request = downloaded.parent().unwrap_or(staging.as_path());
+    launch_windows_update(&staging, request, &exe, &action)
 }
 
 #[cfg(any(windows, test))]
@@ -400,8 +460,10 @@ fn powershell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// `request` is the download's own directory; the helper removes it once
+/// the update is in place and keeps it (with the log) after a failure.
 #[cfg(any(windows, test))]
-fn windows_update_script(pid: u32, executable: &Path, action: &str) -> String {
+fn windows_update_script(pid: u32, executable: &Path, request: &Path, action: &str) -> String {
     format!(r#"$ErrorActionPreference = 'Stop'
 try {{
     $app = Get-Process -Id {pid} -ErrorAction SilentlyContinue
@@ -414,26 +476,61 @@ try {{
     exit 1
 }}
 Remove-Item -LiteralPath $PSCommandPath
-"#, executable = powershell_quote(&executable.to_string_lossy()))
+Remove-Item -LiteralPath {request} -Recurse -Force -ErrorAction SilentlyContinue
+"#, executable = powershell_quote(&executable.to_string_lossy()), request = powershell_quote(&request.to_string_lossy()))
 }
 
+/// Writes the helper script and arms it; `exit_for_update` starts it once
+/// the user has really agreed to leave.
 #[cfg(windows)]
-fn launch_windows_update(staging: &Path, executable: &Path, action: &str) -> Result<InstallOutcome, String> {
+fn launch_windows_update(staging: &Path, request: &Path, executable: &Path, action: &str) -> Result<InstallOutcome, String> {
     use std::os::windows::process::CommandExt;
     let script_path = staging.join(format!("{}-update-{}.ps1", crate::identity::current().temp_prefix, crate::model::uuid_v4()));
-    let script = windows_update_script(std::process::id(), executable, action);
+    let script = windows_update_script(std::process::id(), executable, request, action);
     // Windows PowerShell 5.1 needs the BOM for non-ASCII installation paths.
     std::fs::write(&script_path, format!("\u{feff}{script}")).map_err(|e| e.to_string())?;
-    Command::new("powershell.exe")
+    let mut helper = Command::new("powershell.exe");
+    helper
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
         .creation_flags(0x08000000) // CREATE_NO_WINDOW; survives the app exiting.
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(std::process::Stdio::null());
+    arm(helper, request.to_path_buf());
     Ok(InstallOutcome::ExitRequested)
+}
+
+/// The installer helper of the latest `ExitRequested` install and its
+/// request directory. Nothing runs until `exit_for_update`, so an exit the
+/// user cancels (Cancel at the unsaved-changes prompt, a failed save)
+/// leaves no helper waiting to install behind their back.
+static ARMED: std::sync::Mutex<Option<(Command, PathBuf)>> = std::sync::Mutex::new(None);
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn arm(helper: Command, request: PathBuf) {
+    let previous = ARMED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace((helper, request));
+    // A retried install supersedes the canceled one, whose helper never ran.
+    if let Some((_, old)) = previous {
+        let _ = std::fs::remove_dir_all(old);
+    }
+}
+
+/// Starts the armed helper, if any; true when it was launched.
+fn start_armed() -> bool {
+    let armed = ARMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    armed.is_some_and(|(mut helper, _)| helper.spawn().is_ok())
+}
+
+/// The final step of an `ExitRequested` update, once every unsaved buffer
+/// is saved or discarded: start the helper (it waits for this process to
+/// exit, then installs) and exit.
+pub fn exit_for_update() -> ! {
+    start_armed();
+    std::process::exit(0)
 }
 
 #[cfg(target_os = "macos")]
@@ -471,8 +568,7 @@ pub fn auto_update(current: &str) -> Result<Option<(UpdateInfo, InstallOutcome)>
     let Some(info) = check_for_update(current)? else {
         return Ok(None);
     };
-    let path = download(&info)?;
-    let outcome = install(&path, &info)?;
+    let outcome = download_and_install(&info)?;
     Ok(Some((info, outcome)))
 }
 
@@ -533,11 +629,14 @@ mod tests {
 
     #[test]
     fn windows_script_quotes_paths_and_waits_before_installing() {
-        let script = windows_update_script(123, Path::new("C:\\User's 한글\\bin\\pitex.exe"), "INSTALL_HERE");
+        let script = windows_update_script(123, Path::new("C:\\User's 한글\\bin\\pitex.exe"), Path::new("C:\\cache\\updates\\req"), "INSTALL_HERE");
         assert!(script.contains("'C:\\User''s 한글\\bin\\pitex.exe'"));
         assert!(script.find("Wait-Process").unwrap() < script.find("INSTALL_HERE").unwrap());
         assert!(script.find("INSTALL_HERE").unwrap() < script.find("Start-Process").unwrap());
         assert!(script.contains("catch") && script.contains("exit 1"));
+        // The download goes only after success; a failure keeps it with the log.
+        let cleanup = script.find("Remove-Item -LiteralPath 'C:\\cache\\updates\\req' -Recurse").unwrap();
+        assert!(script.find("exit 1").unwrap() < cleanup);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -622,7 +721,7 @@ mod tests {
             // Exercise the real wait/catch flow, replacing only app launch
             // and the error viewer to avoid opening UI during the test.
             let mocks = format!("function Start-Process {{ Set-Content -LiteralPath {} -Value launched }}\nfunction Invoke-Item {{}}\n", powershell_quote(&launched.to_string_lossy()));
-            let script = windows_update_script(app.id(), Path::new("test.exe"), &action);
+            let script = windows_update_script(app.id(), Path::new("test.exe"), &root.join("request"), &action);
             std::fs::write(&script_path, format!("\u{feff}{mocks}{script}")).unwrap();
             let mut helper = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
@@ -638,6 +737,101 @@ mod tests {
                 std::fs::remove_file(&launched).unwrap();
             } else { assert!(root.join("update.ps1.log").is_file()); }
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("pitex-{name}-{}", crate::model::uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// LW-27: a second download of the same asset that fails gets its own
+    /// directory, removes only that, and leaves the first file intact.
+    #[test]
+    fn downloads_of_one_asset_never_share_a_path() {
+        let root = scratch("download");
+        let source = root.join("asset.bin");
+        std::fs::write(&source, "COMPLETE").unwrap();
+        let updates = root.join("updates");
+        let good = UpdateInfo {
+            tag: "v9.0.0".into(),
+            asset_name: "Pitex-v9.0.0-ubuntu24.04-amd64.deb".into(),
+            asset_url: format!("file://{}", source.display()),
+        };
+        let first = download_into(&updates, &good).unwrap();
+        let broken = UpdateInfo { asset_url: format!("file://{}", root.join("missing").display()), ..good.clone() };
+        assert!(download_into(&updates, &broken).is_err());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "COMPLETE");
+        assert_eq!(std::fs::read_dir(&updates).unwrap().count(), 1, "the failed request left its directory");
+        let second = download_into(&updates, &good).unwrap();
+        assert_ne!(first.parent(), second.parent());
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "COMPLETE");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// LW-27: a second install in the same process is refused while one
+    /// runs, before it downloads anything.
+    #[test]
+    fn concurrent_install_is_refused() {
+        let _running = INSTALLING.lock().unwrap();
+        let info = UpdateInfo { tag: "v9.0.0".into(), asset_name: "x.deb".into(), asset_url: "file:///nonexistent".into() };
+        assert!(download_and_install(&info).unwrap_err().contains("already"));
+    }
+
+    /// One window owns an update: while another holds the claim, this
+    /// one's install is refused before it downloads; this one's claim, once
+    /// taken, refuses the others until it is released. Not on macOS, where
+    /// this module never installs (the app updates itself) and a released
+    /// lock was still refused in CI.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_one_window_claims_an_install() {
+        let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = scratch("claim");
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = root.join("install.lock");
+        let other_window = document_session_core::try_lock_file(&lock, true).unwrap().unwrap();
+        assert_eq!(claim_install(&root), Err(ANOTHER_WINDOW.to_string()));
+        drop(other_window);
+        assert_eq!(claim_install(&root), Ok(()));
+        // Claiming again in this process keeps the claim it holds.
+        assert_eq!(claim_install(&root), Ok(()));
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_none(), "another window took it too");
+        release_install();
+        assert!(document_session_core::try_lock_file(&lock, true).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LW-28: the installer helper runs only when the exit is final. A
+    /// canceled exit leaves it unstarted; a retry replaces it and removes
+    /// the superseded download.
+    #[cfg(unix)]
+    #[test]
+    fn armed_helper_runs_only_when_the_exit_is_final() {
+        let root = scratch("armed");
+        let touch = |marker: &Path| {
+            let mut helper = Command::new("sh");
+            helper.args(["-c", &format!("touch {}", shell_quote(&marker.to_string_lossy()))]);
+            helper
+        };
+        let (first, second) = (root.join("first-ran"), root.join("second-ran"));
+        let (first_request, second_request) = (root.join("first"), root.join("second"));
+        std::fs::create_dir_all(&first_request).unwrap();
+        std::fs::create_dir_all(&second_request).unwrap();
+        arm(touch(&first), first_request.clone());
+        // The user cancels at the unsaved-changes prompt: nothing starts.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!first.exists());
+        arm(touch(&second), second_request.clone());
+        assert!(!first_request.exists() && second_request.exists());
+        assert!(start_armed());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !second.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(second.exists() && !first.exists());
+        assert!(!start_armed(), "a helper must start at most once");
         std::fs::remove_dir_all(root).unwrap();
     }
 

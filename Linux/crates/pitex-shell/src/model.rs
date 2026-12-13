@@ -270,6 +270,8 @@ pub enum RenameError {
     /// An open file other than the active one uses the label and has
     /// unsaved changes.
     Dirty(PathBuf),
+    /// The project was opened read-only.
+    ReadOnly,
 }
 
 /// The last project index with each source ID's file, the root's ID and
@@ -326,6 +328,8 @@ pub enum TodoEditOutcome {
     Dirty,
     /// The file could not be read, or the save did not land.
     Failed,
+    /// The project was opened read-only: nothing was written.
+    ReadOnly,
 }
 
 impl From<DiskTransform> for TodoEditOutcome {
@@ -334,7 +338,8 @@ impl From<DiskTransform> for TodoEditOutcome {
             DiskTransform::Saved => Self::Saved,
             DiskTransform::Dirty => Self::Dirty,
             DiskTransform::Unchanged => Self::Stale,
-            DiskTransform::Failed => Self::Failed,
+            DiskTransform::Failed | DiskTransform::Outside => Self::Failed,
+            DiskTransform::ReadOnly => Self::ReadOnly,
         }
     }
 }
@@ -349,6 +354,20 @@ enum DiskTransform {
     Unchanged,
     /// The file could not be read, or the save did not land.
     Failed,
+    /// The project was opened read-only: never written.
+    ReadOnly,
+    /// The path leads out of the project, through a link or a linked
+    /// folder put in place since the file was listed: never written.
+    Outside,
+}
+
+/// What a file's cached TODO rows were parsed from.
+#[derive(PartialEq)]
+enum TodoSource {
+    /// An open tab's text; equal text gives equal rows.
+    Live(DocumentText),
+    /// The file on disk at this mtime (ms).
+    Disk(u128),
 }
 
 /// One file's project-search hits.
@@ -386,6 +405,26 @@ pub struct ProjectReplace {
     pub changed: Vec<PathBuf>,
 }
 
+/// What a project-wide rewrite makes of one file's disk text.
+pub enum Rewrite {
+    /// The text is not the one the rewrite was planned from.
+    Changed,
+    Unchanged,
+    /// The new text and how many places it changed.
+    Write(String, usize),
+}
+
+/// Why Replace all wrote nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceError {
+    InvalidPattern(InvalidPattern),
+    /// The project was opened read-only.
+    ReadOnly,
+}
+
+/// What every project-wide write answers in a project opened read-only.
+pub const READ_ONLY_PROJECT: &str = "This project was opened read-only.";
+
 #[derive(Debug)]
 pub enum WorkspaceOpenError {
     NoTexSources,
@@ -395,6 +434,10 @@ pub enum WorkspaceOpenError {
     /// The directory exists and this process cannot list it.
     AccessDenied(String),
     InvalidUtf8,
+    /// Valid UTF-8 holding a NUL, which the editor cannot show.
+    UnsupportedText,
+    /// A file name a session cannot key exactly: not valid Unicode.
+    UnsupportedFileName,
     OutsideProject,
     ChangedWhileOpening,
     SavePermissionDenied(String),
@@ -417,6 +460,14 @@ impl std::fmt::Display for WorkspaceOpenError {
                 "Pitex cannot access {path}. Choose the folder again with Open."
             ),
             Self::InvalidUtf8 => write!(f, "The selected source is not valid UTF-8."),
+            Self::UnsupportedText => write!(
+                f,
+                "The selected source contains NUL bytes, so Pitex cannot edit it as text."
+            ),
+            Self::UnsupportedFileName => write!(
+                f,
+                "The selected file name is not valid Unicode. Rename the file to open it in Pitex."
+            ),
             Self::OutsideProject => {
                 write!(f, "The selected source is outside the project root.")
             }
@@ -1185,6 +1236,25 @@ fn scan_tex_directives(source: &str, need_stripped: bool) -> (bool, String) {
     (has_documentclass, stripped)
 }
 
+/// What a submission bundle of one main document holds, as
+/// `TeXProjectResolver::submission_inputs` finds it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubmissionInputs {
+    /// Every file to ship, by the path the build reads it at: its lookup
+    /// directory joined with the name as written.
+    pub files: Vec<PathBuf>,
+    /// The files of `files` TeX reads as input: `main`, what it includes, and
+    /// local packages and classes.
+    pub sources: Vec<PathBuf>,
+    pub missing_figures: Vec<String>,
+    /// Inputs no project directory has, as written, except those an
+    /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
+    pub missing_inputs: Vec<String>,
+    /// Sources that are not text by `decode_text`, unreadable or too large:
+    /// what they read is unknown, so no bundle of them is complete.
+    pub unreadable_sources: Vec<PathBuf>,
+}
+
 #[derive(Clone)]
 pub struct TeXProjectResolver {
     /// Parsed files with the disk stamp taken before the read (`None` for
@@ -1474,61 +1544,161 @@ impl TeXProjectResolver {
     }
 
     /// Collects every file reachable from `main` for a submission bundle:
-    /// included `.tex` files, `\includegraphics` figures (resolving
-    /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
+    /// included `.tex` files (`\InputIfFileExists` ones too), files
+    /// `\IfFileExists` tests, `\includegraphics`, `\includepdf` and
+    /// `\includesvg` figures (resolving `\graphicspath`), listings the build
+    /// reads verbatim, `.bib` files, and local `.sty`/`.cls`/`.bst` files
     /// referenced by the sources. Local styles and classes are sources too:
-    /// their own dependencies are followed. Returns `(files, sources,
-    /// missing_figures)`, where `sources` are the files of `files` that TeX
-    /// reads as input: `main`, what it includes, and local packages and classes.
-    pub fn submission_inputs(&mut self, main: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<String>) {
+    /// their own dependencies are followed. Each file is named the way the
+    /// build reads it, so a link keeps its own name.
+    pub fn submission_inputs(&mut self, main: &Path) -> SubmissionInputs {
         let main = Self::canonical(main);
         let base = main.parent().unwrap_or(Path::new(".")).to_path_buf();
         let import = regex::Regex::new(
             r"\\(sub)?(?:import|includefrom|inputfrom)\b\*?\s*\{([^}]*)\}\s*\{([^}]+)\}",
         )
         .unwrap();
+        let conditional = regex::Regex::new(r"\\(Input)?IfFileExists\s*\{([^}]*)\}").unwrap();
+        // The primitive `\input name`; the parser reads only `\input{name}`.
+        let plain_input = regex::Regex::new(r"\\input[ \t]+([^\s{}%\\]+)").unwrap();
         // Each source with the directories its names are looked up in. The
         // import package puts the import path first, then the importing
         // file's directories, so `dirs[0]` is the path `\subimport` extends.
         let mut queue = vec![(main.clone(), vec![base.clone()])];
-        let mut seen = HashSet::from([(main, base.clone())]);
+        let mut seen = HashSet::from([(main.clone(), base.clone())]);
         let mut sources: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        // Every name a source is read by: two links to one file are two inputs.
+        let mut source_names = vec![main.clone()];
+        let mut checked: Vec<PathBuf> = Vec::new();
         let mut bib_styles: Vec<PathBuf> = Vec::new();
-        let mut graphics_paths: Vec<String> = Vec::new();
+        let mut graphics_scopes: Vec<Vec<String>> = Vec::new();
+        let mut missing_inputs: Vec<String> = Vec::new();
+        let mut unreadable_sources: Vec<PathBuf> = Vec::new();
+        // Pages `\includepdf`/`\includesvg` read, looked up like figures:
+        // (index into `sources`, name, the extension the command adds).
+        let mut page_figures: Vec<(usize, String, &'static str)> = Vec::new();
 
         while let Some((file, dirs)) = queue.pop() {
             let mut lookup = dirs.clone();
             lookup.extend(file.parent().map(Path::to_path_buf));
-            sources.push((file.clone(), lookup.clone()));
-            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
-            for gp in &scan.graphics_paths {
-                if !graphics_paths.contains(gp) {
-                    graphics_paths.push(gp.clone());
+            sources.push((file.clone(), dirs.clone()));
+            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else {
+                if !unreadable_sources.contains(&file) {
+                    unreadable_sources.push(file);
                 }
+                continue;
+            };
+            if !scan.graphics_paths.is_empty() && !graphics_scopes.contains(&scan.graphics_paths) {
+                graphics_scopes.push(scan.graphics_paths.clone());
             }
             let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
-                if seen.insert((target.clone(), dirs[0].clone())) {
+                if !source_names.contains(&target) {
+                    source_names.push(target.clone());
+                }
+                if seen.insert((Self::canonical(&target), dirs[0].clone())) {
                     queue.push((target, dirs));
                 }
             };
-            let subfiles = scan.extra_links.iter().filter(|(_, ext)| *ext == "tex").map(|(name, _)| name);
-            for name in parsed.includes.iter().map(|inc| &inc.target).chain(subfiles) {
-                if let Some(target) = Self::named_target(&lookup, name, "tex") {
-                    push(target, dirs.clone());
+            // A list may break its lines with `%`, which `strip_comments` keeps.
+            let stripped = crate::submission::strip_comments(&parsed.source)
+                .replace("%\r\n", "\n")
+                .replace("%\n", "\n");
+            let stripped = crate::submission::strip_verbatim(&stripped);
+            // A file `\IfFileExists` tests may be absent on purpose.
+            let mut optional = HashSet::new();
+            for found in conditional.captures_iter(&stripped) {
+                let name = found[2].trim();
+                optional.insert(name.strip_suffix(".tex").unwrap_or(name).to_string());
+                if let Some(target) = Self::find_named(&lookup, name, "tex") {
+                    if found.get(1).is_some() {
+                        push(target, dirs.clone());
+                    } else {
+                        checked.push(target);
+                    }
                 }
             }
-            let source = std::fs::read_to_string(&file).unwrap_or_default();
-            // A list may break its lines with `%`, which `strip_comments` keeps.
-            let stripped = crate::submission::strip_comments(&source).replace("%\r\n", "\n").replace("%\n", "\n");
+            let subfiles = scan
+                .extra_links
+                .iter()
+                .filter(|(_, ext)| *ext == "tex")
+                .map(|(name, _)| name.as_str());
+            let plain = plain_input
+                .captures_iter(&stripped)
+                .filter_map(|found| found.get(1))
+                .map(|m| m.as_str());
+            let mut required: Vec<(String, Vec<PathBuf>)> = parsed
+                .includes
+                .iter()
+                .map(|inc| inc.target.as_str())
+                .chain(subfiles)
+                .chain(plain)
+                .map(|name| (name.to_string(), dirs.clone()))
+                .collect();
             for found in import.captures_iter(&stripped) {
                 let (path, name) = (Path::new(found[2].trim()), found[3].trim());
-                let Some(target) = Self::named_target(&lookup, &path.join(name).to_string_lossy(), "tex") else { continue };
                 let from = if found.get(1).is_some() { &dirs[0] } else { &base };
                 // TeX itself stops at 15 nested files.
                 if dirs.len() < 15 {
-                    let path = Self::canonical(&from.join(path));
-                    push(target, std::iter::once(path).chain(dirs.iter().cloned()).collect());
+                    let path_dir = lexical(&from.join(path));
+                    let dirs = std::iter::once(path_dir)
+                        .chain(dirs.iter().cloned())
+                        .collect();
+                    required.push((path.join(name).to_string_lossy().into_owned(), dirs));
                 }
+            }
+            let is_absent = |name: &str| {
+                !name.contains(['#', '\\']) && !optional.contains(name.strip_suffix(".tex").unwrap_or(name))
+            };
+            for (name, dirs) in required {
+                if let Some(target) = Self::find_named(&lookup, &name, "tex") {
+                    push(target, dirs);
+                } else if is_absent(&name) && !missing_inputs.contains(&name) {
+                    missing_inputs.push(name);
+                }
+            }
+            // Files the build reads verbatim. `\IfFileExists` opens them, so a
+            // name without a TeX suffix is tried with `.tex` first; minted
+            // hands the name to Pygments as written.
+            for (pattern, ext) in [
+                (r"\\lstinputlisting\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
+                (r"\\(?:verbatiminput|VerbatimInput)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
+                (r"\\inputminted\s*(?:\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}", ""),
+            ] {
+                for name in Self::captures(pattern, &stripped) {
+                    let ext = if ext.is_empty() {
+                        Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("")
+                    } else {
+                        ext
+                    };
+                    if let Some(target) = Self::find_named(&lookup, &name, ext) {
+                        checked.push(target);
+                    } else if is_absent(&name) && !missing_inputs.contains(&name) {
+                        missing_inputs.push(name);
+                    }
+                }
+            }
+            // A local biblatex style: `style=foo` loads foo.bbx and foo.cbx.
+            // One TeX's tree has is not a project file, so none is missing.
+            for options in Self::captures(r"\\usepackage\s*\[([^\]]*)\]\s*\{biblatex\}", &stripped) {
+                for option in options.split(',') {
+                    let Some((key, style)) = option.split_once('=') else { continue };
+                    let exts: &[&str] = match key.trim() {
+                        "style" => &["bbx", "cbx"],
+                        "bibstyle" => &["bbx"],
+                        "citestyle" => &["cbx"],
+                        _ => continue,
+                    };
+                    for ext in exts {
+                        checked.extend(Self::find_named(&lookup, &format!("{}.{ext}", style.trim()), ext));
+                    }
+                }
+            }
+            let index = sources.len() - 1;
+            for (pattern, ext) in [
+                (r"\\includepdf\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "pdf"),
+                (r"\\includesvg\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "svg"),
+            ] {
+                page_figures.extend(Self::captures(pattern, &stripped).into_iter().map(|name| (index, name, ext)));
             }
             for (pattern, ext) in [
                 (r"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
@@ -1537,7 +1707,9 @@ impl TeXProjectResolver {
             ] {
                 for group in Self::captures(pattern, &stripped) {
                     for name in group.split(',').map(str::trim) {
-                        let Some(target) = Self::named_target(&lookup, name, ext) else { continue };
+                        let Some(target) = Self::find_named(&lookup, name, ext) else {
+                            continue;
+                        };
                         if ext == "bst" {
                             bib_styles.push(target);
                         } else {
@@ -1550,45 +1722,100 @@ impl TeXProjectResolver {
 
         let mut files: Vec<PathBuf> = Vec::new();
         let mut file_set: HashSet<PathBuf> = HashSet::new();
-        let mut missing: Vec<String> = Vec::new();
+        let mut missing_figures: Vec<String> = Vec::new();
         let mut push_file = |p: PathBuf| {
             if file_set.insert(p.clone()) {
                 files.push(p);
             }
         };
-        let source_files: Vec<PathBuf> = sources.iter().map(|(file, _)| file.clone()).collect();
-        source_files.iter().cloned().chain(bib_styles).for_each(&mut push_file);
+        source_names
+            .iter()
+            .cloned()
+            .chain(bib_styles)
+            .chain(checked)
+            .for_each(&mut push_file);
 
-        for (file, mut dirs) in sources {
-            let Some((_, _, scan)) = self.snapshot_entry(&file) else { continue };
+        // Which `\graphicspath` is in force where a figure is read depends on
+        // expansion order, so each one a source sets is tried: every file a
+        // build could pick ships.
+        let unscoped = [Vec::new()];
+        let scopes = if graphics_scopes.is_empty() {
+            &unscoped[..]
+        } else {
+            &graphics_scopes[..]
+        };
+        for (index, (file, dirs)) in sources.iter().enumerate() {
+            let Some((_, _, scan)) = self.snapshot_entry(file) else {
+                continue;
+            };
+            let parent = file.parent().unwrap_or(&base);
             for (name, ext) in &scan.extra_links {
                 if !ext.eq_ignore_ascii_case("tex") {
-                    if let Some(target) = Self::link_target(&file, &base, name, ext) {
+                    if let Some(target) = Self::find_named(&[base.as_path(), parent], name, ext) {
                         push_file(target);
                     }
                 }
             }
-            if !scan.graphics.is_empty() {
-                // `\includegraphics{#1}` in a style defines a macro; it names no figure.
-                let is_style = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-                dirs.extend(graphics_paths.iter().map(|p| base.join(p)));
-                for name in &scan.graphics {
-                    if let Some(target) = Self::graphic_target(&dirs, name) {
+            // `\includegraphics{#1}` in a style defines a macro; it names no figure.
+            let is_style = file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
+            let figures = scan.graphics.iter().map(|name| (name, None)).chain(
+                page_figures
+                    .iter()
+                    .filter(|(source, _, _)| *source == index)
+                    .map(|(_, name, ext)| (name, Some(*ext))),
+            );
+            for (name, ext) in figures {
+                let find = |directories: &[PathBuf]| match ext {
+                    Some(ext) => Self::find_named(directories, name, ext),
+                    None => Self::find_graphic(directories, name),
+                };
+                let mut found = false;
+                for scope in scopes {
+                    let directories: Vec<PathBuf> =
+                        dirs.iter().cloned().chain(scope.iter().map(|p| base.join(p))).collect();
+                    if let Some(target) = find(&directories) {
                         push_file(target);
-                    } else if !missing.contains(name) && !(is_style && name.contains(['#', '\\'])) {
-                        missing.push(name.clone());
+                        found = true;
                     }
+                }
+                // The including file's own directory is not on graphicx's
+                // path: a last resort only when the build's path has nothing,
+                // so a namesake there with an earlier suffix never wins.
+                if !found {
+                    if let Some(target) = find(&[parent.to_path_buf()]) {
+                        push_file(target);
+                        found = true;
+                    }
+                }
+                if !found
+                    && !missing_figures.contains(name)
+                    && !(is_style && name.contains(['#', '\\']))
+                {
+                    missing_figures.push(name.clone());
                 }
             }
         }
 
-        (files, source_files, missing)
+        SubmissionInputs {
+            files,
+            sources: source_names,
+            missing_figures,
+            missing_inputs,
+            unreadable_sources,
+        }
     }
 
     /// The first readable `name` in `directories`, canonical, trying the
     /// image extensions the build accepts, in order and each across every
     /// directory, unless `name` already ends in one.
     fn graphic_target(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
+        Self::find_graphic(directories, name).map(|p| Self::canonical(&p))
+    }
+
+    /// `graphic_target`, named the way the build reads it.
+    fn find_graphic(directories: &[PathBuf], name: &str) -> Option<PathBuf> {
         const EXTS: [&str; 6] = ["pdf", "png", "jpg", "jpeg", "eps", "svg"];
         let known = Path::new(name)
             .extension()
@@ -1605,7 +1832,21 @@ impl TeXProjectResolver {
         // graphicx tries each suffix across the whole search path before the next one.
         names.iter().flat_map(|name| directories.iter().map(move |dir| dir.join(name)))
             .find(|p| is_readable_file(p))
-            .map(|p| Self::canonical(&p))
+            .map(|p| Self::read_as(&p))
+    }
+
+    /// `found`, a joined lookup path, with `.` and `..` resolved by name
+    /// unless a `..` after a link leads elsewhere: then the file itself.
+    fn read_as(found: &Path) -> PathBuf {
+        let named = lexical(found);
+        if found
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+            && Self::canonical(&named) != Self::canonical(found)
+        {
+            return Self::canonical(found);
+        }
+        named
     }
 
     /// The canonical file `name` in `file` names. TeX resolves nested \input
@@ -1621,6 +1862,11 @@ impl TeXProjectResolver {
     /// `sections/3.1` find `sections/3.1.tex` while `figs/plot.tikz` still
     /// resolves.
     fn named_target<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
+        Self::find_named(directories, name, ext).map(|p| Self::canonical(&p))
+    }
+
+    /// `named_target`, named the way the build reads it.
+    fn find_named<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
         let raw = Path::new(name);
         if name.is_empty()
             || raw.is_absolute()
@@ -1646,7 +1892,7 @@ impl TeXProjectResolver {
         };
         names.iter().flat_map(|name| directories.iter().map(move |dir| dir.as_ref().join(name)))
             .find(|p| is_readable_file(p))
-            .map(|p| Self::canonical(&p))
+            .map(|p| Self::read_as(&p))
     }
 
     fn graphic_paths(source: &str) -> Vec<String> {
@@ -1947,9 +2193,53 @@ impl TeXProjectResolver {
 }
 
 fn is_readable_file(path: &Path) -> bool {
-    std::fs::File::open(path)
-        .and_then(|file| file.metadata())
-        .is_ok_and(|meta| meta.is_file())
+    open_regular_file(path).is_ok()
+}
+
+/// Opens `path` for reading only if it is a regular file, so a FIFO or a
+/// device a project names cannot block the caller: on Unix the open does not
+/// wait for a FIFO writer, and the opened file is checked again in case the
+/// entry was replaced meanwhile.
+pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let not_regular = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )
+    };
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+/// `path` with `.` and `..` resolved by its components alone, so a link in
+/// it keeps its name.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Modification time and size — the size also catches a rewrite within a
@@ -2159,7 +2449,7 @@ pub struct WorkspaceModel {
     pub(crate) git_diff_seq: Cell<u64>,
     /// `todoCache` — per-file (mtime | snapshot-revision, items) entries so
     /// a per-keystroke refresh only re-parses the file that changed.
-    todo_cache: HashMap<PathBuf, ((u128, u64), Vec<DocumentTodoItem>)>,
+    todo_cache: HashMap<PathBuf, (TodoSource, Vec<DocumentTodoItem>)>,
     /// `\ref` completion candidates: the indexed labels of the build
     /// root's tree, or with the active file indexed alone, those plus the
     /// lexed labels of every other project .tex.
@@ -2598,6 +2888,9 @@ impl WorkspaceModel {
         self.project_dirs = opened.directories;
         self.project_scan_limited = opened.scan_limited;
         self.files_revision += 1;
+        // A superseded open of the same file may have released the entry
+        // this session shares with it.
+        let _ = self.registry.register(&opened.root, &opened.session);
         self.registered_sessions = vec![opened.session.clone()];
         // `capabilityBroker`/`capabilityLease` (PitexApp.swift:369-383):
         // issue readWrite for the selected path, fall back to readOnly, then
@@ -2800,7 +3093,17 @@ impl WorkspaceModel {
             return None;
         }
         self.activating = None;
-        Some(result.map(|activated| {
+        Some(result.map(|mut activated| {
+            // A tab that opened this path meanwhile owns it: show that
+            // session, never a second one for the same file.
+            if let Some(open) = self
+                .registered_sessions
+                .iter()
+                .find(|s| s.path() == activated.session.path())
+            {
+                activated.session = open.clone();
+            }
+            let _ = self.registry.register(&root, &activated.session);
             let session = activated.session.clone();
             self.apply_activate(activated);
             session
@@ -2967,6 +3270,8 @@ impl WorkspaceModel {
                     self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                 }
             }
+        } else if !self.read_write {
+            self.save_failure = Some(READ_ONLY_PROJECT.into());
         } else {
             // Through the serialized writer: it waits for an in-flight save
             // of this file and clears exactly the conflict it resolves.
@@ -3349,11 +3654,7 @@ impl WorkspaceModel {
         let Some(root) = self.project_url.clone() else { return };
         // A reply for this tab still in flight holds its session: make it
         // stale so it cannot reopen the discarded draft.
-        if self.activating.as_deref() == Some(url) {
-            self.activation_generation += 1;
-            self.activating = None;
-            self.pending_jump = None;
-        }
+        self.drop_activation_under(&[url.to_path_buf()]);
         if let Some(index) = self.registered_sessions.iter().position(|s| {
             Self::relative_path(url, &root)
                 .map(|p| s.path() == &p)
@@ -3388,6 +3689,24 @@ impl WorkspaceModel {
                     cb();
                 }
             }
+        }
+    }
+
+    /// Makes the activation in flight stale when its file is one of
+    /// `targets` or inside one. Its reply holds the path and session from
+    /// before the close or move and would bring them back; a jump parked
+    /// for it goes with it.
+    fn drop_activation_under(&mut self, targets: &[PathBuf]) {
+        let Some(activating) = self.activating.clone().map(standardize) else {
+            return;
+        };
+        if targets
+            .iter()
+            .any(|t| activating.starts_with(standardize(t.clone())))
+        {
+            self.activation_generation += 1;
+            self.activating = None;
+            self.pending_jump = None;
         }
     }
 
@@ -3491,6 +3810,9 @@ impl WorkspaceModel {
     /// Returns why the file could not be written.
     pub fn create_document(&mut self, format: NewDocumentFormat, sink: Sender<WorkspaceMessage>) -> Option<String> {
         let root = self.project_url.clone()?;
+        if !self.read_write {
+            return Some(READ_ONLY_PROJECT.into());
+        }
         // Name choice and write as one step against a remote sync commit —
         // the ticket ends with the write so `activate_document` can take
         // its own later.
@@ -3523,6 +3845,9 @@ impl WorkspaceModel {
         sink: Sender<WorkspaceMessage>,
     ) -> Option<String> {
         let root = self.project_url.clone()?;
+        if !self.read_write {
+            return Some(READ_ONLY_PROJECT.into());
+        }
         let written = {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
             template.add_document(&root)
@@ -3554,6 +3879,12 @@ impl WorkspaceModel {
                     sort_files(&mut self.project_files);
                     self.files_revision += 1;
                 }
+                // An open tab of the destination still holds what the file
+                // held before: a clean one takes the saved text, one with
+                // unsaved edits gets a conflict to resolve.
+                if Self::relative_path(&url, &root).is_ok_and(|rel| rel != snapshot.path) {
+                    self.process_disk_change(&url, true);
+                }
                 self.activate_document(url, sink);
             }
         }
@@ -3581,13 +3912,11 @@ impl WorkspaceModel {
                 if line.trim().is_empty() {
                     return line.to_string();
                 }
+                // Comment adds a bare `%`, so uncomment removes only that:
+                // toggling twice gives back the exact line.
                 if all_commented {
                     if let Some(idx) = line.find('%') {
-                        let mut result = format!("{}{}", &line[..idx], &line[idx + 1..]);
-                        if result.starts_with(' ') {
-                            result.remove(0);
-                        }
-                        return result;
+                        return format!("{}{}", &line[..idx], &line[idx + 1..]);
                     }
                     return line.to_string();
                 }
@@ -3735,6 +4064,9 @@ impl WorkspaceModel {
             }
             if snapshot.save_state != DocumentSaveState::Dirty {
                 continue;
+            }
+            if !self.read_write {
+                return Some(READ_ONLY_PROJECT.into());
             }
             // Synchronous — builds and agent runs need the files on disk
             // before they start — but serialized behind any in-flight save.
@@ -4265,69 +4597,61 @@ impl WorkspaceModel {
     }
 
     /// `refreshTodos` — scans every project .tex file. The active document
-    /// parses its live snapshot (unsaved edits included) keyed by revision;
-    /// other files cache on mtime so unchanged files are not re-read.
+    /// and every tab with unsaved changes parse their live text, cached on
+    /// that text; other files cache on mtime so unchanged files are not
+    /// re-read.
     fn refresh_todos(&mut self) {
-        // project_files are standardized at discovery; the active URL may
-        // come from a raw root.join — normalize before comparing (same
-        // rule as open_todo/edit_todo).
-        let active_url = self
-            .active_document_url
-            .as_ref()
-            .map(|u| standardize(u.clone()));
-        let active_key = (
-            0,
-            self.document_snapshot
-                .as_ref()
-                .map(|s| s.revision)
-                .unwrap_or(0),
-        );
+        // project_files are standardized at discovery; the active URL and
+        // session paths may not be, so every key is normalized.
+        let mut live: HashMap<PathBuf, DocumentText> = HashMap::new();
+        if let Some(root) = &self.project_url {
+            for session in &self.registered_sessions {
+                let snapshot = session.snapshot();
+                if snapshot.save_state != DocumentSaveState::Clean {
+                    live.insert(
+                        standardize(root.join(snapshot.path.raw_value())),
+                        snapshot.text,
+                    );
+                }
+            }
+        }
+        if let (Some(url), Some(snapshot)) = (&self.active_document_url, &self.document_snapshot) {
+            live.insert(standardize(url.clone()), snapshot.text.clone());
+        }
         let mut items = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let project_files = self.project_files.clone();
         for url in &project_files {
-            if !url
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("tex"))
-                .unwrap_or(false)
-            {
+            if !Self::is_tex(url) {
                 continue;
             }
             seen.insert(url.clone());
-            let is_active = active_url.as_deref() == Some(standardize(url.clone()).as_path());
-            let (key, parsed) = if is_active {
-                if let Some((cached_key, cached_items)) = self.todo_cache.get(url) {
-                    if *cached_key == active_key {
-                        items.extend(cached_items.iter().cloned());
-                        continue;
-                    }
+            let source = match live.get(&standardize(url.clone())) {
+                Some(text) => TodoSource::Live(text.clone()),
+                None => TodoSource::Disk(
+                    std::fs::metadata(url)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0),
+                ),
+            };
+            if let Some((cached, cached_items)) = self.todo_cache.get(url) {
+                if *cached == source {
+                    items.extend(cached_items.iter().cloned());
+                    continue;
                 }
-                let parsed = if let Some(snapshot) = self.document_snapshot.as_ref() {
-                    Self::parse_todos(snapshot.text.as_str(), url, self.project_url.as_deref())
-                } else {
+            }
+            let parsed = match &source {
+                TodoSource::Live(text) => Self::parse_todos(text, url, self.project_url.as_deref()),
+                TodoSource::Disk(_) => {
                     let disk = read_text_capped(url).unwrap_or_default();
                     Self::parse_todos(&disk, url, self.project_url.as_deref())
-                };
-                (active_key, parsed)
-            } else {
-                let mtime = std::fs::metadata(url)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let key = (mtime, 0);
-                if let Some((cached_key, cached_items)) = self.todo_cache.get(url) {
-                    if *cached_key == key {
-                        items.extend(cached_items.iter().cloned());
-                        continue;
-                    }
                 }
-                let disk = read_text_capped(url).unwrap_or_default();
-                (key, Self::parse_todos(&disk, url, self.project_url.as_deref()))
             };
-            self.todo_cache.insert(url.clone(), (key, parsed.clone()));
+            self.todo_cache
+                .insert(url.clone(), (source, parsed.clone()));
             items.extend(parsed);
         }
         self.todo_cache.retain(|path, _| seen.contains(path));
@@ -4348,31 +4672,47 @@ impl WorkspaceModel {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        let mut items = Vec::new();
-        for (index, raw_line) in text.lines().enumerate() {
-            let line = raw_line.trim_end_matches('\r');
-            if let Some((_, _, tail_start, done)) = Self::todo_marker(line) {
-                items.push(DocumentTodoItem {
-                    file: name.clone(),
-                    url: url.to_path_buf(),
-                    line: index + 1,
-                    text: line[tail_start..]
-                        .trim_start_matches([' ', '\t'])
-                        .to_string(),
-                    done,
-                });
-            }
-        }
-        items
+        Self::todo_markers(text)
+            .map(|(line, range, (_, _, tail_start, done))| DocumentTodoItem {
+                file: name.clone(),
+                url: url.to_path_buf(),
+                line,
+                text: text[range].trim_end_matches(['\r', '\n'])[tail_start..]
+                    .trim_start_matches([' ', '\t'])
+                    .to_string(),
+                done,
+            })
+            .collect()
     }
 
-    /// `todoMarker` — locates `% TODO:`/`% DONE:` in a line like the Swift
-    /// version: any `%` can introduce the comment (so trailing
-    /// `code % TODO: x` lines count), spaces/tabs may follow it. Returns
-    /// (percent, keyword and text-tail byte offsets, done flag).
-    fn todo_marker(line: &str) -> Option<(usize, usize, usize, bool)> {
+    /// Every task comment in `text` as (1-based line, byte range of the line
+    /// with its break, `todo_marker`). The pane and the edits both read this,
+    /// so an edit acts only on a row the pane can list.
+    fn todo_markers(
+        text: &str,
+    ) -> impl Iterator<Item = (usize, std::ops::Range<usize>, (usize, usize, usize, bool))> + '_
+    {
+        let mut comments = TexCommentScan::default();
+        let mut start = 0;
+        text.split_inclusive('\n')
+            .enumerate()
+            .filter_map(move |(index, chunk)| {
+                let range = start..start + chunk.len();
+                start = range.end;
+                let line = chunk.trim_end_matches(['\r', '\n']);
+                let comment = comments.comment_start(line)?;
+                Self::todo_marker(line, comment).map(|marker| (index + 1, range, marker))
+            })
+    }
+
+    /// `todoMarker` — locates `% TODO:`/`% DONE:` in the comment of a line
+    /// that starts at byte `comment`: any `%` in it can introduce the
+    /// marker (so trailing `code % TODO: x` lines count), spaces/tabs may
+    /// follow it. Returns (percent, keyword and text-tail byte offsets, done
+    /// flag).
+    fn todo_marker(line: &str, comment: usize) -> Option<(usize, usize, usize, bool)> {
         let bytes = line.as_bytes();
-        let mut search = 0usize;
+        let mut search = comment;
         while let Some(pos) = line[search..].find('%') {
             let at = search + pos;
             let mut cursor = at + 1;
@@ -4389,23 +4729,6 @@ impl WorkspaceModel {
         None
     }
 
-    /// `todoLineBounds` — byte range of the 1-based line plus its newline
-    /// (when present), matching the Swift helper's NSString semantics.
-    fn todo_line_bounds(text: &str, line: usize) -> Option<(usize, usize)> {
-        if line == 0 {
-            return None;
-        }
-        let mut start = 0usize;
-        for (n, chunk) in text.split_inclusive('\n').enumerate() {
-            let end = start + chunk.len();
-            if n + 1 == line {
-                return Some((start, end));
-            }
-            start = end;
-        }
-        None
-    }
-
     /// Ranged transform for a todo mutation: the byte range of `text` to
     /// replace and its replacement, like `toggleLineCommentTransform`.
     /// `None` when the line no longer holds the item's marker.
@@ -4414,11 +4737,11 @@ impl WorkspaceModel {
         item: &DocumentTodoItem,
         edit: &TodoLineEdit,
     ) -> Option<(std::ops::Range<usize>, String)> {
-        let (start, end) = Self::todo_line_bounds(text, item.line)?;
-        let line = &text[start..end];
+        let (_, range, (percent, keyword_start, tail_start, done)) =
+            Self::todo_markers(text).find(|(line, ..)| *line == item.line)?;
+        let (start, end) = (range.start, range.end);
+        let line = &text[range];
         let content_len = line.trim_end_matches(['\r', '\n']).len();
-        // The first marker wins — same scan order as `todo_marker`.
-        let (percent, keyword_start, tail_start, done) = Self::todo_marker(line)?;
         let body = line[tail_start..content_len].trim_start_matches([' ', '\t']);
         if done != item.done || body != item.text {
             return None;
@@ -4464,11 +4787,30 @@ impl WorkspaceModel {
         })
     }
 
-    /// Rewrites a non-active file: reads disk, applies `transform` (`None`
-    /// leaves the file alone), saves atomically against the read baseline,
-    /// then runs the usual external-change pass so a clean open session
-    /// adopts it. A dirty session for the file refuses the write.
+    /// Rewrites a non-active project file: the one write step of Replace
+    /// all, Rename Label, TODO rows and reference updates. It checks, as it
+    /// writes, the project's write lease and that `url`, links and linked
+    /// folders resolved, still leads into the project: one put in place
+    /// since the file was listed would carry the write out of it.
     fn transform_file_on_disk(
+        &mut self,
+        url: &Path,
+        transform: impl FnOnce(&str) -> Option<String>,
+    ) -> DiskTransform {
+        if !self.read_write {
+            return DiskTransform::ReadOnly;
+        }
+        if !self.project_url.as_ref().is_some_and(|root| Self::relative_path(url, root).is_ok()) {
+            return DiskTransform::Outside;
+        }
+        self.rewrite_on_disk(url, transform)
+    }
+
+    /// Reads `url`, applies `transform` (`None` leaves the file alone),
+    /// saves atomically against the read baseline, then runs the usual
+    /// external-change pass so a clean open session adopts it. A dirty
+    /// session for the file refuses the write.
+    fn rewrite_on_disk(
         &mut self,
         url: &Path,
         transform: impl FnOnce(&str) -> Option<String>,
@@ -4579,22 +4921,31 @@ impl WorkspaceModel {
     /// Replace all in `files`, each with the `text_hash` of the text its
     /// preview searched. A file whose current text no longer has that hash
     /// is left alone and reported as changed, so only previewed text changes.
+    /// So is a file whose listed path no longer resolves to itself: files
+    /// are listed by their real paths, so a link put in place since the
+    /// preview leads to another file, even one with the previewed bytes.
     /// The active document comes back as one editor edit; every other
     /// file goes through the safe disk path, which skips unsaved sessions.
     /// `editor_text` is the active buffer's text: its edit's offsets must
     /// match the buffer, which can run ahead of the session snapshot while
-    /// an edit is pending.
+    /// an edit is pending. A project opened read-only changes nothing.
     pub fn replace_in_project(
         &mut self,
         files: &[(PathBuf, DiskContentHash)],
         options: &SearchOptions,
         replacement: &str,
         editor_text: Option<String>,
-    ) -> Result<ProjectReplace, InvalidPattern> {
-        let compiled = CompiledSearch::compile(options)?;
+    ) -> Result<ProjectReplace, ReplaceError> {
+        if !self.read_write {
+            return Err(ReplaceError::ReadOnly);
+        }
+        let compiled = CompiledSearch::compile(options).map_err(ReplaceError::InvalidPattern)?;
         let mut done = ProjectReplace::default();
         // A preview can outlive its project: write only the open project's files.
-        let files: Vec<_> = files.iter().filter(|(url, _)| self.project_files.contains(url)).collect();
+        let files: Vec<_> = {
+            let listed: HashSet<&PathBuf> = self.project_files.iter().collect();
+            files.iter().filter(|(url, _)| listed.contains(url)).collect()
+        };
         for (url, previewed) in files {
             if self.is_active_document(url) {
                 let Some(text) = editor_text.clone().or_else(|| self.live_text(url)) else { continue };
@@ -4608,6 +4959,10 @@ impl WorkspaceModel {
                     done.files += 1;
                     done.matches += count;
                 }
+                continue;
+            }
+            if standardize(url.clone()) != *url {
+                done.changed.push(url.clone());
                 continue;
             }
             let (mut count, mut changed) = (0, false);
@@ -4625,13 +4980,75 @@ impl WorkspaceModel {
                     done.matches += count;
                 }
                 DiskTransform::Dirty => done.skipped.push(url.clone()),
-                DiskTransform::Failed => done.failed.push(url.clone()),
+                DiskTransform::Failed | DiskTransform::ReadOnly | DiskTransform::Outside => done.failed.push(url.clone()),
                 DiskTransform::Unchanged if changed => done.changed.push(url.clone()),
                 DiskTransform::Unchanged => {}
             }
         }
         self.push_remote();
         Ok(done)
+    }
+
+    /// One file of a project-wide rewrite (Replace all, Rename Label) that
+    /// is not the active document, from plain data so a worker thread can
+    /// run it: the reads, hashing and syncs stay off the main loop. The
+    /// caller checks the write lease, stops when the project closes, and on
+    /// the main thread runs `record_disk_writes` and `process_disk_change`
+    /// for a written file (`files == 1`). The checks are
+    /// `transform_file_on_disk`'s, made as the file is written: `url` still
+    /// resolves to itself inside `root`, and the session `registry` holds
+    /// for it now, one opened after the rewrite started included, has no
+    /// unsaved or conflicted edits.
+    pub fn rewrite_closed_file(
+        root: &Path,
+        url: &Path,
+        registry: &DocumentSessionRegistry,
+        rewrite: impl FnOnce(&str) -> Rewrite,
+    ) -> ProjectReplace {
+        let mut done = ProjectReplace::default();
+        if standardize(url.to_path_buf()) != url {
+            done.changed.push(url.to_path_buf());
+            return done;
+        }
+        let Ok(relative) = Self::relative_path(url, root) else {
+            done.failed.push(url.to_path_buf());
+            return done;
+        };
+        let _write_gate = remote_core::MirrorWrites::shared().ticket();
+        let open = registry.session(root, &relative).ok().flatten();
+        if open.is_some_and(|session| session.snapshot().save_state != DocumentSaveState::Clean) {
+            done.skipped.push(url.to_path_buf());
+            return done;
+        }
+        let Ok(disk) = Self::read_exact_utf8(url) else {
+            done.failed.push(url.to_path_buf());
+            return done;
+        };
+        let (new_text, count) = match rewrite(&disk) {
+            Rewrite::Changed => {
+                done.changed.push(url.to_path_buf());
+                return done;
+            }
+            Rewrite::Unchanged => return done,
+            Rewrite::Write(new_text, count) => (new_text, count),
+        };
+        match AtomicDocumentStore::new().save(&new_text, url, Some(DiskContentHash::hashing(&disk))) {
+            DocumentSaveOutcome::Saved(_) => {
+                done.files = 1;
+                done.matches = count;
+            }
+            _ => done.failed.push(url.to_path_buf()),
+        }
+        done
+    }
+
+    /// Files a worker rewrote outside the model: an SSH project uploads
+    /// them, as it does `rewrite_on_disk`'s.
+    pub fn record_disk_writes(&mut self, urls: &[PathBuf]) {
+        if self.remote.is_some() {
+            self.pending_disk_uploads.extend(urls.iter().cloned());
+        }
+        self.push_remote();
     }
 
     /// Go to Definition for the reference at `utf8_offset` of the active
@@ -4764,6 +5181,9 @@ impl WorkspaceModel {
     /// Rename Label, first step: the checks that read no file, then every
     /// project .tex file but the active one with its `live_text`.
     pub fn rename_label_inputs(&self, old: &str, new: &str) -> Result<Vec<(PathBuf, Option<String>)>, RenameError> {
+        if !self.read_write {
+            return Err(RenameError::ReadOnly);
+        }
         if !ProjectLanguageIndex::is_valid_label(new) {
             return Err(RenameError::Invalid);
         }
@@ -4803,6 +5223,44 @@ impl WorkspaceModel {
         editor_text: Option<String>,
         users: Vec<PathBuf>,
     ) -> Result<ProjectReplace, RenameError> {
+        let mut done = self.rename_label_active(old, new, editor_text, &users)?;
+        if new == old {
+            return Ok(done);
+        }
+        for url in users {
+            let mut count = 0;
+            match self.transform_file_on_disk(&url, |disk| {
+                let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
+                count = n;
+                (n > 0).then_some(new_text)
+            }) {
+                DiskTransform::Saved => {}
+                DiskTransform::Dirty => {
+                    done.skipped.push(url);
+                    continue;
+                }
+                DiskTransform::Failed | DiskTransform::ReadOnly | DiskTransform::Outside => {
+                    done.failed.push(url);
+                    continue;
+                }
+                DiskTransform::Unchanged => continue,
+            }
+            done.files += 1;
+            done.matches += count;
+        }
+        self.push_remote();
+        Ok(done)
+    }
+
+    /// Rename Label's checks and the active document's edits, without the
+    /// disk writes of `users`, which the app runs off the main thread.
+    pub fn rename_label_active(
+        &self,
+        old: &str,
+        new: &str,
+        editor_text: Option<String>,
+        users: &[PathBuf],
+    ) -> Result<ProjectReplace, RenameError> {
         let mut done = ProjectReplace::default();
         if new == old {
             return Ok(done);
@@ -4830,28 +5288,6 @@ impl WorkspaceModel {
                 done.matches += done.active_edits.len();
             }
         }
-        for url in users {
-            let mut count = 0;
-            match self.transform_file_on_disk(&url, |disk| {
-                let (new_text, n) = ProjectLanguageIndex::rename_label(disk, old, new);
-                count = n;
-                (n > 0).then_some(new_text)
-            }) {
-                DiskTransform::Saved => {}
-                DiskTransform::Dirty => {
-                    done.skipped.push(url);
-                    continue;
-                }
-                DiskTransform::Failed => {
-                    done.failed.push(url);
-                    continue;
-                }
-                DiskTransform::Unchanged => continue,
-            }
-            done.files += 1;
-            done.matches += count;
-        }
-        self.push_remote();
         Ok(done)
     }
 
@@ -4921,7 +5357,12 @@ impl WorkspaceModel {
     /// Appends BibTeX `entries` to `url`, which the editor is not showing:
     /// into its session while that holds unsaved edits, else on disk,
     /// creating the file when missing. True when the file was created.
+    /// The library may lie outside the project (linked, or found on
+    /// BIBINPUTS), so of the project's write checks only the lease applies.
     pub fn append_bibliography(&mut self, url: &Path, entries: &[String]) -> Result<bool, String> {
+        if !self.read_write {
+            return Err(READ_ONLY_PROJECT.into());
+        }
         let failed = || format!("{} could not be written", url.display());
         if let Some(snapshot) = self.open_session_snapshot(url).filter(|s| s.save_state != DocumentSaveState::Clean) {
             let session = self.session_for_url(url).filter(|_| snapshot.save_state == DocumentSaveState::Dirty);
@@ -4933,12 +5374,12 @@ impl WorkspaceModel {
             return Ok(false);
         }
         if url.exists() {
-            return match self.transform_file_on_disk(url, |disk| Some(BibliographyImport::appending(entries, disk))) {
+            return match self.rewrite_on_disk(url, |disk| Some(BibliographyImport::appending(entries, disk))) {
                 DiskTransform::Saved => {
                     self.push_remote();
                     Ok(false)
                 }
-                DiskTransform::Dirty | DiskTransform::Unchanged | DiskTransform::Failed => Err(failed()),
+                _ => Err(failed()),
             };
         }
         let outcome = {
@@ -5948,11 +6389,30 @@ impl WorkspaceModel {
             .collect()
     }
 
-    /// Closes open documents matching or inside `targets` and unpins a trashed
-    /// main file.
-    pub fn close_documents_under(&mut self, targets: &[PathBuf]) {
+    /// Open documents under `targets` with their revisions: the state the
+    /// user agreed to discard when they confirmed replacing or trashing them.
+    pub fn open_revisions_under(&self, targets: &[PathBuf]) -> Vec<(PathBuf, u64)> {
         let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
-        let to_close: Vec<PathBuf> = self
+        self.open_documents
+            .iter()
+            .filter(|url| {
+                let norm = standardize((*url).clone());
+                std_targets.iter().any(|t| norm == *t || norm.starts_with(t))
+            })
+            .filter_map(|url| Some((url.clone(), self.open_session_snapshot(url)?.revision)))
+            .collect()
+    }
+
+    /// Closes open documents matching or inside `targets` and unpins a trashed
+    /// main file. `agreed` is what `open_revisions_under` returned when the
+    /// user confirmed: a document with unsaved edits made after that (the
+    /// window stays editable while a worker runs) stays open with the disk
+    /// change recorded as a conflict, never dropped.
+    pub fn close_documents_under(&mut self, targets: &[PathBuf], agreed: &[(PathBuf, u64)]) {
+        let std_targets: Vec<PathBuf> = targets.iter().cloned().map(standardize).collect();
+        // Also a file that has no tab yet but is still being opened.
+        self.drop_activation_under(&std_targets);
+        let under: Vec<PathBuf> = self
             .open_documents
             .iter()
             .filter(|url| {
@@ -5961,8 +6421,16 @@ impl WorkspaceModel {
             })
             .cloned()
             .collect();
-        for url in to_close {
-            self.close_document(&url);
+        for url in under {
+            let edited_since = self.open_session_snapshot(&url).is_some_and(|s| {
+                s.save_state != DocumentSaveState::Clean
+                    && !agreed.iter().any(|(seen, revision)| *seen == url && *revision == s.revision)
+            });
+            if edited_since {
+                self.process_disk_change(&url, true);
+            } else {
+                self.close_document(&url);
+            }
         }
         if let Some(pinned) = &self.pinned_build_target {
             let norm = standardize(pinned.clone());
@@ -5981,6 +6449,10 @@ impl WorkspaceModel {
             .iter()
             .map(|(old, new)| (standardize(old.clone()), standardize(new.clone())))
             .collect();
+        // Before any session is rekeyed: a reply for a moved file would
+        // reopen it under its old path.
+        let moved_from: Vec<PathBuf> = norm_moves.iter().map(|(old, _)| old.clone()).collect();
+        self.drop_activation_under(&moved_from);
         let remap_path = |url: &Path| -> Option<PathBuf> {
             let norm = standardize(url.to_path_buf());
             for (old, new) in &norm_moves {
@@ -7338,7 +7810,7 @@ impl WorkspaceModel {
             .map(|rel| rel.raw_value().to_string())
             .collect();
         let targets = clean_targets(&stem, &sources);
-        remove_build_outputs(&root, &targets);
+        let kept = remove_build_outputs(&root, &targets);
         if let (Some(remote), Some(sink)) = (&self.remote, self.sink()) {
             let sync = remote.sync.clone();
             let root = remote.sync.mirror.directory.clone();
@@ -7354,6 +7826,12 @@ impl WorkspaceModel {
         self.terminal_feed(format!(
             "\u{1b}[90mcleaned generated files for {stem}\u{1b}[0m\r\n"
         ));
+        if !kept.is_empty() {
+            self.terminal_feed(format!(
+                "\u{1b}[31mcould not remove: {}\u{1b}[0m\r\n",
+                kept.join(", ")
+            ));
+        }
         self.console_section = ConsoleSection::Terminal;
         self.bottom_panel_visible = true;
     }
@@ -7688,10 +8166,16 @@ impl WorkspaceModel {
             .map_err(|_| WorkspaceOpenError::OutsideProject)?;
         // `NormalizedRelativePath` is a POSIX path and rejects '\', so the
         // components rejoin with '/' regardless of the platform separator.
+        // A lossy spelling would give `x<ff>.tex` the key of a real
+        // `x\u{FFFD}.tex`, and its save would land on that file.
         let raw = relative
             .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
+            .map(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .ok_or(WorkspaceOpenError::UnsupportedFileName)
+            })
+            .collect::<Result<Vec<_>, _>>()?
             .join("/");
         NormalizedRelativePath::new(&raw).map_err(|_| WorkspaceOpenError::OutsideProject)
     }
@@ -7704,7 +8188,7 @@ impl WorkspaceModel {
         if data.len() as u64 > MAX_TEXT_BYTES {
             return Err(WorkspaceOpenError::UnreadableProject);
         }
-        String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
+        decode_text(data)
     }
 
     fn project_file(url: &Path, root: &Path) -> Result<ProjectFile, WorkspaceOpenError> {
@@ -7749,18 +8233,132 @@ fn file_len(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|meta| meta.len())
 }
 
-/// `None` when the file is missing, unreadable, not UTF-8, or larger than
-/// `MAX_TEXT_BYTES`. Callers that lex a whole project must not allocate a
-/// multi-gigabyte `.tex` or `.bib`.
+/// `None` when the file is missing, unreadable, not text by `decode_text`,
+/// or larger than `MAX_TEXT_BYTES`. Callers that lex a whole project must
+/// not allocate a multi-gigabyte `.tex` or `.bib`.
 fn read_text_capped(path: &Path) -> Option<String> {
-    String::from_utf8(read_bytes_capped(path, MAX_TEXT_BYTES)?).ok()
+    decode_text(read_bytes_capped(path, MAX_TEXT_BYTES)?).ok()
+}
+
+/// The text a source holds: UTF-8 without a NUL. The editor cannot show a
+/// NUL, so such a file (UTF-16 saved without a BOM is full of them) would
+/// open blank and its first save would replace it.
+fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
+    if data.contains(&0) {
+        return Err(WorkspaceOpenError::UnsupportedText);
+    }
+    String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
+}
+
+/// Environments whose body TeX prints as is, `%` included.
+const VERBATIM_ENVIRONMENTS: [&str; 7] = [
+    "verbatim",
+    "verbatim*",
+    "Verbatim",
+    "Verbatim*",
+    "lstlisting",
+    "minted",
+    "comment",
+];
+
+/// Where TeX starts a comment, one line at a time. A `%` starts one unless
+/// an odd run of backslashes escapes it or it is printed: inside `\verb`, a
+/// `\url`/`\href` address, or a verbatim environment, which can span lines.
+#[derive(Default)]
+pub(crate) struct TexCommentScan {
+    /// The open verbatim environment.
+    verbatim: Option<String>,
+}
+
+impl TexCommentScan {
+    /// Byte offset of the `%` that starts `line`'s comment. Feed every line
+    /// in order, without its line break.
+    pub(crate) fn comment_start(&mut self, line: &str) -> Option<usize> {
+        let bytes = line.as_bytes();
+        let mut p = 0;
+        while p < bytes.len() {
+            if let Some(open) = &self.verbatim {
+                let end = (bytes[p] == b'\\')
+                    .then(|| environment(line, p, "end"))
+                    .flatten();
+                match end {
+                    Some((name, next)) if name == open.as_str() => {
+                        self.verbatim = None;
+                        p = next;
+                    }
+                    _ => p += 1,
+                }
+                continue;
+            }
+            match bytes[p] {
+                b'%' => return Some(p),
+                b'\\' => p = self.skip_command(line, p),
+                _ => p += 1,
+            }
+        }
+        None
+    }
+
+    /// Past the command at `line[p]`, a backslash: its printed argument, or
+    /// the one character a control symbol like `\%` escapes.
+    fn skip_command(&mut self, line: &str, p: usize) -> usize {
+        let bytes = line.as_bytes();
+        let rest = &line[p + 1..];
+        if let Some((name, next)) = environment(line, p, "begin") {
+            if VERBATIM_ENVIRONMENTS.contains(&name) {
+                self.verbatim = Some(name.to_string());
+                return next;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("verb") {
+            let star = usize::from(after.starts_with('*'));
+            let open = p + 5 + star;
+            if let Some(&delimiter) = bytes.get(open).filter(|b| !b.is_ascii_alphabetic()) {
+                let close = bytes[open + 1..].iter().position(|&b| b == delimiter);
+                return close.map_or(bytes.len(), |at| open + 2 + at);
+            }
+        }
+        for address in ["url{", "href{"] {
+            if rest.starts_with(address) {
+                let mut q = p + address.len();
+                let mut depth = 0;
+                while q < bytes.len() {
+                    match bytes[q] {
+                        b'\\' => q += 1,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return q + 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    q += 1;
+                }
+                return bytes.len();
+            }
+        }
+        p + 1 + rest.chars().next().map_or(0, char::len_utf8)
+    }
+}
+
+/// `\begin{name}`/`\end{name}` (per `keyword`) at the backslash `line[p]`:
+/// the name and the offset after its `}`.
+fn environment<'a>(line: &'a str, p: usize, keyword: &str) -> Option<(&'a str, usize)> {
+    let after = line[p..].strip_prefix('\\')?.strip_prefix(keyword)?;
+    let after = after.trim_start_matches([' ', '\t']).strip_prefix('{')?;
+    let name = &after[..after.find('}')?];
+    Some((name, line.len() - after.len() + name.len() + 1))
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    if file_len(path)? > limit {
+    let file = open_regular_file(path).ok()?;
+    if file.metadata().ok()?.len() > limit {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut data).ok()?;
     (data.len() as u64 <= limit).then_some(data)
 }
 
@@ -7870,13 +8468,29 @@ fn directory_identity(path: &Path, meta: &std::fs::Metadata) -> Option<(u64, u64
     }
 }
 
+// Required to open a directory. Without it `CreateFile` rejects the path.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
 #[cfg(windows)]
 fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
+    windows_handle_identity(path, FILE_FLAG_BACKUP_SEMANTICS)
+}
+
+/// Volume serial and file index of the entry at `path` itself, a link or
+/// junction included (never its target), so two names are one entry only
+/// when the file system says so: a case-sensitive folder can hold both
+/// `a.tex` and `A.tex`.
+#[cfg(windows)]
+pub(crate) fn windows_entry_identity(path: &Path) -> Option<(u64, u64)> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    windows_handle_identity(path, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+}
+
+#[cfg(windows)]
+fn windows_handle_identity(path: &Path, flags: u32) -> Option<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-
-    // Required to open a directory. Without it `CreateFile` rejects the path.
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
     #[repr(C)]
     struct Filetime {
@@ -7907,7 +8521,7 @@ fn windows_directory_identity(path: &Path) -> Option<(u64, u64)> {
 
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .custom_flags(flags)
         .open(path)
         .ok()?;
     let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
@@ -8351,18 +8965,25 @@ fn clean_targets(stem: &str, sources: &[String]) -> Vec<String> {
 
 /// Removes `targets` under `root`. A file target must be a regular file and
 /// a folder target a real folder: a link or another kind of entry with an
-/// output's name is the user's.
-fn remove_build_outputs(root: &Path, targets: &[String]) {
+/// output's name is the user's. Returns the targets it could not remove.
+fn remove_build_outputs(root: &Path, targets: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
     for target in targets {
         let folder = target.strip_suffix('/');
         let path = root.join(folder.unwrap_or(target));
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if folder.is_some() && meta.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
+        let removed = if folder.is_some() && meta.is_dir() {
+            std::fs::remove_dir_all(&path)
         } else if folder.is_none() && meta.is_file() {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path)
+        } else {
+            continue;
+        };
+        if removed.is_err() {
+            kept.push(target.clone());
         }
     }
+    kept
 }
 
 #[cfg(all(test, unix))] // the test links a file, which needs privileges on Windows
@@ -8408,6 +9029,30 @@ mod clean_outputs {
             assert!(root.join(rel).exists(), "{rel} is kept");
         }
         assert!(root.join("thesis/main.log").is_symlink(), "a link is the user's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Clean names every output it could not remove instead of dropping it.
+    #[test]
+    fn clean_reports_outputs_it_could_not_remove() {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-clean-kept-{}-{nanos}", std::process::id()));
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("_minted-main")).unwrap();
+        std::fs::write(locked.join("main.aux"), "x").unwrap();
+        std::fs::write(root.join("main.log"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let targets = ["locked/main.aux".to_string(), "locked/_minted-main/".to_string(), "main.log".to_string(), "gone.pdf".to_string()];
+        let kept = remove_build_outputs(&root, &targets);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !locked.join("main.aux").exists() {
+            // Running as root ignores the folder's mode: nothing to check.
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        assert_eq!(kept, ["locked/main.aux", "locked/_minted-main/"]);
+        assert!(!root.join("main.log").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -8468,6 +9113,27 @@ mod line_comment {
         // One that ends at the start of the next line leaves that line alone.
         assert_eq!(toggled("éa\nbeta", (0, 3)), (0..3, "%éa\n".into()));
         assert_eq!(toggled("%alpha\n%beta", (0, 8)), (0..12, "alpha\nbeta".into()));
+    }
+
+    /// LW-30: Toggle Line Comment inserts a bare `%`, so a second toggle
+    /// gives back the exact bytes, indentation and comment spacing included.
+    #[test]
+    fn toggling_twice_restores_the_exact_lines() {
+        for text in [
+            "    code",
+            "\tcode",
+            "code",
+            "  \t mixed",
+            "    a\n\tb\n\n  c",
+            "\\begin{verbatim}\n    indented example\n\\end{verbatim}",
+            "% a comment\n%  two spaces",
+        ] {
+            let all = |text: &str| (0, text.encode_utf16().count());
+            let (range, once) = toggled(text, all(text));
+            assert_eq!(range, 0..text.len());
+            let (_, twice) = toggled(&once, all(&once));
+            assert_eq!(twice, text, "via {once:?}");
+        }
     }
 }
 

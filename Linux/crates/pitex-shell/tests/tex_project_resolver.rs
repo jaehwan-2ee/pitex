@@ -369,3 +369,82 @@ fn dotted_names_resolve_tex_bib_root_and_graphics() {
     assert_eq!(children, ["sections/3.1.tex", "macros.def", "figs/plot.tikz", "refs.2024.bib", "figs/fig3.1.pdf"]);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// `call`'s result, or a failure when it does not return in time: a resolver
+/// read that waits for a FIFO writer never returns.
+#[cfg(unix)]
+fn within<T: Send + 'static>(what: &str, call: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} waited for a FIFO writer"))
+}
+
+#[cfg(unix)]
+#[test]
+fn resolver_skips_fifos_without_waiting_for_a_writer() {
+    use std::os::unix::fs::symlink;
+    let root = temp_dir("fifo");
+    let main = write(
+        &root.join("main.tex"),
+        "\\documentclass{article}\n\\begin{document}\n\\input{pipe}\n\\input{linked}\n\\includegraphics{figure}\n\\includegraphics{picture}\n\\end{document}\n",
+    );
+    let chapter = write(&root.join("chapters/real.tex"), "\\section{Real}\n");
+    write(&root.join("figs/picture.pdf"), "pdf fixture");
+    symlink("chapters/real.tex", root.join("linked.tex")).unwrap();
+    symlink("figs/picture.pdf", root.join("picture.pdf")).unwrap();
+    for fifo in ["pipe.tex", "figure.pdf", "stray.tex"] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(root.join(fifo))
+            .status()
+            .unwrap()
+            .success());
+    }
+    let stray = root.join("stray.tex");
+    let files = vec![main.clone(), stray.clone(), chapter.clone()];
+
+    // A FIFO among the project's files, opened as the active document.
+    let (active, listed) = (stray.clone(), files.clone());
+    let resolved = within("resolve", move || {
+        TeXProjectResolver::new().resolve(Some(&active), &listed, None)
+    });
+    assert_eq!(resolved, Ok(Some(main.clone())));
+
+    // A FIFO an \input names; a link to an ordinary file still resolves.
+    let named = main.clone();
+    let direct = within("direct_dependencies", move || {
+        TeXProjectResolver::new().direct_dependencies(&named)
+    });
+    assert_eq!(direct, vec![chapter.clone()]);
+
+    // A FIFO an \includegraphics names.
+    let (named, project_root, listed) = (main.clone(), root.clone(), files.clone());
+    let project = within("document_project", move || {
+        TeXProjectResolver::new().document_project(
+            Some(&named),
+            Some(&named),
+            Some(&project_root),
+            &listed,
+        )
+    });
+    assert_eq!(project.tree[0].path, "main.tex");
+
+    let named = main.clone();
+    let inputs = within("submission_inputs", move || {
+        TeXProjectResolver::new().submission_inputs(&named)
+    });
+    assert_eq!(inputs.missing_inputs, ["pipe"]);
+    assert_eq!(inputs.missing_figures, ["figure"]);
+    for linked in ["linked.tex", "picture.pdf"] {
+        assert!(
+            inputs
+                .files
+                .contains(&standardize(root.clone()).join(linked)),
+            "{linked} not in {:?}",
+            inputs.files
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
