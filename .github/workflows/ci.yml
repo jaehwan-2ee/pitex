@@ -302,7 +302,7 @@ jobs:
           hdiutil attach -readonly -nobrowse -mountpoint "$preview_dir/dmg" \
             "$preview_dir/$preview_dmg" > "$preview_dir/mount.log"
           python3 Tools/check-embedded-preview-macos.py build/Build/Products/Release \
-            "$preview_dir/dmg/Pitex.app/Contents/Helpers/PreviewEngine" "$GITHUB_WORKSPACE"
+            "$preview_dir/dmg/Pitex.app/Contents/Helpers" "$GITHUB_WORKSPACE"
       - name: Native completion checks
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 Tools/check-native-completion.py build/Build/Products/Release
