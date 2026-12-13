@@ -907,7 +907,7 @@ public actor BuildOrchestrator {
         // machine's build may be using its own, and its pid means nothing here.
         // shortcut: one pid space per machine name, so a backup written from another
         // pid namespace here looks abandoned; add a namespace tag if both build one project.
-        let prefix = ".\(url.lastPathComponent).pitex-restore-\(Self.backupHost)-"
+        let prefix = Self.keptPDFBackupPrefix(url)
         for name in (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(prefix) {
             guard let pid = pid_t(name.dropFirst(prefix.count)), pid > 0,
                   pid != ProcessInfo.processInfo.processIdentifier,
@@ -918,11 +918,20 @@ public actor BuildOrchestrator {
     }
 
     /// Where this process keeps its copy of a PDF over the cap during a build:
-    /// named for the machine and the process that wrote it.
+    /// named for the PDF, the machine and the process that wrote it.
     public static func keptPDFBackup(_ url: URL) -> URL {
         url.deletingLastPathComponent().appendingPathComponent(
-            ".\(url.lastPathComponent).pitex-restore-\(Self.backupHost)-\(ProcessInfo.processInfo.processIdentifier)"
+            keptPDFBackupPrefix(url) + "\(ProcessInfo.processInfo.processIdentifier)"
         )
+    }
+
+    /// The PDF's name enters as a fixed-length hash (FNV-1a, the same in
+    /// every process), so a backup of a PDF with a 255-byte name still fits
+    /// the file system's name limit.
+    private static func keptPDFBackupPrefix(_ url: URL) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in url.lastPathComponent.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        return ".pitex-restore-\(String(hash, radix: 16))-\(backupHost)-"
     }
 
     private func preserveKeptPDF(_ url: URL, _ snapshot: inout PDFSnapshot) throws {
