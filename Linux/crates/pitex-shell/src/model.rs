@@ -351,6 +351,15 @@ enum DiskTransform {
     Failed,
 }
 
+/// What a file's cached TODO rows were parsed from.
+#[derive(PartialEq)]
+enum TodoSource {
+    /// An open tab's text; equal text gives equal rows.
+    Live(DocumentText),
+    /// The file on disk at this mtime (ms).
+    Disk(u128),
+}
+
 /// One file's project-search hits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSearchFile {
@@ -2171,7 +2180,7 @@ pub struct WorkspaceModel {
     pub(crate) git_diff_seq: Cell<u64>,
     /// `todoCache` — per-file (mtime | snapshot-revision, items) entries so
     /// a per-keystroke refresh only re-parses the file that changed.
-    todo_cache: HashMap<PathBuf, ((u128, u64), Vec<DocumentTodoItem>)>,
+    todo_cache: HashMap<PathBuf, (TodoSource, Vec<DocumentTodoItem>)>,
     /// `\ref` completion candidates: the indexed labels of the build
     /// root's tree, or with the active file indexed alone, those plus the
     /// lexed labels of every other project .tex.
@@ -4277,69 +4286,61 @@ impl WorkspaceModel {
     }
 
     /// `refreshTodos` — scans every project .tex file. The active document
-    /// parses its live snapshot (unsaved edits included) keyed by revision;
-    /// other files cache on mtime so unchanged files are not re-read.
+    /// and every tab with unsaved changes parse their live text, cached on
+    /// that text; other files cache on mtime so unchanged files are not
+    /// re-read.
     fn refresh_todos(&mut self) {
-        // project_files are standardized at discovery; the active URL may
-        // come from a raw root.join — normalize before comparing (same
-        // rule as open_todo/edit_todo).
-        let active_url = self
-            .active_document_url
-            .as_ref()
-            .map(|u| standardize(u.clone()));
-        let active_key = (
-            0,
-            self.document_snapshot
-                .as_ref()
-                .map(|s| s.revision)
-                .unwrap_or(0),
-        );
+        // project_files are standardized at discovery; the active URL and
+        // session paths may not be, so every key is normalized.
+        let mut live: HashMap<PathBuf, DocumentText> = HashMap::new();
+        if let Some(root) = &self.project_url {
+            for session in &self.registered_sessions {
+                let snapshot = session.snapshot();
+                if snapshot.save_state != DocumentSaveState::Clean {
+                    live.insert(
+                        standardize(root.join(snapshot.path.raw_value())),
+                        snapshot.text,
+                    );
+                }
+            }
+        }
+        if let (Some(url), Some(snapshot)) = (&self.active_document_url, &self.document_snapshot) {
+            live.insert(standardize(url.clone()), snapshot.text.clone());
+        }
         let mut items = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let project_files = self.project_files.clone();
         for url in &project_files {
-            if !url
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("tex"))
-                .unwrap_or(false)
-            {
+            if !Self::is_tex(url) {
                 continue;
             }
             seen.insert(url.clone());
-            let is_active = active_url.as_deref() == Some(standardize(url.clone()).as_path());
-            let (key, parsed) = if is_active {
-                if let Some((cached_key, cached_items)) = self.todo_cache.get(url) {
-                    if *cached_key == active_key {
-                        items.extend(cached_items.iter().cloned());
-                        continue;
-                    }
+            let source = match live.get(&standardize(url.clone())) {
+                Some(text) => TodoSource::Live(text.clone()),
+                None => TodoSource::Disk(
+                    std::fs::metadata(url)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0),
+                ),
+            };
+            if let Some((cached, cached_items)) = self.todo_cache.get(url) {
+                if *cached == source {
+                    items.extend(cached_items.iter().cloned());
+                    continue;
                 }
-                let parsed = if let Some(snapshot) = self.document_snapshot.as_ref() {
-                    Self::parse_todos(snapshot.text.as_str(), url, self.project_url.as_deref())
-                } else {
+            }
+            let parsed = match &source {
+                TodoSource::Live(text) => Self::parse_todos(text, url, self.project_url.as_deref()),
+                TodoSource::Disk(_) => {
                     let disk = read_text_capped(url).unwrap_or_default();
                     Self::parse_todos(&disk, url, self.project_url.as_deref())
-                };
-                (active_key, parsed)
-            } else {
-                let mtime = std::fs::metadata(url)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let key = (mtime, 0);
-                if let Some((cached_key, cached_items)) = self.todo_cache.get(url) {
-                    if *cached_key == key {
-                        items.extend(cached_items.iter().cloned());
-                        continue;
-                    }
                 }
-                let disk = read_text_capped(url).unwrap_or_default();
-                (key, Self::parse_todos(&disk, url, self.project_url.as_deref()))
             };
-            self.todo_cache.insert(url.clone(), (key, parsed.clone()));
+            self.todo_cache
+                .insert(url.clone(), (source, parsed.clone()));
             items.extend(parsed);
         }
         self.todo_cache.retain(|path, _| seen.contains(path));

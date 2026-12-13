@@ -3,6 +3,7 @@
 //! disk-path edit helpers rewrite exactly the comment line — guarded by
 //! the same session-clean rules as the Swift `editTodoOnDisk`.
 
+use document_session_core::DocumentMutation;
 use pitex_shell::model::{
     DocumentTodoItem, TodoEditOutcome, TodoLineEdit, WorkspaceMessage, WorkspaceModel,
 };
@@ -364,5 +365,72 @@ fn a_row_for_printed_text_changes_nothing() {
             "{before:?}"
         );
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// LW-29: the pane lists what each open tab holds. A task added, renamed
+/// or deleted without saving stays listed after its tab goes to the
+/// background, and actions on it stay refused until it is saved.
+#[test]
+fn a_background_tab_lists_its_unsaved_tasks() {
+    let root = temp_dir("background");
+    let (a, b) = (root.join("a.tex"), root.join("b.tex"));
+    std::fs::write(&a, "% TODO: saved task\nbody\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    let mut model = WorkspaceModel::new();
+    model.project_url = Some(root.clone());
+    model.project_files = vec![a.clone(), b.clone()];
+    activate(&mut model, &a);
+    let session = model.registered_sessions[0].clone();
+    let edit = |text: &str| {
+        let revision = session.snapshot().revision;
+        session
+            .apply(DocumentMutation::ReplaceText(text.into()), revision)
+            .unwrap()
+    };
+    let tasks = |model: &WorkspaceModel| {
+        model
+            .todo_items
+            .iter()
+            .map(|item| item.text.clone())
+            .collect::<Vec<_>>()
+    };
+
+    model.document_snapshot = Some(edit("% TODO: unsaved chapter notes\nbody\n"));
+    model.refresh_structure();
+    assert_eq!(tasks(&model), ["unsaved chapter notes"]);
+    activate(&mut model, &b);
+    assert_eq!(
+        tasks(&model),
+        ["unsaved chapter notes"],
+        "the background tab's task fell back to disk"
+    );
+    edit("% TODO: renamed notes\nbody\n");
+    model.refresh_structure();
+    assert_eq!(tasks(&model), ["renamed notes"]);
+    let row = model.todo_items[0].clone();
+    assert_eq!(
+        model.edit_todo(&row, TodoLineEdit::ToggleDone),
+        TodoEditOutcome::Dirty
+    );
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "% TODO: saved task\nbody\n"
+    );
+    edit("body\n");
+    model.refresh_structure();
+    assert!(tasks(&model).is_empty(), "{:?}", tasks(&model));
+
+    edit("% TODO: kept\nbody\n");
+    assert_eq!(model.persist_dirty_sessions(), None);
+    model.wait_for_pending_writes();
+    model.refresh_structure();
+    assert_eq!(tasks(&model), ["kept"]);
+    edit("% TODO: discarded\nbody\n");
+    model.refresh_structure();
+    assert_eq!(tasks(&model), ["discarded"]);
+    model.close_document(&a);
+    model.refresh_structure();
+    assert_eq!(tasks(&model), ["kept"]);
     let _ = std::fs::remove_dir_all(&root);
 }
