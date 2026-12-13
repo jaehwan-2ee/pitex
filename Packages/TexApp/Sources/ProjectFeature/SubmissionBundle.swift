@@ -361,8 +361,9 @@ public enum SubmissionBundle {
 
     /// Finds the newest `<stem>.bbl` next to `main` or in
     /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than
-    /// `main` or any input in `files` other than a figure: a source, style or
-    /// class can hold a citation, a `.bib` or `.bst` the entries.
+    /// `main` or any input in `files` that can change it: a source, style or
+    /// class can hold a citation, a `.bib` or `.bst` the entries. Figures and
+    /// generated figure sources (`.pdf_tex`, `.pgf`) cannot.
     /// When every candidate is, rebuilds the newest: its references would
     /// silently replace the edited ones, and latexmk keeps it when only the
     /// `.bib`'s time changed.
@@ -388,7 +389,7 @@ public enum SubmissionBundle {
         live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
         let candidates = [beside, live].filter(insideRoot)
             .sorted { (modified($0) ?? .distantPast) > (modified($1) ?? .distantPast) }
-        let inputs = ([main] + files).filter { !figureExtensions.contains($0.pathExtension.lowercased()) }
+        let inputs = [main] + files.filter { bibliographyInputExtensions.contains($0.pathExtension.lowercased()) }
         let sources = inputs.filter { !["bib", "bst"].contains($0.pathExtension.lowercased()) }
         guard let newestInput = inputs.compactMap(modified).max() else { return candidates.first }
         if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
@@ -398,6 +399,10 @@ public enum SubmissionBundle {
         }
         return newest
     }
+
+    private static let bibliographyInputExtensions: Set<String> = [
+        "tex", "ltx", "sty", "cls", "def", "clo", "bbx", "cbx", "dbx", "bib", "bst",
+    ]
 
     /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
     /// build's output beside it. Works in a private directory and replaces

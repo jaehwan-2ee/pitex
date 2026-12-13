@@ -497,6 +497,13 @@ final class SubmissionBundleTests: XCTestCase {
             let figure = root.appendingPathComponent("figs/plot.pdf")
             try setModified(figure, 10)
             XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files + [figure], path: "")?.path, live.path, name)
+            // Nor is a generated figure source read with \input (Inkscape, matplotlib).
+            let generated = ["figs/plot.pdf_tex", "figs/plot.pgf"].map { root.appendingPathComponent($0) }
+            for url in generated {
+                try "\\put(0,0){x}\n".write(to: url, atomically: true, encoding: .utf8)
+                try setModified(url, 10)
+            }
+            XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: files + generated, path: "")?.path, live.path, name)
         }
     }
 
