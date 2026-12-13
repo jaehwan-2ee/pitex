@@ -1,3 +1,4 @@
+import DocumentSessionCore
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -35,30 +36,16 @@ public enum BuildOutputCleaner {
     /// is the user's, and so is anything reached through a linked folder.
     @discardableResult
     public static func clean(_ targets: [String], in root: URL) -> [String] {
-        let rootFD = open(root.path, O_RDONLY | O_DIRECTORY)
-        guard rootFD >= 0 else { return targets }
-        defer { close(rootFD) }
         var failed: [String] = []
         for target in targets {
             let isFolder = target.hasSuffix("/")
-            var components = target.split(separator: "/").map(String.init)
-            guard let leaf = components.popLast(), !components.contains(".."), leaf != ".." else { continue }
-            // Each folder on the way is opened without following a link, and
-            // the leaf is examined and removed relative to the last one.
-            var parent = dup(rootFD)
-            for component in components where parent >= 0 {
-                let next = openat(parent, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                close(parent)
-                parent = next
-            }
-            guard parent >= 0 else { continue }
-            defer { close(parent) }
+            guard let parent = ProjectContainment.openParent(of: target, in: root) else { continue }
             var info = stat()
-            guard fstatat(parent, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            guard fstatat(parent.descriptor, parent.name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
             let kind = info.st_mode & S_IFMT
             if isFolder, kind == S_IFDIR {
-                if !removeFolder(Array(leaf.utf8CString), in: parent) { failed.append(target) }
-            } else if !isFolder, kind == S_IFREG, unlinkat(parent, leaf, 0) != 0 {
+                if !removeFolder(Array(parent.name.utf8CString), in: parent.descriptor) { failed.append(target) }
+            } else if !isFolder, kind == S_IFREG, unlinkat(parent.descriptor, parent.name, 0) != 0 {
                 failed.append(target)
             }
         }
