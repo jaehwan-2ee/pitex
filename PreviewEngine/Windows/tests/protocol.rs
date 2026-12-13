@@ -708,6 +708,33 @@ fn names_that_change_between_file_and_directory_keep_publishing() {
 
 #[cfg(unix)]
 #[test]
+fn a_folder_replaced_by_symlinks_follows_the_link_kind() {
+    let temp = Temp::new();
+    let root = sources(&temp);
+    let chapter = root.join("chapter.tex");
+    let target = root.join("linked.tex");
+    let folder = root.join("elsewhere");
+    fs::write(root.join("main.tex"), "main without includes").unwrap();
+    fs::write(&target, "linked chapter").unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::remove_file(&chapter).unwrap();
+    fs::create_dir(&chapter).unwrap();
+    let mut peer = Peer::new(&root, &temp.0.join("preview"), compiler());
+    published_body(&mut peer, 1, json!([]), json!([]));
+
+    fs::remove_dir(&chapter).unwrap();
+    std::os::unix::fs::symlink(&target, &chapter).unwrap();
+    assert!(published_body(&mut peer, 2, json!([]), json!([])).contains("linked chapter"));
+
+    // A directory link is not traversed, so the name leaves the snapshot.
+    fs::remove_file(&chapter).unwrap();
+    std::os::unix::fs::symlink(&folder, &chapter).unwrap();
+    assert!(!published_body(&mut peer, 3, json!([]), json!([])).contains("linked chapter"));
+    peer.quit();
+}
+
+#[cfg(unix)]
+#[test]
 fn file_symlink_alias_uses_canonical_buffer_override_and_closes_to_disk() {
     let temp = Temp::new();
     let root = sources(&temp);
