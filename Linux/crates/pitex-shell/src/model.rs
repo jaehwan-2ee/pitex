@@ -1241,6 +1241,9 @@ pub struct SubmissionInputs {
     /// Inputs no project directory has, as written, except those an
     /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
     pub missing_inputs: Vec<String>,
+    /// Sources that are not text by `decode_text`, unreadable or too large:
+    /// what they read is unknown, so no bundle of them is complete.
+    pub unreadable_sources: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -1533,8 +1536,9 @@ impl TeXProjectResolver {
 
     /// Collects every file reachable from `main` for a submission bundle:
     /// included `.tex` files (`\InputIfFileExists` ones too), files
-    /// `\IfFileExists` tests, `\includegraphics` figures (resolving
-    /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
+    /// `\IfFileExists` tests, `\includegraphics`, `\includepdf` and
+    /// `\includesvg` figures (resolving `\graphicspath`), listings the build
+    /// reads verbatim, `.bib` files, and local `.sty`/`.cls`/`.bst` files
     /// referenced by the sources. Local styles and classes are sources too:
     /// their own dependencies are followed. Each file is named the way the
     /// build reads it, so a link keeps its own name.
@@ -1560,12 +1564,21 @@ impl TeXProjectResolver {
         let mut bib_styles: Vec<PathBuf> = Vec::new();
         let mut graphics_scopes: Vec<Vec<String>> = Vec::new();
         let mut missing_inputs: Vec<String> = Vec::new();
+        let mut unreadable_sources: Vec<PathBuf> = Vec::new();
+        // Pages `\includepdf`/`\includesvg` read, looked up like figures:
+        // (index into `sources`, name, the extension the command adds).
+        let mut page_figures: Vec<(usize, String, &'static str)> = Vec::new();
 
         while let Some((file, dirs)) = queue.pop() {
             let mut lookup = dirs.clone();
             lookup.extend(file.parent().map(Path::to_path_buf));
             sources.push((file.clone(), dirs.clone()));
-            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else { continue };
+            let Some((_, parsed, scan)) = self.snapshot_entry(&file) else {
+                if !unreadable_sources.contains(&file) {
+                    unreadable_sources.push(file);
+                }
+                continue;
+            };
             if !scan.graphics_paths.is_empty() && !graphics_scopes.contains(&scan.graphics_paths) {
                 graphics_scopes.push(scan.graphics_paths.clone());
             }
@@ -1624,15 +1637,59 @@ impl TeXProjectResolver {
                     required.push((path.join(name).to_string_lossy().into_owned(), dirs));
                 }
             }
+            let is_absent = |name: &str| {
+                !name.contains(['#', '\\']) && !optional.contains(name.strip_suffix(".tex").unwrap_or(name))
+            };
             for (name, dirs) in required {
                 if let Some(target) = Self::find_named(&lookup, &name, "tex") {
                     push(target, dirs);
-                } else if !name.contains(['#', '\\'])
-                    && !optional.contains(name.strip_suffix(".tex").unwrap_or(&name))
-                    && !missing_inputs.contains(&name)
-                {
+                } else if is_absent(&name) && !missing_inputs.contains(&name) {
                     missing_inputs.push(name);
                 }
+            }
+            // Files the build reads verbatim. `\IfFileExists` opens them, so a
+            // name without a TeX suffix is tried with `.tex` first; minted
+            // hands the name to Pygments as written.
+            for (pattern, ext) in [
+                (r"\\lstinputlisting\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
+                (r"\\(?:verbatiminput|VerbatimInput)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
+                (r"\\inputminted\s*(?:\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}", ""),
+            ] {
+                for name in Self::captures(pattern, &stripped) {
+                    let ext = if ext.is_empty() {
+                        Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("")
+                    } else {
+                        ext
+                    };
+                    if let Some(target) = Self::find_named(&lookup, &name, ext) {
+                        checked.push(target);
+                    } else if is_absent(&name) && !missing_inputs.contains(&name) {
+                        missing_inputs.push(name);
+                    }
+                }
+            }
+            // A local biblatex style: `style=foo` loads foo.bbx and foo.cbx.
+            // One TeX's tree has is not a project file, so none is missing.
+            for options in Self::captures(r"\\usepackage\s*\[([^\]]*)\]\s*\{biblatex\}", &stripped) {
+                for option in options.split(',') {
+                    let Some((key, style)) = option.split_once('=') else { continue };
+                    let exts: &[&str] = match key.trim() {
+                        "style" => &["bbx", "cbx"],
+                        "bibstyle" => &["bbx"],
+                        "citestyle" => &["cbx"],
+                        _ => continue,
+                    };
+                    for ext in exts {
+                        checked.extend(Self::find_named(&lookup, &format!("{}.{ext}", style.trim()), ext));
+                    }
+                }
+            }
+            let index = sources.len() - 1;
+            for (pattern, ext) in [
+                (r"\\includepdf\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "pdf"),
+                (r"\\includesvg\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "svg"),
+            ] {
+                page_figures.extend(Self::captures(pattern, &stripped).into_iter().map(|name| (index, name, ext)));
             }
             for (pattern, ext) in [
                 (r"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
@@ -1678,7 +1735,7 @@ impl TeXProjectResolver {
         } else {
             &graphics_scopes[..]
         };
-        for (file, dirs) in &sources {
+        for (index, (file, dirs)) in sources.iter().enumerate() {
             let Some((_, _, scan)) = self.snapshot_entry(file) else {
                 continue;
             };
@@ -1694,18 +1751,31 @@ impl TeXProjectResolver {
             let is_style = file
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-            for name in &scan.graphics {
+            let figures = scan.graphics.iter().map(|name| (name, None)).chain(
+                page_figures
+                    .iter()
+                    .filter(|(source, _, _)| *source == index)
+                    .map(|(_, name, ext)| (name, Some(*ext))),
+            );
+            for (name, ext) in figures {
+                let find = |directories: &[PathBuf]| match ext {
+                    Some(ext) => Self::find_named(directories, name, ext),
+                    None => Self::find_graphic(directories, name),
+                };
                 let mut found = false;
                 for scope in scopes {
-                    // The including file's own directory is not on graphicx's
-                    // path; it is only a last resort.
-                    let directories: Vec<PathBuf> = dirs
-                        .iter()
-                        .cloned()
-                        .chain(scope.iter().map(|p| base.join(p)))
-                        .chain(std::iter::once(parent.to_path_buf()))
-                        .collect();
-                    if let Some(target) = Self::find_graphic(&directories, name) {
+                    let directories: Vec<PathBuf> =
+                        dirs.iter().cloned().chain(scope.iter().map(|p| base.join(p))).collect();
+                    if let Some(target) = find(&directories) {
+                        push_file(target);
+                        found = true;
+                    }
+                }
+                // The including file's own directory is not on graphicx's
+                // path: a last resort only when the build's path has nothing,
+                // so a namesake there with an earlier suffix never wins.
+                if !found {
+                    if let Some(target) = find(&[parent.to_path_buf()]) {
                         push_file(target);
                         found = true;
                     }
@@ -1724,6 +1794,7 @@ impl TeXProjectResolver {
             sources: source_names,
             missing_figures,
             missing_inputs,
+            unreadable_sources,
         }
     }
 

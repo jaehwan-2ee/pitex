@@ -1020,7 +1020,8 @@ fn adopt_permissions(temporary: &std::fs::File, destination: &Path) -> Result<()
 }
 
 /// `FileManager.isWritableFile`: access(2) on Unix, the read-only attribute on Windows.
-fn is_writable(path: &Path) -> bool {
+/// Writers that stream their own temporary file check it before the rename.
+pub fn is_writable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

@@ -1290,6 +1290,26 @@ fn export_skips_a_figure_that_is_a_fifo() {
     assert_eq!(report.missing_figures, ["pipe"]);
 }
 
+/// The rename needs only the folder's permission, so a read-only archive is
+/// refused before anything is written, as the store's checked replace does.
+#[cfg(unix)]
+#[test]
+fn write_zip_refuses_an_archive_the_user_cannot_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("zip-read-only");
+    let dest = dir.0.join("bundle.zip");
+    std::fs::write(&dest, b"kept").unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&dest).is_ok() {
+        return; // root writes any file
+    }
+    let entries = [("new.tex".to_string(), Member::Bytes(b"new\n".to_vec()))];
+    let error = write_zip(&dest, &entries).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{error}");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"kept");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "a temporary archive was left behind");
+}
+
 #[test]
 fn write_zip_keeps_the_previous_archive_when_a_member_cannot_be_read() {
     let dir = TempDir::new("zip-rollback");
@@ -1409,4 +1429,125 @@ fn export_memory_tracks_one_member_not_the_bundle() {
         many < few + 8 * 1024,
         "peak {few} KiB with 8 figures, {many} KiB with 32"
     );
+}
+
+/// A source that is not UTF-8 text: the build reads its bytes, but discovery
+/// cannot see what it includes and the stripper would rewrite it.
+#[test]
+fn export_refuses_a_source_that_is_not_utf8_text_and_names_it() {
+    let (dir, main) = project(
+        "non-utf8",
+        &[
+            ("main.tex", "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n"),
+            ("child.tex", "Childtext\n"),
+        ],
+    );
+    std::fs::write(dir.0.join("chapter.tex"), b"Caf\xe9 % Latin-1\n\\input{child}\n").unwrap();
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(relative(&dir.0, &inputs.unreadable_sources), ["chapter.tex"]);
+    let zip = dir.0.join("out.zip");
+    std::fs::write(&zip, b"previous").unwrap();
+    match export(&dir.0, &main, &zip) {
+        Err(ExportError::Failed(detail)) => assert!(detail.contains("chapter.tex"), "{detail}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&zip).unwrap(), b"previous");
+
+    // A `.tex` member that turned undecodable after discovery is refused
+    // too, never shipped through a lossy decode.
+    let bad = dir.0.join("chapter.tex");
+    let error = write_zip(&zip, &[("chapter.tex".into(), Member::Tex(bad))]).unwrap_err();
+    assert!(error.to_string().contains("chapter.tex"), "{error}");
+    assert_eq!(std::fs::read(&zip).unwrap(), b"previous");
+}
+
+/// graphicx never searches the including file's own folder: a namesake there
+/// with an earlier suffix must not displace the figure the build reads, but
+/// is still kept when the build's path has none.
+#[test]
+fn submission_inputs_try_the_including_folder_only_after_the_graphics_path() {
+    let main_text = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\input{chapters/ch1}\n\\end{document}\n";
+    let (dir, main) = project(
+        "figure-parent",
+        &[
+            ("main.tex", main_text),
+            ("chapters/ch1.tex", "\\includegraphics{plot}\n\\includegraphics{local}\n"),
+            ("plot.png", "PNG main"),
+            ("chapters/plot.pdf", "%PDF chapter namesake"),
+            ("chapters/local.pdf", "%PDF only here"),
+        ],
+    );
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(
+        relative(&dir.0, &inputs.files),
+        ["chapters/ch1.tex", "chapters/local.pdf", "main.tex", "plot.png"]
+    );
+    assert!(inputs.missing_figures.is_empty(), "{:?}", inputs.missing_figures);
+}
+
+/// Listings, verbatim inputs, included PDF pages and SVGs are files the
+/// build reads: they ship, and a missing one is reported, not left out.
+#[test]
+fn submission_inputs_collect_listings_pages_and_local_biblatex_styles() {
+    let main_text = "\\documentclass{article}\n\
+\\usepackage[backend=biber, style=mystyle]{biblatex}\n\
+\\newcommand{\\code}[1]{\\lstinputlisting{#1}}\n\
+\\begin{document}\n\
+\\lstinputlisting[language=Python]{code/a.py}\n\
+\\inputminted[linenos]{python}{code/b.py}\n\
+\\verbatiminput{notes.txt}\n\
+\\VerbatimInput[frame=single]{run}\n\
+\\includepdf[pages=-]{paper}\n\
+\\includesvg[width=2cm]{diagram}\n\
+% \\lstinputlisting{commented.py}\n\
+\\includepdf{absent}\n\
+\\end{document}\n";
+    let (dir, main) = project(
+        "resources",
+        &[
+            ("main.tex", main_text),
+            ("code/a.py", "print('a')\n"),
+            ("code/b.py", "print('b')\n"),
+            ("notes.txt", "notes\n"),
+            ("run", "plain log\n"),
+            ("figs/paper.pdf", "%PDF misplaced"),
+            ("paper.pdf", "%PDF paper"),
+            ("diagram.svg", "<svg/>"),
+            ("mystyle.bbx", "\\ProvidesFile{mystyle.bbx}\n"),
+            ("mystyle.cbx", "\\ProvidesFile{mystyle.cbx}\n"),
+        ],
+    );
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert_eq!(
+        relative(&dir.0, &inputs.files),
+        [
+            "code/a.py",
+            "code/b.py",
+            "diagram.svg",
+            "main.tex",
+            "mystyle.bbx",
+            "mystyle.cbx",
+            "notes.txt",
+            "paper.pdf",
+            "run",
+        ]
+    );
+    assert!(inputs.missing_inputs.is_empty(), "{:?}", inputs.missing_inputs);
+    assert_eq!(inputs.missing_figures, ["absent"]);
+
+    for (tag, line) in [
+        ("listing", "\\lstinputlisting{code/gone.py}"),
+        ("minted", "\\inputminted{python}{code/gone.py}"),
+        ("verbatim", "\\verbatiminput{code/gone.py}"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n\\begin{{document}}\n{line}\n\\end{{document}}\n");
+        let (dir, main) = project(tag, &[("main.tex", &main_text)]);
+        let zip = dir.0.join("out.zip");
+        match export(&dir.0, &main, &zip) {
+            Err(ExportError::Failed(detail)) => assert!(detail.contains("code/gone.py"), "{tag}: {detail}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+        assert!(!zip.exists(), "{tag}");
+    }
 }

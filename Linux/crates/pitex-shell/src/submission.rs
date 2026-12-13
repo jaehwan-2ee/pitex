@@ -712,8 +712,8 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
             continue;
         }
         let bytes = read_file(target).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
-        if !includes_stay_within_base(&text, main_rel_dir, rel.parent().unwrap_or(Path::new(""))) {
+        let text = std::str::from_utf8(&bytes).ok()?;
+        if !includes_stay_within_base(text, main_rel_dir, rel.parent().unwrap_or(Path::new(""))) {
             return None;
         }
         staged_tex.push((name, bytes));
@@ -765,7 +765,7 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
         if !output.status.success() {
             return None;
         }
-        let flattened = String::from_utf8_lossy(&output.stdout).into_owned();
+        let flattened = String::from_utf8(output.stdout).ok()?;
         let sources: HashSet<String> = staged_tex
             .iter()
             .filter(|(name, _)| *name != layout.main_name)
@@ -809,9 +809,10 @@ impl Member {
     pub fn read(&self) -> std::io::Result<Vec<u8>> {
         match self {
             Member::Bytes(bytes) => Ok(bytes.clone()),
-            Member::Tex(path) => {
-                Ok(strip_comments(&String::from_utf8_lossy(&read_file(path)?)).into_bytes())
-            }
+            // A lossy decode would ship other bytes than the build reads.
+            Member::Tex(path) => String::from_utf8(read_file(path)?)
+                .map(|text| strip_comments(&text).into_bytes())
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8 text")),
             Member::File(path) => read_file(path),
         }
     }
@@ -891,8 +892,16 @@ fn create_temporary(directory: &Path) -> std::io::Result<(PathBuf, std::fs::File
 /// Writes a standard ZIP archive with DEFLATE compression and CRC-32 checksums
 /// (UTF-8 filename flag bit 11 set). Members are read and compressed one at a
 /// time into a temporary file beside `destination`, which replaces it only
-/// once complete: a failure leaves the previous archive.
+/// once complete: a failure leaves the previous archive. Like the store's
+/// checked replace, an archive the user cannot write is refused, because the
+/// rename needs only the folder's permission.
 pub fn write_zip(destination: &Path, entries: &[(String, Member)]) -> std::io::Result<()> {
+    if destination.exists() && !document_session_core::is_writable(destination) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} could not be saved because access was denied", destination.display()),
+        ));
+    }
     let directory = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1037,6 +1046,14 @@ pub fn export(root: &Path, main: &Path, destination: &Path) -> Result<ExportRepo
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
+    if !inputs.unreadable_sources.is_empty() {
+        let names: Vec<String> =
+            inputs.unreadable_sources.iter().map(|p| p.display().to_string()).collect();
+        return Err(ExportError::Failed(format!(
+            "{} cannot be read as UTF-8 text, so the files it reads cannot be collected",
+            names.join(", ")
+        )));
+    }
     let directory = main.parent().unwrap_or(root);
     let missing: Vec<&str> = inputs
         .missing_inputs
