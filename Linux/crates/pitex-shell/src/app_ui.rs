@@ -2806,6 +2806,20 @@ impl AppState {
         }
     }
 
+    /// An open that failed before it reached this window (an SSH mirror that
+    /// could not be prepared). Like `open_unclaimed`, it never replaces what
+    /// this window has open or is opening: the failure screen shows only in
+    /// an empty window, a toast otherwise.
+    pub(crate) fn report_open_failure(&mut self, message: String) {
+        let loading = matches!(self.model.phase, WorkspacePhase::Loading(_));
+        if self.model.project_url.is_none() && !loading {
+            self.model.open_failed(message);
+            self.refresh_phase();
+        } else {
+            self.toast(&message);
+        }
+    }
+
     /// Brings this window forward and shows `path` when it lies inside the
     /// window's project (a listed file activates like a sidebar click).
     /// `false` leaves the file to another window.
@@ -15170,6 +15184,52 @@ mod routed_open_tests {
         assert!(matches!(&state.model.phase, WorkspacePhase::Loading(path) if *path == b));
         state.shutdown_agent();
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod remote_open_failure_tests {
+    use super::symbol_insert_tests::workspace;
+    use super::*;
+
+    /// Open via SSH whose mirror could not be prepared closed the project
+    /// this window had open, past the unsaved-changes prompt. The failure
+    /// screen is for an empty window only; otherwise it is a toast.
+    #[test]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn a_failed_remote_open_leaves_the_open_project_alone() {
+        adw::init().unwrap();
+        let (state, _column) = workspace("a on disk\n");
+        let session = state.borrow().active_session.clone().unwrap();
+        session.apply(DocumentMutation::ReplaceText("a edited\n".into()), 0).unwrap();
+        let root = std::path::PathBuf::from("/tmp");
+        state.borrow_mut().model.project_url = Some(root.clone());
+        let epoch = state.borrow().workspace_epoch;
+
+        state.borrow_mut().report_open_failure("no route to host".into());
+        {
+            let st = state.borrow();
+            assert_eq!(st.model.project_url.as_ref(), Some(&root), "the open project was closed");
+            assert!(st.active_session.as_ref().is_some_and(|s| s.same_session(&session)));
+            assert_eq!(session.snapshot().save_state, DocumentSaveState::Dirty);
+            assert!(!matches!(st.model.phase, WorkspacePhase::Failed(_)));
+            assert_eq!(st.workspace_epoch, epoch);
+        }
+        assert_eq!(LAST_TOAST.with(|t| t.take()), "no route to host");
+
+        // A project still opening is left to finish.
+        let opening = std::path::PathBuf::from("/tmp/opening");
+        state.borrow_mut().model.project_url = None;
+        state.borrow_mut().model.phase = WorkspacePhase::Loading(opening.clone());
+        state.borrow_mut().report_open_failure("timed out".into());
+        assert!(matches!(&state.borrow().model.phase, WorkspacePhase::Loading(p) if *p == opening));
+        assert_eq!(LAST_TOAST.with(|t| t.take()), "timed out");
+
+        // An empty window shows the failure screen, as before.
+        state.borrow_mut().model.phase = WorkspacePhase::NoProject;
+        state.borrow_mut().report_open_failure("permission denied".into());
+        assert!(matches!(&state.borrow().model.phase, WorkspacePhase::Failed(m) if m == "permission denied"));
+        state.borrow_mut().shutdown_agent();
     }
 }
 
