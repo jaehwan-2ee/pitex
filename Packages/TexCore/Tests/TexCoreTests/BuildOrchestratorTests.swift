@@ -261,6 +261,47 @@ final class BuildOrchestratorTests: XCTestCase {
         )
     }
 
+    /// MAC-04: a failed or cancelled build puts back the PDF it found on
+    /// disk, not the bytes an earlier build of the same target produced.
+    func testAFailedBuildRestoresThePDFAsThisBuildFoundIt() async throws {
+        let annotated = Data("%PDF-annotated".utf8)
+        let secondRuns: [(String, FakeExecutor.Behavior)] = [
+            ("missing", .toolMissing("pdflatex")),
+            ("partial", .failure(exitCode: 1, chunks: [], partialPDF: Data("%PDF-partial".utf8))),
+            ("cancel", .waitForCancellation(partialPDF: Data("%PDF-partial".utf8))),
+        ]
+        for (name, behavior) in secondRuns {
+            for deleted in [false, true] {
+                let fixture = try Fixture()
+                let executor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF-original".utf8)), behavior])
+                let orchestrator = BuildOrchestrator(executor: executor)
+                try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+                _ = try await orchestrator.build(id: try BuildID(rawValue: "first"))
+                if deleted {
+                    try FileManager.default.removeItem(at: fixture.outputURL)
+                } else {
+                    try annotated.write(to: fixture.outputURL)
+                }
+
+                let second = Task { try await orchestrator.build(id: try BuildID(rawValue: "second")) }
+                if case .waitForCancellation = behavior {
+                    await executor.waitUntilStarted()
+                    try await orchestrator.cancel(gracePeriodMilliseconds: 0)
+                }
+                _ = try? await second.value
+
+                let label = "\(name), deleted: \(deleted)"
+                if deleted {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outputURL.path), label)
+                } else {
+                    XCTAssertEqual(try Data(contentsOf: fixture.outputURL), annotated, label)
+                }
+                let successfulPDF = await orchestrator.successfulPDF()
+                XCTAssertEqual(successfulPDF, Data("%PDF-original".utf8), label)
+            }
+        }
+    }
+
     func testCustomLoginShellCommandIsAuthoritativeAndRunsExactlyOnce() async throws {
         let fixture = try Fixture()
         let authority = try ShellAuthority(

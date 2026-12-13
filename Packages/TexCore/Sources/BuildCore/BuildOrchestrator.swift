@@ -468,11 +468,9 @@ public actor BuildOrchestrator {
         do {
             removeAbandonedKeptPDFBackups(outputURL)
             try finishKeptPDFRestore(outputURL)
-            if lastSuccessfulPDFPath == outputURL, let lastSuccessfulPDF {
-                preexistingPDF = PDFSnapshot(bytes: lastSuccessfulPDF, size: UInt64(lastSuccessfulPDF.count))
-            } else {
-                preexistingPDF = try readBuildPDF(outputURL)
-            }
+            // The file as this build finds it, not the last build's bytes:
+            // the user may have annotated, replaced or deleted it since.
+            preexistingPDF = try readBuildPDF(outputURL)
             try preserveKeptPDF(outputURL, &preexistingPDF)
         } catch {
             let lifecycle = BuildLifecycle.failed(
