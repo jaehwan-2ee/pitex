@@ -1447,6 +1447,7 @@ impl RemoteSyncRules {
         Self::pruned_names().contains(&name)
             || name.starts_with(".pitex-upload.")
             || (name.starts_with('.') && name.contains(".texspark-") && name.ends_with(".tmp"))
+            || (name.starts_with(".pitex-") && name.ends_with(".tmp"))
     }
 
     /// True when any `/`-separated component of `path` is excluded — a
@@ -1703,6 +1704,7 @@ pub mod remote_scripts {
             .map(|name| format!("-name {}", SshClient::quote(name)))
             .collect();
         names.push("-name '.*.texspark-*.tmp'".to_string());
+        names.push("-name '.pitex-*.tmp'".to_string());
         names.push("-name '.pitex-upload.*'".to_string());
         format!("\\( {} \\) -prune", names.join(" -o "))
     }
