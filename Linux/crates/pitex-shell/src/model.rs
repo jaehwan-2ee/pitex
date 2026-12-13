@@ -3261,6 +3261,8 @@ impl WorkspaceModel {
                     self.save_failure = Some(format!("The conflict could not be resolved: {e}"))
                 }
             }
+        } else if !self.read_write {
+            self.save_failure = Some(READ_ONLY_PROJECT.into());
         } else {
             // Through the serialized writer: it waits for an in-flight save
             // of this file and clears exactly the conflict it resolves.
@@ -3834,6 +3836,9 @@ impl WorkspaceModel {
         sink: Sender<WorkspaceMessage>,
     ) -> Option<String> {
         let root = self.project_url.clone()?;
+        if !self.read_write {
+            return Some(READ_ONLY_PROJECT.into());
+        }
         let written = {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
             template.add_document(&root)

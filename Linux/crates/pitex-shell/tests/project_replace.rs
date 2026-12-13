@@ -4,12 +4,13 @@
 //! comes back as one editor edit that undoes in one step. A file that
 //! could not be written is named, not counted as a no-op.
 
-use document_session_core::{DiskContentHash, DocumentMutation};
+use document_session_core::{DiskContentHash, DocumentMutation, DocumentSaveState};
 use pitex_shell::model::{
     NewDocumentFormat, RenameError, ReplaceError, TodoEditOutcome, TodoLineEdit, WorkspaceMessage, WorkspaceModel,
     READ_ONLY_PROJECT,
 };
 use pitex_shell::settings::{Preferences, SettingsStore};
+use pitex_shell::templates::ProjectTemplate;
 use project_core::search::SearchOptions;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -363,8 +364,9 @@ fn open(model: &mut WorkspaceModel, selected: &Path) {
 
 /// LW-06: a project opened read-only takes no project-wide write, even to
 /// a chapter that is writable itself. Replace all, Rename Label, a TODO
-/// row, an appended TODO, a reference update, a reference import and Save
-/// All of another dirty tab refuse and leave every file as it was. Opened
+/// row, an appended TODO, a reference update, a reference import, Save
+/// All of another dirty tab, File > New (plain or from a template) and Keep
+/// Mine of a conflict refuse and leave every file as it was. Opened
 /// writable, the same edits land.
 #[test]
 fn a_read_only_project_refuses_every_project_wide_write() {
@@ -415,10 +417,23 @@ fn a_read_only_project_refuses_every_project_wide_write() {
     assert_eq!(model.persist_dirty_sessions().as_deref(), Some(READ_ONLY_PROJECT));
     let (tx, _rx) = channel();
     assert_eq!(model.create_document(NewDocumentFormat::Latex, tx).as_deref(), Some(READ_ONLY_PROJECT));
+    let (tx, _rx) = channel();
+    let thesis = ProjectTemplate::named("thesis").unwrap();
+    assert_eq!(model.create_document_from_template(thesis, tx).as_deref(), Some(READ_ONLY_PROJECT));
     unchanged();
-    let created =
-        std::fs::read_dir(&dir.0).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("untitled"));
-    assert!(created.is_none(), "{created:?}");
+    // Neither an untitled file nor a template companion was written.
+    let entries = std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>();
+    assert_eq!(entries.len(), texts.len(), "{entries:?}");
+
+    // Keep Mine of a conflicted tab is a session write too.
+    activate(&mut model, &draft);
+    std::fs::write(&draft, "external\n").unwrap();
+    model.process_disk_change(&draft, true);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, DocumentSaveState::Conflicted);
+    model.resolve_conflict(false);
+    assert_eq!(model.save_failure.take().as_deref(), Some(READ_ONLY_PROJECT));
+    assert_eq!(read(&draft), "external\n");
+    assert_eq!(model.document_snapshot.as_ref().unwrap().save_state, DocumentSaveState::Conflicted);
 
     // The same project opened from its writable folder takes them.
     open(&mut model, &dir.0);
