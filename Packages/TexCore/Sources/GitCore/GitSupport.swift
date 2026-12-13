@@ -376,30 +376,55 @@ public enum GitSupport {
             ? removeFileArgs(change.path) : discardStagedArgs(change.path)]
     }
     private static func checkoutIndexArgs(_ path: String) -> [String] { ["checkout-index", "-u", "--", path] }
-    /// Status of the row's names right before Discard runs, in the repository
-    /// that runs it. Nil for an untracked row, whose discard deletes it anyway.
-    public static func discardProbeArgs(_ change: GitChange) -> [String]? {
-        guard change.kind != .untracked else { return nil }
-        return ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--"]
+    /// Status of a Changes row's names right before Stage, Unstage, Discard
+    /// or Resolve runs, in the repository that runs it. A file row needs
+    /// `all`: under a tracked name `normal` hides untracked files in a folder
+    /// now there. A folder row keeps `normal`, which lists it as one `dir/`
+    /// entry however many files it holds.
+    public static func rowProbeArgs(_ change: GitChange) -> [String] {
+        let untracked = change.path.hasSuffix("/") ? "normal" : "all"
+        return ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=\(untracked)", "--ignored", "--"]
             + [change.originalPath, change.path].compactMap { $0 }.map(literalPathspec)
     }
-    /// `checkout` replaces a directory now at a tracked file's name, files
-    /// inside included, whichever row or older status the dialog showed.
-    /// Refuses before any step runs when `probe` lists an untracked or
-    /// ignored file under one of the row's names.
-    public static func discardRefusal(_ change: GitChange, probe: String) -> String? {
+    /// Refuses a row action when `probe` shows the row no longer describes its
+    /// names: the status letter differs, or anything is listed under a file
+    /// row's name, so a folder now stands there and Git would act on every
+    /// file inside it. A folder row (`dir/`, from untracked status) must still
+    /// hold only untracked or ignored files. Runs before any step, so a
+    /// refusal leaves the index and the files alone.
+    public static func rowRefusal(_ change: GitChange, probe: String) -> String? {
+        let changed = "'\(change.path)' changed since the list was shown. Refresh and try again."
         let names = [change.originalPath, change.path].compactMap { $0 }
-        var fields = probe.split(separator: "\0").makeIterator()
+        var shown = false
+        var fields = probe.utf8.split(separator: 0).makeIterator()
         while let field = fields.next() {
-            if field.hasPrefix("R") || field.hasPrefix("C") { _ = fields.next() }
-            guard field.hasPrefix("?? ") || field.hasPrefix("!! ") else { continue }
-            let entry = field.dropFirst(3)
+            guard field.count > 3 else { continue }
+            let code = String(decoding: field.prefix(2), as: UTF8.self)
+            let entry = String(decoding: field.dropFirst(3), as: UTF8.self)
+            let original = code.hasPrefix("R") || code.hasPrefix("C")
+                ? fields.next().map { String(decoding: $0, as: UTF8.self) } : nil
+            if change.path.hasSuffix("/") {
+                guard entry.hasPrefix(change.path), code == "??" || code == "!!" else { return changed }
+                shown = shown || code == "??"
+                continue
+            }
             if let name = names.first(where: { entry.hasPrefix($0 + "/") }) {
-                return "Cannot discard '\(name)': a folder with files is now at that path."
+                return "Cannot change '\(name)': a folder is now at that path. Refresh and use the folder's own row."
+            }
+            if entry == change.path, !change.staged || original == change.originalPath, rowShows(change, code: code) {
+                shown = true
             }
         }
-        return nil
+        return shown ? nil : changed
     }
+    private static func rowShows(_ change: GitChange, code: String) -> Bool {
+        switch change.kind {
+        case .untracked: return code == "??"
+        case .conflicted: return conflictCodes.contains(code)
+        default: return (change.staged ? code.first : code.last) == change.kind.rawValue.first
+        }
+    }
+    private static let conflictCodes: Set<String> = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]
     /// Stages the deletion again when a later step of a staged deletion or
     /// rename discard fails.
     public static func discardRollbackArgs(_ change: GitChange) -> [String]? {
@@ -913,7 +938,6 @@ public enum GitSupport {
         // Porcelain's prefix is three ASCII bytes. Read it without building
         // an Array<Character> (or counting graphemes) for every file path.
         var fields = raw.utf8.split(separator: 0).makeIterator()
-        let conflictCodes: Set<String> = ["DD", "AU", "UD", "UA", "DU", "AA", "UU"]
         while let field = fields.next() {
             if field.starts(with: [35, 35, 32]) {
                 (branch, upstream, ahead, behind) = parseBranchHeader(String(decoding: field.dropFirst(3), as: UTF8.self))
