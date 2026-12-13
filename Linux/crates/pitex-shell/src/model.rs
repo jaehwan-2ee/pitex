@@ -3602,13 +3602,11 @@ impl WorkspaceModel {
                 if line.trim().is_empty() {
                     return line.to_string();
                 }
+                // Comment adds a bare `%`, so uncomment removes only that:
+                // toggling twice gives back the exact line.
                 if all_commented {
                     if let Some(idx) = line.find('%') {
-                        let mut result = format!("{}{}", &line[..idx], &line[idx + 1..]);
-                        if result.starts_with(' ') {
-                            result.remove(0);
-                        }
-                        return result;
+                        return format!("{}{}", &line[..idx], &line[idx + 1..]);
                     }
                     return line.to_string();
                 }
@@ -8598,6 +8596,27 @@ mod line_comment {
         // One that ends at the start of the next line leaves that line alone.
         assert_eq!(toggled("éa\nbeta", (0, 3)), (0..3, "%éa\n".into()));
         assert_eq!(toggled("%alpha\n%beta", (0, 8)), (0..12, "alpha\nbeta".into()));
+    }
+
+    /// LW-30: Toggle Line Comment inserts a bare `%`, so a second toggle
+    /// gives back the exact bytes, indentation and comment spacing included.
+    #[test]
+    fn toggling_twice_restores_the_exact_lines() {
+        for text in [
+            "    code",
+            "\tcode",
+            "code",
+            "  \t mixed",
+            "    a\n\tb\n\n  c",
+            "\\begin{verbatim}\n    indented example\n\\end{verbatim}",
+            "% a comment\n%  two spaces",
+        ] {
+            let all = |text: &str| (0, text.encode_utf16().count());
+            let (range, once) = toggled(text, all(text));
+            assert_eq!(range, 0..text.len());
+            let (_, twice) = toggled(&once, all(&once));
+            assert_eq!(twice, text, "via {once:?}");
+        }
     }
 }
 
