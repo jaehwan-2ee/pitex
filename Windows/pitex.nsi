@@ -124,14 +124,21 @@ SectionEnd
 
 Section "Uninstall"
   ; This install's executable holds its files. Other copies of ${BINARY}
-  ; are a different process and are left running.
-  nsExec::ExecToStack 'powershell -NoProfile -Command "if (Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq ''$INSTDIR\bin\${BINARY}'' }) { exit 1 } else { exit 0 }"'
+  ; are a different process and are left running. The path reaches
+  ; PowerShell through the environment, never as script text.
+  StrCpy $0 "$INSTDIR\bin\${BINARY}"
+  System::Call 'kernel32::SetEnvironmentVariable(t "PITEX_UNINSTALL_EXE", t r0)'
+  nsExec::ExecToStack 'powershell -NoProfile -Command "if (-not $$env:PITEX_UNINSTALL_EXE) { exit 2 }; if (Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $$_.ExecutablePath -eq $$env:PITEX_UNINSTALL_EXE }) { exit 3 }; exit 0"'
   Pop $0
   Pop $1
-  ${If} $0 != "0"
+  ${If} $0 == "3"
     MessageBox MB_ICONSTOP "Close ${NAME} before uninstalling it."
     Abort
+  ${ElseIf} $0 != "0"
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Could not check whether ${NAME} is running. Close ${NAME} if it is open, then choose OK to uninstall it." /SD IDCANCEL IDOK checked
+    Abort
   ${EndIf}
+  checked:
   !insertmacro RemoveOwnedAssociation ".tex"
   !insertmacro RemoveOwnedAssociation ".bib"
   !insertmacro RemoveOwnedAssociation ".md"
