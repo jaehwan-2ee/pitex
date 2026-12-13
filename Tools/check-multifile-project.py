@@ -439,7 +439,7 @@ import SyncTeXCore
                 variants.append(flattened)
             } else { print("NOTE latexpand did not flatten \(order).tex") }
             for flattened in variants {
-                let entries = SubmissionBundle.bundleEntries(root: figures, main: main, files: files, flattened: flattened, bbl: nil)
+                let entries = try SubmissionBundle.bundleEntries(root: figures, main: main, files: files, flattened: flattened, bbl: nil)
                 let names = Set(entries.map { $0.path })
                 require(names.isSuperset(of: ["A/plot.png", "B/plot.png", "current.png", "figs/logo.png"]),
                         "\(order).tex bundle must hold both plots, the linked name and the main graphicspath figure, got \(names.sorted())")

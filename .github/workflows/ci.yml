@@ -1034,6 +1034,10 @@ jobs:
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin preview-regress-bibliography-controls
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin preview-regress-pdftex-semantics
           cargo run --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin preview-regress-session-start
+      - name: Watchdog with a delayed engine handshake
+        env:
+          PITEX_BIN: ${{ runner.temp }}/pitex-preview-engine/bin
+        run: python3 PreviewEngine/tools/regress-delayed-handshake.py "$PITEX_BIN"
       - name: Semantic evidence gate unit test
         run: cargo test --locked --quiet --manifest-path Tools/Native/Cargo.toml --bin preview-audit-pdftex-vocabulary
       # Every catalog evidence link must match a case that passed above for
