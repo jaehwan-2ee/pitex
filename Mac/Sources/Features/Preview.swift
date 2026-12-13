@@ -218,6 +218,16 @@ struct Preview: View {
                 )
                 .frame(maxHeight: .infinity)
                 .accessibilityIdentifier("pitex.preview.empty")
+                // A PDF over the preview cap is left on disk unread.
+                if case .unavailable = workspace.buildState, let root = workspace.projectURL,
+                   let name = workspace.latestBuiltPDFName,
+                   FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path) {
+                    Button("preview.open_external") {
+                        NSWorkspace.shared.open(root.appendingPathComponent(name))
+                    }
+                    .padding(.bottom, 12)
+                    .accessibilityIdentifier("pitex.preview.openLargePDF")
+                }
             }
         }
         .frame(maxHeight: .infinity)
