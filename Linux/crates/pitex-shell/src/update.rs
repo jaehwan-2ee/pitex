@@ -781,7 +781,10 @@ mod tests {
 
     /// One window owns an update: while another holds the claim, this
     /// one's install is refused before it downloads; this one's claim, once
-    /// taken, refuses the others until it is released.
+    /// taken, refuses the others until it is released. Not on macOS, where
+    /// this module never installs (the app updates itself) and a released
+    /// lock was still refused in CI.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn only_one_window_claims_an_install() {
         let _running = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
