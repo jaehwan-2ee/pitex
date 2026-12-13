@@ -3394,12 +3394,27 @@ fn preserve_kept_pdf(path: &Path, snapshot: &mut PdfSnapshot) -> std::io::Result
         return Ok(());
     }
     let backup = kept_pdf_backup(path);
-    if let Err(error) = std::fs::copy(path, &backup) {
+    if let Err(error) = copy_to_new_file(path, &backup) {
         let _ = std::fs::remove_file(&backup);
         return Err(error);
     }
     snapshot.backup = Some(backup);
     Ok(())
+}
+
+/// Copies `from` into a fresh file at `to`. Whatever already has that name
+/// (a crashed run's leftover, or a link planted in a shared folder) is
+/// removed first, never written through: `create_new` refuses a link that
+/// reappears in between.
+fn copy_to_new_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(to) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())
 }
 
 fn restore_kept_pdf(output: &Path, previous: &PdfSnapshot) -> std::io::Result<()> {

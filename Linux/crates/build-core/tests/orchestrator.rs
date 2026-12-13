@@ -1398,6 +1398,48 @@ fn a_backup_the_orchestrator_did_not_keep_is_left_alone() {
     assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"GOOD");
 }
 
+/// A link someone left at the backup's name (a shared or synced folder) is
+/// replaced, never written through: the file it points at keeps its bytes
+/// and the PDF over the cap still comes back after a failed build.
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_backup_name_is_never_written_through() {
+    let fixture = Fixture::new(&[]);
+    let output = fixture.output_url.clone();
+    let mut file = std::fs::File::create(&output).unwrap();
+    std::io::Write::write_all(&mut file, b"ORIGINAL").unwrap();
+    file.set_len(MAX_BUILD_PDF_BYTES + 1).unwrap();
+    drop(file);
+    let outside = fixture.root.with_extension("user-file");
+    std::fs::write(&outside, b"USER").unwrap();
+    std::os::unix::fs::symlink(&outside, kept_pdf_backup(&output)).unwrap();
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure {
+        exit_code: 1,
+        chunks: vec![],
+        partial_pdf: Some(b"replaced".to_vec()),
+    }]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::Stages(vec![BuildStagePlan {
+                tool: BuildToolStage::Pdflatex,
+                options: EngineOptions::default(),
+            }]),
+        )
+        .unwrap();
+    assert!(orchestrator
+        .build(BuildID::new("linked-backup").unwrap(), EventRecorder::new().handler())
+        .is_err());
+    let user_len = std::fs::metadata(&outside).unwrap().len();
+    let user_head = std::fs::read(&outside).unwrap().into_iter().take(8).collect::<Vec<u8>>();
+    let _ = std::fs::remove_file(&outside);
+    assert_eq!((user_len, user_head.as_slice()), (4, &b"USER"[..]), "the linked file is untouched");
+    assert_eq!(&head(&output), b"ORIGINAL");
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+    assert!(restore_files(&output).is_empty());
+}
+
 /// The name of a backup as the process `pid` on this machine writes it.
 fn backup_of(output: &std::path::Path, pid: u32) -> PathBuf {
     let own = kept_pdf_backup(output);
