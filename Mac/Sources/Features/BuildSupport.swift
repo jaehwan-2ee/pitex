@@ -1062,6 +1062,9 @@ extension WorkspaceModel {
         // replace its PDF.
         // Manual SSH builds consume the explicitly uploaded revision. Live
         // compiler previews persist only this Mac's mirror and never upload.
+        // Read before the save: an edit acknowledged while it is under way
+        // may miss the written text, so it must stay above the floor.
+        let savedEditRevision = embeddedPreview.ledger.editRevision
         if !remoteBuild, let problem = await persistDirtySessions() {
             if runStillCurrent(token, context: context, root: root) {
                 buildState = .failed(problem)
@@ -1092,7 +1095,7 @@ extension WorkspaceModel {
             return
         }
         if !live, sourceURL == buildSourceURL() {
-            noteEmbeddedFinalBuildStarted(revision: remote != nil ? remoteSavedEditRevision : nil)
+            noteEmbeddedFinalBuildStarted(revision: remote != nil ? remoteSavedEditRevision : savedEditRevision)
         }
         if sourceURL != activeDocumentURL,
            !registeredSessions.contains(where: { session in

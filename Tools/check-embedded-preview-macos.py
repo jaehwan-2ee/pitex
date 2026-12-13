@@ -1519,6 +1519,12 @@ with tempfile.TemporaryDirectory(prefix="pitex-embedded-check-") as directory:
                         (run_dir / f"sample-{pid}.log").write_text(str(error) + "\n")
             return owned
 
+        # Crash-recovery copies live in the real Application Support (the
+        # app ignores $HOME there). A run that exits with unsaved buffers
+        # leaves some, and every later launch blocks on their restore
+        # prompt. Only this check's app uses the folder; the lock is held.
+        shutil.rmtree(Path.home() / "Library/Application Support/EmbeddedPreviewCheck/Recovery",
+                      ignore_errors=True)
         command = ["/usr/bin/open", "-W",
                    "--stdout", str(out_log), "--stderr", str(err_log),
                    "--env", "PI_AGENT_PATH=/usr/bin/false",
