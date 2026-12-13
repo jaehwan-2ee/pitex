@@ -342,6 +342,7 @@ import SyncTeXCore
             // A Rename Label whose prompt closed, or whose project closed, while it scanned edits nothing.
             await owners.resolveConflict(useDiskVersion: false, url: otherA)
             await owners.activateDocument(ownersA)
+            await owners.flushEditors()  // as Save All does: the editor holds the latest text
             require(await owners.persistDirtySessions() == nil, "Save All failed")
             let dismissed = Task { @MainActor in await owners.renameLabel("old", to: "new") }
             await Task.yield()
@@ -358,18 +359,22 @@ import SyncTeXCore
             await owners.open(ownersB)
             require(owners.activeDocumentURL == ownersB, "owners/b/main.tex did not open")
             require(await owners.renameLabel("old", to: "new") == nil && text().contains("\\label{new}"), "An ordinary Rename Label failed")
+            await owners.flushEditors()  // as Save All does: the editor holds the latest text
             require(await owners.persistDirtySessions() == nil, "Save All failed")
             print("PASS Rename Label edits only for the open prompt in its own project")
 
             // A disk read held past a switch to another project's main.tex publishes nothing there.
+            // Held by a continuation: the close cancels the disk check, and a cancelled
+            // Task.sleep returns at once, which would turn a polling hold into a spin.
             actor Gate {
                 var entered = false
-                var open = false
+                private var open = false
+                private var waiter: CheckedContinuation<Void, Never>?
                 func hold() async {
                     entered = true
-                    while !open { try? await Task.sleep(for: .milliseconds(20)) }
+                    if !open { await withCheckedContinuation { waiter = $0 } }
                 }
-                func release() { open = true }
+                func release() { open = true; waiter?.resume(); waiter = nil }
             }
             await owners.open(ownersA)
             let gate = Gate()
