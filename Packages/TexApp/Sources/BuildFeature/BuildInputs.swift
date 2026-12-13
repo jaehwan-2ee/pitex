@@ -4,7 +4,7 @@ import Foundation
 /// JSON or figure change in the same project never starts a build on its own.
 public enum BuildInputs {
     public static let extensions: Set<String> = [
-        "tex", "ltx", "dtx", "sty", "cls", "clo", "def", "bib", "bst",
+        "tex", "ltx", "dtx", "sty", "cls", "clo", "def", "bib", "bst", "tikz",
     ]
 
     public static func contains(_ path: String) -> Bool {

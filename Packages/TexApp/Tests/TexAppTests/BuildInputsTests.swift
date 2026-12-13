@@ -18,4 +18,26 @@ final class BuildInputsTests: XCTestCase {
         // Save writes every dirty session; an unsaved chapter .tex goes too.
         XCTAssertTrue(BuildInputs.saveStartsBuild(activePath: "notes.md", dirtyPaths: ["chapters/intro.tex", "notes.md"]))
     }
+
+    /// MAC-35: `\input{figure.tikz}` reads a source the editor opens, so its
+    /// edits schedule a preview, travel as overrides and build on Save.
+    func testATikZSourceIsABuildInput() {
+        for path in ["figure.tikz", "figures/Plot.TIKZ"] {
+            XCTAssertTrue(BuildInputs.contains(path), path)
+            XCTAssertTrue(BuildInputs.saveStartsBuild(activePath: path, dirtyPaths: [path]), path)
+        }
+        XCTAssertTrue(BuildInputs.saveStartsBuild(activePath: "notes.md", dirtyPaths: ["figure.tikz", "notes.md"]))
+        XCTAssertFalse(BuildInputs.contains("figure.tikz.txt"))
+    }
+
+    /// Every source type the editor opens that TeX reads is a build input;
+    /// the rest of the editable types (notes, data) are not.
+    func testEditableTeXSourcesAreBuildInputs() {
+        for ext in ["tex", "bib", "sty", "cls", "bst", "tikz"] {
+            XCTAssertTrue(BuildInputs.contains("x.\(ext)"), ext)
+        }
+        for ext in ["md", "markdown", "txt", "csv"] {
+            XCTAssertFalse(BuildInputs.contains("x.\(ext)"), ext)
+        }
+    }
 }
