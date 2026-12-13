@@ -24,6 +24,8 @@ import SyncTeXCore
 
 @main struct Check {
     @MainActor static func main() async throws {
+        // stdout is a pipe: flush off the main actor so a hang still shows the last PASS line.
+        Task.detached { while true { fflush(nil); try? await Task.sleep(for: .milliseconds(200)) } }
         _ = NSApplication.shared
         let root = URL(fileURLWithPath: CommandLine.arguments[1])
         let workspace = WorkspaceModel()

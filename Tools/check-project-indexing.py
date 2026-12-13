@@ -304,6 +304,8 @@ import ProjectCore
         // 4g. A close while a TODO edit waits behind a sync commit writes nothing for the closed project.
         let lateURL = editsRoot.appendingPathComponent("late.tex")
         try "% TODO: late\n".write(to: lateURL, atomically: true, encoding: .utf8)
+        // The harness has no strings bundle, so notes lose their file names: let 4e's stale-row note expire first.
+        try await waitUntil("earlier notes clear") { edits.navigationNote == nil }
         await MirrorWrites.shared.beginSyncCommit()
         edits.removeTodo(DocumentTodoItem(file: "late.tex", url: lateURL, line: 1, text: "late", done: false))
         try await Task.sleep(for: .milliseconds(300))
