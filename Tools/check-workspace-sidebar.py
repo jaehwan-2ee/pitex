@@ -398,6 +398,83 @@ import SwiftUI
             print("PASS a reference update skips a file changed during its write and reports an unwritable one")
         }
 
+        // 3i. MAC-16: a closed citing file that is a link to a file outside the project keeps the
+        // outside file untouched and is named in the notice; a link to a file inside is written once.
+        if !skipSteps.contains("3i") {
+            let outside = tempBase.appendingPathComponent("outside_citing.tex")
+            let outsideText = "\\input{chapters/intro}\n% outside the project\n"
+            try outsideText.write(to: outside, atomically: true, encoding: .utf8)
+            let linkOut = projectDir.appendingPathComponent("linked.tex")
+            try fm.createSymbolicLink(at: linkOut, withDestinationURL: outside)
+            let target = projectDir.appendingPathComponent("aliased.tex")
+            try "\\input{chapters/intro}\n".write(to: target, atomically: true, encoding: .utf8)
+            let linkIn = projectDir.appendingPathComponent("alias.tex")
+            try fm.createSymbolicLink(atPath: linkIn.path, withDestinationPath: "aliased.tex")
+            await workspace.rescanProjectNow()
+            let renamedPastLinks = await workspace.renameWorkspaceItem(
+                at: "chapters/intro.tex", to: "overview.tex", isDirectory: false,
+                confirmReferenceUpdates: { _ in .update }
+            )
+            require(renamedPastLinks, "Renaming intro.tex with linked citing files failed")
+            require(try String(contentsOf: outside, encoding: .utf8) == outsideText,
+                    "A reference update wrote through a link to a file outside the project")
+            let notice = workspace.workspaceOperationNotice ?? ""
+            require(notice.contains("linked.tex"), "The notice must name the link that leads outside: \(notice)")
+            require(try String(contentsOf: target, encoding: .utf8) == "\\input{chapters/overview}\n",
+                    "The file an in-project link names must take the update")
+            require((try? fm.destinationOfSymbolicLink(atPath: linkIn.path)) == "aliased.tex", "alias.tex must stay a link")
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            require(fm.fileExists(atPath: projectDir.appendingPathComponent("chapters/intro.tex").path), "Undo must restore intro.tex")
+            require(try String(contentsOf: outside, encoding: .utf8) == outsideText, "Undo wrote through the outside link")
+            for url in [linkOut, linkIn, target, outside] { try fm.removeItem(at: url) }
+            await workspace.rescanProjectNow()
+            print("PASS a reference update skips a link that leads outside and writes an in-project link once")
+        }
+
+        // 3j. fs-containment: a folder swapped for a link to an outside folder after the sidebar listed
+        // it refuses rename, move, trash, new file and new folder, and the outside tree stays as it was.
+        if !skipSteps.contains("3j") {
+            let swapped = projectDir.appendingPathComponent("swapme", isDirectory: true)
+            let outsideDir = tempBase.appendingPathComponent("outside_swap", isDirectory: true)
+            try fm.createDirectory(at: swapped, withIntermediateDirectories: true)
+            try "inside\n".write(to: swapped.appendingPathComponent("x.tex"), atomically: true, encoding: .utf8)
+            try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+            try "outside\n".write(to: outsideDir.appendingPathComponent("x.tex"), atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            try fm.removeItem(at: swapped)
+            try fm.createSymbolicLink(at: swapped, withDestinationURL: outsideDir)
+            func outsideListing() throws -> [String: String] {
+                var listing: [String: String] = [:]
+                for name in try fm.contentsOfDirectory(atPath: outsideDir.path) {
+                    listing[name] = (try? String(contentsOf: outsideDir.appendingPathComponent(name), encoding: .utf8)) ?? "<folder>"
+                }
+                return listing
+            }
+            let before = try outsideListing()
+            let renamedThrough = await workspace.renameWorkspaceItem(
+                at: "swapme/x.tex", to: "y.tex", isDirectory: false, confirmReferenceUpdates: { _ in .skip }
+            )
+            require(!renamedThrough, "Rename must refuse a folder that became a link")
+            let movedThrough = await workspace.moveWorkspaceItems(
+                ["swapme/x.tex"], intoDirectory: "", confirmReferenceUpdates: { _ in .skip }
+            )
+            require(!movedThrough, "Move must refuse a folder that became a link")
+            let trashedThrough = await workspace.trashWorkspaceItems(["swapme/x.tex"])
+            require(!trashedThrough, "Trash must refuse a folder that became a link")
+            let createdThrough = await workspace.createWorkspaceFile(named: "new.tex", inDirectory: "swapme")
+            require(!createdThrough, "New File must refuse a folder that became a link")
+            let createdFolderThrough = await workspace.createWorkspaceFolder(named: "sub", inDirectory: "swapme")
+            require(!createdFolderThrough, "New Folder must refuse a folder that became a link")
+            require(try outsideListing() == before, "A refused command changed the outside folder: \(try outsideListing())")
+            require((workspace.workspaceOperationNotice ?? "").contains("swapme"),
+                    "The refusal must name the path: \(workspace.workspaceOperationNotice ?? "")")
+            try fm.removeItem(at: swapped)
+            try fm.removeItem(at: outsideDir)
+            await workspace.rescanProjectNow()
+            print("PASS commands refuse a folder swapped for an outside link and leave the outside tree as it was")
+        }
+
         // 4. Duplicate (multi-select) + Undo.
         let duped = await workspace.duplicateWorkspaceItems(["chapters/intro.tex", "chapters/methods.tex"])
         require(duped.count == 2, "Expected 2 duplicated items, got \(duped)")
