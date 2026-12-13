@@ -80,6 +80,27 @@ final class CaretSetTests: XCTestCase {
         XCTAssertEqual(set.primary, r(4, 3))
     }
 
+    func testSelectAllOccurrencesReservesTheSelectionBeforeOverlappingHits() {
+        var set = CaretSet(r(2, 3)).selectingAllOccurrences(in: "ababa")
+        XCTAssertEqual(set.ranges, [r(2, 3)])
+        XCTAssertEqual(set.primary, r(2, 3))
+        let (edits, after) = set.inserting("X")
+        XCTAssertEqual(apply("ababa", edits), "abX")
+        XCTAssertEqual(after.primary, r(3))
+
+        set = CaretSet(r(1, 2)).selectingAllOccurrences(in: "aaa")
+        XCTAssertEqual(set.ranges, [r(1, 2)])
+        XCTAssertEqual(apply("aaa", set.inserting("X").edits), "aX")
+
+        set = CaretSet(r(3, 2)).selectingAllOccurrences(in: "aaaaaaa")
+        XCTAssertEqual(set.ranges, [r(0, 2), r(3, 2), r(5, 2)])
+        XCTAssertEqual(set.primary, r(3, 2))
+
+        set = CaretSet(r(2, 2)).selectingAllOccurrences(in: "abababab")
+        XCTAssertEqual(set.ranges, [r(0, 2), r(2, 2), r(4, 2), r(6, 2)])
+        XCTAssertEqual(set.primary, r(2, 2))
+    }
+
     func testInsertReplacesEverySelectionInOneDescendingBatch() {
         let text = "foo x foo y foo"
         let set = CaretSet(r(0)).selectingAllOccurrences(in: text as NSString)

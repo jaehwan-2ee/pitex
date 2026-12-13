@@ -741,6 +741,19 @@ import SyncTeXCore
         }
         report("PASS folds: a collapse moves the caret out, new occurrences open their folds only")
 
+        // Select All keeps the selected occurrence when an earlier one overlaps it.
+        try await setEditorText("ababa")
+        editor.setSelectedRange(NSRange(location: 2, length: 3))
+        try await occurrenceCommand(.pitexSelectAllOccurrences)
+        require(editor.selectedRange() == NSRange(location: 2, length: 3),
+                "Select All Occurrences must keep the selected aba, got \(editor.selectedRange())")
+        try await press("x", keyCode: 7)
+        require(editor.string == "abx", "Typing must replace the selected aba, got \(editor.string.debugDescription)")
+        editor.undoManager?.undo()
+        try await settle()
+        require(editor.string == "ababa", "One Undo must restore ababa, got \(editor.string.debugDescription)")
+        report("PASS occurrences: Select All keeps an overlapped selection primary")
+
         // The selection chip reads lines from the live text with two line
         // lookups; the exclusive end after a newline reaches the next line.
         // 80,000 lines (2.5M UTF-16 units): a scan from offset zero there
