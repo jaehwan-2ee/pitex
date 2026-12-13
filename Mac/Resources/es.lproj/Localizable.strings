@@ -845,6 +845,9 @@
 "assistant.rewind.done_files" = "Se rebobinó la conversación y se restauró %@.";
 "assistant.rewind.failed" = "No se pudo rebobinar: %@";
 "save.failed_title" = "Los cambios no se guardaron";
+"document.open_failed" = "No se pudo abrir %@";
+"document.save_as_failed" = "No se pudo guardar %@";
+"document.create_failed" = "No se pudo crear el documento nuevo";
 "save.read_only_detail" = "%@ es de solo lectura, así que no se modificó. Tus cambios siguen en el editor; elige Guardar como… para conservarlos en un archivo nuevo.";
 "save.failed_dismiss" = "Aceptar";
 

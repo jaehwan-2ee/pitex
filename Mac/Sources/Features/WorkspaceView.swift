@@ -1396,6 +1396,8 @@ struct NavigationSheet: View {
             selection = workspace.navigationItems(prompt, query: query).first?.id
         }
         .onExitCommand { dismiss() }
+        // Cancel, Escape or any other close stops a rename still scanning.
+        .onDisappear { if renaming != nil { workspace.cancelRenameLabel() } }
     }
 
     private func move(_ step: Int, in items: [NavigationItem]) -> KeyPress.Result {
