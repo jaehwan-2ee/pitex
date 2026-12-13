@@ -4529,6 +4529,14 @@ mod git_tests {
         for dir in &read_only {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
+        if std::fs::write(read_only[0].join(".probe"), "").is_ok() {
+            // Root ignores the folders' mode: nothing can fail to be removed.
+            for dir in &read_only {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
         std::fs::write(&fake_ssh, "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec /bin/sh -c \"$1\"\n").unwrap();
         std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
         let conn = SshConnection::new("lab", "unused.test", None, None, None);

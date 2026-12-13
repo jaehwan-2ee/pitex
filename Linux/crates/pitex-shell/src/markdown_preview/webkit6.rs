@@ -217,6 +217,10 @@ mod tests {
         let chosen = dir.join("notes.pdf");
         std::fs::write(&chosen, b"old").unwrap();
         std::fs::set_permissions(&chosen, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&chosen).is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // root writes any file
+        }
         let error = publish_printed(&printed(&dir), &chosen).unwrap_err();
         assert!(error.contains("access was denied"), "{error}");
         assert_eq!(std::fs::read(&chosen).unwrap(), b"old");
