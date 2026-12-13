@@ -221,16 +221,22 @@
 "search.project.preview" = "Thay thế %1$ld kết quả trong %2$ld tệp?";
 "search.project.replaced" = "Đã thay thế %1$ld kết quả trong %2$ld tệp.";
 "search.project.skipped" = "Đã bỏ qua %ld tệp (thay đổi chưa lưu)";
+"search.project.outside" = "Đã bỏ qua %ld tệp (trỏ ra ngoài dự án)";
 "project.write_failed" = "Không thay đổi được vì không đọc hoặc lưu được: %@";
+"project.write_outside" = "Không thay đổi vì tệp trỏ ra ngoài dự án: %@";
 "search.project.changed" = "Không thay đổi vì tệp đã thay đổi sau khi xem trước: %@";
 "project.read_only" = "Dự án được mở ở chế độ chỉ đọc nên không tệp nào bị thay đổi.";
 "search.project.truncated" = "Kết quả đã bị cắt bớt (hiển thị: %ld)";
 "search.project.unsaved" = "có thay đổi chưa lưu, sẽ bỏ qua";
+"search.project.outside_file" = "trỏ ra ngoài dự án, sẽ bỏ qua";
 "todos.add_help" = "Thêm chú thích % TODO: tại con trỏ";
 "todos.rename" = "Đổi tên";
 "todos.delete" = "Xóa";
 "todos.toggle_help" = "Chuyển trạng thái hoàn thành";
 "todos.stale" = "TODO này trong %@ đã thay đổi. Danh sách đã được cập nhật theo tệp hiện tại.";
+"todos.dirty" = "%@ có thay đổi chưa lưu nên TODO chưa được thay đổi. Hãy lưu rồi thử lại.";
+"todos.item_a11y" = "%1$@, %2$@";
+"todos.rename_a11y" = "Đổi tên TODO: %@";
 
 "console.terminal" = "Terminal";
 "issues.filter.all" = "Tất cả";
@@ -907,6 +913,7 @@
 "navigation.rename_invalid" = "Nhãn không được để trống hoặc chứa khoảng trắng hay { } , % \\ #.";
 "navigation.rename_exists" = "Nhãn “%@” đã tồn tại.";
 "navigation.rename_dirty" = "Hãy lưu “%@” trước: tệp có thay đổi chưa lưu và dùng nhãn này.";
+"navigation.rename_changed" = "Không đổi tên vì tệp đã thay đổi hoặc có thay đổi chưa lưu trong lúc đổi tên: %@";
 "navigation.renamed" = "Đã đổi tên %1$@ chỗ trong %2$@ tệp.";
 "navigation.rename_button" = "Đổi tên";
 "navigation.cancel" = "Hủy";

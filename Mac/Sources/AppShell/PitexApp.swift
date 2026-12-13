@@ -280,6 +280,9 @@ struct ProjectSearchFile: Identifiable, Hashable, Sendable {
     /// What Replace all does to each match, for the rows the list shows.
     /// Empty unless the scan was given a replacement.
     let replacements: [ReplacementPreview]
+    /// The hash of the text the scan searched when it previewed a
+    /// replacement: Replace all rewrites only these bytes.
+    let baseline: DiskContentHash?
     var id: URL { url }
 
     /// Rows built for the result list, like the GTK port; Replace all still
@@ -539,8 +542,13 @@ final class WorkspaceModel: ObservableObject {
         let replacement: String
         /// The files confirmation may write; nothing outside them is touched.
         let approved: [URL]
+        /// The text each approved file had when previewed: a file that
+        /// differs at confirmation is skipped, never rewritten.
+        let baselines: [URL: DiskContentHash]
         /// Open files with unsaved changes (not the active editor) it skips.
         let skipped: Set<URL>
+        /// Files that lead outside the project through a link: never written.
+        let outside: Set<URL>
     }
     /// The preview waiting for confirmation.
     @Published private(set) var projectReplacePreview: ProjectReplacePreview?
@@ -1072,7 +1080,7 @@ final class WorkspaceModel: ObservableObject {
     /// .bib/.md don't share the .tex counter. Without a project this is a
     /// no-op.
     func createDocument(_ format: NewDocumentFormat = .latex) async {
-        guard !isClosing, let root = projectURL else { return }
+        guard !isClosing, let root = projectURL, ensureWritableProject() else { return }
         // Name choice and write as one step against a remote sync commit.
         await MirrorWrites.shared.enter()
         let url = ProjectTemplate.untitledURL(in: root, fileExtension: format.fileExtension)
@@ -1101,7 +1109,7 @@ final class WorkspaceModel: ObservableObject {
     /// next untitled .tex plus the companions the project lacks; the rescan
     /// lists new folders such as `chapters/`.
     func createDocument(from template: ProjectTemplate) async {
-        guard !isClosing, let root = projectURL, let templates = Self.templatesRoot else { return }
+        guard !isClosing, let root = projectURL, let templates = Self.templatesRoot, ensureWritableProject() else { return }
         await MirrorWrites.shared.enter()
         let written = Result { try template.addDocument(templatesRoot: templates, into: root) }
         MirrorWrites.shared.leave()
@@ -4176,21 +4184,34 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         let exists = FileManager.default.fileExists(atPath: url.path)
-        if exists, let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil {
-            guard await transformFileOnDisk(url, { BibliographyImport.appending(entries, to: $0) }) == .saved else { throw failure }
+        let root = projectURL.flatMap { project in (try? Self.relativePath(for: url, root: project)).map { _ in project } }
+        if exists, root != nil {
+            guard case .saved = await transformFileOnDisk(url, { (BibliographyImport.appending(entries, to: $0), 1) }) else { throw failure }
             // Not awaited: the citation goes in now, the upload may wait for a running build.
             Task { await uploadDiskEdits([url]) }
             scheduleStructureRefresh()
             return nil
         }
-        // A new file, or a shared .bib outside the project that no session tracks.
+        // A new file in the project, or a shared .bib outside it that no session tracks.
+        if root != nil, !ensureWritableProject() {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
+        }
         let text = try BibliographyImport.appending(entries, to: exists ? Self.readExactUTF8(url) : "")
         await MirrorWrites.shared.enter()
         guard owns(origin) else {
             MirrorWrites.shared.leave()
             throw CancellationError()
         }
-        let written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        let written: Result<Void, any Error>
+        if let root {
+            // Created only where it stays inside the project, and only if still missing.
+            switch FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: nil, inside: root) {
+            case .saved?: written = .success(())
+            default: written = .failure(failure)
+            }
+        } else {
+            written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        }
         MirrorWrites.shared.leave()
         try written.get()
         Task { await uploadDiskEdits([url]) }
@@ -4244,108 +4265,147 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func toggleTodo(_ item: DocumentTodoItem) { editTodo(item, .toggleDone) }
-    func renameTodo(_ item: DocumentTodoItem, to text: String) { editTodo(item, .rename(text)) }
     func removeTodo(_ item: DocumentTodoItem) { editTodo(item, .delete) }
 
-    /// What a todo-row mutation does to its comment line.
-    private enum TodoLineEdit {
-        case toggleDone
-        case rename(String)
-        case delete
+    /// True once the row's comment carries `text`; on false a note says
+    /// why, so the sidebar keeps the proposed text in its field.
+    func renameTodo(_ item: DocumentTodoItem, to text: String) async -> Bool {
+        if isActiveDocument(item.url) { return editActiveTodo(item, .rename(text)) }
+        return await editTodoOnDisk(item, edit: .rename(text))
     }
 
     /// The active document is edited through the live text view so revision
     /// tracking stays consistent; every other file goes through the disk
     /// path, which refuses while a registered session is dirty for it.
     /// A line that no longer holds the listed item is left alone.
-    private func editTodo(_ item: DocumentTodoItem, _ edit: TodoLineEdit) {
+    private func editTodo(_ item: DocumentTodoItem, _ edit: TodoEdit) {
         if isActiveDocument(item.url) {
-            guard let textView = environment?.editor.textView else { return }
-            guard let bounds = Self.todoLineBounds(textView.string as NSString, line: item.line),
-                  let replacement = Self.applyTodoEdit(edit, to: item, content: bounds.content, terminator: bounds.terminator) else {
-                Task { await refreshTodosFromDisk() }
-                return
-            }
-            guard textView.shouldChangeText(in: bounds.range, replacementString: replacement) else { return }
-            textView.replaceCharacters(in: bounds.range, with: replacement)
-            textView.didChangeText()
+            _ = editActiveTodo(item, edit)
             return
         }
         Task { await editTodoOnDisk(item, edit: edit) }
     }
 
+    private func editActiveTodo(_ item: DocumentTodoItem, _ edit: TodoEdit) -> Bool {
+        guard let textView = environment?.editor.textView else { return false }
+        let text = textView.string
+        guard let change = TodoComments.edit(edit, line: item.line, done: item.done, text: item.text, in: text) else {
+            showNavigationNote(String(format: String(localized: "todos.stale"), item.file))
+            Task { await refreshTodosFromDisk() }
+            return false
+        }
+        let utf8 = text.utf8
+        let range = NSRange(
+            utf8.index(utf8.startIndex, offsetBy: change.range.lowerBound)..<utf8.index(utf8.startIndex, offsetBy: change.range.upperBound),
+            in: text
+        )
+        guard textView.shouldChangeText(in: range, replacementString: change.replacement) else { return false }
+        textView.replaceCharacters(in: range, with: change.replacement)
+        textView.didChangeText()
+        return true
+    }
+
     /// What `transformFileOnDisk` did with a non-active file.
-    private enum DiskTransform {
-        case saved
+    private enum DiskTransform: Equatable, Sendable {
+        /// Written; `count` is what the transform reported changing.
+        case saved(count: Int)
         /// A registered session holds unsaved edits: never written.
         case dirty
         /// The transform left the file as it was.
         case unchanged
+        /// The file no longer holds the text the user approved: never written.
+        case changed
+        /// The file, or a folder on its way, now leads outside the project: never written.
+        case outsideProject
         /// The file could not be read, or the save did not land.
         case failed
         /// The project was opened without write access: never written.
         case readOnly
     }
 
-    /// Rewrites a non-active file: reads disk, applies `transform` (`nil`
-    /// leaves the file alone), saves atomically against the read baseline,
-    /// then adopts the new bytes through `processDiskChange` exactly like an
-    /// external edit. A dirty registered session refuses the write rather
-    /// than clobbering unsaved work.
-    private func transformFileOnDisk(_ url: URL, _ transform: (String) -> String?) async -> DiskTransform {
+    /// Rewrites a non-active file off the main actor: reads disk, applies
+    /// `transform` (`nil` leaves the file alone, else the new text and how
+    /// many changes it made), saves atomically inside the project root
+    /// against the bytes read, then adopts the new bytes through
+    /// `processDiskChange` exactly like an external edit. With `expected`,
+    /// only those bytes are rewritten. A dirty registered session refuses
+    /// the write rather than clobbering unsaved work.
+    private func transformFileOnDisk(
+        _ url: URL, expected: DiskContentHash? = nil,
+        _ transform: @escaping @Sendable (String) -> (text: String, count: Int)?
+    ) async -> DiskTransform {
         guard let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil else { return .failed }
         guard capabilityLease?.access == .readWrite else { return .readOnly }
         let generation = projectGeneration
+        // Read-check-write as one step against a remote sync commit.
+        await MirrorWrites.shared.enter()
+        defer { MirrorWrites.shared.leave() }
+        // A close while this waited retired the project: write nothing for it.
+        guard projectGeneration == generation else { return .failed }
         if await !sessionsAreClean(for: url) { return .dirty }
-        var saved = false
-        do {
-            // Read-check-write as one step against a remote sync commit.
-            await MirrorWrites.shared.enter()
-            defer { MirrorWrites.shared.leave() }
-            // A close while this waited retired the project: write nothing for it.
-            guard projectGeneration == generation else { return .failed }
-            guard let diskText = try? Self.readExactUTF8(url) else { return .failed }
+        guard projectGeneration == generation else { return .failed }
+        let result = await Task.detached(priority: .userInitiated) { () -> DiskTransform in
+            guard ProjectContainment.resolvedRelativePath(of: url, in: root) != nil else { return .outsideProject }
+            guard let diskText = try? WorkspaceModel.readExactUTF8(url) else { return .failed }
+            let baseline = DiskContentHash.hashing(diskText)
+            if let expected, baseline != expected { return .changed }
             guard let updated = transform(diskText) else { return .unchanged }
-            if case .saved = FoundationAtomicDocumentStore().save(
-                text: updated,
-                to: url,
-                expectedBaselineHash: .hashing(diskText)
-            ) { saved = true }
-        }
-        guard saved else { return .failed }
-        if projectGeneration == generation { await processDiskChange(url) }
-        return .saved
+            switch FoundationAtomicDocumentStore().save(text: updated.text, to: url, expectedBaselineHash: baseline, inside: root) {
+            case .saved?: return .saved(count: updated.count)
+            case .staleBaseline?: return .changed
+            case nil: return .outsideProject
+            case .permissionFailure?, .interruptedWrite?: return .failed
+            }
+        }.value
+        if case .saved = result, projectGeneration == generation { await processDiskChange(url) }
+        return result
     }
 
     /// The warning for files a Rename Label or Replace all could not
-    /// change, by project-relative path.
-    private func writeFailedNote(_ failed: [URL]) -> String? {
-        guard !failed.isEmpty else { return nil }
-        let names = failed.map { url in
-            projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
+    /// change, by project-relative path: unreadable or unsaved, changed
+    /// since they were read (`changedFormat` says when), or leading outside
+    /// the project.
+    private func writeProblemNote(failed: [URL], changed: [URL], changedFormat: String, outside: [URL]) -> String? {
+        func names(_ urls: [URL]) -> String {
+            urls.map { url in
+                projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
+            }.joined(separator: ", ")
         }
-        return String(format: String(localized: "project.write_failed"), names.joined(separator: ", "))
+        let notes = [
+            failed.isEmpty ? nil : String(format: String(localized: "project.write_failed"), names(failed)),
+            changed.isEmpty ? nil : String(format: changedFormat, names(changed)),
+            outside.isEmpty ? nil : String(format: String(localized: "project.write_outside"), names(outside)),
+        ].compactMap { $0 }
+        return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
 
-    /// Rewrites a comment line in a non-active file.
-    private func editTodoOnDisk(_ item: DocumentTodoItem, edit: TodoLineEdit) async {
-        let result = await transformFileOnDisk(item.url) { diskText in
-            let nsText = diskText as NSString
-            guard let bounds = Self.todoLineBounds(nsText, line: item.line),
-                  let replacement = Self.applyTodoEdit(edit, to: item, content: bounds.content, terminator: bounds.terminator) else { return nil }
-            return nsText.replacingCharacters(in: bounds.range, with: replacement)
-        }
+    /// Why a sidebar disk edit of `file` changed nothing; nil once saved.
+    private func todoProblem(_ result: DiskTransform, file: String) -> String? {
         switch result {
-        case .saved:
-            await refreshTodosFromDisk()
-            await uploadDiskEdits([item.url])
-        case .unchanged:
-            await refreshTodosFromDisk()
-        case .readOnly:
-            showNavigationNote(String(localized: "project.read_only"))
-        case .dirty, .failed:
-            break
+        case .saved: nil
+        case .unchanged, .changed: String(format: String(localized: "todos.stale"), file)
+        case .dirty: String(format: String(localized: "todos.dirty"), file)
+        case .outsideProject: String(format: String(localized: "project.write_outside"), file)
+        case .failed: String(format: String(localized: "project.write_failed"), file)
+        case .readOnly: String(localized: "project.read_only")
         }
+    }
+
+    /// Rewrites a comment line in a non-active file; true once written.
+    private func editTodoOnDisk(_ item: DocumentTodoItem, edit: TodoEdit) async -> Bool {
+        let result = await transformFileOnDisk(item.url) { diskText in
+            guard let change = TodoComments.edit(edit, line: item.line, done: item.done, text: item.text, in: diskText) else {
+                return nil
+            }
+            var bytes = Array(diskText.utf8)
+            bytes.replaceSubrange(change.range, with: Array(change.replacement.utf8))
+            return (String(decoding: bytes, as: UTF8.self), 1)
+        }
+        if let problem = todoProblem(result, file: item.file) { showNavigationNote(problem) }
+        if result != .readOnly { await refreshTodosFromDisk() }
+        guard case .saved = result else { return false }
+        await uploadDiskEdits([item.url])
+        return true
     }
 
     /// `addTodo`'s fallback — appends `% TODO: ` at the end of the build
@@ -4353,10 +4413,11 @@ final class WorkspaceModel: ObservableObject {
     private func appendTodoComment(to url: URL) async {
         let result = await transformFileOnDisk(url) { diskText in
             let separator = diskText.isEmpty || diskText.hasSuffix("\n") ? "" : "\n"
-            return diskText + separator + "% TODO: \n"
+            return (diskText + separator + "% TODO: \n", 1)
         }
-        if result == .readOnly { showNavigationNote(String(localized: "project.read_only")) }
-        if result == .saved { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
+        let file = projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.lastPathComponent
+        if let problem = todoProblem(result, file: file) { showNavigationNote(problem) }
+        if case .saved = result { await refreshTodosFromDisk(); await uploadDiskEdits([url]) }
     }
 
     /// On SSH, uploads exactly the files a disk-only edit wrote: nothing marks
@@ -4528,11 +4589,11 @@ final class WorkspaceModel: ObservableObject {
         let others = projectFiles.filter { $0.pathExtension.lowercased() == "tex" && !isActiveDocument($0) }
         let unsavedTexts = unsaved
         let affected = await Task.detached(priority: .userInitiated) {
-            others.compactMap { url -> (url: URL, dirty: Bool)? in
+            others.compactMap { url -> (url: URL, dirty: Bool, baseline: DiskContentHash)? in
                 let dirtyText = (try? WorkspaceModel.relativePath(for: url, root: root).rawValue).flatMap { unsavedTexts[$0] }
                 guard let text = dirtyText ?? (try? WorkspaceModel.readExactUTF8(url)),
                       ProjectLanguageIndex.renameLabel(in: text, from: old, to: new).count > 0 else { return nil }
-                return (url, dirtyText != nil)
+                return (url, dirtyText != nil, .hashing(text))
             }
         }.value
         // Edits are made against the current text, so an edit since is fine;
@@ -4564,30 +4625,33 @@ final class WorkspaceModel: ObservableObject {
                 files += 1
             }
         }
-        var written: [URL] = [], failed: [URL] = []
+        // A file that changed or became unsaved since the scan is skipped and named.
+        var written: [URL] = [], failed: [URL] = [], changed: [URL] = [], outside: [URL] = []
         let generation = projectGeneration
         for file in affected {
             guard projectGeneration == generation else { return nil }
-            var replaced = 0
-            switch await transformFileOnDisk(file.url, { text in
+            switch await transformFileOnDisk(file.url, expected: file.baseline, { text in
                 let renamed = ProjectLanguageIndex.renameLabel(in: text, from: old, to: new)
-                replaced = renamed.count
-                return renamed.count > 0 ? renamed.text : nil
+                return renamed.count > 0 ? (renamed.text, renamed.count) : nil
             }) {
-            case .saved:
+            case .saved(let replaced):
                 count += replaced
                 files += 1
                 written.append(file.url)
             case .failed, .readOnly:
                 failed.append(file.url)
-            case .dirty, .unchanged:
-                break
+            case .dirty, .changed, .unchanged:
+                changed.append(file.url)
+            case .outsideProject:
+                outside.append(file.url)
             }
         }
         guard projectGeneration == generation else { return nil }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
-        if let failure = writeFailedNote(failed) {
-            note += "\n" + failure
+        if let problem = writeProblemNote(
+            failed: failed, changed: changed, changedFormat: String(localized: "navigation.rename_changed"), outside: outside
+        ) {
+            note += "\n" + problem
         }
         if let failure = await uploadDiskEdits(written) {
             note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)
@@ -4753,7 +4817,10 @@ final class WorkspaceModel: ObservableObject {
                             ProjectSearch.previewReplacements(text, query: compiled, with: $0, limit: rows)
                         } ?? []
                         rows -= replacements.count
-                        results.append(ProjectSearchFile(url: url, matches: matches, replacements: replacements))
+                        results.append(ProjectSearchFile(
+                            url: url, matches: matches, replacements: replacements,
+                            baseline: replacement == nil ? nil : .hashing(text)
+                        ))
                     }
                 }
                 return results
@@ -4828,17 +4895,24 @@ final class WorkspaceModel: ObservableObject {
         let result = await scanProject(options, with: replacement)
         guard !Task.isCancelled, projectSearchRequest == options, projectReplaceRequest == request else { return }
         let found = (try? result.get()) ?? []
-        var skipped: Set<URL> = []
-        for file in found where !isActiveDocument(file.url) {
-            if await !sessionsAreClean(for: file.url) { skipped.insert(file.url) }
+        guard let root = projectURL else { return }
+        var skipped: Set<URL> = [], outside: Set<URL> = []
+        for file in found {
+            if ProjectContainment.resolvedRelativePath(of: file.url, in: root) == nil {
+                outside.insert(file.url)
+            } else if !isActiveDocument(file.url), await !sessionsAreClean(for: file.url) {
+                skipped.insert(file.url)
+            }
         }
         guard projectSearchRequest == options, projectReplaceRequest == request else { return }
         // Published with the preview, so no other search replaces these rows between.
         applyProjectSearch(options, result)
         guard !found.isEmpty else { return }
+        let approved = found.filter { !skipped.contains($0.url) && !outside.contains($0.url) }
         projectReplacePreview = ProjectReplacePreview(
-            options: options, replacement: replacement,
-            approved: found.map(\.url).filter { !skipped.contains($0) }, skipped: skipped
+            options: options, replacement: replacement, approved: approved.map(\.url),
+            baselines: Dictionary(approved.compactMap { file in file.baseline.map { (file.url, $0) } }, uniquingKeysWith: { first, _ in first }),
+            skipped: skipped, outside: outside
         )
     }
 
@@ -4848,13 +4922,13 @@ final class WorkspaceModel: ObservableObject {
         if projectReplacePreview != nil { projectReplacePreview = nil }
     }
 
-    /// Replace all, step two, limited to the files the preview approved.
-    /// The pattern is re-run on each file's current text, so a stale
-    /// preview never misplaces an edit: the active document changes through
-    /// its text view (one undo step), every other file through
-    /// `transformFileOnDisk`, which skips sessions that became unsaved.
+    /// Replace all, step two, limited to the files the preview approved and
+    /// to the text each had then: a file changed since is skipped and named.
+    /// The active document changes through its text view (one undo step),
+    /// every other file through `transformFileOnDisk`, which skips sessions
+    /// that became unsaved and files that now lead outside the project.
     func confirmProjectReplace() async {
-        guard let preview = projectReplacePreview else { return }
+        guard let preview = projectReplacePreview, let root = projectURL else { return }
         cancelProjectReplace()
         let options = preview.options, replacement = preview.replacement
         if capabilityLease?.access != .readWrite, preview.approved.contains(where: { !isActiveDocument($0) }) {
@@ -4862,15 +4936,25 @@ final class WorkspaceModel: ObservableObject {
             projectSearchNote = String(localized: "project.read_only")
             return
         }
-        var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = [], failed: [URL] = []
-        var destinations: Set<URL> = []
+        var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = []
+        var failed: [URL] = [], changed: [URL] = [], outside = Array(preview.outside)
+        var destinations: Set<String> = []
         let generation = projectGeneration
-        for url in preview.approved where destinations.insert(url.resolvingSymlinksInPath()).inserted {
+        for url in preview.approved {
             // The project closed during an earlier write: report nothing into the next one.
             guard projectGeneration == generation else { return }
+            guard let destination = ProjectContainment.resolvedRelativePath(of: url, in: root) else {
+                outside.append(url)
+                continue
+            }
+            guard destinations.insert(destination).inserted else { continue }
             if isActiveDocument(url) {
-                guard let textView = environment?.editor.textView,
-                      let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
+                guard let textView = environment?.editor.textView else { continue }
+                guard DiskContentHash.hashing(textView.string) == preview.baselines[url] else {
+                    changed.append(url)
+                    continue
+                }
+                guard let replaced = try? ProjectSearch.replaceAll(textView.string, options: options, with: replacement),
                       replaced.count > 0 else { continue }
                 let span = ProjectSearch.changedSpan(textView.string, replaced.text)
                 let range = NSRange(span.range)
@@ -4881,19 +4965,22 @@ final class WorkspaceModel: ObservableObject {
                 matches += replaced.count
                 continue
             }
-            var count = 0
-            switch await transformFileOnDisk(url, { diskText in
+            guard let baseline = preview.baselines[url] else { changed.append(url); continue }
+            switch await transformFileOnDisk(url, expected: baseline, { diskText in
                 guard let replaced = try? ProjectSearch.replaceAll(diskText, options: options, with: replacement),
                       replaced.count > 0 else { return nil }
-                count = replaced.count
-                return replaced.text
+                return (replaced.text, replaced.count)
             }) {
-            case .saved:
+            case .saved(let count):
                 files += 1
                 matches += count
                 written.append(url)
             case .dirty:
                 skipped += 1
+            case .changed:
+                changed.append(url)
+            case .outsideProject:
+                outside.append(url)
             case .failed, .readOnly:
                 failed.append(url)
             case .unchanged:
@@ -4905,8 +4992,10 @@ final class WorkspaceModel: ObservableObject {
         if skipped > 0 {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
-        if let failure = writeFailedNote(failed) {
-            note += "\n" + failure
+        if let problem = writeProblemNote(
+            failed: failed, changed: changed, changedFormat: String(localized: "search.project.changed"), outside: outside
+        ) {
+            note += "\n" + problem
         }
         if let failure = await uploadDiskEdits(written) {
             note += "\n" + String(format: String(localized: "remote.build.upload_failed"), failure)
@@ -4940,80 +5029,6 @@ final class WorkspaceModel: ObservableObject {
         return true
     }
 
-    /// Locates a `% TODO:`/`% DONE:` marker inside `line`: the done flag,
-    /// the keyword range (incl. colon), and the text tail after it. Any `%`
-    /// can introduce the comment, so trailing `code % TODO: x` lines count.
-    nonisolated private static func todoMarker(
-        in line: String
-    ) -> (done: Bool, percent: String.Index, keyword: Range<String.Index>, tail: Range<String.Index>)? {
-        var index = line.startIndex
-        while index < line.endIndex, let percent = line[index...].firstIndex(of: "%") {
-            var cursor = line.index(after: percent)
-            while cursor < line.endIndex, line[cursor] == " " || line[cursor] == "\t" {
-                cursor = line.index(after: cursor)
-            }
-            for (word, done) in [("TODO:", false), ("DONE:", true)] {
-                if line[cursor...].hasPrefix(word) {
-                    let keyEnd = line.index(cursor, offsetBy: word.count)
-                    return (done, percent, cursor..<keyEnd, keyEnd..<line.endIndex)
-                }
-            }
-            index = line.index(after: percent)
-        }
-        return nil
-    }
-
-    /// UTF-16 range of the 1-based `line` including its terminator, split
-    /// into content/terminator so a rewrite can delete or preserve it.
-    private static func todoLineBounds(
-        _ text: NSString, line: Int
-    ) -> (range: NSRange, content: String, terminator: String)? {
-        guard line >= 1 else { return nil }
-        var start = 0
-        var current = 1
-        while current < line {
-            let next = text.range(of: "\n", options: [], range: NSRange(location: start, length: text.length - start))
-            guard next.location != NSNotFound else { return nil }
-            start = next.location + 1
-            current += 1
-        }
-        var lineEnd = 0, contentsEnd = 0
-        text.getLineStart(nil, end: &lineEnd, contentsEnd: &contentsEnd, for: NSRange(location: start, length: 0))
-        return (
-            NSRange(location: start, length: lineEnd - start),
-            text.substring(with: NSRange(location: start, length: contentsEnd - start)),
-            text.substring(with: NSRange(location: contentsEnd, length: lineEnd - contentsEnd))
-        )
-    }
-
-    /// Full-line replacement for an edit (content + terminator); `nil`
-    /// keeps the file untouched when the line no longer holds `item`.
-    private static func applyTodoEdit(
-        _ edit: TodoLineEdit, to item: DocumentTodoItem, content: String, terminator: String
-    ) -> String? {
-        // parseTodos keeps a CRLF line's `\r` in the text; `content` has none.
-        let listed = item.text.hasSuffix("\r") ? String(item.text.dropLast()) : item.text
-        guard let marker = todoMarker(in: content), marker.done == item.done,
-              String(content[marker.tail].drop(while: { $0 == " " || $0 == "\t" })) == listed else { return nil }
-        var line = content
-        switch edit {
-        case .delete:
-            var code = String(content[..<marker.percent])
-            if code.allSatisfy({ $0 == " " || $0 == "\t" }) { return "" }
-            if code.last == " " || code.last == "\t" {
-                while code.last == " " || code.last == "\t" { code.removeLast() }
-            } else {
-                // Code ending at the `%` must not gain the line break's space.
-                code += "%"
-            }
-            line = code
-        case .toggleDone:
-            line.replaceSubrange(marker.keyword, with: marker.done ? "TODO:" : "DONE:")
-        case .rename(let text):
-            line.replaceSubrange(marker.tail, with: text.isEmpty ? "" : " " + text)
-        }
-        return line + terminator
-    }
     func fileDisplayName(_ url: URL) -> String {
         guard let root = projectURL, let path = try? Self.relativePath(for: url, root: root) else {
             return url.lastPathComponent
@@ -5059,55 +5074,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
 
-    /// `%[ \t]*(TODO|DONE):[ \t]*(…)` — one item per comment line, in file
-    /// order like the reference editor's checklist.
+    /// One item per `% TODO:`/`% DONE:` comment TeX reads as a comment,
+    /// in file order like the reference editor's checklist.
     nonisolated static func parseTodos(_ text: String, file: String, url: URL) -> [DocumentTodoItem] {
-        func scan(_ bytes: UnsafeBufferPointer<UInt8>) -> [DocumentTodoItem] {
-            var items: [DocumentTodoItem] = []
-            let count = bytes.count
-            var line = 1
-            var i = 0
-            while i < count {
-                let b = bytes[i]
-                if b == 0x0A {
-                    line += 1
-                    i += 1
-                    continue
-                }
-                if b == 0x25 {
-                    var cursor = i + 1
-                    while cursor < count, bytes[cursor] == 0x20 || bytes[cursor] == 0x09 {
-                        cursor += 1
-                    }
-                    if cursor + 5 <= count, bytes[cursor + 4] == 0x3A {
-                        let isTodo = bytes[cursor] == 0x54 && bytes[cursor + 1] == 0x4F
-                            && bytes[cursor + 2] == 0x44 && bytes[cursor + 3] == 0x4F
-                        let isDone = !isTodo && bytes[cursor] == 0x44 && bytes[cursor + 1] == 0x4F
-                            && bytes[cursor + 2] == 0x4E && bytes[cursor + 3] == 0x45
-                        if isTodo || isDone {
-                            var bodyStart = cursor + 5
-                            while bodyStart < count, bytes[bodyStart] == 0x20 || bytes[bodyStart] == 0x09 {
-                                bodyStart += 1
-                            }
-                            var lineEnd = bodyStart
-                            while lineEnd < count, bytes[lineEnd] != 0x0A {
-                                lineEnd += 1
-                            }
-                            let body = String(decoding: UnsafeBufferPointer(rebasing: bytes[bodyStart..<lineEnd]), as: UTF8.self)
-                            items.append(DocumentTodoItem(file: file, url: url, line: line, text: body, done: isDone))
-                            i = lineEnd
-                            continue
-                        }
-                    }
-                }
-                i += 1
-            }
-            return items
-        }
-        if let result = text.utf8.withContiguousStorageIfAvailable(scan) {
-            return result
-        }
-        return Array(text.utf8).withUnsafeBufferPointer(scan)
+        TodoComments.scan(text).map { DocumentTodoItem(file: file, url: url, line: $0.line, text: $0.text, done: $0.done) }
     }
 
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {

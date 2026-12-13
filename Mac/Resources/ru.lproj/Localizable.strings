@@ -240,16 +240,22 @@
 "search.project.preview" = "Заменить совпадения (%1$ld) в файлах (%2$ld)?";
 "search.project.replaced" = "Заменено совпадений: %1$ld, файлов: %2$ld.";
 "search.project.skipped" = "Пропущено файлов: %ld (несохранённые изменения)";
+"search.project.outside" = "Пропущено файлов: %ld (ведут за пределы проекта)";
 "project.write_failed" = "Не изменено: не удалось прочитать или сохранить: %@";
+"project.write_outside" = "Не изменено: ведёт за пределы проекта: %@";
 "search.project.changed" = "Не изменено: файл изменился после предпросмотра: %@";
 "project.read_only" = "Проект открыт только для чтения, поэтому файлы не изменены.";
 "search.project.truncated" = "Результаты сокращены (показано: %ld)";
 "search.project.unsaved" = "несохранённые изменения, будет пропущен";
+"search.project.outside_file" = "ведёт за пределы проекта, будет пропущен";
 "todos.add_help" = "Добавить комментарий % TODO: в позиции курсора";
 "todos.rename" = "Переименовать";
 "todos.delete" = "Удалить";
 "todos.toggle_help" = "Переключить выполнение";
 "todos.stale" = "Этот TODO в %@ изменился. Список обновлён по текущему файлу.";
+"todos.dirty" = "В %@ есть несохранённые изменения, поэтому TODO не изменён. Сохраните файл и повторите.";
+"todos.item_a11y" = "%1$@, %2$@";
+"todos.rename_a11y" = "Переименовать TODO: %@";
 
 "console.terminal" = "Терминал";
 "issues.filter.all" = "Все";
@@ -907,6 +913,7 @@
 "navigation.rename_invalid" = "Метка не может быть пустой и содержать пробелы или { } , % \\ #.";
 "navigation.rename_exists" = "Метка «%@» уже существует.";
 "navigation.rename_dirty" = "Сначала сохраните «%@»: в нём есть несохранённые изменения и эта метка.";
+"navigation.rename_changed" = "Не переименовано: файл изменился или получил несохранённые изменения во время переименования: %@";
 "navigation.renamed" = "Переименовано вхождений: %1$@, файлов: %2$@.";
 "navigation.rename_button" = "Переименовать";
 "navigation.cancel" = "Отмена";

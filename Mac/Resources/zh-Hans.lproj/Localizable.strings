@@ -240,16 +240,22 @@
 "search.project.preview" = "替换 %2$ld 个文件中的 %1$ld 处匹配?";
 "search.project.replaced" = "已替换 %2$ld 个文件中的 %1$ld 处匹配。";
 "search.project.skipped" = "已跳过 %ld 个文件(有未保存的更改)";
+"search.project.outside" = "已跳过 %ld 个文件(指向项目之外)";
 "project.write_failed" = "无法读取或保存,未作更改:%@";
+"project.write_outside" = "指向项目之外,未作更改:%@";
 "search.project.changed" = "预览后已更改,未作更改:%@";
 "project.read_only" = "此项目以只读方式打开，因此未修改任何文件。";
 "search.project.truncated" = "结果已截断(显示 %ld 处)";
 "search.project.unsaved" = "有未保存的更改,将跳过";
+"search.project.outside_file" = "指向项目之外,将跳过";
 "todos.add_help" = "在光标处添加 % TODO: 注释";
 "todos.rename" = "重命名";
 "todos.delete" = "删除";
 "todos.toggle_help" = "切换完成状态";
 "todos.stale" = "%@ 中的此 TODO 已更改。列表已按当前文件刷新。";
+"todos.dirty" = "%@ 有未保存的更改,因此未更改其 TODO。请保存后重试。";
+"todos.item_a11y" = "%1$@,%2$@";
+"todos.rename_a11y" = "重命名 TODO:%@";
 
 "console.terminal" = "终端";
 "issues.filter.all" = "全部";
@@ -907,6 +913,7 @@
 "navigation.rename_invalid" = "标签不能为空，也不能包含空格或 { } , % \\ #。";
 "navigation.rename_exists" = "标签“%@”已存在。";
 "navigation.rename_dirty" = "请先保存“%@”：它有未保存的更改并使用此标签。";
+"navigation.rename_changed" = "重命名期间文件已更改或有未保存的更改,未重命名:%@";
 "navigation.renamed" = "已在 %2$@ 个文件中重命名 %1$@ 处。";
 "navigation.rename_button" = "重命名";
 "navigation.cancel" = "取消";

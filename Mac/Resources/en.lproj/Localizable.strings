@@ -221,16 +221,22 @@
 "search.project.preview" = "Replace all? Matches: %1$ld · Files: %2$ld";
 "search.project.replaced" = "Replaced. Matches: %1$ld · Files: %2$ld";
 "search.project.skipped" = "Skipped (unsaved changes): %ld";
+"search.project.outside" = "Skipped (leads outside the project): %ld";
 "project.write_failed" = "Not changed because it could not be read or saved: %@";
+"project.write_outside" = "Not changed because it leads outside the project: %@";
 "search.project.changed" = "Not changed because it changed after the preview: %@";
 "project.read_only" = "This project was opened read-only, so no files were changed.";
 "search.project.truncated" = "Results truncated (shown: %ld)";
 "search.project.unsaved" = "unsaved changes, will be skipped";
+"search.project.outside_file" = "leads outside the project, will be skipped";
 "todos.add_help" = "Add a % TODO: comment at the caret";
 "todos.rename" = "Rename";
 "todos.delete" = "Delete";
 "todos.toggle_help" = "Toggle done";
 "todos.stale" = "This TODO changed in %@. The list now shows the current file.";
+"todos.dirty" = "%@ has unsaved changes, so its TODO was not changed. Save it, then try again.";
+"todos.item_a11y" = "%1$@, %2$@";
+"todos.rename_a11y" = "Rename TODO: %@";
 
 "console.terminal" = "Terminal";
 "issues.filter.all" = "All";
@@ -907,6 +913,7 @@
 "navigation.rename_invalid" = "A label cannot be empty or contain spaces or { } , % \\ #.";
 "navigation.rename_exists" = "The label “%@” already exists.";
 "navigation.rename_dirty" = "Save “%@” first: it has unsaved changes and uses this label.";
+"navigation.rename_changed" = "Not renamed because it changed or gained unsaved changes during the rename: %@";
 "navigation.renamed" = "Renamed %1$@ occurrences in %2$@ files.";
 "navigation.rename_button" = "Rename";
 "navigation.cancel" = "Cancel";
