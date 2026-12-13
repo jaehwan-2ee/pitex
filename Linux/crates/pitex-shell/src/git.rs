@@ -86,7 +86,8 @@ struct GitOutput {
 
 impl GitOutput {
     fn text(self) -> String {
-        String::from_utf8(self.stdout).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+        String::from_utf8(self.stdout)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
     }
 
     fn error_text(&self) -> String {
@@ -232,7 +233,11 @@ where
 
 impl From<remote_core::SshCommandResult> for GitOutput {
     fn from(result: remote_core::SshCommandResult) -> Self {
-        Self { code: result.status, stderr: result.stderr_text(), stdout: result.standard_output }
+        Self {
+            code: result.status,
+            stderr: result.stderr_text(),
+            stdout: result.standard_output,
+        }
     }
 }
 
@@ -421,7 +426,11 @@ fn collect_commit_diff(
 /// existing post-pull adoption for open documents. A no-op for `Local`.
 /// Runs on the Git worker before a row action's first mutation, through
 /// the same runner as the action.
-fn guard_refusal(runner: &GitRunner, root: &str, guard: Option<&git_core::RowGuard>) -> Option<String> {
+fn guard_refusal(
+    runner: &GitRunner,
+    root: &str,
+    guard: Option<&git_core::RowGuard>,
+) -> Option<String> {
     let guard = guard?;
     runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
 }
@@ -1706,20 +1715,44 @@ mod tests {
     }
 
     fn listed_status(project: &TestProject) -> Arc<git_core::GitStatus> {
-        collect_git(&project.0, &GitRunner::Local, &context(&project.0), &Mutex::new(GitCache::default())).unwrap().unwrap().status
+        collect_git(
+            &project.0,
+            &GitRunner::Local,
+            &context(&project.0),
+            &Mutex::new(GitCache::default()),
+        )
+        .unwrap()
+        .unwrap()
+        .status
     }
 
     /// The panel's row for `path` as a refresh lists it.
-    fn listed_row(project: &TestProject, path: &str, staged: bool) -> (Arc<git_core::GitStatus>, GitChange) {
+    fn listed_row(
+        project: &TestProject,
+        path: &str,
+        staged: bool,
+    ) -> (Arc<git_core::GitStatus>, GitChange) {
         let status = listed_status(project);
-        let rows = if staged { &status.staged } else { &status.unstaged };
-        let change = rows.iter().find(|c| c.path == path).unwrap_or_else(|| panic!("no row for {path}: {status:?}")).clone();
+        let rows = if staged {
+            &status.staged
+        } else {
+            &status.unstaged
+        };
+        let change = rows
+            .iter()
+            .find(|c| c.path == path)
+            .unwrap_or_else(|| panic!("no row for {path}: {status:?}"))
+            .clone();
         (status, change)
     }
 
     /// Runs one Changes-row action on a row listed earlier, as the panel
     /// does, and returns the error line it would show.
-    fn act_on_row(project: &TestProject, (status, change): (Arc<git_core::GitStatus>, GitChange), action: fn(&mut WorkspaceModel, &GitChange)) -> Option<String> {
+    fn act_on_row(
+        project: &TestProject,
+        (status, change): (Arc<git_core::GitStatus>, GitChange),
+        action: fn(&mut WorkspaceModel, &GitChange),
+    ) -> Option<String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut model = WorkspaceModel::new();
         model.set_event_sink(tx);
@@ -1732,7 +1765,12 @@ mod tests {
         }
     }
 
-    fn changes_row(project: &TestProject, path: &str, staged: bool, action: fn(&mut WorkspaceModel, &GitChange)) -> Option<String> {
+    fn changes_row(
+        project: &TestProject,
+        path: &str,
+        staged: bool,
+        action: fn(&mut WorkspaceModel, &GitChange),
+    ) -> Option<String> {
         act_on_row(project, listed_row(project, path, staged), action)
     }
 
@@ -1977,7 +2015,10 @@ mod tests {
             std::fs::write(root.join("draft/sub/deep.tex"), "deep\n").unwrap();
             let before = index();
             assert!(act_on_row(&project, listed, action).is_some());
-            assert_eq!((read("draft/real.tex"), read("draft/sub/deep.tex")), ("real\n".into(), "deep\n".into()));
+            assert_eq!(
+                (read("draft/real.tex"), read("draft/sub/deep.tex")),
+                ("real\n".into(), "deep\n".into())
+            );
             assert_eq!(index(), before);
             std::fs::remove_dir_all(root.join("draft")).unwrap();
         }
@@ -1992,15 +2033,26 @@ mod tests {
 
         // A folder arriving after the check is still never a file row's to delete.
         std::fs::write(root.join("draft/real.tex"), "real\n").unwrap();
-        run_git(root, git_core::discard_steps(&GitChange {
-            path: "draft".into(), original_path: None, kind: GitChangeKind::Untracked, staged: false,
-        }).remove(0)).unwrap();
+        run_git(
+            root,
+            git_core::discard_steps(&GitChange {
+                path: "draft".into(),
+                original_path: None,
+                kind: GitChangeKind::Untracked,
+                staged: false,
+            })
+            .remove(0),
+        )
+        .unwrap();
         assert_eq!(read("draft/real.tex"), "real\n");
         std::fs::remove_dir_all(root.join("draft")).unwrap();
 
         // A name now spelled with another case or Unicode normalization is
         // another file.
-        for (listed_name, replacement) in [("Draft.tex", "draft.tex"), ("caf\u{e9}.tex", "cafe\u{301}.tex")] {
+        for (listed_name, replacement) in [
+            ("Draft.tex", "draft.tex"),
+            ("caf\u{e9}.tex", "cafe\u{301}.tex"),
+        ] {
             std::fs::write(root.join(listed_name), "listed\n").unwrap();
             let listed = listed_row(&project, listed_name, false);
             std::fs::rename(root.join(listed_name), root.join(replacement)).unwrap();
@@ -2020,7 +2072,10 @@ mod tests {
             std::fs::remove_file(root.join("draft")).unwrap();
             std::os::unix::fs::symlink(&outside.0, root.join("draft")).unwrap();
             let _ = act_on_row(&project, listed, discard);
-            assert_eq!(std::fs::read_to_string(outside.0.join("keep.tex")).unwrap(), "keep\n");
+            assert_eq!(
+                std::fs::read_to_string(outside.0.join("keep.tex")).unwrap(),
+                "keep\n"
+            );
             let _ = std::fs::remove_file(root.join("draft"));
         }
 
@@ -2050,7 +2105,9 @@ mod tests {
         std::fs::write(root.join("main.tex"), "resolved\n").unwrap();
         run_git(root, ["add", "main.tex"]).unwrap();
         std::fs::write(root.join("main.tex"), "resolved and edited\n").unwrap();
-        assert!(act_on_row(&project, listed, |model, change| model.git_resolve_conflict(change, true)).is_some());
+        assert!(act_on_row(&project, listed, |model, change| model
+            .git_resolve_conflict(change, true))
+        .is_some());
         assert_eq!(read("main.tex"), "resolved and edited\n");
         run_git(root, ["commit", "-qam", "merged"]).unwrap();
 
@@ -2060,7 +2117,10 @@ mod tests {
         std::fs::create_dir_all(root.join("dump/sub")).unwrap();
         std::fs::write(root.join("dump/sub/a.log"), "a\n").unwrap();
         assert_eq!(changes_row(&project, "loose.tex", false, stage), None);
-        assert_eq!(changes_row(&project, "loose.tex", true, WorkspaceModel::git_unstage), None);
+        assert_eq!(
+            changes_row(&project, "loose.tex", true, WorkspaceModel::git_unstage),
+            None
+        );
         assert_eq!(changes_row(&project, "loose.tex", false, discard), None);
         assert!(!root.join("loose.tex").exists());
         assert_eq!(changes_row(&project, "dump/", false, discard), None);
@@ -2088,7 +2148,12 @@ mod tests {
         };
         let rows = || {
             let status = listed_status(&project);
-            let mut rows: Vec<String> = status.staged.iter().chain(&status.unstaged).map(|c| c.path.clone()).collect();
+            let mut rows: Vec<String> = status
+                .staged
+                .iter()
+                .chain(&status.unstaged)
+                .map(|c| c.path.clone())
+                .collect();
             rows.sort();
             rows
         };
@@ -2096,7 +2161,10 @@ mod tests {
         write("new");
         assert_eq!(rows(), names);
         for name in names {
-            assert_eq!(changes_row(&project, name, false, WorkspaceModel::git_discard), None);
+            assert_eq!(
+                changes_row(&project, name, false, WorkspaceModel::git_discard),
+                None
+            );
             assert!(!root.join(name).exists());
         }
         assert_eq!(std::fs::read_to_string(&invalid).unwrap(), "invalid new\n");
@@ -2106,10 +2174,19 @@ mod tests {
         write("edited");
         assert_eq!(rows(), names);
         for name in names {
-            assert_eq!(changes_row(&project, name, false, WorkspaceModel::git_discard), None);
-            assert_eq!(std::fs::read_to_string(root.join(name)).unwrap(), format!("{name} base\n"));
+            assert_eq!(
+                changes_row(&project, name, false, WorkspaceModel::git_discard),
+                None
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join(name)).unwrap(),
+                format!("{name} base\n")
+            );
         }
-        assert_eq!(std::fs::read_to_string(&invalid).unwrap(), "invalid edited\n");
+        assert_eq!(
+            std::fs::read_to_string(&invalid).unwrap(),
+            "invalid edited\n"
+        );
     }
 
     #[test]

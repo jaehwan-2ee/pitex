@@ -278,10 +278,16 @@ pub struct RowGuard {
 /// Discard checks out over any file under the name, ignored ones too; Stage
 /// and Accept Ours/Theirs read or write the worktree there as well.
 pub fn row_guard(change: &GitChange) -> RowGuard {
-    RowGuard { row: change.clone(), indexed_only: false }
+    RowGuard {
+        row: change.clone(),
+        indexed_only: false,
+    }
 }
 pub fn unstage_guard(change: &GitChange) -> RowGuard {
-    RowGuard { row: change.clone(), indexed_only: true }
+    RowGuard {
+        row: change.clone(),
+        indexed_only: true,
+    }
 }
 
 /// Status lists a wholly untracked folder as one `dir/` row; its files are
@@ -315,8 +321,12 @@ impl RowGuard {
             }
         }
         let now = parse_status(raw, "");
-        let listed = if self.row.staged { now.staged } else { now.unstaged }.contains(&self.row);
-        (!listed).then(|| {
+        let rows = if self.row.staged {
+            now.staged
+        } else {
+            now.unstaged
+        };
+        (!rows.contains(&self.row)).then(|| {
             format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
         })
     }
@@ -578,7 +588,12 @@ pub fn remove_file_args(path: &str) -> [String; 4] {
 /// the file's place, and clean deletes that with or without `-d`, so a file
 /// row excludes everything under its name.
 pub fn clean_args(path: &str) -> Vec<String> {
-    let mut args = vec!["clean".into(), "-fd".into(), "--".into(), literal_pathspec(path)];
+    let mut args = vec![
+        "clean".into(),
+        "-fd".into(),
+        "--".into(),
+        literal_pathspec(path),
+    ];
     if !path.ends_with('/') {
         args.push(format!(":(exclude,literal){path}/"));
     }
@@ -1288,10 +1303,14 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
 
-    let mut fields = raw.as_ref().split(|&byte| byte == 0).filter(|f| !f.is_empty());
+    let mut fields = raw
+        .as_ref()
+        .split(|&byte| byte == 0)
+        .filter(|f| !f.is_empty());
     while let Some(bytes) = fields.next() {
         if let Some(header) = bytes.strip_prefix(b"## ") {
-            (branch, upstream, ahead, behind) = parse_branch_header(&String::from_utf8_lossy(header));
+            (branch, upstream, ahead, behind) =
+                parse_branch_header(&String::from_utf8_lossy(header));
             continue;
         }
         if bytes.len() < 4 || bytes[2] != b' ' || !bytes[0].is_ascii() || !bytes[1].is_ascii() {
@@ -1299,8 +1318,15 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         }
         let x = bytes[0] as char;
         let y = bytes[1] as char;
-        let source = if matches!(x, 'R' | 'C') { fields.next() } else { None };
-        let (Ok(path), Ok(original_path)) = (std::str::from_utf8(&bytes[3..]), source.map(std::str::from_utf8).transpose()) else {
+        let source = if matches!(x, 'R' | 'C') {
+            fields.next()
+        } else {
+            None
+        };
+        let (Ok(path), Ok(original_path)) = (
+            std::str::from_utf8(&bytes[3..]),
+            source.map(std::str::from_utf8).transpose(),
+        ) else {
             continue;
         };
         let path = path.to_string();
@@ -1991,7 +2017,13 @@ mod tests {
         let raw: &[u8] = b"## main\0?? x\xff.tex\0?? x\xef\xbf\xbd.tex\0R  new.tex\0o\xffld.tex\0R  n\xffew.tex\0old.tex\0 M ok.tex\0";
         let s = parse_status(raw, "/r");
         assert!(s.staged.is_empty(), "{:?}", s.staged);
-        assert_eq!(s.unstaged.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["x\u{FFFD}.tex", "ok.tex"]);
+        assert_eq!(
+            s.unstaged
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            ["x\u{FFFD}.tex", "ok.tex"]
+        );
     }
 
     #[test]

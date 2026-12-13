@@ -513,8 +513,10 @@ fn saving_keeps_the_original_file_mode() {
 }
 
 fn entry_names(dir: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> =
-        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     names.sort();
     names
 }
@@ -536,9 +538,19 @@ fn every_store_write_refuses_a_read_only_file_and_keeps_it() {
     let inode = std::fs::metadata(&file).unwrap().ino();
 
     let error = AtomicDocumentStore::replace_bytes(b"a on disk", &file).unwrap_err();
-    assert!(error.contains("access was denied") && error.contains("paper.tex"), "{error}");
-    let outcome = AtomicDocumentStore::new().save("a on disk", &file, Some(DiskContentHash::hashing("new work")));
-    assert!(matches!(outcome, DocumentSaveOutcome::PermissionFailure { .. }), "{outcome:?}");
+    assert!(
+        error.contains("access was denied") && error.contains("paper.tex"),
+        "{error}"
+    );
+    let outcome = AtomicDocumentStore::new().save(
+        "a on disk",
+        &file,
+        Some(DiskContentHash::hashing("new work")),
+    );
+    assert!(
+        matches!(outcome, DocumentSaveOutcome::PermissionFailure { .. }),
+        "{outcome:?}"
+    );
     assert_eq!(std::fs::read(&file).unwrap(), b"new work");
     assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
     assert_eq!(entry_names(&root), ["paper.tex"]);
@@ -560,25 +572,45 @@ fn saving_against_absence_never_replaces_an_entry_that_arrived() {
     std::os::unix::fs::symlink("loop.tex", &looped).unwrap();
     for (link, target) in [(&dangling, "gone/chapter.tex"), (&looped, "loop.tex")] {
         let outcome = AtomicDocumentStore::new().save("local", link, None);
-        assert!(matches!(outcome, DocumentSaveOutcome::InterruptedWrite { .. }), "{outcome:?}");
-        assert!(std::fs::symlink_metadata(link).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_link(link).unwrap(), std::path::Path::new(target));
+        assert!(
+            matches!(outcome, DocumentSaveOutcome::InterruptedWrite { .. }),
+            "{outcome:?}"
+        );
+        assert!(std::fs::symlink_metadata(link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_link(link).unwrap(),
+            std::path::Path::new(target)
+        );
     }
     assert_eq!(entry_names(&root), ["chapter.tex", "loop.tex"]);
 
     // A name that is really free is created; an empty file is a version.
     let absent = root.join("absent.tex");
     let outcome = AtomicDocumentStore::new().save("local", &absent, None);
-    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, DocumentSaveOutcome::Saved(_)),
+        "{outcome:?}"
+    );
     assert_eq!(std::fs::read(&absent).unwrap(), b"local");
     let empty = root.join("empty.tex");
     std::fs::write(&empty, b"").unwrap();
-    let DocumentSaveOutcome::StaleBaseline(conflict) = AtomicDocumentStore::new().save("local", &empty, None) else {
+    let DocumentSaveOutcome::StaleBaseline(conflict) =
+        AtomicDocumentStore::new().save("local", &empty, None)
+    else {
         panic!("an empty file is not absence")
     };
-    assert_eq!(conflict.observed_disk.map(|disk| disk.hash), Some(DiskContentHash::hashing("")));
+    assert_eq!(
+        conflict.observed_disk.map(|disk| disk.hash),
+        Some(DiskContentHash::hashing(""))
+    );
     assert_eq!(std::fs::read(&empty).unwrap(), b"");
-    assert_eq!(entry_names(&root), ["absent.tex", "chapter.tex", "empty.tex", "loop.tex"]);
+    assert_eq!(
+        entry_names(&root),
+        ["absent.tex", "chapter.tex", "empty.tex", "loop.tex"]
+    );
 }
 
 /// The temporary file sits beside the destination, so its name must fit the
@@ -591,12 +623,22 @@ fn saves_fit_beside_names_at_the_component_limit() {
     for name in &names {
         let file = root.join(name);
         std::fs::write(&file, "initial").unwrap();
-        let outcome = AtomicDocumentStore::new().save("saved", &file, Some(DiskContentHash::hashing("initial")));
-        assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+        let outcome = AtomicDocumentStore::new().save(
+            "saved",
+            &file,
+            Some(DiskContentHash::hashing("initial")),
+        );
+        assert!(
+            matches!(outcome, DocumentSaveOutcome::Saved(_)),
+            "{outcome:?}"
+        );
         assert_eq!(std::fs::read(&file).unwrap(), b"saved");
         AtomicDocumentStore::replace_bytes(b"replaced", &file).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"replaced");
-        let created = root.join(format!("b{}", &name[name.chars().next().unwrap().len_utf8()..]));
+        let created = root.join(format!(
+            "b{}",
+            &name[name.chars().next().unwrap().len_utf8()..]
+        ));
         AtomicDocumentStore::replace_bytes(b"save as", &created).unwrap();
         assert_eq!(std::fs::read(&created).unwrap(), b"save as");
     }

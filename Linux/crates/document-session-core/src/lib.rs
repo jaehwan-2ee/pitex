@@ -847,13 +847,19 @@ impl AtomicDocumentStore {
             .flatten();
         let url = resolved.as_deref().unwrap_or(url);
         let local = PersistedDocument::new(text.to_string(), None);
-        match replace(text.as_bytes(), url, Destination::Baseline(expected_baseline_hash)) {
+        match replace(
+            text.as_bytes(),
+            url,
+            Destination::Baseline(expected_baseline_hash),
+        ) {
             Ok(Replaced::Done) => DocumentSaveOutcome::Saved(local),
-            Ok(Replaced::Stale(observed_disk)) => DocumentSaveOutcome::StaleBaseline(DocumentPersistenceConflict {
-                expected_baseline_hash,
-                local,
-                observed_disk,
-            }),
+            Ok(Replaced::Stale(observed_disk)) => {
+                DocumentSaveOutcome::StaleBaseline(DocumentPersistenceConflict {
+                    expected_baseline_hash,
+                    local,
+                    observed_disk,
+                })
+            }
             // The path the user opened, not Windows' `\\?\` form of the target.
             Err(StoreError::Permission) => DocumentSaveOutcome::PermissionFailure {
                 path: shown.to_string_lossy().into_owned(),
@@ -869,9 +875,10 @@ impl AtomicDocumentStore {
     pub fn replace_bytes(bytes: &[u8], url: &Path) -> Result<(), String> {
         match replace(bytes, url, Destination::Chosen) {
             Ok(_) => Ok(()),
-            Err(StoreError::Permission) => {
-                Err(format!("The file {} could not be saved because access was denied.", url.display()))
-            }
+            Err(StoreError::Permission) => Err(format!(
+                "The file {} could not be saved because access was denied.",
+                url.display()
+            )),
             Err(_) => Err(format!("The file {} could not be saved.", url.display())),
         }
     }
@@ -899,7 +906,10 @@ fn replace(bytes: &[u8], url: &Path, destination: Destination) -> Result<Replace
     if url.exists() && !is_writable(url) {
         return Err(StoreError::Permission);
     }
-    let parent = url.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+    let parent = url
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     // Not derived from the destination's name, which may already fill the
     // filesystem's 255-byte limit for one name.
     let temporary = parent.join(format!(".pitex-{}.tmp", uuid_v4()));
@@ -959,7 +969,9 @@ fn publish(temporary: &Path, url: &Path, absent: bool) -> Result<bool, StoreErro
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         // shortcut: a filesystem without hard links (FAT, some shares) gets a
         // last absence check, leaving a race only with the rename itself.
-        Err(_) if observe(url)?.is_none() => std::fs::rename(temporary, url).map(|()| true).map_err(classify_io),
+        Err(_) if observe(url)?.is_none() => std::fs::rename(temporary, url)
+            .map(|()| true)
+            .map_err(classify_io),
         Err(_) => Ok(false),
     }
 }
