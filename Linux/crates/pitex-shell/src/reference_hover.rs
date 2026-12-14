@@ -294,23 +294,41 @@ impl ReferenceHover {
     }
 }
 
+/// The largest figure a hover preview reads.
+const MAX_FIGURE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// A png/jpg/jpeg/svg, or a PDF's first page, fitted into `THUMBNAIL` at
 /// the view's `scale`; runs off the UI thread.
 fn thumbnail(path: &Path, scale: f64) -> Option<gdk::Texture> {
     let (width, height) = (THUMBNAIL.0 * scale, THUMBNAIL.1 * scale);
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "svg" | "pdf") {
+        return None;
+    }
+    // Read once, as a regular file of bounded size: a pipe in the figure's
+    // place would block this worker forever.
+    let bytes = document_session_core::read_regular_file(path, MAX_FIGURE_BYTES).ok()?;
     match extension.as_str() {
         // SVG needs gdk-pixbuf's loader; without it, and for EPS, the preview is the path alone.
         "png" | "jpg" | "jpeg" | "svg" => {
             // Never enlarged, as QuickLook on the Mac: a bitmap past its pixels, an SVG past its own size.
-            let (_, w, h) = gtk4::gdk_pixbuf::Pixbuf::file_info(path)?;
             let unit = if extension == "svg" { scale } else { 1.0 };
-            let (w, h) = (width.min(w as f64 * unit) as i32, height.min(h as f64 * unit) as i32);
-            let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, w, h, true).ok()?;
-            Some(gdk::Texture::for_pixbuf(&pixbuf))
+            let loader = gtk4::gdk_pixbuf::PixbufLoader::new();
+            loader.connect_size_prepared(move |loader, w, h| {
+                let (fit_w, fit_h) = (width.min(w as f64 * unit), height.min(h as f64 * unit));
+                // Aspect kept, as from_file_at_scale did.
+                let ratio = (fit_w / w as f64).min(fit_h / h as f64);
+                loader.set_size(
+                    ((w as f64 * ratio) as i32).max(1),
+                    ((h as f64 * ratio) as i32).max(1),
+                );
+            });
+            loader.write(&bytes).ok()?;
+            loader.close().ok()?;
+            Some(gdk::Texture::for_pixbuf(&loader.pixbuf()?))
         }
         "pdf" => {
-            let document = crate::pdf::PdfDocument::from_file(path)?;
+            let document = crate::pdf::PdfDocument::from_data(&bytes)?;
             let (page_width, page_height) = document.page_size(0)?;
             let (pixels, w, h, stride) = document.render_page(0, (width / page_width).min(height / page_height))?;
             Some(crate::pdf::texture_from_pixels(pixels.into(), w, h, stride))
@@ -376,4 +394,70 @@ pub(crate) fn anchor_rect(view: &sourceview5::View, start: usize, end: usize) ->
     }
     let (wx, wy) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, left, top);
     Some(gdk::Rectangle::new(wx, wy, right - left, bottom - top))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pitex-hover-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// LX-17: a figure replaced by a pipe gets no preview, at once.
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_in_a_figure_place_is_never_read() {
+        let dir = scratch("fifo");
+        for name in ["logo.png", "plot.pdf"] {
+            let fifo = dir.join(name);
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            // Should the read block, a writer frees it so the test fails, not hangs.
+            let opener = fifo.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(10));
+                let _ = std::fs::OpenOptions::new().write(true).open(opener);
+            });
+            let started = Instant::now();
+            assert!(thumbnail(&fifo, 1.0).is_none(), "{name}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A regular figure still previews from the bytes read once: a bitmap
+    /// is never enlarged, keeps its aspect, and a PDF renders its first page.
+    #[test]
+    fn a_regular_figure_still_previews() {
+        let dir = scratch("figure");
+        let png = dir.join("dot.png");
+        let pixbuf =
+            gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 40, 20)
+                .unwrap();
+        pixbuf.savev(&png, "png", &[]).unwrap();
+        let texture = thumbnail(&png, 1.0).expect("png");
+        assert_eq!((texture.width(), texture.height()), (40, 20));
+        let wide =
+            gtk4::gdk_pixbuf::Pixbuf::new(gtk4::gdk_pixbuf::Colorspace::Rgb, false, 8, 4000, 1000)
+                .unwrap();
+        wide.savev(&png, "png", &[]).unwrap();
+        let texture = thumbnail(&png, 1.0).expect("wide png");
+        assert!(texture.width() as f64 <= THUMBNAIL.0 && texture.height() as f64 <= THUMBNAIL.1);
+        assert!((texture.width() as f64 / texture.height() as f64 - 4.0).abs() < 0.1);
+
+        let pdf = dir.join("page.pdf");
+        std::fs::write(&pdf, MINIMAL_PDF).unwrap();
+        assert!(thumbnail(&pdf, 1.0).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const MINIMAL_PDF: &str = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n";
 }

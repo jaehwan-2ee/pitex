@@ -4,6 +4,7 @@
 
 mod bibliography_import;
 mod completion;
+mod literal;
 mod navigation;
 mod prose;
 mod syntax_index;
@@ -14,6 +15,10 @@ pub mod equation_preview;
 pub use bibliography_import::{BibliographyImport, ReferenceIdentifier};
 pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
+};
+pub use literal::{
+    blank_inert, inert_ranges, inline_literal_end, lines_with_breaks, TexCommentScan,
+    VERBATIM_ENVIRONMENTS,
 };
 pub use navigation::{shortened, ReferenceToken, ReferenceTokenKind};
 pub use vocabulary::{CommandCatalogue, CompletionVocabulary};
@@ -1345,12 +1350,6 @@ mod language_parser {
             bibliography_resources: Vec::new(),
         };
         let mut index = 0usize;
-        let verbatim_names: HashSet<&str> = [
-            "verbatim", "verbatim*", "Verbatim", "Verbatim*", "BVerbatim", "LVerbatim",
-            "lstlisting", "lstlisting*", "minted", "comment",
-        ]
-        .into_iter()
-            .collect();
         while index < bytes.len() {
             if bytes[index] == b'%' {
                 while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
@@ -1363,6 +1362,11 @@ mod language_parser {
                 continue;
             }
             let command_start = index;
+            // A printed argument names nothing: `\lstinline|\input{a}|`.
+            if let Some(end) = inline_literal_end(source, command_start) {
+                index = end;
+                continue;
+            }
             index += 1;
             if index >= bytes.len() {
                 continue;
@@ -1379,19 +1383,6 @@ mod language_parser {
                 }
             }
             let command = std::str::from_utf8(&bytes[name_start..index]).unwrap_or("");
-            if command == "verb" {
-                if index < bytes.len() {
-                    let delimiter = bytes[index];
-                    index += 1;
-                    while index < bytes.len() && bytes[index] != delimiter && bytes[index] != b'\n' && bytes[index] != b'\r' {
-                        index += 1;
-                    }
-                    if index < bytes.len() && bytes[index] == delimiter {
-                        index += 1;
-                    }
-                }
-                continue;
-            }
             // Macro definitions: their bodies are not document content.
             if matches!(
                 command,
@@ -1539,7 +1530,7 @@ mod language_parser {
                 "bibliography" | "addbibresource" => {
                     result.bibliography_resources.extend(keys);
                 }
-                "begin" if verbatim_names.contains(value.as_str()) => {
+                "begin" if VERBATIM_ENVIRONMENTS.contains(&value.as_str()) => {
                     let marker = format!("\\end{{{value}}}").into_bytes();
                     if let Some(end) = find(&marker, bytes, index) {
                         index = end + marker.len();

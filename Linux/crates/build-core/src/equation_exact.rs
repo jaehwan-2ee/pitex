@@ -357,7 +357,12 @@ impl ExactEquationRenderer {
             .cloned()
             .or_else(|| std::env::var("TEXINPUTS").ok());
         // Trailing separator keeps the distribution's default search path.
-        let directory_string = directory.to_string_lossy().into_owned();
+        // The engine gets this folder's exact name or nothing: a lossy one
+        // could name another folder.
+        let directory_string = directory
+            .to_str()
+            .ok_or(ExactEquationRenderError::TemporaryDirectoryFailed)?
+            .to_owned();
         overrides.insert(
             "TEXINPUTS".to_string(),
             texinputs(&self.main_directory, inherited.as_deref()),
@@ -433,7 +438,10 @@ fn texinputs(main_directory: &std::path::Path, inherited: Option<&str>) -> Strin
     const SEPARATOR: char = ';';
     #[cfg(not(windows))]
     const SEPARATOR: char = ':';
-    format!("{}{SEPARATOR}{}", main_directory.to_string_lossy(), inherited.unwrap_or_default())
+    // A folder whose name is not UTF-8 is left out: its lossy name could
+    // name a sibling project, whose macros the preview would then read.
+    let main = main_directory.to_str().unwrap_or_default();
+    format!("{main}{SEPARATOR}{}", inherited.unwrap_or_default())
 }
 
 /// 0700 like the Swift `posixPermissions` attribute.
@@ -477,6 +485,9 @@ mod tests {
             let project = std::path::Path::new("/home/user/Thesis project");
             assert_eq!(texinputs(project, None), "/home/user/Thesis project:");
             assert_eq!(texinputs(project, Some("/opt/texmf:")), "/home/user/Thesis project:/opt/texmf:");
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/home/user/Thesis\xFF"));
+            assert_eq!(texinputs(raw, Some("/opt/texmf:")), ":/opt/texmf:");
         }
     }
 }

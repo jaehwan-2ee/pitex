@@ -151,6 +151,8 @@ pub struct UiHandles {
     pub save_action: RefCell<Option<gio::SimpleAction>>,
     pub save_as_action: RefCell<Option<gio::SimpleAction>>,
     pub save_all_action: RefCell<Option<gio::SimpleAction>>,
+    /// `win.clean` — off while the project holds no write lease.
+    pub clean_action: RefCell<Option<gio::SimpleAction>>,
     pub build_button: RefCell<Option<gtk4::Button>>,
     pub build_status: RefCell<Option<gtk4::Label>>,
     pub header_build_button: RefCell<Option<gtk4::Button>>,
@@ -570,6 +572,9 @@ pub struct AppState {
     pub tx: Option<Sender<WorkspaceMessage>>,
     /// Change awaiting the discard confirmation dialog (`discardTarget`).
     pub git_pending_discard: Option<GitChange>,
+    /// What the pending row held when its prompt opened; Discard refuses
+    /// if the files or index entries changed since.
+    pub git_pending_discard_snapshot: Option<crate::git::GitRowSnapshot>,
     /// Stash awaiting the drop confirmation dialog (`dropStashTarget`).
     pub git_pending_stash_drop: Option<git_core::GitStashEntry>,
     /// Guards the branch dropdown's `selected` notify while a refresh
@@ -764,6 +769,7 @@ impl AppState {
             autosave_flag: Rc::new(Cell::new(false)),
             tx: Some(tx),
             git_pending_discard: None,
+            git_pending_discard_snapshot: None,
             git_pending_stash_drop: None,
             git_branch_updating: Cell::new(false),
             pending_remote_save: None,
@@ -1525,7 +1531,7 @@ impl AppState {
             header.set_text(&name);
             let text = self
                 .open_document_text(&split.other)
-                .or_else(|| std::fs::read_to_string(&split.other).ok().map(DocumentText::from))
+                .or_else(|| WorkspaceModel::read_exact_utf8(&split.other).ok().map(DocumentText::from))
                 .unwrap_or_default();
             let buf = view.buffer();
             let (shown_path, shown) = ui.split_shown.replace((split.other.clone(), text.clone()));
@@ -1833,6 +1839,10 @@ impl AppState {
         if self.closing_remote_workspace() { return; }
         if let Some(session) = self.active_session.clone() {
             self.model.document_snapshot = Some(session.snapshot());
+        }
+        // Lint and grammar lines name the text they checked (LX-25).
+        if self.model.retire_stale_checker_issues() {
+            self.refresh_issues();
         }
         // Live compile — real text changes queue a build; saves and
         // snapshot republishes carry the same text revision and skip it.
@@ -3280,6 +3290,9 @@ impl AppState {
 
     /// Next/Previous Issue from the caret — the rule is `WorkspaceModel::step_issue`.
     pub fn step_issue_action(&mut self, forward: bool) {
+        if self.model.retire_stale_checker_issues() {
+            self.refresh_issues();
+        }
         let caret = self.editor.as_ref().map_or((0, 0), |editor| {
             let buffer = editor.buffer();
             let at = buffer.iter_at_mark(&buffer.get_insert());
@@ -3615,13 +3628,35 @@ impl AppState {
         self.refresh_build_ui();
     }
 
+    /// Also withdraws a remote Build still uploading or queued: its sources
+    /// still upload, but `finish_remote_save` then starts no compiler.
     pub fn cancel_build_action(&mut self) {
+        let not_started = |action: &mut Option<RemoteSaveAction>| {
+            if matches!(action, Some(RemoteSaveAction::Build)) {
+                *action = Some(RemoteSaveAction::Save);
+            }
+        };
+        // A pending Build that already runs is the model's to cancel.
+        if !self.remote_save_building {
+            not_started(&mut self.pending_remote_save);
+        }
+        not_started(&mut self.queued_remote_save);
+        // Nor may a manual build queued behind a live run start when it ends.
+        self.model.live.cancel_queued_manual();
         self.model.cancel_build();
         self.refresh_build_ui();
     }
 
+    /// A build runs, or a remote one waits for its upload.
+    fn build_requested(&self) -> bool {
+        self.model.is_building()
+            || [&self.pending_remote_save, &self.queued_remote_save]
+                .iter()
+                .any(|action| matches!(action, Some(RemoteSaveAction::Build)))
+    }
+
     pub fn toggle_build_action(&mut self) {
-        if self.model.is_building() {
+        if self.build_requested() {
             self.cancel_build_action();
         } else {
             self.start_build_action();
@@ -3637,8 +3672,10 @@ impl AppState {
     }
 
     pub fn clean_artifacts_action(&mut self) {
-        self.model.clean_build_artifacts();
-        self.toast(&tr(self.language, "command.clean"));
+        match self.model.clean_build_artifacts() {
+            Ok(()) => self.toast(&tr(self.language, "command.clean")),
+            Err(problem) => self.toast(problem),
+        }
     }
 
     /// `openTodo(_:)` — the model parks cross-file jumps in `pending_jump`
@@ -5993,7 +6030,8 @@ impl AppState {
                 }
                 continue;
             }
-            match std::fs::read(path) {
+            // A regular file only: a dropped pipe would block the UI thread.
+            match document_session_core::read_regular_file(Path::new(path), crate::composer::MAX_IMAGE_BYTES as u64) {
                 Ok(bytes) => self.attach_image_bytes(&name, crate::composer::image_mime(path).unwrap_or("image/png"), &bytes),
                 Err(error) => {
                     if let Some(agent) = self.agent.as_mut() {
@@ -6254,6 +6292,9 @@ impl AppState {
             }
             if let Some(action) = ui.save_all_action.borrow().as_ref() {
                 action.set_enabled(self.model.project_url.is_some());
+            }
+            if let Some(action) = ui.clean_action.borrow().as_ref() {
+                action.set_enabled(self.model.project_url.is_some() && self.model.read_write);
             }
         });
     }
@@ -6902,6 +6943,7 @@ impl AppState {
     // ── refresh: issues / log / build ──────────────────────────────────────
 
     pub fn refresh_issues(&mut self) {
+        self.model.retire_stale_checker_issues();
         let key = view_key(&(
             self.language,
             issue_filter_mode(),
@@ -7192,6 +7234,7 @@ impl AppState {
         let Some(change) = self.git_pending_discard.clone() else {
             return;
         };
+        self.git_pending_discard_snapshot = self.model.git_row_snapshot(&change);
         let lang = self.language;
         let window = UI.with(|ui| ui.window.borrow().clone());
         let key = if change.kind == git_core::GitChangeKind::Untracked {
@@ -7214,7 +7257,8 @@ impl AppState {
             if response == gtk4::ResponseType::Accept {
                 with_app_state_mut(|st| {
                     if let Some(change) = st.git_pending_discard.take() {
-                        st.git_discard(&change);
+                        let confirmed = st.git_pending_discard_snapshot.take();
+                        st.git_discard(&change, confirmed);
                     }
                 });
             }
@@ -11971,8 +12015,31 @@ fn open_in_new_window(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `run_with_args` takes UTF-8 text. A native argument that is not (a
+/// Linux file name with byte FF) travels as its `file://` URI, which
+/// GApplication opens as the same bytes; `std::env::args` would panic.
+fn startup_args(args: impl IntoIterator<Item = std::ffi::OsString>, cwd: &Path) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .enumerate()
+        .map(|(index, arg)| match arg.into_string() {
+            Ok(text) => Ok(text),
+            Err(raw) if index == 0 => Ok(raw.to_string_lossy().into_owned()),
+            Err(raw) => glib::filename_to_uri(cwd.join(&raw), None).map(String::from).map_err(|error| {
+                format!("Pitex cannot open {}: {error}", Path::new(&raw).display())
+            }),
+        })
+        .collect()
+}
+
 pub fn run(app_version: &str) -> i32 {
-    let mut args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut args = match startup_args(std::env::args_os(), &cwd) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let new_window = args.iter().position(|a| a == NEW_WINDOW_FLAG).map(|i| args.remove(i)).is_some();
     let mut flags = gio::ApplicationFlags::HANDLES_OPEN;
     if new_window {
@@ -12500,6 +12567,7 @@ fn build_chrome(
         clean_action.connect_activate(move |_, _| state.borrow_mut().clean_artifacts_action());
     }
     window.add_action(&clean_action);
+    UI.with(|ui| ui.clean_action.replace(Some(clean_action.clone())));
     let comment_action = gio::SimpleAction::new("comment", None);
     {
         let state = state.clone();
@@ -14069,8 +14137,9 @@ struct ProjectSearchState {
     skipped: std::collections::HashSet<PathBuf>,
     /// The last Replace all summary, kept until the query changes.
     note: Option<String>,
-    /// Set to stop a Replace all still writing closed files on its worker.
-    replacing: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// One stop flag per Replace all or Rename Label still writing closed
+    /// files on its worker; closing the project sets every one.
+    replacing: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
@@ -14367,7 +14436,7 @@ impl AppState {
     /// Results, a pending preview and a scan still running all belong to
     /// the project being closed or replaced.
     fn reset_project_search(&mut self) {
-        if let Some(replacing) = self.project_search.replacing.take() {
+        for replacing in self.project_search.replacing.drain(..) {
             replacing.store(true, std::sync::atomic::Ordering::Release);
         }
         let generation = self.project_search.generation + 1;
@@ -14489,7 +14558,7 @@ impl AppState {
         };
         let registry = self.model.registry.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.project_search.replacing = Some(stop.clone());
+        self.project_search.replacing.push(stop.clone());
         std::thread::spawn(move || {
             let mut written = Vec::new();
             for url in &files {
@@ -14525,13 +14594,8 @@ impl AppState {
         if !self.origin_workspace_is_open(origin) {
             return;
         }
-        if worker.is_some_and(|worker| {
-            self.project_search
-                .replacing
-                .as_ref()
-                .is_some_and(|replacing| std::sync::Arc::ptr_eq(replacing, &worker))
-        }) {
-            self.project_search.replacing = None;
+        if let Some(worker) = worker {
+            self.project_search.replacing.retain(|replacing| !std::sync::Arc::ptr_eq(replacing, &worker));
         }
         self.model.record_disk_writes(&written);
         // Only open files have a session to update: no disk access for the rest.
@@ -14821,7 +14885,7 @@ for line in sys.stdin:
             let count: usize = std::env::var("PITEX_AUDIT_GIT_ROWS").unwrap_or_else(|_| "1012101".into()).parse().unwrap();
             let status = std::sync::Arc::new(git_core::GitStatus {
                 root: project.to_string_lossy().into_owned(), repo_name: "large-status".into(),
-                branch: "main".into(), upstream: None, ahead: 0, behind: 0, staged: Vec::new(),
+                branch: "main".into(), upstream: None, ahead: 0, behind: 0, staged: Vec::new(), hidden: 0, hidden_staged: 0,
                 unstaged: (0..count).map(|i| git_core::GitChange {
                     path: format!("files/{i}.txt"), original_path: None,
                     kind: git_core::GitChangeKind::Untracked, staged: false,
@@ -15109,6 +15173,50 @@ mod assistant_close_tests {
         state.agent = None;
         state.refresh_assistant();
         assert!(state.agent.is_none());
+    }
+
+    /// LX-17: an image path that is a pipe is refused at once with a
+    /// reason, never read on the UI thread.
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
+    fn attaching_a_pipe_as_an_image_is_refused_at_once() {
+        adw::init().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        state.ensure_agent();
+        state.agent.as_mut().unwrap().capabilities.images = true;
+        let dir = std::env::temp_dir().join(format!("pitex-attach-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("shot.png");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // Should the read block, a writer frees it so the test fails, not hangs.
+        let opener = fifo.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let _ = std::fs::OpenOptions::new().write(true).open(opener);
+        });
+        let started = std::time::Instant::now();
+        state.attach_files_action(vec![fifo.to_string_lossy().into_owned()]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let status = state
+            .agent
+            .as_ref()
+            .unwrap()
+            .status_message
+            .clone()
+            .unwrap_or_default();
+        assert!(status.contains("not a regular file"), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -16617,6 +16725,26 @@ mod remote_save_lifecycle_tests {
                 && !st.model.is_building()
         });
 
+        // LX-24: Cancel Build while the build's upload (and a Save queued
+        // behind it) is still running: the sources upload, no compiler starts.
+        let cancelled = edit(&state, "% cancelled before the compiler\n");
+        state.borrow_mut().start_build_action();
+        save();
+        assert!(matches!(state.borrow().pending_remote_save, Some(RemoteSaveAction::Build)));
+        assert!(matches!(state.borrow().queued_remote_save, Some(RemoteSaveAction::Build)));
+        let cancel = gio::prelude::ActionMapExt::lookup_action(&window, "cancelbuild").unwrap();
+        assert!(cancel.is_enabled());
+        cancel.activate(None);
+        assert!(!state.borrow().model.is_building());
+        drive_until("cancelled build's uploads finished", || {
+            let st = state.borrow();
+            st.pending_remote_save.is_none() && st.queued_remote_save.is_none()
+        });
+        drive_for(Duration::from_secs(2));
+        assert_eq!(read(device.join("main.tex")), cancelled, "the sources still upload");
+        assert!(!device.join("build-started-3").exists(), "a cancelled build started");
+        assert!(!state.borrow().model.is_building());
+
         let chapter = mirror.root().join("chapter.tex");
         state.borrow_mut().activate_document(chapter.clone());
         drive_until("chapter tab activated", || {
@@ -17922,7 +18050,7 @@ mod project_search_tests {
         };
         let searched = || state.borrow().project_search.options.as_ref().is_some_and(|o| widgets.query.text() == o.query);
         // Closed files are written on a worker; its report lands on the main loop.
-        let replaced = || pump(&|| state.borrow().project_search.replacing.is_none());
+        let replaced = || pump(&|| state.borrow().project_search.replacing.is_empty());
 
         // A hit far into a long line shows its surroundings, not the whole line.
         set("0.75", "");
@@ -18088,7 +18216,14 @@ mod project_search_tests {
         state.borrow_mut().confirm_project_replace();
         assert_eq!(texts(), ["GREEN a\n", "red b\n", "GREEN c\n"]);
         assert_eq!(state.borrow().project_search.note.as_deref(), Some(READ_ONLY_PROJECT));
+        // LX-09: nor a Clean (the model refuses it; see clean_outputs).
+        UI.with(|ui| ui.clean_action.replace(Some(gio::SimpleAction::new("clean", None))));
+        let clean_enabled = || UI.with(|ui| ui.clean_action.borrow().as_ref().map(|a| a.is_enabled()));
+        state.borrow().refresh_save_sensitivity();
+        assert_eq!(clean_enabled(), Some(false), "Clean is offered in a read-only project");
         state.borrow_mut().model.read_write = true;
+        state.borrow().refresh_save_sensitivity();
+        assert_eq!(clean_enabled(), Some(true));
 
         // LW-33: Replace all reads, hashes and syncs closed files on a
         // worker, so the main loop keeps running. Each file is checked as
@@ -18145,7 +18280,7 @@ mod project_search_tests {
             })
         };
         pump(&|| beats.get() >= 5);
-        assert!(state.borrow().project_search.replacing.is_some());
+        assert!(!state.borrow().project_search.replacing.is_empty());
         assert_eq!(
             std::fs::read_to_string(&files[0]).unwrap(),
             "alpha 0\n",
@@ -18180,7 +18315,7 @@ mod project_search_tests {
         let (mut last, mut longest) = (std::time::Instant::now(), Duration::ZERO);
         let mut seen = beats.get();
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        while state.borrow().project_search.replacing.is_some() {
+        while !state.borrow().project_search.replacing.is_empty() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "Replace all did not finish"
@@ -18258,21 +18393,36 @@ mod project_search_tests {
             .borrow_mut()
             .finish_rename_label(7, "sec:a", "sec:b", vec![files[1].clone(), files[2].clone()]);
         assert!(started.elapsed() < Duration::from_secs(1), "Rename Label waited for the writes");
-        assert!(state.borrow().project_search.replacing.is_some());
+        assert!(!state.borrow().project_search.replacing.is_empty());
         assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:a}\n");
         gate.end_sync_commit();
-        pump(&|| state.borrow().project_search.replacing.is_none());
+        pump(&|| state.borrow().project_search.replacing.is_empty());
         assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:b}\n");
         assert_eq!(std::fs::read_to_string(&files[2]).unwrap(), "See \\ref{sec:b}.\n");
 
-        // A project closed while its Replace all runs gets no more writes,
-        // and its report never reaches the next project.
+        // A project closed while its Replace all and an overlapping Rename
+        // Label run gets no more writes from either (LX-16: each holds its
+        // own stop flag), and no report reaches the next project.
         set("omega", "delta");
         state.borrow_mut().request_replace_preview();
         pump(&|| state.borrow().project_search.preview.is_some());
         gate.begin_sync_commit();
         state.borrow_mut().confirm_project_replace();
+        #[allow(deprecated)]
+        let dialog = gtk4::MessageDialog::new(
+            None::<&gtk4::Window>,
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            "",
+        );
+        state.borrow_mut().rename_prompt = Some((8, dialog, gtk4::Label::new(None)));
+        state
+            .borrow_mut()
+            .finish_rename_label(8, "sec:b", "sec:c", vec![files[1].clone(), files[2].clone()]);
+        assert_eq!(state.borrow().project_search.replacing.len(), 2);
         state.borrow_mut().close_after_save();
+        assert!(state.borrow().project_search.replacing.is_empty());
         gate.end_sync_commit();
         let settle = std::time::Instant::now();
         pump(&|| settle.elapsed() > Duration::from_millis(500));
@@ -18280,9 +18430,14 @@ mod project_search_tests {
             .iter()
             .filter(|url| std::fs::read_to_string(url).unwrap().starts_with("delta"))
             .count();
+        let relabelled = [&files[1], &files[2]]
+            .iter()
+            .filter(|url| std::fs::read_to_string(url).unwrap().contains("sec:c"))
+            .count();
+        // At most the one write each worker had already started.
         assert!(
-            delta <= 1,
-            "{delta} files written after their project closed"
+            delta <= 1 && relabelled <= 1,
+            "{delta} + {relabelled} files written after their project closed"
         );
         assert!(
             state.borrow().project_search.note.is_none(),
@@ -19487,3 +19642,32 @@ mod languagetool_gtk_tests {
     }
 }
 
+
+#[cfg(all(test, unix))]
+mod startup_args_tests {
+    use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    /// LX-18: a launcher's byte-FF file name reaches the open handler as
+    /// the same native path; UTF-8 arguments, Korean included, pass as is.
+    #[test]
+    fn non_utf8_arguments_open_as_the_same_native_path() {
+        let cwd = Path::new("/work");
+        let raw = std::ffi::OsString::from_vec(b"a\xFF.tex".to_vec());
+        let args = startup_args(
+            [std::ffi::OsString::from_vec(b"pitex\xFF".to_vec()), "--new-window".into(), "논문.tex".into(), raw],
+            cwd,
+        )
+        .unwrap();
+        assert_eq!(args[..3], ["pitex\u{FFFD}", "--new-window", "논문.tex"]);
+        let file = gio::File::for_commandline_arg(&args[3]);
+        assert_eq!(file.path().unwrap().as_os_str().as_bytes(), b"/work/a\xFF.tex");
+        // An absolute argument keeps its own folder.
+        let absolute = std::ffi::OsString::from_vec(b"/data/b\xFF.tex".to_vec());
+        let args = startup_args(["pitex".into(), absolute], cwd).unwrap();
+        assert_eq!(gio::File::for_commandline_arg(&args[1]).path().unwrap().as_os_str().as_bytes(), b"/data/b\xFF.tex");
+        // No folder to resolve a relative name against: refused, not guessed.
+        let relative = std::ffi::OsString::from_vec(b"c\xFF.tex".to_vec());
+        assert!(startup_args(["pitex".into(), relative], Path::new("")).is_err());
+    }
+}

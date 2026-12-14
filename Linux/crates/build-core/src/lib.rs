@@ -1388,8 +1388,13 @@ fn resolved_executable(
         };
         let candidate = folder.join(executable);
         if let Ok(meta) = std::fs::metadata(&candidate) {
-            if !meta.is_dir() && is_executable_file(&candidate) {
-                return Ok(candidate.to_string_lossy().into_owned());
+            // Only an exact name: a lossy one could run a sibling's tool.
+            if let (false, true, Some(found)) = (
+                meta.is_dir(),
+                is_executable_file(&candidate),
+                candidate.to_str(),
+            ) {
+                return Ok(found.to_owned());
             }
             error_code = libc::EACCES;
         }
@@ -2260,7 +2265,13 @@ struct ActiveBuild {
     /// Bytes of a UTF-8 sequence cut off at the end of a pipe chunk, per
     /// channel — decoded with the next chunk instead of as U+FFFD.
     log_carry: HashMap<BuildLogChannel, Vec<u8>>,
+    /// TeX said it wrote no pages: an unchanged PDF is then the old paper.
+    no_pages: bool,
+    /// The end of the log so far, so `NO_PAGES` split across chunks is found.
+    log_tail: String,
 }
+
+const NO_PAGES: &str = "No pages of output.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IssueKey {
@@ -2414,6 +2425,8 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 issue_keys: HashSet::new(),
                 event_handler,
                 log_carry: HashMap::new(),
+                no_pages: false,
+                log_tail: String::new(),
             });
             state.log_sequence = 0;
             (target, pipeline)
@@ -2463,16 +2476,9 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 ));
             }
         };
-        {
-            let state = self.state.lock().unwrap();
-            if state.last_successful_pdf_path.as_deref() == Some(output_url.as_path()) {
-                if let Some(last) = &state.last_successful_pdf {
-                    preexisting.bytes = Some(last.clone());
-                    preexisting.kept_on_disk = false;
-                    preexisting.len = last.len() as u64;
-                }
-            }
-        }
+        // `preexisting` is the disk as this run found it, absence included:
+        // a failure puts back exactly that, never an older successful PDF
+        // the user has since annotated or deleted.
         if preserve_kept_pdf(&output_url, &mut preexisting).is_err() {
             let lifecycle = BuildLifecycle::Failed {
                 exit_code: None,
@@ -2592,10 +2598,13 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             Ok(mut snapshot) => Ok(snapshot.bytes.take()),
             Err(_) => Err(()),
         };
+        // TeX's "no pages" with the old file still in place is the old
+        // paper, not this run's; a no-op rerun (no TeX pass) keeps its PDF.
+        let stale = !partial && self.state.lock().unwrap().active.as_ref().is_some_and(|a| a.no_pages);
         let successful = match read {
-            Ok(Some(data)) => Some(data),
-            Ok(None) if output_url.exists() => None,
-            Ok(None) | Err(()) => {
+            Ok(Some(data)) if !data.is_empty() && !stale => Some(data),
+            Ok(None) if output_url.exists() && !stale => None,
+            Ok(_) | Err(()) => {
                 let disposition = self.restore_for_build(&id, &mut preexisting, &output_url, partial)?;
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
@@ -2717,6 +2726,13 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             let text = String::from_utf8_lossy(&carry[..complete]).into_owned();
             carry.drain(..complete);
             let parsed = active.parser.consume_bytes(&output.bytes, output.channel);
+            if !active.no_pages {
+                active.log_tail.push_str(&text);
+                active.no_pages = active.log_tail.contains(NO_PAGES);
+                let keep = active.log_tail.len().saturating_sub(NO_PAGES.len());
+                let keep = (keep..=active.log_tail.len()).find(|&i| active.log_tail.is_char_boundary(i)).unwrap_or(0);
+                active.log_tail.drain(..keep);
+            }
             let log = (!text.is_empty()).then(|| {
                 let log = BuildLogEntry {
                     sequence: state.log_sequence,

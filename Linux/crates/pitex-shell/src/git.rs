@@ -315,7 +315,7 @@ impl GitRunner {
         if top.code != 0 {
             return Ok((top, None));
         }
-        let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+        let root = git_core::parse_top_level(&top.stdout)?;
         let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
         #[cfg(test)]
         if let Self::CountingLocal(calls) = self { calls.lock().unwrap().push(args.clone()); }
@@ -435,12 +435,59 @@ fn guard_refusal(
     runner.run(root, &guard.status_args()).map_or_else(Some, |raw| guard.refusal(&raw))
 }
 
+/// The row's content as its confirmation prompt opened (`git_row_snapshot`).
+pub struct GitRowSnapshot {
+    root: String,
+    read: std::thread::JoinHandle<Result<String, String>>,
+}
+
+impl GitRowSnapshot {
+    /// Runs on the Git worker after `guard_refusal`: the confirmed read
+    /// must finish and match a fresh one in the same repository.
+    fn refusal(self, runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Option<String> {
+        let changed = || Some(guard.changed_message());
+        if self.root != root {
+            return changed();
+        }
+        let confirmed = match self.read.join() {
+            Ok(Ok(confirmed)) => confirmed,
+            Ok(Err(error)) => return Some(error),
+            Err(_) => return changed(),
+        };
+        match row_snapshot(runner, root, guard) {
+            Ok(now) if now == confirmed => None,
+            Ok(_) => changed(),
+            Err(error) => Some(error),
+        }
+    }
+}
+
+/// Every index entry, listed file and file content under the row's
+/// names, as one comparable text.
+fn row_snapshot(runner: &GitRunner, root: &str, guard: &git_core::RowGuard) -> Result<String, String> {
+    let status = runner.run(root, &guard.snapshot_status_args())?;
+    let mut snapshot = runner.run(root, &guard.snapshot_index_args())?;
+    snapshot.push_str("\0\0");
+    snapshot.push_str(&status);
+    for files in git_core::snapshot_files(&status).chunks(200) {
+        snapshot.push_str("\0\0");
+        snapshot.push_str(&runner.run(root, &git_core::hash_object_args(files))?);
+    }
+    Ok(snapshot)
+}
+
 fn report_pull(tx: &Sender<WorkspaceMessage>, runner: &GitRunner) {
     let GitRunner::Remote(sync) = runner else { return };
     let _ = tx.send(WorkspaceMessage::RemotePullFinished {
         root: sync.mirror.directory.clone(),
         result: sync.pull().map_err(|e| e.to_string()),
     });
+}
+
+/// `path`'s folder and file name as text for a Git argument, or `None`
+/// when either is not UTF-8: a lossy name could name a sibling file.
+fn native_parent_and_name(path: &Path) -> Option<(&str, &str)> {
+    Some((path.parent()?.to_str()?, path.file_name()?.to_str()?))
 }
 
 /// `refreshGit()`'s off-thread half — detect the repo, then read status,
@@ -471,7 +518,7 @@ fn collect_git(
         *cache.lock().unwrap() = GitCache::default();
         return Ok(None);
     }
-    let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let root = git_core::parse_top_level(&top.stdout)?;
     let (status_output, refs_output) = rest.ok_or("The Git read ended early.")?;
     if status_output.code != 0 {
         return Err(status_output.error_text());
@@ -571,17 +618,17 @@ impl WorkspaceModel {
                 self.git_head_text = None;
                 return;
             };
-            let Ok(rel) = doc.strip_prefix(local_root) else {
+            let Some(rel) = doc.strip_prefix(local_root).ok().and_then(Path::to_str) else {
                 self.git_head_text = None;
                 return;
             };
-            (remote.project.remote_root.clone(), format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+            (remote.project.remote_root.clone(), format!("./{}", rel.replace('\\', "/")))
         } else {
-            let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else {
+            let Some((parent, name)) = native_parent_and_name(&doc) else {
                 self.git_head_text = None;
                 return;
             };
-            (parent.to_string_lossy().into_owned(), format!("./{}", name.to_string_lossy()))
+            (parent.to_owned(), format!("./{name}"))
         };
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
@@ -604,7 +651,7 @@ impl WorkspaceModel {
     /// wins. Remote ops pull afterward, so device-side writes
     /// (checkout, switch, pull) reach the mirror and open editors.
     fn git_operation(&mut self, steps: Vec<Vec<String>>, clear_commit: bool) {
-        self.git_operation_with_rollback(steps, None, None, clear_commit);
+        self.git_operation_with_rollback(steps, None, None, None, clear_commit);
     }
 
     fn git_operation_with_rollback(
@@ -612,6 +659,7 @@ impl WorkspaceModel {
         steps: Vec<Vec<String>>,
         rollback: Option<Vec<String>>,
         guard: Option<git_core::RowGuard>,
+        confirmed: Option<GitRowSnapshot>,
         clear_commit: bool,
     ) {
         if self.git_busy { return; }
@@ -628,7 +676,9 @@ impl WorkspaceModel {
         let needs_pull = steps.iter().any(|args| git_rewrites_worktree(args));
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
-            if let Some(error) = guard_refusal(&runner, &root, guard.as_ref()) {
+            let refusal = guard_refusal(&runner, &root, guard.as_ref())
+                .or_else(|| confirmed.and_then(|confirmed| confirmed.refusal(&runner, &root, guard.as_ref()?)));
+            if let Some(error) = refusal {
                 let _ = tx.send(WorkspaceMessage::GitOpFinished { context, error: Some(error), clear_commit });
                 return;
             }
@@ -693,7 +743,7 @@ impl WorkspaceModel {
     pub fn git_stage(&mut self, change: &GitChange) {
         let stage = vec![git_core::stage_args(&change.path).to_vec()];
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(stage, None, guard, false);
+        self.git_operation_with_rollback(stage, None, guard, None, false);
     }
 
     pub fn git_unstage(&mut self, change: &GitChange) {
@@ -721,13 +771,24 @@ impl WorkspaceModel {
     }
 
     pub fn git_commit(&mut self) {
+        if let Some(hidden) = self
+            .git_status
+            .as_ref()
+            .map(|status| status.hidden_in_commit())
+            .filter(|&n| n > 0)
+        {
+            self.git_error = Some(format!(
+                "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
+            ));
+            return;
+        }
         let Some((steps, rollback)) = self.git_status.as_ref().and_then(|status| {
             let steps = git_core::commit_steps(status, &self.git_commit_message)?;
             Some((steps, git_core::commit_failure_rollback_args(status)))
         }) else {
             return;
         };
-        self.git_operation_with_rollback(steps, rollback, None, true);
+        self.git_operation_with_rollback(steps, rollback, None, None, true);
     }
 
     pub fn git_pull(&mut self) {
@@ -801,7 +862,7 @@ impl WorkspaceModel {
         };
         let stage = git_core::stage_args(&change.path).map(String::from).to_vec();
         let guard = self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown));
-        self.git_operation_with_rollback(vec![checkout, stage], None, guard, false);
+        self.git_operation_with_rollback(vec![checkout, stage], None, guard, None, false);
     }
 
     pub fn blame_line(&mut self, line_1based: usize) {
@@ -822,11 +883,11 @@ impl WorkspaceModel {
         let Some(tx) = self.sink() else { return };
         let (dir, rel_path) = if let Some(remote) = self.remote.as_ref() {
             let Some(local_root) = self.project_url.as_ref() else { return };
-            let Ok(rel) = doc.strip_prefix(local_root) else { return };
-            (remote.project.remote_root.clone(), format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+            let Some(rel) = doc.strip_prefix(local_root).ok().and_then(Path::to_str) else { return };
+            (remote.project.remote_root.clone(), format!("./{}", rel.replace('\\', "/")))
         } else {
-            let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else { return };
-            (parent.to_string_lossy().into_owned(), format!("./{}", name.to_string_lossy()))
+            let Some((parent, name)) = native_parent_and_name(&doc) else { return };
+            (parent.to_owned(), format!("./{name}"))
         };
         let lang = self.language;
         let runner = GitRunner::for_workspace(self.remote.as_ref());
@@ -941,10 +1002,28 @@ impl WorkspaceModel {
     }
 
     pub fn git_discard(&mut self, change: &GitChange) {
+        self.git_discard_confirmed(change, None);
+    }
+
+    /// Starts reading what `change` holds now, as its Discard prompt opens.
+    /// `git_discard_confirmed` then refuses unless the files and index
+    /// entries under the row are still exactly that.
+    pub fn git_row_snapshot(&self, change: &GitChange) -> Option<GitRowSnapshot> {
+        let shown = self.git_status.as_deref()?;
+        let guard = git_core::row_guard(change, shown);
+        let root = shown.root.clone();
+        let runner = GitRunner::for_workspace(self.remote.as_ref());
+        let thread_root = root.clone();
+        let read = std::thread::spawn(move || row_snapshot(&runner, &thread_root, &guard));
+        Some(GitRowSnapshot { root, read })
+    }
+
+    pub fn git_discard_confirmed(&mut self, change: &GitChange, confirmed: Option<GitRowSnapshot>) {
         self.git_operation_with_rollback(
             git_core::discard_steps(change),
             git_core::discard_rollback_args(change),
             self.git_status.as_deref().map(|shown| git_core::row_guard(change, shown)),
+            confirmed,
             false,
         );
     }
@@ -1008,14 +1087,15 @@ impl WorkspaceModel {
         if self.git_busy { return Ok(()); }
         if self.remote.is_some() { return Err("git.latexdiff_remote"); }
         let Some(main) = self.build_source_url() else { return Err("git.latexdiff_no_main") };
-        let (Some(dir), Some(name)) = (main.parent().map(Path::to_path_buf), main.file_name()) else {
+        let Some((dir, name)) = native_parent_and_name(&main) else {
             return Err("git.latexdiff_no_main");
         };
+        let (dir, name) = (PathBuf::from(dir), name.to_owned());
         let Some(tx) = self.sink() else { return Ok(()) };
         self.git_busy = true;
         self.git_error = None;
         let context = self.git_context();
-        let (name, rev) = (name.to_string_lossy().into_owned(), commit.hash.clone());
+        let rev = commit.hash.clone();
         let build_command = self.build_command_text.clone();
         std::thread::spawn(move || {
             let result = run_latexdiff(&dir, &name, &rev, &build_command);
@@ -1278,8 +1358,8 @@ impl AppState {
     }
 
     /// See `git_core::discard_steps`.
-    pub fn git_discard(&mut self, change: &GitChange) {
-        self.model.git_discard(change);
+    pub fn git_discard(&mut self, change: &GitChange, confirmed: Option<GitRowSnapshot>) {
+        self.model.git_discard_confirmed(change, confirmed);
         self.refresh_git_panel();
     }
 
@@ -1364,7 +1444,10 @@ pub enum LatexdiffError {
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
     git_core::validate_latexdiff_inputs(rev, main).map_err(LatexdiffError::Failed)?;
     let outdir = create_private_latexdiff_dir(rev)?;
-    let outdir_str = outdir.to_string_lossy().into_owned();
+    let Some(outdir_str) = outdir.to_str().map(str::to_owned) else {
+        let _ = std::fs::remove_dir(&outdir);
+        return Err(LatexdiffError::Failed("The temporary folder path is not valid UTF-8.".into()));
+    };
     let diff_file = git_core::latexdiff_output(main, rev);
     let generated = outdir.join(main);
     let diff_path = outdir.join(&diff_file);
@@ -1421,7 +1504,8 @@ fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(),
     let failed = |e: String| LatexdiffError::Failed(e);
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
-        build_core::WorkingDirectoryPolicy::Explicit(dir.to_string_lossy().into_owned()),
+        // `ProjectRoot` is `dir` itself, passed natively below.
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
         build_core::EnvironmentPolicy::Inherit {
             overrides: build_core::augmented_environment(&Default::default()),
         },
@@ -1491,9 +1575,10 @@ fn suggest_commit_message(
     let (executable, arguments) = tools.launch(&executable, &arguments)?;
     let environment = AgentCoordinator::child_environment(&executable, &tools.environment);
     let plan = build_core::DirectCommandPlan::new(
-        executable.to_string_lossy().into_owned(),
+        executable.to_str().ok_or("The pi executable path is not valid UTF-8.")?.to_owned(),
         arguments,
-        build_core::WorkingDirectoryPolicy::Explicit(root.to_string_lossy().into_owned()),
+        // `ProjectRoot` is `root` itself, passed natively below.
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
         build_core::EnvironmentPolicy::Inherit {
             overrides: environment,
         },
@@ -1774,6 +1859,152 @@ mod tests {
         action: fn(&mut WorkspaceModel, &GitChange),
     ) -> Option<String> {
         act_on_row(project, listed_row(project, path, staged), action)
+    }
+
+    /// LX-06: a staged name the panel cannot show must not widen or hide
+    /// the commit's scope.
+    #[cfg(unix)]
+    #[test]
+    fn commit_refuses_while_status_hides_an_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        std::fs::write(project.0.join("paper.tex"), "base\n").unwrap();
+        let head = project.commit("base");
+        std::fs::write(project.0.join("paper.tex"), "left unstaged\n").unwrap();
+        let raw = project.0.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        if std::fs::write(&raw, "raw\n").is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::process::Command::new("git").arg("add").arg("--").arg(&raw).current_dir(&project.0).status().unwrap();
+        let status = listed_status(&project);
+        assert!(status.staged.is_empty());
+        assert_eq!(status.hidden, 1);
+        assert!(git_core::commit_steps(&status, "msg").is_none());
+        let mut model = WorkspaceModel::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+        model.git_commit_message = "msg".into();
+        model.git_commit();
+        assert!(!model.git_busy);
+        assert!(model.git_error.as_ref().is_some_and(|e| e.contains("1 changed file")), "{:?}", model.git_error);
+        assert_eq!(run_git(&project.0, ["rev-parse", "HEAD"]).unwrap().trim(), head);
+        // An untracked unrepresentable name does not change the commit's scope.
+        std::process::Command::new("git").args(["rm", "-q", "--cached", "--"]).arg(&raw).current_dir(&project.0).status().unwrap();
+        let status = listed_status(&project);
+        assert_eq!(status.hidden, 0);
+        assert!(git_core::commit_steps(&status, "msg").is_some());
+    }
+
+    /// LX-06: a hidden entry with only an unstaged change cannot widen a
+    /// commit of what the user staged, so that commit goes ahead and
+    /// leaves it out.
+    #[cfg(unix)]
+    #[test]
+    fn commit_of_staged_files_ignores_a_hidden_unstaged_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        let raw = project.0.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        if std::fs::write(&raw, "raw\n").is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::write(project.0.join("paper.tex"), "base\n").unwrap();
+        run_git(&project.0, ["add", "-A"]).unwrap();
+        project.commit("base");
+        std::fs::write(&raw, "raw edit\n").unwrap();
+        std::fs::write(project.0.join("paper.tex"), "staged\n").unwrap();
+        run_git(&project.0, ["add", "--", "paper.tex"]).unwrap();
+        let status = listed_status(&project);
+        assert_eq!((status.hidden, status.hidden_in_commit()), (1, 0));
+        let mut model = WorkspaceModel::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+        model.git_commit_message = "msg".into();
+        model.git_commit();
+        assert!(model.git_error.is_none(), "{:?}", model.git_error);
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => assert_eq!(error, None),
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        let files = run_git(&project.0, ["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(files.trim(), "paper.tex");
+        assert_eq!(std::fs::read(&raw).unwrap(), b"raw edit\n");
+    }
+
+    /// LX-05: Discard binds to what the row held when its prompt opened.
+    /// A later save that keeps the status letter, a new file in a listed
+    /// untracked folder, or a re-staged file needs a fresh confirmation.
+    #[test]
+    fn discard_refuses_content_that_changed_after_the_prompt_opened() {
+        let project = TestProject::new();
+        project.init();
+        run_git(&project.0, ["config", "core.autocrlf", "false"]).unwrap();
+        std::fs::write(project.0.join("a.tex"), "base\n").unwrap();
+        std::fs::write(project.0.join("b.tex"), "base\n").unwrap();
+        project.commit("base");
+        std::fs::write(project.0.join("a.tex"), "shown\n").unwrap();
+        std::fs::write(project.0.join("b.tex"), "shown\n").unwrap();
+        std::fs::write(project.0.join("fresh.tex"), "shown\n").unwrap();
+        std::fs::create_dir_all(project.0.join("sub")).unwrap();
+        std::fs::write(project.0.join("sub/one.tex"), "shown\n").unwrap();
+        let read = |path: &str| std::fs::read_to_string(project.0.join(path)).ok();
+        // Prompt opens (snapshot), the file changes, then Discard is accepted.
+        let confirm_then = |path: &str, staged: bool, change: &dyn Fn()| {
+            let (status, row) = listed_row(&project, path, staged);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut model = WorkspaceModel::new();
+            model.set_event_sink(tx);
+            model.project_url = Some(project.0.clone());
+            model.git_status = Some(status);
+            let snapshot = model.git_row_snapshot(&row).unwrap();
+            while !snapshot.read.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            change();
+            model.git_discard_confirmed(&row, Some(snapshot));
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                WorkspaceMessage::GitOpFinished { error, .. } => error,
+                other => panic!("expected GitOpFinished, got {other:?}"),
+            }
+        };
+        let changed = |error: Option<String>| assert!(error.as_ref().is_some_and(|e| e.contains("changed after")), "{error:?}");
+
+        // M to M.
+        changed(confirm_then("a.tex", false, &|| std::fs::write(project.0.join("a.tex"), "new work\n").unwrap()));
+        assert_eq!(read("a.tex").as_deref(), Some("new work\n"));
+        // Untracked to untracked.
+        changed(confirm_then("fresh.tex", false, &|| std::fs::write(project.0.join("fresh.tex"), "new work\n").unwrap()));
+        assert_eq!(read("fresh.tex").as_deref(), Some("new work\n"));
+        // A new child of a listed untracked folder.
+        changed(confirm_then("sub/", false, &|| std::fs::write(project.0.join("sub/late.tex"), "late\n").unwrap()));
+        assert_eq!(read("sub/late.tex").as_deref(), Some("late\n"));
+        assert_eq!(read("sub/one.tex").as_deref(), Some("shown\n"));
+        // An edited child of a listed untracked folder.
+        std::fs::remove_file(project.0.join("sub/late.tex")).unwrap();
+        changed(confirm_then("sub/", false, &|| std::fs::write(project.0.join("sub/one.tex"), "edited\n").unwrap()));
+        assert_eq!(read("sub/one.tex").as_deref(), Some("edited\n"));
+        // A staged row whose index entry is staged again with other bytes.
+        run_git(&project.0, ["add", "b.tex"]).unwrap();
+        changed(confirm_then("b.tex", true, &|| {
+            std::fs::write(project.0.join("b.tex"), "restaged\n").unwrap();
+            run_git(&project.0, ["add", "b.tex"]).unwrap();
+        }));
+        assert_eq!(read("b.tex").as_deref(), Some("restaged\n"));
+
+        // Unchanged rows are still discarded.
+        assert_eq!(confirm_then("a.tex", false, &|| ()), None);
+        assert_eq!(read("a.tex").as_deref(), Some("base\n"));
+        assert_eq!(confirm_then("sub/", false, &|| ()), None);
+        assert!(!project.0.join("sub").exists());
+        assert_eq!(confirm_then("b.tex", true, &|| ()), None);
+        assert_eq!(read("b.tex").as_deref(), Some("base\n"));
+        assert_eq!(confirm_then("fresh.tex", false, &|| ()), None);
+        assert!(read("fresh.tex").is_none());
     }
 
     #[test]
@@ -2267,6 +2498,71 @@ mod tests {
         assert!(empty.is_empty());
     }
 
+    /// LX-04: the gutter's HEAD text, Blame and latexdiff never ask Git or
+    /// TeX about a lossy name, which here names a committed sibling.
+    #[cfg(unix)]
+    #[test]
+    fn head_blame_and_latexdiff_refuse_a_non_utf8_file_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        let raw = project.0.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        if std::fs::write(&raw, "mine\n").is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::write(project.0.join("a\u{FFFD}.tex"), "SIBLING\n").unwrap();
+        project.commit("both");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut model = WorkspaceModel::new();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.active_document_url = Some(raw.clone());
+        let file = project_core::ProjectFile {
+            document_id: tex_domain::StableDocumentID::new("a").unwrap(),
+            path: tex_domain::NormalizedRelativePath::new("a.tex").unwrap(),
+        };
+        model.document_snapshot = Some(
+            document_session_core::DocumentSession::new(&file, "mine\n".into(), None).snapshot(),
+        );
+        model.refresh_active_git_head();
+        model.blame_line(1);
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "no Git read may run for a lossy name"
+        );
+        assert_eq!(model.git_head_text, None);
+        model.pinned_build_target = Some(raw.clone());
+        let commit = git_core::GitCommit {
+            hash: "HEAD".into(),
+            subject: String::new(),
+            author: String::new(),
+            relative_date: String::new(),
+            refs: Vec::new(),
+            is_head: true,
+            full_hash: String::new(),
+            message: String::new(),
+        };
+        assert_eq!(model.git_latexdiff(&commit), Err("git.latexdiff_no_main"));
+        assert!(!model.git_busy);
+    }
+
+    /// LX-04: latexdiff's TeX tools run in the main file's exact folder,
+    /// never in the sibling a lossy name would point at.
+    #[cfg(unix)]
+    #[test]
+    fn tex_tools_run_in_the_exact_non_utf8_folder() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = TestProject::new();
+        let exact = base.0.join(std::ffi::OsStr::from_bytes(b"paper\xFF"));
+        let lossy = base.0.join("paper\u{FFFD}");
+        if std::fs::create_dir_all(&exact).is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::create_dir_all(&lossy).unwrap();
+        run_tex_tool(&exact, "sh", vec!["-c".into(), "touch here".into()]).unwrap();
+        assert!(exact.join("here").exists() && !lossy.join("here").exists());
+    }
+
     #[test]
     fn blame_line_refuses_unsaved_buffer_and_discards_stale_reply() {
         let project = TestProject::new();
@@ -2393,6 +2689,48 @@ mod tests {
                 let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
             }
             Err(other) => panic!("expected latexdiff to inherit TEXINPUTS, got: {other:?}"),
+        }
+    }
+
+    /// LX-04: the root read back from `rev-parse` must name this repository,
+    /// not a sibling whose name differs by a trailing space or byte FF.
+    #[test]
+    fn refresh_keeps_the_exact_repository_root_and_refuses_an_unrepresentable_one() {
+        let base = TestProject::new();
+        let repo = |name: &std::ffi::OsStr, text: &str| {
+            let dir = base.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let project = TestProject(dir.clone());
+            project.init();
+            std::fs::write(dir.join("paper.tex"), "base\n").unwrap();
+            project.commit("base");
+            std::fs::write(dir.join("paper.tex"), text).unwrap();
+            std::mem::forget(project);
+            dir
+        };
+        let plain = repo("paper".as_ref(), "P\n");
+        let replacement = repo("a\u{FFFD}.d".as_ref(), "R\n");
+        let cache = Mutex::new(GitCache::default());
+        for dir in [&plain, &replacement] {
+            let found = collect_git(dir, &GitRunner::Local, &context(dir), &cache).unwrap().unwrap();
+            assert_eq!(Path::new(&found.status.root).canonicalize().unwrap(), dir.canonicalize().unwrap());
+        }
+        // Windows drops a trailing space from a folder name, so the spaced
+        // sibling and the byte-FF name exist only on Unix.
+        #[cfg(unix)]
+        {
+            let spaced = repo("paper ".as_ref(), "Q\n");
+            let found = collect_git(&spaced, &GitRunner::Local, &context(&spaced), &cache).unwrap().unwrap();
+            assert_eq!(Path::new(&found.status.root).canonicalize().unwrap(), spaced.canonicalize().unwrap());
+            // Discard in the spaced repository reverts its own file only.
+            GitRunner::Local.run(&found.status.root, &["checkout".into(), "--".into(), "paper.tex".into()]).unwrap();
+            assert_eq!(std::fs::read_to_string(spaced.join("paper.tex")).unwrap(), "base\n");
+            assert_eq!(std::fs::read_to_string(plain.join("paper.tex")).unwrap(), "P\n");
+            use std::os::unix::ffi::OsStrExt;
+            let raw = repo(std::ffi::OsStr::from_bytes(b"a\xFF.d"), "F\n");
+            let refused = collect_git(&raw, &GitRunner::Local, &context(&raw), &cache);
+            assert!(refused.as_ref().is_err_and(|e| e.contains("UTF-8")), "{:?}", refused.map(|r| r.map(|r| r.status.root.clone())));
+            assert_eq!(std::fs::read_to_string(replacement.join("paper.tex")).unwrap(), "R\n");
         }
     }
 

@@ -886,3 +886,80 @@ fn save_state_matches_hashing_the_text_over_random_edits() {
         }
     }
 }
+
+/// Makes a FIFO at `path`.
+#[cfg(unix)]
+fn fifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+/// LX-17: a FIFO or a link to one, standing where the document was, fails
+/// load and save at once (no writer ever opens it) and is left in place.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_the_documents_place_fails_without_waiting() {
+    let root = temp_root();
+    let pipe = root.join("main.tex");
+    fifo(&pipe);
+    let link = root.join("link.tex");
+    std::os::unix::fs::symlink("main.tex", &link).unwrap();
+    for url in [&pipe, &link] {
+        let (done, report) = std::sync::mpsc::channel();
+        let url = url.clone();
+        std::thread::spawn(move || {
+            let store = AtomicDocumentStore::new();
+            let loaded = store.load(&url, None);
+            let saved = store.save("edit", &url, Some(DiskContentHash::hashing("baseline")));
+            let _ = done.send((loaded, saved));
+        });
+        let (loaded, saved) = report
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a store call waited on a FIFO");
+        assert!(matches!(loaded, DocumentLoadOutcome::InterruptedWrite { .. }), "{loaded:?}");
+        assert!(matches!(saved, DocumentSaveOutcome::InterruptedWrite { .. }), "{saved:?}");
+    }
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo());
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(!entry_names(&root).iter().any(|name| name.contains(".tmp")));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// LX-17/LX-26: the shared reader takes a file of exactly `limit` bytes,
+/// refuses one byte more, and refuses what is not a regular file.
+#[test]
+fn read_regular_file_holds_its_limit_and_refuses_directories() {
+    let root = temp_root();
+    let file = root.join("data");
+    for (len, accepted) in [(9, true), (10, true), (11, false)] {
+        std::fs::write(&file, vec![b'x'; len]).unwrap();
+        assert_eq!(read_regular_file(&file, 10).is_ok(), accepted, "{len} bytes");
+    }
+    assert!(read_regular_file(&root, 10).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// LX-26: the store writes no document larger than it reads back. At the
+/// cap the save lands and loads again; one byte over (here a two-byte
+/// character crossing the cap) nothing is written.
+#[test]
+fn the_store_writes_only_what_it_can_read_back() {
+    let root = temp_root();
+    let url = root.join("main.tex");
+    std::fs::write(&url, "small").unwrap();
+    let limit = MAX_DOCUMENT_BYTES as usize;
+    let at_cap = "x".repeat(limit);
+    let over = format!("{}é", "x".repeat(limit - 1));
+    assert_eq!(over.len(), limit + 1);
+    let store = AtomicDocumentStore::new();
+
+    let outcome = store.save(&over, &url, Some(DiskContentHash::hashing("small")));
+    assert!(matches!(outcome, DocumentSaveOutcome::TooLarge { .. }), "{outcome:?}");
+    assert_eq!(std::fs::read(&url).unwrap(), b"small");
+
+    let outcome = store.save(&at_cap, &url, Some(DiskContentHash::hashing("small")));
+    assert!(matches!(outcome, DocumentSaveOutcome::Saved(_)), "{outcome:?}");
+    assert!(matches!(store.load(&url, None), DocumentLoadOutcome::Loaded(disk) if disk.text.len() == limit));
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -1674,3 +1674,147 @@ fn shell_escape_and_bib_program_reach_latexmk_as_argv_words() {
     assert_eq!(arguments[2], ["-pdf", "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "main.tex"]);
     assert_eq!(arguments[3], arguments[2]);
 }
+
+fn select_and_build<E: BuildProcessExecuting>(orchestrator: &BuildOrchestrator<E>, fixture: &Fixture, id: &str) -> Result<BuildOutcome, BuildOrchestratorError> {
+    // The shell selects the target again before every build.
+    orchestrator
+        .select(
+            fixture.target.clone(),
+            BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()),
+        )
+        .unwrap();
+    orchestrator.build(BuildID::new(id).unwrap(), EventRecorder::new().handler())
+}
+
+/// LX-07: a failure puts back the disk as this run found it, not the last
+/// successful bytes: an external edit or deletion since then survives.
+#[test]
+fn failure_restores_the_fresh_disk_state_not_the_last_successful_pdf() {
+    let fixture = Fixture::new(&[]);
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-original".to_vec()) },
+        Behavior::ToolMissing("pdflatex".into()),
+        Behavior::ToolMissing("pdflatex".into()),
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: Some(b"%PDF-partial".to_vec()) },
+        Behavior::WaitForCancellation { partial_pdf: Some(b"%PDF-partial".to_vec()) },
+    ]));
+    let orchestrator = Arc::new(BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake))));
+    select_and_build(&orchestrator, &fixture, "one").unwrap();
+
+    std::fs::write(&fixture.output_url, b"%PDF-annotated").unwrap();
+    select_and_build(&orchestrator, &fixture, "missing-tool").unwrap_err();
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-annotated");
+
+    std::fs::remove_file(&fixture.output_url).unwrap();
+    select_and_build(&orchestrator, &fixture, "missing-again").unwrap_err();
+    assert!(!fixture.output_url.exists(), "a deleted PDF must stay deleted");
+
+    // A failing compiler that writes output: removed again, as found.
+    select_and_build(&orchestrator, &fixture, "partial").unwrap_err();
+    assert!(!fixture.output_url.exists());
+
+    // Cancellation with partial output restores the annotated file.
+    std::fs::write(&fixture.output_url, b"%PDF-annotated").unwrap();
+    let background = {
+        let orchestrator = Arc::clone(&orchestrator);
+        let target = fixture.target.clone();
+        std::thread::spawn(move || {
+            orchestrator
+                .select(target, BuildPipeline::single_pass(BuildToolStage::Pdflatex, EngineOptions::default()))
+                .unwrap();
+            orchestrator.build(BuildID::new("cancel").unwrap(), EventRecorder::new().handler())
+        })
+    };
+    fake.wait_until_started();
+    orchestrator.cancel(0).unwrap();
+    let outcome = background.join().unwrap().unwrap();
+    assert!(matches!(outcome.lifecycle, BuildLifecycle::Cancelled { .. }));
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-annotated");
+    // The last success is still what the viewer may show as previous.
+    assert_eq!(orchestrator.successful_pdf(), Some(b"%PDF-original".to_vec()));
+}
+
+/// LX-07 with a previous PDF over the size cap: the fresh disk state wins.
+#[test]
+fn failure_after_an_oversized_previous_pdf_keeps_the_external_replacement() {
+    let fixture = Fixture::new(&[]);
+    let big = vec![b'x'; MAX_BUILD_PDF_BYTES as usize + 1];
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Success { chunks: vec![], pdf: Some(big) },
+        Behavior::ToolMissing("pdflatex".into()),
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
+    select_and_build(&orchestrator, &fixture, "big").unwrap();
+    std::fs::write(&fixture.output_url, b"%PDF-small").unwrap();
+    select_and_build(&orchestrator, &fixture, "missing").unwrap_err();
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-small");
+}
+
+/// LX-08: a TeX run that wrote no pages, or an empty output file, is not
+/// a successful build of the old PDF; a no-op rerun still is.
+#[test]
+fn no_pages_or_empty_output_fails_but_an_up_to_date_rerun_succeeds() {
+    let fixture = Fixture::new(&[]);
+    let stdout = BuildLogChannel::StandardOutput;
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Success { chunks: vec![], pdf: Some(b"%PDF-old title".to_vec()) },
+        // The marker arrives split across two chunks.
+        Behavior::Success {
+            chunks: vec![chunk("Transcript written.\nNo pages of ", stdout), chunk("output.\n", stdout)],
+            pdf: None,
+        },
+        // latexmk with nothing to do: no TeX pass, same file.
+        Behavior::Success { chunks: vec![chunk("Latexmk: All targets (main.pdf) are up-to-date\n", stdout)], pdf: None },
+        Behavior::Success { chunks: vec![], pdf: Some(Vec::new()) },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(Arc::clone(&fake)));
+    select_and_build(&orchestrator, &fixture, "titled").unwrap();
+
+    assert_eq!(select_and_build(&orchestrator, &fixture, "empty-body").unwrap_err(), BuildOrchestratorError::MissingPDF);
+    let outcome = orchestrator.last_outcome().unwrap();
+    assert!(matches!(outcome.lifecycle, BuildLifecycle::Failed { .. }));
+    assert_eq!(
+        outcome.artifact_disposition,
+        BuildArtifactDisposition::PreservedLastSuccessfulPDF { partial_output_was_discarded: false }
+    );
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old title");
+
+    let outcome = select_and_build(&orchestrator, &fixture, "up-to-date").unwrap();
+    assert!(matches!(outcome.lifecycle, BuildLifecycle::Succeeded { .. }));
+    assert_eq!(orchestrator.successful_pdf(), Some(b"%PDF-old title".to_vec()));
+
+    assert_eq!(select_and_build(&orchestrator, &fixture, "zero-bytes").unwrap_err(), BuildOrchestratorError::MissingPDF);
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-old title");
+}
+
+/// LX-08 with the real compiler: an empty body after a titled build fails
+/// and leaves the old PDF as the previous result; latexmk's no-op rerun of
+/// an unchanged paper still succeeds.
+#[test]
+fn real_pdflatex_without_pages_fails_and_latexmk_noop_succeeds() {
+    let on_path = |tool: &str| std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(tool).is_file()));
+    if !on_path("pdflatex") || !on_path("latexmk") {
+        return eprintln!("skipped: pdflatex or latexmk is not installed");
+    }
+    let fixture = Fixture::new(&["main.aux", "main.log", "main.fls", "main.fdb_latexmk", "main.synctex.gz"]);
+    let orchestrator = BuildOrchestrator::new(StreamingBuildExecutor::default());
+    let build = |stage: BuildToolStage, id: &str| {
+        orchestrator
+            .select(fixture.target.clone(), BuildPipeline::single_pass(stage, EngineOptions::default()))
+            .unwrap();
+        orchestrator.build(BuildID::new(id).unwrap(), EventRecorder::new().handler())
+    };
+    std::fs::write(&fixture.source_url, "\\documentclass{article}\\begin{document}Old title\\end{document}\n").unwrap();
+    build(BuildToolStage::Pdflatex, "titled").unwrap();
+    let titled = std::fs::read(&fixture.output_url).unwrap();
+
+    std::fs::write(&fixture.source_url, "\\documentclass{article}\\begin{document}\\end{document}\n").unwrap();
+    assert_eq!(build(BuildToolStage::Pdflatex, "empty").unwrap_err(), BuildOrchestratorError::MissingPDF);
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), titled);
+
+    std::fs::write(&fixture.source_url, "\\documentclass{article}\\begin{document}New title\\end{document}\n").unwrap();
+    build(BuildToolStage::Latexmk, "latexmk").unwrap();
+    let outcome = build(BuildToolStage::Latexmk, "latexmk-noop").unwrap();
+    assert!(matches!(outcome.lifecycle, BuildLifecycle::Succeeded { .. }));
+}

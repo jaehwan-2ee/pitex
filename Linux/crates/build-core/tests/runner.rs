@@ -101,6 +101,36 @@ fn executable_search_uses_child_path_and_working_directory() {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// LX-04: a tool found through a relative PATH entry in a working folder
+/// whose name is not UTF-8 is never run by its lossy name, which here
+/// names a sibling folder's tool.
+#[test]
+fn executable_search_never_runs_a_lossy_named_sibling() {
+    use std::os::unix::ffi::OsStrExt;
+    let directory = temp_dir();
+    let exact = directory.join(std::ffi::OsStr::from_bytes(b"paper\xFF"));
+    let lossy = directory.join("paper\u{FFFD}");
+    if std::fs::create_dir_all(&exact).is_err() {
+        return eprintln!("skipped: the file system refuses non-UTF-8 names");
+    }
+    std::fs::create_dir_all(&lossy).unwrap();
+    for dir in [&exact, &lossy] {
+        write_test_executable(
+            &dir.join("pitex-test-tool"),
+            "#!/bin/sh\nprintf '%s' \"$0\"\n",
+            0o755,
+        );
+    }
+    let mut p = plan("pitex-test-tool", &[]);
+    p.environment =
+        EnvironmentPolicy::Replace([("PATH".to_string(), String::new())].into_iter().collect());
+    match ProcessRunner::default().run(&p, &exact, None, None, None, None) {
+        Err(ProcessRunnerError::SpawnFailed { .. }) => {}
+        other => panic!("must not run the lossy-named sibling: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn direct_arguments_are_not_interpreted_by_a_shell() {
     let directory = temp_dir();

@@ -4,7 +4,6 @@
 
 use gtk4::prelude::*;
 use std::ffi::{c_char, c_double, c_int, c_void};
-use std::path::Path;
 use std::sync::{Arc, mpsc::{self, Sender}};
 
 // ─── poppler-glib / cairo FFI ───────────────────────────────────────────────
@@ -228,10 +227,6 @@ impl PdfDocument {
             bytes,
         })
     }
-    pub fn from_file(path: &Path) -> Option<Self> {
-        Self::from_data(&std::fs::read(path).ok()?)
-    }
-
     pub fn page_count(&self) -> usize {
         self.page_count
     }

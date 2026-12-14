@@ -70,6 +70,11 @@ pub struct GitStatus {
     pub behind: u32,
     pub staged: Vec<GitChange>,
     pub unstaged: Vec<GitChange>,
+    /// Tracked or staged entries left out of `staged`/`unstaged` because
+    /// their names are not UTF-8. A commit would include them unseen.
+    pub hidden: usize,
+    /// The part of `hidden` with a staged change.
+    pub hidden_staged: usize,
 }
 
 /// A changed path inside one commit (`git show --name-status`).
@@ -163,6 +168,22 @@ impl GitDiffFileSection {
 
 pub fn top_level_args() -> [&'static str; 2] {
     ["rev-parse", "--show-toplevel"]
+}
+
+/// The repository root printed by `top_level_args`. Only the one protocol
+/// newline is removed: a folder name may itself end in a space. A root that
+/// is not UTF-8 is refused, since every later command would run in a
+/// lossily converted (possibly sibling) folder.
+pub fn parse_top_level(stdout: &[u8]) -> Result<String, String> {
+    let line = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    match std::str::from_utf8(line) {
+        Ok(root) if !root.is_empty() => Ok(root.to_owned()),
+        Ok(_) => Err("Git did not report a repository folder.".into()),
+        Err(_) => Err(format!(
+            "Pitex cannot use the repository folder {} because its name is not valid UTF-8.",
+            String::from_utf8_lossy(line)
+        )),
+    }
 }
 /// Porcelain status. `--untracked-files=normal` (git's own default) lists a
 /// wholly untracked directory as one line. `-uall` walks every file inside
@@ -339,9 +360,28 @@ impl RowGuard {
         } else {
             now.unstaged
         };
-        (worktree_changed || !rows.contains(&self.row)).then(|| {
-            format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
-        })
+        (worktree_changed || !rows.contains(&self.row)).then(|| self.changed_message())
+    }
+
+    pub fn changed_message(&self) -> String {
+        format!("Cannot change '{}': it changed after the list was shown. Check the list again; nothing was changed.", self.row.path)
+    }
+
+    /// What a confirmation binds to, with `snapshot_index_args` and the
+    /// `hash_object_args` of `snapshot_files`: every entry under the
+    /// row's names, each untracked file on its own line. Ignored files are
+    /// left out, as Discard leaves them alone.
+    pub fn snapshot_status_args(&self) -> Vec<String> {
+        let mut args: Vec<String> =
+            ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"].map(String::from).to_vec();
+        args.extend(self.names().map(|name| literal_pathspec(name)));
+        args
+    }
+
+    pub fn snapshot_index_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = ["ls-files", "--stage", "-z", "--"].map(String::from).to_vec();
+        args.extend(self.names().map(|name| literal_pathspec(name)));
+        args
     }
 
     fn entry_inside(&self, raw: &str) -> Option<String> {
@@ -361,6 +401,29 @@ impl RowGuard {
         }
         None
     }
+}
+/// The worktree files `RowGuard::snapshot_status_args` output lists; a
+/// deleted file has no content to read, and a nested repository's `dir/`
+/// line is not a file.
+pub fn snapshot_files(raw: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut fields = raw.split('\0');
+    while let Some(field) = fields.next() {
+        let (Some(&[x, y, b' ']), Some(path)) = (field.as_bytes().get(..3), field.get(3..)) else { continue };
+        if matches!(x, b'R' | b'C') {
+            fields.next();
+        }
+        let absent = (y == b'D' && x != b'U') || (x == b'D' && y == b' ');
+        if !absent && !path.is_empty() && !path.ends_with('/') {
+            files.push(path.to_owned());
+        }
+    }
+    files
+}
+pub fn hash_object_args(files: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = ["hash-object", "--no-filters", "--"].map(String::from).to_vec();
+    args.extend(files.iter().cloned());
+    args
 }
 /// No-HEAD repos can only unstage by dropping the index entry.
 pub fn unstage_no_head_args(path: &str) -> [String; 4] {
@@ -464,8 +527,20 @@ impl GitStatus {
     /// untracking `.pitex-live`, or tracked unstaged changes it commits with
     /// `commit -a` when nothing else is staged. Not while a file is unmerged:
     /// `commit -a` would commit its conflict markers.
+    /// Hidden entries the Commit button would commit: the staged ones, or
+    /// with nothing visible staged (`commit -a`), every tracked one.
+    pub fn hidden_in_commit(&self) -> usize {
+        if self.has_committable_staged_changes() {
+            self.hidden_staged
+        } else {
+            self.hidden
+        }
+    }
+
     pub fn has_committable_changes(&self) -> bool {
-        self.has_committable_staged_changes()
+        // Hidden entries keep Commit enabled so it can say why it refuses.
+        self.hidden > 0
+            || self.has_committable_staged_changes()
             || (self.unstaged.iter().any(|c| c.kind != GitChangeKind::Untracked)
                 && !self.unstaged.iter().any(|c| c.kind == GitChangeKind::Conflicted))
     }
@@ -502,7 +577,7 @@ pub fn commit_failure_rollback_args(status: &GitStatus) -> Option<Vec<String>> {
 /// message.
 pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
     let message = message.trim();
-    if message.is_empty() || !status.has_committable_changes() {
+    if message.is_empty() || status.hidden_in_commit() > 0 || !status.has_committable_changes() {
         return None;
     }
     Some(vec![
@@ -1315,6 +1390,8 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
     let mut behind = 0;
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
+    let mut hidden = 0;
+    let mut hidden_staged = 0;
 
     let mut fields = raw
         .as_ref()
@@ -1340,6 +1417,8 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
             std::str::from_utf8(&bytes[3..]),
             source.map(std::str::from_utf8).transpose(),
         ) else {
+            hidden += usize::from(!matches!((x, y), ('?', '?') | ('!', '!')));
+            hidden_staged += usize::from(!matches!(x, ' ' | '?' | '!'));
             continue;
         };
         let path = path.to_string();
@@ -1406,6 +1485,8 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         behind,
         staged,
         unstaged,
+        hidden,
+        hidden_staged,
     }
 }
 
@@ -1824,9 +1905,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_counts_hidden_tracked_entries_and_commit_refuses_them() {
+        let s = parse_status(&b"## main\0A  a\xFF.tex\0 M b\xFF.tex\0?? c\xFF.tex\0 M ok.tex\0"[..], "/r");
+        assert_eq!((s.hidden, s.hidden_staged), (2, 1));
+        assert_eq!(s.unstaged.len(), 1);
+        assert!(s.has_committable_changes());
+        assert_eq!(commit_steps(&s, "msg"), None);
+        assert_eq!(parse_status(&b"?? c\xFF.tex\0"[..], "/r").hidden, 0);
+        // Only unstaged and nothing visible staged: `commit -a` would take it.
+        let s = parse_status(&b" M b\xFF.tex\0 M ok.tex\0"[..], "/r");
+        assert_eq!((s.hidden, s.hidden_in_commit()), (1, 1));
+        assert_eq!(commit_steps(&s, "msg"), None);
+        // Only unstaged with a visible file staged: `commit` takes the index
+        // alone, so the hidden entry cannot widen it.
+        let s = parse_status(&b" M b\xFF.tex\0M  ok.tex\0"[..], "/r");
+        assert_eq!((s.hidden, s.hidden_in_commit()), (1, 0));
+        assert_eq!(
+            commit_steps(&s, "msg").unwrap()[1],
+            commit_args("msg", false)
+        );
+        // Staged and unstaged at once (MM): staged, so it always counts.
+        let s = parse_status(&b"MM b\xFF.tex\0M  ok.tex\0"[..], "/r");
+        assert_eq!(s.hidden_in_commit(), 1);
+        assert_eq!(commit_steps(&s, "msg"), None);
+    }
+
+    #[test]
+    fn snapshot_files_lists_present_files_only() {
+        let raw = " M a.tex\0?? sub/new.tex\0 D gone.tex\0D  staged-gone.tex\0R  new.tex\0old.tex\0UD theirs.tex\0DD both.tex\0?? nested/\0";
+        assert_eq!(snapshot_files(raw), ["a.tex", "sub/new.tex", "new.tex", "theirs.tex"]);
+        assert_eq!(hash_object_args(&["-x".into()]), ["hash-object", "--no-filters", "--", "-x"]);
+    }
+
+    #[test]
+    fn top_level_keeps_the_exact_folder_name_and_refuses_non_utf8() {
+        assert_eq!(parse_top_level(b"/w/paper \n").unwrap(), "/w/paper ");
+        assert_eq!(parse_top_level(b"/w/paper\t\n").unwrap(), "/w/paper\t");
+        assert_eq!(parse_top_level("/w/a\u{FFFD}b\n".as_bytes()).unwrap(), "/w/a\u{FFFD}b");
+        // Only the one protocol newline goes; a trailing newline in the name stays.
+        assert_eq!(parse_top_level(b"/w/x\n\n").unwrap(), "/w/x\n");
+        assert!(parse_top_level(b"/w/a\xFFb\n").is_err());
+        assert!(parse_top_level(b"\n").is_err());
+    }
+
+    #[test]
     fn commit_with_nothing_staged_commits_tracked_changes_only() {
         let change = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
+            hidden: 0,
+            hidden_staged: 0,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),

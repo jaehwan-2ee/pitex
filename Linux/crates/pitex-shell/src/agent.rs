@@ -442,7 +442,8 @@ impl PiToolchain {
                 result.npm_command(&["prefix".into(), "--global".into()])
             {
                 if let Some(prefix) =
-                    run_probe(&exe.to_string_lossy(), &args, &result.environment, home, 5)
+                    exe.to_str()
+                        .and_then(|exe| run_probe(exe, &args, &result.environment, home, 5))
                         .and_then(|out| {
                             String::from_utf8_lossy(&out)
                                 .lines()
@@ -620,7 +621,9 @@ fn node_version_meets_minimum(output: &str) -> bool {
 }
 
 fn node_meets_minimum(node: &Path, environment: &HashMap<String, String>, home: &Path) -> bool {
-    run_probe(&node.to_string_lossy(), &["--version".into()], environment, home, 5)
+    // A lossy name could run a sibling executable.
+    node.to_str()
+        .and_then(|node| run_probe(node, &["--version".into()], environment, home, 5))
         .is_some_and(|output| node_version_meets_minimum(&String::from_utf8_lossy(&output)))
 }
 
@@ -634,7 +637,8 @@ fn run_probe(
     let plan = build_core::DirectCommandPlan::new(
         executable,
         arguments.to_vec(),
-        build_core::WorkingDirectoryPolicy::Explicit(home.to_string_lossy().into_owned()),
+        // `home` itself, never a lossy rename of it.
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
         build_core::EnvironmentPolicy::Inherit {
             overrides: environment.clone(),
         },
@@ -5279,7 +5283,15 @@ pub mod pi_installer {
     fn install_package(tools: &PiToolchain, version: &str) -> Result<(), String> {
         let runtime = pi_paths::runtime_directory();
         let spec = format!("{PACKAGE_NAME}@{version}");
-        let runtime_str = runtime.to_string_lossy().into_owned();
+        let runtime_str = runtime
+            .to_str()
+            .ok_or_else(|| {
+                format!(
+                    "Pitex cannot install into {} because its name is not valid UTF-8.",
+                    runtime.display()
+                )
+            })?
+            .to_owned();
         // npm is a real fallback even when bun exists: `bun add` can exit 0
         // while laying down nothing (stale tree it won't re-extract, corrupt
         // cache, a `bun` that isn't bun, a registry mirror serving a stub).
@@ -5430,7 +5442,14 @@ pub mod pi_installer {
         let result = (|| {
             let archive = staging.join(format!("{name}.{extension}"));
             let url = format!("https://nodejs.org/dist/v{PINNED_NODE_VERSION}/{name}.{extension}");
-            crate::update::curl(&["-fsSL", "-o", &archive.to_string_lossy(), &url], 600)
+            let (Some(archive_text), Some(staging_text)) = (archive.to_str(), staging.to_str())
+            else {
+                return Err(format!(
+                    "Pitex cannot install Node.js into {} because its name is not valid UTF-8.",
+                    staging.display()
+                ));
+            };
+            crate::update::curl(&["-fsSL", "-o", archive_text, &url], 600)
                 .map_err(|e| format!("Node.js could not be downloaded from nodejs.org: {e}"))?;
             let data = std::fs::read(&archive).map_err(|e| e.to_string())?;
             if hex(&tex_domain::sha256(&data)) != *expected {
@@ -5443,7 +5462,7 @@ pub mod pi_installer {
                 "tar".into()
             };
             let unpack = run_install(Path::new(&tar),
-                &["-xf".into(), archive.to_string_lossy().into_owned(), "-C".into(), staging.to_string_lossy().into_owned()],
+                &["-xf".into(), archive_text.into(), "-C".into(), staging_text.into()],
                 &std::collections::HashMap::new(), &staging, 300)?;
             let unpacked = staging.join(&name);
             let node = if cfg!(windows) { unpacked.join("node.exe") } else { unpacked.join("bin/node") };
@@ -5483,10 +5502,17 @@ pub mod pi_installer {
         cwd: &Path,
         timeout_secs: u64,
     ) -> Result<build_core::ProcessResult, String> {
+        // A lossy name could run a sibling executable, or in a sibling folder.
+        let executable = executable.to_str().ok_or_else(|| {
+            format!(
+                "Pitex cannot run {} because its name is not valid UTF-8.",
+                executable.display()
+            )
+        })?;
         let plan = build_core::DirectCommandPlan::new(
-            executable.to_string_lossy().into_owned(),
+            executable,
             arguments.to_vec(),
-            build_core::WorkingDirectoryPolicy::Explicit(cwd.to_string_lossy().into_owned()),
+            build_core::WorkingDirectoryPolicy::ProjectRoot,
             build_core::EnvironmentPolicy::Inherit {
                 overrides: environment.clone(),
             },
@@ -5709,6 +5735,34 @@ pub mod pi_installer {
         pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
             static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
             LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+        }
+
+        /// LX-04: an install step runs in its exact folder even when the
+        /// name is not UTF-8 (never the sibling a lossy name would point
+        /// at), and refuses an executable whose name it cannot pass on.
+        #[test]
+        fn install_commands_keep_non_utf8_paths_exact() {
+            use std::os::unix::ffi::OsStrExt;
+            let base =
+                std::env::temp_dir().join(format!("pitex-install-ff-{}", std::process::id()));
+            let exact = base.join(std::ffi::OsStr::from_bytes(b"cwd\xFF"));
+            let lossy = base.join("cwd\u{FFFD}");
+            if std::fs::create_dir_all(&exact).is_err() {
+                return eprintln!("skipped: the file system refuses non-UTF-8 names");
+            }
+            std::fs::create_dir_all(&lossy).unwrap();
+            let args = ["-c".to_string(), "touch here".to_string()];
+            let result =
+                run_install(Path::new("/bin/sh"), &args, &HashMap::new(), &exact, 10).unwrap();
+            assert_eq!(
+                result.termination,
+                build_core::ProcessTermination::Exited { code: 0 }
+            );
+            assert!(exact.join("here").exists() && !lossy.join("here").exists());
+            let error =
+                run_install(&exact.join("sh"), &args, &HashMap::new(), &lossy, 10).unwrap_err();
+            assert!(error.contains("not valid UTF-8"), "{error}");
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]
@@ -6087,6 +6141,35 @@ pub mod pi_installer {
 #[cfg(all(test, unix))]
 mod toolchain_tests {
     use super::*;
+
+    /// LX-04: a probe runs in the exact home folder, and a Node.js whose
+    /// name is not UTF-8 is never confused with its lossy-named sibling.
+    #[test]
+    fn probes_keep_non_utf8_paths_exact() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::temp_dir().join(format!("pitex-probe-ff-{}", std::process::id()));
+        let exact = base.join(std::ffi::OsStr::from_bytes(b"home\xFF"));
+        let lossy = base.join("home\u{FFFD}");
+        if std::fs::create_dir_all(&exact).is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::create_dir_all(&lossy).unwrap();
+        let env = HashMap::new();
+        assert!(run_probe(
+            "/bin/sh",
+            &["-c".into(), "touch here".into()],
+            &env,
+            &exact,
+            5
+        )
+        .is_some());
+        assert!(exact.join("here").exists() && !lossy.join("here").exists());
+        // Only the lossy-named sibling is a Node.js new enough.
+        executable(&lossy.join("node"), "#!/bin/sh\necho v99.0.0\n");
+        assert!(node_meets_minimum(&lossy.join("node"), &env, &lossy));
+        assert!(!node_meets_minimum(&exact.join("node"), &env, &exact));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn executable(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

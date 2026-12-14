@@ -1320,12 +1320,11 @@ fn scan_disk(path: &Path, open: Option<String>) -> Option<(Option<SystemTime>, M
     if let Some(text) = open {
         return Some((None, MathSourceScanner::scan(&text)));
     }
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    let text = std::fs::read_to_string(path).ok()?;
-    Some((metadata.modified().ok(), MathSourceScanner::scan(&text)))
+    let modified = std::fs::metadata(path).ok()?.modified().ok();
+    // A pipe in the source's place would block this worker forever.
+    let bytes = document_session_core::read_regular_file(path, 4 * 1024 * 1024).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    Some((modified, MathSourceScanner::scan(&text)))
 }
 
 /// `body` (an expression of `input`, the parsed payload) is awaited and its
@@ -1409,6 +1408,31 @@ mod tests {
             .expect("open-buffer text must remain authoritative over an oversized disk file");
         assert!(open.definitions.iter().any(|definition| definition.math_jax_source == "\\newcommand{\\Q}{unsaved}"));
         assert!(!open.definitions.iter().any(|definition| definition.math_jax_source == "\\newcommand{\\Q}{disk}"));
+    }
+
+    /// LX-17: a source replaced by a pipe is skipped at once, not waited on.
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_in_a_source_place_is_never_read() {
+        let dir = std::env::temp_dir().join(format!("pitex-scan-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("main.tex");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // Should the read block, a writer frees it so the test fails, not hangs.
+        let opener = fifo.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            let _ = std::fs::OpenOptions::new().write(true).open(opener);
+        });
+        let started = Instant::now();
+        assert!(scan_disk(&fifo, None).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The scheme handler serves exactly the embedded page tree.
