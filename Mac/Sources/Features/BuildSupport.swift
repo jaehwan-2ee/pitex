@@ -747,8 +747,7 @@ struct TeXProjectResolver {
         let path = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin") + ":/Library/TeX/texbin:/opt/homebrew/bin:/usr/local/bin"
         guard let tool = path.split(separator: ":").map({ URL(fileURLWithPath: String($0)).appendingPathComponent("kpsewhich") })
             .first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
-        // The timeout below ends it from another queue; Process allows that.
-        nonisolated(unsafe) let process = Process()
+        let process = Process()
         process.executableURL = tool
         process.arguments = [argument]
         process.currentDirectoryURL = directory
@@ -756,8 +755,9 @@ struct TeXProjectResolver {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if process.isRunning { process.terminate() } }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        // An mktex* helper it started may hold the pipe: two seconds in all.
+        let data = PipeDrain.drain(output.fileHandleForReading.fileDescriptor, until: .now + .seconds(2))
+        if process.isRunning { process.terminate() }
         process.waitUntilExit()
         let line = String(decoding: data, as: UTF8.self).split(separator: "\n").first.map { $0.trimmingCharacters(in: .whitespaces) }
         return line?.isEmpty == false ? line : nil
