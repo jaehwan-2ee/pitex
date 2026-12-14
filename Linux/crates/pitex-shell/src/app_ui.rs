@@ -14075,8 +14075,9 @@ struct ProjectSearchState {
     skipped: std::collections::HashSet<PathBuf>,
     /// The last Replace all summary, kept until the query changes.
     note: Option<String>,
-    /// Set to stop a Replace all still writing closed files on its worker.
-    replacing: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// One stop flag per Replace all or Rename Label still writing closed
+    /// files on its worker; closing the project sets every one.
+    replacing: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 fn build_project_search_page(ui: &UiHandles, lang: &str) -> gtk4::Box {
@@ -14373,7 +14374,7 @@ impl AppState {
     /// Results, a pending preview and a scan still running all belong to
     /// the project being closed or replaced.
     fn reset_project_search(&mut self) {
-        if let Some(replacing) = self.project_search.replacing.take() {
+        for replacing in self.project_search.replacing.drain(..) {
             replacing.store(true, std::sync::atomic::Ordering::Release);
         }
         let generation = self.project_search.generation + 1;
@@ -14495,7 +14496,7 @@ impl AppState {
         };
         let registry = self.model.registry.clone();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.project_search.replacing = Some(stop.clone());
+        self.project_search.replacing.push(stop.clone());
         std::thread::spawn(move || {
             let mut written = Vec::new();
             for url in &files {
@@ -14531,13 +14532,8 @@ impl AppState {
         if !self.origin_workspace_is_open(origin) {
             return;
         }
-        if worker.is_some_and(|worker| {
-            self.project_search
-                .replacing
-                .as_ref()
-                .is_some_and(|replacing| std::sync::Arc::ptr_eq(replacing, &worker))
-        }) {
-            self.project_search.replacing = None;
+        if let Some(worker) = worker {
+            self.project_search.replacing.retain(|replacing| !std::sync::Arc::ptr_eq(replacing, &worker));
         }
         self.model.record_disk_writes(&written);
         // Only open files have a session to update: no disk access for the rest.
@@ -17928,7 +17924,7 @@ mod project_search_tests {
         };
         let searched = || state.borrow().project_search.options.as_ref().is_some_and(|o| widgets.query.text() == o.query);
         // Closed files are written on a worker; its report lands on the main loop.
-        let replaced = || pump(&|| state.borrow().project_search.replacing.is_none());
+        let replaced = || pump(&|| state.borrow().project_search.replacing.is_empty());
 
         // A hit far into a long line shows its surroundings, not the whole line.
         set("0.75", "");
@@ -18151,7 +18147,7 @@ mod project_search_tests {
             })
         };
         pump(&|| beats.get() >= 5);
-        assert!(state.borrow().project_search.replacing.is_some());
+        assert!(!state.borrow().project_search.replacing.is_empty());
         assert_eq!(
             std::fs::read_to_string(&files[0]).unwrap(),
             "alpha 0\n",
@@ -18186,7 +18182,7 @@ mod project_search_tests {
         let (mut last, mut longest) = (std::time::Instant::now(), Duration::ZERO);
         let mut seen = beats.get();
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        while state.borrow().project_search.replacing.is_some() {
+        while !state.borrow().project_search.replacing.is_empty() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "Replace all did not finish"
@@ -18264,21 +18260,36 @@ mod project_search_tests {
             .borrow_mut()
             .finish_rename_label(7, "sec:a", "sec:b", vec![files[1].clone(), files[2].clone()]);
         assert!(started.elapsed() < Duration::from_secs(1), "Rename Label waited for the writes");
-        assert!(state.borrow().project_search.replacing.is_some());
+        assert!(!state.borrow().project_search.replacing.is_empty());
         assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:a}\n");
         gate.end_sync_commit();
-        pump(&|| state.borrow().project_search.replacing.is_none());
+        pump(&|| state.borrow().project_search.replacing.is_empty());
         assert_eq!(std::fs::read_to_string(&files[1]).unwrap(), "\\label{sec:b}\n");
         assert_eq!(std::fs::read_to_string(&files[2]).unwrap(), "See \\ref{sec:b}.\n");
 
-        // A project closed while its Replace all runs gets no more writes,
-        // and its report never reaches the next project.
+        // A project closed while its Replace all and an overlapping Rename
+        // Label run gets no more writes from either (LX-16: each holds its
+        // own stop flag), and no report reaches the next project.
         set("omega", "delta");
         state.borrow_mut().request_replace_preview();
         pump(&|| state.borrow().project_search.preview.is_some());
         gate.begin_sync_commit();
         state.borrow_mut().confirm_project_replace();
+        #[allow(deprecated)]
+        let dialog = gtk4::MessageDialog::new(
+            None::<&gtk4::Window>,
+            gtk4::DialogFlags::MODAL,
+            gtk4::MessageType::Question,
+            gtk4::ButtonsType::None,
+            "",
+        );
+        state.borrow_mut().rename_prompt = Some((8, dialog, gtk4::Label::new(None)));
+        state
+            .borrow_mut()
+            .finish_rename_label(8, "sec:b", "sec:c", vec![files[1].clone(), files[2].clone()]);
+        assert_eq!(state.borrow().project_search.replacing.len(), 2);
         state.borrow_mut().close_after_save();
+        assert!(state.borrow().project_search.replacing.is_empty());
         gate.end_sync_commit();
         let settle = std::time::Instant::now();
         pump(&|| settle.elapsed() > Duration::from_millis(500));
@@ -18286,9 +18297,14 @@ mod project_search_tests {
             .iter()
             .filter(|url| std::fs::read_to_string(url).unwrap().starts_with("delta"))
             .count();
+        let relabelled = [&files[1], &files[2]]
+            .iter()
+            .filter(|url| std::fs::read_to_string(url).unwrap().contains("sec:c"))
+            .count();
+        // At most the one write each worker had already started.
         assert!(
-            delta <= 1,
-            "{delta} files written after their project closed"
+            delta <= 1 && relabelled <= 1,
+            "{delta} + {relabelled} files written after their project closed"
         );
         assert!(
             state.borrow().project_search.note.is_none(),
