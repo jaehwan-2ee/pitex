@@ -113,6 +113,9 @@ final class SurroundAndListItemTests: XCTestCase {
         XCTAssertNil(newline("\\begin{itemize}\n\\itemsep a|"))
         XCTAssertNil(newline("\\begin{itemize}\n% \\item a|"))
         XCTAssertNil(newline("\\begin{itemize}\n\\it|em a"))
+        // R5M-09: a comment ends at a lone CR, and `\verb` text closes nothing.
+        XCTAssertNotNil(newline("% note\r\\begin{itemize}\r\\item a|"))
+        XCTAssertNotNil(newline("\\begin{itemize}\n\\verb+\\end{itemize}+\n\\item a|"))
     }
 
     func testFormatCommandsHaveUniqueTitlesAndShortcuts() {

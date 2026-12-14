@@ -1,3 +1,4 @@
+import EditorFeature
 import Foundation
 
 /// Tab after `trigger` replaces it with `body`.
@@ -92,9 +93,7 @@ public enum SnippetLibrary {
     /// Blank lines and `#` comments between blocks are skipped. A bad block
     /// is reported and dropped; the blocks around it still load.
     public static func parse(_ text: String) -> (snippets: [Snippet], errors: [SnippetLibraryError]) {
-        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+        let lines = LineBlock.lines(text).map { String($0.body) }
         var snippets: [Snippet] = []
         var errors: [SnippetLibraryError] = []
         var index = 0
@@ -283,8 +282,8 @@ public enum InsertSnippet {
 
     /// Whether a `\usepackage` outside a comment loads booktabs.
     public static func loadsBooktabs(_ text: String) -> Bool {
-        text.components(separatedBy: "\n").contains { line in
-            let code = line.components(separatedBy: "%").first ?? ""
+        LineBlock.lines(text).contains { line in
+            let code = TeXCode.beforeComment(line.body)
             guard let use = code.range(of: "\\usepackage") else { return false }
             return code[use.upperBound...].contains("booktabs")
         }

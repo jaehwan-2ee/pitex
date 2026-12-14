@@ -52,8 +52,10 @@ final class SnippetTests: XCTestCase {
         for trigger in ["frac", "eq", "fig", "tab", "itemize", "enum", "frame"] {
             XCTAssertTrue(snippets.contains { $0.trigger == trigger }, trigger)
         }
-        XCTAssertEqual(SnippetLibrary.parse(SnippetLibrary.defaultText.replacingOccurrences(of: "\n", with: "\r\n")).snippets,
-                       snippets)
+        for terminator in ["\r\n", "\r"] {
+            XCTAssertEqual(SnippetLibrary.parse(SnippetLibrary.defaultText.replacingOccurrences(of: "\n", with: terminator)).snippets,
+                           snippets, terminator.debugDescription)
+        }
     }
 
     func testExpansionReplacesTheTriggerWordAndOffsetsTheStops() {
@@ -119,5 +121,12 @@ final class SnippetTests: XCTestCase {
         XCTAssertTrue(InsertSnippet.loadsBooktabs("\\usepackage[x]{array, booktabs}"))
         XCTAssertFalse(InsertSnippet.loadsBooktabs("% \\usepackage{booktabs}\n\\toprule"))
         XCTAssertFalse(InsertSnippet.loadsBooktabs("\\usepackage{array}"))
+        // R5M-09: lines end at CR and CRLF too, and `\%` or a `\verb` percent starts no comment.
+        XCTAssertTrue(InsertSnippet.loadsBooktabs("% note\r\\usepackage{booktabs}"))
+        XCTAssertTrue(InsertSnippet.loadsBooktabs("% note\r\n\\usepackage{booktabs}"))
+        XCTAssertTrue(InsertSnippet.loadsBooktabs("50\\% \\usepackage{booktabs}"))
+        XCTAssertTrue(InsertSnippet.loadsBooktabs("\\verb|%| \\usepackage{booktabs}"))
+        XCTAssertFalse(InsertSnippet.loadsBooktabs("\\usepackage{array} % \\usepackage{booktabs}"))
+        XCTAssertFalse(InsertSnippet.loadsBooktabs("\\usepackage{array}\r% booktabs"))
     }
 }
