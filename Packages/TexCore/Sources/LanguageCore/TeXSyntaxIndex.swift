@@ -10,9 +10,10 @@ public enum HighlightRole: UInt8, Sendable {
 ///
 /// An anchor is a lexing step that follows a step containing a line break.
 /// No step reads past the start of the next one except an unmatched math
-/// opener or `\verb` delimiter search, which read on to the end of the text.
+/// opener, which reads on to the end of the text, and a `\verb` or
+/// `\lstinline` delimiter search, which reads on to its line's end.
 /// So lexing restarts at the last anchor before the edit (not after the
-/// first unmatched opener when the edit could close it, nor inside a `\verb`
+/// first unmatched opener when the edit could close it, nor inside a literal
 /// whose delimiter search the edit could change), and stops at an anchor
 /// past the edit where the old lex had an anchor with the same prose state.
 /// The lexer's own state, the closers known to be missing, never changes a
@@ -51,8 +52,6 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
     public private(set) var outline: [OutlineMark] = []
     /// Starts of unmatched \(, \[, $ and $$.
     private var openers: [Int] = []
-    /// Starts of `\verb` whose delimiter never comes.
-    private var openVerbs: [Int] = []
     /// Text tokens `ProseText` keeps, before the document limits.
     private var proseTokens: [Range<Int>] = []
     /// Environment-name starts of `\begin{document}` and `\end{document}`
@@ -69,7 +68,6 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         runs = lexed.runs
         outline = lexed.outline
         openers = lexed.openers
-        openVerbs = lexed.openVerbs
         proseTokens = lexed.prose
         documentBegins = lexed.documentBegins
         documentEnds = lexed.documentEnds
@@ -132,10 +130,9 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
             if let first = openers.first, first < limit, Self.mayClose(units(editStart - 1..<checked)) {
                 limit = first
             }
-            if let first = openVerbs.first { limit = min(limit, first) }
             var index = Self.firstIndex(in: anchors, atOrAfter: limit + 1, \.start) - 1
-            // A `\verb` delimiter search the edit could change: it read up to
-            // the unit after the delimiter, which may pair with it.
+            // A literal's delimiter search the edit could change: it read up
+            // to the unit after the delimiter, which may pair with it.
             while index > 0, anchors[index].state.skip(from: anchors[index].start) >= editStart { index -= 1 }
             restart = anchors[index].start
             state = anchors[index].state
@@ -158,7 +155,7 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         }
         // Copying the rest of a long text costs more than lexing a line, so
         // lex a window past the edit first. A window that ends early can cut
-        // a math region or `\verb` search short: it counts only if it
+        // a math region or literal search short: it counts only if it
         // converged without either left open.
         let window = min(newLength, editEnd + 65_536)
         var (lexed, stop) = lex(to: window)
@@ -175,7 +172,6 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         let end = converged ? stop : Int.max
         Self.splice(&outline, \.start, restart, end, delta, lexed.outline)
         Self.splice(&openers, \.self, restart, end, delta, lexed.openers)
-        Self.splice(&openVerbs, \.self, restart, end, delta, lexed.openVerbs)
         Self.splice(&proseTokens, \.lowerBound, restart, end, delta, lexed.prose) { $0 = ($0.lowerBound + $1)..<($0.upperBound + $1) }
         Self.splice(&documentBegins, \.self, restart, end, delta, lexed.documentBegins)
         Self.splice(&documentEnds, \.self, restart, end, delta, lexed.documentEnds)
@@ -224,6 +220,8 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         var runs: [Run] = []
         var outline: [OutlineMark] = []
         var openers: [Int] = []
+        /// Starts of literals whose search reached the end of a lex window
+        /// that ends before the text does.
         var openVerbs: [Int] = []
         var prose: [Range<Int>] = []
         var documentBegins: [Int] = []
@@ -398,7 +396,7 @@ public struct TeXSyntaxIndex: Equatable, Sendable {
         idx = utf16.index(after: idx)
         offset += 1
         while idx < utf16.endIndex, utf16[idx] != 0x7D { // '}'
-            if utf16[idx] == 0x0A { return nil }
+            if utf16[idx] == 0x0A || utf16[idx] == 0x0D { return nil }
             idx = utf16.index(after: idx)
             offset += 1
         }
@@ -422,8 +420,8 @@ struct ProseState: Equatable, Sendable {
     var verbatim: String?
     var pending = Pending.none
     var group: Group?
-    /// Live: absolute end of a `\verb` skip, `Int.max` when its delimiter
-    /// never comes. Stored at an anchor: distance past it, or `Int.max`.
+    /// Live: absolute end of a literal skip, `Int.max` when the lex window
+    /// ended before it did. Stored at an anchor: distance past it, or `Int.max`.
     var skipUntil = 0
 
     struct Group: Equatable, Sendable {
@@ -477,9 +475,11 @@ fileprivate struct ProseScanner {
     /// The unit at text offset `base + index`, or nil past the units held.
     private func unit(_ index: Int) -> UInt16? { index < units.count ? units[index] : nil }
 
-    /// The first UTF-8 byte of the scalar at `index`: the String scanner
-    /// compares `\verb` delimiters byte by byte.
-    private func leadByte(_ index: Int) -> UInt8 {
+    /// The first UTF-8 byte of the scalar at `index`, or a continuation
+    /// byte for the second unit of a surrogate pair: the String scanner
+    /// compares literal delimiters byte by byte, and a continuation byte
+    /// never equals a delimiter.
+    private static func leadByte(_ units: UnsafeBufferPointer<UInt16>, _ index: Int) -> UInt8 {
         let unit = units[index]
         if unit < 0x80 { return UInt8(unit) }
         if unit < 0x800 { return UInt8(0xC0 | (unit >> 6)) }
@@ -487,13 +487,9 @@ fileprivate struct ProseScanner {
             let scalar = 0x10000 + ((UInt32(unit) - 0xD800) << 10) + (UInt32(units[index + 1]) - 0xDC00)
             return UInt8(0xF0 | (scalar >> 18))
         }
+        if unit & 0xFC00 == 0xDC00, index > 0, units[index - 1] & 0xFC00 == 0xD800 { return 0x80 }
         if unit & 0xF800 == 0xD800 { return 0xEF } // a lone surrogate reads as U+FFFD
         return UInt8(0xE0 | (unit >> 12))
-    }
-
-    private func afterScalar(_ index: Int) -> Int {
-        units[index] & 0xFC00 == 0xD800 && index + 1 < units.count && units[index + 1] & 0xFC00 == 0xDC00
-            ? index + 2 : index + 1
     }
 
     mutating func feed(_ lexeme: DeterministicTeXLexer.Lexeme, _ start: Int, _ end: Int, name: String,
@@ -538,23 +534,16 @@ fileprivate struct ProseScanner {
             return
         }
         switch lexeme {
-        case .controlSequence where name == "verb":
+        case .controlSequence where name == "verb" || name == "lstinline":
             state.pending = .none
-            let at = unit(end) == 42 ? end + 1 : end
-            if at < units.count {
-                let delimiter = leadByte(at)
-                var scan = afterScalar(at)
-                while scan < units.count, leadByte(scan) != delimiter { scan = afterScalar(scan) }
-                if scan < units.count {
-                    state.skipUntil = base + scan + 1
-                } else {
-                    state.skipUntil = Int.max
-                    out.openVerbs.append(base + start)
-                }
-            } else if base + at < total {
-                // The units held end before the delimiter: the window was short.
+            let units = self.units
+            let bytes = (0..<units.count).lazy.map { Self.leadByte(units, $0) }
+            if base + units.count < total, TeXSourceScan.contentEnd(units, from: end) == units.count {
+                // The units held end before the literal's line does: the window was short.
                 state.skipUntil = Int.max
                 out.openVerbs.append(base + start)
+            } else if let skip = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) {
+                state.skipUntil = base + skip
             }
         case .controlSequence:
             state.pending = Self.skipsArgument(name) ? .key : name == "\\" ? .options : .none

@@ -39,6 +39,19 @@ final class CompletionVocabularyTests: XCTestCase {
         XCTAssertEqual(vocabulary.environments, ["verbatim"])
     }
 
+    func testScanSkipsInlineListingsAndStarredVerbAndEndsAnUnclosedVerbAtItsLine() {
+        for terminator in ["\n", "\r", "\r\n"] {
+            let source = [
+                "\\lstinline|\\newcommand{\\listing}{x}|",
+                "\\lstinline[language=TeX]{\\newcommand{\\braced}{x}}",
+                "\\verb*!\\newcommand{\\starred}{x}!",
+                "\\verb|unclosed",
+                "\\newcommand{\\live}{x}",
+            ].joined(separator: terminator)
+            XCTAssertEqual(CompletionVocabulary.scan(source).commands, ["live"], terminator.debugDescription)
+        }
+    }
+
     func testCommandCompletionsCoverSymbolsPackagesAndProjectMacros() {
         func complete(_ prefix: String, _ vocabulary: CompletionVocabulary = CompletionVocabulary()) -> [String] {
             let context = CompletionContext(kind: .command, prefix: prefix, prefixUTF16Offset: 0)

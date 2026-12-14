@@ -1,13 +1,19 @@
 // One file, compiled into LanguageCore and, through a symlink, into
 // ProjectFeature, whose approved target graph has no edge to LanguageCore.
-// Every TeX source scanner must agree with TeX, and so with each other, on
-// where a line ends and which text TeX reads as literal characters.
+// EditorFeature and the Mac app reach the LanguageCore copy through their
+// LanguageCore edge. Every TeX source scanner must agree with TeX, and so
+// with each other, on where a line ends, which text TeX reads as literal
+// characters and where a comment starts.
 
-/// Where TeX ends a line and which spans it reads verbatim, on UTF-8 bytes.
-enum TeXSourceScan {
+/// Where TeX ends a line, which spans it reads verbatim and where a comment
+/// starts, on UTF-8 bytes or UTF-16 units: every delimiter TeX looks for
+/// is ASCII, and a literal's delimiter is compared unit by unit.
+public enum TeXSourceScan {
     /// The length of the line break at `i`: 2 for CRLF, 1 for a lone LF or
     /// a lone CR, 0 when `i` holds no line break.
-    static func lineBreakLength<C: RandomAccessCollection<UInt8>>(_ b: C, at i: Int) -> Int where C.Index == Int {
+    @inlinable
+    public static func lineBreakLength<C: RandomAccessCollection>(_ b: C, at i: Int) -> Int
+    where C.Index == Int, C.Element: UnsignedInteger {
         guard i >= b.startIndex, i < b.endIndex else { return 0 }
         switch b[i] {
         case 10: return 1
@@ -17,10 +23,36 @@ enum TeXSourceScan {
     }
 
     /// The first line break at or after `i`, or the end of `b`.
-    static func contentEnd<C: RandomAccessCollection<UInt8>>(_ b: C, from i: Int) -> Int where C.Index == Int {
+    @inlinable
+    public static func contentEnd<C: RandomAccessCollection>(_ b: C, from i: Int) -> Int
+    where C.Index == Int, C.Element: UnsignedInteger {
         var end = i
         while end < b.endIndex, b[end] != 10, b[end] != 13 { end += 1 }
         return end
+    }
+
+    /// The `%` that starts the comment on the line from `i`, or the line's
+    /// content end when it has none. A `%` after a backslash (`\%`) or inside
+    /// a literal span (see `literalEnd`) is text.
+    @inlinable
+    public static func commentStart<C: RandomAccessCollection>(_ b: C, from i: Int) -> Int
+    where C.Index == Int, C.Element: UnsignedInteger {
+        var i = i
+        while i < b.endIndex, lineBreakLength(b, at: i) == 0 {
+            if b[i] == 37 { return i }
+            guard b[i] == 92 else { i += 1; continue }
+            let nameStart = i + 1
+            var nameEnd = nameStart
+            while nameEnd < b.endIndex, isLetter(b[nameEnd]) { nameEnd += 1 }
+            if nameEnd > nameStart {
+                i = literalEnd(b, name: nameStart..<nameEnd) ?? nameEnd
+            } else {
+                // A control symbol: the character after the backslash is
+                // never a comment, but a line break still ends the line.
+                i = lineBreakLength(b, at: nameStart) == 0 ? min(nameStart + 1, b.endIndex) : nameStart
+            }
+        }
+        return i
     }
 
     /// For the control word whose letters are `name` (just after its
@@ -29,9 +61,11 @@ enum TeXSourceScan {
     /// `[...]` argument and a repeated delimiter or `{...}`. An unclosed
     /// literal runs to its line's end, as TeX stops it there. Nil for any
     /// other word, or when no delimiter follows on the line.
-    static func literalEnd<C: RandomAccessCollection<UInt8>>(_ b: C, name: Range<Int>) -> Int? where C.Index == Int {
+    @inlinable
+    public static func literalEnd<C: RandomAccessCollection>(_ b: C, name: Range<Int>) -> Int?
+    where C.Index == Int, C.Element: UnsignedInteger {
         var i = name.upperBound
-        let close: UInt8
+        let close: C.Element
         if matches(b, name, "verb") {
             if i < b.endIndex, b[i] == 42 { i += 1 } // *
             guard i < b.endIndex, lineBreakLength(b, at: i) == 0 else { return nil }
@@ -61,7 +95,14 @@ enum TeXSourceScan {
         return i < b.endIndex && b[i] == close ? i + 1 : i
     }
 
-    private static func matches<C: RandomAccessCollection<UInt8>>(_ b: C, _ range: Range<Int>, _ word: StaticString) -> Bool where C.Index == Int {
+    @usableFromInline
+    static func isLetter<Unit: UnsignedInteger>(_ unit: Unit) -> Bool {
+        (65...90).contains(unit) || (97...122).contains(unit)
+    }
+
+    @usableFromInline
+    static func matches<C: RandomAccessCollection>(_ b: C, _ range: Range<Int>, _ word: StaticString) -> Bool
+    where C.Index == Int, C.Element: UnsignedInteger {
         guard range.count == word.utf8CodeUnitCount else { return false }
         return (0..<range.count).allSatisfy { b[range.lowerBound + $0] == word.utf8Start[$0] }
     }

@@ -467,29 +467,17 @@ final class BracketMatcher {
             ])
             return
         }
-        // UTF-16 code units: { } [ ] ( )
-        let openers: Set<unichar> = [0x7B, 0x5B, 0x28]
-        let closers: Set<unichar> = [0x7D, 0x5D, 0x29]
-
         // Prefer the bracket immediately before the cursor; otherwise take
-        // the opener under the cursor.
+        // the one under the cursor.
+        let brackets: Set<unichar> = [0x7B, 0x5B, 0x28, 0x7D, 0x5D, 0x29]
         var anchor: Int?
-        var forward = true
-        if cursor > 0, closers.contains(text.character(at: cursor - 1)) {
+        if cursor > 0, brackets.contains(text.character(at: cursor - 1)) {
             anchor = cursor - 1
-            forward = false
-        } else if cursor > 0, openers.contains(text.character(at: cursor - 1)) {
-            anchor = cursor - 1
-            forward = true
-        } else if cursor < text.length, openers.contains(text.character(at: cursor)) {
+        } else if cursor < text.length, brackets.contains(text.character(at: cursor)) {
             anchor = cursor
-            forward = true
-        } else if cursor < text.length, closers.contains(text.character(at: cursor)) {
-            anchor = cursor
-            forward = false
         }
         guard let bracket = anchor else { return }
-        guard let match = Self.findMatch(in: text, at: bracket, forward: forward) else { return }
+        guard let match = Self.findMatch(in: text, at: bracket) else { return }
         paint([NSRange(location: bracket, length: 1), NSRange(location: match, length: 1)])
     }
 
@@ -497,56 +485,19 @@ final class BracketMatcher {
     /// must not walk a whole document chasing an unmatched bracket.
     private static let maxMatchDistance = 20_000
 
-    /// Depth scan for the same bracket pair only — other bracket types nested
-    /// inside are ignored. Skips brackets inside comments so `% }` never
-    /// matches.
-    private static func findMatch(
-        in text: NSString,
-        at location: Int,
-        forward: Bool
-    ) -> Int? {
-        // UTF-16 code units: {} [] ()
-        let closerFor: [unichar: unichar] = [0x7B: 0x7D, 0x5B: 0x5D, 0x28: 0x29]
-        let openerFor: [unichar: unichar] = [0x7D: 0x7B, 0x5D: 0x5B, 0x29: 0x28]
-        let anchor = text.character(at: location)
-        let open: unichar
-        let close: unichar
-        if forward {
-            open = anchor
-            guard let match = closerFor[open] else { return nil }
-            close = match
-        } else {
-            close = anchor
-            guard let match = openerFor[close] else { return nil }
-            open = match
-        }
-        var depth = 0
-        var index = location
-        while index >= 0, index < text.length,
-              abs(index - location) <= maxMatchDistance {
-            let char = text.character(at: index)
-            if forward, char == 37 { // % — comment runs to end of line
-                let lineRange = text.lineRange(for: NSRange(location: index, length: 0))
-                index = NSMaxRange(lineRange)
-                continue
-            }
-            if forward {
-                if char == open { depth += 1 }
-                if char == close {
-                    depth -= 1
-                    if depth == 0 { return index }
-                }
-                index += 1
-            } else {
-                if char == close { depth += 1 }
-                if char == open {
-                    depth -= 1
-                    if depth == 0 { return index }
-                }
-                index -= 1
-            }
-        }
-        return nil
+    /// The partner of the bracket at `location` within `maxMatchDistance`
+    /// either way, as TeX reads the source: brackets in comments and in
+    /// `\verb`/`\lstinline` text pair only within their own span.
+    private static func findMatch(in text: NSString, at location: Int) -> Int? {
+        let start = max(0, location - maxMatchDistance)
+        let lineStart = text.lineRange(for: NSRange(location: start, length: 0)).location
+        // shortcut: on a line longer than the reach, a comment or literal
+        // opened before the window is not seen; scan from the line start if that matters.
+        let low = start - lineStart <= maxMatchDistance ? lineStart : start
+        let window = NSRange(location: low, length: min(text.length, location + maxMatchDistance + 1) - low)
+        var units = [unichar](repeating: 0, count: window.length)
+        text.getCharacters(&units, range: window)
+        return TeXBrackets.partner(in: units, at: location - low).map { $0 + low }
     }
 
     private func paint(_ ranges: [NSRange]) {
