@@ -37,6 +37,22 @@ final class LineCommentAndFoldRangeTests: XCTestCase {
         XCTAssertEqual(restored.replacement, "alpha\nbeta")
     }
 
+    /// MAC-36: the Mac command comments every CRLF line and the second
+    /// toggle gives back the same bytes, indentation included.
+    func testLineCommentRoundTripsIndentedCRLFLines() {
+        let text = "  code\r\n  more\r\n"
+        let whole = NSRange(location: 0, length: (text as NSString).length)
+        let commented = EditorMacAdapter.lineCommentEdit(text: text, selection: whole)
+        XCTAssertEqual(commented.replacement, "%  code\r\n%  more\r\n")
+        let restored = EditorMacAdapter.lineCommentEdit(
+            text: commented.replacement,
+            selection: NSRange(location: 0, length: (commented.replacement as NSString).length)
+        )
+        XCTAssertEqual(restored.replacement, text)
+        let indented = EditorMacAdapter.lineIndentEdit(text: text, selection: whole, outdent: false)
+        XCTAssertEqual(indented.replacement, "\t  code\r\n\t  more\r\n")
+    }
+
     func testTabInsertsSpacesToTheNextStopOrATab() {
         XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "", tabWidth: 4, insertsSpaces: true), "    ")
         XCTAssertEqual(EditorMacAdapter.tabInsertion(lineBeforeCaret: "ab", tabWidth: 4, insertsSpaces: true), "  ")

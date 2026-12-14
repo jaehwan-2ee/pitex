@@ -1,3 +1,4 @@
+import EditorFeature
 import Foundation
 
 public struct LineCommentEdit: Equatable {
@@ -188,23 +189,7 @@ enum EditorText {
         let location = min(max(selection.location, 0), nsText.length)
         let length = min(max(selection.length, 0), nsText.length - location)
         let lineRange = nsText.lineRange(for: NSRange(location: location, length: length))
-        let block = nsText.substring(with: lineRange)
-        let lines = block.components(separatedBy: "\n")
-        let contentLines = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let allCommented = !contentLines.isEmpty && contentLines.allSatisfy {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("%")
-        }
-        let transformed = lines.map { line -> String in
-            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
-            if allCommented {
-                guard let percentIndex = line.firstIndex(of: "%") else { return line }
-                var result = line
-                result.remove(at: percentIndex)
-                if result.first == " " { result.removeFirst() }
-                return result
-            }
-            return "%" + line
-        }.joined(separator: "\n")
+        let transformed = LineBlock.toggledComment(nsText.substring(with: lineRange))
         return LineCommentEdit(range: lineRange, replacement: transformed)
     }
 
@@ -237,12 +222,7 @@ enum EditorText {
         let length = min(max(selection.length, 0), nsText.length - location)
         let clamped = NSRange(location: location, length: length)
         let lineRange = nsText.lineRange(for: clamped)
-        let replacement = nsText.substring(with: lineRange).components(separatedBy: "\n").map { line -> String in
-            guard !line.trimmingCharacters(in: .newlines).isEmpty else { return line }
-            guard outdent else { return unit + line }
-            if line.hasPrefix("\t") { return String(line.dropFirst()) }
-            return String(line.dropFirst(line.prefix(max(tabWidth, 1)).prefix { $0 == " " }.count))
-        }.joined(separator: "\n")
+        let replacement = LineBlock.shifted(nsText.substring(with: lineRange), outdent: outdent, unit: unit, tabWidth: tabWidth)
         let newLength = (replacement as NSString).length
         // A multi-line selection becomes the whole shifted block so Tab can repeat.
         if nsText.rangeOfCharacter(from: .newlines, options: [], range: clamped).location != NSNotFound {
