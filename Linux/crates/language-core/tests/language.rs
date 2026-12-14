@@ -253,6 +253,18 @@ fn comments_verbatim_and_escaped_commands_are_conservative() {
     assert!(snapshot.references.is_empty());
 }
 
+/// LX-29: every inline literal prints its argument, so nothing in it is an
+/// include, a label or a heading; what follows it on the line still is.
+#[test]
+fn inline_literal_arguments_name_no_include_or_reference() {
+    let source = "\\lstinline|\\input{a}| \\Verb[x]+\\ref{b}+ \\path{\\section{c}} \\url {\\input{d}}\n\\mintinline{tex}|\\label{e}| \\lstinline|50%| \\input{real}\n";
+    let snapshot = LanguageFileSnapshot::new("main.tex", 1, source, TeXDialect::Latex).unwrap();
+    let includes: Vec<&str> = snapshot.includes.iter().map(|i| i.target.as_str()).collect();
+    assert_eq!(includes, ["real"]);
+    assert!(snapshot.outline.is_empty());
+    assert!(snapshot.references.is_empty());
+}
+
 #[test]
 fn missing_duplicates_cycles_and_malformed_groups_are_explicit_and_stable() {
     let a = LanguageFileSnapshot::new(

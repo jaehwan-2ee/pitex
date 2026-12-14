@@ -41,7 +41,20 @@ const STRIP_CASES: &[(&str, &str)] = &[
         "% !TeX program = xelatex\n%!TEX root = main.tex\n% private\n\\documentclass{article}\n% !TeX not at the top\n",
         "% !TeX program = xelatex\n%!TEX root = main.tex\n\\documentclass{article}\n",
     ),
+    // LX-29: every inline literal prints its `%`.
+    ("\\lstinline|50% TODO: x| c % d\n", "\\lstinline|50% TODO: x| c %\n"),
+    ("\\lstinline[language=TeX]{50%} c % d\n", "\\lstinline[language=TeX]{50%} c %\n"),
+    ("\\lstinline{a{b}% d}\n", "\\lstinline{a{b}%\n"),
+    ("\\Verb[fontsize=\\small]|a%b| c % d\n", "\\Verb[fontsize=\\small]|a%b| c %\n"),
+    ("\\mintinline{tex}|a%b| c % d\n", "\\mintinline{tex}|a%b| c %\n"),
+    ("\\path|a%b| c % d\n", "\\path|a%b| c %\n"),
+    ("\\url {http://x.org/a%20b} % d\n", "\\url {http://x.org/a%20b} %\n"),
+    ("\\nolinkurl{a%b} % d\n", "\\nolinkurl{a%b} %\n"),
+    ("\\verb |a %b| c % d\n", "\\verb |a %b| c %\n"),
+    ("\\lstinline|50% unclosed\n% y\nb\n", "\\lstinline|50% unclosed\nb\n"),
+    ("\\begin{BVerbatim}\n% kept\n\\end{BVerbatim}\n", "\\begin{BVerbatim}\n% kept\n\\end{BVerbatim}\n"),
     ("a % x\r\n% y\r\nb\r\n", "a %\r\nb\r\n"),
+    ("a % x\r% y\rb\r", "a %\rb\r"),
     ("a % no newline", "a %"),
     ("é % ü\n", "é %\n"),
     ("", ""),
@@ -804,17 +817,20 @@ fn export_never_flattens_files_outside_project_root() {
         &dir.0.join("nested.zip"),
         "secret_notes",
     );
+    // TeX drops the quotes (LX-30): a quoted absolute name is an absolute
+    // name, left to TeX like Case 2 and never copied.
     std::fs::write(
         proj_nested.join("a/b/ch.tex"),
         format!("\\input{{\"{secret_str}\"}}\n"),
     )
     .unwrap();
-    refused(
-        &proj_nested,
-        &main_nested,
-        &dir.0.join("quoted.zip"),
-        "secret_notes",
-    );
+    let zip_quoted = dir.0.join("quoted.zip");
+    if export(&proj_nested, &main_nested, &zip_quoted).is_ok() {
+        for (name, bytes) in read_zip(&zip_quoted).unwrap_or_default() {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("TOP SECRET"), "outside quoted file leaked into {name}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -1549,5 +1565,241 @@ fn submission_inputs_collect_listings_pages_and_local_biblatex_styles() {
             other => panic!("{tag}: {other:?}"),
         }
         assert!(!zip.exists(), "{tag}");
+    }
+}
+
+/// LX-29: an inline listing's printed `%` and a printed `\input` survive
+/// export: the archive compiles in an empty directory and prints them.
+#[test]
+fn export_keeps_inline_literals_whole() {
+    for (tag, body, shown) in [
+        ("lstinline-percent", "\\lstinline|50% TODO: literal after| tail\n", "50% TODO: literal after"),
+        ("lstinline-input", "\\lstinline|\\input{demo}| tail\n", "\\input{demo}"),
+        ("path-percent", "\\path{a/50%b} tail % real comment\n", "a/50%b"),
+        ("url-spaced", "\\url {x/50%b} tail\n", "x/50%b"),
+    ] {
+        let main_text = format!(
+            "\\documentclass{{article}}\n\\usepackage{{listings,url}}\n\\begin{{document}}\n{body}\\end{{document}}\n"
+        );
+        let (dir, main) = project(tag, &[("main.tex", &main_text)]);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        assert_eq!(report.files, 1, "{tag}");
+        let Some(read) = read_zip(&zip) else { return };
+        let main_member = String::from_utf8(read["main.tex"].clone()).unwrap();
+        assert!(main_member.contains(body.split(" tail").next().unwrap()), "{tag}: {main_member}");
+        assert!(!main_member.contains("real comment"), "{tag}: {main_member}");
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains(shown), "{tag}: {text}");
+        }
+    }
+}
+
+/// LX-29 discovery: a command printed by an inline literal names no file,
+/// and a printed `%` hides none of the real commands after it.
+#[test]
+fn submission_inputs_skip_printed_commands_and_see_past_printed_percents() {
+    let (dir, main) = project(
+        "literal-discovery",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\n\\lstinline|\\input{ghost}| \\Verb+\\includegraphics{ghostfig}+ \\path{\\subfile{ghostsub}}\n\\lstinline|50%| \\includegraphics{fig} \\subfile{sub} \\bibliography{refs}\n\\end{document}\n",
+            ),
+            ("fig.png", "PNG"),
+            ("sub.tex", "Sub\n"),
+            ("refs.bib", "@misc{k, title={K}}\n"),
+        ],
+    );
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert!(inputs.missing_inputs.is_empty(), "{:?}", inputs.missing_inputs);
+    assert!(inputs.missing_figures.is_empty(), "{:?}", inputs.missing_figures);
+    assert_eq!(relative(&dir.0, &inputs.files), ["fig.png", "main.tex", "refs.bib", "sub.tex"]);
+}
+
+/// LX-13: a `.tex` file the paper prints with `\verbatiminput` or
+/// `\lstinputlisting` ships byte for byte, flattened or not, and the
+/// unpacked archive prints it.
+#[test]
+fn export_ships_printed_listings_as_their_exact_bytes() {
+    let sample = "Example % printed\n\\input{nothing}\n";
+    for (tag, package, command) in [
+        ("verbatiminput", "verbatim", "\\verbatiminput{sample.tex}"),
+        ("lstinputlisting", "listings", "\\lstinputlisting{sample.tex}"),
+    ] {
+        let main_text = format!(
+            "\\documentclass{{article}}\n\\usepackage{{{package}}}\n\\begin{{document}}\n{command}\n\\end{{document}}\n"
+        );
+        let (dir, main) = project(tag, &[("main.tex", &main_text), ("sample.tex", sample)]);
+        let inputs = TeXProjectResolver::new().submission_inputs(&main);
+        let layout = layout(&dir.0, &main, &inputs).unwrap();
+        for flattened in [None, Some(main_text.as_str())] {
+            let entries: BTreeMap<String, Member> =
+                bundle_entries(&layout, flattened, None).unwrap().into_iter().collect();
+            assert_eq!(
+                entries.get("sample.tex").map(|m| m.read().unwrap()),
+                Some(sample.as_bytes().to_vec()),
+                "{tag}, flattened: {}",
+                flattened.is_some()
+            );
+        }
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read.get("sample.tex").map(Vec::as_slice), Some(sample.as_bytes()), "{tag}");
+        if let Some(text) = compiled_text(&read) {
+            // listings sets each character in its own column.
+            assert!(text.replace(' ', "").contains("Example%printed"), "{tag}: {text}");
+        }
+    }
+}
+
+/// LX-15: two `\graphicspath` declarations in one file each govern the
+/// figures after them, so both plots ship and the unpacked paper prints
+/// both; an input between a declaration and a figure may set another, so
+/// that one ships too.
+#[test]
+fn export_ships_the_figure_of_each_graphics_path_in_one_file() {
+    let (first, compiled) = text_pdf("Firstfigure");
+    let (second, _) = text_pdf("Secondfigure");
+    for (tag, main_text, others) in [
+        (
+            "one-file",
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\graphicspath{{A/}}\\includegraphics[width=2cm]{plot}\n\n\\graphicspath{{B/}}\\includegraphics[width=2cm]{plot}\n\\end{document}\n",
+            &[][..],
+        ),
+        (
+            "input-between",
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\graphicspath{{A/}}\\includegraphics[width=2cm]{plot}\n\n\\input{chapter}\\includegraphics[width=2cm]{plot}\n\\end{document}\n",
+            &[("chapter.tex", "\\graphicspath{{B/}}\n")][..],
+        ),
+    ] {
+        let mut files = vec![("main.tex", main_text)];
+        files.extend_from_slice(others);
+        let (dir, main) = project(tag, &files);
+        for (path, bytes) in [("A/plot.pdf", &first), ("B/plot.pdf", &second)] {
+            std::fs::create_dir_all(dir.0.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.0.join(path), bytes).unwrap();
+        }
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty(), "{tag}: {:?}", report.missing_figures);
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(
+            read.contains_key("A/plot.pdf") && read.contains_key("B/plot.pdf"),
+            "{tag}: {:?}",
+            read.keys()
+        );
+        if compiled {
+            let text = compiled_text(&read).unwrap();
+            assert!(text.contains("Firstfigure") && text.contains("Secondfigure"), "{tag}: {text}");
+        }
+    }
+}
+
+/// LX-30: TeX drops the quotes around a file name with spaces, in braced
+/// and primitive `\input` alike; the archive member keeps the real name.
+#[test]
+fn export_reads_quoted_file_names_with_spaces() {
+    for (tag, line) in [
+        ("braced", "\\input{\"space here.tex\"}"),
+        ("braced-bare", "\\input{\"space here\"}"),
+        ("primitive", "\\input \"space here.tex\" "),
+        ("unicode", "\\input{\"r\u{e9}sum\u{e9} part\"}"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n\\begin{{document}}\n{line}\n\\end{{document}}\n");
+        let (dir, main) = project(
+            tag,
+            &[
+                ("main.tex", &main_text),
+                ("space here.tex", "Spacebody\n"),
+                ("r\u{e9}sum\u{e9} part.tex", "Spacebody\n"),
+            ],
+        );
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        let Some(read) = read_zip(&zip) else { return };
+        let member = if tag == "unicode" { "r\u{e9}sum\u{e9} part.tex" } else { "space here.tex" };
+        assert!(read.contains_key(member), "{tag}: {:?}", read.keys());
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains("Spacebody"), "{tag}: {text}");
+        }
+    }
+    // A missing quoted input is named as TeX looks for it.
+    let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{\"gone file\"}\n\\end{document}\n";
+    let (dir, main) = project("quoted-missing", &[("main.tex", main_text)]);
+    match export(&dir.0, &main, &dir.0.join("out.zip")) {
+        Err(ExportError::Failed(detail)) => {
+            assert!(detail.contains("gone file") && !detail.contains('"'), "{detail}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// LX-31: whether an input must exist is decided per use. A use TeX skips
+/// (`\iffalse`, an `\include` outside `\includeonly`, the branch of an
+/// `\IfFileExists` that does not run) may name an absent file; a required
+/// use is refused even when another `\IfFileExists` tests the same name,
+/// and the previous archive stays.
+#[test]
+fn export_decides_each_input_use_by_its_own_condition() {
+    for (tag, preamble, body) in [
+        ("iffalse", "", "A\\iffalse \\input{unfinished} \\fi B"),
+        ("iffalse-nested", "", "A\\iffalse \\ifx a b \\input{u} \\fi \\fi B"),
+        ("includeonly", "\\includeonly{included}", "\\include{included}\\include{excluded}"),
+        ("inactive-yes", "", "\\IfFileExists{optional.tex}{\\input{chapter}}{F}"),
+        ("inactive-no", "", "\\IfFileExists{included.tex}{T}{\\input{gone}}"),
+        // TeX's own tree may hold absent.tex, which only TeX can tell: the
+        // export never refuses on a guess (this paper fails in the project
+        // too, so it is not compiled below).
+        ("unsure-no", "", "\\IfFileExists{absent.tex}{T}{\\input{gone}}"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (dir, main) = project(tag, &[("main.tex", &main_text), ("included.tex", "Incbody\n")]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        if tag != "unsure-no" {
+            if let Some(text) = read_zip(&zip).as_ref().and_then(compiled_text) {
+                assert!(!text.is_empty(), "{tag}");
+            }
+        }
+    }
+    for (tag, preamble, body, missing) in [
+        ("unrelated-test", "", "\\IfFileExists{gone.tex}{YES}{NO}\\input{gone}", "gone"),
+        ("active-yes", "", "\\IfFileExists{included.tex}{\\input{gone}}{}", "gone"),
+        ("after-iffalse", "", "\\iffalse x \\fi \\input{gone}", "gone"),
+        ("else-runs", "", "\\iffalse x \\else \\input{gone} \\fi", "gone"),
+        ("included-only", "\\includeonly{gone}", "\\include{gone}", "gone"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (dir, main) = project(tag, &[("main.tex", &main_text), ("included.tex", "Incbody\n")]);
+        let zip = dir.0.join("out.zip");
+        std::fs::write(&zip, b"previous").unwrap();
+        match export(&dir.0, &main, &zip) {
+            Err(ExportError::Failed(detail)) => assert!(detail.contains(missing), "{tag}: {detail}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&zip).unwrap(), b"previous", "{tag}");
+    }
+}
+
+/// LX-31 sibling: latexpand expands every `\include`, so a paper that sets
+/// `\includeonly` is not flattened and still prints only what it chose.
+#[test]
+fn export_never_flattens_past_includeonly() {
+    let main_text = "\\documentclass{article}\n\\includeonly{included}\n\\begin{document}\n\\include{included}\n\\include{excluded}\n\\end{document}\n";
+    let (dir, main) = project(
+        "includeonly-flatten",
+        &[("main.tex", main_text), ("included.tex", "Incbody\n"), ("excluded.tex", "Excbody\n")],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(!report.latexpand);
+    let Some(read) = read_zip(&zip) else { return };
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Incbody") && !text.contains("Excbody"), "{text}");
     }
 }
