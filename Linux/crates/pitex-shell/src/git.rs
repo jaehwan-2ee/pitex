@@ -771,7 +771,7 @@ impl WorkspaceModel {
     }
 
     pub fn git_commit(&mut self) {
-        if let Some(hidden) = self.git_status.as_ref().map(|status| status.hidden).filter(|&n| n > 0) {
+        if let Some(hidden) = self.git_status.as_ref().map(|status| status.hidden_in_commit()).filter(|&n| n > 0) {
             self.git_error = Some(format!(
                 "{hidden} changed file(s) have names Pitex cannot show, so a commit here could include them unseen. Commit from a terminal."
             ));
@@ -1891,6 +1891,44 @@ mod tests {
         let status = listed_status(&project);
         assert_eq!(status.hidden, 0);
         assert!(git_core::commit_steps(&status, "msg").is_some());
+    }
+
+    /// LX-06: a hidden entry with only an unstaged change cannot widen a
+    /// commit of what the user staged, so that commit goes ahead and
+    /// leaves it out.
+    #[cfg(unix)]
+    #[test]
+    fn commit_of_staged_files_ignores_a_hidden_unstaged_entry() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = TestProject::new();
+        project.init();
+        let raw = project.0.join(std::ffi::OsStr::from_bytes(b"a\xFF.tex"));
+        if std::fs::write(&raw, "raw\n").is_err() {
+            return eprintln!("skipped: the file system refuses non-UTF-8 names");
+        }
+        std::fs::write(project.0.join("paper.tex"), "base\n").unwrap();
+        run_git(&project.0, ["add", "-A"]).unwrap();
+        project.commit("base");
+        std::fs::write(&raw, "raw edit\n").unwrap();
+        std::fs::write(project.0.join("paper.tex"), "staged\n").unwrap();
+        run_git(&project.0, ["add", "--", "paper.tex"]).unwrap();
+        let status = listed_status(&project);
+        assert_eq!((status.hidden, status.hidden_in_commit()), (1, 0));
+        let mut model = WorkspaceModel::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        model.set_event_sink(tx);
+        model.project_url = Some(project.0.clone());
+        model.git_status = Some(status);
+        model.git_commit_message = "msg".into();
+        model.git_commit();
+        assert!(model.git_error.is_none(), "{:?}", model.git_error);
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            WorkspaceMessage::GitOpFinished { error, .. } => assert_eq!(error, None),
+            other => panic!("expected GitOpFinished, got {other:?}"),
+        }
+        let files = run_git(&project.0, ["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(files.trim(), "paper.tex");
+        assert_eq!(std::fs::read(&raw).unwrap(), b"raw edit\n");
     }
 
     /// LX-05: Discard binds to what the row held when its prompt opened.

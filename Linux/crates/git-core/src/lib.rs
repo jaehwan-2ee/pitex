@@ -73,6 +73,8 @@ pub struct GitStatus {
     /// Tracked or staged entries left out of `staged`/`unstaged` because
     /// their names are not UTF-8. A commit would include them unseen.
     pub hidden: usize,
+    /// The part of `hidden` with a staged change.
+    pub hidden_staged: usize,
 }
 
 /// A changed path inside one commit (`git show --name-status`).
@@ -525,6 +527,16 @@ impl GitStatus {
     /// untracking `.pitex-live`, or tracked unstaged changes it commits with
     /// `commit -a` when nothing else is staged. Not while a file is unmerged:
     /// `commit -a` would commit its conflict markers.
+    /// Hidden entries the Commit button would commit: the staged ones, or
+    /// with nothing visible staged (`commit -a`), every tracked one.
+    pub fn hidden_in_commit(&self) -> usize {
+        if self.has_committable_staged_changes() {
+            self.hidden_staged
+        } else {
+            self.hidden
+        }
+    }
+
     pub fn has_committable_changes(&self) -> bool {
         // Hidden entries keep Commit enabled so it can say why it refuses.
         self.hidden > 0
@@ -565,7 +577,7 @@ pub fn commit_failure_rollback_args(status: &GitStatus) -> Option<Vec<String>> {
 /// message.
 pub fn commit_steps(status: &GitStatus, message: &str) -> Option<Vec<Vec<String>>> {
     let message = message.trim();
-    if message.is_empty() || status.hidden > 0 || !status.has_committable_changes() {
+    if message.is_empty() || status.hidden_in_commit() > 0 || !status.has_committable_changes() {
         return None;
     }
     Some(vec![
@@ -1379,6 +1391,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut hidden = 0;
+    let mut hidden_staged = 0;
 
     let mut fields = raw
         .as_ref()
@@ -1405,6 +1418,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
             source.map(std::str::from_utf8).transpose(),
         ) else {
             hidden += usize::from(!matches!((x, y), ('?', '?') | ('!', '!')));
+            hidden_staged += usize::from(!matches!(x, ' ' | '?' | '!'));
             continue;
         };
         let path = path.to_string();
@@ -1472,6 +1486,7 @@ pub fn parse_status(raw: impl AsRef<[u8]>, root: &str) -> GitStatus {
         staged,
         unstaged,
         hidden,
+        hidden_staged,
     }
 }
 
@@ -1892,11 +1907,24 @@ mod tests {
     #[test]
     fn status_counts_hidden_tracked_entries_and_commit_refuses_them() {
         let s = parse_status(&b"## main\0A  a\xFF.tex\0 M b\xFF.tex\0?? c\xFF.tex\0 M ok.tex\0"[..], "/r");
-        assert_eq!(s.hidden, 2);
+        assert_eq!((s.hidden, s.hidden_staged), (2, 1));
         assert_eq!(s.unstaged.len(), 1);
         assert!(s.has_committable_changes());
         assert_eq!(commit_steps(&s, "msg"), None);
         assert_eq!(parse_status(&b"?? c\xFF.tex\0"[..], "/r").hidden, 0);
+        // Only unstaged and nothing visible staged: `commit -a` would take it.
+        let s = parse_status(&b" M b\xFF.tex\0 M ok.tex\0"[..], "/r");
+        assert_eq!((s.hidden, s.hidden_in_commit()), (1, 1));
+        assert_eq!(commit_steps(&s, "msg"), None);
+        // Only unstaged with a visible file staged: `commit` takes the index
+        // alone, so the hidden entry cannot widen it.
+        let s = parse_status(&b" M b\xFF.tex\0M  ok.tex\0"[..], "/r");
+        assert_eq!((s.hidden, s.hidden_in_commit()), (1, 0));
+        assert_eq!(commit_steps(&s, "msg").unwrap()[1], commit_args("msg", false));
+        // Staged and unstaged at once (MM): staged, so it always counts.
+        let s = parse_status(&b"MM b\xFF.tex\0M  ok.tex\0"[..], "/r");
+        assert_eq!(s.hidden_in_commit(), 1);
+        assert_eq!(commit_steps(&s, "msg"), None);
     }
 
     #[test]
@@ -1922,6 +1950,7 @@ mod tests {
         let change = |path: &str, kind, staged| GitChange { path: path.into(), original_path: None, kind, staged };
         let status = |staged: Vec<GitChange>, unstaged: Vec<GitChange>| GitStatus {
             hidden: 0,
+            hidden_staged: 0,
             root: "/p".into(),
             repo_name: "p".into(),
             branch: "main".into(),
