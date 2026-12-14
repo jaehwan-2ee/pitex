@@ -1008,7 +1008,8 @@ pub fn execute_copy_in(
             } else {
                 skipped.extend(copy_entry_recursive(&op.source, &final_dest)?);
             }
-            Ok(Some(final_dest))
+            // Left out whole (a pipe): nothing was created.
+            Ok(std::fs::symlink_metadata(&final_dest).is_ok().then_some(final_dest))
         });
         match copied {
             Ok(Some(dest)) => created.push(dest),
@@ -1215,7 +1216,7 @@ pub fn execute_remote_copy_in(
             let ticket = remote_core::MirrorWrites::shared().ticket();
             if !replace {
                 skipped.extend(copy_entry_recursive(&op.source, &final_dest)?);
-                return Ok(Some(final_dest));
+                return Ok(std::fs::symlink_metadata(&final_dest).is_ok().then_some(final_dest));
             }
             let rel = remote_rel(&final_dest, root)?;
             replace_staged(
@@ -2923,6 +2924,12 @@ mod tests {
         let (copy, partial) = duplicate_entry(&root.join("photos"), &root).unwrap();
         assert!(copy.exists());
         assert!(partial.is_some_and(|e| e.to_string().contains("pictures")));
+
+        // A pipe dropped on its own is left out whole: nothing is created.
+        let plan = plan_copy_in(&[fifo.clone()], &root, &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
+        assert!(created.is_empty() && error.is_some());
+        assert!(std::fs::symlink_metadata(root.join("pipe")).is_err());
 
         // A folder with nothing left out is complete.
         write(&ext.0.join("plain/x.tex"), "x");

@@ -2901,23 +2901,17 @@ mod gtk_tests {
         assert_eq!(std::fs::read_to_string(project.join("figures/plot.png")).unwrap(), "original-png");
         assert_eq!(std::fs::read_to_string(project.join("figures/plot (1).png")).unwrap(), "incoming-png");
 
-        // 6b. Copy-in runs off the GTK thread. Reading a FIFO blocks until a
-        // writer opens it, here 2 s later, like a copy of a large folder.
+        // 6b. A dropped FIFO is left out, never read: reading it would block
+        // the copy until a writer opened it (LX-28). The drop returns at once
+        // and the operation settles without creating anything.
         let fifo = external.join("stream.fifo");
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        let writer = {
-            let fifo = fifo.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(2));
-                drop(std::fs::OpenOptions::new().write(true).open(&fifo));
-            })
-        };
         let started = Instant::now();
         state.borrow_mut().handle_workspace_drop(vec![fifo], project.join("figures"));
         let took = started.elapsed();
         assert!(took < Duration::from_millis(500), "copy-in blocked the GTK thread for {took:?}");
-        drive("blocked copy settled", Duration::from_secs(10), &|| writer.is_finished() && !file_op_running());
-        writer.join().unwrap();
+        drive("fifo copy settled", Duration::from_secs(5), &|| !file_op_running());
+        assert!(std::fs::symlink_metadata(project.join("figures/stream.fifo")).is_err());
 
         // 7. In-tree drag-and-drop move: move appendix/proof.tex into chapters/.
         state
