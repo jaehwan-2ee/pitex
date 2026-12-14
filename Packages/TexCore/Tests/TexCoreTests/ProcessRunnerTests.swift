@@ -197,6 +197,46 @@ final class ProcessRunnerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
+    /// MAC-24: a helper in its own process group keeps the output pipes
+    /// after the command exits. The run still returns: after a bounded
+    /// drain on its own, at once when a timeout or a cancel comes first.
+    func testAHelperHoldingTheOutputCannotHoldTheRun() async throws {
+        enum Stop { case none, timeout, cancel }
+        for stop in [Stop.none, .timeout, .cancel] {
+            try await withTemporaryDirectory { directory in
+                let plan = try DirectCommandPlan(executable: "/bin/sh", arguments: [
+                    "-c", "perl -e '$|=1; setpgrp(0,0); print \"$$\\n\"; sleep 30' & sleep 0.1; printf done",
+                ])
+                let started = ContinuousClock.now
+                let task = Task {
+                    try await ProcessRunner().run(plan, projectRoot: directory, timeout: stop == .timeout ? .milliseconds(400) : nil)
+                }
+                if stop == .cancel {
+                    try await Task.sleep(for: .milliseconds(400))
+                    task.cancel()
+                }
+                let result = try await task.value
+                let elapsed = started.duration(to: .now)
+                let output = String(decoding: result.standardOutput, as: UTF8.self)
+                if let helper = output.split(separator: "\n").first.flatMap({ Int32($0) }) { kill(helper, SIGKILL) }
+
+                XCTAssertEqual(result.termination, .exited(code: 0), "\(stop)")
+                XCTAssertTrue(output.hasSuffix("done"), "\(stop): \(output)")
+                switch stop {
+                case .none:
+                    XCTAssertEqual(result.stopReason, .completed)
+                    XCTAssertLessThan(elapsed, .seconds(3))
+                case .timeout:
+                    XCTAssertEqual(result.stopReason, .timedOut)
+                    XCTAssertLessThan(elapsed, .milliseconds(1_200))
+                case .cancel:
+                    XCTAssertEqual(result.stopReason, .cancelled)
+                    XCTAssertLessThan(elapsed, .milliseconds(1_200))
+                }
+            }
+        }
+    }
+
     func testLoginShellRequiresAndReturnsExplicitAuthority() async throws {
         try await withTemporaryDirectory { directory in
             let authority = try ShellAuthority(
