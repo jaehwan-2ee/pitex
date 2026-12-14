@@ -3138,6 +3138,7 @@ final class WorkspaceModel: ObservableObject {
             ), stillOwns() {
                 // Background tabs have no documentSnapshot; their dot follows here.
                 publishSessionSnapshot(updated, from: generation)
+                if updated.contentHash != snapshot.contentHash { noteBackgroundInputEdit(session.path.rawValue) }
                 await refreshEditors(showing: url)
             }
         } else if let updated = try? await session.applyTextNeutral(
@@ -4424,7 +4425,14 @@ final class WorkspaceModel: ObservableObject {
             case .permissionFailure?, .interruptedWrite?: return .failed
             }
         }.value
-        if case .saved = result, projectGeneration == generation { await processDiskChange(url) }
+        if case .saved = result, projectGeneration == generation {
+            // A tab holding the file adopts the write below, which counts it;
+            // a file no tab holds is counted here.
+            if let path = try? Self.relativePath(for: url, root: root), !registeredSessions.contains(where: { $0.path == path }) {
+                noteBackgroundInputEdit(path.rawValue)
+            }
+            await processDiskChange(url)
+        }
         return result
     }
 

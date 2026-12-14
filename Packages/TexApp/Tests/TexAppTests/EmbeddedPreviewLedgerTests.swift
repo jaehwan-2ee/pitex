@@ -115,4 +115,23 @@ final class EmbeddedPreviewLedgerTests: XCTestCase {
         ledger.resetContext()
         XCTAssertEqual(ledger.accept(seq: 2, generation: send(&ledger), complete: true), .display(releasing: nil))
     }
+
+    /// MAC-27: after a final build, a change to an included file that is not
+    /// the active document (a background tab, a closed file rewritten by
+    /// Replace All) shows only once it is counted as an edit; the active
+    /// document's own edit is counted once.
+    func testBackgroundInputChangeShowsOnlyOnceCounted() {
+        let chapter = "/project/chapter.tex"
+        var ledger = EmbeddedPreviewLedger()
+        ledger.noteFinalBuildStarted()
+        XCTAssertEqual(ledger.noteFinalBuildPublished(), .showFinal(releasing: nil))
+        // The chapter's hash moved but no edit was counted: held below the floor.
+        let uncounted = ledger.recordUpdate(sources: [main: 0, chapter: 2], revision: ledger.editRevision)
+        XCTAssertEqual(ledger.accept(seq: 1, generation: uncounted, complete: true), .belowFinalFloor)
+        // Counted once, the same change displays over the final PDF.
+        ledger.noteEdit()
+        let counted = ledger.recordUpdate(sources: [main: 0, chapter: 2], revision: ledger.editRevision)
+        XCTAssertEqual(ledger.accept(seq: 2, generation: counted, complete: true), .display(releasing: nil))
+        XCTAssertEqual(ledger.editRevision, (ledger.finalFloor ?? 0) + 1)
+    }
 }
