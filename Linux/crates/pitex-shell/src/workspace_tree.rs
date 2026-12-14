@@ -1760,7 +1760,11 @@ impl AppState {
                     .filter_map(|rel| {
                         let src = join_rel(&root, &rel);
                         let Some(sync) = &remote else {
-                            return Some(workspace_ops::duplicate_entry(&src, &root).map_err(|e| e.to_string()));
+                            return Some(
+                                workspace_ops::duplicate_entry(&src, &root)
+                                    .map(|(dest, partial)| (dest, partial.map(|e| e.to_string())))
+                                    .map_err(|e| e.to_string()),
+                            );
                         };
                         let parent = src.parent().unwrap_or(&root);
                         let name = src
@@ -1769,7 +1773,7 @@ impl AppState {
                             .unwrap_or_default();
                         let dest = workspace_ops::next_available_copy_name(parent, &name, src.is_dir());
                         let dest_rel = workspace_ops::relative_posix_path(&dest, &root)?;
-                        Some(sync.duplicate_entry(&rel, &dest_rel).map(|_| dest).map_err(|e| e.to_string()))
+                        Some(sync.duplicate_entry(&rel, &dest_rel).map(|_| (dest, None)).map_err(|e| e.to_string()))
                     })
                     .collect::<Vec<_>>())
             },
@@ -1777,7 +1781,12 @@ impl AppState {
                 let mut created_rels = Vec::new();
                 for result in results {
                     match result {
-                        Ok(dest) => created_rels.extend(workspace_ops::relative_posix_path(&dest, &root)),
+                        Ok((dest, partial)) => {
+                            created_rels.extend(workspace_ops::relative_posix_path(&dest, &root));
+                            if let Some(msg) = partial {
+                                st.toast(&msg);
+                            }
+                        }
                         Err(msg) => st.toast(&msg),
                     }
                 }

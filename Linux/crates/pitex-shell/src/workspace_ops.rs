@@ -989,6 +989,7 @@ pub fn execute_copy_in(
 ) -> BatchOutcome<PathBuf> {
     let mut created = Vec::new();
     let mut first_error = None;
+    let mut skipped = Vec::new();
     if policy == ConflictChoice::Cancel {
         return (created, first_error);
     }
@@ -1000,12 +1001,12 @@ pub fn execute_copy_in(
             if replace {
                 replace_staged(
                     &final_dest,
-                    |staged| copy_entry_recursive(&op.source, staged),
+                    |staged| copy_complete(&op.source, staged),
                     || trash_existing(&final_dest).map_err(WorkspaceOpError::Io),
                     remove_entry,
                 )?;
             } else {
-                copy_entry_recursive(&op.source, &final_dest)?;
+                skipped.extend(copy_entry_recursive(&op.source, &final_dest)?);
             }
             Ok(Some(final_dest))
         });
@@ -1016,6 +1017,9 @@ pub fn execute_copy_in(
                 first_error.get_or_insert(error);
             }
         }
+    }
+    if let Some(partial) = skipped_entries_error(&skipped) {
+        first_error.get_or_insert(partial);
     }
     (created, first_error)
 }
@@ -1190,6 +1194,7 @@ pub fn execute_remote_copy_in(
 ) -> (BatchOutcome<PathBuf>, Option<Result<Vec<String>, String>>) {
     let mut created = Vec::new();
     let mut first_error = None;
+    let mut skipped = Vec::new();
     if policy == ConflictChoice::Cancel {
         return ((created, first_error), None);
     }
@@ -1207,18 +1212,19 @@ pub fn execute_remote_copy_in(
             }
             // Each write holds a ticket; the device's Trash step commits to
             // the mirror, which waits for every ticket to drain.
-            let copy = |to: &Path| {
-                let _write_gate = remote_core::MirrorWrites::shared().ticket();
-                copy_entry_recursive(&op.source, to)
-            };
+            let ticket = remote_core::MirrorWrites::shared().ticket();
             if !replace {
-                copy(&final_dest)?;
+                skipped.extend(copy_entry_recursive(&op.source, &final_dest)?);
                 return Ok(Some(final_dest));
             }
             let rel = remote_rel(&final_dest, root)?;
             replace_staged(
                 &final_dest,
-                copy,
+                |staged| {
+                    let copied = copy_complete(&op.source, staged);
+                    drop(ticket);
+                    copied
+                },
                 || sync.trash_replaced_entry(&rel).map_err(remote_error),
                 remove_entry,
             )?;
@@ -1231,6 +1237,9 @@ pub fn execute_remote_copy_in(
                 first_error.get_or_insert(error);
             }
         }
+    }
+    if let Some(partial) = skipped_entries_error(&skipped) {
+        first_error.get_or_insert(partial);
     }
     if created.is_empty() {
         return ((created, first_error), None);
@@ -1281,8 +1290,13 @@ fn first_unsyncable_file(from: &Path) -> Option<PathBuf> {
     (len >= remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE).then(|| from.to_path_buf())
 }
 
-pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
-    fn walk(from: &Path, to: &Path, depth: usize) -> Result<(), WorkspaceOpError> {
+/// Copies `from` to `to`, a folder with everything in it, and returns what
+/// it left out: a link to a folder (never followed, so a cycle cannot run
+/// away) and anything that is neither a file nor a folder (a pipe would
+/// block the copy). The caller reports those, so a partial copy never
+/// looks complete.
+pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<Vec<PathBuf>, WorkspaceOpError> {
+    fn walk(from: &Path, to: &Path, depth: usize, skipped: &mut Vec<PathBuf>) -> Result<(), WorkspaceOpError> {
         if depth > 64 {
             return Err(WorkspaceOpError::Io(
                 "Folder nesting depth limit exceeded while copying.".into(),
@@ -1290,21 +1304,6 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
         }
         let meta = std::fs::symlink_metadata(from)
             .map_err(|e| WorkspaceOpError::Io(format!("Could not read {}: {e}", from.display())))?;
-        if meta.file_type().is_symlink() {
-            // Follow symlinked files safely; never follow symlinked directories (cycle guard).
-            let target_meta = std::fs::metadata(from).map_err(|e| {
-                WorkspaceOpError::Io(format!("Could not resolve {}: {e}", from.display()))
-            })?;
-            if target_meta.is_file() {
-                if let Some(parent) = to.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-                }
-                std::fs::copy(from, to)
-                    .map_err(|e| WorkspaceOpError::Io(format!("Could not copy {}: {e}", from.display())))?;
-            }
-            return Ok(());
-        }
         if meta.is_dir() {
             std::fs::create_dir_all(to)
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not create {}: {e}", to.display())))?;
@@ -1312,8 +1311,15 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
                 .map_err(|e| WorkspaceOpError::Io(format!("Could not list {}: {e}", from.display())))?
             {
                 let entry = entry.map_err(|e| WorkspaceOpError::Io(e.to_string()))?;
-                walk(&entry.path(), &to.join(entry.file_name()), depth + 1)?;
+                walk(&entry.path(), &to.join(entry.file_name()), depth + 1, skipped)?;
             }
+            return Ok(());
+        }
+        // A link to a file copies the file.
+        let target_meta = std::fs::metadata(from)
+            .map_err(|e| WorkspaceOpError::Io(format!("Could not resolve {}: {e}", from.display())))?;
+        if !target_meta.is_file() {
+            skipped.push(from.to_path_buf());
             return Ok(());
         }
         if let Some(parent) = to.parent() {
@@ -1323,7 +1329,28 @@ pub fn copy_entry_recursive(from: &Path, to: &Path) -> Result<(), WorkspaceOpErr
             .map_err(|e| WorkspaceOpError::Io(format!("Could not copy {}: {e}", from.display())))?;
         Ok(())
     }
-    walk(from, to, 0)
+    let mut skipped = Vec::new();
+    walk(from, to, 0, &mut skipped)?;
+    Ok(skipped)
+}
+
+/// A copy that leaves nothing out, or none: what a Replace stages, since
+/// a partial item must not displace a whole one.
+fn copy_complete(from: &Path, to: &Path) -> Result<(), WorkspaceOpError> {
+    let skipped = copy_entry_recursive(from, to)?;
+    skipped_entries_error(&skipped).map_or(Ok(()), Err)
+}
+
+/// The partial outcome of copies that left `skipped` out, if any.
+pub fn skipped_entries_error(skipped: &[PathBuf]) -> Option<WorkspaceOpError> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
+    Some(WorkspaceOpError::Io(format!(
+        "The copy is incomplete: Pitex does not copy folder links or special files, so it left out {}. Copy what they point to instead.",
+        names.join(", ")
+    )))
 }
 
 pub fn create_new_file(parent_dir: &Path, name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
@@ -1414,8 +1441,12 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
     Ok(dest)
 }
 
-/// Duplicates a file or directory beside itself using a non-colliding copy name.
-pub fn duplicate_entry(source: &Path, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
+/// Duplicates a file or directory beside itself using a non-colliding copy
+/// name. The duplicate comes back with what it left out, if anything.
+pub fn duplicate_entry(
+    source: &Path,
+    project_root: &Path,
+) -> Result<(PathBuf, Option<WorkspaceOpError>), WorkspaceOpError> {
     let src = ensure_within_root(source, project_root)?;
     let meta = std::fs::symlink_metadata(&src).map_err(|_| WorkspaceOpError::NotFound(src.clone()))?;
     let Some(parent) = src.parent() else {
@@ -1426,8 +1457,8 @@ pub fn duplicate_entry(source: &Path, project_root: &Path) -> Result<PathBuf, Wo
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "item".to_string());
     let dest = next_available_copy_name(parent, &name, meta.is_dir());
-    copy_entry_recursive(&src, &dest)?;
-    Ok(dest)
+    let skipped = copy_entry_recursive(&src, &dest)?;
+    Ok((dest, skipped_entries_error(&skipped)))
 }
 
 // ─── Drag file into editor → LaTeX insertion ────────────────────────────────
@@ -2264,8 +2295,9 @@ mod tests {
             Err(WorkspaceOpError::AlreadyExists(_))
         ));
 
-        let dup1 = duplicate_entry(&file, &project.0).unwrap();
-        let dup2 = duplicate_entry(&file, &project.0).unwrap();
+        let (dup1, partial) = duplicate_entry(&file, &project.0).unwrap();
+        assert!(partial.is_none());
+        let (dup2, _) = duplicate_entry(&file, &project.0).unwrap();
         assert!(dup1.ends_with("intro copy.tex"));
         assert!(dup2.ends_with("intro copy 2.tex"));
         assert_eq!(std::fs::read_to_string(&dup1).unwrap(), "content");
@@ -2825,5 +2857,52 @@ mod tests {
         let (created, error) = execute_copy_in(&plan, ConflictChoice::Skip, &mut |_| unreachable!());
         assert!(created.is_empty() && error.is_none());
         assert!(!root.join("copy/a.tex").exists());
+    }
+
+    /// LX-28: a folder copy that leaves a linked folder or a special file
+    /// out says so, for an import, a Replace and a duplicate. A Replace with
+    /// an incomplete item leaves the destination as it was.
+    #[test]
+    #[cfg(unix)]
+    fn a_copy_that_leaves_a_linked_folder_out_reports_it() {
+        let dir = TempDir::new("linked-folder");
+        let root = dir.0.canonicalize().unwrap();
+        let ext = TempDir::new("linked-folder-ext");
+        write(&ext.0.join("pictures-real/a.png"), "png");
+        write(&ext.0.join("photos/cover.png"), "cover");
+        std::os::unix::fs::symlink(ext.0.join("pictures-real"), ext.0.join("photos/pictures")).unwrap();
+        std::os::unix::fs::symlink(ext.0.join("photos/cover.png"), ext.0.join("photos/cover-link.png")).unwrap();
+        let fifo = ext.0.join("photos/pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+        let plan = plan_copy_in(&[ext.0.join("photos")], &root, &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
+        assert_eq!(created, vec![root.join("photos")]);
+        let message = error.expect("a partial copy is reported").to_string();
+        assert!(message.contains("pictures") && message.contains("pipe"), "{message}");
+        assert_eq!(read(&root.join("photos/cover.png")), "cover");
+        assert_eq!(read(&root.join("photos/cover-link.png")), "cover");
+        assert!(!root.join("photos/pictures").exists() && !root.join("photos/pipe").exists());
+
+        // Replace: nothing is displaced for an incomplete item.
+        let mut taken = Vec::new();
+        let plan = plan_copy_in(&[ext.0.join("photos")], &root, &root).unwrap();
+        let (created, error) =
+            execute_copy_in(&plan, ConflictChoice::Replace, &mut |p| trash_into(&root.join(".bin"), &mut taken, p));
+        assert!(created.is_empty() && error.is_some() && taken.is_empty());
+        assert_eq!(read(&root.join("photos/cover.png")), "cover");
+        assert!(no_staging_left(&root));
+
+        // Duplicate inside the project.
+        std::os::unix::fs::symlink(ext.0.join("pictures-real"), root.join("photos/pictures")).unwrap();
+        let (copy, partial) = duplicate_entry(&root.join("photos"), &root).unwrap();
+        assert!(copy.exists());
+        assert!(partial.is_some_and(|e| e.to_string().contains("pictures")));
+
+        // A folder with nothing left out is complete.
+        write(&ext.0.join("plain/x.tex"), "x");
+        let plan = plan_copy_in(&[ext.0.join("plain")], &root, &root).unwrap();
+        let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
+        assert_eq!((created, error), (vec![root.join("plain")], None));
     }
 }

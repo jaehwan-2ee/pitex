@@ -492,3 +492,23 @@ fn a_device_only_edit_is_never_displaced_by_replace() {
     assert_eq!((moved.len(), error), (1, None));
     assert_eq!(fx.device("dst/p.tex"), "orig A\n");
 }
+
+/// LX-28 on an SSH project: an import that leaves a linked folder out says
+/// so, and uploads what it did copy.
+#[test]
+fn a_remote_import_that_leaves_a_linked_folder_out_reports_it() {
+    let fx = Fixture::new("linked-folder", &[("main.tex", "body\n")]);
+    let root = fx.root();
+    let external = fx.base.join("external");
+    write(&external.join("real/a.png"), "a");
+    write(&external.join("photos/cover.png"), "cover");
+    std::os::unix::fs::symlink(external.join("real"), external.join("photos/pictures")).unwrap();
+    let ops = workspace_ops::plan_copy_in(&[external.join("photos")], &root, &root).unwrap();
+    let ((created, error), pushed) =
+        workspace_ops::execute_remote_copy_in(&fx.sync(), &root, &ops, ConflictChoice::Skip);
+    assert_eq!(created, vec![root.join("photos")]);
+    assert!(error.is_some_and(|e| e.to_string().contains("pictures")));
+    assert_eq!(pushed, Some(Ok(Vec::new())));
+    assert_eq!(fx.device("photos/cover.png"), "cover");
+    assert!(!fx.device.join("photos/pictures").exists());
+}
