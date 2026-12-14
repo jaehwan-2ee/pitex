@@ -68,6 +68,44 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(replaced.count, 3)
     }
 
+    /// MAC-19: Replace all stops once its output would pass the reader's
+    /// limit, in literal and regex mode (captures included), instead of
+    /// building a file the app cannot reopen. At the limit it still runs.
+    func testReplaceAllRefusesOutputPastTheTextLimit() throws {
+        // The reported case: 16,385 one-byte matches each become 2,048 bytes.
+        let text = String(repeating: "a", count: 16_385)
+        let wide = String(repeating: "b", count: 2_048)
+        XCTAssertThrowsError(try ProjectSearch.replaceAll(text, options: opts("a"), with: wide)) {
+            XCTAssertEqual($0 as? ProjectSearchError, .resultTooLarge)
+        }
+        let fitting = try ProjectSearch.replaceAll(text, options: opts("a"), with: String(repeating: "b", count: 2_047))
+        XCTAssertLessThanOrEqual(fitting.text.utf8.count, ProjectSearch.maxTextBytes)
+        XCTAssertEqual(fitting.count, 16_385)
+
+        func replace(_ text: String, _ options: SearchOptions, _ template: String, max: Int) throws -> String {
+            try ProjectSearch.replaceAll(text, options: options, with: template, maxBytes: max).text
+        }
+        XCTAssertEqual(try replace("x a x", opts("a"), "bb", max: 6), "x bb x")
+        XCTAssertThrowsError(try replace("x a x", opts("a"), "bbb", max: 6))
+        // Multi-byte text counts in UTF-8 bytes, not characters.
+        XCTAssertThrowsError(try replace("a", opts("a"), "\u{D55C}\u{D55C}", max: 5))
+        XCTAssertEqual(try replace("a", opts("a"), "\u{D55C}", max: 3), "\u{D55C}")
+        // One match whose capture repeats in the template, and the text after the last match.
+        let capture = opts("(a+)", regex: true)
+        XCTAssertEqual(try replace("aaa-", capture, "$1$1", max: 7), "aaaaaa-")
+        XCTAssertThrowsError(try replace("aaa-", capture, "$1$1$1", max: 9))
+        XCTAssertThrowsError(try replace("aaa-", capture, "${1}${1}", max: 6))
+        XCTAssertThrowsError(try replace("aaa-", capture, "$1-long-literal-tail", max: 12))
+
+        // A preview of a huge expansion keeps its short excerpt.
+        let big = String(repeating: "a", count: 1 << 16)
+        let compiled = try XCTUnwrap(try ProjectSearch.compile(opts("(a+)", regex: true)))
+        let preview = ProjectSearch.previewReplacements(big, query: compiled, with: String(repeating: "$1", count: 64), limit: 1)
+        XCTAssertEqual(preview.count, 1)
+        XCTAssertTrue(preview[0].after.hasSuffix("…"))
+        XCTAssertLessThan(preview[0].after.utf8.count, 1_024)
+    }
+
     /// Shared template rule (both ports): in regex mode `$N` and `${N}` insert
     /// group N, `$$` inserts `$`; every other character, `\` included, is
     /// literal. `$N` takes the longest digit run that names an existing group,
