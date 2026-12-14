@@ -997,6 +997,72 @@ final class BuildOrchestratorTests: XCTestCase {
         XCTAssertEqual(firstOutcome?.artifactDisposition, .noPDF(partialOutputWasDiscarded: true))
     }
 
+    /// MAC-25: a main file named `-draft.tex` reaches every direct tool as
+    /// a path. latexmk, which hands its tools the bare name, is refused
+    /// before anything runs, at the top level and in a subfolder.
+    func testALeadingHyphenMainReachesEveryToolAsAPath() async throws {
+        let fixture = try Fixture()
+        try Data("source".utf8).write(to: fixture.root.appendingPathComponent("-draft.tex"))
+        let target = try BuildTarget(
+            projectRoot: fixture.root, sourcePath: "-draft.tex",
+            outputPDFPath: "-draft.pdf", declaredGeneratedPaths: ["-draft.pdf"]
+        )
+        let executor = FakeExecutor(
+            behaviors: [.success(chunks: [], pdf: nil), .success(chunks: [], pdf: nil), .success(chunks: [], pdf: nil),
+                        .success(chunks: [], pdf: Data("%PDF".utf8))],
+            pdfPath: "-draft.pdf"
+        )
+        let orchestrator = BuildOrchestrator(executor: executor)
+        try await orchestrator.select(target: target, pipeline: .stages([.init(.pdflatex), .init(.bibtex), .init(.makeindex), .init(.lualatex)]))
+        _ = try await orchestrator.build(id: try BuildID(rawValue: "hyphen"))
+        let arguments = await executor.directArguments()
+        XCTAssertEqual(arguments.map { $0.last }, ["./-draft.tex", "./-draft", "./-draft", "./-draft.tex"])
+
+        let live = try Fixture(liveSourcePath: "-draft.tex")
+        let liveExecutor = FakeExecutor(behaviors: [.success(chunks: [], pdf: Data("%PDF".utf8))], pdfPath: live.target.outputPDFPath)
+        let liveOrchestrator = BuildOrchestrator(executor: liveExecutor)
+        try await liveOrchestrator.select(target: live.target, pipeline: .singlePass(.xelatex))
+        _ = try await liveOrchestrator.build(id: try BuildID(rawValue: "live-hyphen"))
+        let liveArguments = await liveExecutor.directArguments()
+        XCTAssertEqual(liveArguments.first?.suffix(2), ["-output-directory=.pitex-live/-draft", "./-draft.tex"])
+
+        for source in ["-draft.tex", "chapters/-draft.tex"] {
+            let nested = try Fixture(liveSourcePath: source)
+            let refused = FakeExecutor(behaviors: [])
+            let latexmk = BuildOrchestrator(executor: refused)
+            try await latexmk.select(target: nested.target, pipeline: .singlePass(.latexmk))
+            await XCTAssertThrowsErrorAsync(try await latexmk.build(id: try BuildID(rawValue: "latexmk-hyphen"))) {
+                XCTAssertEqual($0 as? BuildOrchestratorError, .unsupportedMainName("-draft.tex"), source)
+            }
+            let count = await refused.requestCount()
+            XCTAssertEqual(count, 0, source)
+        }
+    }
+
+    /// MAC-25 with the installed engine: pdfLaTeX typesets `-draft.tex`.
+    func testPdfLaTeXTypesetsALeadingHyphenMain() async throws {
+        let searchPath = "/Library/TeX/texbin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"
+        guard searchPath.split(separator: ":").contains(where: {
+            FileManager.default.isExecutableFile(atPath: "\($0)/pdflatex")
+        }) else { throw XCTSkip("pdflatex is not installed") }
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try Data("\\documentclass{article}\\begin{document}Draft\\end{document}\n".utf8)
+            .write(to: fixture.root.appendingPathComponent("-draft.tex"))
+        let target = try BuildTarget(
+            projectRoot: fixture.root, sourcePath: "-draft.tex",
+            outputPDFPath: "-draft.pdf", declaredGeneratedPaths: ["-draft.pdf"]
+        )
+        let orchestrator = BuildOrchestrator(executor: RunnerExecutor(searchPath: searchPath))
+        try await orchestrator.select(target: target, pipeline: .singlePass(.pdflatex))
+
+        let outcome = try await orchestrator.build(id: try BuildID(rawValue: "real-hyphen"))
+
+        XCTAssertEqual(outcome.lifecycle.exitCode, 0)
+        let pdf = await orchestrator.successfulPDF()
+        XCTAssertEqual(pdf?.prefix(5), Data("%PDF-".utf8))
+    }
+
     /// A file at the backup's name that this orchestrator did not keep (a
     /// crashed process with the same pid left it) never replaces the output.
     func testABackupTheOrchestratorDidNotKeepIsLeftAlone() async throws {

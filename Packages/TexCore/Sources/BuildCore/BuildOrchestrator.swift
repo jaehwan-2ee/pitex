@@ -329,6 +329,8 @@ public enum BuildOrchestratorError: Error, Equatable, Sendable {
     /// Another program put something else at the output while the build
     /// ran. It stays; `keptAs` names the PDF from before the build.
     case outputReplacedDuringBuild(path: String, keptAs: String?)
+    /// latexmk cannot pass a main file named `-…` to its tools.
+    case unsupportedMainName(String)
     case cancelled
     case noBuildRunning
 }
@@ -359,6 +361,8 @@ extension BuildOrchestratorError: LocalizedError {
         case let .outputReplacedDuringBuild(path, keptAs):
             "The build did not finish, and another program replaced \(path) meanwhile. It was left as found"
                 + (keptAs.map { "; the PDF from before the build is now \($0)." } ?? ".")
+        case let .unsupportedMainName(name):
+            "latexmk cannot build \(name): it passes the name to its tools, which read a leading \"-\" as an option. Rename the file, or set a build command."
         case .cancelled: "Build cancelled."
         case .noBuildRunning: "No build is running."
         }
@@ -715,14 +719,19 @@ public actor BuildOrchestrator {
 
     private func commandPlan(for tool: BuildToolStage, options: EngineOptions, target: BuildTarget) throws -> DirectCommandPlan {
         let engineFlags = (options.haltOnError ? ["-halt-on-error"] : []) + (options.shellEscape ? ["-shell-escape"] : [])
+        let source = Self.pathArgument(target.sourcePath)
         switch tool {
         case .xelatex:
-            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
         case .pdflatex:
-            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
         case .lualatex:
-            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
         case .latexmk, .latexmkXeLaTeX, .latexmkLuaLaTeX:
+            // MAC-25: -cd, makeindex and bibtex each get the bare file name
+            // from latexmk (4.83), so "./" cannot carry it through.
+            let name = (target.sourcePath as NSString).lastPathComponent
+            guard !name.hasPrefix("-") else { throw BuildOrchestratorError.unsupportedMainName(name) }
             let engine = tool == .latexmkXeLaTeX ? "-pdfxe" : (tool == .latexmkLuaLaTeX ? "-pdflua" : "-pdf")
             // latexmk passes -latexoption to every *latex run and reads
             // $bibtex from -e; all stay argv words, never shell text.
@@ -735,10 +744,16 @@ public actor BuildOrchestrator {
             // even when the workspace contains a nested manuscript directory.
             return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [target.sourcePath])
         case .bibtex:
-            return try DirectCommandPlan(executable: "bibtex", arguments: [jobName(for: target)])
+            return try DirectCommandPlan(executable: "bibtex", arguments: [Self.pathArgument(jobName(for: target))])
         case .makeindex:
-            return try DirectCommandPlan(executable: "makeindex", arguments: [jobName(for: target)])
+            return try DirectCommandPlan(executable: "makeindex", arguments: [Self.pathArgument(jobName(for: target))])
         }
+    }
+
+    /// A relative path as one argv word that no tool reads as an option:
+    /// `-draft.tex` goes as `./-draft.tex` (MAC-25).
+    private static func pathArgument(_ path: String) -> String {
+        path.hasPrefix("-") ? "./" + path : path
     }
 
     /// Engines run from the project root, where the build directory is
