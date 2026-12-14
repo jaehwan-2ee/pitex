@@ -919,6 +919,24 @@ final class BuildOrchestratorTests: XCTestCase {
         }
     }
 
+    /// An executor that renames its outputs into place (a remote build's
+    /// fetch) still has its partial PDF discarded, not kept as a conflict.
+    func testAnExecutorThatRenamesItsOutputStillHasItsPartialPDFDiscarded() async throws {
+        let fixture = try Fixture()
+        try Data("%PDF-original".utf8).write(to: fixture.outputURL)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: Data("%PDF-partial".utf8))],
+            writesOutputInPlace: false
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "renamed"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 1))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-original".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("main (before failed build).pdf").path))
+    }
+
     /// MAC-22: the build rewrites the start of a PDF over the cap in place
     /// and puts its size and date back. The failed build still restores
     /// the exact bytes it found.
@@ -1279,10 +1297,12 @@ private actor FakeExecutor: BuildProcessExecuting {
     private var pendingPartialPDF: Data?
     private var startedWaiters: [CheckedContinuation<Void, Never>] = []
     private let pdfPath: String
+    nonisolated let writesOutputInPlace: Bool
 
-    init(behaviors: [Behavior], pdfPath: String = "main.pdf") {
+    init(behaviors: [Behavior], pdfPath: String = "main.pdf", writesOutputInPlace: Bool = true) {
         self.behaviors = behaviors
         self.pdfPath = pdfPath
+        self.writesOutputInPlace = writesOutputInPlace
     }
 
     func execute(
@@ -1361,8 +1381,9 @@ private actor FakeExecutor: BuildProcessExecuting {
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        // In place, as pdfTeX, LuaTeX and xdvipdfmx (through latexmk 4.83) write it.
-        try data.write(to: url)
+        // In place, as pdfTeX, LuaTeX and xdvipdfmx (through latexmk 4.83)
+        // write it, or renamed into place, as a remote build's fetch does.
+        try data.write(to: url, options: writesOutputInPlace ? [] : .atomic)
     }
 }
 

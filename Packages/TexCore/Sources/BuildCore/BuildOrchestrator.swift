@@ -275,6 +275,15 @@ public protocol BuildProcessExecuting: Sendable {
     ) async throws -> BuildProcessResult
 
     func cancel(buildID: BuildID) async
+
+    /// Whether the build's tools rewrite an existing output file in place,
+    /// as TeX engines and latexmk do here. Then a different file at the
+    /// output after a failed build came from another program (MAC-04).
+    var writesOutputInPlace: Bool { get }
+}
+
+extension BuildProcessExecuting {
+    public var writesOutputInPlace: Bool { true }
 }
 
 public enum BuildProcessExecutorError: Error, Equatable, Sendable {
@@ -499,7 +508,7 @@ public actor BuildOrchestrator {
         }
         defer {
             // Gone already when a restore moved it back into place.
-            if let backup = preexistingPDF.backup { try? fileManager.removeItem(at: backup) }
+            if let backup = preexistingPDF.backup { unlink(backup.path) }
         }
         var stageFailure: BuildOrchestratorError?
 
@@ -966,7 +975,7 @@ public actor BuildOrchestrator {
         do {
             try fileManager.copyItem(at: url, to: backup)
         } catch {
-            try? fileManager.removeItem(at: backup)
+            unlink(backup.path)
             throw error
         }
         snapshot.backup = backup
@@ -974,7 +983,8 @@ public actor BuildOrchestrator {
 
     /// What a failed or cancelled build leaves at its output (MAC-01, MAC-04,
     /// MAC-22). The build owns only the file it found, which TeX engines and
-    /// latexmk rewrite in place, or a file it created where there was none.
+    /// latexmk rewrite in place, or a file it created where there was none
+    /// (any file, for an executor that renames its outputs into place).
     /// A folder, a link or a file another program saved over the output
     /// while the build ran is left as found and never deleted; the PDF from
     /// before the build is kept beside it.
@@ -988,7 +998,8 @@ public actor BuildOrchestrator {
             if previous.exists { try putBack(&previous, at: url) }
             return disposition(previous.exists)
         }
-        guard current.isRegularFile, previous.identity == nil || previous.identity == current else {
+        let ours = previous.identity == nil || previous.identity == current || !executor.writesOutputInPlace
+        guard current.isRegularFile, ours else {
             throw keepBeside(&previous, replacedAt: url)
         }
         if unchanged(previous, at: url) { return disposition(false) }
