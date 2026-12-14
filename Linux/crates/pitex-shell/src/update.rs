@@ -751,6 +751,11 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn terminal_install_holds_the_claim_until_its_command_exits() {
+        // Tools/Native check-updates builds this file with a compat stub that
+        // never opens a terminal; the pitex-shell suite runs the real one.
+        if env!("CARGO_PKG_NAME") != "pitex-shell" {
+            return;
+        }
         if std::env::var("PITEX_UPDATE_INSTALL_TEST_CHILD").as_deref() != Ok("1") {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "update::tests::terminal_install_holds_the_claim_until_its_command_exits", "--nocapture"])

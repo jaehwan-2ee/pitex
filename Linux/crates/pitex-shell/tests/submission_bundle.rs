@@ -1761,8 +1761,9 @@ fn export_reads_quoted_file_names_with_spaces() {
             assert!(text.contains("Spacebody"), "{tag}: {text}");
         }
     }
-    // A missing quoted input is named as TeX looks for it.
-    let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{\"gone file\"}\n\\end{document}\n";
+    // A missing quoted input is named as TeX looks for it. It has a folder,
+    // so no TeX tree could supply it, with or without kpsewhich.
+    let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{\"sub/gone file\"}\n\\end{document}\n";
     let (dir, main) = project("quoted-missing", &[("main.tex", main_text)]);
     match export(&dir.0, &main, &dir.0.join("out.zip")) {
         Err(ExportError::Failed(detail)) => {
@@ -1802,11 +1803,11 @@ fn export_decides_each_input_use_by_its_own_condition() {
         }
     }
     for (tag, preamble, body, missing) in [
-        ("unrelated-test", "", "\\IfFileExists{gone.tex}{YES}{NO}\\input{gone}", "gone"),
-        ("active-yes", "", "\\IfFileExists{included.tex}{\\input{gone}}{}", "gone"),
-        ("after-iffalse", "", "\\iffalse x \\fi \\input{gone}", "gone"),
-        ("else-runs", "", "\\iffalse x \\else \\input{gone} \\fi", "gone"),
-        ("included-only", "\\includeonly{gone}", "\\include{gone}", "gone"),
+        ("unrelated-test", "", "\\IfFileExists{sub/gone.tex}{YES}{NO}\\input{sub/gone}", "sub/gone"),
+        ("active-yes", "", "\\IfFileExists{included.tex}{\\input{sub/gone}}{}", "sub/gone"),
+        ("after-iffalse", "", "\\iffalse x \\fi \\input{sub/gone}", "sub/gone"),
+        ("else-runs", "", "\\iffalse x \\else \\input{sub/gone} \\fi", "sub/gone"),
+        ("included-only", "\\includeonly{sub/gone}", "\\include{sub/gone}", "sub/gone"),
     ] {
         let main_text =
             format!("\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
