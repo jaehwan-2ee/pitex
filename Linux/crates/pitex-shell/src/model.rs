@@ -3326,12 +3326,7 @@ impl WorkspaceModel {
             .iter()
             .map(|s| s.path.clone())
             .chain(dirty)
-            .any(|path| {
-                Path::new(path.raw_value())
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| Self::LIVE_SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-            })
+            .any(|path| Self::is_build_input(Path::new(path.raw_value())))
     }
 
     /// The source-upload entry point for an explicit Save, Save All, manual
@@ -6860,8 +6855,17 @@ impl WorkspaceModel {
     const LIVE_RETRY_MS: u64 = 150;
 
     /// Extensions whose edits can affect a TeX build.
-    const LIVE_SOURCE_EXTENSIONS: [&'static str; 8] =
-        ["tex", "sty", "cls", "bib", "bst", "def", "clo", "lco"];
+    const LIVE_SOURCE_EXTENSIONS: [&'static str; 9] =
+        ["tex", "sty", "cls", "bib", "bst", "def", "clo", "lco", "tikz"];
+
+    /// The one build-input test: live scheduling, the unsaved overrides
+    /// streamed to the helper, their flush key and an explicit Save's
+    /// build all go by it (LX-23).
+    fn is_build_input(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| Self::LIVE_SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+    }
 
     /// The UI installs its monotonic clock (`glib::monotonic_time()/1000`)
     /// so every scheduler call shares one time base; tests inject a cell.
@@ -6928,15 +6932,7 @@ impl WorkspaceModel {
         let Some(snapshot) = self.document_snapshot.as_ref() else {
             return Vec::new();
         };
-        let extension = Path::new(snapshot.path.raw_value())
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if !extension
-            .as_deref()
-            .map(|e| Self::LIVE_SOURCE_EXTENSIONS.contains(&e))
-            .unwrap_or(false)
-        {
+        if !Self::is_build_input(Path::new(snapshot.path.raw_value())) {
             return Vec::new();
         }
         let signature = (snapshot.path.clone(), snapshot.text_revision);
@@ -7051,13 +7047,7 @@ impl WorkspaceModel {
         };
         self.registered_sessions
             .iter()
-            .filter(|session| {
-                Path::new(session.path().raw_value())
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| Self::LIVE_SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-                    .unwrap_or(false)
-            })
+            .filter(|session| Self::is_build_input(Path::new(session.path().raw_value())))
             .map(|session| {
                 let snap = session.snapshot();
                 (
@@ -7111,12 +7101,7 @@ impl WorkspaceModel {
     /// An open session whose extension is one the editor feeds the helper (`LIVE_SOURCE_EXTENSIONS`): its content hash is in the flush key.
     fn is_embedded_key_source(&self, path: &Path) -> bool {
         let Some(root) = self.project_url.as_ref() else { return false };
-        let live_extension = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| Self::LIVE_SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
-            .unwrap_or(false);
-        live_extension
+        Self::is_build_input(path)
             && self.registered_sessions.iter().any(|s| root.join(s.path().raw_value()).as_path() == path)
     }
 
@@ -9548,4 +9533,48 @@ fn finish_uuid_v4(mut bytes: [u8; 16]) -> String {
         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     )
+}
+
+#[cfg(test)]
+mod build_inputs {
+    use super::*;
+
+    /// LX-23: a .tikz an \input pulls in is a build input like a .tex: its
+    /// edit schedules live work, its unsaved text reaches the helper and
+    /// the flush key, and an explicit Save of it builds.
+    #[test]
+    fn a_tikz_source_is_a_build_input_on_every_path() {
+        for (name, input) in [
+            ("figure.tikz", true),
+            ("figs/FIGURE.TikZ", true),
+            ("main.tex", true),
+            ("refs.bib", true),
+            ("notes.md", false),
+            ("figure.tikz.txt", false),
+            ("tikz", false),
+        ] {
+            assert_eq!(WorkspaceModel::is_build_input(Path::new(name)), input, "{name}");
+        }
+        let root = PathBuf::from("/project");
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        let open = |rel: &str| {
+            let file = WorkspaceModel::project_file(&root.join(rel), &root).unwrap();
+            DocumentSession::new(&file, "saved\n".into(), None)
+        };
+        let (notes, figure) = (open("notes.md"), open("figure.tikz"));
+        let draft = figure.apply(DocumentMutation::ReplaceText("unsaved\n".into()), 0).unwrap();
+        model.registered_sessions = vec![notes.clone(), figure];
+        model.document_snapshot = Some(notes.snapshot());
+        assert!(model.save_starts_build(), "a dirty .tikz saved with notes.md builds");
+        let streamed: Vec<_> = model.embedded_sessions().into_iter().map(|(path, _, text, dirty)| (path, text, dirty)).collect();
+        assert_eq!(streamed, [(root.join("figure.tikz"), "unsaved\n".to_string(), true)]);
+        assert!(model.is_embedded_key_source(&root.join("figure.tikz")));
+        assert!(!model.is_embedded_key_source(&root.join("notes.md")));
+
+        model.document_snapshot = Some(draft);
+        let store = SettingsStore::new(crate::settings::Preferences::standard());
+        let _ = model.note_source_edit(&store);
+        assert!(model.live_edit_signature.is_some(), "an edit of the .tikz schedules live work");
+    }
 }
