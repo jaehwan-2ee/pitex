@@ -1597,6 +1597,8 @@ impl TeXProjectResolver {
         // Each `\graphicspath` declaration with the index of its source.
         let mut graphics_scopes: Vec<(usize, Vec<String>)> = Vec::new();
         let mut missing_inputs: Vec<String> = Vec::new();
+        // The `\include` names `\includeonly` lets run, once main sets it.
+        let mut includeonly: Option<Vec<String>> = None;
         let mut unreadable_sources: Vec<PathBuf> = Vec::new();
         // Pages `\includepdf`/`\includesvg` read, looked up like figures:
         // (index into `sources`, name, the extension the command adds).
@@ -1625,11 +1627,17 @@ impl TeXProjectResolver {
             // The commands the build runs, at their offsets: no comment,
             // verbatim body or inline literal argument names a file.
             let stripped = language_core::blank_inert(&parsed.source);
+            if includeonly.is_none() {
+                includeonly = Self::captures(r"\\includeonly\s*\{([^}]*)\}", &stripped).pop().map(|list| {
+                    list.split(',').map(|name| Self::include_name(name)).collect()
+                });
+            }
+            // Where a use may not run, so the file it names may be absent.
+            let unsure = Self::conditional_ranges(&stripped, &lookup);
+            let runs = |at: usize| !unsure.iter().any(|r| r.contains(&at));
             // A file `\IfFileExists` tests may be absent on purpose.
-            let mut optional = HashSet::new();
             for found in conditional.captures_iter(&stripped) {
                 let name = found[2].trim();
-                optional.insert(name.strip_suffix(".tex").unwrap_or(name).to_string());
                 if let Some(target) = Self::find_named(&lookup, name, "tex") {
                     if found.get(1).is_some() {
                         push(target, dirs.clone());
@@ -1638,23 +1646,28 @@ impl TeXProjectResolver {
                     }
                 }
             }
-            let subfiles = scan
-                .extra_links
-                .iter()
-                .filter(|(_, ext)| *ext == "tex")
-                .map(|(name, _)| name.as_str());
-            let plain = plain_input
-                .captures_iter(&stripped)
-                .filter_map(|found| found.get(1))
-                .map(|m| m.as_str());
-            let mut required: Vec<(String, Vec<PathBuf>)> = parsed
+            // Each use as (name, lookup directories, whether it must exist).
+            let source = parsed.source.as_str();
+            let mut required: Vec<(String, Vec<PathBuf>, bool)> = parsed
                 .includes
                 .iter()
-                .map(|inc| inc.target.as_str())
-                .chain(subfiles)
-                .chain(plain)
-                .map(|name| (name.to_string(), dirs.clone()))
+                .map(|inc| {
+                    let at = inc.range.utf8_offset.max(0) as usize;
+                    // `\includeonly` skips every other `\include`.
+                    let skipped = source[at..].strip_prefix("\\include").is_some_and(|rest| {
+                        !rest.starts_with(|c: char| c.is_ascii_alphabetic())
+                            && includeonly
+                                .as_ref()
+                                .is_some_and(|only: &Vec<String>| !only.contains(&Self::include_name(&inc.target)))
+                    });
+                    (inc.target.clone(), dirs.clone(), runs(at) && !skipped)
+                })
                 .collect();
+            let subfiles = Self::captures_at(r"\\subfile\s*\{([^}]+)\}", &stripped);
+            let plain = plain_input
+                .captures_iter(&stripped)
+                .filter_map(|found| Some((found.get(0)?.start(), found.get(1)?.as_str().to_string())));
+            required.extend(subfiles.into_iter().chain(plain).map(|(at, name)| (name, dirs.clone(), runs(at))));
             for found in import.captures_iter(&stripped) {
                 let (path, name) = (Path::new(found[2].trim()), found[3].trim());
                 let from = if found.get(1).is_some() { &dirs[0] } else { &base };
@@ -1664,16 +1677,16 @@ impl TeXProjectResolver {
                     let dirs = std::iter::once(path_dir)
                         .chain(dirs.iter().cloned())
                         .collect();
-                    required.push((path.join(name).to_string_lossy().into_owned(), dirs));
+                    let at = found.get(0).map_or(0, |m| m.start());
+                    required.push((path.join(name).to_string_lossy().into_owned(), dirs, runs(at)));
                 }
             }
-            let is_absent = |name: &str| {
-                !name.contains(['#', '\\']) && !optional.contains(name.strip_suffix(".tex").unwrap_or(name))
-            };
-            for (name, dirs) in required {
+            // A name built from a macro is only known after expansion.
+            let is_absent = |name: &str| !name.contains(['#', '\\']);
+            for (name, dirs, must) in required {
                 if let Some(target) = Self::find_named(&lookup, &name, "tex") {
                     push(target, dirs);
-                } else if is_absent(&name) {
+                } else if must && is_absent(&name) {
                     let name = Self::tex_file_name(&name);
                     if !missing_inputs.contains(&name) {
                         missing_inputs.push(name);
@@ -1688,7 +1701,7 @@ impl TeXProjectResolver {
                 (r"\\(?:verbatiminput|VerbatimInput)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
                 (r"\\inputminted\s*(?:\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}", ""),
             ] {
-                for name in Self::captures(pattern, &stripped) {
+                for (at, name) in Self::captures_at(pattern, &stripped) {
                     let ext = if ext.is_empty() {
                         Path::new(&name).extension().and_then(|e| e.to_str()).unwrap_or("")
                     } else {
@@ -1697,7 +1710,7 @@ impl TeXProjectResolver {
                     if let Some(target) = Self::find_named(&lookup, &name, ext) {
                         listings.push(target.clone());
                         checked.push(target);
-                    } else if is_absent(&name) {
+                    } else if runs(at) && is_absent(&name) {
                         let name = Self::tex_file_name(&name);
                         if !missing_inputs.contains(&name) {
                             missing_inputs.push(name);
@@ -1930,6 +1943,78 @@ impl TeXProjectResolver {
         names.iter().flat_map(|name| directories.iter().map(move |dir| dir.as_ref().join(name)))
             .find(|p| is_readable_file(p))
             .map(|p| Self::read_as(&p))
+    }
+
+    /// An `\include` name as `\includeonly` compares it.
+    fn include_name(name: &str) -> String {
+        let name = Self::tex_file_name(name.trim());
+        name.strip_suffix(".tex").unwrap_or(&name).to_string()
+    }
+
+    /// The ranges of the blanked `source` whose commands may not run: an
+    /// `\iffalse` branch, and each branch of `\IfFileExists{f}{yes}{no}` and
+    /// `\InputIfFileExists` but `yes` when `f` is a project file (one
+    /// found only in TeX's tree is not known here).
+    ///
+    /// shortcut: a conditional is any control word that starts with `if`
+    /// but `\ifthenelse`; `\newif\ifdraft` counts as one. Upgrade to a
+    /// real conditional tracker if a paper trips on it.
+    fn conditional_ranges<P: AsRef<Path>>(source: &str, lookup: &[P]) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        for (at, name) in Self::captures_at(r"\\(?:Input)?IfFileExists\s*\{([^}]*)\}", source) {
+            let after = source[at..].find('}').map_or(source.len(), |n| at + n + 1);
+            let Some((yes, after)) = Self::group_at(source, after) else { continue };
+            let no = Self::group_at(source, after).map(|(no, _)| no);
+            if Self::find_named(lookup, &name, "tex").is_none() {
+                ranges.push(yes);
+            }
+            ranges.extend(no);
+        }
+        let words = regex::Regex::new(r"\\([A-Za-z]+)").unwrap();
+        for start in words.find_iter(source).filter(|m| m.as_str() == "\\iffalse").map(|m| m.start()) {
+            let mut depth = 0usize;
+            let mut end = source.len();
+            for word in words.captures_iter(&source[start + 8..]) {
+                let (whole, name) = (word.get(0).unwrap(), &word[1]);
+                match name {
+                    "fi" | "else" | "or" if depth == 0 => {
+                        end = start + 8 + whole.start();
+                        break;
+                    }
+                    "fi" => depth -= 1,
+                    _ if name.starts_with("if") && name != "ifthenelse" => depth += 1,
+                    _ => {}
+                }
+            }
+            ranges.push(start..end);
+        }
+        ranges
+    }
+
+    /// The `{…}` group at `at` past blanks: its inside and the offset after it.
+    fn group_at(source: &str, at: usize) -> Option<(std::ops::Range<usize>, usize)> {
+        let bytes = source.as_bytes();
+        let open = at + bytes[at..].iter().position(|b| !b.is_ascii_whitespace())?;
+        if bytes[open] != b'{' {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut p = open;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'\\' => p += 1,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((open + 1..p, p + 1));
+                    }
+                }
+                _ => {}
+            }
+            p += 1;
+        }
+        None
     }
 
     /// The file a TeX name reads: TeX drops its quotes, which only let a

@@ -1736,3 +1736,70 @@ fn export_reads_quoted_file_names_with_spaces() {
         other => panic!("{other:?}"),
     }
 }
+
+/// LX-31: whether an input must exist is decided per use. A use TeX skips
+/// (`\iffalse`, an `\include` outside `\includeonly`, the branch of an
+/// `\IfFileExists` that does not run) may name an absent file; a required
+/// use is refused even when another `\IfFileExists` tests the same name,
+/// and the previous archive stays.
+#[test]
+fn export_decides_each_input_use_by_its_own_condition() {
+    for (tag, preamble, body) in [
+        ("iffalse", "", "A\\iffalse \\input{unfinished} \\fi B"),
+        ("iffalse-nested", "", "A\\iffalse \\ifx a b \\input{u} \\fi \\fi B"),
+        ("includeonly", "\\includeonly{included}", "\\include{included}\\include{excluded}"),
+        ("inactive-yes", "", "\\IfFileExists{optional.tex}{\\input{chapter}}{F}"),
+        ("inactive-no", "", "\\IfFileExists{included.tex}{T}{\\input{gone}}"),
+        // TeX's own tree may hold absent.tex, which only TeX can tell: the
+        // export never refuses on a guess (this paper fails in the project
+        // too, so it is not compiled below).
+        ("unsure-no", "", "\\IfFileExists{absent.tex}{T}{\\input{gone}}"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (dir, main) = project(tag, &[("main.tex", &main_text), ("included.tex", "Incbody\n")]);
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        if tag != "unsure-no" {
+            if let Some(text) = read_zip(&zip).as_ref().and_then(compiled_text) {
+                assert!(!text.is_empty(), "{tag}");
+            }
+        }
+    }
+    for (tag, preamble, body, missing) in [
+        ("unrelated-test", "", "\\IfFileExists{gone.tex}{YES}{NO}\\input{gone}", "gone"),
+        ("active-yes", "", "\\IfFileExists{included.tex}{\\input{gone}}{}", "gone"),
+        ("after-iffalse", "", "\\iffalse x \\fi \\input{gone}", "gone"),
+        ("else-runs", "", "\\iffalse x \\else \\input{gone} \\fi", "gone"),
+        ("included-only", "\\includeonly{gone}", "\\include{gone}", "gone"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n{preamble}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
+        let (dir, main) = project(tag, &[("main.tex", &main_text), ("included.tex", "Incbody\n")]);
+        let zip = dir.0.join("out.zip");
+        std::fs::write(&zip, b"previous").unwrap();
+        match export(&dir.0, &main, &zip) {
+            Err(ExportError::Failed(detail)) => assert!(detail.contains(missing), "{tag}: {detail}"),
+            other => panic!("{tag}: {other:?}"),
+        }
+        assert_eq!(std::fs::read(&zip).unwrap(), b"previous", "{tag}");
+    }
+}
+
+/// LX-31 sibling: latexpand expands every `\include`, so a paper that sets
+/// `\includeonly` is not flattened and still prints only what it chose.
+#[test]
+fn export_never_flattens_past_includeonly() {
+    let main_text = "\\documentclass{article}\n\\includeonly{included}\n\\begin{document}\n\\include{included}\n\\include{excluded}\n\\end{document}\n";
+    let (dir, main) = project(
+        "includeonly-flatten",
+        &[("main.tex", main_text), ("included.tex", "Incbody\n"), ("excluded.tex", "Excbody\n")],
+    );
+    let zip = dir.0.join("out.zip");
+    let report = export(&dir.0, &main, &zip).unwrap();
+    assert!(!report.latexpand);
+    let Some(read) = read_zip(&zip) else { return };
+    if let Some(text) = compiled_text(&read) {
+        assert!(text.contains("Incbody") && !text.contains("Excbody"), "{text}");
+    }
+}

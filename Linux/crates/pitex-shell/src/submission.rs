@@ -514,6 +514,11 @@ pub fn flatten(layout: &Layout, bbl: Option<&Path>, path_env: &str) -> Option<St
         if !includes_stay_within_base(text, main_rel_dir, rel.parent().unwrap_or(Path::new(""))) {
             return None;
         }
+        // latexpand expands every `\include`, so `\includeonly` would no
+        // longer choose which ones run.
+        if language_core::blank_inert(text).contains("\\includeonly") {
+            return None;
+        }
         staged_tex.push((name, bytes));
     }
 
