@@ -585,6 +585,7 @@ struct EditorContainerView: NSViewRepresentable {
                 onVimStatusChange?(vimState.status)
                 return false
             }
+            if outcome.refused { NSSound.beep() }
             if let edit = outcome.edit {
                 if textView.shouldChangeText(in: edit.range, replacementString: edit.replacement) {
                     textView.textStorage?.replaceCharacters(in: edit.range, with: edit.replacement)
