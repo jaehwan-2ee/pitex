@@ -10658,17 +10658,26 @@ fn utf16_to_line_col(text: &str, utf16_offset: usize) -> (usize, usize) {
     let mut units = 0usize;
     let mut line = 0usize;
     let mut line_start_units = 0usize;
-    for c in text.chars() {
+    for (byte, c) in text.char_indices() {
         if units >= utf16_offset {
             break;
         }
-        if c == '\n' {
+        // TeX lines, as SyncTeX records them: LF, CRLF and a lone CR each end one.
+        if tex_domain::line_end::ends_line(text.as_bytes(), byte) {
             line += 1;
             line_start_units = units + 1;
         }
         units += c.len_utf16();
     }
     (line, utf16_offset.saturating_sub(line_start_units))
+}
+
+#[cfg(test)]
+#[test]
+fn forward_sync_lines_count_lone_carriage_returns() {
+    assert_eq!(utf16_to_line_col("a\rb\r\nc\nd", 7), (3, 0));
+    assert_eq!(utf16_to_line_col("é\rbc", 4), (1, 2));
+    assert_eq!(utf16_to_line_col("ab\r\n", 3), (0, 3));
 }
 
 /// Go to Line, Go to Definition and Rename Label act on the editor only

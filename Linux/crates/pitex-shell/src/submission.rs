@@ -33,7 +33,7 @@ pub fn strip_comments(source: &str) -> String {
     let mut scan = language_core::TexCommentScan::default();
     let mut out = String::with_capacity(source.len());
     let mut at_top = true;
-    for (start, content_end, end) in language_core::lines_with_breaks(source) {
+    for (start, content_end, end) in tex_domain::line_end::lines_with_breaks(source) {
         let line = &source[start..content_end];
         let in_verbatim = scan.in_verbatim();
         match scan.comment_start(line) {

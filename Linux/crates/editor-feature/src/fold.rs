@@ -4,6 +4,7 @@
 //! verifiable without a display.
 
 use language_core::{marks_of, DeterministicTeXLexer, LanguageToken, Mark, TeXDialect};
+use tex_domain::line_end::ends_line;
 
 /// One foldable region (verbatim `FoldRegion`): `hidden_line_range` is the
 /// closed line range collapsed while folded — everything after the header
@@ -36,9 +37,9 @@ pub fn header_line_for_caret(line: usize, regions: &[FoldRegion]) -> Option<usiz
 pub fn compute_line_starts(text: &str) -> Vec<(usize, usize)> {
     let mut starts = vec![(0usize, 0usize)];
     let mut chars = 0usize;
-    for (byte, c) in text.char_indices() {
+    for (byte, _) in text.char_indices() {
         chars += 1;
-        if c == '\n' {
+        if ends_line(text.as_bytes(), byte) {
             starts.push((byte + 1, chars));
         }
     }
@@ -257,6 +258,15 @@ mod tests {
         assert_eq!(line_index(&starts, 2), 1);
         assert_eq!(line_index(&starts, 4), 1);
         assert_eq!(line_index(&starts, 5), 2);
+    }
+
+    #[test]
+    fn line_starts_and_regions_count_lone_carriage_returns() {
+        // (byte, char) starts: LF, CRLF and a lone CR each end one line.
+        assert_eq!(compute_line_starts("a\rb\r\nc\n\r"), vec![(0, 0), (2, 2), (5, 5), (7, 7), (8, 8)]);
+        assert_eq!(compute_line_starts("é\r"), vec![(0, 0), (3, 2)]);
+        let regions = regions_of("\\begin{document}\rbody\rmore\r\\end{document}\r");
+        assert_eq!((regions[0].header_line, regions[0].hidden_line_range), (0, (1, 3)));
     }
 
     #[test]

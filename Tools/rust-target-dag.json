@@ -95,6 +95,7 @@
   },
   "editor-feature": {
    "dependencies": [
+    "tex-domain",
     "document-session-core",
     "language-core",
     "app-ports"

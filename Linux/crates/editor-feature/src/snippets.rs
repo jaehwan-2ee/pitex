@@ -2,7 +2,9 @@
 //! user snippet library, tab-stop bodies and the Insert → Table / Figure
 //! generators. Offsets here are byte offsets; GtkSourceView runs the session.
 
+use language_core::blank_inert;
 use std::ops::Range;
+use tex_domain::line_end::lines_with_breaks;
 
 /// Tab after `trigger` replaces it with `body`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +97,7 @@ endsnippet
 /// lines and `#` comments between blocks are skipped. A bad block is
 /// reported and dropped; the blocks around it still load.
 pub fn parse_library(text: &str) -> (Vec<Snippet>, Vec<SnippetLibraryError>) {
-    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let lines: Vec<&str> = lines_with_breaks(text).map(|(start, end, _)| &text[start..end]).collect();
     let mut snippets: Vec<Snippet> = Vec::new();
     let mut errors = Vec::new();
     let mut index = 0;
@@ -259,8 +261,8 @@ pub fn figure_snippet(path: &str, width: f64, caption: &str, label: &str, placem
 
 /// Whether a `\usepackage` outside a comment loads booktabs.
 pub fn loads_booktabs(text: &str) -> bool {
-    text.lines().any(|line| {
-        let code = line.split('%').next().unwrap_or_default();
+    // Comments and literals load nothing; LF, CRLF and a lone CR end lines.
+    blank_inert(text).split(['\n', '\r']).any(|code| {
         code.find("\\usepackage").is_some_and(|at| code[at..].contains("booktabs"))
     })
 }
@@ -338,6 +340,8 @@ mod tests {
         }
         // CRLF files parse the same.
         assert_eq!(parse_library(&DEFAULT_SNIPPETS.replace('\n', "\r\n")).0, snippets);
+        // So do classic Mac files, whose lines end in a lone CR.
+        assert_eq!(parse_library(&DEFAULT_SNIPPETS.replace('\n', "\r")).0, snippets);
     }
 
     #[test]
@@ -382,5 +386,10 @@ mod tests {
         assert!(loads_booktabs("\\usepackage[x]{array, booktabs}"));
         assert!(!loads_booktabs("% \\usepackage{booktabs}\n\\toprule"));
         assert!(!loads_booktabs("\\usepackage{array}"));
+        // A `\%` is text, a literal loads nothing and a lone CR ends a comment.
+        assert!(loads_booktabs("50\\% \\usepackage{booktabs}"));
+        assert!(!loads_booktabs("\\verb|\\usepackage{booktabs}|"));
+        assert!(loads_booktabs("% note\r\\usepackage{booktabs}"));
+        assert!(!loads_booktabs("\\usepackage{array}% booktabs\r"));
     }
 }

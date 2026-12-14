@@ -3,6 +3,7 @@
 //! `NSRange`.
 
 use document_session_core::{utf16_len, utf16_to_byte};
+use language_core::inline_literal_end;
 use std::ops::Range;
 
 /// A replacement and the selection to show after it, in UTF-16 units.
@@ -107,13 +108,9 @@ const LIST_ENVIRONMENTS: [&str; 3] = ["itemize", "enumerate", "description"];
 /// no line, which ends the list (LaTeX Workshop). None = plain newline.
 pub fn list_item_newline(text: &str, caret: usize) -> Option<SelectionEdit> {
     let at = utf16_to_byte(text, caret)?;
-    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-    let raw_line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
-    let line_end = if raw_line_end > line_start && text.as_bytes()[raw_line_end - 1] == b'\r' {
-        raw_line_end - 1
-    } else {
-        raw_line_end
-    };
+    // LF, CRLF and a lone CR each end a line.
+    let line_start = text[..at].rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
     let line = &text[line_start..line_end];
     let body = line.trim_start_matches([' ', '\t']);
     let indent = &line[..line.len() - body.len()];
@@ -134,7 +131,7 @@ pub fn list_item_newline(text: &str, caret: usize) -> Option<SelectionEdit> {
 }
 
 /// The innermost `\begin{…}` still open at the end of `text`, skipping `%`
-/// comments; an `\end` closes its matching `\begin` and anything left open inside it.
+/// comments and inline literals; an `\end` closes its matching `\begin` and anything left open inside it.
 fn innermost_environment(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut open = Vec::new();
@@ -142,7 +139,7 @@ fn innermost_environment(text: &str) -> Option<&str> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                     i += 1;
                 }
             }
@@ -150,7 +147,7 @@ fn innermost_environment(text: &str) -> Option<&str> {
                 let rest = &text[i + 1..];
                 let group = rest.strip_prefix("begin{").map(|r| (true, r)).or_else(|| rest.strip_prefix("end{").map(|r| (false, r)));
                 if let Some((begin, after)) = group {
-                    if let Some(len) = after.find(['}', '\n']).filter(|&n| after.as_bytes()[n] == b'}') {
+                    if let Some(len) = after.find(['}', '\n', '\r']).filter(|&n| after.as_bytes()[n] == b'}') {
                         let name = &after[..len];
                         if begin {
                             open.push(name);
@@ -160,6 +157,11 @@ fn innermost_environment(text: &str) -> Option<&str> {
                         i = text.len() - after.len() + len + 1;
                         continue;
                     }
+                }
+                // A literal (`\verb|\begin{x}|`) is printed, not run.
+                if let Some(end) = inline_literal_end(text, i) {
+                    i = end;
+                    continue;
                 }
                 // Skips the escaped character, so `\%` starts no comment.
                 i += 2;
@@ -307,6 +309,21 @@ mod tests {
         assert!(newline_at("\\begin{itemize}\n% \\item a|", "|").is_none());
         // A caret inside the marker keeps the plain newline.
         assert!(newline_at("\\begin{itemize}\n\\it|em a", "|").is_none());
+    }
+
+    #[test]
+    fn return_reads_lone_carriage_returns_and_literals_like_tex() {
+        // A lone CR ends the comment and the item's line.
+        assert!(newline_at("\\begin{itemize}% c\r\\item a|", "|").is_some());
+        assert!(newline_at("% \\begin{itemize}\r\\item a|", "|").is_none());
+        assert!(newline_at("\\begin{itemize}\r\\item a|\rnext", "|").is_some());
+        assert!(newline_at("\\item x\r\\begin{itemize}\r\\item a|", "|").is_some());
+        // An environment name does not run across a lone CR.
+        assert!(newline_at("\\begin{itemize}\r\\begin{tab\r}\r\\item a|", "|").is_some());
+        // A literal prints its `\begin`, `\end` and `%`.
+        assert!(newline_at("\\begin{itemize}\n\\verb+\\end{itemize}+\n\\item a|", "|").is_some());
+        assert!(newline_at("\\verb+\\begin{itemize}+\n\\item a|", "|").is_none());
+        assert!(newline_at("\\lstinline{%}\\begin{itemize}\n\\item a|", "|").is_some());
     }
 
     #[test]

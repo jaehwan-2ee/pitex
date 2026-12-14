@@ -370,6 +370,21 @@ fn scan_skips_comments_verb_and_verbatim() {
 }
 
 #[test]
+fn scan_skips_inline_listings_and_starred_verb_and_ends_an_unclosed_verb_at_its_line() {
+    for terminator in ["\n", "\r", "\r\n"] {
+        let source = [
+            "\\lstinline|\\newcommand{\\listing}{x}|",
+            "\\lstinline[language=TeX]{\\newcommand{\\braced}{x}}",
+            "\\verb*!\\newcommand{\\starred}{x}!",
+            "\\verb|unclosed",
+            "\\newcommand{\\live}{x}",
+        ]
+        .join(terminator);
+        assert_eq!(CompletionVocabulary::scan(&source).commands, keys(&["live"]), "{terminator:?}");
+    }
+}
+
+#[test]
 fn command_completions_cover_symbols_packages_and_project_macros() {
     let none = CompletionVocabulary::default();
     assert_eq!(complete("\\alp", &none), ["\\alph", "\\alpha"]);

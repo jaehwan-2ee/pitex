@@ -228,6 +228,7 @@ dependencies = [
  "language-core",
  "serde",
  "serde_json",
+ "tex-domain",
 ]
 
 [[package]]

@@ -32,12 +32,25 @@ fn lacheck_keeps_only_the_checked_file_including_windows_paths() {
          \"{checked}\", line 12: <- unmatched \"\\end{{itemize}}\": here\r\n"
     );
     assert_eq!(
-        parse_lacheck(&output, "main.tex", checked),
+        parse_lacheck(&output, "main.tex", checked, &"x\n".repeat(20)),
         vec![
             issue(0, BuildIssueSeverity::Warning, "lacheck: perhaps you should insert a `~' before \"\\ref\"", "main.tex", 3, None),
             issue(2, BuildIssueSeverity::Warning, "lacheck: <- unmatched \"\\end{itemize}\": here", "main.tex", 12, None),
         ]
     );
+}
+
+/// chktex and lacheck count LF-ended lines; issues name the TeX line (LF,
+/// CRLF and a lone CR each end one) that jumps and the gutter use.
+#[test]
+fn tool_lines_become_tex_lines_in_files_with_lone_carriage_returns() {
+    let text = "a\rb\nc é x\r\nd\re f\n";
+    let output = "2:5:Warning:1:x\n1:3:Warning:1:b\n3:1:Warning:1:d\n3:4:Warning:1:f\n9:1:Warning:1:past\n";
+    let places: Vec<_> = parse_chktex(output, "a.tex", text).iter().map(|i| [i.line.unwrap(), i.column.unwrap()]).collect();
+    assert_eq!(places, [[3, 3], [2, 0], [4, 0], [5, 1], [9, 0]]);
+    let lacheck = "\"t.tex\", line 2: c\n\"t.tex\", line 3: d\n\"t.tex\", line 7: past\n";
+    let lines: Vec<_> = parse_lacheck(lacheck, "a.tex", "t.tex", text).iter().map(|i| i.line.unwrap()).collect();
+    assert_eq!(lines, [3, 4, 7]);
 }
 
 #[test]
@@ -46,6 +59,10 @@ fn caret_keeps_its_line_across_formatting() {
     assert_eq!(caret_offset(1, 13, formatted), formatted.find("\nend").unwrap());
     assert_eq!(caret_offset(1, 1, formatted), 3);
     assert_eq!(caret_offset(2, 3, "a"), 1);
+    // A lone CR ends a line, and a CRLF is one break (char offsets).
+    assert_eq!(caret_offset(1, 1, "a\r\nbc\nd"), 4);
+    assert_eq!(caret_offset(2, 1, "a\nb\rd"), 5);
+    assert_eq!(caret_offset(2, 0, "é\r\r"), 3);
 }
 
 #[cfg(unix)]

@@ -265,6 +265,78 @@ fn inline_literal_arguments_name_no_include_or_reference() {
     assert!(snapshot.references.is_empty());
 }
 
+/// The lexer reads an inline literal as TeX does: one text token, so a
+/// `%`, `$` or brace in it starts no comment, math or group.
+#[test]
+fn the_lexer_reads_an_inline_literal_as_one_text_token() {
+    let kinds = |source: &str| -> Vec<(String, String)> {
+        DeterministicTeXLexer::tokenize(source, TeXDialect::Latex)
+            .into_iter()
+            .map(|t| {
+                let text = source[t.range.utf8_offset as usize..t.range.end_utf8_offset() as usize].to_string();
+                let kind = match t.kind {
+                    LanguageTokenKind::ControlSequence(_) => "cs",
+                    LanguageTokenKind::Comment(_) => "comment",
+                    LanguageTokenKind::Text(_) => "text",
+                    LanguageTokenKind::Math(_) => "math",
+                    LanguageTokenKind::Whitespace(_) => "space",
+                    LanguageTokenKind::LeftBrace => "{",
+                    LanguageTokenKind::RightBrace => "}",
+                    _ => "other",
+                };
+                (kind.to_string(), text)
+            })
+            .collect()
+    };
+    let pairs = |list: &[(&str, &str)]| list.iter().map(|(k, t)| (k.to_string(), t.to_string())).collect::<Vec<_>>();
+    assert_eq!(
+        kinds("\\verb|50%| $x$"),
+        pairs(&[("cs", "\\verb"), ("text", "|50%|"), ("space", " "), ("math", "$x$")])
+    );
+    assert_eq!(
+        kinds("\\lstinline[k]{%}{x}"),
+        pairs(&[("cs", "\\lstinline"), ("text", "[k]{%}"), ("{", "{"), ("text", "x"), ("}", "}")])
+    );
+    // A multi-byte delimiter closes on the same character.
+    assert_eq!(
+        kinds("\\verb\u{1F600}%\u{1F601}$\u{1F600} %c"),
+        pairs(&[("cs", "\\verb"), ("text", "\u{1F600}%\u{1F601}$\u{1F600}"), ("space", " "), ("comment", "%c")])
+    );
+    // An unclosed literal ends at its line: LF, CRLF or a lone CR.
+    for terminator in ["\n", "\r", "\r\n"] {
+        let source = format!("\\verb*+%{terminator}$x$");
+        assert_eq!(
+            kinds(&source),
+            pairs(&[("cs", "\\verb"), ("text", "*+%"), ("space", terminator), ("math", "$x$")]),
+            "{terminator:?}"
+        );
+    }
+    // `\verb` with no delimiter on its line, and TikZ's `\path`, are no literal.
+    assert_eq!(kinds("\\verb\n%c"), pairs(&[("cs", "\\verb"), ("space", "\n"), ("comment", "%c")]));
+    assert_eq!(kinds("\\path (a) % c"), pairs(&[("cs", "\\path"), ("space", " "), ("{", "("), ("text", "a"), ("}", ")"), ("space", " "), ("comment", "% c")]));
+    // `\verbatim` is another command.
+    assert_eq!(kinds("\\verbatim%c"), pairs(&[("cs", "\\verbatim"), ("comment", "%c")]));
+}
+
+/// The structure parser agrees with the lexer on literal spans across every
+/// line ending.
+#[test]
+fn inline_listings_are_literal_and_an_unclosed_verb_ends_at_its_line() {
+    for terminator in ["\n", "\r", "\r\n"] {
+        let source = [
+            "\\lstinline|\\label{fake}\\input{fake}|",
+            "\\lstinline[language=TeX]{\\ref{fake}} \\verb*+\\cite{fake}+",
+            "\\verb|unclosed \\ref{fake}",
+            "\\label{real}\\input{chapter}",
+        ]
+        .join(terminator);
+        let snapshot = LanguageFileSnapshot::new("main.tex", 1, &source, TeXDialect::Latex).unwrap();
+        let keys: Vec<&str> = snapshot.references.iter().map(|r| r.key.as_str()).collect();
+        let includes: Vec<&str> = snapshot.includes.iter().map(|i| i.target.as_str()).collect();
+        assert_eq!((keys, includes), (vec!["real"], vec!["chapter"]), "{terminator:?}");
+    }
+}
+
 #[test]
 fn missing_duplicates_cycles_and_malformed_groups_are_explicit_and_stable() {
     let a = LanguageFileSnapshot::new(

@@ -6,7 +6,8 @@
 //! An anchor is a token that follows a token holding a line break. The
 //! lexer carries no state between tokens, and no token reads past the
 //! start of the next one except an unmatched math opener, whose closer
-//! search reads to the end of the text. So lexing restarts at an anchor
+//! search reads to the end of the text. An inline literal's search stops
+//! at its line's end. So lexing restarts at an anchor
 //! before the edit (before the first unmatched opener when the edit could
 //! close it), and stops at an anchor past the edit where the old lex had
 //! one with the same prose state: from there the old tokens, marks and
@@ -19,6 +20,7 @@
 
 use crate::{DeterministicTeXLexer, LanguageToken, LanguageTokenKind, ProseEvent, ProseScanner, ProseState, SourceRange, TeXDialect};
 use std::ops::Range;
+use tex_domain::line_end::ends_line;
 
 /// Tokens per chunk before the next anchor may start a new one.
 const CHUNK_TOKENS: usize = 512;
@@ -212,8 +214,9 @@ fn build(
         }
         anchor = holds_line_break(text, token);
         if anchor {
-            let bytes = &text.as_bytes()[at..token.range.end_utf8_offset() as usize];
-            chunk.line_starts.extend(bytes.iter().enumerate().filter(|(_, b)| **b == b'\n').map(|(i, _)| relative + i + 1));
+            // LF, CRLF and a lone CR each end a line, as in the GTK buffer.
+            let end = token.range.end_utf8_offset() as usize;
+            chunk.line_starts.extend((at..end).filter(|&i| ends_line(text.as_bytes(), i)).map(|i| i - chunk.start + 1));
         }
         chunk.tokens.push(shifted(token, -(chunk.start as isize)));
     }
@@ -303,12 +306,9 @@ impl SyntaxIndex {
                 }
             }
         }
-        let mut first = self.chunks.partition_point(|chunk| chunk.start <= limit).saturating_sub(1);
-        // A `\verb` skip running into the edit (or to the end, its delimiter
-        // missing) could end elsewhere now.
-        while first > 0 && self.chunks[first].state.skip_end(self.chunks[first].start) >= edit_start {
-            first -= 1;
-        }
+        // An inline literal (`\verb|…|`) ends on its line, so no skip runs
+        // from a chunk before this one into the edit.
+        let first = self.chunks.partition_point(|chunk| chunk.start <= limit).saturating_sub(1);
         let restart = self.chunks[first].start;
         let state = self.chunks[first].state.resumed_at(restart);
         let chunks = &self.chunks;
@@ -661,7 +661,7 @@ fn environment_command_span(bytes: &[u8], start: usize) -> Option<Range<usize>> 
     }
     i += 1;
     while i < bytes.len() && bytes[i] != b'}' {
-        if bytes[i] == b'\n' {
+        if matches!(bytes[i], b'\n' | b'\r') {
             return None;
         }
         i += 1;

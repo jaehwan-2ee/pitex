@@ -10,6 +10,7 @@
 //! as printed. Then no `%` on it is a comment and nothing on it is cut.
 
 use std::ops::Range;
+use tex_domain::line_end::lines_with_breaks;
 
 /// Environments whose body TeX prints as is, `%` included.
 pub const VERBATIM_ENVIRONMENTS: [&str; 10] = [
@@ -58,13 +59,9 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
     if bytes.get(at) != Some(&b'\\') {
         return None;
     }
-    let line_end = bytes[at..]
-        .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
-        .map_or(bytes.len(), |n| at + n);
-    let name_end = (at + 1..line_end)
+    let name_end = (at + 1..bytes.len())
         .find(|&i| !bytes[i].is_ascii_alphabetic())
-        .unwrap_or(line_end);
+        .unwrap_or(bytes.len());
     // (star, options, language group, brace rule)
     let (star, options, language, brace) = match &text[at + 1..name_end] {
         "verb" => (true, false, false, Brace::Char),
@@ -75,6 +72,11 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
         "href" => (false, false, false, Brace::Only),
         _ => return None,
     };
+    // Found only after the name matched: the lexer asks at every command.
+    let line_end = bytes[name_end..]
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .map_or(bytes.len(), |n| name_end + n);
     let blanks = |mut p: usize| {
         while p < line_end && matches!(bytes[p], b' ' | b'\t') {
             p += 1;
@@ -230,32 +232,6 @@ fn environment<'a>(line: &'a str, p: usize, keyword: &str) -> Option<(&'a str, u
     let after = after.trim_start_matches([' ', '\t']).strip_prefix('{')?;
     let name = &after[..after.find('}')?];
     Some((name, line.len() - after.len() + name.len() + 1))
-}
-
-/// Each line of `text` as (start, end of content, end with its break). A
-/// break is `\n`, `\r\n` or a lone `\r`.
-pub fn lines_with_breaks(text: &str) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    std::iter::from_fn(move || {
-        if start >= bytes.len() {
-            return None;
-        }
-        let content_end = bytes[start..]
-            .iter()
-            .position(|&b| b == b'\n' || b == b'\r')
-            .map_or(bytes.len(), |n| start + n);
-        let mut end = content_end;
-        if bytes.get(end) == Some(&b'\r') {
-            end += 1;
-        }
-        if bytes.get(end) == Some(&b'\n') {
-            end += 1;
-        }
-        let line = (start, content_end, end);
-        start = end;
-        Some(line)
-    })
 }
 
 /// The byte ranges of `text` TeX never runs as commands: comments (from

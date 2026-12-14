@@ -1190,7 +1190,9 @@ fn scan_tex_directives(source: &str, need_stripped: bool) -> (bool, String) {
                 }
             }
             let name = &source[start + 1..index];
-            if name == "(" || name == "[" {
+            if let Some(end) = language_core::inline_literal_end(source, start) {
+                index = end;
+            } else if name == "(" || name == "[" {
                 let (closer, slot) = if name == "(" { (b')', 0) } else { (b']', 1) };
                 if !missing_math_closers[slot] {
                     let mut scan = index;
@@ -4069,28 +4071,30 @@ impl WorkspaceModel {
         let (range_start16, range_len16) = line_range_utf16(text, loc, len);
         let (b0, b1) = utf16_range_to_bytes(text, range_start16, range_len16);
         let block = &text[b0..b1];
-        let lines: Vec<&str> = block.split('\n').collect();
-        let content_lines: Vec<&&str> = lines.iter().filter(|l| !l.trim().is_empty()).collect();
+        // (content, break) of each line: LF, CRLF and a lone CR each end one.
+        let lines: Vec<(&str, &str)> = tex_domain::line_end::lines_with_breaks(block)
+            .map(|(start, content_end, end)| (&block[start..content_end], &block[content_end..end]))
+            .collect();
+        let content_lines: Vec<&str> = lines.iter().map(|(line, _)| *line).filter(|l| !l.trim().is_empty()).collect();
         let all_commented = !content_lines.is_empty()
             && content_lines.iter().all(|l| l.trim_start().starts_with('%'));
-        let transformed = lines
+        let transformed: String = lines
             .iter()
-            .map(|line| {
+            .map(|&(line, line_break)| {
                 if line.trim().is_empty() {
-                    return line.to_string();
+                    return format!("{line}{line_break}");
                 }
                 // Comment adds a bare `%`, so uncomment removes only that:
                 // toggling twice gives back the exact line.
                 if all_commented {
                     if let Some(idx) = line.find('%') {
-                        return format!("{}{}", &line[..idx], &line[idx + 1..]);
+                        return format!("{}{}{line_break}", &line[..idx], &line[idx + 1..]);
                     }
-                    return line.to_string();
+                    return format!("{line}{line_break}");
                 }
-                format!("%{line}")
+                format!("%{line}{line_break}")
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect();
         Some((range_start16..range_start16 + range_len16, transformed))
     }
 
@@ -5294,9 +5298,9 @@ impl WorkspaceModel {
             return Some(if openable(&file) { Definition::External(file) } else { missing });
         }
         let (line, column) = retained.index.snapshots.get(&location.source_id).map_or((1, 0), |snapshot| {
-            let before = &snapshot.source[..location.range.utf8_offset as usize];
-            let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-            (before.matches('\n').count() + 1, before[line_start..].chars().count())
+            let offset = location.range.utf8_offset as usize;
+            let (line, line_start) = tex_domain::line_end::line_at(&snapshot.source, offset);
+            (line + 1, snapshot.source[line_start..offset].chars().count())
         });
         Some(Definition::Source(file, line, column))
     }
@@ -6005,7 +6009,7 @@ impl WorkspaceModel {
             .into_iter()
             .map(|entry| {
                 let offset = entry.range.utf8_offset as usize;
-                line += text.as_bytes()[counted..offset].iter().filter(|&&b| b == b'\n').count();
+                line += (counted..offset).filter(|&i| tex_domain::line_end::ends_line(text.as_bytes(), i)).count();
                 counted = offset;
                 BibliographyItem {
                     entry,
@@ -6345,11 +6349,9 @@ impl WorkspaceModel {
         };
         let cursor = self.editor_selection.0.min(utf16_len(&text));
         let b0 = utf16_range_to_bytes(&text, cursor, 0).0;
-        let line = text[..b0].bytes().filter(|b| *b == b'\n').count() + 1;
-        let column = text[..b0]
-            .rfind('\n')
-            .map(|i| utf16_len(&text[i + 1..b0]))
-            .unwrap_or(cursor);
+        // TeX lines, as SyncTeX records them: LF, CRLF and a lone CR each end one.
+        let (line, line_start) = tex_domain::line_end::line_at(&text, b0);
+        let (line, column) = (line + 1, utf16_len(&text[line_start..b0]));
         self.sync_forward_at(line, column);
     }
 
@@ -8759,15 +8761,14 @@ pub fn utf16_range_to_bytes(text: &str, offset16: usize, len16: usize) -> (usize
 /// intersecting [loc, loc+len), including the trailing line terminator.
 fn line_range_utf16(text: &str, loc: usize, len: usize) -> (usize, usize) {
     let (b0, b1) = utf16_range_to_bytes(text, loc, len);
-    let line_start_byte = text[..b0].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    // NSString's line terminators include a lone CR, as TeX's do.
+    let line_start_byte = tex_domain::line_end::line_at(text, b0).1;
     // The last byte of the range (or the caret position). It may sit inside a
     // character, so the newline search is bytewise.
     let probe = if b1 > b0 { b1 - 1 } else { b0 };
-    let line_end_byte = text.as_bytes()[probe..]
-        .iter()
-        .position(|b| *b == b'\n')
-        .map(|i| probe + i + 1)
-        .unwrap_or(text.len());
+    let line_end_byte = (probe..text.len())
+        .find(|&i| tex_domain::line_end::ends_line(text.as_bytes(), i))
+        .map_or(text.len(), |i| i + 1);
     // Convert byte range back to UTF-16 units.
     let start16 = utf16_len(&text[..line_start_byte]);
     let len16 = utf16_len(&text[line_start_byte..line_end_byte]);
@@ -9442,6 +9443,24 @@ mod line_comment {
         assert_eq!(toggled("%alpha\n%beta", (0, 8)), (0..12, "alpha\nbeta".into()));
     }
 
+    /// A lone CR ends a line like LF and CRLF, and each line keeps its break.
+    #[test]
+    fn lone_carriage_returns_end_toggled_lines() {
+        assert_eq!(toggled("alpha\rbeta", (2, 0)), (0..6, "%alpha\r".into()));
+        assert_eq!(toggled("alpha\rbeta", (6, 0)), (6..10, "%beta".into()));
+        assert_eq!(toggled("a\rb\r\nc", (0, 7)), (0..7, "%a\r%b\r\n%c".into()));
+        assert_eq!(toggled("%a\r%b\n", (0, 6)), (0..6, "a\rb\n".into()));
+        // A caret between the CR and LF of a CRLF is on the line they end.
+        assert_eq!(toggled("ab\r\ncd", (3, 0)), (0..4, "%ab\r\n".into()));
+    }
+
+    #[test]
+    fn jump_lines_count_lone_carriage_returns() {
+        let items = WorkspaceModel::bibliography_items_in("@a{x,}\r@b{y,}\r\n\r@c{z,}", Path::new("/p/r.bib"), "r.bib");
+        assert_eq!(items.iter().map(|i| i.line).collect::<Vec<_>>(), [1, 2, 4]);
+        assert_eq!(super::line_range_utf16("x\ry\rz", 2, 0), (2, 2));
+    }
+
     /// LW-30: Toggle Line Comment inserts a bare `%`, so a second toggle
     /// gives back the exact bytes, indentation and comment spacing included.
     #[test]
@@ -9454,6 +9473,7 @@ mod line_comment {
             "    a\n\tb\n\n  c",
             "\\begin{verbatim}\n    indented example\n\\end{verbatim}",
             "% a comment\n%  two spaces",
+            "a\rb\r\nc\n\rd",
         ] {
             let all = |text: &str| (0, text.encode_utf16().count());
             let (range, once) = toggled(text, all(text));
@@ -9564,6 +9584,9 @@ mod build_log_cap {
             "\\begin{foo$bar}\n% \\subfile{commented}\n\\documentclass{article}\n$",
             "\\begin{foo%bar}\n\\documentclass{article}",
             "\\begin{\\documentclass}",
+            "\\verb|% \\documentclass| \\lstinline{$}% real\n\\documentclass{x}",
+            "\\lstinline[k]!$\\documentclass! $x$ % c\r\\url{a%b}",
+            "\\verb|unclosed % \\documentclass\r% c\r\n\\verb*+$+ $y",
         ];
         for source in cases {
             let tokens = language_core::DeterministicTeXLexer::tokenize(source, language_core::TeXDialect::Latex);

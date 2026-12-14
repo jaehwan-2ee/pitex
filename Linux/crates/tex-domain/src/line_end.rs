@@ -11,6 +11,17 @@ pub fn ends_line(bytes: &[u8], at: usize) -> bool {
     }
 }
 
+/// The 0-based line holding byte `offset` of `text`, and where it starts.
+pub fn line_at(text: &str, offset: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let offset = offset.min(bytes.len());
+    let mut line = (0, 0);
+    for i in (0..offset).filter(|&i| ends_line(bytes, i)) {
+        line = (line.0 + 1, i + 1);
+    }
+    line
+}
+
 /// Each line of `text` as (start, end of content, end with its break).
 pub fn lines_with_breaks(text: &str) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
     let bytes = text.as_bytes();
@@ -52,5 +63,13 @@ mod tests {
         assert!(!ends_line(b"x", 0) && !ends_line(b"", 0));
         assert_eq!(lines_with_breaks("").count(), 0);
         assert_eq!(lines_with_breaks("a\r").map(|l| l.2).collect::<Vec<_>>(), [2]);
+        assert_eq!(line_at(text, 0), (0, 0));
+        assert_eq!(line_at(text, 6), (2, 5));
+        // An offset between the CR and LF of a CRLF is still on its line.
+        assert_eq!(line_at(text, 3), (1, 2));
+        assert_eq!(line_at(text, 4), (1, 2));
+        assert_eq!(line_at(text, 9), (4, 9));
+        assert_eq!(line_at(text, 10), (5, 10));
+        assert_eq!(line_at(text, 99), (5, 10));
     }
 }

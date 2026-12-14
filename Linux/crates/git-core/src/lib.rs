@@ -1572,8 +1572,8 @@ pub fn gutter_diff(head: &str, current: &str) -> std::collections::BTreeMap<usiz
     if head == current {
         return marks;
     }
-    let old_lines: Vec<&str> = head.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let new_lines: Vec<&str> = current.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let old_lines: Vec<&str> = lines_keeping_breaks(head).into_iter().map(without_break).collect();
+    let new_lines: Vec<&str> = lines_keeping_breaks(current).into_iter().map(without_break).collect();
     if old_lines == new_lines {
         return marks;
     }
@@ -1808,11 +1808,34 @@ pub enum GitConflictChoice {
     Both,
 }
 
+/// `text` cut after each line break, each line keeping its own: LF, CRLF
+/// and a lone CR each end one, as in TeX and the editor. The last line,
+/// empty after a final break, has none. GitCore has no dependencies, so it
+/// inlines `tex_domain::line_end`'s rule.
+fn lines_keeping_breaks(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
+            lines.push(&text[start..=i]);
+            start = i + 1;
+        }
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
+/// `line` without its line break.
+fn without_break(line: &str) -> &str {
+    line.strip_suffix("\r\n").or_else(|| line.strip_suffix(['\n', '\r'])).unwrap_or(line)
+}
+
 pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
     if !text.contains("<<<<<<<") {
         return Vec::new();
     }
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines = lines_keeping_breaks(text);
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -1823,7 +1846,7 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
             let mut end: Option<usize> = None;
             let mut j = i + 1;
             while j < lines.len() {
-                let raw = lines[j].trim_end_matches('\r');
+                let raw = without_break(lines[j]);
                 if raw.starts_with("<<<<<<<") {
                     break;
                 }
@@ -1839,8 +1862,8 @@ pub fn find_conflict_blocks(text: &str) -> Vec<GitConflictBlock> {
             }
             if let (Some(sep_line), Some(end_line)) = (sep, end) {
                 let current_end = base.unwrap_or(sep_line);
-                let current = lines[start + 1..current_end].join("\n");
-                let incoming = lines[sep_line + 1..end_line].join("\n");
+                let current = without_break(&lines[start + 1..current_end].concat()).to_string();
+                let incoming = without_break(&lines[sep_line + 1..end_line].concat()).to_string();
                 blocks.push(GitConflictBlock {
                     start_line: start,
                     current_end,
@@ -1866,38 +1889,25 @@ pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConfli
         .iter()
         .find(|b| caret_line >= b.start_line && caret_line <= b.end_line)
         .or_else(|| blocks.first())?;
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
-    out.extend_from_slice(&lines[..block.start_line]);
+    let lines = lines_keeping_breaks(text);
+    let mut out: Vec<&str> = lines[..block.start_line].to_vec();
     let has_current = block.start_line + 1 < block.current_end;
     let has_incoming = block.sep_line + 1 < block.end_line;
-    match choice {
-        GitConflictChoice::Current => {
-            if has_current {
-                out.extend(block.current.split('\n'));
-            }
-        }
-        GitConflictChoice::Incoming => {
-            if has_incoming {
-                out.extend(block.incoming.split('\n'));
-            }
-        }
-        GitConflictChoice::Both => {
-            if has_current {
-                out.extend(block.current.split('\n'));
-            }
-            if has_incoming {
-                out.extend(block.incoming.split('\n'));
-            }
-        }
+    if has_current && matches!(choice, GitConflictChoice::Current | GitConflictChoice::Both) {
+        out.extend_from_slice(&lines[block.start_line + 1..block.current_end]);
     }
-    if block.end_line + 1 == lines.len() && !lines[block.end_line].ends_with('\r') {
-        if let Some(last) = out.last_mut() {
-            *last = last.trim_end_matches('\r');
-        }
+    if has_incoming && matches!(choice, GitConflictChoice::Incoming | GitConflictChoice::Both) {
+        out.extend_from_slice(&lines[block.sep_line + 1..block.end_line]);
     }
     out.extend_from_slice(&lines[block.end_line + 1..]);
-    Some(out.join("\n"))
+    // An end marker on the text's last line had no break: the text keeps
+    // ending without one.
+    if block.end_line + 1 == lines.len() {
+        if let Some(last) = out.last_mut() {
+            *last = without_break(last);
+        }
+    }
+    Some(out.concat())
 }
 
 #[cfg(test)]
@@ -2600,5 +2610,28 @@ mod tests {
         assert_eq!(resolve_conflict_at_line(crlf, 2, GitConflictChoice::Current).unwrap(), "before\r\nours line\r\nafter\r\n");
         assert_eq!(resolve_conflict_at_line(crlf, 2, GitConflictChoice::Incoming).unwrap(), "before\r\ntheirs line\r\nafter\r\n");
         assert_eq!(resolve_conflict_at_line(crlf, 0, GitConflictChoice::Both).unwrap(), "before\r\nours line\r\ntheirs line\r\nafter\r\n");
+    }
+
+    /// Gutter and conflict lines count a lone CR like the editor does, and
+    /// a resolved block keeps every line's own break.
+    #[test]
+    fn gutter_and_conflict_lines_count_lone_carriage_returns_like_the_editor() {
+        // Line 2 changed in a classic Mac file; line breaks alone are no change.
+        let marks = gutter_diff("a\rb\rc\r", "a\rb\rC\r");
+        assert_eq!(marks.into_iter().collect::<Vec<_>>(), [(2, GitGutterMark::Modified)]);
+        assert!(gutter_diff("a\rb\n", "a\r\nb\r").is_empty());
+
+        let mac = "x\r<<<<<<< HEAD\rours\r=======\rtheirs\r>>>>>>> b\ry\r";
+        let blocks = find_conflict_blocks(mac);
+        assert_eq!((blocks[0].start_line, blocks[0].sep_line, blocks[0].end_line), (1, 3, 5));
+        assert_eq!((blocks[0].current.as_str(), blocks[0].incoming.as_str()), ("ours", "theirs"));
+        assert_eq!(resolve_conflict_at_line(mac, 2, GitConflictChoice::Both).unwrap(), "x\rours\rtheirs\ry\r");
+        // Mixed endings: each kept line keeps its own break.
+        let mixed = "x\n<<<<<<< HEAD\r\nours\r=======\ntheirs\r\n>>>>>>> b\ny";
+        assert_eq!(resolve_conflict_at_line(mixed, 1, GitConflictChoice::Both).unwrap(), "x\nours\rtheirs\r\ny");
+        // An end marker on the last line, with no break, leaves none behind.
+        let last = "x\r<<<<<<< HEAD\rours\r=======\r>>>>>>> b";
+        assert_eq!(resolve_conflict_at_line(last, 1, GitConflictChoice::Current).unwrap(), "x\rours");
+        assert_eq!(resolve_conflict_at_line(last, 1, GitConflictChoice::Incoming).unwrap(), "x");
     }
 }

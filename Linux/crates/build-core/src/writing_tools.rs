@@ -9,6 +9,7 @@ use crate::{
     ProcessRunnerError, ProcessStopReason, ProcessTermination, WorkingDirectoryPolicy,
 };
 use std::path::Path;
+use tex_domain::line_end::{ends_line, lines_with_breaks};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -61,7 +62,7 @@ pub fn lint(
         Ok((output, _)) => Ok(parse_chktex(&output, relative_path, text)),
         Err(WritingToolFailure::NotInstalled) => {
             let (output, file) = run(&[LACHECK], text, document, environment)?;
-            Ok(parse_lacheck(&output, relative_path, &file))
+            Ok(parse_lacheck(&output, relative_path, &file, text))
         }
         Err(failure) => Err(failure),
     }
@@ -76,43 +77,77 @@ pub fn format(text: &str, document: &Path, environment: &EnvironmentPolicy) -> R
 /// `line`, `column` clamped to that line.
 pub fn caret_offset(line: usize, column: usize, formatted: &str) -> usize {
     let mut start = 0;
-    for (index, text) in formatted.split('\n').enumerate() {
-        let length = text.trim_end_matches('\r').chars().count();
+    for (index, (line_start, content_end, end)) in lines_with_breaks(formatted).enumerate() {
         if index == line {
-            return start + column.min(length);
+            return start + column.min(formatted[line_start..content_end].chars().count());
         }
-        start += text.chars().count() + 1;
+        start += formatted[line_start..end].chars().count();
     }
     formatted.chars().count()
 }
 
+/// chktex and lacheck read lines with fgets, so their line N ends at the
+/// Nth LF, while issues name TeX lines (LF, CRLF and a lone CR each end
+/// one) as every jump does.
+struct ToolLines<'a> {
+    text: &'a str,
+    /// Byte offset where each LF-ended line starts.
+    feed_starts: Vec<usize>,
+    /// Byte offset where each TeX line starts.
+    tex_starts: Vec<usize>,
+}
+
+impl<'a> ToolLines<'a> {
+    fn new(text: &'a str) -> Self {
+        let bytes = text.as_bytes();
+        let starts = |ends: &dyn Fn(usize) -> bool| std::iter::once(0).chain((0..bytes.len()).filter(|&i| ends(i)).map(|i| i + 1)).collect();
+        Self { text, feed_starts: starts(&|i| bytes[i] == b'\n'), tex_starts: starts(&|i| ends_line(bytes, i)) }
+    }
+
+    /// The 1-based TeX line and 0-based `char` column of a tool's 1-based
+    /// `line` and 1-based byte `column`; a line past the text stays as the
+    /// tool gave it.
+    fn place(&self, line: usize, column: usize) -> (i64, i64) {
+        let Some(&start) = line.checked_sub(1).and_then(|l| self.feed_starts.get(l)) else { return (line as i64, 0) };
+        let mut offset = start;
+        for c in self.text[start..].chars() {
+            if c == '\n' || offset + c.len_utf8() - start >= column {
+                break;
+            }
+            offset += c.len_utf8();
+        }
+        let tex_line = self.tex_starts.partition_point(|&s| s <= offset) - 1;
+        (tex_line as i64 + 1, self.text[self.tex_starts[tex_line]..offset].chars().count() as i64)
+    }
+}
+
 /// chktex `-f "%l:%c:%k:%n:%m\n"` lines; the message may hold colons. Its
-/// one-based byte columns become char offsets in the lines of `text`.
+/// line and one-based byte column become a TeX line and char column of `text`.
 pub fn parse_chktex(output: &str, file: &str, text: &str) -> Vec<BuildIssueRecord> {
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines = ToolLines::new(text);
     output
         .lines()
         .enumerate()
         .filter_map(|(index, line)| {
             let fields: Vec<&str> = line.splitn(5, ':').collect();
             let &[number, column, kind, id, message] = fields.as_slice() else { return None };
-            let (number, column): (usize, usize) = (number.parse().ok()?, column.parse().ok()?);
-            let source = number.checked_sub(1).and_then(|line| lines.get(line)).unwrap_or(&"");
+            let (line, column) = lines.place(number.parse().ok()?, column.parse().ok()?);
             Some(BuildIssueRecord {
                 sequence: index as u64,
                 severity: if kind == "Error" { BuildIssueSeverity::Error } else { BuildIssueSeverity::Warning },
                 message: format!("ChkTeX {id}: {message}"),
                 file: Some(file.to_string()),
-                line: Some(number as i64),
-                column: Some(source.char_indices().filter(|(start, c)| start + c.len_utf8() < column).count() as i64),
+                line: Some(line),
+                column: Some(column),
             })
         })
         .collect()
 }
 
-/// lacheck `"file", line N: message` lines about `checked`; lines about
-/// files it followed through `\input` are dropped.
-pub fn parse_lacheck(output: &str, file: &str, checked: &str) -> Vec<BuildIssueRecord> {
+/// lacheck `"file", line N: message` lines about `checked`, whose text is
+/// `text`; lines about files it followed through `\input` are dropped.
+pub fn parse_lacheck(output: &str, file: &str, checked: &str, text: &str) -> Vec<BuildIssueRecord> {
+    let lines = ToolLines::new(text);
     let prefix = format!("\"{checked}\", line ");
     output
         .lines()
@@ -124,7 +159,7 @@ pub fn parse_lacheck(output: &str, file: &str, checked: &str) -> Vec<BuildIssueR
                 severity: BuildIssueSeverity::Warning,
                 message: format!("lacheck: {}", message.trim()),
                 file: Some(file.to_string()),
-                line: Some(number.parse().ok()?),
+                line: Some(lines.place(number.parse().ok()?, 1).0),
                 column: None,
             })
         })

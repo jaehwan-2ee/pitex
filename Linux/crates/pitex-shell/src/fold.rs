@@ -285,7 +285,7 @@ impl FoldEngine {
         let lines: Vec<(usize, &Mark)> = marks.iter().map(|mark| (mark.line, &mark.mark)).collect();
         let regions = regions_from_marks(&lines, index.line_count(), |command, line| {
             let start = marks[marks.partition_point(|mark| mark.line < line)].line_start;
-            let end = text[start..].find('\n').map_or(text.len(), |i| start + i + 1);
+            let end = text[start..].find(['\n', '\r']).map_or(text.len(), |i| start + i);
             format!("{command}|{}", text[start..end].trim())
         });
         self.set_regions(regions);
