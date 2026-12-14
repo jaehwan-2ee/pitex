@@ -2774,12 +2774,16 @@ impl RemoteSync {
         let trash_cmd = remote_scripts::TRASH_TARGET_FN;
         let script = if replace {
             format!(
+                // The source is staged beside the target before the target
+                // goes to the Trash, and goes back if the Trash refuses.
                 "cd -- \"$1\" || exit 3; {ancestry}; {trash_cmd}; f=$2; t=$3; \
                  a \"$f\" || exit 11; [ -e \"$f\" ] || [ -L \"$f\" ] || exit 14; \
                  a \"$t\" || [ $? = 2 ] || exit 11; \
-                 if [ -e \"$t\" ] || [ -L \"$t\" ]; then trash_one \"$t\" || exit $?; fi; \
-                 case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12 ;; esac; \
-                 mv -- \"$f\" \"$t\" || exit 13",
+                 case $t in */*) mkdir -p -- \"${{t%/*}}\" || exit 12; s=${{t%/*}}/.pitex-incoming-$$.tmp ;; \
+                 *) s=.pitex-incoming-$$.tmp ;; esac; \
+                 mv -- \"$f\" \"$s\" || exit 13; \
+                 if [ -e \"$t\" ] || [ -L \"$t\" ]; then trash_one \"$t\" || {{ r=$?; mv -- \"$s\" \"$f\"; exit $r; }}; fi; \
+                 mv -- \"$s\" \"$t\" || exit 13",
                 ancestry = remote_scripts::ANCESTRY_FN
             )
         } else {

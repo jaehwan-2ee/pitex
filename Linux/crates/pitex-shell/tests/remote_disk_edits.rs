@@ -512,3 +512,34 @@ fn a_remote_import_that_leaves_a_linked_folder_out_reports_it() {
     assert_eq!(fx.device("photos/cover.png"), "cover");
     assert!(!fx.device.join("photos/pictures").exists());
 }
+
+/// LX-27 on an SSH project: when the device's Trash refuses the target,
+/// the moved source goes back and the target keeps its bytes.
+#[test]
+fn a_refused_device_trash_leaves_both_sides_of_a_remote_move() {
+    let fx = Fixture::new("trash-refused", &[("src/p.tex", "mine\n"), ("dst/p.tex", "theirs\n")]);
+    let root = fx.root();
+    let ops = workspace_ops::plan_move(&[fx.mirror("src/p.tex")], &fx.mirror("dst"), &root).unwrap();
+    // Every Trash tool on the device fails from now on.
+    let stubs = fx.base.join("stubs");
+    std::fs::create_dir_all(&stubs).unwrap();
+    for tool in ["gio", "trash-put"] {
+        std::fs::write(stubs.join(tool), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(stubs.join(tool), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    }
+    let fake_ssh = fx.base.join("fake-ssh");
+    let script = std::fs::read_to_string(&fake_ssh).unwrap();
+    let script = script.replacen("\n", &format!("\nexport PATH={}:$PATH\n", stubs.display()), 1);
+    std::fs::write(&fake_ssh, script).unwrap();
+
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
+    assert_eq!(fx.device("src/p.tex"), "mine\n");
+    assert_eq!(fx.device("dst/p.tex"), "theirs\n");
+    let leftovers: Vec<_> = std::fs::read_dir(fx.device.join("dst"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".pitex-incoming-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
