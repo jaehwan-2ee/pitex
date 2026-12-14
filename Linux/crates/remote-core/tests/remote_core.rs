@@ -775,6 +775,77 @@ fn pull_keeps_mirror_edit_that_preserves_size_and_mtime() {
     assert_eq!(report.conflicts, ["edited.tex", "removed.tex"]);
 }
 
+/// A remote project of `files` pulled into its mirror through the local
+/// shell, with the device's `out` folder read-only so a Clean of anything
+/// in it fails there. None when this user ignores folder permissions.
+#[cfg(unix)]
+fn clean_fixture(directory: &TempDir, files: &[(&str, &str)]) -> Option<(PathBuf, RemoteMirror, RemoteSync)> {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = directory.join("remote");
+    for (name, text) in files {
+        write(&remote.join(name), text);
+    }
+    let client = local_shell_client(directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    let out = remote.join("out");
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(out.join(".probe"), "").is_ok() {
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return None;
+    }
+    Some((remote, mirror, sync))
+}
+
+/// MAC-21: an output the device could not remove and that is still in the
+/// mirror keeps its baseline, so the device's next build downloads
+/// without a conflict.
+#[cfg(unix)]
+#[test]
+fn failed_clean_keeps_the_baseline_of_an_output_still_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new("clean-kept");
+    let Some((remote, mirror, sync)) = clean_fixture(&directory, &[("out/main.pdf", "P1")]) else { return };
+    let error = sync.remove_build_outputs(&["out/main.pdf".to_string()]).unwrap_err().to_string();
+    std::fs::set_permissions(remote.join("out"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.contains("out/main.pdf"), "{error}");
+    write(&remote.join("out/main.pdf"), "P2");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.downloaded, ["out/main.pdf"]);
+    assert_eq!(read(&mirror.root().join("out/main.pdf")).as_deref(), Some("P2"));
+}
+
+/// Removed here, kept on the device: the record goes, and the device's
+/// copy is downloaded again. Removed on the device, kept here: the next
+/// pull finishes the removal instead of uploading the old output later.
+#[cfg(unix)]
+#[test]
+fn clean_bookkeeping_follows_what_is_still_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new("clean-split");
+    let Some((remote, mirror, sync)) = clean_fixture(&directory, &[("out/main.pdf", "P1"), ("main.log", "L1")]) else {
+        return;
+    };
+    std::fs::remove_file(mirror.root().join("out/main.pdf")).unwrap();
+    let error = sync
+        .remove_build_outputs(&["out/main.pdf".to_string(), "main.log".to_string()])
+        .unwrap_err()
+        .to_string();
+    std::fs::set_permissions(remote.join("out"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.contains("out/main.pdf") && !error.contains("main.log"), "{error}");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.downloaded, ["out/main.pdf"]);
+    assert_eq!(report.deleted, ["main.log"]);
+    assert!(!mirror.root().join("main.log").exists());
+}
+
 /// A local-shell "ssh" whose `sha256sum` appends every file it is given to
 /// `<directory>/hashed` and whose every invocation appends to
 /// `<directory>/spawned`: what a pull read on the device, and how often.

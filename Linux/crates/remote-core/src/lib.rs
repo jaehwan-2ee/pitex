@@ -2989,13 +2989,31 @@ impl RemoteSync {
         self.check_workspace_status(&result, self.remote_root(), "clean build outputs in")?;
         let stdout = result.stdout_text();
         let kept: Vec<&str> = stdout.lines().filter(|line| safe.contains(line)).collect();
-        for path in safe.iter().filter(|path| !kept.contains(path)) {
-            let path = path.strip_suffix('/').unwrap_or(path);
-            remove_prefix_from_map(&mut inner.manifest, path);
-            remove_prefix_from_set(&mut inner.conflicts, path);
-            remove_prefix_from_map(&mut inner.remote_stats, path);
-            remove_prefix_from_map(&mut lock(&self.local_cache), path);
+        // The records of a listed path follow what is still in the mirror,
+        // whether or not the device removed it (MAC-21): a copy still here
+        // keeps its baseline, so a later device change downloads instead of
+        // conflicting, and a device copy that survived is fetched again
+        // once the copy here is gone.
+        let bares: Vec<&str> = safe.iter().map(|p| p.strip_suffix('/').unwrap_or(p)).collect();
+        let listed = |key: &str| bares.iter().any(|bare| key == *bare || is_descendant_rel(key, bare));
+        let mut local_cache = lock(&self.local_cache);
+        let gone: Vec<String> = inner
+            .manifest
+            .keys()
+            .chain(local_cache.keys())
+            .chain(inner.remote_stats.keys())
+            .chain(inner.conflicts.iter())
+            .filter(|key| listed(key))
+            .filter(|key| !self.contained_url(key, false).is_some_and(|url| item_exists(&url)))
+            .cloned()
+            .collect();
+        for key in &gone {
+            inner.manifest.remove(key);
+            inner.conflicts.remove(key);
+            inner.remote_stats.remove(key);
+            local_cache.remove(key);
         }
+        drop(local_cache);
         self.save_manifest(&mut inner)?;
         if kept.is_empty() {
             return Ok(());
@@ -4634,7 +4652,8 @@ mod git_tests {
     }
 
     /// An output the device could not remove (a read-only folder) is named
-    /// in the error and stays in the manifest; the rest are still removed.
+    /// in the error and, still in the mirror, stays in the manifest; the
+    /// rest are still removed.
     #[cfg(unix)]
     #[test]
     fn remote_clean_reports_outputs_it_could_not_remove() {
@@ -4671,6 +4690,12 @@ mod git_tests {
         let sync = RemoteSync::new(mirror, client, None);
         for rel in ["thesis/main.pdf", "thesis/locked/ch1.aux", "thesis/_minted-main/locked/a.pygtex"] {
             lock(&sync.inner).manifest.insert(rel.to_string(), "hash".to_string());
+        }
+        // The outputs the device keeps are still in the mirror too.
+        for rel in ["thesis/locked/ch1.aux", "thesis/_minted-main/locked/a.pygtex"] {
+            let local = sync.mirror.root().join(rel);
+            std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+            std::fs::write(local, "x").unwrap();
         }
 
         let targets: Vec<String> =
