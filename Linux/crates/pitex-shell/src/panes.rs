@@ -4377,7 +4377,11 @@ pub fn show_settings(state: &Rc<RefCell<AppState>>, parent: &gtk4::Window) {
                 Some(&window),
                 &tr(lang, "settings.general.import"),
                 move |path| {
-                    let data = match std::fs::read(&path) {
+                    // A regular file only: a picked pipe would block the UI thread.
+                    let data = match document_session_core::open_regular_file(&path).and_then(|mut file| {
+                        let mut data = Vec::new();
+                        std::io::Read::read_to_end(&mut file, &mut data).map(|_| data)
+                    }) {
                         Ok(data) => data,
                         Err(e) => return row.set_subtitle(&e.to_string()),
                     };

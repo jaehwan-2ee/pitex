@@ -6030,7 +6030,8 @@ impl AppState {
                 }
                 continue;
             }
-            match std::fs::read(path) {
+            // A regular file only: a dropped pipe would block the UI thread.
+            match document_session_core::read_regular_file(Path::new(path), crate::composer::MAX_IMAGE_BYTES as u64) {
                 Ok(bytes) => self.attach_image_bytes(&name, crate::composer::image_mime(path).unwrap_or("image/png"), &bytes),
                 Err(error) => {
                     if let Some(agent) = self.agent.as_mut() {
@@ -15172,6 +15173,39 @@ mod assistant_close_tests {
         state.agent = None;
         state.refresh_assistant();
         assert!(state.agent.is_none());
+    }
+
+    /// LX-17: an image path that is a pipe is refused at once with a
+    /// reason, never read on the UI thread.
+    #[test]
+    #[cfg(unix)]
+    fn attaching_a_pipe_as_an_image_is_refused_at_once() {
+        adw::init().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = AppState::new(
+            crate::settings::SettingsStore::new(crate::settings::Preferences::standard()),
+            tx,
+            "test".into(),
+        );
+        state.ensure_agent();
+        state.agent.as_mut().unwrap().capabilities.images = true;
+        let dir = std::env::temp_dir().join(format!("pitex-attach-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("shot.png");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        // Should the read block, a writer frees it so the test fails, not hangs.
+        let opener = fifo.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let _ = std::fs::OpenOptions::new().write(true).open(opener);
+        });
+        let started = std::time::Instant::now();
+        state.attach_files_action(vec![fifo.to_string_lossy().into_owned()]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let status = state.agent.as_ref().unwrap().status_message.clone().unwrap_or_default();
+        assert!(status.contains("not a regular file"), "{status}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
