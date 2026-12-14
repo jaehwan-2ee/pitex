@@ -360,48 +360,56 @@ private func makeReader(
         defer { close(fd) }
         var collected = Data()
         while true {
-            let (bytes, error): (Data, Int32) = await withCheckedContinuation { continuation in
+            let bytes: Data? = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    // Wait in short polls, never in read(): a stopped run must
-                    // not hang on a pipe another process still holds open.
-                    var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                    while true {
-                        if stop.isStopped { return continuation.resume(returning: (Data(), 0)) }
-                        let ready = poll(&entry, 1, 50)
-                        if ready > 0 || (ready < 0 && errno != EINTR) { break }
-                    }
-                    var buffer = [UInt8](repeating: 0, count: 65_536)
-                    let count = buffer.withUnsafeMutableBytes { rawBuffer in
-                        systemRead(fd, rawBuffer.baseAddress!, rawBuffer.count)
-                    }
-                    continuation.resume(returning: (
-                        count > 0 ? Data(buffer.prefix(count)) : Data(), count < 0 ? errno : 0
-                    ))
+                    continuation.resume(returning: stop.read(fd))
                 }
             }
-            if !bytes.isEmpty {
-                if collect { collected.append(bytes) }
-                await sequencer.emit(channel: channel, bytes: bytes)
-            } else if error != EINTR {
-                return collected
-            }
+            guard let bytes else { return collected }
+            if collect { collected.append(bytes) }
+            await sequencer.emit(channel: channel, bytes: bytes)
         }
     }
 }
 
-/// Set when a run stops waiting for output; its readers return what they read.
-private final class ReaderStop: @unchecked Sendable {
+/// Set when a run stops waiting for output; its readers return what they
+/// read. A child's helper outside its process group (or ssh's ControlMaster)
+/// can hold a pipe open for as long as it likes, so a run stops its readers
+/// a bounded time after the child exits, and at once when cancelled.
+public final class ReaderStop: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
 
-    func stop() {
+    public init() {}
+
+    public func stop() {
         lock.lock(); defer { lock.unlock() }
         stopped = true
     }
 
-    var isStopped: Bool {
+    public var isStopped: Bool {
         lock.lock(); defer { lock.unlock() }
         return stopped
+    }
+
+    /// The next bytes from the pipe `fd`, or nil at its end, on a read
+    /// error, or once stopped. Blocks the calling thread, never in read():
+    /// it waits in short polls so a stop is seen within 50 ms.
+    public func read(_ fd: Int32) -> Data? {
+        var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            while true {
+                if isStopped { return nil }
+                let ready = poll(&entry, 1, 50)
+                if ready > 0 || (ready < 0 && errno != EINTR) { break }
+            }
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            let count = buffer.withUnsafeMutableBytes { rawBuffer in
+                systemRead(fd, rawBuffer.baseAddress!, rawBuffer.count)
+            }
+            if count > 0 { return Data(buffer.prefix(count)) }
+            if count == 0 || errno != EINTR { return nil }
+        }
     }
 }
 

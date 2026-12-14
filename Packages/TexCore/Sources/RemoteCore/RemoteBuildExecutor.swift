@@ -115,7 +115,7 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
         do {
             status = try await task.value
         } catch SSHError.cancelled {
-            return BuildProcessResult(exitCode: 130)
+            return BuildProcessResult(exitCode: 130, placedOutputs: [])
         } catch let error as SSHError {
             throw BuildProcessExecutorError.launchFailed(error.localizedDescription)
         }
@@ -124,14 +124,16 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
         }
         // Fetch even after a failed stage: a partial PDF and the log are
         // what the user needs to see why.
-        var fetched: [String] = []
+        var fetched: [String: FileIdentity] = [:]
         var failure: String?
         do {
             fetched = try await sync.fetch(outputs)
         } catch {
+            // shortcut: what a fetch placed before it failed is not reported, so a
+            // PDF it renamed in counts as another program's: kept, never deleted.
             failure = "Could not download the build outputs: \(error.localizedDescription)"
         }
-        if let requiredOutput, failure == nil, !fetched.contains(requiredOutput) {
+        if let requiredOutput, failure == nil, fetched[requiredOutput] == nil {
             failure = "The build on \(sync.mirror.project.connection.name) did not produce \(requiredOutput)."
         }
         if let failure {
@@ -140,7 +142,8 @@ public actor RemoteBuildExecutor: BuildProcessExecuting {
             guard status != 0 else { throw BuildProcessExecutorError.launchFailed(failure) }
             await output(BuildProcessOutput(channel: .system, bytes: Data((failure + "\n").utf8)))
         }
-        return BuildProcessResult(exitCode: status)
+        // Only these files at the outputs are this build's own (MAC-04, R5M-02).
+        return BuildProcessResult(exitCode: status, placedOutputs: Set(fetched.values))
     }
 
     public func cancel(buildID: BuildID) async {

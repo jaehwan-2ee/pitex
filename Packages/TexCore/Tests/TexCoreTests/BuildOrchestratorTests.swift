@@ -845,7 +845,9 @@ final class BuildOrchestratorTests: XCTestCase {
     /// replaces its output: a folder holding notes, a link to a file
     /// elsewhere, or a PDF another program saved atomically. When the build
     /// fails or is cancelled the replacement stays exactly as it is, the PDF
-    /// from before the build is kept beside it, and the error says so.
+    /// from before the build is kept beside it, and the error says so. The
+    /// same holds for an executor that renames its own outputs into place
+    /// (a remote build, R5M-02): only what it placed is its own.
     func testAReplacementTheBuildDidNotWriteSurvivesAFailedBuild() async throws {
         enum Replacement: CaseIterable { case folder, link, savedPDF }
         enum Run: CaseIterable { case failure, cancel }
@@ -853,8 +855,8 @@ final class BuildOrchestratorTests: XCTestCase {
         let edited = Data("%PDF-edited-by-other".utf8)
         for replacement in Replacement.allCases {
             for oversized in [false, true] {
-                for run in Run.allCases {
-                    let label = "\(replacement), oversized: \(oversized), \(run)"
+                for (run, writes) in Run.allCases.flatMap({ run in [FakeExecutor.Writes.inPlace, .placed].map { (run, $0) } }) {
+                    let label = "\(replacement), oversized: \(oversized), \(run), \(writes)"
                     let fixture = try Fixture()
                     defer { try? FileManager.default.removeItem(at: fixture.root) }
                     let output = fixture.outputURL
@@ -878,7 +880,7 @@ final class BuildOrchestratorTests: XCTestCase {
                     }
                     let executor = FakeExecutor(behaviors: [
                         run == .failure ? .failure(exitCode: 1, chunks: [], partialPDF: nil) : .waitForCancellation(partialPDF: nil),
-                    ])
+                    ], writes: writes)
                     let orchestrator = BuildOrchestrator(executor: executor)
                     try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
 
@@ -926,7 +928,7 @@ final class BuildOrchestratorTests: XCTestCase {
         try Data("%PDF-original".utf8).write(to: fixture.outputURL)
         let orchestrator = BuildOrchestrator(executor: FakeExecutor(
             behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: Data("%PDF-partial".utf8))],
-            writesOutputInPlace: false
+            writes: .placed
         ))
         try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
 
@@ -935,6 +937,68 @@ final class BuildOrchestratorTests: XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-original".utf8))
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("main (before failed build).pdf").path))
+    }
+
+    /// R5M-02: with no PDF before the build, a file another program saves
+    /// at the output while a remote build runs is not the build's: it was
+    /// not placed by the executor, so it stays.
+    func testAFileAnotherProgramCreatedDuringARemoteBuildSurvives() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let saved = Data("%PDF-saved-by-other".utf8)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: nil)], writes: .placed
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "created")) { event in
+            guard case .stageStarted = event else { return }
+            try? saved.write(to: fixture.outputURL, options: .atomic)
+        }) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .outputReplacedDuringBuild(path: "main.pdf", keptAs: nil))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), saved)
+    }
+
+    /// R5M-13: a configured build command may install its PDF by rename
+    /// (`mv build/main.pdf .`). When it then fails, its partial PDF is its
+    /// own: discarded, the previous PDF put back, and no copy kept beside.
+    func testACustomCommandThatRenamesItsPDFInStillHasItsPartialPDFDiscarded() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try Data("%PDF-original".utf8).write(to: fixture.outputURL)
+        let command = try LoginShellCommandPlan(
+            shellExecutable: "/bin/sh",
+            command: "make",
+            authority: try ShellAuthority(source: .userConfiguration, approvedByUser: true, disclosure: "Test-approved custom build")
+        )
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 2, chunks: [], partialPDF: Data("%PDF-partial".utf8))], writes: .renamed
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .custom(command))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "custom-renamed"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .processFailed(stage: 0, exitCode: 2))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-original".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("main (before failed build).pdf").path))
+    }
+
+    /// The engines' own rule is unchanged: a preset build's tools rewrite
+    /// the PDF in place, so a renamed-in file is another program's.
+    func testAPresetBuildStillKeepsARenamedInPDFAsAnotherPrograms() async throws {
+        let fixture = try Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try Data("%PDF-original".utf8).write(to: fixture.outputURL)
+        let orchestrator = BuildOrchestrator(executor: FakeExecutor(
+            behaviors: [.failure(exitCode: 1, chunks: [], partialPDF: Data("%PDF-renamed".utf8))], writes: .renamed
+        ))
+        try await orchestrator.select(target: fixture.target, pipeline: .singlePass(.pdflatex))
+
+        await XCTAssertThrowsErrorAsync(try await orchestrator.build(id: try BuildID(rawValue: "preset-renamed"))) {
+            XCTAssertEqual($0 as? BuildOrchestratorError, .outputReplacedDuringBuild(path: "main.pdf", keptAs: "main (before failed build).pdf"))
+        }
+        XCTAssertEqual(try Data(contentsOf: fixture.outputURL), Data("%PDF-renamed".utf8))
     }
 
     /// MAC-22: the build rewrites the start of a PDF over the cap in place
@@ -1297,12 +1361,20 @@ private actor FakeExecutor: BuildProcessExecuting {
     private var pendingPartialPDF: Data?
     private var startedWaiters: [CheckedContinuation<Void, Never>] = []
     private let pdfPath: String
-    nonisolated let writesOutputInPlace: Bool
+    /// How the fake writes its PDF: in place, as TeX engines and latexmk
+    /// do; renamed in by the command itself (a custom build's `mv`); or
+    /// renamed in and reported, as a remote build's fetch does.
+    enum Writes: Sendable { case inPlace, renamed, placed }
+    private let writes: Writes
 
-    init(behaviors: [Behavior], pdfPath: String = "main.pdf", writesOutputInPlace: Bool = true) {
+    init(behaviors: [Behavior], pdfPath: String = "main.pdf", writes: Writes = .inPlace) {
         self.behaviors = behaviors
         self.pdfPath = pdfPath
-        self.writesOutputInPlace = writesOutputInPlace
+        self.writes = writes
+    }
+
+    private func result(_ exitCode: Int32, wrote: FileIdentity?) -> BuildProcessResult {
+        BuildProcessResult(exitCode: exitCode, placedOutputs: writes == .placed ? Set([wrote].compactMap { $0 }) : nil)
     }
 
     func execute(
@@ -1315,12 +1387,10 @@ private actor FakeExecutor: BuildProcessExecuting {
         switch behavior {
         case let .success(chunks, pdf):
             for chunk in chunks { await output(chunk) }
-            try write(pdf, for: request)
-            return BuildProcessResult(exitCode: 0)
+            return result(0, wrote: try write(pdf, for: request))
         case let .failure(exitCode, chunks, partialPDF):
             for chunk in chunks { await output(chunk) }
-            try write(partialPDF, for: request)
-            return BuildProcessResult(exitCode: exitCode)
+            return result(exitCode, wrote: try write(partialPDF, for: request))
         case let .toolMissing(tool):
             throw BuildProcessExecutorError.toolNotFound(tool)
         case let .waitForCancellation(partialPDF):
@@ -1337,11 +1407,11 @@ private actor FakeExecutor: BuildProcessExecuting {
 
     func cancel(buildID: BuildID) async {
         guard let pendingRequest, pendingRequest.buildID == buildID, let pending else { return }
-        try? write(pendingPartialPDF, for: pendingRequest)
+        let wrote = try? write(pendingPartialPDF, for: pendingRequest)
         self.pending = nil
         self.pendingRequest = nil
         pendingPartialPDF = nil
-        pending.resume(returning: BuildProcessResult(exitCode: 0))
+        pending.resume(returning: result(0, wrote: wrote ?? nil))
     }
 
     func waitUntilStarted() async {
@@ -1374,16 +1444,17 @@ private actor FakeExecutor: BuildProcessExecuting {
         }
     }
 
-    private func write(_ data: Data?, for request: BuildProcessRequest) throws {
-        guard let data else { return }
+    private func write(_ data: Data?, for request: BuildProcessRequest) throws -> FileIdentity? {
+        guard let data else { return nil }
         let url = request.projectRoot.appendingPathComponent(pdfPath)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         // In place, as pdfTeX, LuaTeX and xdvipdfmx (through latexmk 4.83)
-        // write it, or renamed into place, as a remote build's fetch does.
-        try data.write(to: url, options: writesOutputInPlace ? [] : .atomic)
+        // write it, or renamed into place.
+        try data.write(to: url, options: writes == .inPlace ? [] : .atomic)
+        return try FileStamp.of(url)?.identity
     }
 }
 
