@@ -63,10 +63,20 @@ public enum SubmissionBundle {
         pattern: #"\\(?:input|include|subfile|(?:sub)?(?:import|includefrom|inputfrom)|documentclass|usepackage|RequirePackage(?:WithOptions)?|LoadClass(?:WithOptions)?)\b"#
     )
 
-    /// The figures comment-free `source` includes, in source order, and each
-    /// `\graphicspath` list it sets; a later list replaces the earlier one.
-    public static func graphics(in source: String) -> (references: [Graphic], graphicsPaths: [[String]]) {
-        enum Event { case figure(String), list([String]), readsFile }
+    /// `\begin`, `\begingroup`, `\bgroup` or `{` opens a group and its
+    /// closer ends it; an escaped character (`\{`) is neither.
+    private static let groupRegex = try? NSRegularExpression(
+        pattern: #"\\(begin(?:group)?|bgroup)(?![a-zA-Z])|\\(end(?:group)?|egroup)(?![a-zA-Z])|\\.|(\{)|(\})"#
+    )
+
+    /// The figures comment-free `source` includes, in source order, each
+    /// `\graphicspath` list it sets, and the list in force where it ends.
+    /// A list set inside a group (braces, an environment) ends with it.
+    public static func graphics(in source: String) -> (
+        references: [Graphic], graphicsPaths: [[String]], atEnd: GraphicsPathInForce
+    ) {
+        enum Event { case figure(String), list([String]), readsFile, open, close }
+        let source = blankingLiterals(source)
         let text = source as NSString
         let full = NSRange(location: 0, length: text.length)
         func matches(_ regex: NSRegularExpression?, in range: NSRange = full) -> [NSTextCheckingResult] {
@@ -76,19 +86,53 @@ public enum SubmissionBundle {
             text.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let lists = matches(graphicspathRegex).map { (match: $0, paths: matches(bracedPathRegex, in: $0.range(at: 1)).map(group)) }
+        let groups: [(Int, Event)] = matches(groupRegex).compactMap { match in
+            if match.range(at: 1).location != NSNotFound || match.range(at: 3).location != NSNotFound {
+                return (match.range.location, .open)
+            }
+            if match.range(at: 2).location != NSNotFound || match.range(at: 4).location != NSNotFound {
+                return (match.range.location, .close)
+            }
+            return nil
+        }
         let events = matches(includegraphicsRegex).map { ($0.range.location, Event.figure(group($0))) }
             + lists.map { ($0.match.range.location, Event.list($0.paths)) }
             + matches(readsFileRegex).map { ($0.range.location, Event.readsFile) }
+            + groups
         var inForce = GraphicsPathInForce.inherited
+        var outer: [GraphicsPathInForce] = []
         var references: [Graphic] = []
         for (_, event) in events.sorted(by: { $0.0 < $1.0 }) {
             switch event {
             case let .figure(name): references.append(Graphic(name: name, graphicsPath: inForce))
             case let .list(paths): inForce = .declared(paths)
             case .readsFile: inForce = .unknown
+            case .open: outer.append(inForce)
+            // A group this file did not open began in another file.
+            case .close: inForce = outer.popLast() ?? .unknown
             }
         }
-        return (references, lists.map(\.paths))
+        return (references, lists.map(\.paths), outer.isEmpty ? inForce : .unknown)
+    }
+
+    /// `text` with the printed text of `\verb` and `\lstinline` blanked, so
+    /// a command shown there names no file. Lengths and line breaks stay.
+    static func blankingLiterals(_ text: String) -> String {
+        var bytes = Array(text.utf8)
+        var i = 0
+        while i < bytes.count {
+            guard bytes[i] == 0x5C else { i += 1; continue } // '\'
+            var end = i + 1
+            while end < bytes.count, (0x41...0x5A).contains(bytes[end]) || (0x61...0x7A).contains(bytes[end]) { end += 1 }
+            guard let literalEnd = TeXSourceScan.literalEnd(bytes, name: (i + 1)..<end) else {
+                i = max(end, i + 2)
+                continue
+            }
+            // Multi-byte characters stay whole; none can start a command.
+            for k in end..<literalEnd where bytes[k] < 0x80 && bytes[k] != 0x0A && bytes[k] != 0x0D { bytes[k] = 0x20 }
+            i = literalEnd
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// The files `\includegraphics{name}` can read, relative to the same root
@@ -131,10 +175,19 @@ public enum SubmissionBundle {
         (try? NSRegularExpression(pattern: #"\\bibliographystyle\s*\{([^}]+)\}"#), "bst"),
     ]
 
-    /// The imports, and the `.sty`/`.cls`/`.bst` names, written in `source`.
-    public static func references(in source: String) -> (imports: [Import], styles: [(name: String, ext: String)]) {
+    /// `\InputIfFileExists{name}` and `\IfFileExists{name}`: the paper
+    /// takes another branch when `name` is not shipped.
+    private static let conditionalRegex = try? NSRegularExpression(
+        pattern: #"\\(?:InputIfFileExists|IfFileExists)\*?\s*\{([^}]+)\}"#
+    )
+
+    /// The imports, the `.sty`/`.cls`/`.bst` names, and the literal names a
+    /// conditional input tests, written in `source`.
+    public static func references(in source: String) -> (
+        imports: [Import], styles: [(name: String, ext: String)], conditionals: [String]
+    ) {
         // A list may break its lines with `%`, which `stripComments` keeps.
-        let stripped = stripComments(source)
+        let stripped = blankingLiterals(stripComments(source))
             .replacingOccurrences(of: "%\r\n", with: "\n").replacingOccurrences(of: "%\n", with: "\n")
         let text = stripped as NSString
         let full = NSRange(location: 0, length: text.length)
@@ -153,7 +206,10 @@ public enum SubmissionBundle {
                     .map { (name: $0.trimmingCharacters(in: .whitespacesAndNewlines), ext: ext) }
             }
         }
-        return (imports, styles)
+        // `#1` or `\jobname` is only known after expansion.
+        let conditionals = (conditionalRegex?.matches(in: stripped, range: full) ?? []).map { group($0, 1) }
+            .filter { !$0.isEmpty && !$0.contains("#") && !$0.contains("\\") }
+        return (imports, styles, conditionals)
     }
 
     private static let verbatimEnvs: Set<String> = [
@@ -350,9 +406,10 @@ public enum SubmissionBundle {
 
     /// Finds the newest `<stem>.bbl` next to `main` or in
     /// `.pitex-live/<rel-dir>/<stem>/<stem>.bbl` that is not older than
-    /// `main` or any input in `files` that can change it: a source, style or
-    /// class can hold a citation, a `.bib` or `.bst` the entries. Figures and
-    /// generated figure sources (`.pdf_tex`, `.pgf`) cannot.
+    /// `main` or any input in `files` that can change it: any source the
+    /// paper reads (`.tex`, `.tikz`, `.dtx`, a style or class) can hold a
+    /// citation, a `.bib` or `.bst` the entries. Figures and generated figure
+    /// sources (`.pdf_tex`, `.pgf`) cannot.
     /// When every candidate is, rebuilds the newest: its references would
     /// silently replace the edited ones, and latexmk keeps it when only the
     /// `.bib`'s time changed.
@@ -378,7 +435,7 @@ public enum SubmissionBundle {
         live = live.appendingPathComponent(stem, isDirectory: true).appendingPathComponent("\(stem).bbl")
         let candidates = [beside, live].filter(insideRoot)
             .sorted { (modified($0) ?? .distantPast) > (modified($1) ?? .distantPast) }
-        let inputs = [main] + files.filter { bibliographyInputExtensions.contains($0.pathExtension.lowercased()) }
+        let inputs = [main] + files.filter { !citationFreeExtensions.contains($0.pathExtension.lowercased()) }
         let sources = inputs.filter { !["bib", "bst"].contains($0.pathExtension.lowercased()) }
         guard let newestInput = inputs.compactMap(modified).max() else { return candidates.first }
         if let fresh = candidates.first(where: { modified($0).map { $0 >= newestInput } ?? false }) { return fresh }
@@ -389,9 +446,9 @@ public enum SubmissionBundle {
         return newest
     }
 
-    private static let bibliographyInputExtensions: Set<String> = [
-        "tex", "ltx", "sty", "cls", "def", "clo", "bbx", "cbx", "dbx", "bib", "bst",
-    ]
+    /// What the paper reads that holds no citation: every other input in
+    /// the resolved graph counts, whatever its extension.
+    private static let citationFreeExtensions = figureExtensions.union(["pdf_tex", "pgf"])
 
     /// Reruns the program that wrote `bbl` (its `.blg` names it) on the last
     /// build's output beside it. Works in a private directory and replaces
@@ -620,8 +677,9 @@ public enum SubmissionBundle {
     /// Runs `latexpand --keep-comments [--expand-bbl <bbl>] <main>` inside a
     /// private staging directory containing only validated in-root inputs, with
     /// `TEXINPUTS=.` so external files cannot be read. Returns `nil` when
-    /// confinement cannot be guaranteed, `latexpand` is unavailable, or the
-    /// result would still need one of the other `.tex` files.
+    /// confinement cannot be guaranteed, `latexpand` is unavailable, a
+    /// `.tex` source or the result is not UTF-8, or the result would still
+    /// need one of the other `.tex` files.
     public static func flatten(root: URL, main: URL, files: [URL], bbl: URL?, path: String) -> String? {
         let fm = FileManager.default
         guard let exe = executable("latexpand", path: path) else { return nil }
@@ -662,8 +720,8 @@ public enum SubmissionBundle {
             guard url.path.hasPrefix(basePrefix) else { return nil }
             let rel = String(url.path.dropFirst(basePrefix.count))
             guard !rel.isEmpty, !rel.split(separator: "/").contains("..") else { return nil }
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            let text = String(decoding: data, as: UTF8.self)
+            // A source in another encoding ships byte for byte, unflattened.
+            guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else { return nil }
             let relDir = (rel as NSString).deletingLastPathComponent
             guard includesStayWithinBase(text, mainRelativeDir: mainRelDir, fileRelativeDir: relDir) else { return nil }
             stagedTex.append((rel, data))
@@ -732,7 +790,7 @@ public enum SubmissionBundle {
         let data = outPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { return nil }
-        let flattened = String(decoding: data, as: UTF8.self)
+        guard let flattened = String(data: data, encoding: .utf8) else { return nil }
         let sources = Set(stagedTex.filter { $0.rel != mainRel }.map { ($0.rel as NSString).lastPathComponent.lowercased() })
         if sources.isEmpty { return flattened }
         if includesAny(flattened, sources: sources) { return nil }
@@ -752,8 +810,9 @@ public enum SubmissionBundle {
     /// or target lies outside `root` are skipped; when a nested manuscript
     /// references project assets in parent directories (e.g. `../plot.pdf`),
     /// the archive base widens to their common ancestor inside `root`. TeX
-    /// files are comment-stripped; when `flattened` is provided, only `main`
-    /// is emitted as `.tex` (stripped). Throws `UnreadableInputError` when
+    /// files are comment-stripped, unless they are not UTF-8, which ship as
+    /// they are; when `flattened` is provided, only `main` is emitted as
+    /// `.tex` (stripped). Throws `UnreadableInputError` when
     /// `main`, a file or `bbl` cannot be read, so no bundle lacks one.
     public static func bundleEntries(
         root: URL,
@@ -804,8 +863,8 @@ public enum SubmissionBundle {
                 continue
             }
             guard let raw = try? Data(contentsOf: std) else { throw UnreadableInputError(path: rel) }
-            if ext == "tex" {
-                let text = String(decoding: raw, as: UTF8.self)
+            // Text that is not UTF-8 (a Latin-1 chapter) ships unchanged.
+            if ext == "tex", let text = String(data: raw, encoding: .utf8) {
                 map[rel] = Data(stripComments(text).utf8)
             } else {
                 map[rel] = raw

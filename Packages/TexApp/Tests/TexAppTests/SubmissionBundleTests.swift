@@ -593,4 +593,114 @@ final class SubmissionBundleTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: zip.path))
     }
     #endif
+
+    // MARK: - Round-5 class: submission-fidelity
+
+    /// Writes a fake `latexpand` that runs `script`, and returns its folder.
+    private func fakeLatexpand(_ script: String, in root: URL) throws -> String {
+        let tool = root.deletingLastPathComponent().appendingPathComponent("bin-\(UUID().uuidString)/latexpand")
+        try FileManager.default.createDirectory(at: tool.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "#!/bin/sh\n\(script)\n".write(to: tool, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tool.path)
+        return tool.deletingLastPathComponent().path
+    }
+
+    func testAGraphicspathSetInsideAGroupEndsWithTheGroup() {
+        // MAC-15: after the group, `plot` is read under A again.
+        let found = SubmissionBundle.graphics(in: "\\graphicspath{{A/}}{\\graphicspath{{B/}}\\includegraphics{plot}}\\includegraphics{plot}")
+        XCTAssertEqual(found.references, [
+            .init(name: "plot", graphicsPath: .declared(["B/"])),
+            .init(name: "plot", graphicsPath: .declared(["A/"])),
+        ])
+        XCTAssertEqual(found.graphicsPaths, [["A/"], ["B/"]])
+        XCTAssertEqual(found.atEnd, .declared(["A/"]))
+        // An environment and \begingroup are groups too; an escaped brace is not.
+        for (open, close) in [("\\begin{figure}", "\\end{figure}"), ("\\begingroup ", "\\endgroup "), ("\\bgroup ", "\\egroup ")] {
+            let text = open + "\\graphicspath{{B/}}\\includegraphics{x}" + close + "\\includegraphics{y}"
+            XCTAssertEqual(SubmissionBundle.graphics(in: text).references.map(\.graphicsPath), [.declared(["B/"]), .inherited], open)
+            XCTAssertEqual(SubmissionBundle.graphics(in: text).atEnd, .inherited, open)
+        }
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\{\\graphicspath{{B/}}\\}\\includegraphics{x}").references.map(\.graphicsPath),
+                       [.declared(["B/"])])
+        // A brace printed by \verb opens nothing.
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\verb|{|\\graphicspath{{B/}}\\includegraphics{x}").atEnd, .declared(["B/"]))
+        // A group this file did not open, or one left open, leaves the list unknown.
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\graphicspath{{B/}}\\end{figure}\\includegraphics{x}").references.map(\.graphicsPath),
+                       [.unknown])
+        XCTAssertEqual(SubmissionBundle.graphics(in: "\\begin{figure}\\graphicspath{{B/}}").atEnd, .unknown)
+    }
+
+    func testReferencesListTheFilesAConditionalInputTests() {
+        // MAC-13: the paper reads chap.tex only when it exists, so it must ship.
+        for newline in ["\n", "\r\n", "\r"] {
+            let source = [
+                "\\InputIfFileExists{chap.tex}{}{FALLBACK}", "\\IfFileExists {data.csv}{\\relax}{}",
+                "\\IfFileExists{#1.cfg}{}{}", "\\InputIfFileExists{\\jobname.cfg}{}{}", "% \\InputIfFileExists{commented}{}{}",
+                "\\verb|\\InputIfFileExists{printed}{}{}| \\lstinline{\\import{shown/}{code}}",
+            ].joined(separator: newline)
+            let found = SubmissionBundle.references(in: source)
+            XCTAssertEqual(found.conditionals, ["chap.tex", "data.csv"])
+            XCTAssertEqual(found.imports.map(\.name), [])
+        }
+    }
+
+    func testASourceThatIsNotUTF8ShipsByteForByte() throws {
+        // MAC-16: a Latin-1 chapter keeps its é in both export modes.
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let legacy = root.appendingPathComponent("legacy.tex")
+        let bytes = Data([0x63, 0x61, 0x66, 0xE9, 0x20, 0x25, 0x20, 0x6E, 0x0A]) // "café % n\n" in Latin-1
+        try bytes.write(to: legacy)
+        let files = [main, legacy]
+        let unflattened = try SubmissionBundle.bundleEntries(root: root, main: main, files: files, flattened: nil, bbl: nil)
+        XCTAssertEqual(unflattened.first { $0.path == "legacy.tex" }?.data, bytes)
+        XCTAssertEqual(unflattened.first { $0.path == "main.tex" }?.data, Data(SubmissionBundle.stripComments(Self.main).utf8))
+        // A flattener given the chapter would decode it: it is not run.
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: files, bbl: nil,
+                                              path: try fakeLatexpand("/bin/cat legacy.tex", in: root)))
+        // Nor is an output that is not UTF-8 taken, though every source is.
+        XCTAssertNil(SubmissionBundle.flatten(root: root, main: main, files: [main], bbl: nil,
+                                              path: try fakeLatexpand("printf 'caf\\351\\n'", in: root)))
+        XCTAssertEqual(SubmissionBundle.flatten(root: root, main: main, files: [main], bbl: nil,
+                                                path: try fakeLatexpand("printf 'caf\\303\\251\\n'", in: root)), "café\n")
+    }
+
+    func testABBLIsStaleWhenAnySourceThePaperReadsIsNewer() throws {
+        // MAC-29: a citation edited in an included .tikz or .dtx file.
+        for name in ["fig.tikz", "doc.dtx", "part.inc"] {
+            let root = try fixture()
+            let fm = FileManager.default
+            let main = root.appendingPathComponent("main.tex")
+            let source = root.appendingPathComponent(name)
+            let beside = root.appendingPathComponent("main.bbl")
+            try "\\cite{two}\n".write(to: source, atomically: true, encoding: .utf8)
+            let now = Date()
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-100)], ofItemAtPath: main.path)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: beside.path)
+            try fm.setAttributes([.modificationDate: now], ofItemAtPath: source.path)
+            XCTAssertThrowsError(try SubmissionBundle.bblURL(main: main, root: root, files: [main, source], path: "/nonexistent"), name) {
+                XCTAssertEqual(($0 as? SubmissionBundle.StaleBibliographyError)?.bbl, "main.bbl", name)
+            }
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(1)], ofItemAtPath: beside.path)
+            XCTAssertEqual(try SubmissionBundle.bblURL(main: main, root: root, files: [main, source], path: "")?.path, beside.path, name)
+        }
+    }
+
+    func testExportFailsAndKeepsThePreviousZipWhenARequiredSourceIsAbsent() throws {
+        // MAC-14: the resolver lists a required chapter it did not find where
+        // TeX looks first; reading it fails the export in both modes.
+        let root = try fixture()
+        let main = root.appendingPathComponent("main.tex")
+        let zip = root.appendingPathComponent("out.zip")
+        try "previous archive".write(to: zip, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)],
+                                              ofItemAtPath: root.appendingPathComponent("main.bbl").path)
+        let files = ["main.tex", "sections/intro.tex", "chap.tex"].map { root.appendingPathComponent($0) }
+        for path in ["/nonexistent", try fakeLatexpand("echo flattened", in: root)] {
+            XCTAssertThrowsError(try SubmissionBundle.export(
+                root: root, main: main, files: files, missingFigures: [], destination: zip, path: path
+            ), path) { XCTAssertEqual(($0 as? SubmissionBundle.UnreadableInputError)?.path, "chap.tex", path) }
+            XCTAssertEqual(try String(contentsOf: zip, encoding: .utf8), "previous archive", path)
+        }
+    }
 }
