@@ -579,7 +579,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
     /// document activation doesn't re-read and re-parse every project
-    /// .tex file. Stat-keyed (mtime + size); cleared with the workspace.
+    /// .tex file. Keyed on DiskStamp; cleared with the workspace.
     private var resolverDiskCache: [URL: TeXProjectResolver.DiskEntry] = [:]
     /// Recently opened documents/projects, shown in the tab bar's + menu.
     @Published private(set) var recentDocuments: [URL] = []
@@ -632,7 +632,7 @@ final class WorkspaceModel: ObservableObject {
     @Published internal(set) var activeGitHeadText: String?
     /// Project-wide \label keys and .bib citation keys feeding the editor's
     /// native completion. Rebuilt on the structure-refresh cadence through
-    /// mtime-keyed caches — never reparsed per keystroke.
+    /// stat-keyed caches — never reparsed per keystroke.
     @Published private(set) var projectLabels: Set<String> = []
     @Published private(set) var citationKeys: Set<String> = []
     /// Undefined references and citations, duplicate labels and bib keys,
@@ -646,7 +646,7 @@ final class WorkspaceModel: ObservableObject {
     /// Optional LanguageTool grammar matches; replaced on each grammar check.
     @Published private(set) var grammarIssues: [BuildIssueRecord] = []
     private var grammarTask: Task<Void, Never>?
-    private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
+    private var bibtexSnapshotCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)] = [:]
     /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
     private var structureGeneration: UInt64 = 0
     private var todoGeneration: UInt64 = 0
@@ -3172,7 +3172,7 @@ final class WorkspaceModel: ObservableObject {
         // again so a changed hash reaches the helper. Unchanged — it is skipped.
         requestEmbeddedPreviewFlush()
         // A watched non-active file's labels/citations changed on disk too —
-        // the mtime key in the structure caches picks it up on this pass.
+        // the stat key in the structure caches picks it up on this pass.
         scheduleStructureRefresh()
     }
 
@@ -3423,7 +3423,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private struct ProjectLabelCacheEntry: Sendable {
-        let key: Double
+        let key: TeXProjectResolver.DiskStamp
         let labels: Set<String>
         let vocabulary: CompletionVocabulary
     }
@@ -3443,10 +3443,10 @@ final class WorkspaceModel: ObservableObject {
         var bibliographyKey: [String]
         /// nil when `bibliographyKey` matches the cached parse.
         var bibliography: [BibliographyItem]?
-        /// Modification time of every project .tex file.
-        var mtimes: [URL: Double]
+        /// The settled disk version of every project .tex file.
+        var stamps: [URL: TeXProjectResolver.DiskStamp]
         var indexedStructure: IndexedStructure?
-        var bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        var bibtexCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)]
         var todos: TodoScanResult
         var projectLabels: ProjectLabelScanResult
     }
@@ -3455,7 +3455,7 @@ final class WorkspaceModel: ObservableObject {
         active: URL?, activeText: String?, activeRevision: UInt64, activeTodoItems: [DocumentTodoItem]?,
         bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
         files: [URL], diskCache: [URL: TeXProjectResolver.DiskEntry],
-        bufferTexts: [URL: String], bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)],
+        bufferTexts: [URL: String], bibtexCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)],
         cachedBibliographyKey: [String]?,
         todoCache: [URL: TodoCacheEntry],
         labelCache: [URL: ProjectLabelCacheEntry]
@@ -3470,46 +3470,61 @@ final class WorkspaceModel: ObservableObject {
         let indexed = resolver.languageIndex(main: indexMain, active: active, bibliographies: bibFiles,
                                              bibtexCache: &bibtexCache)
         let indexedStructure = buildIndexedStructure(indexed, projectURL: root)
-        let key = bibFiles.map { "\($0.path)#\(modificationTime($0))" }
+        // An unsettled .bib gets a key of its own, so it is parsed again.
+        let key = bibFiles.map { "\($0.path)#\(settledStamp($0).map { "\($0)" } ?? UUID().uuidString)" }
         let tex = files.filter { $0.pathExtension.lowercased() == "tex" }
-        let mtimes = Dictionary(tex.map { ($0, modificationTime($0)) }, uniquingKeysWith: { first, _ in first })
+        let stamps = settledStamps(tex)
         let todos = scanTodos(
             texFiles: tex, active: active, activeText: activeText, activeRevision: activeRevision,
-            activeItems: activeTodoItems, mtimes: mtimes, root: root,
+            activeItems: activeTodoItems, stamps: stamps, root: root,
             resolver: &resolver, existingCache: todoCache
         )
         let labels = scanProjectLabels(
-            texFiles: tex, active: active, activeText: activeText, mtimes: mtimes,
+            texFiles: tex, active: active, activeText: activeText, stamps: stamps,
             resolver: &resolver, existingCache: labelCache
         )
         let projectWordCount = resolver.projectWordCount(main: indexMain, active: active)
         return ProjectDisk(
             project: project, projectWordCount: projectWordCount, diskCache: resolver.diskCache, bibliographyKey: key,
             bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
-            mtimes: mtimes, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
+            stamps: stamps, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
             todos: todos, projectLabels: labels
         )
     }
 
-    nonisolated private static func modificationTime(_ file: URL) -> Double {
-        // A fresh URL: the long-lived projectFiles instances keep their cached
-        // date off the main run loop, so a file edited outside the editor kept
-        // its old TODO and label cache entries.
-        (try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.contentModificationDateKey])
-            .contentModificationDate?.timeIntervalSince1970) ?? 0
+    /// The file's version as `stat` tells it (device, inode, size, both
+    /// times), or nil while it is so recent that a write in the same clock
+    /// tick could leave it as it is: nothing keyed on it is kept (MAC-28).
+    nonisolated private static func settledStamp(_ file: URL) -> TeXProjectResolver.DiskStamp? {
+        guard let stamp = TeXProjectResolver.DiskStamp(file), !stamp.isRecent(Date()) else { return nil }
+        return stamp
+    }
+
+    nonisolated private static func settledStamps(_ files: [URL]) -> [URL: TeXProjectResolver.DiskStamp] {
+        Dictionary(files.compactMap { file in settledStamp(file).map { (file, $0) } }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// A resolver parse of `file` still true of the disk version `stamp`.
+    nonisolated private static func settledParse(
+        _ file: URL, stamp: TeXProjectResolver.DiskStamp?, resolver: inout TeXProjectResolver
+    ) -> LanguageFileSnapshot? {
+        guard let stamp, let entry = resolver.diskCache[resolver.canonical(file)],
+              entry.source == nil, entry.unsettled == nil, entry.stamp == stamp else { return nil }
+        return entry.info.snapshot
     }
 
     nonisolated private static func scanTodos(
         texFiles: [URL], active: URL?, activeText: String?, activeRevision: UInt64,
-        activeItems: [DocumentTodoItem]?, mtimes: [URL: Double], root: URL?,
+        activeItems: [DocumentTodoItem]?, stamps: [URL: TeXProjectResolver.DiskStamp], root: URL?,
         resolver: inout TeXProjectResolver, existingCache: [URL: TodoCacheEntry]
     ) -> TodoScanResult {
         var cache = existingCache
         var items: [DocumentTodoItem] = []
         for file in texFiles {
             let isActive = file == active
-            let modified = isActive ? 0 : (mtimes[file] ?? modificationTime(file))
-            let key = isActive ? "r\(activeRevision)" : "m\(modified)"
+            // Taken before the read below; an unsettled file is read and not kept.
+            let stamp = stamps[file]
+            let key = isActive ? "r\(activeRevision)" : stamp.map { "s\($0)" }
             if let entry = cache[file], entry.key == key {
                 items.append(contentsOf: entry.items)
                 continue
@@ -3520,12 +3535,10 @@ final class WorkspaceModel: ObservableObject {
             if isActive {
                 parsed = activeItems ?? activeText.map { parseTodos($0, file: name, url: file) } ?? []
             } else {
-                let canonical = resolver.canonical(file)
-                let cachedSource = resolver.diskCache[canonical].flatMap { $0.mtime == modified ? $0.info.snapshot.source : nil }
-                let text = cachedSource ?? (try? readExactUTF8(file))
+                let text = settledParse(file, stamp: stamp, resolver: &resolver)?.source ?? (try? readExactUTF8(file))
                 parsed = text.map { parseTodos($0, file: name, url: file) } ?? []
             }
-            cache[file] = TodoCacheEntry(key: key, items: parsed)
+            cache[file] = key.map { TodoCacheEntry(key: $0, items: parsed) }
             items.append(contentsOf: parsed)
         }
         let alive = Set(texFiles)
@@ -3534,7 +3547,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated private static func scanProjectLabels(
-        texFiles: [URL], active: URL?, activeText: String?, mtimes: [URL: Double],
+        texFiles: [URL], active: URL?, activeText: String?, stamps: [URL: TeXProjectResolver.DiskStamp],
         resolver: inout TeXProjectResolver, existingCache: [URL: ProjectLabelCacheEntry]
     ) -> ProjectLabelScanResult {
         let activePath = active?.standardizedFileURL.path
@@ -3543,17 +3556,15 @@ final class WorkspaceModel: ObservableObject {
         var labels = Set<String>()
         var vocabulary = CompletionVocabulary()
         for file in files {
-            let modified = mtimes[file] ?? modificationTime(file)
-            if let entry = cache[file], entry.key == modified {
+            let stamp = stamps[file]
+            if let entry = cache[file], stamp != nil, entry.key == stamp {
                 labels.formUnion(entry.labels)
                 vocabulary.formUnion(entry.vocabulary)
                 continue
             }
-            let canonical = resolver.canonical(file)
             let parsedLabels: Set<String>
             let sourceText: String?
-            if let entry = resolver.diskCache[canonical], entry.mtime == modified {
-                let cached = entry.info.snapshot
+            if let cached = settledParse(file, stamp: stamp, resolver: &resolver) {
                 parsedLabels = Set(cached.references.filter { $0.kind == .label }.map(\.key))
                 sourceText = cached.source
             } else if let text = try? readExactUTF8(file) {
@@ -3566,7 +3577,7 @@ final class WorkspaceModel: ObservableObject {
                 sourceText = nil
             }
             let scanned = sourceText.map(CompletionVocabulary.scan) ?? CompletionVocabulary()
-            cache[file] = ProjectLabelCacheEntry(key: modified, labels: parsedLabels, vocabulary: scanned)
+            cache[file] = stamp.map { ProjectLabelCacheEntry(key: $0, labels: parsedLabels, vocabulary: scanned) }
             labels.formUnion(parsedLabels)
             vocabulary.formUnion(scanned)
         }
@@ -3580,7 +3591,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Completion key sets: labels are the index's (the build root's tree,
     /// unsaved buffers included); with the active file indexed alone, the
-    /// lexed labels of every other project .tex (mtime-cached) join them.
+    /// lexed labels of every other project .tex (stat-cached) join them.
     /// Citations are the keys of `bibliographyItems`, which already read an
     /// open .bib from its buffer, plus `\bibitem` keys.
     private func refreshCompletionKeys(disk: ProjectDisk) {
@@ -3876,10 +3887,9 @@ final class WorkspaceModel: ObservableObject {
         let scanned = await Task.detached(priority: .userInitiated) {
             var resolver = TeXProjectResolver()
             resolver.diskCache = diskCache
-            let mtimes = Dictionary(texFiles.map { ($0, Self.modificationTime($0)) }, uniquingKeysWith: { first, _ in first })
             return Self.scanTodos(
                 texFiles: texFiles, active: active, activeText: activeText, activeRevision: revision,
-                activeItems: nil, mtimes: mtimes, root: root, resolver: &resolver, existingCache: existingCache
+                activeItems: nil, stamps: Self.settledStamps(texFiles), root: root, resolver: &resolver, existingCache: existingCache
             )
         }.value
         guard projectGeneration == myProjectGen,

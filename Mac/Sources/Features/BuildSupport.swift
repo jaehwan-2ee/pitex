@@ -194,12 +194,11 @@ struct TeXProjectResolver {
     }
 
     /// A parse of a file on disk, or, with `source`, of an open tab's
-    /// unsaved text (its `mtime` is NaN, so it never matches a disk date).
-    /// A disk parse is reused while the file keeps its `stamp`; one read
-    /// while the stamp was recent also needs its text to hash to `unsettled`.
+    /// unsaved text (it has no `stamp`, so it never matches a disk version).
+    /// A disk parse is reused while the file keeps its `stamp`, taken before
+    /// the read; one read while the stamp was recent also needs its text to
+    /// hash to `unsettled`.
     struct DiskEntry: Sendable {
-        let mtime: Double
-        let size: Int
         let info: FileInfo
         var source: String? = nil
         var stamp: DiskStamp? = nil
@@ -237,13 +236,6 @@ struct TeXProjectResolver {
         canonicalCache[url] = resolved
         canonicalCache[resolved] = resolved
         return resolved
-    }
-
-    private static func diskKey(_ file: URL) -> (mtime: Double, size: Int)? {
-        guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-              let mtime = values.contentModificationDate?.timeIntervalSince1970,
-              let size = values.fileSize else { return nil }
-        return (mtime, size)
     }
 
     private static func parseFileInfo(file: URL, text: String) -> FileInfo? {
@@ -293,7 +285,7 @@ struct TeXProjectResolver {
             }
             guard let info = Self.parseFileInfo(file: file, text: text) else { return nil }
             infos[file] = info
-            diskCache[file] = DiskEntry(mtime: .nan, size: text.utf8.count, info: info, source: text)
+            diskCache[file] = DiskEntry(info: info, source: text)
             return info
         }
         let now = Date()
@@ -314,10 +306,7 @@ struct TeXProjectResolver {
         guard let text = read ?? Self.readUTF8(file), let info = Self.parseFileInfo(file: file, text: text) else { return nil }
         infos[file] = info
         // The stamp was taken before the read: a write since then changes it.
-        diskCache[file] = DiskEntry(
-            mtime: Self.diskKey(file)?.mtime ?? .nan, size: Int(stamp.size), info: info, stamp: stamp,
-            unsettled: stamp.isRecent(now) ? DiskContentHash.hashing(text) : nil
-        )
+        diskCache[file] = DiskEntry(info: info, stamp: stamp, unsettled: stamp.isRecent(now) ? DiskContentHash.hashing(text) : nil)
         return info
     }
 
@@ -796,7 +785,7 @@ struct TeXProjectResolver {
         main: URL?,
         active: URL?,
         bibliographies: [URL],
-        bibtexCache: inout [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        bibtexCache: inout [URL: (stamp: DiskStamp, snapshot: LanguageFileSnapshot)]
     ) -> (index: ProjectLanguageIndex, root: String, isProject: Bool)? {
         let activeFile = active.map { canonical($0) }.flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
         var root = main.map { canonical($0) }
@@ -816,15 +805,17 @@ struct TeXProjectResolver {
                 }
                 continue
             }
-            guard let key = Self.diskKey(bib), key.size <= WorkspaceModel.maxTextBytes else { continue }
-            if let entry = bibtexCache[bib], entry.mtime == key.mtime, entry.size == key.size {
+            // Taken before the read, so a write during it changes the stamp.
+            guard let stamp = DiskStamp(bib), stamp.size <= WorkspaceModel.maxTextBytes else { continue }
+            if let entry = bibtexCache[bib], entry.stamp == stamp {
                 snapshots.append(entry.snapshot)
                 continue
             }
             guard let text = Self.readUTF8(bib),
                   let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex, includeTokens: false)
             else { continue }
-            bibtexCache[bib] = (key.mtime, key.size, parsed)
+            // A stamp from the current clock tick may not move on the next write.
+            bibtexCache[bib] = stamp.isRecent(Date()) ? nil : (stamp, parsed)
             snapshots.append(parsed)
         }
         guard let index = try? ProjectLanguageIndex(snapshots: snapshots) else { return nil }

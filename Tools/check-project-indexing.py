@@ -512,6 +512,34 @@ import ProjectCore
         require(cancelled == ("The turn was cancelled.", true), "Aborting the turn stops the command: \(cancelled)")
         print("PASS Apple Foundation Models tools: no FIFO wait, no unseen overwrite, bounded output, lingering child and abort")
 
+        // R5M-10: a same-size rewrite of a closed chapter that puts its old
+        // modification time back is scanned again for TODOs.
+        let stampRoot = realRoot.appendingPathComponent("stamps", isDirectory: true)
+        try fm.createDirectory(at: stampRoot, withIntermediateDirectories: true)
+        let stampMain = stampRoot.appendingPathComponent("main.tex")
+        let stampChapter = stampRoot.appendingPathComponent("chapter.tex")
+        try "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n".write(to: stampMain, atomically: true, encoding: .utf8)
+        try "% TODO: aaaa\n".write(to: stampChapter, atomically: true, encoding: .utf8)
+        let oldDate = Date(timeIntervalSince1970: 1_600_000_000)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: stampChapter.path)
+        // Past the clock tick the stamps settle in, so the scan is kept.
+        try await Task.sleep(for: .milliseconds(2_500))
+        let stamped = WorkspaceModel()
+        await stamped.open(stampMain)
+        func stampedTodos() -> [String] { stamped.todoItems.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) } }
+        waitState = { "todos=\(stampedTodos())" }
+        try await waitUntil("first TODO scan") { stampedTodos() == ["aaaa"] }
+        await stamped.rescanProjectNow()
+        try await Task.sleep(for: .milliseconds(300))
+        let handle = try FileHandle(forWritingTo: stampChapter)
+        try handle.write(contentsOf: Data("% TODO: bbbb\n".utf8))
+        try handle.close()
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: stampChapter.path)
+        await stamped.rescanProjectNow()
+        try await waitUntil("TODO rescan after a same-size, same-mtime rewrite") { stampedTodos() == ["bbbb"] }
+        await stamped.close()
+        print("PASS a same-size rewrite with its old modification time is scanned again")
+
         print(String(format: "PASS parseTodos (%.2f ms), warm 250-file resolver (%.2f ms), and off-actor workspace settle", todoMs, warmMs))
         fflush(nil)
     }

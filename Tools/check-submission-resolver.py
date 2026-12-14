@@ -25,6 +25,7 @@ resolver = imports + source[start:end]
 check = r'''
 import DocumentSessionCore
 import Foundation
+import LanguageCore
 import ProjectFeature
 
 // The app members the resolver reads; resolve(active:files:), their only
@@ -159,7 +160,7 @@ enum WorkspaceModel {
         // A fresh resolver given the same draft takes the kept parse: swap in another draft's parse to see it is not redone.
         let (_, other) = children("\\input{two}\n", [:])
         var planted = cache
-        planted[chapter] = TeXProjectResolver.DiskEntry(mtime: .nan, size: 0, info: other[chapter]!.info, source: "\\input{one}\n")
+        planted[chapter] = TeXProjectResolver.DiskEntry(info: other[chapter]!.info, source: "\\input{one}\n")
         require(children("\\input{one}\n", planted).0 == ["two.tex"], "an unchanged draft is not parsed again")
         require(children("\\input{one}\n\\input{two}\n", planted).0 == ["one.tex", "two.tex"], "a changed draft is parsed again")
         var saved = TeXProjectResolver()
@@ -263,16 +264,43 @@ enum WorkspaceModel {
         let oldParse = warm.diskCache[aKey]!.info
         var checked = TeXProjectResolver()
         checked.diskCache = [aKey: TeXProjectResolver.DiskEntry(
-            mtime: 0, size: 0, info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey), unsettled: DiskContentHash.hashing("other text"))]
+            info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey), unsettled: DiskContentHash.hashing("other text"))]
         require((try? checked.resolve(active: chapterFile, files: staleFiles)) == nil, "MAC-28 a recent stamp is checked against the text")
         var trusted = TeXProjectResolver()
-        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(mtime: 0, size: 0, info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey))]
+        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey))]
         require((try? trusted.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex",
                 "MAC-28 a settled stamp reuses the parse")
 
+        // R5M-10: a .bib rewritten in place with its size and old time is parsed again;
+        // an unchanged one is taken from the cache.
+        let bibProject = try project("bib-stamp", [
+            "main.tex": head + "\\begin{document}\n\\cite{aaaa}\n\\bibliography{refs}\n\\end{document}\n",
+            "refs.bib": "@misc{aaaa,}\n",
+        ])
+        let bibMain = bibProject.appendingPathComponent("main.tex")
+        let bib = bibProject.appendingPathComponent("refs.bib").resolvingSymlinksInPath().standardizedFileURL
+        let bibDate = Date(timeIntervalSince1970: 1_600_000_000)
+        try fm.setAttributes([.modificationDate: bibDate], ofItemAtPath: bib.path)
+        func bibKeys(_ cache: inout [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)]) -> [String] {
+            var resolver = TeXProjectResolver()
+            let indexed = resolver.languageIndex(main: bibMain, active: bibMain, bibliographies: [bib], bibtexCache: &cache)
+            return (indexed?.index.bibliography ?? []).map(\.entry.key).sorted()
+        }
+        let plantedBib = try LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: "@misc{zzzz,}\n", dialect: .bibtex, includeTokens: false)
+        var bibCache = [bib: (stamp: TeXProjectResolver.DiskStamp(bib)!, snapshot: plantedBib)]
+        let cachedKeys = bibKeys(&bibCache)
+        require(cachedKeys == ["zzzz"], "R5M-10 an unchanged .bib is taken from the cache: \(cachedKeys)")
+        let bibHandle = try FileHandle(forWritingTo: bib)
+        try bibHandle.write(contentsOf: Data("@misc{bbbb,}\n".utf8))
+        try bibHandle.close()
+        try fm.setAttributes([.modificationDate: bibDate], ofItemAtPath: bib.path)
+        let rewrittenKeys = bibKeys(&bibCache)
+        require(rewrittenKeys == ["bbbb"], "R5M-10 a same-size, same-mtime .bib rewrite is parsed again: \(rewrittenKeys)")
+        require(bibCache[bib] == nil, "R5M-10 a parse from the current clock tick is not kept")
+
         if failed { exit(1) }
         print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
-              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk cache")
+              + "conditional and absent inputs gated on the build recorder, non-UTF-8 sources, stamped disk and .bib caches")
     }
 }
 '''
