@@ -1641,8 +1641,9 @@ final class WorkspaceModel: ObservableObject {
                 guard let self else { return "The workspace is not available." }
                 return await self.persistDirtySessions()
             }
-            coordinator.agentActivityDidFinish = { [weak self] in
-                await self?.refreshAfterAgentActivity()
+            coordinator.agentActivityDidFinish = { [weak self] written in
+                guard let self, let root = self.projectURL else { return }
+                await self.refreshAfterAgentActivity(changed: written.compactMap { Self.projectRelativePath(agentPath: $0, root: root) })
             }
             coordinator.attachActiveDocument = settings.aiAttachDefault
             coordinator.preferredModelID = settings.aiDefaultModel
@@ -3263,13 +3264,19 @@ final class WorkspaceModel: ObservableObject {
 
     /// After an agent run completes: adopt its edits into any session whose
     /// disk file changed while clean, and pick up source files the agent
-    /// created so they appear in the project outline.
-    func refreshAfterAgentActivity() async {
+    /// created so they appear in the project outline. `changed` names the
+    /// project files the agent's edit and write tools or a pull changed.
+    func refreshAfterAgentActivity(changed: [String] = []) async {
         guard let root = projectURL else { return }
         for session in registeredSessions {
             let url = root.appendingPathComponent(session.path.rawValue)
             await processDiskChange(url)
         }
+        // A changed file no tab holds counts as an edit (open ones were
+        // counted above), so the preview carrying it rises above a final
+        // build's floor. Only these: a read-only turn keeps the final PDF.
+        let open = Set(registeredSessions.map(\.path.rawValue))
+        for path in Set(changed) where !open.contains(path) { noteBackgroundInputEdit(path) }
         // The walk leaves the main actor: it runs after every agent turn and pull.
         let discovered = await Task.detached(priority: .utility) {
             try? Self.discoverTexFiles(root: root, selected: root, isDirectory: true)
@@ -5678,6 +5685,16 @@ final class WorkspaceModel: ObservableObject {
             files.append(standardized)
             if source { sources += 1 } else { figures += 1 }
         }
+    }
+
+    /// A project file as the agent names it (absolute, maybe through
+    /// /private for a project opened as /tmp, or relative to the project),
+    /// relative to `root`; nil outside it.
+    nonisolated static func projectRelativePath(agentPath path: String, root: URL) -> String? {
+        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        let relative = (try? relativePath(for: url, root: root))
+            ?? (try? relativePath(for: url.resolvingSymlinksInPath(), root: root.resolvingSymlinksInPath()))
+        return relative?.rawValue
     }
 
     nonisolated static func relativePath(for url: URL, root: URL) throws -> NormalizedRelativePath {

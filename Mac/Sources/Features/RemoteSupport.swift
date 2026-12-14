@@ -304,7 +304,7 @@ extension WorkspaceModel {
             remote?.conflicts = report.conflicts
             remote?.lastPull = Date()
             remote?.status = .synced
-            if report.changedLocally { await refreshAfterAgentActivity() }
+            if report.changedLocally { await refreshAfterAgentActivity(changed: report.downloaded + report.deleted) }
         } catch {
             guard remote?.project == current.project else { return }
             remote?.status = .offline(error.localizedDescription)
@@ -329,7 +329,7 @@ extension WorkspaceModel {
             guard remote?.project == current.project else { return }
             remote?.conflicts = remaining
             remote?.status = .synced
-            if !keepLocal { await refreshAfterAgentActivity() }
+            if !keepLocal { await refreshAfterAgentActivity(changed: [path]) }
         } catch {
             guard remote?.project == current.project else { return }
             remote?.status = .offline(error.localizedDescription)
