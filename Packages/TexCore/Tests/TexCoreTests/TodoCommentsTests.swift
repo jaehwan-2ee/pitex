@@ -67,4 +67,29 @@ final class TodoCommentsTests: XCTestCase {
         let items = TodoComments.scan(source)
         XCTAssertEqual(items.map(\.line), [50_001])
     }
+
+    func testCarriageReturnEndsALineLikeLineFeed() {
+        let crOnly = "% TODO: remove\rKEEP\\label{abc}\r% DONE: next\r"
+        XCTAssertEqual(listed(crOnly), ["1:TODO:remove", "3:DONE:next"])
+        XCTAssertEqual(applying(.delete, line: 1, in: crOnly), "KEEP\\label{abc}\r% DONE: next\r")
+        XCTAssertEqual(applying(.toggleDone, line: 3, in: crOnly), "% TODO: remove\rKEEP\\label{abc}\r% TODO: next\r")
+        let mixed = "% TODO: a\rKEEP\\label{abc}\nx % TODO: b\r\n\\verb|%|% TODO: c\ry"
+        XCTAssertEqual(listed(mixed), ["1:TODO:a", "3:TODO:b", "4:TODO:c"])
+        XCTAssertEqual(applying(.delete, line: 1, in: mixed), "KEEP\\label{abc}\nx % TODO: b\r\n\\verb|%|% TODO: c\ry")
+        XCTAssertEqual(applying(.delete, line: 3, in: mixed), "% TODO: a\rKEEP\\label{abc}\nx\r\n\\verb|%|% TODO: c\ry")
+        XCTAssertEqual(applying(.rename("C"), line: 4, in: mixed), "% TODO: a\rKEEP\\label{abc}\nx % TODO: b\r\n\\verb|%|% TODO: C\ry")
+        XCTAssertEqual(listed("\\begin{verbatim}\r% TODO: in\r\n\\end{verbatim}\r% TODO: out"), ["4:TODO:out"])
+    }
+
+    func testInlineListingsHideMarkersAndAreNeverCut() {
+        let source = "\\lstinline|% TODO: PRINT| and \\label{after}\n"
+            + "\\lstinline[language=TeX, style={a]b}]!%TODO: opt! % TODO: real\n"
+            + "\\lstinline {% DONE: braces} \\lstinline [x] +%+ % DONE: spaced\n"
+            + "\\lstinline|% TODO: unclosed\n"
+            + "\\lstinlinex % TODO: other command\n"
+        XCTAssertEqual(listed(source), ["2:TODO:real", "3:DONE:spaced", "5:TODO:other command"])
+        XCTAssertNil(TodoComments.edit(.delete, line: 1, done: false, text: "PRINT| and \\label{after}", in: source))
+        XCTAssertEqual(applying(.delete, line: 2, in: source)?.split(separator: "\n", omittingEmptySubsequences: false)[1],
+                       "\\lstinline[language=TeX, style={a]b}]!%TODO: opt!")
+    }
 }
