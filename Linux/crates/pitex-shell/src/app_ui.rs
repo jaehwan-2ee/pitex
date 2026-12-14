@@ -15179,6 +15179,7 @@ mod assistant_close_tests {
     /// reason, never read on the UI thread.
     #[test]
     #[cfg(unix)]
+    #[ignore = "requires a GTK display (use xvfb-run)"]
     fn attaching_a_pipe_as_an_image_is_refused_at_once() {
         adw::init().unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();

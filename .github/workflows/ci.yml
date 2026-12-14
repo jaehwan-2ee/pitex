@@ -519,6 +519,9 @@ jobs:
         timeout-minutes: 10
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib agent_update_tests -- --ignored --nocapture --test-threads=1
         working-directory: Linux
+      - name: An attached pipe is refused without blocking the UI
+        run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib app_ui::assistant_close_tests::attaching_a_pipe_as_an_image_is_refused_at_once -- --ignored --exact --nocapture --test-threads=1
+        working-directory: Linux
       - name: Search navigation and match counter
         run: GSK_RENDERER=cairo xvfb-run -a dbus-run-session -- cargo test -p pitex-shell --lib search::tests::navigation_counts_edits_and_unicode -- --ignored --nocapture --test-threads=1
         working-directory: Linux
