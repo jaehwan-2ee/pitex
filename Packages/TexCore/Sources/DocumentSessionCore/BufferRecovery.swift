@@ -22,26 +22,33 @@ public struct RecoveredBuffer: Codable, Equatable, Sendable {
     /// The session's hash of `text`, so recording never hashes it again.
     /// Zero for a copy read back from disk, which is never recorded.
     private(set) var contentHash = DiskContentHash(rawValue: 0)
+    /// The session the copy belongs to; nil for a copy read back from disk.
+    private var sessionID: UUID?
     fileprivate(set) var file: URL?
     /// When the copy was written; the newest copy of a file comes first.
     public fileprivate(set) var modified: Date?
 
     private enum CodingKeys: String, CodingKey { case root, path, diskBaselineHash, text }
 
-    /// The copy a snapshot needs, or nil when it has nothing unsaved.
-    public init?(root: URL, snapshot: DocumentSnapshot) {
+    /// The copy a session needs, or nil when it has nothing unsaved.
+    public init?(root: URL, session: DocumentSession) async {
+        let snapshot = await session.snapshot()
         guard snapshot.saveState != .clean else { return nil }
         self.root = root.standardizedFileURL.path
         path = snapshot.path.rawValue
         diskBaselineHash = snapshot.diskBaselineHash
         text = snapshot.text
         contentHash = snapshot.contentHash
+        sessionID = session.instanceID
     }
 
     public var url: URL { URL(fileURLWithPath: root).appendingPathComponent(path) }
 
+    /// One file per session: two windows with the same file open keep a
+    /// copy each, and each session's next record replaces only its own.
     var fileName: String {
-        String(format: "%016llx.json", DiskContentHash.hashing("\(root)\u{0}\(path)").rawValue)
+        String(format: "%016llx", DiskContentHash.hashing("\(root)\u{0}\(path)").rawValue)
+            + "-\(sessionID?.uuidString ?? "").json"
     }
 
     /// Deletes this copy, after it was restored or the user discarded it.

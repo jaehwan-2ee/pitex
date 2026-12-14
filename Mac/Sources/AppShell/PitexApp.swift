@@ -814,7 +814,7 @@ final class WorkspaceModel: ObservableObject {
         guard let root = projectURL else { return [] }
         var buffers: [RecoveredBuffer] = []
         for session in registeredSessions {
-            if let buffer = RecoveredBuffer(root: root, snapshot: await session.snapshot()) {
+            if let buffer = await RecoveredBuffer(root: root, session: session) {
                 buffers.append(buffer)
             }
         }
@@ -841,7 +841,8 @@ final class WorkspaceModel: ObservableObject {
             guard activeDocumentURL == url, projectURL == root,
                   let session = registeredSessions.first(where: { $0.path.rawValue == buffer.path }) else { continue }
             let current = await session.snapshot()
-            guard current.text != buffer.text else {
+            // Bytes, not `==`: a draft that only changed Unicode normalization is still unsaved.
+            guard !current.text.sameUTF8(buffer.text) else {
                 restored.append(buffer) // the disk already holds it
                 continue
             }
@@ -1562,7 +1563,7 @@ final class WorkspaceModel: ObservableObject {
             }.value
             let snapshot = await session.snapshot()
             guard documentLoadGeneration == generation else { return }
-            guard verifiedText == initialText else {
+            guard verifiedText.sameUTF8(initialText) else {
                 throw WorkspaceOpenError.changedWhileOpening
             }
 

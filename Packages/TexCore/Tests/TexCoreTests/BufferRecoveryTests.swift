@@ -29,7 +29,7 @@ final class BufferRecoveryTests: XCTestCase {
     private func unsaved(_ sessions: [DocumentSession], in root: URL) async -> [RecoveredBuffer] {
         var buffers: [RecoveredBuffer] = []
         for session in sessions {
-            if let buffer = RecoveredBuffer(root: root, snapshot: await session.snapshot()) { buffers.append(buffer) }
+            if let buffer = await RecoveredBuffer(root: root, session: session) { buffers.append(buffer) }
         }
         return buffers
     }
@@ -159,8 +159,8 @@ final class BufferRecoveryTests: XCTestCase {
         try "saved".write(to: url, atomically: true, encoding: .utf8)
         let main = try session("main.tex", "saved")
         try await edit(main, "draft")
-        let edited = await main.snapshot()
-        let recovered = try XCTUnwrap(RecoveredBuffer(root: directory, snapshot: edited))
+        let copy = await RecoveredBuffer(root: directory, session: main)
+        let recovered = try XCTUnwrap(copy)
         // The file changed on disk after the crash.
         try "changed elsewhere".write(to: url, atomically: true, encoding: .utf8)
         let reopened = try session("main.tex", "changed elsewhere")
@@ -189,5 +189,56 @@ extension BufferRecoveryTests {
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         XCTAssertEqual(RecoveryOrphans(base: base).buffers.map(\.text), ["newer draft", "older draft"])
+    }
+}
+
+extension BufferRecoveryTests {
+    /// MAC-12: two windows can each hold a session of one file. A crash
+    /// must leave both drafts, and each session's next record replaces
+    /// only its own copy.
+    func testTwoSessionsOfOneFileKeepACopyEach() async throws {
+        let base = try temporaryDirectory("two-windows")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let windowA = try session("main.tex", "saved"), windowB = try session("main.tex", "saved")
+        try await edit(windowA, "Window A")
+        try await edit(windowB, "Window B")
+        var store: RecoveryStore? = try RecoveryStore(base: base)
+        try await store?.record(await unsaved([windowA, windowB], in: root))
+        try await edit(windowA, "Window A, later")
+        try await store?.record(await unsaved([windowA, windowB], in: root))
+        let copies = try FileManager.default.contentsOfDirectory(atPath: try XCTUnwrap(store?.directory).path)
+            .filter { $0.hasSuffix(".json") }
+        XCTAssertEqual(copies.count, 2)
+
+        store = nil
+        let orphans = RecoveryOrphans(base: base)
+        XCTAssertEqual(Set(orphans.buffers.map(\.text)), ["Window A, later", "Window B"])
+        XCTAssertEqual(Set(orphans.buffers.map(\.path)), ["main.tex"])
+    }
+
+    /// MAC-33: a draft that only changed "café" from U+00E9 to "e" + U+0301
+    /// is unsaved: Swift's `==` calls the two equal, the bytes differ.
+    func testANormalizationOnlyEditIsAnUnsavedDraftWithItsExactBytes() async throws {
+        let base = try temporaryDirectory("nfd")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let composed = "caf\u{E9}", decomposed = "cafe\u{301}"
+        XCTAssertTrue(composed == decomposed)
+        XCTAssertFalse(composed.sameUTF8(decomposed))
+        XCTAssertTrue(decomposed.sameUTF8("cafe\u{301}"))
+
+        let main = try session("main.tex", composed)
+        try await edit(main, decomposed)
+        let edited = await main.snapshot()
+        XCTAssertEqual(edited.saveState, .dirty)
+        var store: RecoveryStore? = try RecoveryStore(base: base)
+        try await store?.record(await unsaved([main], in: root))
+        store = nil
+        let recovered = try XCTUnwrap(RecoveryOrphans(base: base).buffers.first)
+        XCTAssertTrue(recovered.text.sameUTF8(decomposed))
+        // The reopened file still holds the composed spelling: not restored yet.
+        let reopened = try session("main.tex", composed)
+        let reopenedText = await reopened.snapshot().text
+        XCTAssertFalse(reopenedText.sameUTF8(recovered.text))
+        _ = store
     }
 }

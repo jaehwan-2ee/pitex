@@ -1,3 +1,4 @@
+import Foundation
 import ProjectCore
 import TexDomain
 
@@ -33,6 +34,15 @@ public struct DiskContentHash: RawRepresentable, Hashable, Codable, Sendable {
             fallback &*= 1_099_511_628_211
         }
         return Self(rawValue: fallback)
+    }
+}
+
+extension String {
+    /// True when both hold the same UTF-8 bytes, which is what a file holds.
+    /// `==` compares canonical equivalence, so "café" spelled with U+00E9
+    /// equals one spelled "e" + U+0301 though the files differ.
+    public func sameUTF8(_ other: String) -> Bool {
+        utf8.elementsEqual(other.utf8)
     }
 }
 
@@ -113,6 +123,9 @@ public enum DocumentSessionError: Error, Equatable, Sendable {
 public actor DocumentSession {
     public nonisolated let documentID: StableDocumentID
     public nonisolated let path: NormalizedRelativePath
+    /// This session object, apart from any other session of the same file
+    /// (two windows can each open one); names its crash-recovery copy.
+    public nonisolated let instanceID = UUID()
 
     private var revision: UInt64
     private var text: String
