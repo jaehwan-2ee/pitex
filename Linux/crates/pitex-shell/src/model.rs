@@ -442,6 +442,8 @@ pub enum WorkspaceOpenError {
     ChangedWhileOpening,
     SavePermissionDenied(String),
     SaveInterrupted(String),
+    /// Over `MAX_TEXT_BYTES`: nothing written, the draft kept.
+    SaveTooLarge(String),
 }
 impl std::fmt::Display for WorkspaceOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -482,6 +484,10 @@ impl std::fmt::Display for WorkspaceOpenError {
             Self::SaveInterrupted(path) => {
                 write!(f, "The atomic save did not complete: {path}")
             }
+            Self::SaveTooLarge(path) => write!(
+                f,
+                "{path} was not saved: it would be larger than 32 MB, which Pitex cannot open again. Your text stays in the editor."
+            ),
         }
     }
 }
@@ -706,6 +712,8 @@ pub enum SaveResult {
     Conflict,
     PermissionFailure(String),
     InterruptedWrite(String),
+    /// Over `MAX_TEXT_BYTES`; nothing was written.
+    TooLarge(String),
     /// The write landed but the session refused the commit.
     CommitFailed(String),
 }
@@ -872,6 +880,10 @@ impl SessionWrites {
                 restore_own();
                 SaveResult::InterruptedWrite(path)
             }
+            DocumentSaveOutcome::TooLarge { path } => {
+                restore_own();
+                SaveResult::TooLarge(path)
+            }
         }
     }
 }
@@ -1011,7 +1023,8 @@ const _: () = assert!(MAX_SCAN_ENTRIES == 50_000);
 const _: () = assert!(MAX_SCAN_DIRECTORIES == 2_000);
 const _: () = assert!(MAX_LISTED_SOURCES == 2_000);
 const _: () = assert!(MAX_LISTED_FIGURES == 2_000);
-pub const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+/// The store writes no document it could not read back (LX-26).
+pub const MAX_TEXT_BYTES: u64 = document_session_core::MAX_DOCUMENT_BYTES;
 pub const MAX_PREVIEW_PDF_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Payload for `open` completed off-thread. Everything expensive —
@@ -2196,33 +2209,7 @@ fn is_readable_file(path: &Path) -> bool {
     open_regular_file(path).is_ok()
 }
 
-/// Opens `path` for reading only if it is a regular file, so a FIFO or a
-/// device a project names cannot block the caller: on Unix the open does not
-/// wait for a FIFO writer, and the opened file is checked again in case the
-/// entry was replaced meanwhile.
-pub(crate) fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let not_regular = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        )
-    };
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(not_regular());
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(not_regular());
-    }
-    Ok(file)
-}
+pub(crate) use document_session_core::open_regular_file;
 
 /// `path` with `.` and `..` resolved by its components alone, so a link in
 /// it keeps its name.
@@ -3198,7 +3185,10 @@ impl WorkspaceModel {
         // would only fail, and say so, every few seconds.
         let failed = matches!(
             result,
-            SaveResult::PermissionFailure(_) | SaveResult::InterruptedWrite(_) | SaveResult::CommitFailed(_)
+            SaveResult::PermissionFailure(_)
+                | SaveResult::InterruptedWrite(_)
+                | SaveResult::TooLarge(_)
+                | SaveResult::CommitFailed(_)
         );
         let autosave = if failed { self.on_autosave_schedule.take() } else { None };
         if self.document_snapshot.as_ref().is_some_and(|s| &s.path == path) {
@@ -3219,6 +3209,9 @@ impl WorkspaceModel {
             }
             SaveResult::InterruptedWrite(path) => {
                 self.save_failure = Some(WorkspaceOpenError::SaveInterrupted(path).to_string())
+            }
+            SaveResult::TooLarge(path) => {
+                self.save_failure = Some(WorkspaceOpenError::SaveTooLarge(path).to_string())
             }
             SaveResult::CommitFailed(reason) => self.save_failure = Some(reason),
         }
@@ -3369,7 +3362,8 @@ impl WorkspaceModel {
             {
                 return Err(format!("Cannot save {path} remotely: SSH supports regular project files smaller than 50 MB."));
             }
-            let bytes = std::fs::read(&url).map_err(|e| format!("Cannot read {path} for remote Save: {e}"))?;
+            let bytes = document_session_core::read_regular_file(&url, remote_core::RemoteSyncRules::MAXIMUM_FILE_SIZE)
+                .map_err(|e| format!("Cannot read {path} for remote Save: {e}"))?;
             expected.insert(path.to_string(), remote_core::sha256_hex(&bytes));
         }
         let remote = self.remote.as_mut().unwrap();
@@ -3866,6 +3860,9 @@ impl WorkspaceModel {
     /// File → Save As…
     pub fn save_as(&mut self, url: PathBuf, sink: Sender<WorkspaceMessage>) -> Option<String> {
         let Some(snapshot) = self.document_snapshot.clone() else { return None };
+        if snapshot.text.len() as u64 > MAX_TEXT_BYTES {
+            return Some(WorkspaceOpenError::SaveTooLarge(url.display().to_string()).to_string());
+        }
         {
             let _write_gate = remote_core::MirrorWrites::shared().ticket();
             if let Err(error) = AtomicDocumentStore::replace_bytes(snapshot.text.as_bytes(), &url) {
@@ -4046,6 +4043,24 @@ impl WorkspaceModel {
         &mut self,
         keep: impl Fn(&Path) -> bool,
     ) -> Option<String> {
+        let problem = self.persist_matching(keep);
+        // Also after a refusal: a save conflict is recorded on the session.
+        if let Some(active) = &self.document_snapshot {
+            if let Some(session) = self
+                .registered_sessions
+                .iter()
+                .find(|s| s.path() == &active.path)
+            {
+                let refreshed = session.snapshot();
+                if refreshed.revision != active.revision {
+                    self.set_snapshot(refreshed);
+                }
+            }
+        }
+        problem
+    }
+
+    fn persist_matching(&mut self, keep: impl Fn(&Path) -> bool) -> Option<String> {
         let root = self.project_url.clone()?;
         for session in self.registered_sessions.clone() {
             let snapshot = session.snapshot();
@@ -4086,23 +4101,14 @@ impl WorkspaceModel {
                         snapshot.path.raw_value()
                     ));
                 }
+                SaveResult::TooLarge(_) => {
+                    return Some(WorkspaceOpenError::SaveTooLarge(snapshot.path.raw_value().to_string()).to_string());
+                }
                 SaveResult::PermissionFailure(_) | SaveResult::InterruptedWrite(_) => {
                     return Some(format!(
                         "The file {} could not be saved.",
                         snapshot.path.raw_value()
                     ));
-                }
-            }
-        }
-        if let Some(active) = &self.document_snapshot {
-            if let Some(session) = self
-                .registered_sessions
-                .iter()
-                .find(|s| s.path() == &active.path)
-            {
-                let refreshed = session.snapshot();
-                if refreshed.revision != active.revision {
-                    self.set_snapshot(refreshed);
                 }
             }
         }
@@ -8191,14 +8197,11 @@ impl WorkspaceModel {
         NormalizedRelativePath::new(&raw).map_err(|_| WorkspaceOpenError::OutsideProject)
     }
 
+    /// A FIFO or device in a source's place fails at once instead of
+    /// blocking the main thread (LX-17).
     pub fn read_exact_utf8(url: &Path) -> Result<String, WorkspaceOpenError> {
-        if file_len(url).ok_or(WorkspaceOpenError::UnreadableProject)? > MAX_TEXT_BYTES {
-            return Err(WorkspaceOpenError::UnreadableProject);
-        }
-        let data = std::fs::read(url).map_err(|_| WorkspaceOpenError::UnreadableProject)?;
-        if data.len() as u64 > MAX_TEXT_BYTES {
-            return Err(WorkspaceOpenError::UnreadableProject);
-        }
+        let data = document_session_core::read_regular_file(url, MAX_TEXT_BYTES)
+            .map_err(|_| WorkspaceOpenError::UnreadableProject)?;
         decode_text(data)
     }
 
@@ -8364,13 +8367,7 @@ fn environment<'a>(line: &'a str, p: usize, keyword: &str) -> Option<(&'a str, u
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let file = open_regular_file(path).ok()?;
-    if file.metadata().ok()?.len() > limit {
-        return None;
-    }
-    let mut data = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut data).ok()?;
-    (data.len() as u64 <= limit).then_some(data)
+    document_session_core::read_regular_file(path, limit).ok()
 }
 
 fn pruned_directory(name: &std::ffi::OsStr) -> bool {

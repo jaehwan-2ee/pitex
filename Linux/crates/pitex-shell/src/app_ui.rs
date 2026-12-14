@@ -1531,7 +1531,7 @@ impl AppState {
             header.set_text(&name);
             let text = self
                 .open_document_text(&split.other)
-                .or_else(|| std::fs::read_to_string(&split.other).ok().map(DocumentText::from))
+                .or_else(|| WorkspaceModel::read_exact_utf8(&split.other).ok().map(DocumentText::from))
                 .unwrap_or_default();
             let buf = view.buffer();
             let (shown_path, shown) = ui.split_shown.replace((split.other.clone(), text.clone()));

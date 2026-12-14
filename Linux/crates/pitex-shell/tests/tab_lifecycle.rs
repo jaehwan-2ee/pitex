@@ -981,3 +981,69 @@ fn clean_follows_the_write_lease_of_the_real_open() {
     assert_eq!(model.clean_build_artifacts(), Ok(()));
     assert!(outputs.iter().all(|output| !output.exists()));
 }
+
+/// Lets a reader stuck on the FIFO at `path` go after 5 s, so a regression
+/// fails on its timing instead of hanging the run.
+fn release_fifo_later(path: PathBuf) {
+    std::thread::spawn(move || {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::thread::sleep(Duration::from_secs(5));
+        for _ in 0..50 {
+            let writer = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path);
+            if writer.is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// LX-17: a source replaced by a FIFO. The disk monitor's reload and a
+/// Save both fail at once instead of waiting for a writer; the draft and
+/// the FIFO stay.
+#[test]
+fn a_source_replaced_by_a_fifo_never_blocks_reload_or_save() {
+    let (mut model, _dir, a) = dirty_a("fifo");
+    std::fs::remove_file(&a).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&a).status().unwrap().success());
+    release_fifo_later(a.clone());
+    let started = std::time::Instant::now();
+    model.process_disk_change(&a, true);
+    let failure = model.persist_dirty_sessions();
+    assert!(started.elapsed() < Duration::from_secs(4), "reload or save waited on the FIFO");
+    assert!(failure.is_some_and(|problem| problem.contains("could not be saved")));
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "mine\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::symlink_metadata(&a).unwrap().file_type().is_fifo());
+}
+
+/// LX-26: a draft over the 32 MB the editor opens is never written, by
+/// Save All or Save As, and stays in the editor; one at the cap saves and
+/// opens again. The byte past the cap is half of a two-byte character.
+#[test]
+fn a_draft_beyond_the_open_cap_is_kept_and_not_saved() {
+    use pitex_shell::model::MAX_TEXT_BYTES;
+    let limit = MAX_TEXT_BYTES as usize;
+    let over = format!("{}é", "x".repeat(limit - 1));
+    assert_eq!(over.len(), limit + 1);
+    let (mut model, dir, [a, _, _]) = project("too-large");
+    activate(&mut model, &a);
+    edit(&mut model, &a, &over);
+    model.phase = WorkspacePhase::Ready;
+    let problem = model.persist_dirty_sessions().expect("an oversized save is refused");
+    assert!(problem.contains("32 MB"), "{problem}");
+    let copy = dir.0.join("copy.tex");
+    let (tx, _rx) = channel();
+    assert!(model.save_as(copy.clone(), tx).is_some_and(|problem| problem.contains("32 MB")));
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    assert_eq!(snapshot.text.len(), limit + 1);
+
+    edit(&mut model, &a, &"x".repeat(limit));
+    assert_eq!(model.persist_dirty_sessions(), None);
+    assert_eq!(WorkspaceModel::read_exact_utf8(&a).ok().map(|text| text.len()), Some(limit));
+}
