@@ -62,9 +62,14 @@ public struct SearchHits: Hashable, Sendable {
 
 public enum ProjectSearchError: Error, Equatable, Sendable {
     case invalidPattern(String)
+    /// Replacing would leave more than `ProjectSearch.maxTextBytes`; nothing was built past the limit.
+    case resultTooLarge
 }
 
 public enum ProjectSearch {
+    /// The most UTF-8 bytes a project source may hold and still open (the reader's limit).
+    public static let maxTextBytes = 32 * 1024 * 1024
+
     /// Project search's file fields, compiled once per search. Each field is
     /// a comma-separated list of globs over the project-relative path,
     /// compared case-insensitively: `*` and `?` stay inside one folder and
@@ -222,21 +227,38 @@ public enum ProjectSearch {
     }
 
     /// Regex mode expands the template with `expand`; literal mode inserts `replacement` verbatim.
-    public static func replaceAll(_ text: String, options: SearchOptions, with replacement: String) throws -> (text: String, count: Int) {
+    /// Throws `resultTooLarge` as soon as the output would pass `maxBytes`
+    /// UTF-8 bytes, so a file that could no longer be opened is never built.
+    public static func replaceAll(
+        _ text: String, options: SearchOptions, with replacement: String, maxBytes: Int = maxTextBytes
+    ) throws -> (text: String, count: Int) {
         guard let regex = try compileRegex(options) else { return (text, 0) }
         let ns = text as NSString
         // A Swift string: appending to NSMutableString grows quadratically with non-ASCII text on Linux.
         var output = ""
-        output.reserveCapacity(text.utf8.count)
-        var last = 0, count = 0
+        output.reserveCapacity(min(text.utf8.count, maxBytes))
+        var last = 0, count = 0, bytes = 0, fits = true
+        func append(_ piece: String) -> Bool {
+            bytes += piece.utf8.count
+            guard bytes <= maxBytes else { return false }
+            output += piece
+            return true
+        }
         forEachReportable(regex, text, ns, wholeWord: options.wholeWord) { result in
-            output += ns.substring(with: NSRange(location: last, length: result.range.location - last))
-            output += options.regex ? expand(replacement, result, ns) : replacement
+            guard append(ns.substring(with: NSRange(location: last, length: result.range.location - last))) else {
+                fits = false
+                return false
+            }
+            let inserted = options.regex ? expand(replacement, result, ns, limit: maxBytes - bytes) : (text: replacement, complete: true)
+            guard inserted.complete, append(inserted.text) else {
+                fits = false
+                return false
+            }
             last = NSMaxRange(result.range)
             count += 1
             return true
         }
-        output += ns.substring(from: last)
+        guard fits, append(ns.substring(from: last)) else { throw ProjectSearchError.resultTooLarge }
         return (output, count)
     }
 
@@ -301,23 +323,31 @@ public enum ProjectSearch {
     /// is literal. `$N` takes the longest digit run naming an existing group, like
     /// ICU; a missing group inserts nothing. Hand-written rather than an ICU
     /// template, where `\` escapes, to match the Rust port.
-    private static func expand(_ template: String, _ result: NSTextCheckingResult, _ ns: NSString) -> String {
+    /// `template` with its `$n`, `${n}` and `$$` filled in from `result`.
+    /// Stops once the text passes `limit` UTF-8 bytes; `complete` is false then.
+    private static func expand(
+        _ template: String, _ result: NSTextCheckingResult, _ ns: NSString, limit: Int
+    ) -> (text: String, complete: Bool) {
         let t = Array(template.utf16)
         func digit(_ i: Int) -> Int? { i < t.count && (0x30...0x39).contains(t[i]) ? Int(t[i] - 0x30) : nil }
         func group(_ n: Int) -> String {
             guard n < result.numberOfRanges, result.range(at: n).location != NSNotFound else { return "" }
             return ns.substring(with: result.range(at: n))
         }
-        var out = "", literal = 0, i = 0
-        while i < t.count {
+        var out = "", bytes = 0, literal = 0, i = 0
+        func add(_ piece: String) {
+            bytes += piece.utf8.count
+            out += piece
+        }
+        while i < t.count, bytes <= limit {
             guard t[i] == 0x24 else {
                 i += 1
                 continue
             }
-            out += String(decoding: t[literal..<i], as: UTF16.self)
+            add(String(decoding: t[literal..<i], as: UTF16.self))
             i += 1
             if i < t.count, t[i] == 0x24 {
-                out += "$"
+                add("$")
                 i += 1
             } else if i < t.count, t[i] == 0x7B, digit(i + 1) != nil {
                 var j = i + 1, n = 0
@@ -326,10 +356,10 @@ public enum ProjectSearch {
                     j += 1
                 }
                 if j < t.count, t[j] == 0x7D {
-                    out += group(n)
+                    add(group(n))
                     i = j + 1
                 } else {
-                    out += "$"
+                    add("$")
                 }
             } else if let first = digit(i) {
                 var n = first
@@ -338,13 +368,14 @@ public enum ProjectSearch {
                     n = n * 10 + d
                     i += 1
                 }
-                out += group(n)
+                add(group(n))
             } else {
-                out += "$"
+                add("$")
             }
             literal = i
         }
-        return out + String(decoding: t[literal...], as: UTF16.self)
+        if bytes <= limit { add(String(decoding: t[literal...], as: UTF16.self)) }
+        return (out, bytes <= limit)
     }
 
     /// `nil` for an empty query, which finds nothing.
@@ -428,7 +459,8 @@ public enum ProjectSearch {
                 preview: preview
             ))
             if let replacement {
-                let inserted = query.options.regex ? expand(replacement, result, ns) : replacement
+                // The preview shows a short excerpt: expand only that much of a huge capture.
+                let inserted = query.options.regex ? expand(replacement, result, ns, limit: 4096).text : replacement
                 replacements.append(self.preview(text, found[found.count - 1].range, inserted: inserted))
             }
             return true

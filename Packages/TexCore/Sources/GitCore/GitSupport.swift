@@ -391,8 +391,11 @@ public enum GitSupport {
     /// row's name, so a folder now stands there and Git would act on every
     /// file inside it. A folder row (`dir/`, from untracked status) must still
     /// hold only untracked or ignored files. Runs before any step, so a
-    /// refusal leaves the index and the files alone.
-    public static func rowRefusal(_ change: GitChange, probe: String) -> String? {
+    /// refusal leaves the index and the files alone. With `rewritesWorktree`
+    /// (Discard of a staged row) the file must also hold nothing beyond the
+    /// staged change: an unstaged edit there, shown or new since the list was
+    /// shown, would be erased with it. A file deleted since holds nothing.
+    public static func rowRefusal(_ change: GitChange, probe: String, rewritesWorktree: Bool = false) -> String? {
         let changed = "'\(change.path)' changed since the list was shown. Refresh and try again."
         let names = [change.originalPath, change.path].compactMap { $0 }
         var shown = false
@@ -412,6 +415,9 @@ public enum GitSupport {
                 return "Cannot change '\(name)': a folder is now at that path. Refresh and use the folder's own row."
             }
             if entry == change.path, !change.staged || original == change.originalPath, rowShows(change, code: code) {
+                if rewritesWorktree, change.staged, code.last != " ", code.last != "D" {
+                    return "'\(change.path)' also has unstaged edits. Stage or discard them first, then try again."
+                }
                 shown = true
             }
         }

@@ -9,6 +9,7 @@ private struct Harness {
     var selection: NSRange
     var state = VimState()
     var commands: [VimCommand] = []
+    var refusals = 0
 
     init(_ marked: String) {
         var plain = ""
@@ -61,6 +62,7 @@ private struct Harness {
         }
         selection = outcome.selection
         if let command = outcome.command { commands.append(command) }
+        if outcome.refused { refusals += 1 }
     }
 }
 
@@ -181,6 +183,42 @@ final class VimEngineTests: XCTestCase {
         XCTAssertEqual(vim("|a\nb", "yj2P"), "|a\nb\na\nb\na\nb")
         XCTAssertEqual(vim("a\n|b\nc", "ddp"), "a\nc\n|b")
         XCTAssertEqual(vim("|ab", "p"), "|ab")
+    }
+
+    /// MAC-18: a counted put or replace that would grow the text past the
+    /// limit is refused before the copies are built, and leaves the text alone.
+    func testCountedPutAndReplaceStayWithinTheTextLimit() {
+        let line = String(repeating: "x", count: 256 * 1024)
+        var harness = Harness("|" + line)
+        harness.state.maxTextBytes = 1024 * 1024
+        harness.type("yy2048p")
+        XCTAssertEqual(harness.refusals, 1)
+        XCTAssertEqual(harness.text, line)
+        XCTAssertEqual(harness.state.mode, .normal)
+        harness.type("2p")
+        XCTAssertEqual(harness.refusals, 1)
+        XCTAssertEqual(harness.text, Array(repeating: line, count: 3).joined(separator: "\n"))
+        harness.type("p")
+        XCTAssertEqual(harness.refusals, 2)
+
+        // The shipped limit: 99,999 copies of a 1 MiB line would need ~100 GB.
+        var huge = Harness("|" + String(repeating: "y", count: 1024 * 1024))
+        huge.type("yy99999p")
+        XCTAssertEqual(huge.refusals, 1)
+        XCTAssertEqual((huge.text as NSString).length, 1024 * 1024)
+        huge.type("ylp")
+        XCTAssertEqual((huge.text as NSString).length, 1024 * 1024 + 1)
+
+        // Charwise put and a replace that widens each character count UTF-8 bytes.
+        var small = Harness("|abc")
+        small.state.maxTextBytes = 7
+        small.type("yl5p")
+        XCTAssertEqual(small.refusals, 1)
+        small.type("3r\u{D55C}")
+        XCTAssertEqual(small.refusals, 2)
+        XCTAssertEqual(small.rendered, "|abc")
+        small.type("r\u{D55C}")
+        XCTAssertEqual(small.rendered, "|\u{D55C}bc")
     }
 
     func testDeleteCharacters() {

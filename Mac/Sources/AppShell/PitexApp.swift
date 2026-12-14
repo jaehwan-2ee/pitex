@@ -4356,7 +4356,7 @@ final class WorkspaceModel: ObservableObject {
     /// the write rather than clobbering unsaved work.
     private func transformFileOnDisk(
         _ url: URL, expected: DiskContentHash? = nil,
-        _ transform: @escaping @Sendable (String) -> (text: String, count: Int)?
+        _ transform: @escaping @Sendable (String) throws -> (text: String, count: Int)?
     ) async -> DiskTransform {
         guard let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil else { return .failed }
         guard capabilityLease?.access == .readWrite else { return .readOnly }
@@ -4373,7 +4373,11 @@ final class WorkspaceModel: ObservableObject {
             guard let diskText = try? WorkspaceModel.readExactUTF8(url) else { return .failed }
             let baseline = DiskContentHash.hashing(diskText)
             if let expected, baseline != expected { return .changed }
-            guard let updated = transform(diskText) else { return .unchanged }
+            let transformed: (text: String, count: Int)?
+            do { transformed = try transform(diskText) } catch { return .failed }
+            guard let updated = transformed else { return .unchanged }
+            // Past the reader's limit the file could not be opened again: keep the original.
+            guard updated.text.utf8.count <= WorkspaceModel.maxTextBytes else { return .failed }
             switch FoundationAtomicDocumentStore().save(text: updated.text, to: url, expectedBaselineHash: baseline, inside: root) {
             case .saved?: return .saved(count: updated.count)
             case .staleBaseline?: return .changed
@@ -4983,11 +4987,17 @@ final class WorkspaceModel: ObservableObject {
                     continue
                 }
                 // Off the main actor: a large file's rewrite and diff would stall typing.
-                let edit = await Task.detached(priority: .userInitiated) { () -> (span: (range: Range<Int>, replacement: String), count: Int)? in
-                    guard let replaced = try? ProjectSearch.replaceAll(text, options: options, with: replacement),
-                          replaced.count > 0 else { return nil }
+                let job = Task.detached(priority: .userInitiated) { () throws -> (span: (range: Range<Int>, replacement: String), count: Int)? in
+                    let replaced = try ProjectSearch.replaceAll(text, options: options, with: replacement)
+                    guard replaced.count > 0 else { return nil }
                     return (ProjectSearch.changedSpan(text, replaced.text), replaced.count)
-                }.value
+                }
+                let edit: (span: (range: Range<Int>, replacement: String), count: Int)?
+                do { edit = try await job.value } catch {
+                    // Too large to open again once saved: the document stays as it was.
+                    failed.append(url)
+                    continue
+                }
                 guard projectGeneration == generation else { return }
                 guard let edit else { continue }
                 // An edit typed meanwhile, or a tab switch, invalidates the span.
@@ -5005,9 +5015,9 @@ final class WorkspaceModel: ObservableObject {
             }
             guard let baseline = preview.baselines[url] else { changed.append(url); continue }
             switch await transformFileOnDisk(url, expected: baseline, { diskText in
-                guard let replaced = try? ProjectSearch.replaceAll(diskText, options: options, with: replacement),
-                      replaced.count > 0 else { return nil }
-                return (replaced.text, replaced.count)
+                // Throws past the reader's limit: the file is named as not changed.
+                let replaced = try ProjectSearch.replaceAll(diskText, options: options, with: replacement)
+                return replaced.count > 0 ? (replaced.text, replaced.count) : nil
             }) {
             case .saved(let count):
                 files += 1

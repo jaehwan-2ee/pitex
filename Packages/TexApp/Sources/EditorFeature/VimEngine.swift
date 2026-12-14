@@ -47,6 +47,8 @@ public struct VimOutcome: Sendable, Equatable {
     public var command: VimCommand?
     /// Insert mode: hand the key to the text view unchanged.
     public var passThrough = false
+    /// The command would grow the text past `VimState.maxTextBytes`; nothing changed.
+    public var refused = false
 }
 
 public struct VimState: Sendable, Equatable {
@@ -58,6 +60,10 @@ public struct VimState: Sendable, Equatable {
     /// The unnamed register; linewise text ends with a line break.
     public var register = ""
     public var registerIsLinewise = false
+    /// Largest text, in UTF-8 bytes, a counted put or replace may leave:
+    /// the 32 MiB a project source may hold and still open. Checked before
+    /// the replacement is built, so a huge count never allocates it.
+    public var maxTextBytes = 32 * 1024 * 1024
     private var count: Int?
     private var operatorCount: Int?
     private var pendingOperator: Character?
@@ -385,6 +391,8 @@ public struct VimState: Sendable, Equatable {
 
     private mutating func put(after: Bool, count: Int, t: VimText, cursor: Int) -> VimOutcome {
         guard !register.isEmpty else { return finish(t, caret: cursor) }
+        let (added, overflow) = register.utf8.count.multipliedReportingOverflow(by: count)
+        guard !overflow, fits(t, adding: added) else { return refuse(t, caret: cursor) }
         let text = String(repeating: register, count: count)
         if registerIsLinewise {
             let end = t.lineEnd(cursor)
@@ -439,9 +447,24 @@ public struct VimState: Sendable, Equatable {
             guard !t.atLineEnd(end) else { return finish(t, caret: cursor) }
             end = t.next(end)
         }
-        let edit = VimEdit(range: NSRange(location: cursor, length: end - cursor),
-                           replacement: String(repeating: String(c), count: n))
+        let range = NSRange(location: cursor, length: end - cursor)
+        guard fits(t, adding: String(c).utf8.count * n, removing: range) else { return refuse(t, caret: cursor) }
+        let edit = VimEdit(range: range, replacement: String(repeating: String(c), count: n))
         return finish(t, caret: cursor + (n - 1) * String(c).utf16.count, edit: edit)
+    }
+
+    /// Whether replacing `removing` with `adding` UTF-8 bytes keeps the text within `maxTextBytes`.
+    private func fits(_ t: VimText, adding: Int, removing: NSRange = NSRange(location: 0, length: 0)) -> Bool {
+        let kept = t.s.lengthOfBytes(using: String.Encoding.utf8.rawValue)
+            - t.s.substring(with: removing).utf8.count
+        let (total, overflow) = kept.addingReportingOverflow(adding)
+        return !overflow && total <= maxTextBytes
+    }
+
+    private mutating func refuse(_ t: VimText, caret: Int) -> VimOutcome {
+        var outcome = finish(t, caret: caret)
+        outcome.refused = true
+        return outcome
     }
 
     private mutating func execute(_ line: String, t: VimText, caret: Int) -> VimOutcome {
