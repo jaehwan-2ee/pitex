@@ -242,6 +242,7 @@
 "search.project.skipped" = "已跳过 %ld 个文件(有未保存的更改)";
 "search.project.outside" = "已跳过 %ld 个文件(指向项目之外)";
 "project.write_failed" = "无法读取或保存,未作更改:%@";
+"project.write_too_large" = "未作更改,因为结果会过大而无法再次打开:%@";
 "project.write_outside" = "指向项目之外,未作更改:%@";
 "search.project.changed" = "预览后已更改,未作更改:%@";
 "project.read_only" = "此项目以只读方式打开，因此未修改任何文件。";

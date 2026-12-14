@@ -223,6 +223,7 @@
 "search.project.skipped" = "Skipped (unsaved changes): %ld";
 "search.project.outside" = "Skipped (leads outside the project): %ld";
 "project.write_failed" = "Not changed because it could not be read or saved: %@";
+"project.write_too_large" = "Not changed because the result would be too large to open again: %@";
 "project.write_outside" = "Not changed because it leads outside the project: %@";
 "search.project.changed" = "Not changed because it changed after the preview: %@";
 "project.read_only" = "This project was opened read-only, so no files were changed.";

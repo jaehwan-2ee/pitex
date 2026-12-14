@@ -223,6 +223,7 @@
 "search.project.skipped" = "%ld 個のファイルをスキップしました(未保存の変更)";
 "search.project.outside" = "%ld 個のファイルをスキップしました(プロジェクト外を指しています)";
 "project.write_failed" = "読み込みまたは保存ができなかったため変更していません: %@";
+"project.write_too_large" = "結果が大きすぎて再び開けなくなるため変更していません: %@";
 "project.write_outside" = "プロジェクト外を指しているため変更していません: %@";
 "search.project.changed" = "プレビュー後に変更されたため変更していません: %@";
 "project.read_only" = "このプロジェクトは読み取り専用で開かれているため、ファイルは変更していません。";

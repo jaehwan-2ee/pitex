@@ -4396,6 +4396,8 @@ final class WorkspaceModel: ObservableObject {
         case outsideProject
         /// The file could not be read, or the save did not land.
         case failed
+        /// The result would pass the reader's limit and could not be opened again: never written.
+        case tooLarge
         /// The project was opened without write access: never written.
         case readOnly
     }
@@ -4427,10 +4429,10 @@ final class WorkspaceModel: ObservableObject {
             let baseline = DiskContentHash.hashing(diskText)
             if let expected, baseline != expected { return .changed }
             let transformed: (text: String, count: Int)?
-            do { transformed = try transform(diskText) } catch { return .failed }
+            do { transformed = try transform(diskText) } catch ProjectSearchError.resultTooLarge { return .tooLarge } catch { return .failed }
             guard let updated = transformed else { return .unchanged }
             // Past the reader's limit the file could not be opened again: keep the original.
-            guard updated.text.utf8.count <= WorkspaceModel.maxTextBytes else { return .failed }
+            guard updated.text.utf8.count <= WorkspaceModel.maxTextBytes else { return .tooLarge }
             switch FoundationAtomicDocumentStore().save(text: updated.text, to: url, expectedBaselineHash: baseline, inside: root) {
             case .saved?: return .saved(count: updated.count)
             case .staleBaseline?: return .changed
@@ -4453,7 +4455,7 @@ final class WorkspaceModel: ObservableObject {
     /// change, by project-relative path: unreadable or unsaved, changed
     /// since they were read (`changedFormat` says when), or leading outside
     /// the project.
-    private func writeProblemNote(failed: [URL], changed: [URL], changedFormat: String, outside: [URL]) -> String? {
+    private func writeProblemNote(failed: [URL], changed: [URL], changedFormat: String, outside: [URL], tooLarge: [URL] = []) -> String? {
         func names(_ urls: [URL]) -> String {
             urls.map { url in
                 projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
@@ -4463,6 +4465,7 @@ final class WorkspaceModel: ObservableObject {
             failed.isEmpty ? nil : String(format: String(localized: "project.write_failed"), names(failed)),
             changed.isEmpty ? nil : String(format: changedFormat, names(changed)),
             outside.isEmpty ? nil : String(format: String(localized: "project.write_outside"), names(outside)),
+            tooLarge.isEmpty ? nil : String(format: String(localized: "project.write_too_large"), names(tooLarge)),
         ].compactMap { $0 }
         return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
@@ -4475,6 +4478,7 @@ final class WorkspaceModel: ObservableObject {
         case .dirty: String(format: String(localized: "todos.dirty"), file)
         case .outsideProject: String(format: String(localized: "project.write_outside"), file)
         case .failed: String(format: String(localized: "project.write_failed"), file)
+        case .tooLarge: String(format: String(localized: "project.write_too_large"), file)
         case .readOnly: String(localized: "project.read_only")
         }
     }
@@ -4718,7 +4722,7 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         // A file that changed or became unsaved since the scan is skipped and named.
-        var written: [URL] = [], failed: [URL] = [], changed: [URL] = [], outside: [URL] = []
+        var written: [URL] = [], failed: [URL] = [], changed: [URL] = [], outside: [URL] = [], tooLarge: [URL] = []
         let generation = projectGeneration
         for file in affected {
             guard projectGeneration == generation else { return nil }
@@ -4732,6 +4736,8 @@ final class WorkspaceModel: ObservableObject {
                 written.append(file.url)
             case .failed, .readOnly:
                 failed.append(file.url)
+            case .tooLarge:
+                tooLarge.append(file.url)
             case .dirty, .changed, .unchanged:
                 changed.append(file.url)
             case .outsideProject:
@@ -4741,7 +4747,8 @@ final class WorkspaceModel: ObservableObject {
         guard projectGeneration == generation else { return nil }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
         if let problem = writeProblemNote(
-            failed: failed, changed: changed, changedFormat: String(localized: "navigation.rename_changed"), outside: outside
+            failed: failed, changed: changed, changedFormat: String(localized: "navigation.rename_changed"), outside: outside,
+            tooLarge: tooLarge
         ) {
             note += "\n" + problem
         }
@@ -5027,7 +5034,7 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = []
-        var failed: [URL] = [], changed: [URL] = [], outside = Array(preview.outside)
+        var failed: [URL] = [], changed: [URL] = [], tooLarge: [URL] = [], outside = Array(preview.outside)
         var destinations: Set<String> = []
         let generation = projectGeneration
         for url in preview.approved {
@@ -5090,6 +5097,8 @@ final class WorkspaceModel: ObservableObject {
                 outside.append(url)
             case .failed, .readOnly:
                 failed.append(url)
+            case .tooLarge:
+                tooLarge.append(url)
             case .unchanged:
                 break
             }
@@ -5100,7 +5109,8 @@ final class WorkspaceModel: ObservableObject {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
         if let problem = writeProblemNote(
-            failed: failed, changed: changed, changedFormat: String(localized: "search.project.changed"), outside: outside
+            failed: failed, changed: changed, changedFormat: String(localized: "search.project.changed"), outside: outside,
+            tooLarge: tooLarge
         ) {
             note += "\n" + problem
         }

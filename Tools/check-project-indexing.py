@@ -540,6 +540,30 @@ import ProjectCore
         await stamped.close()
         print("PASS a same-size rewrite with its old modification time is scanned again")
 
+        // Replace All whose result would pass the reader's limit names the
+        // closed file as too large and leaves its bytes as they were.
+        let largeRoot = realRoot.appendingPathComponent("large", isDirectory: true)
+        try fm.createDirectory(at: largeRoot, withIntermediateDirectories: true)
+        let largeMain = largeRoot.appendingPathComponent("main.tex")
+        try "\\documentclass{article}\n\\begin{document}\nsmall\n\\end{document}\n".write(to: largeMain, atomically: true, encoding: .utf8)
+        let largeFile = largeRoot.appendingPathComponent("big.tex")
+        try (Data(repeating: 0x61, count: 17 * 1024 * 1024) + Data("\nBIGMARK\n".utf8)).write(to: largeFile)
+        let largeBefore = try Data(contentsOf: largeFile)
+        let large = WorkspaceModel()
+        await large.open(largeMain)
+        await large.previewProjectReplace(SearchOptions(query: "BIGMARK", caseSensitive: true),
+                                          with: String(repeating: "b", count: 16 * 1024 * 1024))
+        require(large.projectReplacePreview?.approved.map(\.lastPathComponent) == ["big.tex"],
+                "Replace All preview must list big.tex: \(String(describing: large.projectReplacePreview?.approved))")
+        await large.confirmProjectReplace()
+        // No strings bundle here: the key comes back, so compare the formatted text the app builds.
+        let tooLargeNote = String(format: String(localized: "project.write_too_large"), "big.tex")
+        require(large.projectSearchNote?.contains(tooLargeNote) == true,
+                "Replace All past the limit gave no too-large reason: \(String(describing: large.projectSearchNote))")
+        require((try Data(contentsOf: largeFile)) == largeBefore, "Replace All past the limit changed big.tex")
+        await large.close()
+        print("PASS Replace All past the reader's limit names the file and leaves it unchanged")
+
         print(String(format: "PASS parseTodos (%.2f ms), warm 250-file resolver (%.2f ms), and off-actor workspace settle", todoMs, warmMs))
         fflush(nil)
     }

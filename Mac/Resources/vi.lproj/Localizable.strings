@@ -223,6 +223,7 @@
 "search.project.skipped" = "Đã bỏ qua %ld tệp (thay đổi chưa lưu)";
 "search.project.outside" = "Đã bỏ qua %ld tệp (trỏ ra ngoài dự án)";
 "project.write_failed" = "Không thay đổi được vì không đọc hoặc lưu được: %@";
+"project.write_too_large" = "Không thay đổi vì kết quả sẽ quá lớn để mở lại: %@";
 "project.write_outside" = "Không thay đổi vì tệp trỏ ra ngoài dự án: %@";
 "search.project.changed" = "Không thay đổi vì tệp đã thay đổi sau khi xem trước: %@";
 "project.read_only" = "Dự án được mở ở chế độ chỉ đọc nên không tệp nào bị thay đổi.";
