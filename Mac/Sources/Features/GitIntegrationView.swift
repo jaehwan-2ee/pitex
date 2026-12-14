@@ -445,10 +445,13 @@ extension WorkspaceModel {
     /// of in sequence.
     private func gitRowOperation(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, anyOf: Bool = false) {
         let remoteSync = remote?.sync
-        runGit(pullRemoteChanges: steps.contains(where: GitSupport.changesWorktree)) { root in
+        let rewritesWorktree = steps.contains(where: GitSupport.changesWorktree)
+        runGit(pullRemoteChanges: rewritesWorktree) { root in
             let probe = await GitRunner.run(GitSupport.rowProbeArgs(change), in: root, remote: remoteSync)
             guard probe.code == 0 else { return probe.errorText }
-            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout) { return refusal }
+            if let refusal = GitSupport.rowRefusal(change, probe: probe.stdout, rewritesWorktree: rewritesWorktree) {
+                return refusal
+            }
             if anyOf { return await Self.firstSuccess(steps, in: root, remote: remoteSync) }
             return await GitRunner.runSteps(steps, rollback: rollback, in: root, remote: remoteSync)
         }
