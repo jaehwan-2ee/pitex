@@ -7801,10 +7801,14 @@ impl WorkspaceModel {
     }
 
     /// Build → Clean — removes generated artifacts (on an SSH project also
-    /// on the device) and feeds the terminal.
-    pub fn clean_build_artifacts(&mut self) {
-        let Some(root) = self.project_url.clone() else { return };
-        let Some(relative) = self.build_source_relative_path() else { return };
+    /// on the device) and feeds the terminal. A project opened read-only
+    /// removes nothing, here or on the device.
+    pub fn clean_build_artifacts(&mut self) -> Result<(), &'static str> {
+        if !self.read_write {
+            return Err(READ_ONLY_PROJECT);
+        }
+        let Some(root) = self.project_url.clone() else { return Ok(()) };
+        let Some(relative) = self.build_source_relative_path() else { return Ok(()) };
         let stem = Path::new(&relative)
             .with_extension("")
             .to_string_lossy()
@@ -7840,6 +7844,7 @@ impl WorkspaceModel {
         }
         self.console_section = ConsoleSection::Terminal;
         self.bottom_panel_visible = true;
+        Ok(())
     }
 
     /// `runCustomCommand` (⌃⌘B) — runs the saved command line in the
@@ -9161,7 +9166,7 @@ mod clean_outputs {
             .collect();
         model.pinned_build_target = Some(root.join("thesis/main.tex"));
 
-        model.clean_build_artifacts();
+        model.clean_build_artifacts().unwrap();
 
         for rel in generated {
             assert!(!root.join(rel).exists(), "{rel} is removed");
@@ -9171,6 +9176,31 @@ mod clean_outputs {
             assert!(root.join(rel).exists(), "{rel} is kept");
         }
         assert!(root.join("thesis/main.log").is_symlink(), "a link is the user's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// LX-09: a project opened read-only refuses Clean and keeps every
+    /// output; with the write lease the same outputs go.
+    #[test]
+    fn clean_refuses_a_read_only_project() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("pitex-clean-ro-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for rel in ["main.tex", "main.pdf", "main.aux"] {
+            std::fs::write(root.join(rel), rel).unwrap();
+        }
+        let mut model = WorkspaceModel::new();
+        model.project_url = Some(root.clone());
+        model.project_files = vec![root.join("main.tex")];
+        model.pinned_build_target = Some(root.join("main.tex"));
+        model.read_write = false;
+        assert_eq!(model.clean_build_artifacts(), Err(READ_ONLY_PROJECT));
+        for rel in ["main.pdf", "main.aux"] {
+            assert_eq!(std::fs::read_to_string(root.join(rel)).unwrap(), rel);
+        }
+        model.read_write = true;
+        assert_eq!(model.clean_build_artifacts(), Ok(()));
+        assert!(!root.join("main.pdf").exists() && !root.join("main.aux").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -949,3 +949,35 @@ fn a_hard_link_never_folds_two_drafts_into_one() {
         ]
     );
 }
+
+/// LX-09: a mode 0444 main.tex opened directly gets no write lease, and
+/// Clean then leaves its outputs. The writable folder opened as the
+/// project cleans them.
+#[test]
+fn clean_follows_the_write_lease_of_the_real_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tex_project("clean-lease");
+    let main = dir.0.join("main.tex");
+    let outputs = ["main.pdf", "main.aux"].map(|name| dir.0.join(name));
+    for output in &outputs {
+        std::fs::write(output, "built").unwrap();
+    }
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut model = WorkspaceModel::new();
+    let reply = open_reply(&mut model, &main);
+    assert!(deliver_open(&mut model, reply));
+    if model.read_write {
+        // Running as root ignores the file's mode: nothing to check.
+        return;
+    }
+    assert!(model.clean_build_artifacts().is_err());
+    for output in &outputs {
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "built");
+    }
+    let mut model = WorkspaceModel::new();
+    let reply = open_reply(&mut model, &dir.0);
+    assert!(deliver_open(&mut model, reply));
+    assert!(model.read_write);
+    assert_eq!(model.clean_build_artifacts(), Ok(()));
+    assert!(outputs.iter().all(|output| !output.exists()));
+}
