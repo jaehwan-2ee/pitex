@@ -1618,15 +1618,17 @@ fn is_excluded(offset: usize, ranges: &[(usize, usize)]) -> bool {
     ranges.iter().any(|&(s, e)| offset >= s && offset < e)
 }
 
-fn extract_graphics_paths(text: &str, excluded: &[(usize, usize)]) -> Vec<String> {
+/// Each `\graphicspath` declaration in `text`, in order, with its offset.
+fn extract_graphics_paths(text: &str, excluded: &[(usize, usize)]) -> Vec<(usize, Vec<String>)> {
     let re = Regex::new(r"\\graphicspath\s*\{((?:\s*\{[^}]*\})+)\s*\}").unwrap();
     let inner = Regex::new(r"\{([^}]+)\}").unwrap();
-    let mut dirs = Vec::new();
+    let mut decls = Vec::new();
     for cap in re.captures_iter(text) {
         let m = cap.get(0).unwrap();
         if is_excluded(m.start(), excluded) {
             continue;
         }
+        let mut dirs = Vec::new();
         if let Some(body) = cap.get(1) {
             for item in inner.captures_iter(body.as_str()) {
                 if let Some(dir) = item.get(1) {
@@ -1637,8 +1639,9 @@ fn extract_graphics_paths(text: &str, excluded: &[(usize, usize)]) -> Vec<String
                 }
             }
         }
+        decls.push((m.start(), dirs));
     }
-    dirs
+    decls
 }
 
 /// The names TeX and graphicx try for `token`, in order, each with the
@@ -1762,24 +1765,36 @@ pub fn plan_reference_updates(
         if file_dir != norm_build_root {
             standard_bases.push(file_dir.clone());
         }
-        let mut graphic_bases = standard_bases.clone();
-        for gp in extract_graphics_paths(text, &excluded) {
-            graphic_bases.push(lexical_normalize(&norm_build_root.join(&gp)));
-            if file_dir != norm_build_root {
-                graphic_bases.push(lexical_normalize(&file_dir.join(&gp)));
+        let graphics_paths = extract_graphics_paths(text, &excluded);
+        let with_paths = |dirs: &mut dyn Iterator<Item = &String>| {
+            let mut bases = standard_bases.clone();
+            for gp in dirs {
+                bases.push(lexical_normalize(&norm_build_root.join(gp)));
+                if file_dir != norm_build_root {
+                    bases.push(lexical_normalize(&file_dir.join(gp)));
+                }
             }
-        }
+            bases
+        };
+        // The `\graphicspath` in force at a figure: the last one before it
+        // here, or, with none before it, any of this file's.
+        let graphic_bases = |at: usize| match graphics_paths.iter().rposition(|(decl, _)| *decl < at) {
+            Some(own) => with_paths(&mut graphics_paths[own].1.iter()),
+            None => with_paths(&mut graphics_paths.iter().flat_map(|(_, d)| d)),
+        };
+        let standard = |_: usize| standard_bases.clone();
 
         // Collect (start, end, replacement) byte edits in original `text`.
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
 
         let scan_single =
-            |edits: &mut Vec<(usize, usize, String)>, re: &Regex, exts: &[&str], bases: &[PathBuf]| {
+            |edits: &mut Vec<(usize, usize, String)>, re: &Regex, exts: &[&str], bases_at: &dyn Fn(usize) -> Vec<PathBuf>| {
                 for cap in re.captures_iter(text) {
                     let full = cap.get(0).unwrap();
                     if is_excluded(full.start(), &excluded) {
                         continue;
                     }
+                    let bases = &bases_at(full.start());
                     let inner = cap.get(1).unwrap();
                     let raw = inner.as_str();
                     let leading = raw.len() - raw.trim_start().len();
@@ -1823,11 +1838,11 @@ pub fn plan_reference_updates(
                 }
             };
 
-        scan_single(&mut edits, &re_tex_single, &["tex"], &standard_bases);
+        scan_single(&mut edits, &re_tex_single, &["tex"], &standard);
         scan_csv(&mut edits, &re_includeonly, &["tex"], &standard_bases);
         scan_single(&mut edits, &re_graphics, IMG_EXTS, &graphic_bases);
         scan_csv(&mut edits, &re_bib, &["bib"], &standard_bases);
-        scan_single(&mut edits, &re_addbib, &["bib"], &standard_bases);
+        scan_single(&mut edits, &re_addbib, &["bib"], &standard);
 
         // `% !TeX root = ...` resolves relative to the file's own directory.
         let root_bases = vec![file_dir];
@@ -2955,5 +2970,36 @@ mod tests {
             updates[0].updated_text,
             text.replacen("\\lstinline|50%| \\includegraphics{plot}", "\\lstinline|50%| \\includegraphics{chart}", 1)
         );
+    }
+
+    /// LX-15: each figure reads the `\graphicspath` in force before it, so a
+    /// rename moves exactly the references that read the moved file.
+    #[test]
+    fn reference_updates_use_the_graphics_path_in_force_at_each_figure() {
+        let dir = TempDir::new("ref-two-paths");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        let text = "\\graphicspath{{A/}}\n\\includegraphics{plot}\n\\graphicspath{{B/}}\n\\includegraphics{plot}\n";
+        write(&root.join("A/plot.pdf"), "a");
+        write(&root.join("B/plot.pdf"), "b");
+        for (folder, expected) in [
+            ("A", "\\graphicspath{{A/}}\n\\includegraphics{renamed}\n\\graphicspath{{B/}}\n\\includegraphics{plot}\n"),
+            ("B", "\\graphicspath{{A/}}\n\\includegraphics{plot}\n\\graphicspath{{B/}}\n\\includegraphics{renamed}\n"),
+        ] {
+            let (old, new) = (root.join(folder).join("plot.pdf"), root.join(folder).join("renamed.pdf"));
+            std::fs::rename(&old, &new).unwrap();
+            let updates = plan_reference_updates(&[(old.clone(), new.clone())], &root, &[(main.clone(), text.to_string())]);
+            assert_eq!(updates.len(), 1, "{folder}");
+            assert_eq!(updates[0].replacements, 1, "{folder}");
+            assert_eq!(updates[0].updated_text, expected, "{folder}");
+            std::fs::rename(&new, &old).unwrap();
+        }
+        // With no declaration before it, any of the file's may be in force.
+        let text = "\\includegraphics{plot}\n\\graphicspath{{B/}}\n";
+        let (old, new) = (root.join("B/plot.pdf"), root.join("B/renamed.pdf"));
+        std::fs::rename(&old, &new).unwrap();
+        let updates = plan_reference_updates(&[(old, new)], &root, &[(main, text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].updated_text, "\\includegraphics{renamed}\n\\graphicspath{{B/}}\n");
     }
 }

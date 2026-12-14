@@ -1098,8 +1098,13 @@ enum BibliographyUpdate {
 struct SnapshotScan {
     has_documentclass: bool,
     extra_links: Vec<(String, &'static str)>,
+    /// Every `\graphicspath` directory, from all declarations.
     graphics_paths: Vec<String>,
-    graphics: Vec<String>,
+    /// Each `\graphicspath` declaration in source order, at its offset.
+    graphics_path_decls: Vec<(usize, Vec<String>)>,
+    /// Each figure with the `graphics_path_decls` index in force before it
+    /// here; `None` when no declaration precedes it in this file.
+    graphics: Vec<(String, Option<usize>)>,
 }
 
 /// Lexer-equivalent single-pass scan over TeX source: checks for a top-level
@@ -1419,10 +1424,14 @@ impl TeXProjectResolver {
             );
         }
         if need_graphicspath {
-            scan.graphics_paths = Self::graphic_paths(&stripped);
+            scan.graphics_path_decls = Self::graphic_path_decls(&stripped);
+            scan.graphics_paths = scan.graphics_path_decls.iter().flat_map(|(_, d)| d.clone()).collect();
         }
         if need_graphics {
-            scan.graphics = Self::captures(r"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped);
+            scan.graphics = Self::captures_at(r"\\includegraphics\*?(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", &stripped)
+                .into_iter()
+                .map(|(at, name)| (name, Self::scope_at(&scan.graphics_path_decls, at)))
+                .collect();
         }
         scan
     }
@@ -1442,6 +1451,11 @@ impl TeXProjectResolver {
     /// Patterns compile once per thread — `root_hint` calls this per file,
     /// so per-call `Regex::new` was O(files) compiles per resolve.
     fn captures(pattern: &'static str, text: &str) -> Vec<String> {
+        Self::captures_at(pattern, text).into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// `captures`, each with the offset of its whole match.
+    fn captures_at(pattern: &'static str, text: &str) -> Vec<(usize, String)> {
         thread_local! {
             static CACHE: RefCell<HashMap<&'static str, regex::Regex>> =
                 RefCell::new(HashMap::new());
@@ -1452,7 +1466,7 @@ impl TeXProjectResolver {
                 .entry(pattern)
                 .or_insert_with(|| regex::Regex::new(pattern).unwrap());
             re.captures_iter(text)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
+                .filter_map(|c| Some((c.get(0)?.start(), c.get(1)?.as_str().trim().to_string())))
                 .collect()
         })
     }
@@ -1539,7 +1553,7 @@ impl TeXProjectResolver {
                 let mut directories = vec![base.to_path_buf(), file.parent().unwrap_or(base).to_path_buf()];
                 directories.extend(graphics_paths.iter().map(|p| base.join(p)));
                 directories.extend(scan.graphics_paths.iter().map(|p| base.join(p)));
-                for name in &scan.graphics {
+                for (name, _) in &scan.graphics {
                     if let Some(target) = Self::graphic_target(&directories, name) {
                         if !targets.contains(&target) { targets.push(target); }
                     }
@@ -1578,12 +1592,13 @@ impl TeXProjectResolver {
         let mut checked: Vec<PathBuf> = Vec::new();
         let mut listings: Vec<PathBuf> = Vec::new();
         let mut bib_styles: Vec<PathBuf> = Vec::new();
-        let mut graphics_scopes: Vec<Vec<String>> = Vec::new();
+        // Each `\graphicspath` declaration with the index of its source.
+        let mut graphics_scopes: Vec<(usize, Vec<String>)> = Vec::new();
         let mut missing_inputs: Vec<String> = Vec::new();
         let mut unreadable_sources: Vec<PathBuf> = Vec::new();
         // Pages `\includepdf`/`\includesvg` read, looked up like figures:
         // (index into `sources`, name, the extension the command adds).
-        let mut page_figures: Vec<(usize, String, &'static str)> = Vec::new();
+        let mut page_figures: Vec<(usize, String, Option<usize>, &'static str)> = Vec::new();
 
         while let Some((file, dirs)) = queue.pop() {
             let mut lookup = dirs.clone();
@@ -1595,9 +1610,8 @@ impl TeXProjectResolver {
                 }
                 continue;
             };
-            if !scan.graphics_paths.is_empty() && !graphics_scopes.contains(&scan.graphics_paths) {
-                graphics_scopes.push(scan.graphics_paths.clone());
-            }
+            let index = sources.len() - 1;
+            graphics_scopes.extend(scan.graphics_path_decls.iter().map(|(_, decl)| (index, decl.clone())));
             let mut push = |target: PathBuf, dirs: Vec<PathBuf>| {
                 if !source_names.contains(&target) {
                     source_names.push(target.clone());
@@ -1699,12 +1713,13 @@ impl TeXProjectResolver {
                     }
                 }
             }
-            let index = sources.len() - 1;
             for (pattern, ext) in [
                 (r"\\includepdf\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "pdf"),
                 (r"\\includesvg\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "svg"),
             ] {
-                page_figures.extend(Self::captures(pattern, &stripped).into_iter().map(|name| (index, name, ext)));
+                page_figures.extend(Self::captures_at(pattern, &stripped).into_iter().map(|(at, name)| {
+                    (index, name, Self::scope_at(&scan.graphics_path_decls, at), ext)
+                }));
             }
             for (pattern, ext) in [
                 (r"\\(?:usepackage|RequirePackage(?:WithOptions)?)(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}", "sty"),
@@ -1741,15 +1756,12 @@ impl TeXProjectResolver {
             .chain(checked)
             .for_each(&mut push_file);
 
-        // Which `\graphicspath` is in force where a figure is read depends on
-        // expansion order, so each one a source sets is tried: every file a
-        // build could pick ships.
-        let unscoped = [Vec::new()];
-        let scopes = if graphics_scopes.is_empty() {
-            &unscoped[..]
-        } else {
-            &graphics_scopes[..]
-        };
+        // The `\graphicspath` in force where a figure is read: the one before
+        // it in its own file, unless an input between them set another, so
+        // each declaration of another file is tried too. With none before
+        // it, the order of expansion decides, so each one is tried: every
+        // file a build could pick ships.
+        let unscoped = Vec::new();
         for (index, (file, dirs)) in sources.iter().enumerate() {
             let Some((_, _, scan)) = self.snapshot_entry(file) else {
                 continue;
@@ -1766,17 +1778,26 @@ impl TeXProjectResolver {
             let is_style = file
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("sty") || e.eq_ignore_ascii_case("cls"));
-            let figures = scan.graphics.iter().map(|name| (name, None)).chain(
+            let figures = scan.graphics.iter().map(|(name, scope)| (name, *scope, None)).chain(
                 page_figures
                     .iter()
-                    .filter(|(source, _, _)| *source == index)
-                    .map(|(_, name, ext)| (name, Some(*ext))),
+                    .filter(|(source, ..)| *source == index)
+                    .map(|(_, name, scope, ext)| (name, *scope, Some(*ext))),
             );
-            for (name, ext) in figures {
+            for (name, scope, ext) in figures {
                 let find = |directories: &[PathBuf]| match ext {
                     Some(ext) => Self::find_named(directories, name, ext),
                     None => Self::find_graphic(directories, name),
                 };
+                let mut scopes: Vec<&Vec<String>> = match scope {
+                    Some(own) => std::iter::once(&scan.graphics_path_decls[own].1)
+                        .chain(graphics_scopes.iter().filter(|(source, _)| *source != index).map(|(_, d)| d))
+                        .collect(),
+                    None => graphics_scopes.iter().map(|(_, d)| d).collect(),
+                };
+                if scopes.is_empty() {
+                    scopes.push(&unscoped);
+                }
                 let mut found = false;
                 for scope in scopes {
                     let directories: Vec<PathBuf> =
@@ -1902,9 +1923,18 @@ impl TeXProjectResolver {
             .map(|p| Self::read_as(&p))
     }
 
-    fn graphic_paths(source: &str) -> Vec<String> {
-        Self::captures(r"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}", source).iter()
-            .flat_map(|group| Self::captures(r"\{([^}]+)\}", group)).collect()
+    /// Each `\graphicspath` declaration of `source` with its offset.
+    fn graphic_path_decls(source: &str) -> Vec<(usize, Vec<String>)> {
+        Self::captures_at(r"\\graphicspath\s*\{((?:\s*\{[^}]*\}\s*)*)\}", source)
+            .into_iter()
+            .map(|(at, group)| (at, Self::captures(r"\{([^}]+)\}", &group)))
+            .collect()
+    }
+
+    /// The index of the last of `decls` before `at`: the one in force there
+    /// when nothing between them sets another.
+    fn scope_at(decls: &[(usize, Vec<String>)], at: usize) -> Option<usize> {
+        decls.iter().rposition(|(decl, _)| *decl < at)
     }
 
     pub fn document_project(&mut self, active: Option<&Path>, main: Option<&Path>, root: Option<&Path>, files: &[PathBuf]) -> project_feature::DocumentProject {

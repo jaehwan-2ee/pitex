@@ -1650,3 +1650,46 @@ fn export_ships_printed_listings_as_their_exact_bytes() {
         }
     }
 }
+
+/// LX-15: two `\graphicspath` declarations in one file each govern the
+/// figures after them, so both plots ship and the unpacked paper prints
+/// both; an input between a declaration and a figure may set another, so
+/// that one ships too.
+#[test]
+fn export_ships_the_figure_of_each_graphics_path_in_one_file() {
+    let (first, compiled) = text_pdf("Firstfigure");
+    let (second, _) = text_pdf("Secondfigure");
+    for (tag, main_text, others) in [
+        (
+            "one-file",
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\graphicspath{{A/}}\\includegraphics[width=2cm]{plot}\n\n\\graphicspath{{B/}}\\includegraphics[width=2cm]{plot}\n\\end{document}\n",
+            &[][..],
+        ),
+        (
+            "input-between",
+            "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n\\graphicspath{{A/}}\\includegraphics[width=2cm]{plot}\n\n\\input{chapter}\\includegraphics[width=2cm]{plot}\n\\end{document}\n",
+            &[("chapter.tex", "\\graphicspath{{B/}}\n")][..],
+        ),
+    ] {
+        let mut files = vec![("main.tex", main_text)];
+        files.extend_from_slice(others);
+        let (dir, main) = project(tag, &files);
+        for (path, bytes) in [("A/plot.pdf", &first), ("B/plot.pdf", &second)] {
+            std::fs::create_dir_all(dir.0.join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.0.join(path), bytes).unwrap();
+        }
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap();
+        assert!(report.missing_figures.is_empty(), "{tag}: {:?}", report.missing_figures);
+        let Some(read) = read_zip(&zip) else { return };
+        assert!(
+            read.contains_key("A/plot.pdf") && read.contains_key("B/plot.pdf"),
+            "{tag}: {:?}",
+            read.keys()
+        );
+        if compiled {
+            let text = compiled_text(&read).unwrap();
+            assert!(text.contains("Firstfigure") && text.contains("Secondfigure"), "{tag}: {text}");
+        }
+    }
+}
