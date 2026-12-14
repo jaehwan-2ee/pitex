@@ -59,6 +59,50 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         XCTAssertTrue(registered === reopened)
     }
 
+    /// MAC-30: a superseded activation can leave a session in the registry
+    /// that no tab claimed. Opening the file again after it changed on disk
+    /// must show the current bytes, never the stale load as clean.
+    func testReopeningARegisteredSessionTakesTheCurrentDiskText() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = DocumentSessionRegistry()
+        let file = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "main"),
+            path: try NormalizedRelativePath(rawValue: "main.tex")
+        )
+        let stale = try await registry.open(projectRoot: root, file: file, diskText: "stale load")
+        let reopened = try await registry.open(projectRoot: root, file: file, diskText: "current disk")
+        XCTAssertTrue(stale === reopened)
+        var snapshot = await reopened.snapshot()
+        XCTAssertEqual(snapshot.text, "current disk")
+        XCTAssertEqual(snapshot.diskBaselineHash, .hashing("current disk"))
+        XCTAssertEqual(snapshot.saveState, .clean)
+
+        // Unchanged disk: nothing moves.
+        let revision = snapshot.revision
+        _ = try await registry.open(projectRoot: root, file: file, diskText: "current disk")
+        snapshot = await reopened.snapshot()
+        XCTAssertEqual(snapshot.revision, revision)
+
+        // An edit is never replaced: the disk change becomes a conflict.
+        try await reopened.apply(.replaceText("typed"), expectedRevision: snapshot.revision)
+        _ = try await registry.open(projectRoot: root, file: file, diskText: "newer disk")
+        snapshot = await reopened.snapshot()
+        XCTAssertEqual(snapshot.text, "typed")
+        XCTAssertEqual(snapshot.saveState, .conflicted)
+        XCTAssertEqual(snapshot.conflict?.observedDisk, .hashing("newer disk"))
+
+        // Normalization-only disk change on a clean session is a change.
+        let other = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "other"),
+            path: try NormalizedRelativePath(rawValue: "other.tex")
+        )
+        let composed = try await registry.open(projectRoot: root, file: other, diskText: "caf\u{E9}")
+        _ = try await registry.open(projectRoot: root, file: other, diskText: "cafe\u{301}")
+        let otherText = await composed.snapshot().text
+        XCTAssertTrue(otherText.sameUTF8("cafe\u{301}"))
+    }
+
     func testNonNativeMutationRequiresAndChecksExpectedRevision() async throws {
         let session = try makeSession(initialText: "zero")
 

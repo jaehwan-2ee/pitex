@@ -1522,12 +1522,7 @@ final class WorkspaceModel: ObservableObject {
                 documentID: try StableDocumentID(rawValue: Self.documentID(for: relativePath.rawValue)),
                 path: relativePath
             )
-            let session = try await registry.open(
-                projectRoot: root,
-                file: file,
-                initialText: initialText,
-                diskBaselineHash: .hashing(initialText)
-            )
+            let session = try await registry.open(projectRoot: root, file: file, diskText: initialText)
             guard documentLoadGeneration == generation else { return }
             projectURL = root
             projectScanLimited = scanLimited
@@ -1679,12 +1674,9 @@ final class WorkspaceModel: ObservableObject {
                     documentID: try StableDocumentID(rawValue: Self.documentID(for: relativePath.rawValue)),
                     path: relativePath
                 )
-                session = try await registry.open(
-                    projectRoot: root,
-                    file: file,
-                    initialText: text,
-                    diskBaselineHash: .hashing(text)
-                )
+                // A session an earlier, superseded activation registered is
+                // brought up to this disk text instead of showing what it read.
+                session = try await registry.open(projectRoot: root, file: file, diskText: text)
             }
             guard documentLoadGeneration == generation, projectURL == root else { return }
             let newlyRegistered = !registeredSessions.contains(where: { $0 === session })
