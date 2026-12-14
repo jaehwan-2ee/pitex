@@ -41,7 +41,20 @@ const STRIP_CASES: &[(&str, &str)] = &[
         "% !TeX program = xelatex\n%!TEX root = main.tex\n% private\n\\documentclass{article}\n% !TeX not at the top\n",
         "% !TeX program = xelatex\n%!TEX root = main.tex\n\\documentclass{article}\n",
     ),
+    // LX-29: every inline literal prints its `%`.
+    ("\\lstinline|50% TODO: x| c % d\n", "\\lstinline|50% TODO: x| c %\n"),
+    ("\\lstinline[language=TeX]{50%} c % d\n", "\\lstinline[language=TeX]{50%} c %\n"),
+    ("\\lstinline{a{b}% d}\n", "\\lstinline{a{b}%\n"),
+    ("\\Verb[fontsize=\\small]|a%b| c % d\n", "\\Verb[fontsize=\\small]|a%b| c %\n"),
+    ("\\mintinline{tex}|a%b| c % d\n", "\\mintinline{tex}|a%b| c %\n"),
+    ("\\path|a%b| c % d\n", "\\path|a%b| c %\n"),
+    ("\\url {http://x.org/a%20b} % d\n", "\\url {http://x.org/a%20b} %\n"),
+    ("\\nolinkurl{a%b} % d\n", "\\nolinkurl{a%b} %\n"),
+    ("\\verb |a %b| c % d\n", "\\verb |a %b| c %\n"),
+    ("\\lstinline|50% unclosed\n% y\nb\n", "\\lstinline|50% unclosed\nb\n"),
+    ("\\begin{BVerbatim}\n% kept\n\\end{BVerbatim}\n", "\\begin{BVerbatim}\n% kept\n\\end{BVerbatim}\n"),
     ("a % x\r\n% y\r\nb\r\n", "a %\r\nb\r\n"),
+    ("a % x\r% y\rb\r", "a %\rb\r"),
     ("a % no newline", "a %"),
     ("é % ü\n", "é %\n"),
     ("", ""),
@@ -1550,4 +1563,53 @@ fn submission_inputs_collect_listings_pages_and_local_biblatex_styles() {
         }
         assert!(!zip.exists(), "{tag}");
     }
+}
+
+/// LX-29: an inline listing's printed `%` and a printed `\input` survive
+/// export: the archive compiles in an empty directory and prints them.
+#[test]
+fn export_keeps_inline_literals_whole() {
+    for (tag, body, shown) in [
+        ("lstinline-percent", "\\lstinline|50% TODO: literal after| tail\n", "50% TODO: literal after"),
+        ("lstinline-input", "\\lstinline|\\input{demo}| tail\n", "\\input{demo}"),
+        ("path-percent", "\\path{a/50%b} tail % real comment\n", "a/50%b"),
+        ("url-spaced", "\\url {x/50%b} tail\n", "x/50%b"),
+    ] {
+        let main_text = format!(
+            "\\documentclass{{article}}\n\\usepackage{{listings,url}}\n\\begin{{document}}\n{body}\\end{{document}}\n"
+        );
+        let (dir, main) = project(tag, &[("main.tex", &main_text)]);
+        let zip = dir.0.join("out.zip");
+        let report = export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        assert_eq!(report.files, 1, "{tag}");
+        let Some(read) = read_zip(&zip) else { return };
+        let main_member = String::from_utf8(read["main.tex"].clone()).unwrap();
+        assert!(main_member.contains(body.split(" tail").next().unwrap()), "{tag}: {main_member}");
+        assert!(!main_member.contains("real comment"), "{tag}: {main_member}");
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains(shown), "{tag}: {text}");
+        }
+    }
+}
+
+/// LX-29 discovery: a command printed by an inline literal names no file,
+/// and a printed `%` hides none of the real commands after it.
+#[test]
+fn submission_inputs_skip_printed_commands_and_see_past_printed_percents() {
+    let (dir, main) = project(
+        "literal-discovery",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\begin{document}\n\\lstinline|\\input{ghost}| \\Verb+\\includegraphics{ghostfig}+ \\path{\\subfile{ghostsub}}\n\\lstinline|50%| \\includegraphics{fig} \\subfile{sub} \\bibliography{refs}\n\\end{document}\n",
+            ),
+            ("fig.png", "PNG"),
+            ("sub.tex", "Sub\n"),
+            ("refs.bib", "@misc{k, title={K}}\n"),
+        ],
+    );
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert!(inputs.missing_inputs.is_empty(), "{:?}", inputs.missing_inputs);
+    assert!(inputs.missing_figures.is_empty(), "{:?}", inputs.missing_figures);
+    assert_eq!(relative(&dir.0, &inputs.files), ["fig.png", "main.tex", "refs.bib", "sub.tex"]);
 }

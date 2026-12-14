@@ -271,6 +271,20 @@ fn only_a_real_comment_holds_a_task() {
         "\\begin{lstlisting}[language=TeX]\n  % TODO: listed code\n\\end{lstlisting}\n",
         "\\begin{verbatim} 50% TODO: same line\n\\end{verbatim}\n",
         "\\begin {verbatim}\n\u{E9}t\u{E9} 50% TODO: spaced begin\n\\end {verbatim}\n",
+        // LX-12: every inline literal prints its `%`.
+        "\\lstinline|50% TODO: print| real body\n",
+        "\\lstinline[language=TeX]{50% TODO: print} real body\n",
+        "\\Verb|50% TODO: print| real body\n",
+        "\\Verb[fontsize=\\small] +50% TODO: print+ real body\n",
+        "\\path|50% TODO: print| real body\n",
+        "\\path{a/50% TODO: print} real body\n",
+        "\\url {https://example.org/50%TODO: print} real body\n",
+        "\\nolinkurl{50% TODO: print} real body\n",
+        "\\mintinline{tex}|50% TODO: print| real body\n",
+        "\\verb |a %TODO: print| real body\n",
+        "\\begin{BVerbatim}\n% TODO: printed\n\\end{BVerbatim}\n",
+        // An unclosed literal prints to the line's end: nothing there is cut.
+        "\\lstinline|50% TODO: unclosed\n",
     ] {
         assert_eq!(listed(printed), [], "{printed:?}");
     }
@@ -278,6 +292,12 @@ fn only_a_real_comment_holds_a_task() {
         ("line\\\\% TODO: after a break\n", 1, "after a break"),
         ("Rate 50\\% here % TODO: check\n", 1, "check"),
         ("\\verb|%| and % TODO: real\n", 1, "real"),
+        ("\\lstinline|50%| and % TODO: real\n", 1, "real"),
+        ("\\lstinline{a{b}% TODO: after the first close\n", 1, "after the first close"),
+        ("\\path{a/50%} body % TODO: real\n", 1, "real"),
+        ("\\url {https://example.org/%} % TODO: real\n", 1, "real"),
+        ("\\mintinline[x]{tex}+%+ % TODO: real\n", 1, "real"),
+        ("\\lstinline|50% unclosed\n% TODO: next line\n", 2, "next line"),
         (
             "\\href{https://example.org/%}{site} % TODO: real\n",
             1,
@@ -324,10 +344,14 @@ fn only_a_real_comment_holds_a_task() {
 fn a_row_for_printed_text_changes_nothing() {
     let root = temp_dir("printed");
     let file = root.join("main.tex");
-    let printed = "We printed 50\\% TODO: compare \\ref{old}.\n\\begin{verbatim}\n% TODO: printed\n\\end{verbatim}\n";
+    let printed = "We printed 50\\% TODO: compare \\ref{old}.\n\\begin{verbatim}\n% TODO: printed\n\\end{verbatim}\n\\lstinline|50% TODO: print| real body\n\\Verb|50% TODO: print| real body\n\\path|50% TODO: print| real body\n\\url {x/50% TODO: print} real body\n";
     let forged = [
         todo(&file, 1, "compare \\ref{old}.", false),
         todo(&file, 3, "printed", false),
+        todo(&file, 5, "print| real body", false),
+        todo(&file, 6, "print| real body", false),
+        todo(&file, 7, "print| real body", false),
+        todo(&file, 8, "print} real body", false),
     ];
     let edits = || {
         [
@@ -366,6 +390,10 @@ fn a_row_for_printed_text_changes_nothing() {
         (
             "\\begin{verbatim}\n%\n\\end{verbatim} % TODO: after\n",
             "\\begin{verbatim}\n%\n\\end{verbatim}\n",
+        ),
+        (
+            "\\lstinline|50%| body % TODO: real\n",
+            "\\lstinline|50%| body\n",
         ),
     ] {
         std::fs::write(&closed, before).unwrap();

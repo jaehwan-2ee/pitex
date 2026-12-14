@@ -1384,7 +1384,9 @@ impl TeXProjectResolver {
         if !need_docclass && !need_stripped {
             return SnapshotScan::default();
         }
-        let (has_documentclass, stripped) = scan_tex_directives(source, need_stripped);
+        let (has_documentclass, _) = scan_tex_directives(source, false);
+        // Printed text runs nothing: `\lstinline|\subfile{a}|` names no file.
+        let stripped = if need_stripped { language_core::blank_inert(source) } else { String::new() };
         let mut scan = SnapshotScan {
             has_documentclass,
             ..Default::default()
@@ -1599,11 +1601,9 @@ impl TeXProjectResolver {
                     queue.push((target, dirs));
                 }
             };
-            // A list may break its lines with `%`, which `strip_comments` keeps.
-            let stripped = crate::submission::strip_comments(&parsed.source)
-                .replace("%\r\n", "\n")
-                .replace("%\n", "\n");
-            let stripped = crate::submission::strip_verbatim(&stripped);
+            // The commands the build runs, at their offsets: no comment,
+            // verbatim body or inline literal argument names a file.
+            let stripped = language_core::blank_inert(&parsed.source);
             // A file `\IfFileExists` tests may be absent on purpose.
             let mut optional = HashSet::new();
             for found in conditional.captures_iter(&stripped) {
@@ -4692,7 +4692,7 @@ impl WorkspaceModel {
         text: &str,
     ) -> impl Iterator<Item = (usize, std::ops::Range<usize>, (usize, usize, usize, bool))> + '_
     {
-        let mut comments = TexCommentScan::default();
+        let mut comments = language_core::TexCommentScan::default();
         let mut start = 0;
         text.split_inclusive('\n')
             .enumerate()
@@ -8254,108 +8254,6 @@ fn decode_text(data: Vec<u8>) -> Result<String, WorkspaceOpenError> {
         return Err(WorkspaceOpenError::UnsupportedText);
     }
     String::from_utf8(data).map_err(|_| WorkspaceOpenError::InvalidUtf8)
-}
-
-/// Environments whose body TeX prints as is, `%` included.
-const VERBATIM_ENVIRONMENTS: [&str; 7] = [
-    "verbatim",
-    "verbatim*",
-    "Verbatim",
-    "Verbatim*",
-    "lstlisting",
-    "minted",
-    "comment",
-];
-
-/// Where TeX starts a comment, one line at a time. A `%` starts one unless
-/// an odd run of backslashes escapes it or it is printed: inside `\verb`, a
-/// `\url`/`\href` address, or a verbatim environment, which can span lines.
-#[derive(Default)]
-pub(crate) struct TexCommentScan {
-    /// The open verbatim environment.
-    verbatim: Option<String>,
-}
-
-impl TexCommentScan {
-    /// Byte offset of the `%` that starts `line`'s comment. Feed every line
-    /// in order, without its line break.
-    pub(crate) fn comment_start(&mut self, line: &str) -> Option<usize> {
-        let bytes = line.as_bytes();
-        let mut p = 0;
-        while p < bytes.len() {
-            if let Some(open) = &self.verbatim {
-                let end = (bytes[p] == b'\\')
-                    .then(|| environment(line, p, "end"))
-                    .flatten();
-                match end {
-                    Some((name, next)) if name == open.as_str() => {
-                        self.verbatim = None;
-                        p = next;
-                    }
-                    _ => p += 1,
-                }
-                continue;
-            }
-            match bytes[p] {
-                b'%' => return Some(p),
-                b'\\' => p = self.skip_command(line, p),
-                _ => p += 1,
-            }
-        }
-        None
-    }
-
-    /// Past the command at `line[p]`, a backslash: its printed argument, or
-    /// the one character a control symbol like `\%` escapes.
-    fn skip_command(&mut self, line: &str, p: usize) -> usize {
-        let bytes = line.as_bytes();
-        let rest = &line[p + 1..];
-        if let Some((name, next)) = environment(line, p, "begin") {
-            if VERBATIM_ENVIRONMENTS.contains(&name) {
-                self.verbatim = Some(name.to_string());
-                return next;
-            }
-        }
-        if let Some(after) = rest.strip_prefix("verb") {
-            let star = usize::from(after.starts_with('*'));
-            let open = p + 5 + star;
-            if let Some(&delimiter) = bytes.get(open).filter(|b| !b.is_ascii_alphabetic()) {
-                let close = bytes[open + 1..].iter().position(|&b| b == delimiter);
-                return close.map_or(bytes.len(), |at| open + 2 + at);
-            }
-        }
-        for address in ["url{", "href{"] {
-            if rest.starts_with(address) {
-                let mut q = p + address.len();
-                let mut depth = 0;
-                while q < bytes.len() {
-                    match bytes[q] {
-                        b'\\' => q += 1,
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                return q + 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                    q += 1;
-                }
-                return bytes.len();
-            }
-        }
-        p + 1 + rest.chars().next().map_or(0, char::len_utf8)
-    }
-}
-
-/// `\begin{name}`/`\end{name}` (per `keyword`) at the backslash `line[p]`:
-/// the name and the offset after its `}`.
-fn environment<'a>(line: &'a str, p: usize, keyword: &str) -> Option<(&'a str, usize)> {
-    let after = line[p..].strip_prefix('\\')?.strip_prefix(keyword)?;
-    let after = after.trim_start_matches([' ', '\t']).strip_prefix('{')?;
-    let name = &after[..after.find('}')?];
-    Some((name, line.len() - after.len() + name.len() + 1))
 }
 
 fn read_bytes_capped(path: &Path, limit: u64) -> Option<Vec<u8>> {

@@ -4,7 +4,6 @@
 //! insertion, comment-aware LaTeX reference updates on rename/move, and
 //! Open-in-Terminal command formatting.
 
-use language_core::{LanguageFileSnapshot, LanguageTokenKind, TeXDialect};
 use regex::Regex;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
@@ -1606,40 +1605,13 @@ pub struct FileReferenceUpdate {
     pub updated_text: String,
 }
 
+/// Comments, verbatim environments and inline literal arguments: text TeX
+/// never runs, so a reference there is printed and stays as written.
 fn excluded_byte_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut comment_ranges = Vec::new();
-    if let Ok(snapshot) = LanguageFileSnapshot::new("ref-update", 0, text, TeXDialect::Latex) {
-        for token in &snapshot.tokens {
-            if matches!(token.kind, LanguageTokenKind::Comment(_)) {
-                let start = token.range.utf8_offset.max(0) as usize;
-                let end = (start + token.range.utf8_length.max(0) as usize).min(text.len());
-                comment_ranges.push((start, end));
-            }
-        }
-    }
-    let mut ranges = comment_ranges.clone();
-    for env in ["verbatim", "lstlisting", "minted"] {
-        let open = format!("\\begin{{{env}}}");
-        let close = format!("\\end{{{env}}}");
-        let mut cursor = 0usize;
-        while let Some(pos) = text[cursor..].find(&open) {
-            let start = cursor + pos;
-            if is_excluded(start, &comment_ranges) {
-                cursor = start + open.len();
-                continue;
-            }
-            if let Some(end_rel) = text[start..].find(&close) {
-                let end = start + end_rel + close.len();
-                ranges.push((start, end));
-                cursor = end;
-            } else {
-                ranges.push((start, text.len()));
-                break;
-            }
-        }
-    }
-    ranges.sort_by_key(|r| r.0);
-    ranges
+    language_core::inert_ranges(text)
+        .into_iter()
+        .map(|r| (r.start, r.end))
+        .collect()
 }
 
 fn is_excluded(offset: usize, ranges: &[(usize, usize)]) -> bool {
@@ -2963,5 +2935,25 @@ mod tests {
         let moves = [(root.join("figs/old.png"), root.join("figs/new.png"))];
         let text = "\\graphicspath{{figs/}}\n\\includegraphics{old}\n";
         assert_eq!(plan_reference_updates(&moves, &root, &[(main, text.to_string())]), Vec::new());
+    }
+
+    /// LX-12/LX-29 class: a reference printed by an inline literal stays as
+    /// written, and a printed `%` hides none of the real references after it.
+    #[test]
+    fn reference_updates_skip_printed_text_and_see_past_printed_percents() {
+        let dir = TempDir::new("ref-literal");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("plot.pdf"), "pdf");
+        std::fs::rename(root.join("plot.pdf"), root.join("chart.pdf")).unwrap();
+        let text = "\\lstinline|\\includegraphics{plot}| \\lstinline|50%| \\includegraphics{plot}\n\\begin{BVerbatim}\n\\includegraphics{plot}\n\\end{BVerbatim}\n";
+        let moves = [(root.join("plot.pdf"), root.join("chart.pdf"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].replacements, 1);
+        assert_eq!(
+            updates[0].updated_text,
+            text.replacen("\\lstinline|50%| \\includegraphics{plot}", "\\lstinline|50%| \\includegraphics{chart}", 1)
+        );
     }
 }

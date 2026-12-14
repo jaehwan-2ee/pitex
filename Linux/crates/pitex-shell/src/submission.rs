@@ -25,255 +25,46 @@ pub enum ExportError {
     Failed(String),
 }
 
-const VERBATIM_ENVS: [&str; 7] = [
-    "verbatim",
-    "verbatim*",
-    "Verbatim",
-    "Verbatim*",
-    "lstlisting",
-    "minted",
-    "comment",
-];
-
 /// TeX-aware, idempotent comment stripper — mirrors `SubmissionBundle.stripComments`.
+/// A comment line goes with its break; a trailing comment keeps its `%`, so
+/// the line still joins the next. Magic `% !TeX` lines at the top stay.
+/// Printed text (`language_core::TexCommentScan`) is never cut.
 pub fn strip_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let mut out = Vec::with_capacity(n);
-
-    let mut i = 0usize;
+    let mut scan = language_core::TexCommentScan::default();
+    let mut out = String::with_capacity(source.len());
     let mut at_top = true;
-    let mut verbatim_end: Option<Vec<u8>> = None;
-
-    fn match_env_command(bytes: &[u8], pos: usize, keyword: &[u8]) -> Option<(String, usize)> {
-        let n = bytes.len();
-        if pos >= n || bytes[pos] != b'\\' {
-            return None;
-        }
-        let mut p = pos + 1;
-        if p + keyword.len() > n || &bytes[p..p + keyword.len()] != keyword {
-            return None;
-        }
-        p += keyword.len();
-        while p < n && matches!(bytes[p], b' ' | b'\t') {
-            p += 1;
-        }
-        if p >= n || bytes[p] != b'{' {
-            return None;
-        }
-        p += 1;
-        let name_start = p;
-        while p < n && !matches!(bytes[p], b'}' | b'\n' | b'\r') {
-            p += 1;
-        }
-        if p >= n || bytes[p] != b'}' {
-            return None;
-        }
-        let name = String::from_utf8_lossy(&bytes[name_start..p]).into_owned();
-        Some((name, p + 1))
-    }
-
-    fn is_magic_comment(line: &[u8]) -> bool {
-        let mut p = 0;
-        while p < line.len() && matches!(line[p], b' ' | b'\t') {
-            p += 1;
-        }
-        if p >= line.len() || line[p] != b'%' {
-            return false;
-        }
-        p += 1;
-        while p < line.len() && matches!(line[p], b' ' | b'\t') {
-            p += 1;
-        }
-        line.get(p..p + 4).is_some_and(|s| s.eq_ignore_ascii_case(b"!tex"))
-    }
-
-    while i < n {
-        let line_start = i;
-        let mut content_end = i;
-        while content_end < n && !matches!(bytes[content_end], b'\n' | b'\r') {
-            content_end += 1;
-        }
-        let mut line_end = content_end;
-        if line_end < n && bytes[line_end] == b'\r' {
-            line_end += 1;
-        }
-        if line_end < n && bytes[line_end] == b'\n' {
-            line_end += 1;
-        }
-
-        if verbatim_end.is_none() && at_top && is_magic_comment(&bytes[line_start..content_end]) {
-            out.extend_from_slice(&bytes[line_start..line_end]);
-            i = line_end;
-            continue;
-        }
-
-        let mut p = line_start;
-        let mut line_out = Vec::with_capacity(content_end - line_start);
-        let mut only_ws = true;
-        let mut drop_whole_line = false;
-
-        while p < content_end {
-            if let Some(ref target) = verbatim_end {
-                if let Some((name, next_pos)) = match_env_command(bytes, p, b"end") {
-                    if name.as_bytes() == target.as_slice() {
-                        line_out.extend_from_slice(&bytes[p..next_pos]);
-                        p = next_pos;
-                        verbatim_end = None;
-                        only_ws = false;
-                        continue;
-                    }
+    for (start, content_end, end) in language_core::lines_with_breaks(source) {
+        let line = &source[start..content_end];
+        let in_verbatim = scan.in_verbatim();
+        match scan.comment_start(line) {
+            Some(at) if line[..at].trim_matches([' ', '\t']).is_empty() => {
+                if at_top && !in_verbatim && is_magic_comment(line) {
+                    out.push_str(&source[start..end]);
                 }
-                line_out.push(bytes[p]);
-                p += 1;
-                only_ws = false;
-                continue;
             }
-
-            let b = bytes[p];
-            if b == b'\\' {
-                if let Some((name, next_pos)) = match_env_command(bytes, p, b"begin") {
-                    if VERBATIM_ENVS.contains(&name.as_str()) {
-                        line_out.extend_from_slice(&bytes[p..next_pos]);
-                        p = next_pos;
-                        verbatim_end = Some(name.into_bytes());
-                        only_ws = false;
-                        at_top = false;
-                        continue;
-                    }
-                }
-                if bytes.get(p + 1..p + 5) == Some(b"verb") {
-                    let mut q = p + 5;
-                    if q < content_end && bytes[q] == b'*' {
-                        q += 1;
-                    }
-                    if q < content_end && !bytes[q].is_ascii_alphabetic() {
-                        let delim = bytes[q];
-                        q += 1;
-                        while q < content_end && bytes[q] != delim {
-                            q += 1;
-                        }
-                        if q < content_end {
-                            q += 1;
-                        }
-                        line_out.extend_from_slice(&bytes[p..q]);
-                        p = q;
-                        only_ws = false;
-                        at_top = false;
-                        continue;
-                    }
-                }
-                let mut matched_url = false;
-                for cmd in [b"url".as_slice(), b"href".as_slice()] {
-                    if bytes.get(p + 1..p + 1 + cmd.len()) == Some(cmd) {
-                        let mut q = p + 1 + cmd.len();
-                        if q < content_end && bytes[q] == b'{' {
-                            let mut depth = 0i32;
-                            while q < content_end {
-                                if bytes[q] == b'\\' && q + 1 < content_end {
-                                    q += 2;
-                                    continue;
-                                }
-                                if bytes[q] == b'{' {
-                                    depth += 1;
-                                } else if bytes[q] == b'}' {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        q += 1;
-                                        break;
-                                    }
-                                }
-                                q += 1;
-                            }
-                            line_out.extend_from_slice(&bytes[p..q]);
-                            p = q;
-                            only_ws = false;
-                            at_top = false;
-                            matched_url = true;
-                            break;
-                        }
-                    }
-                }
-                if matched_url {
-                    continue;
-                }
-                let mut run_end = p;
-                while run_end < content_end && bytes[run_end] == b'\\' {
-                    run_end += 1;
-                }
-                let count = run_end - p;
-                line_out.extend_from_slice(&bytes[p..run_end]);
-                p = run_end;
-                only_ws = false;
-                at_top = false;
-                if count % 2 == 1 && p < content_end && bytes[p] == b'%' {
-                    line_out.push(b'%');
-                    p += 1;
-                }
-                continue;
-            }
-
-            if b == b'%' {
-                if only_ws {
-                    drop_whole_line = true;
-                } else {
-                    line_out.push(b'%');
-                }
-                break;
-            }
-
-            if !matches!(b, b' ' | b'\t') {
-                only_ws = false;
+            Some(at) => {
+                out.push_str(&line[..=at]);
+                out.push_str(&source[content_end..end]);
                 at_top = false;
             }
-            line_out.push(b);
-            p += 1;
+            None => {
+                out.push_str(&source[start..end]);
+                if in_verbatim || !line.trim_matches([' ', '\t']).is_empty() {
+                    at_top = false;
+                }
+            }
         }
-
-        if !drop_whole_line {
-            out.extend_from_slice(&line_out);
-            out.extend_from_slice(&bytes[content_end..line_end]);
-        }
-        i = line_end;
     }
-
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    out
 }
 
-/// `source` without the bodies of verbatim environments and `\verb`
-/// arguments, whose commands TeX prints instead of running.
-pub(crate) fn strip_verbatim(source: &str) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(at) = rest.find('\\') {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        if let Some(env) = VERBATIM_ENVS
-            .iter()
-            .find(|env| tail.starts_with(&format!("\\begin{{{env}}}")))
-        {
-            let end = format!("\\end{{{env}}}");
-            rest = tail.find(&end).map_or("", |i| &tail[i + end.len()..]);
-            continue;
-        }
-        let verb = tail
-            .strip_prefix("\\verb")
-            .map(|arg| arg.strip_prefix('*').unwrap_or(arg));
-        match verb.and_then(|arg| Some((arg, arg.chars().next()?))) {
-            Some((arg, delim)) if !delim.is_ascii_alphabetic() && !delim.is_whitespace() => {
-                let body = &arg[delim.len_utf8()..];
-                rest = body
-                    .find(delim)
-                    .map_or("", |i| &body[i + delim.len_utf8()..]);
-            }
-            _ => {
-                out.push('\\');
-                rest = &tail[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// `% !TeX …`, spaces allowed around the `%`.
+fn is_magic_comment(line: &str) -> bool {
+    line.trim_start_matches([' ', '\t'])
+        .strip_prefix('%')
+        .map(|rest| rest.trim_start_matches([' ', '\t']))
+        .and_then(|rest| rest.get(..4))
+        .is_some_and(|word| word.eq_ignore_ascii_case("!tex"))
 }
 
 /// The bytes of `path`, read only if it is a regular file.
