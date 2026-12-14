@@ -1629,7 +1629,7 @@ impl TeXProjectResolver {
             let stripped = language_core::blank_inert(&parsed.source);
             if includeonly.is_none() {
                 includeonly = Self::captures(r"\\includeonly\s*\{([^}]*)\}", &stripped).pop().map(|list| {
-                    list.split(',').map(|name| Self::include_name(name)).collect()
+                    list.split(',').map(Self::include_name).collect()
                 });
             }
             // Where a use may not run, so the file it names may be absent.
