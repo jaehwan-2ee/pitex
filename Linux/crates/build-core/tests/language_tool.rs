@@ -70,6 +70,17 @@ fn parse_response_converts_utf16_offset_after_emoji_to_char_column() {
 }
 
 #[test]
+fn issue_lines_count_lone_carriage_returns_like_tex() {
+    for source in ["a\rb\nc wrld\n", "a\r\nb\r\nc wrld", "a\r\rc wrld"] {
+        let offset = source.find("wrld").unwrap();
+        let payload = serde_json::json!({ "matches": [{ "message": "m", "offset": offset, "length": 4 }] }).to_string();
+        let issues = parse_response(payload.as_bytes(), source, "cr.tex").unwrap();
+        assert_eq!((issues[0].line, issues[0].column), (Some(3), Some(2)), "{source:?}");
+        assert_eq!(build_core::language_tool::line_and_column(offset, source), (3, 2), "{source:?}");
+    }
+}
+
+#[test]
 fn parse_response_matches_line_and_column_across_edge_cases_and_large_doc() {
     let edge_source = "😀 teh\nSecond line\n";
     let edge_offsets = [0usize, 1, 2, 3, 6, 7, 19, 999];

@@ -398,3 +398,47 @@ fn valid_label_names() {
         assert!(!ProjectLanguageIndex::is_valid_label(invalid), "{invalid:?}");
     }
 }
+
+#[test]
+fn a_percent_printed_by_a_literal_is_not_a_comment() {
+    assert_eq!(key("\\verb+%+ \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\verb*!50%! \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\lstinline{%} \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\lstinline[x]!%! \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\url{a%b} \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\verb+%+ % \\ref{a|}"), None);
+    assert_eq!(key("50\\% \\ref{a|}").as_deref(), Some("a"));
+    // A comment on an earlier line, ended by a lone CR, does not reach the caret.
+    assert_eq!(key("% note\r\\ref{a|}").as_deref(), Some("a"));
+}
+
+/// `|` marks the caret, so these literals use other delimiters.
+#[test]
+fn a_command_printed_by_a_literal_is_not_a_token() {
+    assert_eq!(key("\\verb+\\ref{a|}+"), None);
+    assert_eq!(key("\\verb*+\\re|f{a}+"), None);
+    assert_eq!(key("\\lstinline{\\cite[p]{k|}"), None);
+    assert_eq!(key("\\lstinline[x]!\\input{ch|}!"), None);
+    assert_eq!(key("\\url{\\ref{k|}}"), None);
+    // A key group opened inside the literal is not the caret's group.
+    assert_eq!(key("\\verb+\\ref{+ a|}"), None);
+    assert_eq!(key("\\verb§\\ref{°a|§"), None);
+    // The text around a literal still navigates.
+    assert_eq!(key("\\verb+\\ref{x}+ \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\ref{a|} \\verb+\\ref{x}+").as_deref(), Some("a"));
+    assert_eq!(key("\\\\verb+x+ \\ref{a|}").as_deref(), Some("a"));
+    assert_eq!(key("\\verb+x\n\\ref{a|}+").as_deref(), Some("a"));
+    assert_eq!(key("\\verb+x\r\\ref{a|}+").as_deref(), Some("a"));
+    // TikZ's `\path` is no literal.
+    assert_eq!(key("\\path (0,0) node {\\ref{a|}};").as_deref(), Some("a"));
+}
+
+/// A line longer than the scan window, cut inside a character, still
+/// navigates.
+#[test]
+fn a_long_line_of_multibyte_text_navigates() {
+    let text = format!("{}\\ref{{a|}}", "\u{ac00}".repeat(400));
+    assert_eq!(key(&text).as_deref(), Some("a"));
+    let text = format!("{}% \\ref{{a|}}", "\u{ac00}".repeat(400));
+    assert_eq!(key(&text), None);
+}

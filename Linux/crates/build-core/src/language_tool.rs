@@ -7,6 +7,7 @@ use serde::Deserialize;
 use std::io::Write;
 use std::ops::Range;
 use std::process::{Command, Stdio};
+use tex_domain::line_end::ends_line;
 
 pub const ENABLED_KEY: &str = "pitex.pref.editor.languageToolEnabled";
 pub const SERVER_URL_KEY: &str = "pitex.pref.editor.languageToolURL";
@@ -221,17 +222,18 @@ pub fn parse_response(
         .collect())
 }
 
-/// 1-based line and 0-based `char` column for `utf16_offset` in `source`.
+/// 1-based TeX line (LF, CRLF and a lone CR each end one) and 0-based
+/// `char` column for `utf16_offset` in `source`.
 pub fn line_and_column(utf16_offset: usize, source: &str) -> (i64, i64) {
     let mut line = 1i64;
     let mut column = 0i64;
     let mut utf16 = 0usize;
-    for ch in source.chars() {
+    for (byte, ch) in source.char_indices() {
         let len = ch.len_utf16();
         if utf16 + len > utf16_offset {
             break;
         }
-        if ch == '\n' {
+        if ends_line(source.as_bytes(), byte) {
             line += 1;
             column = 0;
         } else {
@@ -253,7 +255,7 @@ impl Utf16LineIndex {
         let mut utf16 = 0usize;
         for (byte_idx, ch) in source.char_indices() {
             utf16 += ch.len_utf16();
-            if ch == '\n' {
+            if ends_line(source.as_bytes(), byte_idx) {
                 line_starts.push((utf16, byte_idx + 1));
             }
         }
@@ -273,7 +275,7 @@ impl Utf16LineIndex {
         let mut column = 0i64;
         for ch in source[byte_start..byte_end].chars() {
             let len = ch.len_utf16();
-            if utf16 + len > utf16_offset || ch == '\n' {
+            if utf16 + len > utf16_offset || matches!(ch, '\n' | '\r') {
                 break;
             }
             column += 1;

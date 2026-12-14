@@ -20,7 +20,7 @@ use app_ports::identity;
 use build_core::{
     BuildID, BuildLogChannel, BuildProcessCommand, BuildProcessExecutorError,
     BuildProcessExecuting, BuildProcessOutput, BuildProcessRequest, BuildProcessResult,
-    EnvironmentPolicy, WorkingDirectoryPolicy,
+    EnvironmentPolicy, FileIdentity, WorkingDirectoryPolicy, file_identity,
 };
 
 fn home_dir() -> PathBuf {
@@ -2489,7 +2489,9 @@ impl RemoteSync {
     /// Build outputs (PDF, SyncTeX, log…) from the remote, overwriting the
     /// local copies: they are generated, never edited, so no conflict rule.
     /// Missing paths are skipped. Returns the paths fetched.
-    pub fn fetch(&self, paths: &[String]) -> Result<Vec<String>, SshError> {
+    /// Downloads `paths` into the mirror: the ones fetched, and the files
+    /// placed for them, by identity.
+    pub fn fetch(&self, paths: &[String]) -> Result<(Vec<String>, BTreeSet<FileIdentity>), SshError> {
         let mut inner = lock(&self.inner);
         let safe: Vec<String> = paths
             .iter()
@@ -2507,14 +2509,19 @@ impl RemoteSync {
             })
             .collect();
         if safe.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BTreeSet::new()));
         }
         let _staging_cleanup = RemoveOnDrop(self.mirror.staging_dir());
         let staged = self.download(&safe)?;
         let mut fetched = Vec::new();
+        let mut placed = BTreeSet::new();
         self.commit_locally(&mut inner, |sync, inner| {
             for path in &safe {
                 let Some(file) = staged.get(path) else { continue };
+                // A rename keeps the file's identity: what the build placed.
+                if let Ok(Some((identity, _))) = file_identity(&file.url) {
+                    placed.insert(identity);
+                }
                 sync.place(&file.url, path)?;
                 // Excluded outputs (`.pitex-live/…`) are mirrored and
                 // returned but never recorded — ordinary sync must not
@@ -2527,7 +2534,7 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
-        Ok(fetched)
+        Ok((fetched, placed))
     }
 
     /// Settles a conflict: `keep_local` uploads this computer's copy over
@@ -2989,13 +2996,31 @@ impl RemoteSync {
         self.check_workspace_status(&result, self.remote_root(), "clean build outputs in")?;
         let stdout = result.stdout_text();
         let kept: Vec<&str> = stdout.lines().filter(|line| safe.contains(line)).collect();
-        for path in safe.iter().filter(|path| !kept.contains(path)) {
-            let path = path.strip_suffix('/').unwrap_or(path);
-            remove_prefix_from_map(&mut inner.manifest, path);
-            remove_prefix_from_set(&mut inner.conflicts, path);
-            remove_prefix_from_map(&mut inner.remote_stats, path);
-            remove_prefix_from_map(&mut lock(&self.local_cache), path);
+        // The records of a listed path follow what is still in the mirror,
+        // whether or not the device removed it (MAC-21): a copy still here
+        // keeps its baseline, so a later device change downloads instead of
+        // conflicting, and a device copy that survived is fetched again
+        // once the copy here is gone.
+        let bares: Vec<&str> = safe.iter().map(|p| p.strip_suffix('/').unwrap_or(p)).collect();
+        let listed = |key: &str| bares.iter().any(|bare| key == *bare || is_descendant_rel(key, bare));
+        let mut local_cache = lock(&self.local_cache);
+        let gone: Vec<String> = inner
+            .manifest
+            .keys()
+            .chain(local_cache.keys())
+            .chain(inner.remote_stats.keys())
+            .chain(inner.conflicts.iter())
+            .filter(|key| listed(key))
+            .filter(|key| !self.contained_url(key, false).is_some_and(|url| item_exists(&url)))
+            .cloned()
+            .collect();
+        for key in &gone {
+            inner.manifest.remove(key);
+            inner.conflicts.remove(key);
+            inner.remote_stats.remove(key);
+            local_cache.remove(key);
         }
+        drop(local_cache);
         self.save_manifest(&mut inner)?;
         if kept.is_empty() {
             return Ok(());
@@ -3578,6 +3603,12 @@ impl RemoteSync {
     }
 }
 
+/// A remote build stopped by a cancel: it placed nothing here, so nothing
+/// at its outputs is its own.
+fn cancelled_remote_build() -> BuildProcessResult {
+    BuildProcessResult { exit_code: 130, placed_outputs: Some(BTreeSet::new()) }
+}
+
 fn remote_io(error: std::io::Error) -> SshError {
     SshError::Remote {
         status: -1,
@@ -3914,7 +3945,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         }
         if scope.is_cancelled() {
             lock(&self.running).remove(&request.build_id.raw_value);
-            return Ok(BuildProcessResult { exit_code: 130 });
+            return Ok(cancelled_remote_build());
         }
         let client = self.sync.client.clone();
         // The isolated output tree (never files) is created on the device
@@ -3937,7 +3968,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             );
             if scope.is_cancelled() || matches!(prepared, Err(SshError::Cancelled)) {
                 lock(&self.running).remove(&request.build_id.raw_value);
-                return Ok(BuildProcessResult { exit_code: 130 });
+                return Ok(cancelled_remote_build());
             }
             match prepared {
                 Ok(0) => {}
@@ -3959,7 +3990,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             }
         } else if scope.is_cancelled() {
             lock(&self.running).remove(&request.build_id.raw_value);
-            return Ok(BuildProcessResult { exit_code: 130 });
+            return Ok(cancelled_remote_build());
         }
         let mut arguments = vec![directory];
         arguments.extend(words);
@@ -3982,7 +4013,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         );
         lock(&self.running).remove(&request.build_id.raw_value);
         let status = match streamed {
-            Err(SshError::Cancelled) => return Ok(BuildProcessResult { exit_code: 130 }),
+            Err(SshError::Cancelled) => return Ok(cancelled_remote_build()),
             Err(error) => {
                 return Err(BuildProcessExecutorError::LaunchFailed(error.to_string()))
             }
@@ -3997,9 +4028,13 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         // what the user needs to see why.
         let outputs = lock(&self.outputs).clone();
         let mut fetched: Vec<String> = Vec::new();
+        let mut placed = BTreeSet::new();
         let mut failure: Option<String> = None;
+        // shortcut: when fetch fails after placing the PDF its identity is
+        // not reported; a failed build then keeps it beside the previous one
+        // as another program's file and never deletes it.
         match self.sync.fetch(&outputs) {
-            Ok(done) => fetched = done,
+            Ok((done, files)) => (fetched, placed) = (done, files),
             Err(error) => {
                 failure = Some(format!("Could not download the build outputs: {error}"));
             }
@@ -4024,7 +4059,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
                 bytes: format!("{failure}\n").into_bytes(),
             });
         }
-        Ok(BuildProcessResult { exit_code: status })
+        Ok(BuildProcessResult { exit_code: status, placed_outputs: Some(placed) })
     }
 
     fn cancel(&self, build_id: &BuildID) {
@@ -4634,7 +4669,8 @@ mod git_tests {
     }
 
     /// An output the device could not remove (a read-only folder) is named
-    /// in the error and stays in the manifest; the rest are still removed.
+    /// in the error and, still in the mirror, stays in the manifest; the
+    /// rest are still removed.
     #[cfg(unix)]
     #[test]
     fn remote_clean_reports_outputs_it_could_not_remove() {
@@ -4671,6 +4707,12 @@ mod git_tests {
         let sync = RemoteSync::new(mirror, client, None);
         for rel in ["thesis/main.pdf", "thesis/locked/ch1.aux", "thesis/_minted-main/locked/a.pygtex"] {
             lock(&sync.inner).manifest.insert(rel.to_string(), "hash".to_string());
+        }
+        // The outputs the device keeps are still in the mirror too.
+        for rel in ["thesis/locked/ch1.aux", "thesis/_minted-main/locked/a.pygtex"] {
+            let local = sync.mirror.root().join(rel);
+            std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+            std::fs::write(local, "x").unwrap();
         }
 
         let targets: Vec<String> =

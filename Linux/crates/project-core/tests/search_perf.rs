@@ -56,16 +56,19 @@ fn ref_changed_span(old: &str, new: &str) -> (Range<usize>, String) {
 
 /// Frozen reference UTF-16 line/column/preview calculation for a match span.
 fn ref_match(text: &str, start: usize, end: usize) -> SearchMatch {
+    // TeX lines: LF, CRLF and a lone CR each end one; a CR before an LF
+    // is part of the CRLF break.
     let before = &text[..start];
-    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let ends: Vec<usize> = (0..start)
+        .filter(|&i| text.as_bytes()[i] == b'\n' || (text.as_bytes()[i] == b'\r' && text.as_bytes().get(i + 1) != Some(&b'\n')))
+        .collect();
+    let line = ends.len() + 1;
+    let line_start = ends.last().map_or(0, |i| i + 1);
     let utf16 = before.encode_utf16().count();
     let column = text[line_start..start].encode_utf16().count();
     let match_utf16 = text[start..end].encode_utf16().count();
     let rest = &text[line_start..];
-    let preview: std::sync::Arc<str> = rest[..rest.find('\n').unwrap_or(rest.len())]
-        .trim_end_matches('\r')
-        .into();
+    let preview: std::sync::Arc<str> = rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())].into();
     SearchMatch { line, column, byte_column: (start - line_start).min(preview.len()), range: utf16..utf16 + match_utf16, preview }
 }
 
@@ -77,6 +80,9 @@ fn compiled_search_and_changed_span_match_reference_implementation() {
         "é😀 foo foo\n😀foo\r\nÄRGER ärger 𐍈foo\n\\section \\sections a\\section",
         "\\emph{a} \\emph{😀}\r\n\\emph{e\u{301}} and \\emph{\u{e9}}\n",
         "line1\n\nline3\r\n",
+        "foo\rbar foo\r\rfoo\r",
+        "é foo\rfoo\r\nfoo\n\rfoo\r\n\r\nfoo",
+        "a\r\nb\ra\nb\r\n",
         "",
     ];
     let cases = [
@@ -89,6 +95,9 @@ fn compiled_search_and_changed_span_match_reference_implementation() {
         (SearchOptions { query: "x*".into(), case_sensitive: false, whole_word: false, regex: true, ..Default::default() }, "-"),
         (SearchOptions { query: "foo\\s+foo".into(), case_sensitive: false, whole_word: false, regex: true, ..Default::default() }, "PAIR"),
         (SearchOptions { query: "".into(), case_sensitive: false, whole_word: false, regex: false, ..Default::default() }, "x"),
+        (SearchOptions { query: "\\n".into(), regex: true, ..Default::default() }, " "),
+        (SearchOptions { query: "\\r".into(), regex: true, ..Default::default() }, " "),
+        (SearchOptions { query: "^foo".into(), regex: true, ..Default::default() }, "bar"),
     ];
 
     for text in texts {

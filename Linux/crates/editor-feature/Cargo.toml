@@ -5,6 +5,7 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
+tex-domain = { path = "../tex-domain" }
 document-session-core = { path = "../document-session-core" }
 language-core = { path = "../language-core" }
 app-ports = { path = "../app-ports" }

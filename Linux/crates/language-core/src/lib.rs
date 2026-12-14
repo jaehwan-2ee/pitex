@@ -17,7 +17,7 @@ pub use completion::{
     CompletionContext, CompletionContextDetector, CompletionContextKind, EnvironmentClosure,
 };
 pub use literal::{
-    blank_inert, inert_ranges, inline_literal_end, lines_with_breaks, TexCommentScan,
+    blank_inert, inert_ranges, inline_literal_end, TexCommentScan,
     VERBATIM_ENVIRONMENTS,
 };
 pub use navigation::{shortened, ReferenceToken, ReferenceTokenKind};
@@ -179,7 +179,14 @@ impl DeterministicTeXLexer {
                 } else {
                     let environment = dialect == TeXDialect::Latex && (name == "begin" || name == "end");
                     result.push(token(LanguageTokenKind::ControlSequence(name), start, index));
-                    if environment {
+                    if let Some(end) = inline_literal_end(source, start) {
+                        // `\verb|…|`, `\lstinline{…}`: TeX reads the span as
+                        // characters, so a `%`, `$` or `{` in it is text.
+                        if end > index {
+                            result.push(token(LanguageTokenKind::Text(string(index, end)), index, end));
+                            index = end;
+                        }
+                    } else if environment {
                         // \begin{env} / \end{env}: the name inside the braces
                         // gets its own token so the highlighter can paint it
                         // with the environment color like the reference editor.

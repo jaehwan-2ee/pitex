@@ -108,10 +108,22 @@ enum Behavior {
     },
 }
 
+/// How the fake writes its PDF: in place, as TeX engines and latexmk do;
+/// renamed in by the command itself (a custom build's `mv`); or renamed
+/// in and reported, as a remote build's fetch does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Writes {
+    InPlace,
+    Renamed,
+    Placed,
+}
+
 struct FakeState {
     behaviors: VecDeque<Behavior>,
     requests: Vec<BuildProcessRequest>,
     pending: Option<(BuildProcessRequest, Option<Vec<u8>>)>,
+    /// What a cancelled request's write placed.
+    placed: Option<FileIdentity>,
 }
 
 struct FakeExecutor {
@@ -119,6 +131,7 @@ struct FakeExecutor {
     started: Condvar,
     resumed: Condvar,
     pdf_path: String,
+    writes: Writes,
 }
 
 impl FakeExecutor {
@@ -132,10 +145,24 @@ impl FakeExecutor {
                 behaviors: behaviors.into(),
                 requests: Vec::new(),
                 pending: None,
+                placed: None,
             }),
             started: Condvar::new(),
             resumed: Condvar::new(),
             pdf_path: pdf_path.to_string(),
+            writes: Writes::InPlace,
+        }
+    }
+
+    fn writing(behaviors: Vec<Behavior>, writes: Writes) -> Self {
+        Self { writes, ..Self::new(behaviors) }
+    }
+
+    /// The result of a run that exited with `exit_code` after `placed`.
+    fn result(&self, exit_code: i32, placed: Option<FileIdentity>) -> BuildProcessResult {
+        BuildProcessResult {
+            exit_code,
+            placed_outputs: (self.writes == Writes::Placed).then(|| placed.into_iter().collect()),
         }
     }
 
@@ -196,12 +223,19 @@ impl FakeExecutor {
             .collect()
     }
 
-    fn write_pdf(&self, data: &Option<Vec<u8>>, request: &BuildProcessRequest) {
-        if let Some(data) = data {
-            let path = request.project_root.join(&self.pdf_path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, data).unwrap();
+    fn write_pdf(&self, data: &Option<Vec<u8>>, request: &BuildProcessRequest) -> Option<FileIdentity> {
+        let data = data.as_ref()?;
+        let path = request.project_root.join(&self.pdf_path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if self.writes == Writes::InPlace {
+            std::fs::write(&path, data).unwrap();
+            return None;
         }
+        let staged = path.with_file_name(".fake-staged.pdf");
+        std::fs::write(&staged, data).unwrap();
+        let identity = file_identity(&staged).unwrap().unwrap().0;
+        std::fs::rename(&staged, &path).unwrap();
+        Some(identity)
     }
 }
 
@@ -224,8 +258,8 @@ impl BuildProcessExecuting for FakeExecutor {
                 for chunk in chunks {
                     output(chunk);
                 }
-                self.write_pdf(&pdf, request);
-                Ok(BuildProcessResult { exit_code: 0 })
+                let placed = self.write_pdf(&pdf, request);
+                Ok(self.result(0, placed))
             }
             Behavior::Failure {
                 exit_code,
@@ -235,8 +269,8 @@ impl BuildProcessExecuting for FakeExecutor {
                 for chunk in chunks {
                     output(chunk);
                 }
-                self.write_pdf(&partial_pdf, request);
-                Ok(BuildProcessResult { exit_code })
+                let placed = self.write_pdf(&partial_pdf, request);
+                Ok(self.result(exit_code, placed))
             }
             Behavior::ToolMissing(tool) => Err(BuildProcessExecutorError::ToolNotFound(tool)),
             Behavior::WaitForCancellation { partial_pdf } => {
@@ -250,7 +284,8 @@ impl BuildProcessExecuting for FakeExecutor {
                         .unwrap();
                     state = guard;
                 }
-                Ok(BuildProcessResult { exit_code: 0 })
+                let placed = state.placed.take();
+                Ok(self.result(0, placed))
             }
         }
     }
@@ -259,7 +294,7 @@ impl BuildProcessExecuting for FakeExecutor {
         let mut state = self.state.lock().unwrap();
         if let Some((pending_request, partial_pdf)) = state.pending.take() {
             if pending_request.build_id == *build_id {
-                self.write_pdf(&partial_pdf, &pending_request);
+                state.placed = self.write_pdf(&partial_pdf, &pending_request);
             }
             self.resumed.notify_all();
         }
@@ -1339,12 +1374,23 @@ fn a_build_finishes_a_restore_that_never_finished() {
         )
         .unwrap();
 
-    // The engine leaves a folder where the PDF was, so the restore fails.
-    let blocked = output.clone();
+    // The engine rewrites the PDF in place, then its folder turns
+    // read-only, so the backup cannot be renamed back.
+    use std::os::unix::fs::PermissionsExt;
+    let folder = output.parent().unwrap().to_path_buf();
+    let probe = folder.join(".probe");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ignores_modes = std::fs::write(&probe, "").is_ok();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if ignores_modes {
+        // Root renames in any folder: nothing can block the restore.
+        return;
+    }
+    let (blocked, locked) = (output.clone(), folder.clone());
     let handler: EventHandler = Arc::new(move |event| {
         if matches!(event, BuildEvent::StageStarted { .. }) {
-            let _ = std::fs::remove_file(&blocked);
-            std::fs::create_dir_all(blocked.join("kept")).unwrap();
+            std::fs::write(&blocked, "replaced").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
     });
     assert_eq!(
@@ -1361,7 +1407,7 @@ fn a_build_finishes_a_restore_that_never_finished() {
         .is_err());
     assert_eq!(&head(&backups[0]), b"ORIGINAL");
 
-    std::fs::remove_dir_all(&output).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(orchestrator
         .build(BuildID::new("unblocked").unwrap(), EventRecorder::new().handler())
         .is_err());
@@ -1817,4 +1863,330 @@ fn real_pdflatex_without_pages_fails_and_latexmk_noop_succeeds() {
     build(BuildToolStage::Latexmk, "latexmk").unwrap();
     let outcome = build(BuildToolStage::Latexmk, "latexmk-noop").unwrap();
     assert!(matches!(outcome.lifecycle, BuildLifecycle::Succeeded { .. }));
+}
+
+fn write_oversized(path: &Path, head: &[u8]) {
+    let mut file = std::fs::File::create(path).unwrap();
+    std::io::Write::write_all(&mut file, head).unwrap();
+    file.set_len(MAX_BUILD_PDF_BYTES + 1).unwrap();
+}
+
+fn pdflatex() -> BuildPipeline {
+    BuildPipeline::Stages(vec![BuildStagePlan { tool: BuildToolStage::Pdflatex, options: EngineOptions::default() }])
+}
+
+/// Runs one build of `fake` on `fixture`; `during` runs once the stage
+/// starts, or, when the behavior waits for a cancel, before the cancel.
+fn run_build(
+    fixture: &Fixture,
+    fake: &Arc<FakeExecutor>,
+    pipeline: BuildPipeline,
+    cancel: bool,
+    during: impl Fn() + Send + Sync + 'static,
+) -> Result<BuildOutcome, BuildOrchestratorError> {
+    let orchestrator = Arc::new(BuildOrchestrator::new(FakeExecutorRef(Arc::clone(fake))));
+    orchestrator.select(fixture.target.clone(), pipeline).unwrap();
+    let during = Arc::new(during);
+    let on_start = Arc::clone(&during);
+    let handler: EventHandler = Arc::new(move |event| {
+        if !cancel && matches!(event, BuildEvent::StageStarted { .. }) {
+            on_start();
+        }
+    });
+    let running = Arc::clone(&orchestrator);
+    let build = std::thread::spawn(move || running.build(BuildID::new("run").unwrap(), handler));
+    if cancel {
+        fake.wait_until_started();
+        during();
+        orchestrator.cancel(0).unwrap();
+    }
+    build.join().unwrap()
+}
+
+/// MAC-01, MAC-04: while a build runs, something other than the build
+/// replaces its output: a folder holding notes, a link to a file elsewhere,
+/// or a PDF another program saved atomically. When the build fails or is
+/// cancelled the replacement stays exactly as it is, the PDF from before
+/// the build is kept beside it, and the error says so. The same holds for
+/// an executor that renames its own outputs into place (a remote build,
+/// R5M-02): only what it placed is its own.
+#[test]
+fn a_replacement_the_build_did_not_write_survives_a_failed_build() {
+    let original = b"%PDF-original".to_vec();
+    let edited = b"%PDF-edited-by-other".to_vec();
+    for replacement in ["folder", "link", "saved"] {
+        for oversized in [false, true] {
+            for cancel in [false, true] {
+                for writes in [Writes::InPlace, Writes::Placed] {
+                    let label = format!("{replacement}, oversized: {oversized}, cancel: {cancel}, {writes:?}");
+                    let fixture = Fixture::new(&[]);
+                    let output = fixture.output_url.clone();
+                    if oversized {
+                        write_oversized(&output, &original);
+                    } else {
+                        std::fs::write(&output, &original).unwrap();
+                    }
+                    let elsewhere = fixture.root.join("elsewhere.pdf");
+                    std::fs::write(&elsewhere, "elsewhere").unwrap();
+                    let (at, other, saved) = (output.clone(), elsewhere.clone(), edited.clone());
+                    let replace = move || {
+                        let moved = at.with_file_name("moved-away.pdf");
+                        match replacement {
+                            "folder" => {
+                                std::fs::rename(&at, &moved).unwrap();
+                                std::fs::create_dir(&at).unwrap();
+                                std::fs::write(at.join("notes.txt"), "notes").unwrap();
+                            }
+                            "link" => {
+                                std::fs::rename(&at, &moved).unwrap();
+                                std::os::unix::fs::symlink(&other, &at).unwrap();
+                            }
+                            _ => {
+                                // A safe save: a new file renamed over the old one.
+                                let staged = at.with_file_name(".saved.pdf");
+                                std::fs::write(&staged, &saved).unwrap();
+                                std::fs::rename(&staged, &at).unwrap();
+                            }
+                        }
+                    };
+                    let behavior = if cancel {
+                        Behavior::WaitForCancellation { partial_pdf: None }
+                    } else {
+                        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None }
+                    };
+                    let fake = Arc::new(FakeExecutor::writing(vec![behavior], writes));
+                    let error = run_build(&fixture, &fake, pdflatex(), cancel, replace).unwrap_err();
+                    assert_eq!(
+                        error,
+                        BuildOrchestratorError::OutputReplacedDuringBuild {
+                            path: "main.pdf".into(),
+                            kept_as: Some("main (before failed build).pdf".into()),
+                        },
+                        "{label}"
+                    );
+                    assert!(error.to_string().contains("main (before failed build).pdf"), "{label}");
+                    match replacement {
+                        "folder" => assert_eq!(std::fs::read(output.join("notes.txt")).unwrap(), b"notes", "{label}"),
+                        "link" => assert_eq!(std::fs::read_link(&output).unwrap(), elsewhere, "{label}"),
+                        _ => assert_eq!(std::fs::read(&output).unwrap(), edited, "{label}"),
+                    }
+                    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"elsewhere", "{label}");
+                    let kept = fixture.root.join("main (before failed build).pdf");
+                    assert_eq!(&head(&kept), b"%PDF-ori", "{label}");
+                    let size = if oversized { MAX_BUILD_PDF_BYTES + 1 } else { original.len() as u64 };
+                    assert_eq!(std::fs::metadata(&kept).unwrap().len(), size, "{label}");
+                    assert!(restore_files(&output).is_empty(), "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// A second conflict on the same output keeps its PDF under the next free
+/// name; nothing already there is overwritten.
+#[test]
+fn a_second_conflict_keeps_the_pdf_under_the_next_free_name() {
+    let fixture = Fixture::new(&[]);
+    let output = fixture.output_url.clone();
+    std::fs::write(&output, "%PDF-second").unwrap();
+    std::fs::write(fixture.root.join("main (before failed build).pdf"), "first").unwrap();
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None }]));
+    let at = output.clone();
+    let error = run_build(&fixture, &fake, pdflatex(), false, move || {
+        let staged = at.with_file_name(".saved.pdf");
+        std::fs::write(&staged, "theirs").unwrap();
+        std::fs::rename(&staged, &at).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        error,
+        BuildOrchestratorError::OutputReplacedDuringBuild {
+            path: "main.pdf".into(),
+            kept_as: Some("main (before failed build 2).pdf".into()),
+        }
+    );
+    assert_eq!(std::fs::read(fixture.root.join("main (before failed build).pdf")).unwrap(), b"first");
+    assert_eq!(std::fs::read(fixture.root.join("main (before failed build 2).pdf")).unwrap(), b"%PDF-second");
+    assert_eq!(std::fs::read(&output).unwrap(), b"theirs");
+}
+
+/// An executor that renames its outputs into place (a remote build's
+/// fetch) still has its partial PDF discarded, not kept as a conflict.
+#[test]
+fn an_executor_that_renames_its_output_still_has_its_partial_pdf_discarded() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, "%PDF-original").unwrap();
+    let fake = Arc::new(FakeExecutor::writing(
+        vec![Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: Some(b"%PDF-partial".to_vec()) }],
+        Writes::Placed,
+    ));
+    let error = run_build(&fixture, &fake, pdflatex(), false, || {}).unwrap_err();
+    assert_eq!(error, BuildOrchestratorError::ProcessFailed { stage: 0, exit_code: 1 });
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-original");
+    assert!(!fixture.root.join("main (before failed build).pdf").exists());
+}
+
+/// R5M-02: with no PDF before the build, a file another program saves at
+/// the output while a remote build runs is not the build's: it was not
+/// placed by the executor, so it stays.
+#[test]
+fn a_file_another_program_created_during_a_remote_build_survives() {
+    let fixture = Fixture::new(&[]);
+    let fake = Arc::new(FakeExecutor::writing(
+        vec![Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None }],
+        Writes::Placed,
+    ));
+    let at = fixture.output_url.clone();
+    let error = run_build(&fixture, &fake, pdflatex(), false, move || {
+        std::fs::write(&at, "%PDF-saved-by-other").unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(error, BuildOrchestratorError::OutputReplacedDuringBuild { path: "main.pdf".into(), kept_as: None });
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-saved-by-other");
+}
+
+/// R5M-13: a configured build command may install its PDF by rename (`mv
+/// build/main.pdf .`). When it then fails, its partial PDF is its own:
+/// discarded, the previous PDF put back, and no copy kept beside.
+#[test]
+fn a_custom_command_that_renames_its_pdf_in_still_has_its_partial_pdf_discarded() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, "%PDF-original").unwrap();
+    let command = LoginShellCommandPlan::new(
+        "/bin/sh",
+        "make",
+        WorkingDirectoryPolicy::ProjectRoot,
+        EnvironmentPolicy::Inherit { overrides: Default::default() },
+        ShellAuthority::new(ShellAuthoritySource::UserConfiguration, true, "Test-approved custom build").unwrap(),
+    )
+    .unwrap();
+    let fake = Arc::new(FakeExecutor::writing(
+        vec![Behavior::Failure { exit_code: 2, chunks: vec![], partial_pdf: Some(b"%PDF-partial".to_vec()) }],
+        Writes::Renamed,
+    ));
+    let error = run_build(&fixture, &fake, BuildPipeline::Custom(command), false, || {}).unwrap_err();
+    assert_eq!(error, BuildOrchestratorError::ProcessFailed { stage: 0, exit_code: 2 });
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-original");
+    assert!(!fixture.root.join("main (before failed build).pdf").exists());
+}
+
+/// The engines' own rule: a preset build's tools rewrite the PDF in place,
+/// so a renamed-in file is another program's.
+#[test]
+fn a_preset_build_keeps_a_renamed_in_pdf_as_another_programs() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(&fixture.output_url, "%PDF-original").unwrap();
+    let fake = Arc::new(FakeExecutor::writing(
+        vec![Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: Some(b"%PDF-renamed".to_vec()) }],
+        Writes::Renamed,
+    ));
+    let error = run_build(&fixture, &fake, pdflatex(), false, || {}).unwrap_err();
+    assert_eq!(
+        error,
+        BuildOrchestratorError::OutputReplacedDuringBuild {
+            path: "main.pdf".into(),
+            kept_as: Some("main (before failed build).pdf".into()),
+        }
+    );
+    assert_eq!(std::fs::read(&fixture.output_url).unwrap(), b"%PDF-renamed");
+    assert_eq!(std::fs::read(fixture.root.join("main (before failed build).pdf")).unwrap(), b"%PDF-original");
+}
+
+/// MAC-22: the build rewrites the start of a PDF over the cap in place and
+/// puts its size and date back. The failed build still restores the exact
+/// bytes it found.
+#[test]
+fn a_failed_build_restores_a_pdf_over_the_cap_that_kept_its_size_and_date() {
+    for cancel in [false, true] {
+        let fixture = Fixture::new(&[]);
+        let output = fixture.output_url.clone();
+        write_oversized(&output, b"%PDF-original");
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options().write(true).open(&output).unwrap().set_modified(date).unwrap();
+        let at = output.clone();
+        let corrupt = move || {
+            let mut file = std::fs::File::options().write(true).open(&at).unwrap();
+            std::io::Write::write_all(&mut file, b"BAD!").unwrap();
+            file.set_modified(date).unwrap();
+        };
+        let behavior = if cancel {
+            Behavior::WaitForCancellation { partial_pdf: None }
+        } else {
+            Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None }
+        };
+        let fake = Arc::new(FakeExecutor::new(vec![behavior]));
+        let outcome = run_build(&fixture, &fake, pdflatex(), cancel, corrupt);
+        assert_eq!(&head(&output), b"%PDF-ori", "cancel: {cancel}");
+        assert_eq!(std::fs::metadata(&output).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+        assert!(restore_files(&output).is_empty());
+        if cancel {
+            assert_eq!(
+                outcome.unwrap().artifact_disposition,
+                BuildArtifactDisposition::PreservedLastSuccessfulPDF { partial_output_was_discarded: true }
+            );
+        }
+    }
+}
+
+/// A failed build that left a PDF over the cap as it found it keeps it
+/// without a put-back, and says nothing was discarded.
+#[test]
+fn an_untouched_pdf_over_the_cap_is_left_in_place() {
+    let fixture = Fixture::new(&[]);
+    write_oversized(&fixture.output_url, b"%PDF-original");
+    let found = file_identity(&fixture.output_url).unwrap().unwrap().0;
+    let fake = Arc::new(FakeExecutor::new(vec![Behavior::WaitForCancellation { partial_pdf: None }]));
+    let outcome = run_build(&fixture, &fake, pdflatex(), true, || {}).unwrap();
+    assert_eq!(
+        outcome.artifact_disposition,
+        BuildArtifactDisposition::PreservedLastSuccessfulPDF { partial_output_was_discarded: false }
+    );
+    assert_eq!(file_identity(&fixture.output_url).unwrap().unwrap().0, found);
+    assert!(restore_files(&fixture.output_url).is_empty());
+}
+
+/// A backup a failed restore kept goes back only over the build's own file:
+/// a PDF another program saved at the output before the next build stays,
+/// and the old PDF moves beside it.
+#[test]
+fn a_kept_backup_never_replaces_a_pdf_saved_before_the_next_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(&[]);
+    let output = fixture.output_url.clone();
+    write_oversized(&output, b"ORIGINAL");
+    let folder = output.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ignores_modes = std::fs::write(folder.join(".probe"), "").is_ok();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if ignores_modes {
+        return;
+    }
+    let fake = Arc::new(FakeExecutor::new(vec![
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None },
+        Behavior::Failure { exit_code: 1, chunks: vec![], partial_pdf: None },
+    ]));
+    let orchestrator = BuildOrchestrator::new(FakeExecutorRef(fake));
+    orchestrator.select(fixture.target.clone(), pdflatex()).unwrap();
+    let (blocked, locked) = (output.clone(), folder.clone());
+    let handler: EventHandler = Arc::new(move |event| {
+        if matches!(event, BuildEvent::StageStarted { .. }) {
+            std::fs::write(&blocked, "replaced").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    });
+    assert_eq!(
+        orchestrator.build(BuildID::new("blocked").unwrap(), handler).unwrap_err(),
+        BuildOrchestratorError::ArtifactRestorationFailed
+    );
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another program saves its own PDF there before the next build.
+    let staged = folder.join(".saved.pdf");
+    std::fs::write(&staged, "%PDF-saved").unwrap();
+    std::fs::rename(&staged, &output).unwrap();
+    let _ = orchestrator.build(BuildID::new("next").unwrap(), EventRecorder::new().handler());
+    assert_eq!(std::fs::read(&output).unwrap(), b"%PDF-saved");
+    let kept = folder.join("main (before failed build).pdf");
+    assert_eq!(&head(&kept), b"ORIGINAL");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), MAX_BUILD_PDF_BYTES + 1);
+    assert!(restore_files(&output).is_empty());
 }

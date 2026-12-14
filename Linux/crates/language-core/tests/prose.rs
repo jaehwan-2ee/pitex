@@ -63,7 +63,9 @@ fn word_count_counts_prose_words_only() {
 /// still being typed) ends at that comment or at the next blank line.
 #[test]
 fn unclosed_skipped_argument_does_not_hide_the_rest() {
-    assert_eq!(prose("\\url{http://x/a%20b} rest\nNext line words"), ["Next", "line", "words"]);
+    // `\url` prints its `%`, so it ends at its own `}`.
+    assert_eq!(prose("\\url{http://x/a%20b} rest\nNext line words"), ["rest", "Next", "line", "words"]);
+    assert_eq!(prose("\\url{http://x/a%20b rest\nNext line words"), ["Next", "line", "words"]);
     assert_eq!(prose("Typing \\cite{knu\n\nNew paragraph"), ["Typing", "New", "paragraph"]);
     // A line-end `%` that leaves the closing bracket in place keeps the group.
     assert_eq!(prose("\\includegraphics[%\n  width=\\linewidth]{fig} Caption"), ["Caption"]);
@@ -85,4 +87,24 @@ fn preamble_inputs_stop_at_begin_document_and_skip_comments() {
                   \\includegraphics{fig}\\includeonly{x}\n\\begin{document}\n\\input{chapter}\n";
     assert_eq!(ProseText::preamble_inputs(source), ["macros", "defs/style.tex", "after-escaped"]);
     assert!(ProseText::preamble_inputs("\\input{body}").contains(&"body".to_string()));
+}
+
+#[test]
+fn inline_listings_are_not_prose_and_an_unclosed_verb_ends_at_its_line() {
+    for terminator in ["\n", "\r", "\r\n"] {
+        let source = format!(
+            "Before \\lstinline|code tpyo| \\lstinline[x]{{more code}} middle \\verb|unclosed{terminator}next line"
+        );
+        assert_eq!(prose(&source), ["Before", "middle", "next", "line"], "{terminator:?}");
+        assert_eq!(ProseText::word_count(&source), 4, "{terminator:?}");
+    }
+    // Every literal form the shared rule knows, with a multi-byte delimiter.
+    assert_eq!(prose("a \\Verb[x]+b+ c \\mintinline{tex}|d| e \\verb\u{1F600}f\u{1F600} g \\nolinkurl{h} i"), ["a", "c", "e", "g", "i"]);
+}
+
+#[test]
+fn a_percent_printed_by_a_literal_starts_no_preamble_comment() {
+    assert_eq!(ProseText::preamble_inputs("\\verb|%| \\input{shown}\n\\lstinline{%}% \\input{hidden}"), ["shown"]);
+    // A command inside a literal is printed, and a lone CR ends a line.
+    assert_eq!(ProseText::preamble_inputs("\\verb|\\input{printed}|\r\\input{a}\r\\begin{document}\r\\input{b}"), ["a"]);
 }

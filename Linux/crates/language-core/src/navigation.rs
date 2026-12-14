@@ -3,10 +3,11 @@
 //! line, and Rename Label. Keep both suites aligned.
 
 use crate::{
-    language_parser, CompletionContextDetector, ProjectLanguageIndex, ReferenceKind, SourceLocation,
-    SourceRange, TeXDialect,
+    inline_literal_end, language_parser, CompletionContextDetector, ProjectLanguageIndex, ReferenceKind,
+    SourceLocation, SourceRange, TeXDialect, TexCommentScan,
 };
 use std::collections::BTreeMap;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,11 +68,21 @@ impl ReferenceToken {
         while line > lo && !matches!(bytes[line - 1], b'\n' | b'\r') {
             line -= 1;
         }
-        if (line..utf8_offset).any(|i| bytes[i] == b'%' && !escaped(bytes, i)) {
+        // The window's byte bound may fall inside a character.
+        while line < utf8_offset && !source.is_char_boundary(line) {
+            line += 1;
+        }
+        let line_end = bytes[line..].iter().position(|&b| matches!(b, b'\n' | b'\r')).map_or(bytes.len(), |n| line + n);
+        if TexCommentScan::default().comment_start(&source[line..line_end]).is_some_and(|at| line + at < utf8_offset) {
+            return None;
+        }
+        // Text TeX reads as characters (`\verb|\ref{x}|`) holds no command.
+        let literals = literal_spans(source, lo, utf8_offset);
+        if literals.iter().any(|span| span.start < utf8_offset && utf8_offset < span.end) {
             return None;
         }
         for backslash in (lo..=utf8_offset.min(bytes.len() - 1)).rev() {
-            if bytes[backslash] != b'\\' || escaped(bytes, backslash) {
+            if bytes[backslash] != b'\\' || escaped(bytes, backslash) || literals.iter().any(|span| span.contains(&backslash)) {
                 continue;
             }
             let Some(command) = Command::parse(bytes, backslash, hi) else { continue };
@@ -349,6 +360,30 @@ fn window(bytes: &[u8], offset: usize) -> (usize, usize) {
         hi += 1;
     }
     (lo, hi)
+}
+
+/// The printed text of each inline literal (`\verb|…|`, `\lstinline{…}`)
+/// that starts in `from..to`, from just after its name to its end.
+fn literal_spans(source: &str, from: usize, to: usize) -> Vec<Range<usize>> {
+    let bytes = source.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = from;
+    while i < to {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let name_end = (i + 1..bytes.len()).find(|&j| !bytes[j].is_ascii_alphabetic()).unwrap_or(bytes.len());
+        match inline_literal_end(source, i) {
+            Some(end) => {
+                spans.push(name_end..end);
+                i = end;
+            }
+            // A control symbol (`\\`, `\%`) skips the character it escapes.
+            None => i = name_end.max(i + 2),
+        }
+    }
+    spans
 }
 
 /// Whether an odd run of backslashes precedes `index`.

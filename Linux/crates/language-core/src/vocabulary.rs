@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::inline_literal_end;
 use crate::symbols::{SymbolCategory, TEX_SYMBOLS};
 
 /// Names a project contributes to completion: commands it defines
@@ -54,7 +55,8 @@ impl CompletionVocabulary {
     }
 
     /// Scans one LaTeX source for definitions, environments and packages,
-    /// skipping comments, `\verb` and verbatim-like environments.
+    /// skipping comments, inline literals (`\verb`, `\lstinline`, …) and
+    /// verbatim-like environments.
     pub fn scan(source: &str) -> CompletionVocabulary {
         let bytes = source.as_bytes();
         let mut result = CompletionVocabulary::default();
@@ -80,21 +82,8 @@ impl CompletionVocabulary {
                 continue;
             }
             let command = &source[name_start..index];
-            if command == "verb" {
-                if index < bytes.len() {
-                    let delimiter = bytes[index];
-                    index += 1;
-                    while index < bytes.len()
-                        && bytes[index] != delimiter
-                        && bytes[index] != b'\n'
-                        && bytes[index] != b'\r'
-                    {
-                        index += 1;
-                    }
-                    if index < bytes.len() {
-                        index += 1;
-                    }
-                }
+            if let Some(end) = inline_literal_end(source, name_start - 1) {
+                index = end;
                 continue;
             }
             if PRIMITIVE_DEFINERS.contains(&command) {

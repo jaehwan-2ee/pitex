@@ -1,7 +1,8 @@
 //! Port of `ProseText.swift` — the text a reader sees, shared by the word
 //! count and the spell checker so both skip the same markup.
 
-use crate::{DeterministicTeXLexer, LanguageToken, LanguageTokenKind, SourceRange, TeXDialect};
+use crate::{blank_inert, inline_literal_end, DeterministicTeXLexer, LanguageToken, LanguageTokenKind, SourceRange, TeXDialect};
+use tex_domain::line_end::lines_with_breaks;
 
 pub struct ProseText;
 
@@ -43,8 +44,8 @@ pub struct ProseState {
     pending: Pending,
     /// (opening byte, closing byte, depth) of the argument being skipped.
     group: Option<(u8, u8, usize)>,
-    /// Tokens starting before this byte are skipped (`\verb`); `usize::MAX`
-    /// when the delimiter never comes.
+    /// Tokens starting before this byte are skipped (an inline literal
+    /// such as `\verb|…|`, which ends on its line).
     skip_until: usize,
 }
 
@@ -53,24 +54,15 @@ impl ProseState {
     /// so it stays valid when text before `position` changes length.
     pub fn stored_at(&self, position: usize) -> Self {
         let mut stored = self.clone();
-        if stored.skip_until != usize::MAX {
-            stored.skip_until = stored.skip_until.saturating_sub(position);
-        }
+        stored.skip_until = stored.skip_until.saturating_sub(position);
         stored
     }
 
     /// The live state of one stored at `position`.
     pub fn resumed_at(&self, position: usize) -> Self {
         let mut live = self.clone();
-        if live.skip_until != usize::MAX {
-            live.skip_until += position;
-        }
+        live.skip_until += position;
         live
-    }
-
-    /// Where a stored state's skip ends, absolute.
-    pub fn skip_end(&self, position: usize) -> usize {
-        if self.skip_until == usize::MAX { usize::MAX } else { position + self.skip_until }
     }
 }
 
@@ -88,17 +80,18 @@ pub enum ProseEvent {
 
 /// `ProseText::ranges` one token at a time.
 pub struct ProseScanner<'a> {
-    bytes: &'a [u8],
+    source: &'a str,
     pub state: ProseState,
 }
 
 impl<'a> ProseScanner<'a> {
     pub fn new(source: &'a str, state: ProseState) -> Self {
-        Self { bytes: source.as_bytes(), state }
+        Self { source, state }
     }
 
     pub fn feed(&mut self, token: &LanguageToken) -> ProseEvent {
-        let bytes = self.bytes;
+        let source = self.source;
+        let bytes = source.as_bytes();
         let state = &mut self.state;
         let start = token.range.utf8_offset as usize;
         let end = token.range.end_utf8_offset() as usize;
@@ -158,17 +151,12 @@ impl<'a> ProseScanner<'a> {
             return ProseEvent::None;
         }
         match &token.kind {
-            LanguageTokenKind::ControlSequence(name) if name == "verb" => {
-                state.pending = Pending::None;
-                let at = if bytes.get(end) == Some(&b'*') { end + 1 } else { end };
-                if let Some(&delimiter) = bytes.get(at) {
-                    match bytes[at + 1..].iter().position(|b| *b == delimiter) {
-                        Some(p) => state.skip_until = at + 2 + p,
-                        None => state.skip_until = usize::MAX,
-                    }
-                }
-            }
             LanguageTokenKind::ControlSequence(name) => {
+                if let Some(literal_end) = inline_literal_end(source, start) {
+                    state.pending = Pending::None;
+                    state.skip_until = literal_end;
+                    return ProseEvent::None;
+                }
                 state.pending = if skips_argument(name) {
                     Pending::Key
                 } else if name == "\\" {
@@ -202,7 +190,7 @@ impl<'a> ProseScanner<'a> {
 
 impl ProseText {
     /// Text tokens outside math, comments, control sequences, verbatim
-    /// environments, `\verb`, the key argument (plus any `[…]` options)
+    /// environments, inline literals (`inline_literal_end`), the key argument (plus any `[…]` options)
     /// of `skips_argument` commands, `\\[…]`, and the arguments of
     /// `\begin{env}`. When `\begin{document}` is present
     /// only the text between it and `\end{document}` counts.
@@ -237,13 +225,15 @@ impl ProseText {
     /// macros, not prose, so the project word count leaves them out.
     /// Mirrors Swift `ProseText.preambleInputs`.
     pub fn preamble_inputs(source: &str) -> Vec<String> {
+        // Comments, inline literals and verbatim text run no command.
+        let code = blank_inert(source);
         let mut names = Vec::new();
-        for line in source.lines() {
-            let code = uncommented(line);
-            if code.contains("\\begin{document}") {
+        for (start, content_end, _) in lines_with_breaks(&code) {
+            let line = &code[start..content_end];
+            if line.contains("\\begin{document}") {
                 break;
             }
-            let mut rest = code;
+            let mut rest = line;
             while let Some(at) = rest.find('\\') {
                 rest = &rest[at + 1..];
                 let Some(tail) = rest.strip_prefix("input").or_else(|| rest.strip_prefix("include")) else {
@@ -258,18 +248,4 @@ impl ProseText {
         }
         names
     }
-}
-
-/// `line` up to its first unescaped `%`.
-fn uncommented(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            b'%' => return &line[..index],
-            _ => index += 1,
-        }
-    }
-    line
 }

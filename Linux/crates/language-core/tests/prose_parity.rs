@@ -1,6 +1,6 @@
 //! `ProseText::ranges`, now a resumable scanner, against the code it
 //! replaced, frozen here, on real documents and random markup.
-use language_core::{DeterministicTeXLexer, LanguageToken, LanguageTokenKind, ProseText, SourceRange, TeXDialect};
+use language_core::{inline_literal_end, DeterministicTeXLexer, LanguageToken, LanguageTokenKind, ProseText, SourceRange, TeXDialect};
 
 const VERBATIM_ENVIRONMENTS: [&str; 7] =
     ["verbatim", "verbatim*", "Verbatim", "Verbatim*", "lstlisting", "minted", "comment"];
@@ -94,15 +94,10 @@ fn old_ranges(tokens: &[LanguageToken], source: &str) -> Vec<SourceRange> {
             continue;
         }
         match &token.kind {
-            LanguageTokenKind::ControlSequence(name) if name == "verb" => {
+            // An inline literal (`\verb|…|`, `\url{…}`) is printed, not prose.
+            LanguageTokenKind::ControlSequence(_) if inline_literal_end(source, start).is_some() => {
                 pending = Pending::None;
-                let at = if bytes.get(end) == Some(&b'*') { end + 1 } else { end };
-                if let Some(&delimiter) = bytes.get(at) {
-                    skip_until = bytes[at + 1..]
-                        .iter()
-                        .position(|b| *b == delimiter)
-                        .map_or(bytes.len(), |p| at + 2 + p);
-                }
+                skip_until = inline_literal_end(source, start).unwrap();
             }
             LanguageTokenKind::ControlSequence(name) => {
                 pending = if skips_argument(name) {
@@ -155,6 +150,7 @@ fn resumable_scanner_matches_the_old_ranges() {
         "\\begin{document}", "\\end{document}", "\\begin{verbatim}", "\\end{verbatim}", "\\verb|x|",
         "\\verb*+y+", "\\verb", "\\cite[p.~1]{key}", "\\label{a}", "\\\\[2pt]", "\\begin{figure}[htbp]",
         "{", "}", "[", "]", "$x$", "% comment }\n", "\n\n", "word ", "*", "\\section*{Title}", "~", "\\ref",
+        "\\lstinline|a%", "\\lstinline[k]{b}", "\\url{c%d}", "\\href{e}", "\r", "\r\n",
     ];
     let mut rng = Rng(0x5DEECE66D);
     for _ in 0..400 {

@@ -12,10 +12,11 @@ impl Rng {
     }
 }
 
-const PIECES: [&str; 30] = [
+const PIECES: [&str; 37] = [
     "x", " ", "\n", "\r\n", "\n\n", "$", "$$", "\\(", "\\)", "\\[", "\\]", "\\", "{", "}", "[", "]", "%c\n",
     "\\verb|v|", "\\verb", "|", "\\begin{document}", "\\end{document}", "\\begin{verbatim}", "\\end{verbatim}",
     "\\section{T}", "\\cite{k}", "\\begin{equation}", "\\end{equation}", "\u{1F9ED}", "é",
+    "\r", "%c\r", "\\lstinline", "\\lstinline[k]{", "\\verb\u{1F9ED}", "\\url{", "\\begin{figure}\r",
 ];
 
 fn check(index: &SyntaxIndex, text: &str, rng: &mut Rng, what: &str) {
@@ -36,7 +37,9 @@ fn check(index: &SyntaxIndex, text: &str, rng: &mut Rng, what: &str) {
     }
     assert_eq!(index.prose_in(text, 0..text.len() + 1), prose, "{what}: all prose");
     assert_eq!(index.word_count(text), ProseText::word_count(text), "{what}: word_count");
-    let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    // TeX lines: LF, CRLF and a lone CR each end one.
+    let ends = (0..text.len()).filter(|&i| tex_domain::line_end::ends_line(text.as_bytes(), i));
+    let line_starts: Vec<usize> = std::iter::once(0).chain(ends.map(|i| i + 1)).collect();
     let marks: Vec<_> = marks_of(&tokens)
         .into_iter()
         .map(|(at, mark)| {
@@ -94,7 +97,7 @@ fn edit_randomly(seed: u64, initial: String, steps: usize, edit_size: usize) {
             // for the `\begin` and section marks that name a fold.
             let read = |marks: Vec<MarkAt>, text: &str| {
                 marks.into_iter().map(|m| {
-                    let end = text[m.line_start..].find('\n').map_or(text.len(), |i| m.line_start + i);
+                    let end = text[m.line_start..].find(['\n', '\r']).map_or(text.len(), |i| m.line_start + i);
                     let header = (!matches!(m.mark, language_core::Mark::End(_))).then(|| text[m.line_start..end].trim().to_string());
                     (m.line, m.mark, header)
                 }).collect::<Vec<_>>()
@@ -129,7 +132,7 @@ fn random_edits_match_a_fresh_lex_on_a_real_document() {
 #[test]
 fn an_unmatched_opener_far_before_is_relexed_only_when_the_edit_could_close_it() {
     let body = "Text with \\emph{words} and $x$.\n".repeat(6_000);
-    let mut text = format!("\\verb|\\(| shows an opener.\n{body}");
+    let mut text = format!("A stray \\( shows an opener.\n{body}");
     let mut index = SyntaxIndex::new(&text, TeXDialect::Latex);
     let mut rng = Rng(7);
     for (k, (inserted, relexes_from_the_opener)) in [("\\emph", false), ("(a)", false), ("\\)", true), ("$", true)].into_iter().enumerate() {
@@ -141,4 +144,32 @@ fn an_unmatched_opener_far_before_is_relexed_only_when_the_edit_could_close_it()
         assert_eq!(update.range.start < 1_000, relexes_from_the_opener, "{inserted:?}: rebuilt {:?}", update.range);
         check(&index, &text, &mut rng, inserted);
     }
+}
+
+/// A literal whose line runs past the first lex window is re-lexed in full,
+/// so its skip ends where a full lex ends it.
+#[test]
+fn a_literal_whose_line_outruns_the_lex_window_matches_a_full_lex() {
+    let filler = "word ".repeat(20_000);
+    for (literal, close) in [("\\verb|", "|"), ("\\lstinline{", "}"), ("\\verb|", "")] {
+        let before = format!("a b\n{literal}{filler}{close} tail words\nnext");
+        let mut index = SyntaxIndex::new(&before, TeXDialect::Latex);
+        let mut text = before.clone();
+        text.insert(1, 'x');
+        index.update(&before, &text, 1, text.len() - 2);
+        check(&index, &text, &mut Rng(3), &format!("{literal}{close}"));
+        assert_eq!(index.word_count(&text), if close.is_empty() { 3 } else { 5 }, "{literal}{close}");
+    }
+}
+
+/// An environment name ends at a lone CR as at LF, so neither pairs.
+#[test]
+fn an_environment_name_ends_at_a_carriage_return() {
+    for terminator in ["\n", "\r"] {
+        let text = format!("\\begin{{a{terminator}}}\\end{{a{terminator}}}");
+        let index = SyntaxIndex::new(&text, TeXDialect::Latex);
+        assert_eq!(index.matching_environment_pair(&text, 0), None, "{terminator:?}");
+    }
+    let text = "\\begin{a}\r\\end{a}";
+    assert_eq!(SyntaxIndex::new(text, TeXDialect::Latex).matching_environment_pair(text, 0), Some((0..9, 10..17)));
 }

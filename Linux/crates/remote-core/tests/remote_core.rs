@@ -775,6 +775,143 @@ fn pull_keeps_mirror_edit_that_preserves_size_and_mtime() {
     assert_eq!(report.conflicts, ["edited.tex", "removed.tex"]);
 }
 
+/// A remote project of `files` pulled into its mirror through the local
+/// shell, with the device's `out` folder read-only so a Clean of anything
+/// in it fails there. None when this user ignores folder permissions.
+#[cfg(unix)]
+fn clean_fixture(directory: &TempDir, files: &[(&str, &str)]) -> Option<(PathBuf, RemoteMirror, RemoteSync)> {
+    use std::os::unix::fs::PermissionsExt;
+    let remote = directory.join("remote");
+    for (name, text) in files {
+        write(&remote.join(name), text);
+    }
+    let client = local_shell_client(directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    let out = remote.join("out");
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(out.join(".probe"), "").is_ok() {
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return None;
+    }
+    Some((remote, mirror, sync))
+}
+
+/// MAC-21: an output the device could not remove and that is still in the
+/// mirror keeps its baseline, so the device's next build downloads
+/// without a conflict.
+#[cfg(unix)]
+#[test]
+fn failed_clean_keeps_the_baseline_of_an_output_still_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new("clean-kept");
+    let Some((remote, mirror, sync)) = clean_fixture(&directory, &[("out/main.pdf", "P1")]) else { return };
+    let error = sync.remove_build_outputs(&["out/main.pdf".to_string()]).unwrap_err().to_string();
+    std::fs::set_permissions(remote.join("out"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.contains("out/main.pdf"), "{error}");
+    write(&remote.join("out/main.pdf"), "P2");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.downloaded, ["out/main.pdf"]);
+    assert_eq!(read(&mirror.root().join("out/main.pdf")).as_deref(), Some("P2"));
+}
+
+/// Removed here, kept on the device: the record goes, and the device's
+/// copy is downloaded again. Removed on the device, kept here: the next
+/// pull finishes the removal instead of uploading the old output later.
+#[cfg(unix)]
+#[test]
+fn clean_bookkeeping_follows_what_is_still_here() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = TempDir::new("clean-split");
+    let Some((remote, mirror, sync)) = clean_fixture(&directory, &[("out/main.pdf", "P1"), ("main.log", "L1")]) else {
+        return;
+    };
+    std::fs::remove_file(mirror.root().join("out/main.pdf")).unwrap();
+    let error = sync
+        .remove_build_outputs(&["out/main.pdf".to_string(), "main.log".to_string()])
+        .unwrap_err()
+        .to_string();
+    std::fs::set_permissions(remote.join("out"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(error.contains("out/main.pdf") && !error.contains("main.log"), "{error}");
+    let report = sync.pull().unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    assert_eq!(report.downloaded, ["out/main.pdf"]);
+    assert_eq!(report.deleted, ["main.log"]);
+    assert!(!mirror.root().join("main.log").exists());
+}
+
+/// R5M-02: fetch reports the file it placed in the mirror by identity:
+/// the new file, not the one it replaced.
+#[cfg(unix)]
+#[test]
+fn fetch_reports_the_file_it_placed() {
+    let directory = TempDir::new("fetch-identity");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = RemoteSync::new(mirror.clone(), client, None);
+    sync.pull().unwrap();
+    write(&remote.join("main.pdf"), "%PDF-device");
+    let local = mirror.root().join("main.pdf");
+    write(&local, "%PDF-old");
+    let before = build_core::file_identity(&local).unwrap().unwrap().0;
+    let (fetched, placed) = sync.fetch(&["main.pdf".to_string(), "absent.aux".to_string()]).unwrap();
+    assert_eq!(fetched, ["main.pdf"]);
+    let now = build_core::file_identity(&local).unwrap().unwrap().0;
+    assert_eq!(placed.into_iter().collect::<Vec<_>>(), [now]);
+    assert_ne!(now, before);
+    assert_eq!(read(&local).as_deref(), Some("%PDF-device"));
+}
+
+/// The remote executor hands the orchestrator what its fetch placed, also
+/// after a failed stage, so a failed remote build owns only those files.
+#[cfg(unix)]
+#[test]
+fn a_remote_build_reports_the_outputs_it_placed() {
+    let directory = TempDir::new("placed-outputs");
+    let remote = directory.join("remote");
+    write(&remote.join("main.tex"), "doc");
+    let client = local_shell_client(&directory);
+    let mirror = RemoteMirror::prepare(
+        RemoteProject::new(client.connection.clone(), remote.to_str().unwrap()),
+        &directory.join("store"),
+    )
+    .unwrap();
+    let sync = Arc::new(RemoteSync::new(mirror.clone(), client, None));
+    sync.pull().unwrap();
+    let executor = RemoteBuildExecutor::new(sync.clone());
+    executor.set_outputs(vec!["main.pdf".to_string(), "absent.aux".to_string()], None);
+    let plan = build_core::DirectCommandPlan::new(
+        "/bin/sh",
+        vec!["-c".to_string(), "printf '%%PDF-partial' > main.pdf; exit 1".to_string()],
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
+        build_core::EnvironmentPolicy::Inherit { overrides: HashMap::new() },
+    )
+    .unwrap();
+    let request = build_core::BuildProcessRequest {
+        build_id: build_core::BuildID::new("placed").unwrap(),
+        stage_index: 0,
+        command: build_core::BuildProcessCommand::Direct(plan),
+        project_root: mirror.root(),
+        source_directory: mirror.root(),
+    };
+    let result = build_core::BuildProcessExecuting::execute(&executor, &request, &mut |_| {}).unwrap();
+    assert_eq!(result.exit_code, 1);
+    let local = build_core::file_identity(&mirror.root().join("main.pdf")).unwrap().unwrap().0;
+    assert_eq!(result.placed_outputs, Some([local].into_iter().collect()));
+}
+
 /// A local-shell "ssh" whose `sha256sum` appends every file it is given to
 /// `<directory>/hashed` and whose every invocation appends to
 /// `<directory>/spawned`: what a pull read on the device, and how often.
@@ -973,6 +1110,8 @@ fn session_build_output_arrives_before_the_job_ends() {
     })
     .unwrap();
     assert_eq!(result.exit_code, 130);
+    // A cancelled remote build placed nothing here: nothing at its outputs is its own.
+    assert_eq!(result.placed_outputs, Some(Default::default()));
     let first_line = first_line.expect("the job's output arrived");
     assert!(first_line < std::time::Duration::from_secs(3), "{first_line:?}");
 }
