@@ -1493,6 +1493,7 @@ impl AppState {
         if new_rel == old_rel {
             return Ok(());
         }
+        workspace_ops::ensure_project_key(&new_rel).map_err(|e| e.to_string())?;
         let old_abs = join_rel(&root, old_rel);
         self.refuse_conflicted_move(std::slice::from_ref(&old_abs))?;
         let remote = self.model.remote.as_ref().map(|r| r.sync.clone());
@@ -1537,7 +1538,32 @@ impl AppState {
 
     fn finish_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], offer_ref_update: bool) {
         let active_moved = self.model.adopt_moved_paths(moves);
-        self.adopt_split_after_moves(moves);
+        // A tab the model could not rebind (another tab holds the new name)
+        // keeps its draft under the old name.
+        let kept: Vec<PathBuf> = self
+            .model
+            .open_documents
+            .iter()
+            .map(|url| standardize(url.clone()))
+            .filter(|url| moves.iter().any(|(old, _)| url.starts_with(standardize(old.clone()))))
+            .collect();
+        if !kept.is_empty() {
+            let names: Vec<String> = kept
+                .iter()
+                .filter_map(|url| url.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect();
+            self.toast(&format!(
+                "{} stayed open under the old name because another open tab holds the new one. Use Save As to keep its edits.",
+                names.join(", ")
+            ));
+        }
+        let split_kept = self
+            .editor_split
+            .as_ref()
+            .is_some_and(|split| kept.contains(&standardize(split.other.clone())));
+        if !split_kept {
+            self.adopt_split_after_moves(moves);
+        }
         self.model.rescan_project();
         if active_moved {
             self.mount_active_session_after_rebind();

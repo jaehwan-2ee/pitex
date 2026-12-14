@@ -336,3 +336,70 @@ fn a_remote_move_replaces_only_what_the_prompt_showed() {
     assert!(fx.sync().move_entry("docs/docs", "docs", true).is_err());
     assert_eq!(fx.device("docs/docs/draft.tex"), "draft\n");
 }
+
+/// Opens `url` in the model the way the window does, with `draft` typed.
+fn open_with_draft(model: &mut WorkspaceModel, url: &Path, draft: Option<&str>) {
+    let (tx, rx) = channel();
+    model.activate_document(url.to_path_buf(), tx);
+    match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+        WorkspaceMessage::ActivateFinished { generation, root, result } => {
+            assert!(model.finish_activate(generation, root, result).is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    if let Some(draft) = draft {
+        let session = model.registered_sessions.last().unwrap().clone();
+        let revision = session.snapshot().revision;
+        session
+            .apply(document_session_core::DocumentMutation::ReplaceText(draft.into()), revision)
+            .unwrap();
+    }
+}
+
+fn drafts(model: &WorkspaceModel) -> Vec<(String, String)> {
+    let mut drafts: Vec<(String, String)> = model
+        .registered_sessions
+        .iter()
+        .map(|s| (s.path().raw_value().to_string(), s.snapshot().text.to_string()))
+        .collect();
+    drafts.sort();
+    drafts
+}
+
+/// LX-03: typing into the Replace target while the move runs keeps both
+/// drafts: the destination's under its name, the moved one under its old
+/// name, never one path registered twice.
+#[test]
+fn editing_a_move_destination_during_the_move_keeps_both_drafts() {
+    let mut fx = Fixture::new("move-dest-edit", &[("src/p.tex", "orig A\n"), ("dst/p.tex", "orig B\n")]);
+    let root = fx.root();
+    let (src, dst) = (fx.mirror("src/p.tex"), fx.mirror("dst/p.tex"));
+    open_with_draft(&mut fx.model, &src, Some("draft A\n"));
+    open_with_draft(&mut fx.model, &dst, None);
+    let ops = workspace_ops::plan_move(std::slice::from_ref(&src), &fx.mirror("dst"), &root).unwrap();
+    assert!(ops[0].conflict);
+    let agreed = fx.model.open_revisions_under(std::slice::from_ref(&dst));
+    // Typed into the destination after Replace was confirmed.
+    let target = fx.model.registered_sessions.last().unwrap().clone();
+    target
+        .apply(
+            document_session_core::DocumentMutation::ReplaceText("new draft B\n".into()),
+            target.snapshot().revision,
+        )
+        .unwrap();
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert_eq!((moved.clone(), error), (vec![(src.clone(), dst.clone())], None));
+    // The GTK completion order.
+    fx.model.close_documents_under(std::slice::from_ref(&dst), &agreed);
+    fx.model.adopt_moved_paths(&moved);
+    assert_eq!(
+        drafts(&fx.model),
+        [
+            ("dst/p.tex".to_string(), "new draft B\n".to_string()),
+            ("src/p.tex".to_string(), "draft A\n".to_string()),
+        ]
+    );
+    let mut open = fx.model.open_documents.clone();
+    open.sort();
+    assert_eq!(open, vec![dst, src]);
+}

@@ -495,6 +495,20 @@ pub fn validate_entry_name(raw: &str) -> Result<String, WorkspaceOpError> {
     Ok(trimmed.to_string())
 }
 
+/// Refuses a project-relative destination the project cannot key: a tab
+/// moved there could not keep its session, and its unsaved edits would go.
+/// At the top of the project a name with `:` as its second character reads
+/// as a drive (`1:2.tex`).
+pub fn ensure_project_key(rel: &str) -> Result<(), WorkspaceOpError> {
+    tex_domain::NormalizedRelativePath::new(rel)
+        .map(|_| ())
+        .map_err(|_| {
+            WorkspaceOpError::InvalidName(format!(
+                "Pitex cannot open a file at \"{rel}\" in this project (a top-level name with \":\" as its second character reads as a drive). Choose another name."
+            ))
+        })
+}
+
 /// Strips Windows `\\?\` verbatim prefixes where safe so lexical comparisons
 /// match ordinary paths on Windows.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
@@ -981,6 +995,9 @@ pub fn plan_move(
         if lexical_normalize(&source) == lexical_normalize(&dest) {
             continue;
         }
+        if let Some(rel) = relative_posix_path(&dest, project_root) {
+            ensure_project_key(&rel)?;
+        }
         if is_dir && is_same_or_descendant(&target, &source) {
             return Err(WorkspaceOpError::CannotMoveIntoSelf {
                 source,
@@ -1254,6 +1271,20 @@ fn is_same_filesystem_entry(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// True when `dest` reaches the entry at `src` only by another spelling of
+/// its name (a case-insensitive volume): its folder does not list `dest`'s
+/// name. A second directory entry for one file (a hard link) is listed, and
+/// renaming onto it would leave both names and drop one tab's draft.
+fn is_respelling(src: &Path, dest: &Path) -> bool {
+    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+        return false;
+    };
+    is_same_filesystem_entry(src, dest)
+        && std::fs::read_dir(parent).is_ok_and(|entries| {
+            !entries.flatten().any(|entry| entry.file_name() == name)
+        })
+}
+
 pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Result<PathBuf, WorkspaceOpError> {
     let valid = validate_entry_name(new_name)?;
     let src = ensure_within_root(source, project_root)?;
@@ -1267,7 +1298,10 @@ pub fn rename_entry(source: &Path, new_name: &str, project_root: &Path) -> Resul
     if lexical_normalize(&src) == lexical_normalize(&dest) {
         return Ok(dest);
     }
-    if std::fs::symlink_metadata(&dest).is_ok() && !is_same_filesystem_entry(&src, &dest) {
+    if let Some(rel) = relative_posix_path(&dest, project_root) {
+        ensure_project_key(&rel)?;
+    }
+    if std::fs::symlink_metadata(&dest).is_ok() && !is_respelling(&src, &dest) {
         return Err(WorkspaceOpError::AlreadyExists(dest));
     }
     std::fs::rename(&src, &dest)
