@@ -408,6 +408,8 @@ pub struct Layout {
     root: PathBuf,
     main_name: String,
     members: Vec<(String, PathBuf)>,
+    /// Members the build prints as written: shipped as their exact bytes.
+    listings: HashSet<String>,
     /// Figures that resolve outside the project, which the bundle leaves out.
     pub external_figures: Vec<String>,
 }
@@ -475,8 +477,12 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
     let main_name = name_of(&main_canon)
         .ok_or_else(|| ExportError::Failed(format!("{} has no archive entry", main.display())))?;
     let mut members: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut listings = HashSet::new();
     for (file, target) in shipped {
         if let Some(name) = name_of(file) {
+            if inputs.listings.contains(file) {
+                listings.insert(name.clone());
+            }
             members.entry(name).or_insert(target);
         }
     }
@@ -484,6 +490,7 @@ pub fn layout(root: &Path, main: &Path, inputs: &SubmissionInputs) -> Result<Lay
         root: root_canon,
         main_name,
         members: members.into_iter().collect(),
+        listings,
         external_figures,
     })
 }
@@ -611,7 +618,8 @@ impl Member {
 
 /// The archive members of `layout`: the comment-stripped flattened `main`
 /// in place of every `.tex` member when there is one, the other members,
-/// and `bbl` as `main`'s `.bbl`. Fails when `main` has no entry.
+/// and `bbl` as `main`'s `.bbl`. A listing the build prints keeps its exact
+/// bytes, whatever its suffix. Fails when `main` has no entry.
 pub fn bundle_entries(
     layout: &Layout,
     flattened: Option<&str>,
@@ -625,7 +633,7 @@ pub fn bundle_entries(
         );
     }
     for (name, target) in &layout.members {
-        let is_tex = has_extension(Path::new(name), &["tex"]);
+        let is_tex = has_extension(Path::new(name), &["tex"]) && !layout.listings.contains(name);
         if flattened.is_some() && is_tex {
             continue;
         }

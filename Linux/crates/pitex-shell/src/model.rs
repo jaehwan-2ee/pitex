@@ -1246,6 +1246,10 @@ pub struct SubmissionInputs {
     /// The files of `files` TeX reads as input: `main`, what it includes, and
     /// local packages and classes.
     pub sources: Vec<PathBuf>,
+    /// The files of `files` the build prints as written (`\verbatiminput`,
+    /// `\lstinputlisting`, `\inputminted`): they ship byte for byte,
+    /// whatever their suffix, and flattening never drops them.
+    pub listings: Vec<PathBuf>,
     pub missing_figures: Vec<String>,
     /// Inputs no project directory has, as written, except those an
     /// `\IfFileExists` lets be absent; TeX may still find them in its tree.
@@ -1572,6 +1576,7 @@ impl TeXProjectResolver {
         // Every name a source is read by: two links to one file are two inputs.
         let mut source_names = vec![main.clone()];
         let mut checked: Vec<PathBuf> = Vec::new();
+        let mut listings: Vec<PathBuf> = Vec::new();
         let mut bib_styles: Vec<PathBuf> = Vec::new();
         let mut graphics_scopes: Vec<Vec<String>> = Vec::new();
         let mut missing_inputs: Vec<String> = Vec::new();
@@ -1671,6 +1676,7 @@ impl TeXProjectResolver {
                         ext
                     };
                     if let Some(target) = Self::find_named(&lookup, &name, ext) {
+                        listings.push(target.clone());
                         checked.push(target);
                     } else if is_absent(&name) && !missing_inputs.contains(&name) {
                         missing_inputs.push(name);
@@ -1801,6 +1807,7 @@ impl TeXProjectResolver {
         SubmissionInputs {
             files,
             sources: source_names,
+            listings,
             missing_figures,
             missing_inputs,
             unreadable_sources,

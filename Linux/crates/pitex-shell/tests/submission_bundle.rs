@@ -1613,3 +1613,40 @@ fn submission_inputs_skip_printed_commands_and_see_past_printed_percents() {
     assert!(inputs.missing_figures.is_empty(), "{:?}", inputs.missing_figures);
     assert_eq!(relative(&dir.0, &inputs.files), ["fig.png", "main.tex", "refs.bib", "sub.tex"]);
 }
+
+/// LX-13: a `.tex` file the paper prints with `\verbatiminput` or
+/// `\lstinputlisting` ships byte for byte, flattened or not, and the
+/// unpacked archive prints it.
+#[test]
+fn export_ships_printed_listings_as_their_exact_bytes() {
+    let sample = "Example % printed\n\\input{nothing}\n";
+    for (tag, package, command) in [
+        ("verbatiminput", "verbatim", "\\verbatiminput{sample.tex}"),
+        ("lstinputlisting", "listings", "\\lstinputlisting{sample.tex}"),
+    ] {
+        let main_text = format!(
+            "\\documentclass{{article}}\n\\usepackage{{{package}}}\n\\begin{{document}}\n{command}\n\\end{{document}}\n"
+        );
+        let (dir, main) = project(tag, &[("main.tex", &main_text), ("sample.tex", sample)]);
+        let inputs = TeXProjectResolver::new().submission_inputs(&main);
+        let layout = layout(&dir.0, &main, &inputs).unwrap();
+        for flattened in [None, Some(main_text.as_str())] {
+            let entries: BTreeMap<String, Member> =
+                bundle_entries(&layout, flattened, None).unwrap().into_iter().collect();
+            assert_eq!(
+                entries.get("sample.tex").map(|m| m.read().unwrap()),
+                Some(sample.as_bytes().to_vec()),
+                "{tag}, flattened: {}",
+                flattened.is_some()
+            );
+        }
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap();
+        let Some(read) = read_zip(&zip) else { return };
+        assert_eq!(read.get("sample.tex").map(Vec::as_slice), Some(sample.as_bytes()), "{tag}");
+        if let Some(text) = compiled_text(&read) {
+            // listings sets each character in its own column.
+            assert!(text.replace(' ', "").contains("Example%printed"), "{tag}: {text}");
+        }
+    }
+}
