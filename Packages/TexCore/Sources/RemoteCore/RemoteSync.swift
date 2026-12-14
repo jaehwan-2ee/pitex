@@ -1,3 +1,4 @@
+import BuildCore
 import Foundation
 import TexDomain
 #if canImport(Darwin)
@@ -568,10 +569,13 @@ public actor RemoteSync {
     private var manifest: [String: String]
     /// Paths changed on both sides, kept here so every window sharing the
     /// engine sees one list, and entries leave it once the sides agree.
-    private var conflicts: Set<String> = []
-    /// Local hash cache keyed by (size, mtime) so a push does not re-hash
-    /// every file in the mirror.
-    private var localCache: [String: (size: Int, modified: Date, hash: String)] = [:]
+    /// Each holds what the device had when the conflict was last reported
+    /// (`.unavailable`: not known), so settling it never replaces a device
+    /// edit made after the user chose.
+    private var conflicts: [String: RemoteFileState] = [:]
+    /// Local hash cache keyed by the file's stamp (inode, size, mtime,
+    /// ctime) so a push does not re-hash every file in the mirror.
+    private var localCache: [String: (stamp: FileStamp, hash: String)] = [:]
     /// Device path → (stat key, hash) from the last pull, trusted only
     /// while size, mtime, ctime and inode all still match.
     private var remoteStats: [String: (key: String, hash: String)] = [:]
@@ -657,20 +661,20 @@ public actor RemoteSync {
         // or conflict list written before the rule existed: planning must
         // not delete, upload or conflict with them.
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
-        conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0) }
+        conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let remote = try await remoteHashes()
         var local: [String: String] = [:]
-        for path in Set(remote.keys).union(manifest.keys).union(conflicts) {
+        for path in Set(remote.keys).union(manifest.keys).union(conflicts.keys) {
             if let hash = localHash(path) { local[path] = hash }
         }
         let plan = SyncPlanner.pull(remote: remote, manifest: manifest, local: local)
         var report = SyncReport()
         // Sides that agree again (even back on the old baseline) are settled.
-        for path in conflicts where local[path] == remote[path] { conflicts.remove(path) }
-        conflicts.formUnion(plan.conflicts)
+        for path in conflicts.keys where local[path] == remote[path] { conflicts[path] = nil }
+        for path in plan.conflicts { conflicts[path] = remote[path].map(RemoteFileState.file) ?? .absent }
         for (path, hash) in plan.adopt {
             manifest[path] = hash
-            conflicts.remove(path)
+            conflicts[path] = nil
         }
         defer { try? FileManager.default.removeItem(at: mirror.stagingURL) }
         let staged = plan.download.isEmpty ? [:] : try await download(plan.download)
@@ -689,18 +693,18 @@ public actor RemoteSync {
                 // rehashed: an edit can keep the cached size and mtime.
                 localCache[path] = nil
                 guard localHash(path) == local[path] else {
-                    conflicts.insert(path)
+                    conflicts[path] = .file(file.hash)
                     continue
                 }
                 do { try place(file.url, at: path) } catch { failed.append(path); continue }
                 manifest[path] = file.hash
-                conflicts.remove(path)
+                conflicts[path] = nil
                 report.downloaded.append(path)
             }
             for path in gone {
                 if let url = containedURL(path, create: false), itemExists(url) {
                     localCache[path] = nil
-                    guard localHash(path) == manifest[path] else { conflicts.insert(path); continue }
+                    guard localHash(path) == manifest[path] else { conflicts[path] = .absent; continue }
                     // A case-only rename on the device: on a case-insensitive
                     // mirror the new spelling is this same file, so rename it.
                     if let kept = remote.keys.first(where: { $0 != path && $0.lowercased() == path.lowercased() }),
@@ -712,12 +716,12 @@ public actor RemoteSync {
                 }
                 manifest[path] = nil
                 localCache[path] = nil
-                conflicts.remove(path)
+                conflicts[path] = nil
                 report.deleted.append(path)
             }
             try saveManifest()
         }
-        report.conflicts = conflicts.sorted()
+        report.conflicts = conflicts.keys.sorted()
         if !failed.isEmpty {
             throw SSHError.remote(status: -1, message: "Could not update \(failed.joined(separator: ", ")) in the local copy.")
         }
@@ -734,21 +738,21 @@ public actor RemoteSync {
         defer { release() }
         // See pull(): excluded subtrees never enter ordinary planning.
         manifest = manifest.filter { !RemoteSyncRules.isExcludedPath($0.key) }
-        conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0) }
+        conflicts = conflicts.filter { !RemoteSyncRules.isExcludedPath($0.key) }
         let changed = localHashes().filter { (paths?.contains($0.key) ?? true) && manifest[$0.key] != $0.value }.keys.sorted()
         var report = SyncReport()
-        report.conflicts = conflicts.sorted()
+        report.conflicts = conflicts.keys.sorted()
         guard !changed.isEmpty else { return report }
         let outcomes = try await upload(changed, expected: manifest)
-        var failed: [String] = [], unsupported: [String] = []
+        var failed: [String] = [], unsupported: [String] = [], found: [String] = []
         for path in changed {
             switch outcomes[path] {
             case let .stored(hash, replaced)?:
                 manifest[path] = hash
-                conflicts.remove(path)
+                conflicts[path] = nil
                 if replaced { report.uploaded.append(path) }
             case .conflict?:
-                conflicts.insert(path)
+                found.append(path)
             case .failed?:
                 failed.append(path)
             case .unsupported?:
@@ -758,7 +762,11 @@ public actor RemoteSync {
                 failed.append(path)
             }
         }
-        report.conflicts = conflicts.sorted()
+        // The device's refusal does not say what it holds: ask now, while
+        // the conflict is being reported.
+        let seen = found.isEmpty ? [:] : ((try? await probe(found)) ?? [:])
+        for path in found { conflicts[path] = seen[path] ?? .unavailable }
+        report.conflicts = conflicts.keys.sorted()
         try saveManifest()
         if !unsupported.isEmpty {
             throw SSHError.remote(status: -1, message: "Could not upload \(unsupported.joined(separator: ", ")) to \(deviceName): its folder refused a hard link (a filesystem without them, or out of space or quota), and Pitex only replaces files that way.")
@@ -787,8 +795,9 @@ public actor RemoteSync {
         }
     }
 
-    /// Keeps the local draft and accepts the device's current content as
-    /// the baseline for the next explicit Save. Resolving a conflict in the
+    /// Keeps the local draft and accepts the device's content as the
+    /// conflict reported it as the baseline for the next explicit Save, so
+    /// a device edit made since still conflicts instead of being replaced. Resolving a conflict in the
     /// editor must not upload source files by itself.
     @discardableResult
     public func acceptLocalConflict(_ path: String) async throws -> [String] {
@@ -797,42 +806,42 @@ public actor RemoteSync {
         }
         await acquire()
         defer { release() }
-        let state = try await probe([path])[path] ?? .unavailable
+        let state = try await deviceStateAsReported(path)
         switch state {
         case let .file(hash): manifest[path] = hash
         case .absent: manifest[path] = nil
         case .unavailable:
             throw SSHError.remote(status: -1, message: "\(path) cannot be read on \(deviceName).")
         }
-        conflicts.remove(path)
+        conflicts[path] = nil
         try saveManifest()
-        return conflicts.sorted()
+        return conflicts.keys.sorted()
     }
 
     /// Build outputs (PDF, SyncTeX, log…) from the remote, overwriting the
     /// local copies: they are generated, never edited, so no conflict rule.
-    /// Missing paths are skipped. Returns the paths fetched.
+    /// Missing paths are skipped. Returns each path fetched with the file
+    /// it placed there.
     @discardableResult
-    public func fetch(_ paths: [String]) async throws -> [String] {
+    public func fetch(_ paths: [String]) async throws -> [String: FileIdentity] {
         await acquire()
         defer { release() }
         let safe = paths.filter(RemoteSyncRules.isSafeRelativePath)
-        guard !safe.isEmpty else { return [] }
+        guard !safe.isEmpty else { return [:] }
         defer { try? FileManager.default.removeItem(at: mirror.stagingURL) }
         let staged = try await download(safe)
-        var fetched: [String] = []
+        var fetched: [String: FileIdentity] = [:]
         try await commitLocally {
             for path in safe {
                 guard let file = staged[path] else { continue }
-                try place(file.url, at: path)
+                fetched[path] = try place(file.url, at: path)
                 // Excluded outputs (`.pitex-live/…`) are mirrored and
                 // returned but never recorded — ordinary sync must not
                 // track them as synced files.
                 if !RemoteSyncRules.isExcludedPath(path) {
                     manifest[path] = file.hash
                 }
-                conflicts.remove(path)
-                fetched.append(path)
+                conflicts[path] = nil
             }
             try saveManifest()
         }
@@ -842,17 +851,19 @@ public actor RemoteSync {
     /// Settles a conflict: `keepLocal` uploads this Mac's copy over the
     /// remote one, otherwise the remote copy replaces the local file (or
     /// removes it when the remote file is confirmed gone). Neither side is
-    /// overwritten if it changed again after the choice was made (the call
-    /// throws and the conflict stays). Returns the remaining conflicts.
+    /// overwritten if it changed again after the conflict was reported or
+    /// the choice was made (the call throws and the conflict stays). Returns the remaining conflicts.
     @discardableResult
     public func resolve(_ path: String, keepLocal: Bool) async throws -> [String] {
-        guard RemoteSyncRules.isSafeRelativePath(path) else { return conflicts.sorted() }
+        guard RemoteSyncRules.isSafeRelativePath(path) else { return conflicts.keys.sorted() }
         // The local version the user chose against — taken before queueing
         // behind another transfer, so a save made meanwhile is not lost.
         let mine = localHash(path)
         await acquire()
         defer { release() }
-        let state = try await probe([path])[path] ?? .unavailable
+        // Keeping mine replaces only what the device held when the conflict
+        // was reported; taking the device's copy takes its newest bytes.
+        let state = keepLocal ? try await deviceStateAsReported(path) : try await probe([path])[path] ?? .unavailable
         if state == .unavailable {
             throw SSHError.remote(status: -1, message: "\(path) cannot be read on \(deviceName).")
         }
@@ -875,9 +886,9 @@ public actor RemoteSync {
                     throw SSHError.remote(status: -1, message: "Could not upload \(path) to \(deviceName).")
                 }
             }
-            conflicts.remove(path)
+            conflicts[path] = nil
             try saveManifest()
-            return conflicts.sorted()
+            return conflicts.keys.sorted()
         }
         let changedHere = SSHError.remote(status: -1, message: "\(path) was saved here meanwhile — try again.")
         if state == .absent {
@@ -888,7 +899,7 @@ public actor RemoteSync {
                 }
                 manifest[path] = nil
                 localCache[path] = nil
-                conflicts.remove(path)
+                conflicts[path] = nil
                 try saveManifest()
             }
         } else {
@@ -903,11 +914,11 @@ public actor RemoteSync {
                 guard localHash(path) == mine else { throw changedHere }
                 try place(file.url, at: path)
                 manifest[path] = file.hash
-                conflicts.remove(path)
+                conflicts[path] = nil
                 try saveManifest()
             }
         }
-        return conflicts.sorted()
+        return conflicts.keys.sorted()
     }
 
     /// The remote counterpart of a local path inside the mirror.
@@ -953,13 +964,13 @@ public actor RemoteSync {
         let failed = RemoteScripts.parseRemovalFailures(result.stdoutText).filter(safe.contains)
         let bares = safe.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
         let listed: (String) -> Bool = { key in bares.contains { key == $0 || key.hasPrefix($0 + "/") } }
-        let tracked = Set(manifest.keys).union(localCache.keys).union(remoteStats.keys).union(conflicts).filter(listed)
+        let tracked = Set(manifest.keys).union(localCache.keys).union(remoteStats.keys).union(conflicts.keys).filter(listed)
         let keptHere = tracked.filter { containedURL($0, create: false).map(itemExists) ?? false }
         let gone: (String) -> Bool = { listed($0) && !keptHere.contains($0) }
         manifest = manifest.filter { !gone($0.key) }
         localCache = localCache.filter { !gone($0.key) }
         remoteStats = remoteStats.filter { !gone($0.key) }
-        conflicts = conflicts.filter { !gone($0) }
+        conflicts = conflicts.filter { !gone($0.key) }
         try saveManifest()
         return failed
     }
@@ -1011,7 +1022,7 @@ public actor RemoteSync {
             case let .stored(hash, _)?:
                 manifest[relativePath] = hash
                 localCache[relativePath] = nil
-                conflicts.remove(relativePath)
+                conflicts[relativePath] = nil
                 try saveManifest()
             case .conflict?:
                 try? FileManager.default.removeItem(at: localURL)
@@ -1090,7 +1101,7 @@ public actor RemoteSync {
             manifest = Self.remappedKeys(manifest, from: oldPath, to: newPath)
             localCache = Self.remappedKeys(localCache, from: oldPath, to: newPath)
             remoteStats = Self.remappedKeys(remoteStats, from: oldPath, to: newPath)
-            conflicts = Set(conflicts.map { Self.remapPath($0, from: oldPath, to: newPath) })
+            conflicts = Self.remappedKeys(conflicts, from: oldPath, to: newPath)
             try saveManifest()
         }
     }
@@ -1153,7 +1164,7 @@ public actor RemoteSync {
             case let .stored(hash, _)?:
                 manifest[path] = hash
                 localCache[path] = nil
-                conflicts.remove(path)
+                conflicts[path] = nil
             case .conflict?:
                 conflicted.append(path)
             case .failed?, .unsupported?, nil:
@@ -1267,8 +1278,8 @@ public actor RemoteSync {
         var sent: [String: String] = [:]
         var expectations = ""
         for path in paths {
-            guard let source = containedURL(path, create: false), isRegularFile(source),
-                  let bytes = try? Data(contentsOf: source) else { continue }
+            guard let source = containedURL(path, create: false),
+                  let bytes = FileStamp.readRegularFile(source)?.data else { continue }
             let copy = data.appendingPathComponent(path)
             try fileManager.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
             try bytes.write(to: copy)
@@ -1335,6 +1346,13 @@ public actor RemoteSync {
         return remote
     }
 
+    /// What the device held when `path`'s conflict was last reported, or
+    /// now when that is not known.
+    private func deviceStateAsReported(_ path: String) async throws -> RemoteFileState {
+        if let seen = conflicts[path], seen != .unavailable { return seen }
+        return try await probe([path])[path] ?? .unavailable
+    }
+
     private func probe(_ paths: [String]) async throws -> [String: RemoteFileState] {
         let list = Data(paths.map { $0 + "\n" }.joined().utf8)
         let result = try await client.runChecked(RemoteScripts.probe, arguments: [remoteRoot], input: list)
@@ -1395,12 +1413,13 @@ public actor RemoteSync {
     }
 
     private func localHash(_ path: String) -> String? {
-        guard let url = containedURL(path, create: false), isRegularFile(url),
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-              let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
-        if let cached = localCache[path], cached.size == size, cached.modified == modified { return cached.hash }
-        guard let hash = SHA256.hex(ofFile: url) else { return nil }
-        localCache[path] = (size, modified, hash)
+        guard let url = containedURL(path, create: false),
+              let stamp = try? FileStamp.of(url), stamp.isRegularFile else { return nil }
+        if let cached = localCache[path], cached.stamp == stamp { return cached.hash }
+        // Keyed by the stamp of the bytes read: a write during the read moves the ctime.
+        guard let (data, read) = FileStamp.readRegularFile(url) else { return nil }
+        let hash = SHA256.hex(data)
+        localCache[path] = (read, hash)
         return hash
     }
 
@@ -1428,9 +1447,17 @@ public actor RemoteSync {
     }
 
     /// Moves a staged regular file into the mirror, replacing the old one.
-    private func place(_ staged: URL, at path: String) throws {
+    /// Returns which file now sits there: the staged one, renamed.
+    @discardableResult
+    private func place(_ staged: URL, at path: String) throws -> FileIdentity {
         guard let destination = containedURL(path, create: true) else {
             throw SSHError.remote(status: -1, message: "\(path) is not inside the project folder.")
+        }
+        // Taken from the staged file, which only this engine touches: a
+        // stat of the destination after the rename could see another
+        // program's file saved there meanwhile.
+        guard let identity = (try? FileStamp.of(staged))?.identity else {
+            throw SSHError.remote(status: -1, message: "Could not update \(path): the download is gone.")
         }
         // rename(2) replaces atomically (a symlink at the final component
         // is replaced itself, not followed; a directory there fails);
@@ -1439,6 +1466,7 @@ public actor RemoteSync {
             throw SSHError.remote(status: -1, message: "Could not update \(path): \(String(cString: strerror(errno)))")
         }
         localCache[path] = nil
+        return identity
     }
 
     private func saveManifest() throws {

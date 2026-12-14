@@ -854,6 +854,117 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: mirror.root.appendingPathComponent("main.log").path))
     }
 
+    /// Rewrites `url` with `text` of the same size and puts its exact
+    /// modification time back, as `cp -p`, `rsync -t` or a restore can.
+    private func rewriteKeepingSizeAndDate(_ url: URL, _ text: String) throws {
+        var info = stat()
+        XCTAssertEqual(lstat(url.path, &info), 0)
+        try text.write(to: url, atomically: false, encoding: .utf8)
+        #if canImport(Darwin)
+        var times = [info.st_atimespec, info.st_mtimespec]
+        #else
+        var times = [info.st_atim, info.st_mtim]
+        #endif
+        XCTAssertEqual(utimensat(AT_FDCWD, url.path, &times, 0), 0)
+    }
+
+    /// R5M-10: a mirror edit that keeps the size and the modification time
+    /// is still uploaded by the next push: the local hash cache is keyed on
+    /// inode and change time too.
+    func testPushUploadsAnEditThatKeptSizeAndModificationDate() async throws {
+        let (directory, remote, mirror, sync) = try await localFixture("push-stamp", files: ["main.tex": "base"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let idle = try await sync.push()
+        XCTAssertEqual(idle.uploaded, [], "this push caches the mirror's hash")
+        try rewriteKeepingSizeAndDate(mirror.root.appendingPathComponent("main.tex"), "mine")
+        let report = try await sync.push()
+        XCTAssertEqual(report.uploaded, ["main.tex"])
+        XCTAssertEqual(try text(remote.appendingPathComponent("main.tex")), "mine")
+    }
+
+    /// Both sides edited; the device then moves on again before the user
+    /// settles the conflict. Returns the fixture with the conflict reported
+    /// by `pull` (or `push`) and the device holding "device 2".
+    private func staleConflictFixture(_ tag: String, foundBy push: Bool, deviceDeletes: Bool = false) async throws
+        -> (directory: URL, remote: URL, mirror: RemoteMirror, sync: RemoteSync) {
+        let fixture = try await localFixture(tag, files: ["main.tex": "base"])
+        let device = fixture.remote.appendingPathComponent("main.tex")
+        try "mine".write(to: fixture.mirror.root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        if deviceDeletes {
+            try FileManager.default.removeItem(at: device)
+        } else {
+            try "device 1".write(to: device, atomically: true, encoding: .utf8)
+        }
+        let conflicts = push ? try await fixture.sync.push().conflicts : try await fixture.sync.pull().conflicts
+        XCTAssertEqual(conflicts, ["main.tex"])
+        try "device 2".write(to: device, atomically: true, encoding: .utf8)
+        return fixture
+    }
+
+    /// Keep mine replaces only what the device held when the conflict was
+    /// reported: a device edit made since survives and the conflict stays,
+    /// whether a pull or a push found it, or the device had deleted it.
+    func testKeepLocalNeverReplacesADeviceEditMadeAfterTheConflictWasReported() async throws {
+        for (tag, push, deletes) in [("pull", false, false), ("push", true, false), ("deleted", false, true)] {
+            let (directory, remote, mirror, sync) = try await staleConflictFixture("keep-\(tag)", foundBy: push, deviceDeletes: deletes)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            do {
+                try await sync.resolve("main.tex", keepLocal: true)
+                XCTFail("\(tag): keep mine replaced a device edit the user never saw")
+            } catch {}
+            XCTAssertEqual(try text(remote.appendingPathComponent("main.tex")), "device 2", tag)
+            XCTAssertEqual(try text(mirror.root.appendingPathComponent("main.tex")), "mine", tag)
+            let again = try await sync.push()
+            XCTAssertEqual(again.conflicts, ["main.tex"], tag)
+        }
+    }
+
+    /// Accepting the local draft takes the device copy the conflict
+    /// reported as the baseline, so the next Save does not replace a device
+    /// edit made since; it conflicts again.
+    func testAcceptLocalTakesTheReportedDeviceCopyAsTheBaseline() async throws {
+        for (tag, push) in [("pull", false), ("push", true)] {
+            let (directory, remote, _, sync) = try await staleConflictFixture("accept-\(tag)", foundBy: push)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let remaining = try await sync.acceptLocalConflict("main.tex")
+            XCTAssertEqual(remaining, [], tag)
+            let saved = try await sync.push()
+            XCTAssertEqual(saved.uploaded, [], tag)
+            XCTAssertEqual(saved.conflicts, ["main.tex"], tag)
+            XCTAssertEqual(try text(remote.appendingPathComponent("main.tex")), "device 2", tag)
+        }
+    }
+
+    /// Without a newer device edit, settling still works as before.
+    func testKeepLocalUploadsOverTheReportedDeviceCopy() async throws {
+        let (directory, remote, _, sync) = try await localFixture("keep-current", files: ["main.tex": "base"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try "device".write(to: remote.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let mirror = sync.mirror
+        try "mine".write(to: mirror.root.appendingPathComponent("main.tex"), atomically: true, encoding: .utf8)
+        let clash = try await sync.pull()
+        XCTAssertEqual(clash.conflicts, ["main.tex"])
+        let remaining = try await sync.resolve("main.tex", keepLocal: true)
+        XCTAssertEqual(remaining, [])
+        XCTAssertEqual(try text(remote.appendingPathComponent("main.tex")), "mine")
+    }
+
+    /// R5M-02: `fetch` reports which file it renamed in at each output, so
+    /// a failed build can tell its own PDF from one another program saved.
+    func testFetchReportsTheFileItPlaced() async throws {
+        let (directory, remote, mirror, sync) = try await localFixture("fetch-identity", files: ["main.tex": "doc"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try "%PDF-device".write(to: remote.appendingPathComponent("main.pdf"), atomically: true, encoding: .utf8)
+        let local = mirror.root.appendingPathComponent("main.pdf")
+        try "%PDF-old".write(to: local, atomically: true, encoding: .utf8)
+        let before = try XCTUnwrap(try FileStamp.of(local)).identity
+        let fetched = try await sync.fetch(["main.pdf", "absent.aux"])
+        XCTAssertEqual(Array(fetched.keys), ["main.pdf"])
+        XCTAssertEqual(fetched["main.pdf"], try FileStamp.of(local)?.identity)
+        XCTAssertNotEqual(fetched["main.pdf"], before)
+        XCTAssertEqual(try text(local), "%PDF-device")
+    }
+
     // MARK: - Live, against a real sshd (skipped unless configured)
 
     /// Configure with PITEX_TEST_SSH_DESTINATION (+ _PORT, _KEY,

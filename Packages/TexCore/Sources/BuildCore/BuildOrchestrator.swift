@@ -262,9 +262,15 @@ public struct BuildProcessOutput: Sendable {
 
 public struct BuildProcessResult: Hashable, Sendable {
     public let exitCode: Int32
+    /// The files an executor renamed into place at the build's outputs
+    /// (a remote build's fetch), or nil when the commands themselves wrote
+    /// the outputs here. After a failed build only these, or the file the
+    /// build found, count as the build's own (MAC-04).
+    public let placedOutputs: Set<FileIdentity>?
 
-    public init(exitCode: Int32) {
+    public init(exitCode: Int32, placedOutputs: Set<FileIdentity>? = nil) {
         self.exitCode = exitCode
+        self.placedOutputs = placedOutputs
     }
 }
 
@@ -275,15 +281,6 @@ public protocol BuildProcessExecuting: Sendable {
     ) async throws -> BuildProcessResult
 
     func cancel(buildID: BuildID) async
-
-    /// Whether the build's tools rewrite an existing output file in place,
-    /// as TeX engines and latexmk do here. Then a different file at the
-    /// output after a failed build came from another program (MAC-04).
-    var writesOutputInPlace: Bool { get }
-}
-
-extension BuildProcessExecuting {
-    public var writesOutputInPlace: Bool { true }
 }
 
 public enum BuildProcessExecutorError: Error, Equatable, Sendable {
@@ -511,6 +508,8 @@ public actor BuildOrchestrator {
             if let backup = preexistingPDF.backup { unlink(backup.path) }
         }
         var stageFailure: BuildOrchestratorError?
+        // A configured command may install its PDF by rename (MAC-04, R5M-13).
+        var ownership: OutputOwnership = if case .custom = pipeline { .anyFile } else { .foundFile }
 
         do {
             try prepareBuildDirectory(for: target)
@@ -532,6 +531,7 @@ public actor BuildOrchestrator {
                     let result = try await executor.execute(request) { output in
                         await self.receive(output, for: id, eventHandler: eventHandler)
                     }
+                    ownership.add(result.placedOutputs)
                     try ensureNotCancelled(id: id)
                     guard result.exitCode == 0 else {
                         throw BuildOrchestratorError.processFailed(stage: index, exitCode: result.exitCode)
@@ -552,6 +552,7 @@ public actor BuildOrchestrator {
                 let result = try await executor.execute(request) { output in
                     await self.receive(output, for: id, eventHandler: eventHandler)
                 }
+                ownership.add(result.placedOutputs)
                 try ensureNotCancelled(id: id)
                 guard result.exitCode == 0 else {
                     throw BuildOrchestratorError.processFailed(stage: 0, exitCode: result.exitCode)
@@ -573,6 +574,7 @@ public actor BuildOrchestrator {
                 id: id,
                 previous: &preexistingPDF,
                 outputURL: outputURL,
+                ownership: ownership,
                 eventHandler: eventHandler
             )
             let lifecycle = BuildLifecycle.cancelled(finishedAtMilliseconds: nowMilliseconds())
@@ -583,6 +585,7 @@ public actor BuildOrchestrator {
                 id: id,
                 previous: &preexistingPDF,
                 outputURL: outputURL,
+                ownership: ownership,
                 eventHandler: eventHandler
             )
             let lifecycle = BuildLifecycle.failed(exitCode: failureExitCode(stageFailure), finishedAtMilliseconds: nowMilliseconds())
@@ -596,6 +599,7 @@ public actor BuildOrchestrator {
                 id: id,
                 previous: &preexistingPDF,
                 outputURL: outputURL,
+                ownership: ownership,
                 eventHandler: eventHandler
             )
             let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
@@ -907,9 +911,13 @@ public actor BuildOrchestrator {
         var exists: Bool { bytes != nil || keptOnDisk }
     }
 
+    private func stamp(_ url: URL) throws -> FileStamp? {
+        do { return try FileStamp.of(url) } catch { throw BuildOrchestratorError.artifactRestorationFailed }
+    }
+
     private func readBuildPDF(_ url: URL) throws -> PDFSnapshot {
         guard fileManager.fileExists(atPath: url.path) else { return PDFSnapshot() }
-        let identity = try FileIdentity(url)
+        let identity = try stamp(url)?.identity
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
         let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
         if size > Self.maxBuildPDFBytes {
@@ -982,24 +990,21 @@ public actor BuildOrchestrator {
     }
 
     /// What a failed or cancelled build leaves at its output (MAC-01, MAC-04,
-    /// MAC-22). The build owns only the file it found, which TeX engines and
-    /// latexmk rewrite in place, or a file it created where there was none
-    /// (any file, for an executor that renames its outputs into place).
+    /// MAC-22). The build owns the file it found and what `ownership` adds.
     /// A folder, a link or a file another program saved over the output
     /// while the build ran is left as found and never deleted; the PDF from
     /// before the build is kept beside it.
-    private func rollBack(_ previous: inout PDFSnapshot, at url: URL) throws -> BuildArtifactDisposition {
+    private func rollBack(_ previous: inout PDFSnapshot, at url: URL, ownership: OutputOwnership) throws -> BuildArtifactDisposition {
         func disposition(_ discarded: Bool) -> BuildArtifactDisposition {
             previous.exists || lastSuccessfulPDFPath == url
                 ? .preservedLastSuccessfulPDF(partialOutputWasDiscarded: discarded)
                 : .noPDF(partialOutputWasDiscarded: discarded)
         }
-        guard let current = try FileIdentity(url) else {
+        guard let current = try stamp(url) else {
             if previous.exists { try putBack(&previous, at: url) }
             return disposition(previous.exists)
         }
-        let ours = previous.identity == nil || previous.identity == current || !executor.writesOutputInPlace
-        guard current.isRegularFile, ours else {
+        guard current.isRegularFile, ownership.owns(current.identity, found: previous.identity) else {
             throw keepBeside(&previous, replacedAt: url)
         }
         if unchanged(previous, at: url) { return disposition(false) }
@@ -1076,10 +1081,11 @@ public actor BuildOrchestrator {
         id: BuildID,
         previous: inout PDFSnapshot,
         outputURL: URL,
+        ownership: OutputOwnership,
         eventHandler: EventHandler
     ) async throws -> BuildArtifactDisposition {
         do {
-            return try rollBack(&previous, at: outputURL)
+            return try rollBack(&previous, at: outputURL, ownership: ownership)
         } catch {
             // The restore failed: the backup may be the only copy left, so it stays.
             if previous.backup != nil { unfinishedRestores.insert(outputURL) }
@@ -1138,21 +1144,28 @@ public actor BuildOrchestrator {
     }
 }
 
-/// What sits at a path, without following a link: which file it is and
-/// whether it is a regular file. nil when nothing is there.
-private struct FileIdentity: Equatable {
-    let device: UInt64
-    let inode: UInt64
-    let isRegularFile: Bool
+/// Which file at the output after a failed build is the build's own,
+/// besides the one it found.
+private enum OutputOwnership {
+    /// TeX engines and latexmk rewrite the file they found in place, so
+    /// only a file where there was none is new and theirs.
+    case foundFile
+    /// A configured command may install its output by rename: any file.
+    case anyFile
+    /// What the executor renamed into place, and nothing else.
+    case placed(Set<FileIdentity>)
 
-    init?(_ url: URL) throws {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT || errno == ENOTDIR { return nil }
-            throw BuildOrchestratorError.artifactRestorationFailed
+    mutating func add(_ placed: Set<FileIdentity>?) {
+        guard let placed else { return }
+        if case let .placed(earlier) = self { self = .placed(earlier.union(placed)) } else { self = .placed(placed) }
+    }
+
+    func owns(_ current: FileIdentity, found: FileIdentity?) -> Bool {
+        if current == found { return true }
+        switch self {
+        case .foundFile: return found == nil
+        case .anyFile: return true
+        case let .placed(placed): return placed.contains(current)
         }
-        device = UInt64(truncatingIfNeeded: info.st_dev)
-        inode = UInt64(truncatingIfNeeded: info.st_ino)
-        isRegularFile = info.st_mode & S_IFMT == S_IFREG
     }
 }
