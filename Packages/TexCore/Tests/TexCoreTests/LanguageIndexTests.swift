@@ -174,6 +174,20 @@ final class LanguageIndexTests: XCTestCase {
         XCTAssertTrue(snapshot.references.isEmpty)
     }
 
+    func testInlineListingsAreLiteralAndAnUnclosedVerbEndsAtItsLine() throws {
+        for terminator in ["\n", "\r", "\r\n"] {
+            let source = [
+                "\\lstinline|\\label{fake}\\input{fake}|",
+                "\\lstinline[language=TeX]{\\ref{fake}} \\verb*+\\cite{fake}+",
+                "\\verb|unclosed \\ref{fake}",
+                "\\label{real}\\input{chapter}",
+            ].joined(separator: terminator)
+            let snapshot = try LanguageFileSnapshot(sourceID: "main.tex", revision: 1, source: source)
+            XCTAssertEqual(snapshot.references.map(\.key), ["real"], terminator.debugDescription)
+            XCTAssertEqual(snapshot.includes.map(\.target), ["chapter"], terminator.debugDescription)
+        }
+    }
+
     func testMissingDuplicatesCyclesAndMalformedGroupsAreExplicitAndStable() throws {
         let a = try LanguageFileSnapshot(
             sourceID: "a.tex",

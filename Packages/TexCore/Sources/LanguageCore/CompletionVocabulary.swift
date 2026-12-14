@@ -35,14 +35,14 @@ public struct CompletionVocabulary: Hashable, Codable, Sendable {
     private static let verbatimNames: Set<String> = ["verbatim", "verbatim*", "Verbatim", "lstlisting", "minted", "comment"]
 
     /// Scans one LaTeX source for definitions, environments and packages,
-    /// skipping comments, `\verb` and verbatim-like environments.
+    /// skipping comments, `\verb`, `\lstinline` and verbatim-like environments.
     public static func scan(_ source: String) -> CompletionVocabulary {
         let bytes = Array(source.utf8)
         var result = CompletionVocabulary()
         var index = 0
         while index < bytes.count {
             if bytes[index] == 37 {
-                while index < bytes.count, bytes[index] != 10, bytes[index] != 13 { index += 1 }
+                index = TeXSourceScan.contentEnd(bytes, from: index)
                 continue
             }
             guard bytes[index] == 92 else { index += 1; continue }
@@ -51,13 +51,8 @@ public struct CompletionVocabulary: Hashable, Codable, Sendable {
             while index < bytes.count, isLetter(bytes[index]) { index += 1 }
             if index == nameStart { index += 1; continue }
             let command = text(bytes, nameStart, index)
-            if command == "verb" {
-                if index < bytes.count {
-                    let delimiter = bytes[index]
-                    index += 1
-                    while index < bytes.count, bytes[index] != delimiter, bytes[index] != 10, bytes[index] != 13 { index += 1 }
-                    if index < bytes.count { index += 1 }
-                }
+            if let end = TeXSourceScan.literalEnd(bytes, name: nameStart..<index) {
+                index = end
                 continue
             }
             if primitiveDefiners.contains(command) {

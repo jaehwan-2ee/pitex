@@ -25,7 +25,7 @@ public enum ProseText {
     }
 
     /// Text tokens outside math, comments, control sequences, verbatim
-    /// environments, `\verb`, the key argument (plus any `[…]` options)
+    /// environments, `\verb` and `\lstinline` text, the key argument (plus any `[…]` options)
     /// of `skipsArgument` commands, `\\[…]`, and the arguments of
     /// `\begin{env}`. When `\begin{document}` is present
     /// only the text between it and `\end{document}` counts.
@@ -84,13 +84,9 @@ public enum ProseText {
                 continue
             }
             switch token.kind {
-            case .controlSequence("verb"):
+            case .controlSequence("verb"), .controlSequence("lstinline"):
                 pending = .none
-                let at = end < bytes.count && bytes[end] == 42 ? end + 1 : end
-                if at < bytes.count {
-                    let delimiter = bytes[at]
-                    skipUntil = bytes[(at + 1)...].firstIndex(of: delimiter).map { $0 + 1 } ?? bytes.count
-                }
+                skipUntil = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) ?? skipUntil
             case .controlSequence(let name):
                 pending = skipsArgument(name) ? .key : name == "\\" ? .options : .none
             case .leftBrace where bytes[start] == 91 && pending != .none
@@ -122,7 +118,8 @@ public enum ProseText {
     public static func preambleInputs(_ source: String) -> [String] {
         var names: [String] = []
         for line in source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            let code = uncommented(line)
+            let bytes = Array(line.utf8)
+            let code = String(decoding: bytes[..<TeXSourceScan.commentStart(bytes, from: 0)], as: UTF8.self)[...]
             if code.contains("\\begin{document}") { break }
             var rest = code
             while let at = rest.firstIndex(of: "\\") {
@@ -138,21 +135,6 @@ public enum ProseText {
             }
         }
         return names
-    }
-
-    /// `line` up to its first unescaped `%`.
-    private static func uncommented(_ line: Substring) -> Substring {
-        var index = line.startIndex
-        while index < line.endIndex {
-            switch line[index] {
-            case "\\":
-                index = line.index(after: index)
-                if index < line.endIndex { index = line.index(after: index) }
-            case "%": return line[..<index]
-            default: index = line.index(after: index)
-            }
-        }
-        return line
     }
 
     public static func wordCount(_ source: String) -> Int {
@@ -300,15 +282,9 @@ public enum ProseText {
                     return
                 }
                 switch lexeme {
-                case .controlSequence where equals(start + 1, end, "verb"):
+                case .controlSequence where equals(start + 1, end, "verb") || equals(start + 1, end, "lstinline"):
                     pending = .none
-                    let at = end < count && bytes[end] == 42 ? end + 1 : end
-                    if at < count {
-                        let delimiter = bytes[at]
-                        var scan = at + 1
-                        while scan < count, bytes[scan] != delimiter { scan += 1 }
-                        skipUntil = scan < count ? scan + 1 : count
-                    }
+                    skipUntil = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) ?? skipUntil
                 case .controlSequence:
                     let nameStart = start + 1
                     if skipsArg(nameStart, end) {

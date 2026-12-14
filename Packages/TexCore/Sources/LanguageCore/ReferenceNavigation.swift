@@ -44,7 +44,7 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
         let window = scanWindow(bytes, around: offset)
         var lineStart = offset
         while lineStart > window.lowerBound, !isNewline(bytes[lineStart - 1]) { lineStart -= 1 }
-        if (lineStart..<offset).contains(where: { bytes[$0] == 37 && !isEscaped(bytes, $0) }) { return nil }
+        if TeXSourceScan.commentStart(bytes, from: lineStart) < offset { return nil }
         var start = min(offset, bytes.count - 1)
         while start >= window.lowerBound {
             defer { start -= 1 }

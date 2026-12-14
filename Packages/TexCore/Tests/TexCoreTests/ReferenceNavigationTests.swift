@@ -87,6 +87,16 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertNil(token("\\\\ref{a|}"))
     }
 
+    func testAPercentPrintedByALiteralIsNotAComment() {
+        XCTAssertEqual(token("\\verb+%+ \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\verb*!50%! \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\lstinline{%} \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\lstinline[x]!%! \\ref{a|}")?.key, "a")
+        XCTAssertNil(token("\\verb+%+ % \\ref{a|}"))
+        // A comment on an earlier line, ended by a lone CR, does not reach the caret.
+        XCTAssertEqual(token("% note\r\\ref{a|}")?.key, "a")
+    }
+
     func testScanWindowStopsAtBlankLinesAndAfter1024Bytes() {
         XCTAssertNil(token("\\cite{a,\n\nb|}"))
         XCTAssertNil(token("\\cite{a,\n  \nb|}"))
