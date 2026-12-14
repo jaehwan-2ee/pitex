@@ -475,23 +475,6 @@ fileprivate struct ProseScanner {
     /// The unit at text offset `base + index`, or nil past the units held.
     private func unit(_ index: Int) -> UInt16? { index < units.count ? units[index] : nil }
 
-    /// The first UTF-8 byte of the scalar at `index`, or a continuation
-    /// byte for the second unit of a surrogate pair: the String scanner
-    /// compares literal delimiters byte by byte, and a continuation byte
-    /// never equals a delimiter.
-    private static func leadByte(_ units: UnsafeBufferPointer<UInt16>, _ index: Int) -> UInt8 {
-        let unit = units[index]
-        if unit < 0x80 { return UInt8(unit) }
-        if unit < 0x800 { return UInt8(0xC0 | (unit >> 6)) }
-        if unit & 0xFC00 == 0xD800, index + 1 < units.count, units[index + 1] & 0xFC00 == 0xDC00 {
-            let scalar = 0x10000 + ((UInt32(unit) - 0xD800) << 10) + (UInt32(units[index + 1]) - 0xDC00)
-            return UInt8(0xF0 | (scalar >> 18))
-        }
-        if unit & 0xFC00 == 0xDC00, index > 0, units[index - 1] & 0xFC00 == 0xD800 { return 0x80 }
-        if unit & 0xF800 == 0xD800 { return 0xEF } // a lone surrogate reads as U+FFFD
-        return UInt8(0xE0 | (unit >> 12))
-    }
-
     mutating func feed(_ lexeme: DeterministicTeXLexer.Lexeme, _ start: Int, _ end: Int, name: String,
                        into out: inout TeXSyntaxIndex.Lexed) {
         if base + start < state.skipUntil { return }
@@ -536,13 +519,11 @@ fileprivate struct ProseScanner {
         switch lexeme {
         case .controlSequence where name == "verb" || name == "lstinline":
             state.pending = .none
-            let units = self.units
-            let bytes = (0..<units.count).lazy.map { Self.leadByte(units, $0) }
             if base + units.count < total, TeXSourceScan.contentEnd(units, from: end) == units.count {
                 // The units held end before the literal's line does: the window was short.
                 state.skipUntil = Int.max
                 out.openVerbs.append(base + start)
-            } else if let skip = TeXSourceScan.literalEnd(bytes, name: (start + 1)..<end) {
+            } else if let skip = TeXSourceScan.literalEnd(units, name: (start + 1)..<end) {
                 state.skipUntil = base + skip
             }
         case .controlSequence:

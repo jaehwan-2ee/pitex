@@ -1,13 +1,11 @@
-// One file, compiled into LanguageCore and, through a symlink, into
-// ProjectFeature, whose approved target graph has no edge to LanguageCore.
-// EditorFeature and the Mac app reach the LanguageCore copy through their
-// LanguageCore edge. Every TeX source scanner must agree with TeX, and so
-// with each other, on where a line ends, which text TeX reads as literal
-// characters and where a comment starts.
+// Every TeX source scanner must agree with TeX, and so with each other, on
+// where a line ends, which text TeX reads as literal characters and where a
+// comment starts. ProjectFeature, EditorFeature and the Mac app reach this
+// one copy through their LanguageCore edge.
 
 /// Where TeX ends a line, which spans it reads verbatim and where a comment
 /// starts, on UTF-8 bytes or UTF-16 units: every delimiter TeX looks for
-/// is ASCII, and a literal's delimiter is compared unit by unit.
+/// is ASCII except a literal's own, which is compared as a whole scalar.
 public enum TeXSourceScan {
     /// The length of the line break at `i`: 2 for CRLF, 1 for a lone LF or
     /// a lone CR, 0 when `i` holds no line break.
@@ -90,9 +88,32 @@ public enum TeXSourceScan {
         } else {
             return nil
         }
-        i += 1
-        while i < b.endIndex, b[i] != close, lineBreakLength(b, at: i) == 0 { i += 1 }
-        return i < b.endIndex && b[i] == close ? i + 1 : i
+        // A non-ASCII delimiter is one scalar of several units; its first
+        // unit (a UTF-8 lead byte or a high surrogate) never occurs inside
+        // another scalar, so a match from there is a whole-scalar match.
+        let open = i
+        let width = scalarWidth(b, at: open)
+        func closes(_ j: Int) -> Bool {
+            b[j] == close && j + width <= b.endIndex && (1..<width).allSatisfy { b[j + $0] == b[open + $0] }
+        }
+        i += width
+        while i < b.endIndex, !closes(i), lineBreakLength(b, at: i) == 0 { i += 1 }
+        return i < b.endIndex && closes(i) ? i + width : i
+    }
+
+    /// The number of units of the scalar starting at `i`: UTF-8 when the
+    /// units are bytes, UTF-16 otherwise.
+    @usableFromInline
+    static func scalarWidth<C: RandomAccessCollection>(_ b: C, at i: Int) -> Int
+    where C.Index == Int, C.Element: UnsignedInteger {
+        var end = i + 1
+        if MemoryLayout<C.Element>.size == 1 {
+            guard b[i] >= 0xC0 else { return 1 }
+            while end < b.endIndex, end - i < 4, b[end] & 0xC0 == 0x80 { end += 1 }
+        } else if b[i] & 0xFC00 == 0xD800, end < b.endIndex, b[end] & 0xFC00 == 0xDC00 {
+            end += 1
+        }
+        return end - i
     }
 
     @usableFromInline

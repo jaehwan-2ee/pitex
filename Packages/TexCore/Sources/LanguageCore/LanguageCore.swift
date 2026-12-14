@@ -209,7 +209,12 @@ public enum DeterministicTeXLexer {
                     }
                 } else {
                     emit(.controlSequence, start, index)
-                    if dialect == .latex, isName(start, index, "begin") || isName(start, index, "end") {
+                    if let end = TeXSourceScan.literalEnd(units, name: (start + 1)..<index) {
+                        // `\verb|…|`, `\lstinline{…}`: TeX reads the span as
+                        // characters, so a `%`, `$` or `{` in it is text.
+                        emit(.text, index, end)
+                        index = end
+                    } else if dialect == .latex, isName(start, index, "begin") || isName(start, index, "end") {
                         // \begin{env} / \end{env}: the name inside the braces
                         // gets its own token so the highlighter can paint it
                         // with the environment color like the reference editor.

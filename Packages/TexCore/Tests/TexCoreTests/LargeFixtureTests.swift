@@ -79,6 +79,41 @@ final class LargeFixtureTests: XCTestCase {
         XCTAssertEqual(closed.first?.kind, .math(unfinished + "\\)"))
     }
 
+    /// TeX reads the text of `\\verb` and `\\lstinline` as characters, so
+    /// the lexer gives it as one text token: a `%` there starts no comment,
+    /// and the rest of the line keeps its tokens.
+    func testLexerReadsALiteralAsOneTextToken() {
+        func kinds(_ source: String) -> [LanguageTokenKind] {
+            DeterministicTeXLexer.tokenize(source).map(\.kind).filter { $0 != .whitespace(" ") }
+        }
+        XCTAssertEqual(kinds("\\verb|50%| of \\cite{x}"), [
+            .controlSequence("verb"), .text("|50%|"), .text("of"),
+            .controlSequence("cite"), .leftBrace, .text("x"), .rightBrace,
+        ])
+        XCTAssertEqual(kinds("\\verb*+$x{+"), [.controlSequence("verb"), .text("*+$x{+")])
+        XCTAssertEqual(kinds("\\lstinline [k={a}] {%}%c"),
+                       [.controlSequence("lstinline"), .text(" [k={a}] {%}"), .comment("%c")])
+        XCTAssertEqual(kinds("\\verb😀%😁😀%c"), [.controlSequence("verb"), .text("😀%😁😀"), .comment("%c")])
+        // An unclosed literal stops at its line's end; the next line lexes as usual.
+        for terminator in ["\n", "\r", "\r\n"] {
+            XCTAssertEqual(kinds("\\verb|5%" + terminator + "%c"),
+                           [.controlSequence("verb"), .text("|5%"), .whitespace(terminator), .comment("%c")],
+                           terminator.debugDescription)
+        }
+        // Words that only start like a literal command, and escaped ones, read no literal.
+        XCTAssertEqual(kinds("\\verbatimfont|%|"), [.controlSequence("verbatimfont"), .text("|"), .comment("%|")])
+        XCTAssertEqual(kinds("\\\\verb|%|"), [.controlSequence("\\"), .text("verb|"), .comment("%|")])
+        XCTAssertEqual(kinds("\\verb"), [.controlSequence("verb")])
+    }
+
+    /// Comment stripping, which the build resolver reads includes from,
+    /// keeps a literal `%` and everything after it on the line.
+    func testCommentStrippingKeepsTheLineAfterALiteralPercent() {
+        let source = "\\verb|%| \\input{a} % \\input{b}\n\\lstinline{%}\\bibliography{refs}"
+        XCTAssertEqual(DeterministicTeXLexer.stripCommentsAndDetectDocumentClass(source).commentFree,
+                       "\\verb|%| \\input{a} \n\\lstinline{%}\\bibliography{refs}")
+    }
+
     private var repositoryRoot: URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<5 { url.deleteLastPathComponent() }
