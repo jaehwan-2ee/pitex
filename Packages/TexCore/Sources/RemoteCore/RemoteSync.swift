@@ -932,9 +932,12 @@ public actor RemoteSync {
         return RemoteScripts.parseEntriesExist(result.stdoutText)
     }
 
-    /// Build → Clean on the device (`RemoteScripts.removeBuildOutputs`). The
-    /// listed paths leave the manifest, so the next sync does not treat
-    /// them as local deletions; one the device kept is downloaded again.
+    /// Build → Clean on the device (`RemoteScripts.removeBuildOutputs`). A
+    /// listed file whose local copy is gone leaves the manifest, so the next
+    /// sync does not treat it as a local deletion and one the device kept is
+    /// downloaded again. One still here (Clean could not remove it locally)
+    /// keeps its records: a later device rebuild is then an ordinary
+    /// download, and a device removal an ordinary deletion.
     /// Returns the listed paths still on the device. Ported to `RemoteSync::remove_build_outputs`.
     @discardableResult
     public func removeBuildOutputs(_ paths: [String]) async throws -> [String] {
@@ -947,16 +950,18 @@ public actor RemoteSync {
         defer { release() }
         let input = Data(safe.map { $0 + "\n" }.joined().utf8)
         let result = try await client.runChecked(RemoteScripts.removeBuildOutputs, arguments: [remoteRoot], input: input)
-        for path in safe {
-            let bare = path.hasSuffix("/") ? String(path.dropLast()) : path
-            let gone: (String) -> Bool = { $0 == bare || $0.hasPrefix(bare + "/") }
-            manifest = manifest.filter { !gone($0.key) }
-            localCache = localCache.filter { !gone($0.key) }
-            remoteStats = remoteStats.filter { !gone($0.key) }
-            conflicts = conflicts.filter { !gone($0) }
-        }
+        let failed = RemoteScripts.parseRemovalFailures(result.stdoutText).filter(safe.contains)
+        let bares = safe.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+        let listed: (String) -> Bool = { key in bares.contains { key == $0 || key.hasPrefix($0 + "/") } }
+        let tracked = Set(manifest.keys).union(localCache.keys).union(remoteStats.keys).union(conflicts).filter(listed)
+        let keptHere = tracked.filter { containedURL($0, create: false).map(itemExists) ?? false }
+        let gone: (String) -> Bool = { listed($0) && !keptHere.contains($0) }
+        manifest = manifest.filter { !gone($0.key) }
+        localCache = localCache.filter { !gone($0.key) }
+        remoteStats = remoteStats.filter { !gone($0.key) }
+        conflicts = conflicts.filter { !gone($0) }
         try saveManifest()
-        return RemoteScripts.parseRemovalFailures(result.stdoutText).filter(safe.contains)
+        return failed
     }
 
     /// Creates a directory on the device and in the local mirror without overwriting anything.

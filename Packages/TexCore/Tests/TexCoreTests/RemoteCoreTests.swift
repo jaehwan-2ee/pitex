@@ -807,6 +807,53 @@ final class RemoteCoreTests: XCTestCase {
         XCTAssertEqual(try text(remote.appendingPathComponent("b/note.tex")), "A")
     }
 
+    /// MAC-21: Clean failed both here and on the device. The surviving PDF
+    /// keeps its baseline, so a later device rebuild is an ordinary download.
+    func testFailedCleanKeepsTheBaselineOfAnOutputStillHere() async throws {
+        let (directory, remote, mirror, sync) = try await localFixture("clean-kept", files: ["out/main.pdf": "P1"])
+        defer {
+            chmod(remote.appendingPathComponent("out").path, 0o755)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        XCTAssertEqual(chmod(remote.appendingPathComponent("out").path, 0o555), 0)
+        if FileManager.default.isWritableFile(atPath: remote.appendingPathComponent("out").path) {
+            throw XCTSkip("running as a user that ignores folder permissions")
+        }
+        let kept = try await sync.removeBuildOutputs(["out/main.pdf"])
+        XCTAssertEqual(kept, ["out/main.pdf"])
+        XCTAssertEqual(chmod(remote.appendingPathComponent("out").path, 0o755), 0)
+        try "P2".write(to: remote.appendingPathComponent("out/main.pdf"), atomically: true, encoding: .utf8)
+        let report = try await sync.pull()
+        XCTAssertEqual(report.conflicts, [])
+        XCTAssertEqual(report.downloaded, ["out/main.pdf"])
+        XCTAssertEqual(try text(mirror.root.appendingPathComponent("out/main.pdf")), "P2")
+    }
+
+    /// Removed here, kept on the device: the record goes, and the device's
+    /// copy is downloaded again. Removed on the device, kept here: the next
+    /// pull finishes the removal instead of uploading the old output later.
+    func testCleanBookkeepingFollowsWhatIsStillHere() async throws {
+        let (directory, remote, mirror, sync) = try await localFixture(
+            "clean-split", files: ["out/main.pdf": "P1", "main.log": "L1"])
+        defer {
+            chmod(remote.appendingPathComponent("out").path, 0o755)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        XCTAssertEqual(chmod(remote.appendingPathComponent("out").path, 0o555), 0)
+        if FileManager.default.isWritableFile(atPath: remote.appendingPathComponent("out").path) {
+            throw XCTSkip("running as a user that ignores folder permissions")
+        }
+        try FileManager.default.removeItem(at: mirror.root.appendingPathComponent("out/main.pdf"))
+        let kept = try await sync.removeBuildOutputs(["out/main.pdf", "main.log"])
+        XCTAssertEqual(kept, ["out/main.pdf"])
+        XCTAssertEqual(chmod(remote.appendingPathComponent("out").path, 0o755), 0)
+        let report = try await sync.pull()
+        XCTAssertEqual(report.conflicts, [])
+        XCTAssertEqual(report.downloaded, ["out/main.pdf"])
+        XCTAssertEqual(report.deleted, ["main.log"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: mirror.root.appendingPathComponent("main.log").path))
+    }
+
     // MARK: - Live, against a real sshd (skipped unless configured)
 
     /// Configure with PITEX_TEST_SSH_DESTINATION (+ _PORT, _KEY,
