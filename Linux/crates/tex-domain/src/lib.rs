@@ -1,6 +1,7 @@
 //! Portable domain primitives for the Pitex document model.
 //! Port of `Packages/TexCore/Sources/TexDomain/TexDomain.swift`.
 
+pub mod line_end;
 mod navigation_history;
 pub use navigation_history::NavigationHistory;
 

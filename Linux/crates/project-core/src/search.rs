@@ -4,6 +4,7 @@
 use regex::{Captures, Match, Regex, RegexBuilder};
 use std::ops::Range;
 use std::sync::Arc;
+use tex_domain::line_end::ends_line;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchOptions {
@@ -97,8 +98,8 @@ impl CompiledSearch {
                 Some((start, preview)) if *start == line_start => preview.clone(),
                 _ => {
                     let rest = &text[line_start..];
-                    let end = rest.as_bytes().iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-                    let preview: Arc<str> = rest[..end].trim_end_matches('\r').into();
+                    let end = rest.as_bytes().iter().position(|&b| b == b'\n' || b == b'\r').unwrap_or(rest.len());
+                    let preview: Arc<str> = rest[..end].into();
                     cached_preview = Some((line_start, preview.clone()));
                     preview
                 }
@@ -170,17 +171,20 @@ impl CompiledSearch {
 fn excerpt(before: &str, shown: &str, rest: &str) -> String {
     const LEAD: usize = 26;
     const BODY: usize = 200;
-    let lead: Vec<char> = before.chars().rev().take(LEAD + 1).take_while(|&c| c != '\n').collect();
-    let mut body = shown.chars().chain(rest.chars().take_while(|&c| c != '\n'));
+    let line_char = |c: &char| !matches!(c, '\n' | '\r');
+    let lead: Vec<char> = before.chars().rev().take(LEAD + 1).take_while(line_char).collect();
+    let mut body = shown.chars().chain(rest.chars().take_while(line_char));
     let mut out = String::new();
     if lead.len() > LEAD {
         out.push('…');
     }
     let lead = lead.iter().take(LEAD).rev().copied().skip_while(|c| c.is_whitespace());
-    for c in lead.chain(body.by_ref().take(BODY)) {
+    let mut shown = lead.chain(body.by_ref().take(BODY)).peekable();
+    while let Some(c) = shown.next() {
         match c {
-            '\n' => out.push('↵'),
-            '\r' => {}
+            // A CRLF is one break; a lone CR is one too.
+            '\r' if shown.peek() == Some(&'\n') => {}
+            '\n' | '\r' => out.push('↵'),
             c => out.push(c),
         }
     }
@@ -251,20 +255,21 @@ fn advance_pos(
 ) {
     let slice = &text[from..to];
     if slice.is_ascii() {
-        let bytes = slice.as_bytes();
         let base_utf16 = *utf16;
         let mut rel = 0usize;
-        while let Some(pos) = bytes[rel..].iter().position(|&b| b == b'\n') {
+        while let Some(pos) = slice.as_bytes()[rel..].iter().position(|&b| b == b'\n' || b == b'\r') {
             rel += pos + 1;
-            *line += 1;
-            *line_start = from + rel;
-            *line_utf16 = base_utf16 + rel;
+            if ends_line(text.as_bytes(), from + rel - 1) {
+                *line += 1;
+                *line_start = from + rel;
+                *line_utf16 = base_utf16 + rel;
+            }
         }
-        *utf16 = base_utf16 + bytes.len();
+        *utf16 = base_utf16 + slice.len();
     } else {
         for (offset, c) in slice.char_indices() {
             *utf16 += c.len_utf16();
-            if c == '\n' {
+            if ends_line(text.as_bytes(), from + offset) {
                 *line += 1;
                 *line_start = from + offset + 1;
                 *line_utf16 = *utf16;

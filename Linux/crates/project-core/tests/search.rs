@@ -64,6 +64,30 @@ fn matches_report_their_line_and_line_preview() {
     assert_eq!((crlf[0].line, &*crlf[0].preview), (2, "b"));
 }
 
+/// Hits number lines as TeX and the editor do: LF, CRLF and a lone CR each
+/// end one line, on the ASCII, mixed UTF-8 and regex paths.
+#[test]
+fn hit_lines_count_lone_carriage_returns() {
+    let places = |text: &str, options: &SearchOptions| {
+        search(text, options).unwrap().into_iter().map(|m| [m.line, m.column]).collect::<Vec<_>>()
+    };
+    for options in [opts("c"), SearchOptions { case_sensitive: true, ..opts("c") }, SearchOptions { regex: true, ..opts("c") }] {
+        assert_eq!(places("a\rb\nc\n", &options), [[3, 0]]);
+        assert_eq!(places("é\rb\nc\n", &options), [[3, 0]]);
+        assert_eq!(places("a\rb\rxc\r", &options), [[3, 1]]);
+        assert_eq!(places("a\r\n\r\nc", &options), [[3, 0]]);
+        assert_eq!(places("é\n\r\rc", &options), [[4, 0]]);
+    }
+    let hit = &search("a\rb c\rd", &opts("c")).unwrap()[0];
+    assert_eq!((&*hit.preview, hit.excerpt().as_str()), ("b c", "b c"));
+    // A match on the LF of a CRLF belongs to the line that CRLF ends.
+    let lf = &search("ab\r\nc", &SearchOptions { regex: true, ..opts("\\n") }).unwrap()[0];
+    assert_eq!([lf.line, lf.column, lf.byte_column], [1, 3, 2]);
+    // A lone CR right before the match, split from its line by the scan.
+    let cr = search("x\ry\rx", &opts("x")).unwrap();
+    assert_eq!(cr.iter().map(|m| (m.line, &*m.preview)).collect::<Vec<_>>(), [(1, "x"), (3, "x")]);
+}
+
 #[test]
 fn regex_mode_matches_and_expands_capture_groups() {
     let re = SearchOptions { regex: true, ..opts("[a-z](\\d+)") };
@@ -199,6 +223,9 @@ fn replacement_previews_come_from_the_whole_text_match() {
     assert_eq!(previews("red\nblue\n", &re("red\\s+blue"), "green"), [["red↵blue", "green"]]);
     assert_eq!(previews("a red\r\nblue b\r\nc", &re("(red)\\s+(blue)"), "$2 $1"), [["a red↵blue b", "a blue red b"]]);
     assert_eq!(previews("end\nnext\n", &re("end\\n"), ""), [["end↵next", "next"]]);
+    // A lone CR ends the excerpt's lines too, and a CRLF shows one ↵.
+    assert_eq!(previews("x\ra red\r\nblue\rb", &re("red\\s+blue"), "g"), [["a red↵blue", "a g"]]);
+    assert_eq!(previews("x\rred\rblue\ry", &re("red\\s+blue"), "g"), [["red↵blue", "g"]]);
     // Each row replaces its own match only; the literal `$1` stays.
     assert_eq!(previews("  a b a", &opts("a"), "$1"), [["a b a", "$1 b a"], ["a b a", "a b $1"]]);
     // A long line is cut around the match on both sides.
