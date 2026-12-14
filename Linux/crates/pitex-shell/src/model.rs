@@ -799,12 +799,16 @@ impl LiveRunContext {
 #[derive(Default)]
 struct SessionWrites {
     locks: std::sync::Mutex<HashMap<NormalizedRelativePath, Arc<std::sync::Mutex<()>>>>,
-    /// Hash of the bytes each file's newest successful write put on disk.
-    own: std::sync::Mutex<HashMap<NormalizedRelativePath, DiskContentHash>>,
+    /// Hash of the bytes each file's newest successful write put on disk,
+    /// and the session that wrote them: only that session may take the
+    /// write's echo for its own (LX-21).
+    own: std::sync::Mutex<OwnWrites>,
 }
 
+type OwnWrites = HashMap<NormalizedRelativePath, (document_session_core::SessionRef, DiskContentHash)>;
+
 impl SessionWrites {
-    fn own(&self) -> std::sync::MutexGuard<'_, HashMap<NormalizedRelativePath, DiskContentHash>> {
+    fn own(&self) -> std::sync::MutexGuard<'_, OwnWrites> {
         self.own.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -849,11 +853,11 @@ impl SessionWrites {
         };
         // Recorded before the rename so the watcher event it causes is
         // recognized; restored if the disk never received these bytes.
-        let previous_own = self.own().insert(session.path().clone(), snapshot.content_hash());
+        let previous_own = self.own().insert(session.path().clone(), (session.downgrade(), snapshot.content_hash()));
         let restore_own = || {
             let mut own = self.own();
-            match previous_own {
-                Some(hash) => own.insert(session.path().clone(), hash),
+            match previous_own.clone() {
+                Some(record) => own.insert(session.path().clone(), record),
                 None => own.remove(session.path()),
             };
         };
@@ -3977,7 +3981,7 @@ impl WorkspaceModel {
             // change. Anything else means the disk moved past that write, so
             // the record goes: identical bytes arriving later are external.
             let mut own = self.writes.own();
-            if own.get(&relative) == Some(&observed_hash) {
+            if own.get(&relative).is_some_and(|(writer, hash)| writer.is(&session) && *hash == observed_hash) {
                 return;
             }
             own.remove(&relative);

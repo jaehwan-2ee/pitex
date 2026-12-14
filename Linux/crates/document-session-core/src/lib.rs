@@ -318,6 +318,17 @@ pub struct DocumentSession {
     inner: Arc<Mutex<SessionInner>>,
 }
 
+/// A session's identity that outlives it: a closed or rekeyed session is
+/// never mistaken for the one that replaced it.
+#[derive(Clone)]
+pub struct SessionRef(std::sync::Weak<Mutex<SessionInner>>);
+
+impl SessionRef {
+    pub fn is(&self, session: &DocumentSession) -> bool {
+        std::sync::Weak::as_ptr(&self.0) == Arc::as_ptr(&session.inner)
+    }
+}
+
 impl DocumentSession {
     pub fn new(
         file: &project_core::ProjectFile,
@@ -359,6 +370,11 @@ impl DocumentSession {
     /// Identity comparison — equivalent to Swift's `===` on the actor.
     pub fn same_session(&self, other: &DocumentSession) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Names this session without keeping its text alive.
+    pub fn downgrade(&self) -> SessionRef {
+        SessionRef(Arc::downgrade(&self.inner))
     }
 
     pub fn snapshot(&self) -> DocumentSnapshot {

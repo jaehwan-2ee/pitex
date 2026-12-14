@@ -1079,3 +1079,42 @@ fn a_draft_beyond_the_open_cap_is_kept_and_not_saved() {
     assert_eq!(model.persist_dirty_sessions(), None);
     assert_eq!(WorkspaceModel::read_exact_utf8(&a).ok().map(|text| text.len()), Some(limit));
 }
+
+/// LX-21: the record of an own write belongs to the session that wrote it.
+/// Save "One", close the tab, reopen it after the disk became "Two", then
+/// put "One" back on disk: the reopened tab takes it, as any external edit.
+#[test]
+fn an_own_write_of_a_closed_tab_never_hides_a_later_disk_change() {
+    let (mut model, _dir, [a, _, _]) = project("own-write-closed");
+    activate(&mut model, &a);
+    edit(&mut model, &a, "One\n");
+    model.phase = WorkspacePhase::Ready;
+    assert_eq!(model.persist_dirty_sessions(), None);
+    model.close_document(&a);
+    std::fs::write(&a, "Two\n").unwrap();
+    activate(&mut model, &a);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "Two\n");
+    std::fs::write(&a, "One\n").unwrap();
+    model.process_disk_change(&a, true);
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "One\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+    assert_eq!(snapshot.disk_baseline_hash, DiskContentHash::hashing("One\n"));
+}
+
+/// LX-21: the same session still takes its own write's echo for its own,
+/// even after typing past it.
+#[test]
+fn an_own_write_echo_leaves_its_session_alone() {
+    let (mut model, _dir, [a, _, _]) = project("own-write-echo");
+    activate(&mut model, &a);
+    edit(&mut model, &a, "One\n");
+    model.phase = WorkspacePhase::Ready;
+    assert_eq!(model.persist_dirty_sessions(), None);
+    edit(&mut model, &a, "One and more\n");
+    model.process_disk_change(&a, true);
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "One and more\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    assert_eq!(snapshot.conflict, None);
+}
