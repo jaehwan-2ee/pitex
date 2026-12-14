@@ -1800,8 +1800,13 @@ pub fn plan_reference_updates(
                     let leading = raw.len() - raw.trim_start().len();
                     let trailing = raw.len() - raw.trim_end().len();
                     let core = raw.trim();
-                    if let Some(replaced) = rewrite_target_for_move(core, exts, bases, &norm_moves)
+                    // `\input{"space here"}`: TeX drops the quotes, so the
+                    // name is read without them and written back with them.
+                    let quoted = core.len() >= 2 && core.starts_with('"') && core.ends_with('"');
+                    let name = crate::model::TeXProjectResolver::tex_file_name(core);
+                    if let Some(replaced) = rewrite_target_for_move(&name, exts, bases, &norm_moves)
                     {
+                        let replaced = if quoted { format!("\"{replaced}\"") } else { replaced };
                         let s = inner.start() + leading;
                         let e = inner.end() - trailing;
                         edits.push((s, e, replaced));
@@ -3001,5 +3006,21 @@ mod tests {
         let updates = plan_reference_updates(&[(old, new)], &root, &[(main, text.to_string())]);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].updated_text, "\\includegraphics{renamed}\n\\graphicspath{{B/}}\n");
+    }
+
+    /// LX-30: a quoted input is renamed by the name TeX reads, and keeps its
+    /// quotes.
+    #[test]
+    fn reference_updates_follow_quoted_input_names() {
+        let dir = TempDir::new("ref-quoted");
+        let root = dir.0.canonicalize().unwrap();
+        let main = root.join("main.tex");
+        write(&root.join("space here.tex"), "x");
+        std::fs::rename(root.join("space here.tex"), root.join("new part.tex")).unwrap();
+        let text = "\\input{\"space here.tex\"}\n\\include{\"space here\"}\n";
+        let moves = [(root.join("space here.tex"), root.join("new part.tex"))];
+        let updates = plan_reference_updates(&moves, &root, &[(main, text.to_string())]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].updated_text, "\\input{\"new part.tex\"}\n\\include{\"new part\"}\n");
     }
 }

@@ -1580,7 +1580,9 @@ impl TeXProjectResolver {
         .unwrap();
         let conditional = regex::Regex::new(r"\\(Input)?IfFileExists\s*\{([^}]*)\}").unwrap();
         // The primitive `\input name`; the parser reads only `\input{name}`.
-        let plain_input = regex::Regex::new(r"\\input[ \t]+([^\s{}%\\]+)").unwrap();
+        // A quoted part may hold spaces: `\input "space here.tex"`.
+        let plain_input =
+            regex::Regex::new(r#"\\input[ \t]+((?:"[^"\r\n]*"|[^\s{}%\\"])+)"#).unwrap();
         // Each source with the directories its names are looked up in. The
         // import package puts the import path first, then the importing
         // file's directories, so `dirs[0]` is the path `\subimport` extends.
@@ -1671,8 +1673,11 @@ impl TeXProjectResolver {
             for (name, dirs) in required {
                 if let Some(target) = Self::find_named(&lookup, &name, "tex") {
                     push(target, dirs);
-                } else if is_absent(&name) && !missing_inputs.contains(&name) {
-                    missing_inputs.push(name);
+                } else if is_absent(&name) {
+                    let name = Self::tex_file_name(&name);
+                    if !missing_inputs.contains(&name) {
+                        missing_inputs.push(name);
+                    }
                 }
             }
             // Files the build reads verbatim. `\IfFileExists` opens them, so a
@@ -1692,8 +1697,11 @@ impl TeXProjectResolver {
                     if let Some(target) = Self::find_named(&lookup, &name, ext) {
                         listings.push(target.clone());
                         checked.push(target);
-                    } else if is_absent(&name) && !missing_inputs.contains(&name) {
-                        missing_inputs.push(name);
+                    } else if is_absent(&name) {
+                        let name = Self::tex_file_name(&name);
+                        if !missing_inputs.contains(&name) {
+                            missing_inputs.push(name);
+                        }
                     }
                 }
             }
@@ -1895,6 +1903,7 @@ impl TeXProjectResolver {
 
     /// `named_target`, named the way the build reads it.
     fn find_named<P: AsRef<Path>>(directories: &[P], name: &str, ext: &str) -> Option<PathBuf> {
+        let name = &Self::tex_file_name(name);
         let raw = Path::new(name);
         if name.is_empty()
             || raw.is_absolute()
@@ -1921,6 +1930,12 @@ impl TeXProjectResolver {
         names.iter().flat_map(|name| directories.iter().map(move |dir| dir.as_ref().join(name)))
             .find(|p| is_readable_file(p))
             .map(|p| Self::read_as(&p))
+    }
+
+    /// The file a TeX name reads: TeX drops its quotes, which only let a
+    /// space into the name (`"space here".tex`).
+    pub(crate) fn tex_file_name(name: &str) -> String {
+        name.replace('"', "")
     }
 
     /// Each `\graphicspath` declaration of `source` with its offset.

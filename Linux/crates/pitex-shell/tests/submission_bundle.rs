@@ -817,17 +817,20 @@ fn export_never_flattens_files_outside_project_root() {
         &dir.0.join("nested.zip"),
         "secret_notes",
     );
+    // TeX drops the quotes (LX-30): a quoted absolute name is an absolute
+    // name, left to TeX like Case 2 and never copied.
     std::fs::write(
         proj_nested.join("a/b/ch.tex"),
         format!("\\input{{\"{secret_str}\"}}\n"),
     )
     .unwrap();
-    refused(
-        &proj_nested,
-        &main_nested,
-        &dir.0.join("quoted.zip"),
-        "secret_notes",
-    );
+    let zip_quoted = dir.0.join("quoted.zip");
+    if export(&proj_nested, &main_nested, &zip_quoted).is_ok() {
+        for (name, bytes) in read_zip(&zip_quoted).unwrap_or_default() {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("TOP SECRET"), "outside quoted file leaked into {name}: {text}");
+        }
+    }
 }
 
 #[test]
@@ -1691,5 +1694,45 @@ fn export_ships_the_figure_of_each_graphics_path_in_one_file() {
             let text = compiled_text(&read).unwrap();
             assert!(text.contains("Firstfigure") && text.contains("Secondfigure"), "{tag}: {text}");
         }
+    }
+}
+
+/// LX-30: TeX drops the quotes around a file name with spaces, in braced
+/// and primitive `\input` alike; the archive member keeps the real name.
+#[test]
+fn export_reads_quoted_file_names_with_spaces() {
+    for (tag, line) in [
+        ("braced", "\\input{\"space here.tex\"}"),
+        ("braced-bare", "\\input{\"space here\"}"),
+        ("primitive", "\\input \"space here.tex\" "),
+        ("unicode", "\\input{\"r\u{e9}sum\u{e9} part\"}"),
+    ] {
+        let main_text =
+            format!("\\documentclass{{article}}\n\\begin{{document}}\n{line}\n\\end{{document}}\n");
+        let (dir, main) = project(
+            tag,
+            &[
+                ("main.tex", &main_text),
+                ("space here.tex", "Spacebody\n"),
+                ("r\u{e9}sum\u{e9} part.tex", "Spacebody\n"),
+            ],
+        );
+        let zip = dir.0.join("out.zip");
+        export(&dir.0, &main, &zip).unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+        let Some(read) = read_zip(&zip) else { return };
+        let member = if tag == "unicode" { "r\u{e9}sum\u{e9} part.tex" } else { "space here.tex" };
+        assert!(read.contains_key(member), "{tag}: {:?}", read.keys());
+        if let Some(text) = compiled_text(&read) {
+            assert!(text.contains("Spacebody"), "{tag}: {text}");
+        }
+    }
+    // A missing quoted input is named as TeX looks for it.
+    let main_text = "\\documentclass{article}\n\\begin{document}\n\\input{\"gone file\"}\n\\end{document}\n";
+    let (dir, main) = project("quoted-missing", &[("main.tex", main_text)]);
+    match export(&dir.0, &main, &dir.0.join("out.zip")) {
+        Err(ExportError::Failed(detail)) => {
+            assert!(detail.contains("gone file") && !detail.contains('"'), "{detail}")
+        }
+        other => panic!("{other:?}"),
     }
 }
