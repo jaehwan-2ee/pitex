@@ -142,7 +142,7 @@ final class TeXSyntaxIndexTests: XCTestCase {
         let snippets = ["x", "한", "👩🏽‍💻", "e\u{301}", "\\cmd", "{", "}", "$", "$$", "\\(", "\\)", "\\[", "\\]",
                         "%", "% note\n", "\n", "\r\n", "\n\n  ", "\t", "\\begin{itemize}", "\\end{x}", "\\begin  {a b}\n",
                         "\\", "\\$", "\\\\", "@article{k,", "=", "\"", "(", ")", "#", ",\n", "\\section{T}\n", "",
-                        "\\verb|x|", "\\verb", "|", "\\verb*!a", "\\begin{verbatim}", "\\end{verbatim}", "\\begin{document}",
+                        "\\verb|x|", "\\verb", "|", "\\verb*!a", "\\verb§a°%§", "\\verb😀%😁", "😀", "\\lstinline|y", "\\lstinline[k]{z}", "\r", "\\begin{verbatim}", "\\end{verbatim}", "\\begin{document}",
                         "\\end{document}", "\\label{", "\\cite[p]{k}", "*", "\\\\[2pt]", "\\begin{table}[h]", "\\subsection{S}"]
         var rng = SeededRNG(state: 0x5EED)
         var checkedRounds = 0
@@ -233,6 +233,49 @@ final class TeXSyntaxIndexTests: XCTestCase {
             }
             XCTAssertEqual(runs, lexed(text, .latex), opener)
             XCTAssertEqual(runs.runs[runs.runIndex(containing: 100_000)].role, .math, opener)
+        }
+    }
+
+    /// A literal whose line runs past the first lex window is re-lexed in
+    /// full, so its skip ends where a full lex ends it.
+    func testALiteralWhoseLineOutrunsTheLexWindowMatchesAFullLex() {
+        let filler = String(repeating: "word ", count: 20_000)
+        for (literal, close) in [("\\verb|", "|"), ("\\lstinline{", "}"), ("\\verb|", "")] {
+            var text = Array("a b\n\(literal)\(filler)\(close) tail words\nnext".utf16)
+            var runs = lexed(text, .latex)
+            text.insert(120, at: 1)
+            _ = runs.update(editStart: 1, unchangedTail: text.count - 2, newLength: text.count) { Array(text[$0]) }
+            XCTAssertEqual(runs, lexed(text, .latex), literal + close)
+            XCTAssertEqual(runs.proseRanges, stringProse(String(decoding: text, as: UTF16.self)), literal + close)
+        }
+    }
+
+    /// The UTF-16 index colors literals as the UTF-8 lexer does, also when
+    /// a delimiter is one scalar of several units.
+    func testLiteralsColorAsTheStringLexerOnBothEncodings() {
+        for text in ["\\verb|50%| of $x$ \\cite{k}", "\\verb§a°%§ $x$ %c", "\\verb😀%😁$😀 $x$ %c",
+                     "\\lstinline[k]{%}{x}", "\\verb*+%\r$x$", "\\verb😀%😁\n%c"] {
+            let runs = lexed(Array(text.utf16), .latex)
+            XCTAssertTrue(roles(runs) == stringLexerRoles(text, .latex), text)
+            XCTAssertEqual(runs.proseRanges, stringProse(text), text)
+        }
+    }
+
+    func testInlineListingsAreNotProseAndAnUnclosedVerbEndsAtItsLine() {
+        for terminator in ["\n", "\r", "\r\n"] {
+            let text = "Before \\lstinline|code| \\lstinline[x]{more} middle \\verb|unclosed" + terminator + "next"
+            let runs = lexed(Array(text.utf16), .latex)
+            XCTAssertEqual(runs.proseRanges, stringProse(text), terminator.debugDescription)
+            XCTAssertEqual(runs.proseRanges.map { String(decoding: Array(text.utf16)[$0], as: UTF16.self) },
+                           ["Before", "middle", "next"], terminator.debugDescription)
+        }
+    }
+
+    /// An environment name ends at a lone CR as at LF, so neither pairs.
+    func testAnEnvironmentNameEndsAtACarriageReturn() {
+        for terminator in ["\n", "\r"] {
+            let text = "\\begin{a" + terminator + "}\\end{a" + terminator + "}"
+            XCTAssertNil(lexed(Array(text.utf16), .latex).matchingEnvironmentPair(in: text, at: 0), terminator.debugDescription)
         }
     }
 

@@ -141,12 +141,13 @@ public struct ProcessRunner: Sendable {
             directory: directory.path,
             environment: environmentValues
         )
-        let control = ProcessControl(pid: spawned.pid, gracePeriod: terminationGracePeriod)
+        let readers = ReaderStop()
+        let control = ProcessControl(pid: spawned.pid, gracePeriod: terminationGracePeriod, readers: readers)
         let sequencer = OutputSequencer(handler: outputHandler)
         // A streaming caller owns the output; keep no second, unbounded copy.
         let collect = outputHandler == nil
-        let standardOutputTask = makeReader(fd: spawned.standardOutput, channel: .standardOutput, sequencer: sequencer, collect: collect)
-        let standardErrorTask = makeReader(fd: spawned.standardError, channel: .standardError, sequencer: sequencer, collect: collect)
+        let standardOutputTask = makeReader(fd: spawned.standardOutput, channel: .standardOutput, sequencer: sequencer, collect: collect, stop: readers)
+        let standardErrorTask = makeReader(fd: spawned.standardError, channel: .standardError, sequencer: sequencer, collect: collect, stop: readers)
         // Blocking POSIX I/O must not occupy Swift's cooperative executor:
         // otherwise the readers/waiter can starve cancellation and timers.
         let waitTask = Task.detached(priority: nil) {
@@ -164,26 +165,30 @@ public struct ProcessRunner: Sendable {
                 } catch {}
             }
         }
+        let drainLimit = terminationGracePeriod + .seconds(1)
 
         return try await withTaskCancellationHandler {
-            let status: Int32
-            do {
-                status = try await waitTask.value
-            } catch {
-                timeoutTask?.cancel()
-                await control.processDidExit()
-                _ = await standardOutputTask.value
-                _ = await standardErrorTask.value
-                throw error
+            var status: Int32 = 0
+            var waitError: (any Error)?
+            do { status = try await waitTask.value } catch { waitError = error }
+            await control.processDidExit()
+            // MAC-24: a helper outside the process group can hold the pipes
+            // open for as long as it likes. The group gets its grace period
+            // and a second more to flush; then the readers stop.
+            let drain = Task.detached {
+                do { try await Task.sleep(for: drainLimit) } catch { return }
+                readers.stop()
             }
-            timeoutTask?.cancel()
-            let reason = await control.processDidExit()
             let standardOutput = await standardOutputTask.value
             let standardError = await standardErrorTask.value
+            drain.cancel()
+            // Cancelled only now: a timeout during the drain still ends it.
+            timeoutTask?.cancel()
+            if let waitError { throw waitError }
             return ProcessResult(
                 processIdentifier: spawned.pid,
                 termination: decodeWaitStatus(status),
-                stopReason: reason,
+                stopReason: await control.reason(),
                 standardOutput: standardOutput,
                 standardError: standardError,
                 shellAuthority: shellAuthority
@@ -348,29 +353,62 @@ private func makeReader(
     fd: Int32,
     channel: ProcessOutputChannel,
     sequencer: OutputSequencer,
-    collect: Bool
+    collect: Bool,
+    stop: ReaderStop
 ) -> Task<Data, Never> {
     Task.detached(priority: nil) {
         defer { close(fd) }
         var collected = Data()
         while true {
-            let (bytes, error): (Data, Int32) = await withCheckedContinuation { continuation in
+            let bytes: Data? = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    var buffer = [UInt8](repeating: 0, count: 65_536)
-                    let count = buffer.withUnsafeMutableBytes { rawBuffer in
-                        systemRead(fd, rawBuffer.baseAddress!, rawBuffer.count)
-                    }
-                    continuation.resume(returning: (
-                        count > 0 ? Data(buffer.prefix(count)) : Data(), count < 0 ? errno : 0
-                    ))
+                    continuation.resume(returning: stop.read(fd))
                 }
             }
-            if !bytes.isEmpty {
-                if collect { collected.append(bytes) }
-                await sequencer.emit(channel: channel, bytes: bytes)
-            } else if error != EINTR {
-                return collected
+            guard let bytes else { return collected }
+            if collect { collected.append(bytes) }
+            await sequencer.emit(channel: channel, bytes: bytes)
+        }
+    }
+}
+
+/// Set when a run stops waiting for output; its readers return what they
+/// read. A child's helper outside its process group (or ssh's ControlMaster)
+/// can hold a pipe open for as long as it likes, so a run stops its readers
+/// a bounded time after the child exits, and at once when cancelled.
+public final class ReaderStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+
+    public init() {}
+
+    public func stop() {
+        lock.lock(); defer { lock.unlock() }
+        stopped = true
+    }
+
+    public var isStopped: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return stopped
+    }
+
+    /// The next bytes from the pipe `fd`, or nil at its end, on a read
+    /// error, or once stopped. Blocks the calling thread, never in read():
+    /// it waits in short polls so a stop is seen within 50 ms.
+    public func read(_ fd: Int32) -> Data? {
+        var entry = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while true {
+            while true {
+                if isStopped { return nil }
+                let ready = poll(&entry, 1, 50)
+                if ready > 0 || (ready < 0 && errno != EINTR) { break }
             }
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            let count = buffer.withUnsafeMutableBytes { rawBuffer in
+                systemRead(fd, rawBuffer.baseAddress!, rawBuffer.count)
+            }
+            if count > 0 { return Data(buffer.prefix(count)) }
+            if count == 0 || errno != EINTR { return nil }
         }
     }
 }
@@ -393,18 +431,22 @@ private actor OutputSequencer {
 private actor ProcessControl {
     private let pid: pid_t
     private let gracePeriod: Duration
+    private let readers: ReaderStop
     private var exited = false
     private var stopReason: ProcessStopReason = .completed
     private var escalation: Task<Void, Never>?
 
-    init(pid: pid_t, gracePeriod: Duration) {
+    init(pid: pid_t, gracePeriod: Duration, readers: ReaderStop) {
         self.pid = pid
         self.gracePeriod = gracePeriod
+        self.readers = readers
     }
 
     func requestStop(_ reason: ProcessStopReason) {
-        guard !exited, stopReason == .completed else { return }
+        guard stopReason == .completed else { return }
         stopReason = reason
+        // The process is gone and only its output is still open: stop reading.
+        guard !exited else { return readers.stop() }
         signalProcessGroup(SIGTERM)
         let pid = pid
         let gracePeriod = gracePeriod
@@ -414,7 +456,7 @@ private actor ProcessControl {
         }
     }
 
-    func processDidExit() -> ProcessStopReason {
+    func processDidExit() {
         exited = true
         escalation?.cancel()
         signalProcessGroup(SIGTERM)
@@ -426,8 +468,9 @@ private actor ProcessControl {
                 sendSignalToProcessGroup(SIGKILL, pid: pid)
             }
         }
-        return stopReason
     }
+
+    func reason() -> ProcessStopReason { stopReason }
 
     private func forceStopIfRunning(pid: pid_t) {
         guard !exited else { return }

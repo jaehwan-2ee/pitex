@@ -82,4 +82,21 @@ final class AgentToolDetailTests: XCTestCase {
         XCTAssertLessThanOrEqual(capped.utf8.count, AgentToolDetail.diffCap + 20)
         XCTAssertTrue(capped.hasSuffix("\\ diff truncated"))
     }
+
+    /// Only edit and write calls name a changed file: a read-only turn
+    /// changes none, so the preview stays below a final build.
+    func testWrittenPathComesFromEditAndWriteCallsOnly() {
+        func detail(_ kind: String, _ path: String? = nil) -> AgentToolDetail? {
+            AgentToolDetail(["kind": kind, "path": path as Any].compactMapValues { $0 is String ? $0 : nil })
+        }
+        let args: [String: Any] = ["path": "chap2.tex"]
+        XCTAssertEqual(AgentToolDetail.writtenPath(toolName: "edit", args: args, detail: nil), "chap2.tex")
+        XCTAssertEqual(AgentToolDetail.writtenPath(toolName: "write_file", args: args, detail: detail("other")), "chap2.tex")
+        XCTAssertEqual(AgentToolDetail.writtenPath(toolName: "x", args: nil, detail: detail("write", "/p/a.tex")), "/p/a.tex")
+        XCTAssertEqual(AgentToolDetail.writtenPath(toolName: "x", args: args, detail: detail("edit")), "chap2.tex")
+        XCTAssertNil(AgentToolDetail.writtenPath(toolName: "edit", args: args, detail: detail("read", "chap2.tex")))
+        XCTAssertNil(AgentToolDetail.writtenPath(toolName: "read", args: args, detail: nil))
+        XCTAssertNil(AgentToolDetail.writtenPath(toolName: "bash", args: ["command": "sed -i s/a/b/ x.tex"], detail: detail("shell")))
+        XCTAssertNil(AgentToolDetail.writtenPath(toolName: "write", args: ["path": ""], detail: nil))
+    }
 }

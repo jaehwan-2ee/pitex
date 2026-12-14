@@ -275,7 +275,9 @@ final class GitSupportTests: XCTestCase {
         /// `gitRowOperation`: the row check, then sequential steps with a
         /// rollback when a later one fails, or the first step that succeeds.
         func act(_ change: GitChange, _ steps: [[String]], rollback: [String]? = nil, anyOf: Bool = false) throws {
-            if let refusal = GitSupport.rowRefusal(change, probe: try git(GitSupport.rowProbeArgs(change))) {
+            let rewritesWorktree = steps.contains(where: GitSupport.changesWorktree)
+            if let refusal = GitSupport.rowRefusal(change, probe: try git(GitSupport.rowProbeArgs(change)),
+                                                   rewritesWorktree: rewritesWorktree) {
                 throw NSError(domain: "GitRows", code: 1, userInfo: [NSLocalizedDescriptionKey: refusal])
             }
             if anyOf {
@@ -373,6 +375,53 @@ final class GitSupportTests: XCTestCase {
         try repo.discard(row(.modified, staged: false))
         XCTAssertEqual(repo.read(target), "base target\n")
         XCTAssertEqual(repo.read(sibling), "edited sibling\n")
+    }
+
+    /// MAC-02: a staged row's Discard rewrites the file, so an unstaged edit
+    /// written after the list was shown (or already shown as its own row)
+    /// refuses it; the edit and the staged blob both survive. Stage and
+    /// Unstage, which leave the file alone, still run.
+    func testStagedDiscardRefusesWhileTheFileHoldsAnUnstagedEdit() throws {
+        let repo = try Repository()
+        defer { try? FileManager.default.removeItem(at: repo.root) }
+        try repo.write("main.tex", "base\n")
+        try repo.write("old.tex", "one\n")
+        try repo.commit()
+
+        try repo.write("main.tex", "staged\n")
+        try repo.write("new.tex", "added\n")
+        try repo.git(["mv", "old.tex", "moved.tex"])
+        try repo.git(["add", "--all"])
+        let shown = try repo.rows().staged
+        let modified = try XCTUnwrap(shown.first { $0.path == "main.tex" })
+        let added = try XCTUnwrap(shown.first { $0.path == "new.tex" })
+        let renamed = try XCTUnwrap(shown.first { $0.path == "moved.tex" })
+        let stagedBlobs = try repo.git(["ls-files", "-s"])
+
+        try repo.write("main.tex", "fresh unstaged data\n")
+        try repo.write("new.tex", "added and edited\n")
+        try repo.write("moved.tex", "one\nedited\n")
+        let before = try repo.snapshot()
+        for row in [modified, added, renamed] {
+            XCTAssertThrowsError(try repo.discard(row)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("unstaged edits"), error.localizedDescription)
+            }
+        }
+        XCTAssertEqual(try repo.snapshot(), before)
+        XCTAssertEqual(repo.read("main.tex"), "fresh unstaged data\n")
+        XCTAssertEqual(repo.read("new.tex"), "added and edited\n")
+        XCTAssertEqual(repo.read("moved.tex"), "one\nedited\n")
+        XCTAssertEqual(try repo.git(["ls-files", "-s"]), stagedBlobs)
+
+        // Index-only actions on the same rows are not destructive.
+        try repo.unstage(modified)
+        XCTAssertEqual(repo.read("main.tex"), "fresh unstaged data\n")
+        try repo.stage(GitChange(path: "main.tex", originalPath: nil, kind: .modified, staged: false))
+        XCTAssertEqual(try repo.git(["status", "--porcelain", "--", "main.tex"]), "M  main.tex\n")
+
+        // With the edit staged too, Discard runs as before.
+        try repo.discard(modified)
+        XCTAssertEqual(repo.read("main.tex"), "base\n")
     }
 
     func testStagedRenameRowUnstagesAndDiscardsBothNames() throws {
@@ -931,6 +980,21 @@ final class GitSupportTests: XCTestCase {
         let bigMarks = GitSupport.gutterDiff(head: "", current: big)
         XCTAssertEqual(bigMarks[0], .added)
         XCTAssertEqual(bigMarks[1199], .added)
+    }
+
+    func testGutterAndConflictLinesCountLoneCarriageReturnsLikeTheEditor() {
+        // The gutter and the caret count TeX lines: LF, CRLF and a lone CR each end one.
+        XCTAssertEqual(GitSupport.gutterDiff(head: "a\rb\nc\n", current: "a\rb\nC\n"), [2: .modified])
+        XCTAssertTrue(GitSupport.gutterDiff(head: "a\nb\nc\n", current: "a\rb\r\nc\n").isEmpty)
+
+        let text = "x\ry\n<<<<<<< HEAD\rone\r=======\rtwo\r>>>>>>> b\r<<<<<<< HEAD\nthree\n=======\nfour\n>>>>>>> b\nend\r"
+        let blocks = GitSupport.findConflictBlocks(text)
+        XCTAssertEqual(blocks.map(\.startLine), [2, 7])
+        // Caret on TeX line 8 ("three") picks the second block, and the lone CRs survive.
+        XCTAssertEqual(GitSupport.resolveConflict(in: text, caretLine: 8, choice: .incoming),
+                       "x\ry\n<<<<<<< HEAD\rone\r=======\rtwo\r>>>>>>> b\rfour\nend\r")
+        XCTAssertEqual(GitSupport.resolveConflict(in: text, caretLine: 3, choice: .current),
+                       "x\ry\none\r<<<<<<< HEAD\nthree\n=======\nfour\n>>>>>>> b\nend\r")
     }
 
     func testStashBlameAndConflictHelpers() {

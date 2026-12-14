@@ -60,12 +60,70 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(crlf[0].preview, "b")
     }
 
+    /// Hits number lines as TeX and the editor's jump do: LF, CRLF and a
+    /// lone CR each end one line, on the ASCII, mixed UTF-8 and regex paths.
+    func testHitLinesCountLoneCarriageReturns() throws {
+        func places(_ text: String, _ options: SearchOptions) throws -> [[Int]] {
+            try ProjectSearch.search(text, options: options).map { [$0.line, $0.column] }
+        }
+        for options in [opts("c"), opts("c", caseSensitive: true), opts("c", regex: true)] {
+            XCTAssertEqual(try places("a\rb\nc\n", options), [[3, 0]])
+            XCTAssertEqual(try places("é\rb\nc\n", options), [[3, 0]])
+            XCTAssertEqual(try places("a\rb\rxc\r", options), [[3, 1]])
+            XCTAssertEqual(try places("a\r\n\r\nc", options), [[3, 0]])
+            XCTAssertEqual(try places("é\n\r\rc", options), [[4, 0]])
+        }
+        let hit = try XCTUnwrap(ProjectSearch.search("a\rb c\rd", options: opts("c")).first)
+        XCTAssertEqual(hit.preview, "b c")
+        // A match on the LF of a CRLF belongs to the line that CRLF ends.
+        let lf = try XCTUnwrap(ProjectSearch.search("ab\r\nc", options: opts("\\n", regex: true)).first)
+        XCTAssertEqual([lf.line, lf.column], [1, 3])
+    }
+
     func testRegexModeMatchesAndExpandsCaptureGroups() throws {
         let re = opts("[a-z](\\d+)", regex: true)
         XCTAssertEqual(try ranges("x1 y22 z333", re), [[1, 0, 2], [1, 3, 6], [1, 7, 11]])
         let replaced = try ProjectSearch.replaceAll("x1 y22 z333", options: re, with: "$1-")
         XCTAssertEqual(replaced.text, "1- 22- 333-")
         XCTAssertEqual(replaced.count, 3)
+    }
+
+    /// MAC-19: Replace all stops once its output would pass the reader's
+    /// limit, in literal and regex mode (captures included), instead of
+    /// building a file the app cannot reopen. At the limit it still runs.
+    func testReplaceAllRefusesOutputPastTheTextLimit() throws {
+        // The reported case: 16,385 one-byte matches each become 2,048 bytes.
+        let text = String(repeating: "a", count: 16_385)
+        let wide = String(repeating: "b", count: 2_048)
+        XCTAssertThrowsError(try ProjectSearch.replaceAll(text, options: opts("a"), with: wide)) {
+            XCTAssertEqual($0 as? ProjectSearchError, .resultTooLarge)
+        }
+        let fitting = try ProjectSearch.replaceAll(text, options: opts("a"), with: String(repeating: "b", count: 2_047))
+        XCTAssertLessThanOrEqual(fitting.text.utf8.count, ProjectSearch.maxTextBytes)
+        XCTAssertEqual(fitting.count, 16_385)
+
+        func replace(_ text: String, _ options: SearchOptions, _ template: String, max: Int) throws -> String {
+            try ProjectSearch.replaceAll(text, options: options, with: template, maxBytes: max).text
+        }
+        XCTAssertEqual(try replace("x a x", opts("a"), "bb", max: 6), "x bb x")
+        XCTAssertThrowsError(try replace("x a x", opts("a"), "bbb", max: 6))
+        // Multi-byte text counts in UTF-8 bytes, not characters.
+        XCTAssertThrowsError(try replace("a", opts("a"), "\u{D55C}\u{D55C}", max: 5))
+        XCTAssertEqual(try replace("a", opts("a"), "\u{D55C}", max: 3), "\u{D55C}")
+        // One match whose capture repeats in the template, and the text after the last match.
+        let capture = opts("(a+)", regex: true)
+        XCTAssertEqual(try replace("aaa-", capture, "$1$1", max: 7), "aaaaaa-")
+        XCTAssertThrowsError(try replace("aaa-", capture, "$1$1$1", max: 9))
+        XCTAssertThrowsError(try replace("aaa-", capture, "${1}${1}", max: 6))
+        XCTAssertThrowsError(try replace("aaa-", capture, "$1-long-literal-tail", max: 12))
+
+        // A preview of a huge expansion keeps its short excerpt.
+        let big = String(repeating: "a", count: 1 << 16)
+        let compiled = try XCTUnwrap(try ProjectSearch.compile(opts("(a+)", regex: true)))
+        let preview = ProjectSearch.previewReplacements(big, query: compiled, with: String(repeating: "$1", count: 64), limit: 1)
+        XCTAssertEqual(preview.count, 1)
+        XCTAssertTrue(preview[0].after.hasSuffix("…"))
+        XCTAssertLessThan(preview[0].after.utf8.count, 1_024)
     }
 
     /// Shared template rule (both ports): in regex mode `$N` and `${N}` insert
@@ -158,6 +216,9 @@ final class ProjectSearchTests: XCTestCase {
             [["a red↵blue b", "a blue red b"]]
         )
         XCTAssertEqual(try previews("end\nnext\n", opts("end\\n", regex: true), ""), [["end↵next", "next"]])
+        // A lone CR ends the excerpt's lines too, and a CRLF shows one ↵.
+        XCTAssertEqual(try previews("x\ra red\r\nblue\rb", opts("red\\s+blue", regex: true), "g"), [["a red↵blue", "a g"]])
+        XCTAssertEqual(try previews("x\rred\rblue\ry", opts("red\\s+blue", regex: true), "g"), [["red↵blue", "g"]])
         XCTAssertEqual(try previews("  é😀 한글 foo\r\n", opts("foo"), "bar"), [["é😀 한글 foo", "é😀 한글 bar"]])
         // Each row replaces its own match only; the literal `$1` stays.
         XCTAssertEqual(try previews("  a b a", opts("a"), "$1"), [["a b a", "$1 b a"], ["a b a", "a b $1"]])
@@ -230,14 +291,18 @@ final class ProjectSearchTests: XCTestCase {
                         continue
                     }
                 }
-                for i in scanned..<r.location where ns.character(at: i) == 0x0A {
-                    line += 1
-                    lineStart = i + 1
+                // TeX lines: LF, CRLF and a lone CR each end one.
+                for i in scanned..<r.location {
+                    let unit = ns.character(at: i)
+                    if unit == 0x0A || (unit == 0x0D && (i + 1 == ns.length || ns.character(at: i + 1) != 0x0A)) {
+                        line += 1
+                        lineStart = i + 1
+                    }
                 }
                 scanned = r.location
-                let nl = ns.range(of: "\n", range: NSRange(location: lineStart, length: ns.length - lineStart))
-                var preview = ns.substring(with: NSRange(location: lineStart, length: (nl.location == NSNotFound ? ns.length : nl.location) - lineStart))
-                while preview.hasSuffix("\r") { preview.removeLast() }
+                var end = lineStart
+                while end < ns.length, ns.character(at: end) != 0x0A, ns.character(at: end) != 0x0D { end += 1 }
+                let preview = ns.substring(with: NSRange(location: lineStart, length: end - lineStart))
                 found.append(ExpectedMatch(line: line, column: r.location - lineStart, range: r.location..<NSMaxRange(r), preview: preview))
             }
             return found
@@ -249,6 +314,9 @@ final class ProjectSearchTests: XCTestCase {
             "Kelvin \u{212A} and long \u{017F} and ÄRGER ärger",
             "single_line_no_newline_match_at_end_foo",
             "a\nb\na\nb\n",
+            "foo\rbar foo\r\rfoo\r",
+            "é foo\rfoo\r\nfoo\n\rfoo\r\n\r\nfoo",
+            "a\r\nb\ra\nb\r\n",
         ]
         let queries: [SearchOptions] = [
             opts("foo"),
@@ -266,6 +334,9 @@ final class ProjectSearchTests: XCTestCase {
             opts("s"),
             opts("a\nb"),
             opts("a\nb", caseSensitive: true),
+            opts("\\n", regex: true),
+            opts("\\r", regex: true),
+            opts("^foo", regex: true),
             opts("section", caseSensitive: false),
             opts("\\\\section\\{[^}]+\\}", regex: true),
             opts("foo|bar", regex: true),

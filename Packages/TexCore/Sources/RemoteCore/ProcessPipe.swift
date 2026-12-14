@@ -1,3 +1,4 @@
+import BuildCore
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -9,8 +10,12 @@ import Glibc
 /// ProcessRunner has no stdin, which uploads and file lists need. Input,
 /// stdout and stderr are pumped on separate threads so a large transfer
 /// can never deadlock on a full pipe; task cancellation terminates the
-/// child.
+/// child. A process that outlives the child and holds its stdout or stderr
+/// (ssh's ControlMaster, a backgrounded command) gets `drainLimit` after
+/// the child exits; then the readers stop, as they do at once on cancel.
 enum ProcessPipe {
+    static let drainLimit: DispatchTimeInterval = .seconds(2)
+
     /// Writing to a pipe whose reader exited raises SIGPIPE, which would
     /// kill the app; ignore it so the write fails with EPIPE instead.
     private static let ignoreSigpipe: Void = { signal(SIGPIPE, SIG_IGN) }()
@@ -21,6 +26,7 @@ enum ProcessPipe {
         var error = Data()
         var process: Process?
         var cancelled = false
+        let readers = ReaderStop()
 
         func withLock<T>(_ body: (Box) -> T) -> T {
             lock.lock(); defer { lock.unlock() }
@@ -69,7 +75,10 @@ enum ProcessPipe {
                     // later from another thread after its pipes drained.
                     let group = DispatchGroup()
                     group.enter()
-                    process.terminationHandler = { _ in group.leave() }
+                    process.terminationHandler = { _ in
+                        stopReading(box.readers)
+                        group.leave()
+                    }
                     let started: Bool = box.withLock { box in
                         guard !box.cancelled else { return false }
                         box.process = process
@@ -83,25 +92,26 @@ enum ProcessPipe {
                                             : SSHError.connection("\(executable.path) could not be started."))
                         return
                     }
+                    // Not waited for: once the child is gone the write ends
+                    // with EPIPE, unless another process holds the pipe
+                    // without reading, which must not hold the result.
                     if let input, let stdin {
-                        group.enter()
                         DispatchQueue.global().async {
                             try? stdin.fileHandleForWriting.write(contentsOf: input)
                             try? stdin.fileHandleForWriting.close()
-                            group.leave()
                         }
                     }
                     if outputHandle == nil {
                         group.enter()
                         DispatchQueue.global().async {
-                            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+                            let data = readAll(stdout, box.readers)
                             box.withLock { $0.output = data }
                             group.leave()
                         }
                     }
                     group.enter()
                     DispatchQueue.global().async {
-                        let data = stderr.fileHandleForReading.readDataToEndOfFile()
+                        let data = readAll(stderr, box.readers)
                         box.withLock { $0.error = data }
                         group.leave()
                     }
@@ -117,10 +127,7 @@ enum ProcessPipe {
                 }
             }
         } onCancel: {
-            box.withLock { box in
-                box.cancelled = true
-                if box.process?.isRunning == true { box.process?.terminate() }
-            }
+            cancel(box)
         }
     }
 
@@ -143,7 +150,10 @@ enum ProcessPipe {
         process.standardInput = FileHandle.nullDevice
         let group = DispatchGroup()
         group.enter()
-        process.terminationHandler = { _ in group.leave() }
+        process.terminationHandler = { _ in
+            stopReading(box.readers)
+            group.leave()
+        }
         let started: Bool = box.withLock { box in
             box.process = process
             do { try process.run(); return true } catch { return false }
@@ -156,9 +166,7 @@ enum ProcessPipe {
         for (pipe, isError) in [(stdout, false), (stderr, true)] {
             group.enter()
             DispatchQueue.global().async {
-                while true {
-                    let data = pipe.fileHandleForReading.availableData
-                    if data.isEmpty { break }
+                while let data = box.readers.read(pipe.fileHandleForReading.fileDescriptor) {
                     sink.yield((data, isError))
                 }
                 group.leave()
@@ -174,10 +182,27 @@ enum ProcessPipe {
             if box.withLock({ $0.cancelled }) { throw SSHError.cancelled }
             return process.terminationStatus
         } onCancel: {
-            box.withLock { box in
-                box.cancelled = true
-                if box.process?.isRunning == true { box.process?.terminate() }
-            }
+            cancel(box)
         }
+    }
+
+    private static func cancel(_ box: Box) {
+        box.withLock { box in
+            box.cancelled = true
+            if box.process?.isRunning == true { box.process?.terminate() }
+        }
+        box.readers.stop()
+    }
+
+    /// The child exited: what it wrote is in the pipe now; give any other
+    /// holder `drainLimit` to finish.
+    private static func stopReading(_ readers: ReaderStop) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + drainLimit) { readers.stop() }
+    }
+
+    private static func readAll(_ pipe: Pipe, _ readers: ReaderStop) -> Data {
+        var data = Data()
+        while let chunk = readers.read(pipe.fileHandleForReading.fileDescriptor) { data.append(chunk) }
+        return data
     }
 }

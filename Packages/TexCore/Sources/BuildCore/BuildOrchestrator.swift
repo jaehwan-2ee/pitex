@@ -262,9 +262,15 @@ public struct BuildProcessOutput: Sendable {
 
 public struct BuildProcessResult: Hashable, Sendable {
     public let exitCode: Int32
+    /// The files an executor renamed into place at the build's outputs
+    /// (a remote build's fetch), or nil when the commands themselves wrote
+    /// the outputs here. After a failed build only these, or the file the
+    /// build found, count as the build's own (MAC-04).
+    public let placedOutputs: Set<FileIdentity>?
 
-    public init(exitCode: Int32) {
+    public init(exitCode: Int32, placedOutputs: Set<FileIdentity>? = nil) {
         self.exitCode = exitCode
+        self.placedOutputs = placedOutputs
     }
 }
 
@@ -326,6 +332,11 @@ public enum BuildOrchestratorError: Error, Equatable, Sendable {
     case processError(String)
     case missingPDF
     case artifactRestorationFailed
+    /// Another program put something else at the output while the build
+    /// ran. It stays; `keptAs` names the PDF from before the build.
+    case outputReplacedDuringBuild(path: String, keptAs: String?)
+    /// latexmk cannot pass a main file named `-…` to its tools.
+    case unsupportedMainName(String)
     case cancelled
     case noBuildRunning
 }
@@ -353,6 +364,11 @@ extension BuildOrchestratorError: LocalizedError {
         case let .processError(message): message
         case .missingPDF: "The build finished without producing a PDF."
         case .artifactRestorationFailed: "The previous PDF could not be restored after the failed build."
+        case let .outputReplacedDuringBuild(path, keptAs):
+            "The build did not finish, and another program replaced \(path) meanwhile. It was left as found"
+                + (keptAs.map { "; the PDF from before the build is now \($0)." } ?? ".")
+        case let .unsupportedMainName(name):
+            "latexmk cannot build \(name): it passes the name to its tools, which read a leading \"-\" as an option. Rename the file, or set a build command."
         case .cancelled: "Build cancelled."
         case .noBuildRunning: "No build is running."
         }
@@ -489,9 +505,11 @@ public actor BuildOrchestrator {
         }
         defer {
             // Gone already when a restore moved it back into place.
-            if let backup = preexistingPDF.backup { try? fileManager.removeItem(at: backup) }
+            if let backup = preexistingPDF.backup { unlink(backup.path) }
         }
         var stageFailure: BuildOrchestratorError?
+        // A configured command may install its PDF by rename (MAC-04, R5M-13).
+        var ownership: OutputOwnership = if case .custom = pipeline { .anyFile } else { .foundFile }
 
         do {
             try prepareBuildDirectory(for: target)
@@ -513,6 +531,7 @@ public actor BuildOrchestrator {
                     let result = try await executor.execute(request) { output in
                         await self.receive(output, for: id, eventHandler: eventHandler)
                     }
+                    ownership.add(result.placedOutputs)
                     try ensureNotCancelled(id: id)
                     guard result.exitCode == 0 else {
                         throw BuildOrchestratorError.processFailed(stage: index, exitCode: result.exitCode)
@@ -533,6 +552,7 @@ public actor BuildOrchestrator {
                 let result = try await executor.execute(request) { output in
                     await self.receive(output, for: id, eventHandler: eventHandler)
                 }
+                ownership.add(result.placedOutputs)
                 try ensureNotCancelled(id: id)
                 guard result.exitCode == 0 else {
                     throw BuildOrchestratorError.processFailed(stage: 0, exitCode: result.exitCode)
@@ -547,7 +567,6 @@ public actor BuildOrchestrator {
         }
 
         await flushParser(for: id, eventHandler: eventHandler)
-        let partial = outputChanged(at: outputURL, comparedWith: preexistingPDF)
         let cancelled = active?.cancellationRequested == true
 
         if cancelled {
@@ -555,7 +574,7 @@ public actor BuildOrchestrator {
                 id: id,
                 previous: &preexistingPDF,
                 outputURL: outputURL,
-                partial: partial,
+                ownership: ownership,
                 eventHandler: eventHandler
             )
             let lifecycle = BuildLifecycle.cancelled(finishedAtMilliseconds: nowMilliseconds())
@@ -566,20 +585,21 @@ public actor BuildOrchestrator {
                 id: id,
                 previous: &preexistingPDF,
                 outputURL: outputURL,
-                partial: partial,
+                ownership: ownership,
                 eventHandler: eventHandler
             )
             let lifecycle = BuildLifecycle.failed(exitCode: failureExitCode(stageFailure), finishedAtMilliseconds: nowMilliseconds())
             _ = await finish(id: id, lifecycle: lifecycle, disposition: disposition, eventHandler: eventHandler)
             throw stageFailure!
         }
-        // Above the cap the PDF stays on disk and no bytes are kept.
-        guard let result = try? readBuildPDF(outputURL), result.bytes != nil || result.keptOnDisk else {
+        // Above the cap the PDF stays on disk and no bytes are kept. An
+        // empty file is no PDF (MAC-23).
+        guard let result = try? readBuildPDF(outputURL), result.keptOnDisk || result.bytes?.isEmpty == false else {
             let disposition = try await restoreForBuild(
                 id: id,
                 previous: &preexistingPDF,
                 outputURL: outputURL,
-                partial: partial,
+                ownership: ownership,
                 eventHandler: eventHandler
             )
             let lifecycle = BuildLifecycle.failed(exitCode: nil, finishedAtMilliseconds: nowMilliseconds())
@@ -712,14 +732,19 @@ public actor BuildOrchestrator {
 
     private func commandPlan(for tool: BuildToolStage, options: EngineOptions, target: BuildTarget) throws -> DirectCommandPlan {
         let engineFlags = (options.haltOnError ? ["-halt-on-error"] : []) + (options.shellEscape ? ["-shell-escape"] : [])
+        let source = Self.pathArgument(target.sourcePath)
         switch tool {
         case .xelatex:
-            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "xelatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
         case .pdflatex:
-            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "pdflatex", arguments: ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
         case .lualatex:
-            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [target.sourcePath])
+            return try DirectCommandPlan(executable: "lualatex", arguments: ["-synctex=1", "--interaction=nonstopmode", "--file-line-error"] + engineFlags + outputDirectoryArguments(for: target) + [source])
         case .latexmk, .latexmkXeLaTeX, .latexmkLuaLaTeX:
+            // MAC-25: -cd, makeindex and bibtex each get the bare file name
+            // from latexmk (4.83), so "./" cannot carry it through.
+            let name = (target.sourcePath as NSString).lastPathComponent
+            guard !name.hasPrefix("-") else { throw BuildOrchestratorError.unsupportedMainName(name) }
             let engine = tool == .latexmkXeLaTeX ? "-pdfxe" : (tool == .latexmkLuaLaTeX ? "-pdflua" : "-pdf")
             // latexmk passes -latexoption to every *latex run and reads
             // $bibtex from -e; all stay argv words, never shell text.
@@ -732,10 +757,16 @@ public actor BuildOrchestrator {
             // even when the workspace contains a nested manuscript directory.
             return try DirectCommandPlan(executable: "latexmk", arguments: [engine, "-cd", "-synctex=1", "-interaction=nonstopmode", "-file-line-error"] + latexFlags + outdirArguments(for: target) + [target.sourcePath])
         case .bibtex:
-            return try DirectCommandPlan(executable: "bibtex", arguments: [jobName(for: target)])
+            return try DirectCommandPlan(executable: "bibtex", arguments: [Self.pathArgument(jobName(for: target))])
         case .makeindex:
-            return try DirectCommandPlan(executable: "makeindex", arguments: [jobName(for: target)])
+            return try DirectCommandPlan(executable: "makeindex", arguments: [Self.pathArgument(jobName(for: target))])
         }
+    }
+
+    /// A relative path as one argv word that no tool reads as an option:
+    /// `-draft.tex` goes as `./-draft.tex` (MAC-25).
+    private static func pathArgument(_ path: String) -> String {
+        path.hasPrefix("-") ? "./" + path : path
     }
 
     /// Engines run from the project root, where the build directory is
@@ -874,23 +905,29 @@ public actor BuildOrchestrator {
         var bytes: Data?
         var keptOnDisk = false
         var backup: URL?
-        var size: UInt64 = 0
-        var modified: Date?
+        /// The file the build found, which is the one it may write in place.
+        var identity: FileIdentity?
+
+        var exists: Bool { bytes != nil || keptOnDisk }
+    }
+
+    private func stamp(_ url: URL) throws -> FileStamp? {
+        do { return try FileStamp.of(url) } catch { throw BuildOrchestratorError.artifactRestorationFailed }
     }
 
     private func readBuildPDF(_ url: URL) throws -> PDFSnapshot {
         guard fileManager.fileExists(atPath: url.path) else { return PDFSnapshot() }
+        let identity = try stamp(url)?.identity
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
         let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        let modified = attributes[.modificationDate] as? Date
         if size > Self.maxBuildPDFBytes {
-            return PDFSnapshot(keptOnDisk: true, size: size, modified: modified)
+            return PDFSnapshot(keptOnDisk: true, identity: identity)
         }
         let data = try Data(contentsOf: url)
         if data.count > Self.maxBuildPDFBytes {
-            return PDFSnapshot(keptOnDisk: true, size: UInt64(data.count), modified: modified)
+            return PDFSnapshot(keptOnDisk: true, identity: identity)
         }
-        return PDFSnapshot(bytes: data, size: size, modified: modified)
+        return PDFSnapshot(bytes: data, identity: identity)
     }
 
     /// A backup this orchestrator kept is a restore that never finished: the
@@ -918,7 +955,7 @@ public actor BuildOrchestrator {
                   pid != ProcessInfo.processInfo.processIdentifier,
                   kill(pid, 0) == -1, errno == ESRCH
             else { continue }
-            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+            unlink(directory.appendingPathComponent(name).path)
         }
     }
 
@@ -942,70 +979,118 @@ public actor BuildOrchestrator {
     private func preserveKeptPDF(_ url: URL, _ snapshot: inout PDFSnapshot) throws {
         guard snapshot.keptOnDisk else { return }
         let backup = Self.keptPDFBackup(url)
-        try? fileManager.removeItem(at: backup)
+        unlink(backup.path)
         do {
             try fileManager.copyItem(at: url, to: backup)
         } catch {
-            try? fileManager.removeItem(at: backup)
+            unlink(backup.path)
             throw error
         }
         snapshot.backup = backup
     }
 
-    private func restoreKeptPDF(_ outputURL: URL, from previous: PDFSnapshot) throws {
-        guard let backup = previous.backup else { throw BuildOrchestratorError.artifactRestorationFailed }
-        guard rename(backup.path, outputURL.path) != 0 else { return }
-        if fileManager.fileExists(atPath: outputURL.path) { try fileManager.removeItem(at: outputURL) }
-        try fileManager.copyItem(at: backup, to: outputURL)
-        try fileManager.removeItem(at: backup)
-    }
-
-    private func outputChanged(at url: URL, comparedWith previous: PDFSnapshot) -> Bool {
-        guard let current = try? readBuildPDF(url) else { return previous.bytes != nil || previous.keptOnDisk }
-        if previous.keptOnDisk && current.keptOnDisk {
-            return current.size != previous.size || current.modified != previous.modified
+    /// What a failed or cancelled build leaves at its output (MAC-01, MAC-04,
+    /// MAC-22). The build owns the file it found and what `ownership` adds.
+    /// A folder, a link or a file another program saved over the output
+    /// while the build ran is left as found and never deleted; the PDF from
+    /// before the build is kept beside it.
+    private func rollBack(_ previous: inout PDFSnapshot, at url: URL, ownership: OutputOwnership) throws -> BuildArtifactDisposition {
+        func disposition(_ discarded: Bool) -> BuildArtifactDisposition {
+            previous.exists || lastSuccessfulPDFPath == url
+                ? .preservedLastSuccessfulPDF(partialOutputWasDiscarded: discarded)
+                : .noPDF(partialOutputWasDiscarded: discarded)
         }
-        if previous.keptOnDisk || current.keptOnDisk { return true }
-        return current.bytes != previous.bytes
+        guard let current = try stamp(url) else {
+            if previous.exists { try putBack(&previous, at: url) }
+            return disposition(previous.exists)
+        }
+        guard current.isRegularFile, ownership.owns(current.identity, found: previous.identity) else {
+            throw keepBeside(&previous, replacedAt: url)
+        }
+        if unchanged(previous, at: url) { return disposition(false) }
+        try putBack(&previous, at: url)
+        return disposition(true)
     }
 
-    private func restore(
-        _ previous: PDFSnapshot,
-        at outputURL: URL,
-        partial: Bool
-    ) throws -> BuildArtifactDisposition {
-        if partial {
-            do {
-                if previous.keptOnDisk {
-                    try restoreKeptPDF(outputURL, from: previous)
-                } else if let bytes = previous.bytes {
-                    try bytes.write(to: outputURL, options: .atomic)
-                } else if fileManager.fileExists(atPath: outputURL.path) {
-                    try fileManager.removeItem(at: outputURL)
-                }
-            } catch {
-                throw BuildOrchestratorError.artifactRestorationFailed
+    /// Puts the PDF from before the build back over the build's own file.
+    /// shortcut: the identity check just before is not atomic with the
+    /// rename; a save that lands in between is replaced. Use RENAME_SWAP
+    /// (renamex_np) and check what was swapped out if that ever matters.
+    private func putBack(_ previous: inout PDFSnapshot, at url: URL) throws {
+        let failed: Bool
+        if previous.keptOnDisk {
+            failed = previous.backup.map { rename($0.path, url.path) != 0 } ?? true
+            if !failed { previous.backup = nil }
+        } else if let bytes = previous.bytes {
+            failed = (try? bytes.write(to: url, options: .atomic)) == nil
+        } else {
+            // unlink never removes a folder that appeared meanwhile.
+            failed = unlink(url.path) != 0 && errno != ENOENT
+        }
+        if failed { throw BuildOrchestratorError.artifactRestorationFailed }
+    }
+
+    /// The conflict: the output now holds something this build did not
+    /// write. The PDF from before the build moves to a new name beside it.
+    private func keepBeside(_ previous: inout PDFSnapshot, replacedAt url: URL) -> BuildOrchestratorError {
+        guard previous.exists else { return .outputReplacedDuringBuild(path: url.lastPathComponent, keptAs: nil) }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.isEmpty ? "" : "." + url.pathExtension
+        let directory = url.deletingLastPathComponent()
+        guard let copy = (1...99).lazy
+            .map({ directory.appendingPathComponent("\(stem) (before failed build\($0 == 1 ? "" : " \($0)"))\(ext)") })
+            .first(where: { !self.fileManager.fileExists(atPath: $0.path) }) else {
+            return .artifactRestorationFailed
+        }
+        do {
+            if let backup = previous.backup {
+                try fileManager.moveItem(at: backup, to: copy)
+            } else if let bytes = previous.bytes {
+                try bytes.write(to: copy, options: .withoutOverwriting)
             }
+        } catch {
+            // shortcut: the hidden backup stays only until the next build of
+            // this output; a move inside one folder failing is not expected.
+            previous.backup = nil
+            return .artifactRestorationFailed
         }
-        if previous.bytes != nil || previous.keptOnDisk || lastSuccessfulPDFPath == outputURL {
-            return .preservedLastSuccessfulPDF(partialOutputWasDiscarded: partial)
+        previous.backup = nil
+        return .outputReplacedDuringBuild(path: url.lastPathComponent, keptAs: copy.lastPathComponent)
+    }
+
+    /// Whether the output still holds the bytes the build found. A PDF over
+    /// the cap is compared with its backup in bounded chunks, since size and
+    /// date survive an in-place rewrite (MAC-22).
+    private func unchanged(_ previous: PDFSnapshot, at url: URL) -> Bool {
+        if let bytes = previous.bytes {
+            return (try? readBuildPDF(url))?.bytes == bytes
         }
-        return .noPDF(partialOutputWasDiscarded: partial)
+        guard let backup = previous.backup,
+              let original = try? FileHandle(forReadingFrom: backup),
+              let current = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? original.close(); try? current.close() }
+        while true {
+            guard let left = try? original.read(upToCount: 1 << 20) ?? Data(),
+                  let right = try? current.read(upToCount: 1 << 20) ?? Data(),
+                  left == right else { return false }
+            if left.isEmpty { return true }
+        }
     }
 
     private func restoreForBuild(
         id: BuildID,
         previous: inout PDFSnapshot,
         outputURL: URL,
-        partial: Bool,
+        ownership: OutputOwnership,
         eventHandler: EventHandler
     ) async throws -> BuildArtifactDisposition {
         do {
-            return try restore(previous, at: outputURL, partial: partial)
+            return try rollBack(&previous, at: outputURL, ownership: ownership)
         } catch {
             // The restore failed: the backup may be the only copy left, so it stays.
             if previous.backup != nil { unfinishedRestores.insert(outputURL) }
             previous.backup = nil
+            let discarded = (error as? BuildOrchestratorError) == .artifactRestorationFailed
             let lifecycle = BuildLifecycle.failed(
                 exitCode: nil,
                 finishedAtMilliseconds: nowMilliseconds()
@@ -1013,9 +1098,9 @@ public actor BuildOrchestrator {
             _ = await finish(
                 id: id,
                 lifecycle: lifecycle,
-                disposition: previous.bytes == nil && !previous.keptOnDisk
-                    ? .noPDF(partialOutputWasDiscarded: partial)
-                    : .preservedLastSuccessfulPDF(partialOutputWasDiscarded: partial),
+                disposition: previous.exists
+                    ? .preservedLastSuccessfulPDF(partialOutputWasDiscarded: discarded)
+                    : .noPDF(partialOutputWasDiscarded: discarded),
                 eventHandler: eventHandler
             )
             throw error
@@ -1055,6 +1140,32 @@ public actor BuildOrchestrator {
             file = record.file
             line = record.line
             column = record.column
+        }
+    }
+}
+
+/// Which file at the output after a failed build is the build's own,
+/// besides the one it found.
+private enum OutputOwnership {
+    /// TeX engines and latexmk rewrite the file they found in place, so
+    /// only a file where there was none is new and theirs.
+    case foundFile
+    /// A configured command may install its output by rename: any file.
+    case anyFile
+    /// What the executor renamed into place, and nothing else.
+    case placed(Set<FileIdentity>)
+
+    mutating func add(_ placed: Set<FileIdentity>?) {
+        guard let placed else { return }
+        if case let .placed(earlier) = self { self = .placed(earlier.union(placed)) } else { self = .placed(placed) }
+    }
+
+    func owns(_ current: FileIdentity, found: FileIdentity?) -> Bool {
+        if current == found { return true }
+        switch self {
+        case .foundFile: return found == nil
+        case .anyFile: return true
+        case let .placed(placed): return placed.contains(current)
         }
     }
 }

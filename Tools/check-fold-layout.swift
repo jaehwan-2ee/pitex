@@ -491,7 +491,12 @@ do {
     // The baseline engine lexes the text itself, the String way.
     let core = try read("Packages/TexCore/Sources/LanguageCore/LanguageCore.swift") + "\n"
         + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSyntaxIndex.swift"))
+    // The editor helpers the spliced sources call, from LanguageCore, TexDomain and EditorFeature.
     let editorText = try stripImports(try read("Packages/TexApp/Sources/EditorMacAdapter/EditorText.swift"))
+        + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSourceScan.swift"))
+            + "\n" + stripImports(try read("Packages/TexCore/Sources/TexDomain/TeXLineEnd.swift"))
+            + "\n" + stripImports(try read("Packages/TexApp/Sources/EditorFeature/TeXCode.swift"))
+            + "\n" + stripImports(try read("Packages/TexApp/Sources/EditorFeature/LineBlock.swift")) + "\n"
     try temporary("pitex-fold-") { root in
         let source = root.appendingPathComponent("Check.swift")
         let executable = root.appendingPathComponent("check")

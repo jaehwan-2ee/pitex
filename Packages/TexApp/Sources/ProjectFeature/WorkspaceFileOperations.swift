@@ -1,4 +1,5 @@
 import Foundation
+import LanguageCore
 
 public enum WorkspacePathRules {
     public static func validateItemName(_ name: String) -> String? {
@@ -69,6 +70,20 @@ public enum WorkspacePathRules {
             return false
         }
         return true
+    }
+
+    /// Whether replacing `destinationPath` would take one of `sourcePaths` with it: the
+    /// destination is a source, or a folder holding one. Names compare as APFS does by
+    /// default: Unicode normalization always folded, case folded when `caseInsensitive`.
+    public static func replacingEndangersSource(
+        _ destinationPath: String, sourcePaths: [String], caseInsensitive: Bool = true
+    ) -> Bool {
+        func fold(_ path: String) -> String {
+            let normalized = path.precomposedStringWithCanonicalMapping
+            return caseInsensitive ? normalized.lowercased() : normalized
+        }
+        let destination = fold(destinationPath)
+        return sourcePaths.map(fold).contains { $0 == destination || $0.hasPrefix(destination + "/") }
     }
 
     public static func topLevelPaths(_ paths: [String]) -> [String] {
@@ -381,20 +396,20 @@ public enum TeXReferenceUpdater {
 
         func advance(to target: Int) {
             while index < target {
-                if bytes[index] == 10 { line += 1 }
+                if bytes[index] == 13 || (bytes[index] == 10 && (index == 0 || bytes[index - 1] != 13)) { line += 1 }
                 index += 1
             }
         }
 
         while index < bytes.count {
             let byte = bytes[index]
-            if byte == 10 {
+            if byte == 10 || byte == 13 {
                 line += 1
-                index += 1
+                index += TeXSourceScan.lineBreakLength(bytes, at: index)
                 continue
             }
             if byte == 37 { // %
-                while index < bytes.count, bytes[index] != 10, bytes[index] != 13 { index += 1 }
+                index = TeXSourceScan.contentEnd(bytes, from: index)
                 continue
             }
             guard byte == 92 else { // \
@@ -407,23 +422,15 @@ public enum TeXReferenceUpdater {
             if isLetter(bytes[index]) {
                 while index < bytes.count, isLetter(bytes[index]) { index += 1 }
             } else {
-                if bytes[index] == 10 { line += 1 }
-                index += 1
+                // A control symbol; a line break after the backslash stays for the line count.
+                if TeXSourceScan.lineBreakLength(bytes, at: index) == 0 { index += 1 }
+                continue
+            }
+            if let end = TeXSourceScan.literalEnd(bytes, name: nameStart..<index) {
+                index = end
                 continue
             }
             let command = String(decoding: bytes[nameStart..<index], as: UTF8.self)
-            if command == "verb" {
-                if index < bytes.count, bytes[index] == 42 { index += 1 }
-                if index < bytes.count {
-                    let delim = bytes[index]
-                    index += 1
-                    while index < bytes.count, bytes[index] != delim, bytes[index] != 10, bytes[index] != 13 {
-                        index += 1
-                    }
-                    if index < bytes.count, bytes[index] == delim { index += 1 }
-                }
-                continue
-            }
             if command == "begin" {
                 if let group = parseGroup(after: index, bytes: bytes) {
                     let env = String(decoding: bytes[group.contentStart..<group.contentEnd], as: UTF8.self)
@@ -635,8 +642,13 @@ public enum WorkspaceTransferPlanner {
         destinationDirectory: String,
         existingDestinationNames: Set<String>,
         caseInsensitive: Bool = true,
+        protectedPaths: [String]? = nil,
         resolveConflict: (String) -> WorkspaceConflictChoice
     ) -> WorkspaceTransferPlan {
+        // Replace never takes a source with it (`docs/docs` dropped on the folder `docs`
+        // holding it): such a conflict is skipped. `protectedPaths` are the sources in the
+        // destination's terms when `sourcePath` is not (a Finder drop from inside the project).
+        let protected = protectedPaths ?? sources.map(\.sourcePath)
         var taken = existingDestinationNames
         var takenNormalized = Set(caseInsensitive ? taken.map { $0.lowercased() } : Array(taken))
         var planned: [WorkspaceTransferPlan.Item] = []
@@ -661,9 +673,13 @@ public enum WorkspaceTransferPlanner {
                         replacesExisting: false
                     ))
                 case .replace:
+                    let destination = WorkspacePathRules.join(directory: destinationDirectory, name: source.name)
+                    if WorkspacePathRules.replacingEndangersSource(
+                        destination, sourcePaths: protected, caseInsensitive: caseInsensitive
+                    ) { continue }
                     planned.append(.init(
                         sourcePath: source.sourcePath,
-                        destinationPath: WorkspacePathRules.join(directory: destinationDirectory, name: source.name),
+                        destinationPath: destination,
                         isDirectory: source.isDirectory,
                         replacesExisting: true
                     ))

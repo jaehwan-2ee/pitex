@@ -1,4 +1,5 @@
 import BuildFeature
+import Foundation
 import XCTest
 
 final class LiveCompileSchedulerTests: XCTestCase {
@@ -95,7 +96,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
         XCTAssertTrue(scheduler.acceptsActiveResult(live))
         // Manual active: an edit just stays pending.
         var scheduler2 = makeEnabled()
-        let manual = manualStart(scheduler2.requestManual())
+        let manual = manualStart(scheduler2.requestManual(target: nil))
         XCTAssertTrue(scheduler2.noteEdit(nowMs: 0).isEmpty)
         XCTAssertEqual(scheduler2.active, manual)
         XCTAssertEqual(scheduler2.pendingDeadline, 700)
@@ -148,7 +149,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
         var scheduler = makeEnabled()
         scheduler.noteEdit(nowMs: 0)
         let live = liveStart(scheduler.poll(nowMs: 700, composing: false))
-        let requests = scheduler.requestManual()
+        let requests = scheduler.requestManual(target: nil)
         // Pending edit consumed by the manual request; the live run is
         // cancelled but the manual run must NOT start while it still
         // holds the slot — builds never overlap.
@@ -215,7 +216,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
         XCTAssertTrue(scheduler.acceptsActiveResult(next))
         // A manual request supersedes it; the manual token accepts while
         // active even with pending live work queued behind it.
-        XCTAssertEqual(scheduler.requestManual(), [.cancel(token: next)])
+        XCTAssertEqual(scheduler.requestManual(target: nil), [.cancel(token: next)])
         XCTAssertFalse(scheduler.acceptsActiveResult(next))
         let (_, requests2) = scheduler.completed(token: next, nowMs: 1_600, composing: false)
         let manual = manualStart(requests2)
@@ -245,7 +246,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
         // A manual run survives a toggle-off — its logs/results stay
         // accepted despite the generation bump.
         var scheduler2 = makeEnabled()
-        let manual = manualStart(scheduler2.requestManual())
+        let manual = manualStart(scheduler2.requestManual(target: nil))
         XCTAssertTrue(scheduler2.setEnabled(false).isEmpty)
         XCTAssertTrue(scheduler2.acceptsActiveResult(manual))
         let (status2, _) = scheduler2.completed(token: manual, nowMs: 5_000, composing: false)
@@ -256,7 +257,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
         var scheduler = makeEnabled()
         scheduler.noteEdit(nowMs: 0)
         let live = liveStart(scheduler.poll(nowMs: 700, composing: false))
-        XCTAssertEqual(scheduler.requestManual(), [.cancel(token: live)])
+        XCTAssertEqual(scheduler.requestManual(target: nil), [.cancel(token: live)])
         // Toggle off while the live cancel is in flight: the explicit
         // manual request is not live work and must survive — only
         // invalidate() drops it.
@@ -291,7 +292,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
         var scheduler = makeEnabled()
         scheduler.noteEdit(nowMs: 0)
         let live = liveStart(scheduler.poll(nowMs: 700, composing: false))
-        scheduler.requestManual()
+        scheduler.requestManual(target: nil)
         // Invalidate while the live cancellation is in flight: the queued
         // manual belonged to the old context and must not start.
         XCTAssertTrue(scheduler.invalidate().isEmpty) // live already cancel-requested
@@ -313,7 +314,7 @@ final class LiveCompileSchedulerTests: XCTestCase {
 
     func testManualCompletionPublishesAndPendingLiveStarts() {
         var scheduler = makeEnabled()
-        let manual = manualStart(scheduler.requestManual())
+        let manual = manualStart(scheduler.requestManual(target: nil))
         // Edits during the manual run stay pending.
         scheduler.noteEdit(nowMs: 100)
         let (status, requests) = scheduler.completed(token: manual, nowMs: 900, composing: false)
@@ -322,5 +323,45 @@ final class LiveCompileSchedulerTests: XCTestCase {
         let live = liveStart(requests)
         let (status2, _) = scheduler.completed(token: live, nowMs: 2_000, composing: false)
         XCTAssertEqual(status2, .current(live))
+    }
+
+    /// MAC-26: a manual run carries the main it was asked for, through a
+    /// queue behind a live run and across a target change that retires
+    /// live work, so it never builds whatever main is current at launch.
+    func testManualRunKeepsTheMainItWasAskedFor() {
+        let a = URL(fileURLWithPath: "/project/a.tex"), b = URL(fileURLWithPath: "/project/b.tex")
+        var scheduler = makeEnabled()
+        let manual = manualStart(scheduler.requestManual(target: a))
+        XCTAssertEqual(manual.target, a)
+        // Activating B retires live work only; the manual run keeps A.
+        XCTAssertTrue(scheduler.invalidate().isEmpty)
+        XCTAssertTrue(scheduler.acceptsActiveResult(manual))
+        XCTAssertEqual(scheduler.active?.target, a)
+
+        // Queued behind a live run: the newest request's main wins.
+        var queued = makeEnabled()
+        queued.noteEdit(nowMs: 0)
+        let live = liveStart(queued.poll(nowMs: 700, composing: false))
+        XCTAssertNil(live.target)
+        XCTAssertEqual(queued.requestManual(target: a), [.cancel(token: live)])
+        XCTAssertEqual(queued.requestManual(target: b), [])
+        let next = manualStart(queued.completed(token: live, nowMs: 800, composing: false).requests)
+        XCTAssertEqual(next.target, b)
+        // A later request without a target does not inherit the old one.
+        _ = queued.completed(token: next, nowMs: 900, composing: false)
+        XCTAssertNil(manualStart(queued.requestManual(target: nil)).target)
+    }
+
+    /// A queued manual dropped by a target change leaves no main behind
+    /// for the next request.
+    func testInvalidateDropsQueuedManualTarget() {
+        let a = URL(fileURLWithPath: "/project/a.tex")
+        var scheduler = makeEnabled()
+        scheduler.noteEdit(nowMs: 0)
+        let live = liveStart(scheduler.poll(nowMs: 700, composing: false))
+        scheduler.requestManual(target: a)
+        scheduler.invalidate()
+        XCTAssertTrue(scheduler.completed(token: live, nowMs: 800, composing: false).requests.isEmpty)
+        XCTAssertNil(manualStart(scheduler.requestManual(target: nil)).target)
     }
 }

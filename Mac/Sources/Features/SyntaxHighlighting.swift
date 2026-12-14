@@ -1,6 +1,7 @@
 import AppKit
 import EditorMacAdapter
 import LanguageCore
+import TexDomain
 
 /// A text storage owns one analysis: the lex (colors, fold commands, prose)
 /// and line offsets that coloring, folding and spelling share. Each part
@@ -43,7 +44,7 @@ final class EditorAnalysis {
 
     private init(_ storage: NSTextStorage) {
         self.storage = storage
-        starts = Self.lineStarts(storage.string as NSString, in: 0..<storage.length)
+        starts = TeXLineEnd.lineStarts(Self.units(storage, 0..<storage.length))
         startsLength = storage.length
         // Synchronous: editedRange is only valid while the storage
         // processes the edit.
@@ -110,34 +111,18 @@ final class EditorAnalysis {
         syntax(.latex).isProse(range.location..<NSMaxRange(range))
     }
 
-    /// UTF-16 offset of every line's first character ("\n" breaks only).
+    /// UTF-16 offset of every line's first character. Lines are TeX's
+    /// (`TeXLineEnd`: LF, CRLF and a lone CR each end one), so the gutter,
+    /// caret status and Go to Line agree with search hits, issues and SyncTeX.
     var lineStarts: [Int] {
         guard let storage, let edits = startsEdits else { return starts }
         startsEdits = nil
         let length = storage.length
-        let oldEnd = startsLength - edits.tail, newEnd = length - edits.tail
-        let delta = length - startsLength
-        // Lines starting at or before the edit keep their place; ones after
-        // its old end move with the text; the edit's own line feeds are new.
-        let kept = starts.partitioningIndex { $0 > edits.start }
-        let moved = starts.partitioningIndex { $0 > oldEnd }
-        let fresh = Self.lineStarts(storage.string as NSString, in: edits.start..<newEnd).dropFirst()
-        var updated = Array(starts[..<kept])
-        updated.reserveCapacity(starts.count + fresh.count)
-        updated.append(contentsOf: fresh)
-        updated.append(contentsOf: starts[moved...].lazy.map { $0 + delta })
-        starts = updated
+        starts = TeXLineEnd.updatedLineStarts(
+            starts, oldLength: startsLength, editStart: edits.start, unchangedTail: edits.tail, newLength: length
+        ) { Self.units(storage, $0) }
         startsLength = length
         return starts
-    }
-
-    /// `range.lowerBound`, then the offset after each line feed in `range`.
-    private static func lineStarts(_ text: NSString, in range: Range<Int>) -> [Int] {
-        var result = [range.lowerBound]
-        guard !range.isEmpty else { return result }
-        let units = Self.units(text, range)
-        for (offset, unit) in units.enumerated() where unit == 10 { result.append(range.lowerBound + offset + 1) }
-        return result
     }
 
     static func units(_ storage: NSTextStorage, _ range: Range<Int>) -> [UInt16] {

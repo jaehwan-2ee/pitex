@@ -93,6 +93,28 @@ public actor DocumentSessionRegistry {
         return session
     }
 
+    /// The session of a file just read from disk as `diskText`. A session
+    /// already registered for it (one a superseded activation left behind,
+    /// say) is brought up to that text first: a clean one shows it, an
+    /// edited one records it as an external change.
+    public func open(
+        projectRoot: URL,
+        file: ProjectFile,
+        diskText: String
+    ) async throws -> DocumentSession {
+        let session = try open(projectRoot: projectRoot, file: file, initialText: diskText)
+        let disk = DiskContentHash.hashing(diskText)
+        let current = await session.snapshot()
+        guard current.diskBaselineHash != disk else { return session }
+        if current.saveState == .clean,
+           (try? await session.apply(.resolveConflict(text: diskText, diskBaselineHash: disk), expectedRevision: current.revision)) != nil {
+            return session
+        }
+        // Edited, or edited while this ran: keep the edit and flag the disk change.
+        try await session.applyTextNeutral(.recordExternalChange(observedDiskHash: disk))
+        return session
+    }
+
     @discardableResult
     public func close(projectRoot: URL, session: DocumentSession) throws -> Bool {
         let key = try makeKey(projectRoot: projectRoot, path: session.path)

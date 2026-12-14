@@ -1,0 +1,112 @@
+import Foundation
+import ProjectFeature
+import XCTest
+
+/// Round-5 macOS review: Replace never trashes a dragged item's own folder
+/// (MAC-06), and a partial Undo rewrites only the references of the moves
+/// that happened (MAC-05).
+final class WorkspaceTransferRegressionTests: XCTestCase {
+    private func plan(
+        _ sources: [WorkspaceTransferSource],
+        into directory: String,
+        existing: Set<String>,
+        caseInsensitive: Bool = true,
+        protectedPaths: [String]? = nil,
+        choice: WorkspaceConflictChoice
+    ) -> WorkspaceTransferPlan {
+        WorkspaceTransferPlanner.plan(
+            sources: sources, destinationDirectory: directory, existingDestinationNames: existing,
+            caseInsensitive: caseInsensitive, protectedPaths: protectedPaths
+        ) { _ in choice }
+    }
+
+    /// MAC-06: `docs/docs` moved up onto the folder `docs` that holds it.
+    func testReplaceIsSkippedForTheFolderHoldingTheSource() {
+        let nested = WorkspaceTransferSource(sourcePath: "docs/docs", name: "docs", isDirectory: true)
+        XCTAssertTrue(WorkspacePathRules.canMove(sourcePath: "docs/docs", intoDirectory: "", isDirectory: true))
+        let replaced = plan([nested], into: "", existing: ["docs", "main.tex"], choice: .replace)
+        XCTAssertEqual(replaced.items, [], "Replace would trash docs/docs with docs")
+        XCTAssertFalse(replaced.cancelled)
+        // Keep Both stays possible.
+        let kept = plan([nested], into: "", existing: ["docs", "main.tex"], choice: .keepBoth)
+        XCTAssertEqual(kept.items.map(\.destinationPath), ["docs 2"])
+        // A deeper holder: `a/b/a` onto `a` from the root.
+        let deeper = WorkspaceTransferSource(sourcePath: "a/b/a", name: "a", isDirectory: false)
+        XCTAssertEqual(plan([deeper], into: "", existing: ["a"], choice: .replace).items, [])
+    }
+
+    /// Another dragged item inside the replaced folder is protected as well.
+    func testReplaceIsSkippedWhenAnotherDraggedItemIsInside() {
+        let sources = [
+            WorkspaceTransferSource(sourcePath: "x/docs", name: "docs", isDirectory: true),
+            WorkspaceTransferSource(sourcePath: "docs/a.tex", name: "a.tex", isDirectory: false),
+        ]
+        let result = plan(sources, into: "", existing: ["docs", "x"], choice: .replace)
+        XCTAssertEqual(result.items.map(\.destinationPath), ["a.tex"])
+        XCTAssertEqual(result.items.map(\.replacesExisting), [false])
+    }
+
+    /// An unrelated destination is still replaced.
+    func testReplaceOfAnUnrelatedDestinationStillHappens() {
+        let source = WorkspaceTransferSource(sourcePath: "sub/a.tex", name: "a.tex", isDirectory: false)
+        let result = plan([source], into: "", existing: ["a.tex"], choice: .replace)
+        XCTAssertEqual(result.items.map(\.destinationPath), ["a.tex"])
+        XCTAssertEqual(result.items.map(\.replacesExisting), [true])
+        XCTAssertFalse(WorkspacePathRules.replacingEndangersSource("doc", sourcePaths: ["docs/a.tex"]),
+                       "a name prefix is not a folder")
+    }
+
+    /// APFS folds case (by default) and always Unicode normalization: `Docs`
+    /// and `docs`, `é` precomposed and decomposed, name the same folder.
+    func testHolderMatchesAcrossCaseAndUnicodeNormalization() {
+        XCTAssertTrue(WorkspacePathRules.replacingEndangersSource("docs", sourcePaths: ["Docs/docs"]))
+        XCTAssertFalse(WorkspacePathRules.replacingEndangersSource("docs", sourcePaths: ["Docs/docs"], caseInsensitive: false))
+        let composed = "r\u{E9}sum\u{E9}", decomposed = "re\u{301}sume\u{301}"
+        XCTAssertTrue(WorkspacePathRules.replacingEndangersSource(composed, sourcePaths: [decomposed + "/" + composed]))
+        XCTAssertTrue(WorkspacePathRules.replacingEndangersSource(
+            composed, sourcePaths: [decomposed + "/x"], caseInsensitive: false
+        ))
+        let source = WorkspaceTransferSource(sourcePath: "Docs/docs", name: "docs", isDirectory: true)
+        XCTAssertEqual(plan([source], into: "", existing: ["Docs"], choice: .replace).items, [])
+    }
+
+    /// A Finder drop names its sources by absolute path: the caller passes them
+    /// in project terms, and those are what Replace protects.
+    func testProtectedPathsCoverFinderDropsFromInsideTheProject() {
+        let source = WorkspaceTransferSource(sourcePath: "/Users/me/paper/docs/docs", name: "docs", isDirectory: true)
+        let unprotected = plan([source], into: "", existing: ["docs"], choice: .replace)
+        XCTAssertEqual(unprotected.items.map(\.replacesExisting), [true], "absolute paths never match a project path")
+        let protected = plan([source], into: "", existing: ["docs"], protectedPaths: ["docs/docs"], choice: .replace)
+        XCTAssertEqual(protected.items, [])
+    }
+
+    /// MAC-05: a and b moved into sub, b's old name reused at the root, then
+    /// Undo: only sub/a → a happens, so only the a reference may revert.
+    func testPartialUndoRewritesOnlyTheReferencesOfMovesThatHappened() {
+        let files = ["main.tex": "\\input{sub/a} \\input{sub/b}"]
+        let undoSteps: [TeXReferencePlan.Move] = [("sub/b.tex", "b.tex", false), ("sub/a.tex", "a.tex", false)]
+        let existing: Set<String> = ["main.tex", "sub/a.tex", "sub/b.tex", "b.tex"]
+        let full = TeXReferencePlan(files: files, moves: undoSteps, existingPaths: existing, buildRootDirectory: "")
+        XCTAssertEqual(full.updates.map(\.updatedText), ["\\input{a} \\input{b}"])
+
+        let partial = full.restricted(to: [("sub/a.tex", "a.tex", false)])
+        XCTAssertEqual(partial.updates.map(\.updatedText), ["\\input{a} \\input{sub/b}"])
+        XCTAssertEqual(partial.originals, files, "the subset is planned on the same baselines")
+
+        XCTAssertEqual(full.restricted(to: undoSteps).updates, full.updates)
+        XCTAssertEqual(full.restricted(to: []).updates, [])
+    }
+
+    /// A forward move whose second item failed: the reference to the item that
+    /// stayed keeps its old text, planned on the inventory before the move.
+    func testPartialMoveKeepsTheReferenceOfTheItemThatStayed() {
+        let files = ["main.tex": "\\input{a}\n\\includegraphics{fig}\n"]
+        let moves: [TeXReferencePlan.Move] = [("a.tex", "sub/a.tex", false), ("fig.png", "sub/fig.png", false)]
+        let full = TeXReferencePlan(
+            files: files, moves: moves, existingPaths: ["main.tex", "a.tex", "fig.png"], buildRootDirectory: ""
+        )
+        XCTAssertEqual(full.updates.map(\.updatedText), ["\\input{sub/a}\n\\includegraphics{sub/fig}\n"])
+        let partial = full.restricted(to: [("a.tex", "sub/a.tex", false)])
+        XCTAssertEqual(partial.updates.map(\.updatedText), ["\\input{sub/a}\n\\includegraphics{fig}\n"])
+    }
+}

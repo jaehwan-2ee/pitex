@@ -1,0 +1,76 @@
+import LanguageCore
+import XCTest
+
+/// The shared primitive every TeX source scanner uses for line ends,
+/// literal spans and comment starts.
+final class TeXSourceScanTests: XCTestCase {
+    /// `commentStart` from offset 0 on UTF-8 bytes and on UTF-16 units; the
+    /// two must agree for ASCII text.
+    private func commentStart(_ line: String) -> Int {
+        let bytes = TeXSourceScan.commentStart(Array(line.utf8), from: 0)
+        XCTAssertEqual(TeXSourceScan.commentStart(Array(line.utf16), from: 0), bytes, line)
+        return bytes
+    }
+
+    func testCommentStartsAtTheFirstPercentTeXReads() {
+        XCTAssertEqual(commentStart("a % c"), 2)
+        XCTAssertEqual(commentStart("%"), 0)
+        XCTAssertEqual(commentStart("no comment"), 10)
+        XCTAssertEqual(commentStart("50\\% off % real"), 9)
+        XCTAssertEqual(commentStart("\\\\% after a line break command"), 2)
+    }
+
+    func testPercentInsideALiteralIsText() {
+        XCTAssertEqual(commentStart("\\verb|%| % c"), 9)
+        XCTAssertEqual(commentStart("\\verb*+%+%c"), 9)
+        XCTAssertEqual(commentStart("\\lstinline{%} %c"), 14)
+        XCTAssertEqual(commentStart("\\lstinline[style={a]b}]!%! %c"), 27)
+        // A word that only starts like `verb` reads no literal.
+        XCTAssertEqual(commentStart("\\verbatimfont|%|"), 14)
+    }
+
+    func testCommentSearchStopsAtEveryLineEnd() {
+        for terminator in ["\n", "\r", "\r\n"] {
+            XCTAssertEqual(commentStart("ab\(terminator)% c"), 2, terminator.debugDescription)
+            // An unclosed literal stops at its line's end too.
+            XCTAssertEqual(commentStart("\\verb|x\(terminator)|%"), 7, terminator.debugDescription)
+            // So does a backslash just before the line break.
+            XCTAssertEqual(commentStart("a\\\(terminator)%"), 2, terminator.debugDescription)
+        }
+        XCTAssertEqual(commentStart("ends in \\"), 9)
+    }
+
+    func testLiteralEndOnBothEncodings() {
+        func end(_ text: String) -> Int? {
+            let name = 1..<(1 + text.dropFirst().prefix { $0.isLetter }.count)
+            let bytes = TeXSourceScan.literalEnd(Array(text.utf8), name: name)
+            XCTAssertEqual(TeXSourceScan.literalEnd(Array(text.utf16), name: name), bytes, text)
+            return bytes
+        }
+        XCTAssertEqual(end("\\verb|a|b"), 8)
+        XCTAssertEqual(end("\\verb|a\rb|"), 7)
+        XCTAssertEqual(end("\\verb\n|a|"), nil)
+        XCTAssertEqual(end("\\lstinline  [x] {a}b"), 19)
+        XCTAssertEqual(end("\\lstinline[x\n]{a}"), nil)
+        XCTAssertEqual(end("\\ref|a|"), nil)
+    }
+
+    /// A non-ASCII delimiter closes only at the same scalar, on both
+    /// encodings: not at another scalar that shares its first byte (`°`
+    /// after `§`) or its high surrogate (`😁` after `😀`).
+    func testANonASCIIDelimiterClosesAtTheSameScalarOnly() {
+        func literal(_ text: String) -> String? {
+            let name = 1..<(1 + text.dropFirst().prefix { $0.isASCII && $0.isLetter }.count)
+            let utf8 = Array(text.utf8), utf16 = Array(text.utf16)
+            let bytes = TeXSourceScan.literalEnd(utf8, name: name).map { String(decoding: utf8[..<$0], as: UTF8.self) }
+            let units = TeXSourceScan.literalEnd(utf16, name: name).map { String(decoding: utf16[..<$0], as: UTF16.self) }
+            XCTAssertEqual(bytes, units, text)
+            return bytes
+        }
+        XCTAssertEqual(literal("\\verb§a°b§c"), "\\verb§a°b§")
+        XCTAssertEqual(literal("\\verb😀a😁b😀c"), "\\verb😀a😁b😀")
+        XCTAssertEqual(literal("\\lstinline é%xé %c"), "\\lstinline é%xé")
+        XCTAssertEqual(literal("\\verb*한x"), "\\verb*한x")
+        XCTAssertEqual(literal("\\verb§a°\nb§"), "\\verb§a°")
+    }
+}

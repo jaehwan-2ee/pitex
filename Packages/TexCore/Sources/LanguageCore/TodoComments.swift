@@ -1,11 +1,11 @@
 /// A `% TODO:` or `% DONE:` marker inside a comment TeX reads as one.
 public struct TodoComment: Hashable, Sendable {
-    /// 1-based line, counted by line feeds.
+    /// 1-based line, counted where TeX ends lines: LF, CRLF or a lone CR.
     public let line: Int
     public let done: Bool
     /// UTF-8 offsets into the scanned text: the `%` before the keyword,
     /// the keyword with its colon, and the rest of the line up to its line
-    /// break (a carriage return before the line feed excluded).
+    /// break.
     public let percent: Int
     public let keyword: Range<Int>
     public let tail: Range<Int>
@@ -22,7 +22,7 @@ public enum TodoEdit: Hashable, Sendable {
 
 /// Finds TODO markers where TeX sees a comment: a `%` that no backslash
 /// escapes (`\%` is a percent sign, `\\%` a line break then a comment),
-/// outside `\verb` text and verbatim environments. The sidebar lists these
+/// outside `\verb` and `\lstinline` text and verbatim environments. The sidebar lists these
 /// and edits only these, so a percent sign in typeset text is never cut.
 public enum TodoComments {
     /// Every marker in file order, at most one per line: the first `%` in
@@ -46,10 +46,8 @@ public enum TodoComments {
         let bytes = Array(source.utf8)
         func string(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
         var start = marker.percent
-        while start > 0, bytes[start - 1] != 10 { start -= 1 }
-        var end = marker.tail.upperBound
-        while end < bytes.count, bytes[end] != 10 { end += 1 }
-        if end < bytes.count { end += 1 }
+        while start > 0, bytes[start - 1] != 10, bytes[start - 1] != 13 { start -= 1 }
+        let end = marker.tail.upperBound + TeXSourceScan.lineBreakLength(bytes, at: marker.tail.upperBound)
         let terminator = string(marker.tail.upperBound..<end)
         let content: String
         switch edit {
@@ -108,44 +106,37 @@ public enum TodoComments {
 
         while i < count {
             switch b[i] {
-            case 10:
+            case 10, 13:
                 line += 1
-                i += 1
+                i += TeXSourceScan.lineBreakLength(b, at: i)
             case 37:
-                var end = i
-                while end < count, b[end] != 10 { end += 1 }
-                let contentEnd = end > i && b[end - 1] == 13 ? end - 1 : end
-                if let item = marker(i, contentEnd) { items.append(item) }
+                let end = TeXSourceScan.contentEnd(b, from: i)
+                if let item = marker(i, end) { items.append(item) }
                 i = end
             case 92:
                 i += 1
                 guard i < count else { break }
                 guard isLetter(b[i]) else {
                     // A control symbol: `\%`, `\\`, `\{`. A line break stays for the line count.
-                    if b[i] != 10 { i += 1 }
+                    if TeXSourceScan.lineBreakLength(b, at: i) == 0 { i += 1 }
                     continue
                 }
                 let nameStart = i
                 while i < count, isLetter(b[i]) { i += 1 }
-                if equals(nameStart, i, "verb") {
-                    if i < count, b[i] == 42 { i += 1 }
-                    guard i < count, b[i] != 10 else { continue }
-                    let delimiter = b[i]
-                    i += 1
-                    while i < count, b[i] != delimiter, b[i] != 10 { i += 1 }
-                    if i < count, b[i] == delimiter { i += 1 }
+                if let end = TeXSourceScan.literalEnd(b, name: nameStart..<i) {
+                    i = end
                 } else if equals(nameStart, i, "begin") {
                     var open = i
                     while open < count, isBlank(b[open]) { open += 1 }
                     guard open < count, b[open] == 123 else { continue }
                     var close = open + 1
-                    while close < count, b[close] != 125, b[close] != 10 { close += 1 }
+                    while close < count, b[close] != 125, TeXSourceScan.lineBreakLength(b, at: close) == 0 { close += 1 }
                     guard close < count, b[close] == 125,
                           MathSourceScanner.verbatimEnvironments.contains(string(open + 1, close)) else { continue }
                     let marker = Array(("\\end{" + string(open + 1, close) + "}").utf8)
                     var j = close + 1
                     while j < count {
-                        if b[j] == 10 { line += 1 }
+                        if b[j] == 13 || (b[j] == 10 && b[j - 1] != 13) { line += 1 }
                         if b[j] == 92, j + marker.count <= count,
                            (1..<marker.count).allSatisfy({ b[j + $0] == marker[$0] }) {
                             j += marker.count

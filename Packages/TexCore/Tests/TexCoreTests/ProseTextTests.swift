@@ -39,6 +39,15 @@ final class ProseTextTests: XCTestCase {
         XCTAssertEqual(prose(source), ["Before", "middle", "after"])
     }
 
+    func testInlineListingsAreNotProseAndAnUnclosedVerbEndsAtItsLine() {
+        for terminator in ["\n", "\r", "\r\n"] {
+            let source = "Before \\lstinline|code tpyo| \\lstinline[x]{more code} middle \\verb|unclosed"
+                + terminator + "next line"
+            XCTAssertEqual(prose(source), ["Before", "middle", "next", "line"], terminator.debugDescription)
+            XCTAssertEqual(ProseText.wordCount(source), 4, terminator.debugDescription)
+        }
+    }
+
     func testWordCountCountsProseWordsOnly() {
         let source = "\\documentclass{article}\n\\usepackage{graphicx}\n\\begin{document}\n"
             + "\\section{Introduction}\\label{sec:intro}\n"
@@ -105,5 +114,7 @@ final class ProseTextTests: XCTestCase {
             + "\\includegraphics{fig}\\includeonly{x}\n\\begin{document}\n\\input{chapter}\n"
         XCTAssertEqual(ProseText.preambleInputs(source), ["macros", "defs/style.tex", "after-escaped"])
         XCTAssertTrue(ProseText.preambleInputs("\\input{body}").contains("body"))
+        // A `%` printed by `\verb` starts no comment.
+        XCTAssertEqual(ProseText.preambleInputs("\\verb|%| \\input{shown}\n\\lstinline{%}% \\input{hidden}"), ["shown"])
     }
 }

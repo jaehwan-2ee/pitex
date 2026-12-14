@@ -621,7 +621,10 @@ final class PiAgentProcess: AgentSession, @unchecked Sendable {
             didFinish = true
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
             stderrPipe.fileHandleForReading.readabilityHandler = nil
-            let remaining = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            // A tool's background job may still hold stdout: take what is
+            // there for up to a second, then let go of the pipe.
+            let remaining = PipeDrain.drain(stdoutPipe.fileHandleForReading.fileDescriptor, until: .now + .seconds(1))
+            try? stdoutPipe.fileHandleForReading.close()
             if !remaining.isEmpty {
                 emitStdoutLines(stdoutAssembler.append(remaining))
             }

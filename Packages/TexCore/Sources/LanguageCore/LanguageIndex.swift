@@ -530,7 +530,7 @@ private enum LanguageParser {
         ]
         while index < bytes.count {
             if bytes[index] == 37 {
-                while index < bytes.count, bytes[index] != 10, bytes[index] != 13 { index += 1 }
+                index = TeXSourceScan.contentEnd(bytes, from: index)
                 continue
             }
             guard bytes[index] == 92 else { index += 1; continue }
@@ -544,13 +544,8 @@ private enum LanguageParser {
                 index += 1
             }
             let command = text(bytes, nameStart, index)
-            if command == "verb" {
-                if index < bytes.count {
-                    let delimiter = bytes[index]
-                    index += 1
-                    while index < bytes.count, bytes[index] != delimiter, bytes[index] != 10, bytes[index] != 13 { index += 1 }
-                    if index < bytes.count, bytes[index] == delimiter { index += 1 }
-                }
+            if let end = TeXSourceScan.literalEnd(bytes, name: nameStart..<index) {
+                index = end
                 continue
             }
             if definitionCommands.contains(command) {

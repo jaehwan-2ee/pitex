@@ -466,7 +466,12 @@ do {
         .replacingOccurrences(of: "DeterministicTeXLexer", with: "BaselineTeXLexer")
     let path = "Mac/Sources/Features/SyntaxHighlighting.swift"
     let current = try read(path)
+    // The editor helpers the spliced sources call, from LanguageCore, TexDomain and EditorFeature.
     let editorText = stripImports(try read("Packages/TexApp/Sources/EditorMacAdapter/EditorText.swift"))
+        + "\n" + stripImports(try read("Packages/TexCore/Sources/LanguageCore/TeXSourceScan.swift"))
+            + "\n" + stripImports(try read("Packages/TexCore/Sources/TexDomain/TeXLineEnd.swift"))
+            + "\n" + stripImports(try read("Packages/TexApp/Sources/EditorFeature/TeXCode.swift"))
+            + "\n" + stripImports(try read("Packages/TexApp/Sources/EditorFeature/LineBlock.swift")) + "\n"
     let folding = try slice(read("Mac/Sources/Features/EditorFolding.swift"), from: "struct FoldRegion", to: "/// Paints the reference editor")
     let prior = try read("Fixtures/baselines/v1.4.2/\(path).txt")
         .replacingOccurrences(of: "SyntaxHighlighter", with: "BaselineSyntaxHighlighter")

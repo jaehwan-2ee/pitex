@@ -496,6 +496,18 @@ extension WorkspaceModel {
         requestEmbeddedPreviewFlush()
     }
 
+    /// A build input changed without passing through the active editor's
+    /// snapshot hook: a background tab adopted disk text, or a disk
+    /// transform (Replace All, a TODO or bibliography edit) rewrote a file
+    /// no tab holds. It counts as an edit, so the preview carrying it rises
+    /// above the final-build floor and a live preview rebuilds. The active
+    /// document's own change is counted by `noteLiveCompileEdit`, never here.
+    func noteBackgroundInputEdit(_ relativePath: String) {
+        guard BuildInputs.contains(relativePath), documentSnapshot?.path.rawValue != relativePath else { return }
+        noteEmbeddedPreviewEdit()
+        performLiveRequests(liveScheduler.noteEdit(nowMs: Self.nowMs()))
+    }
+
     /// Something besides an edit needs streaming: arms — never extends —
     /// the coalescing window. Callers: save, document close, disk events of
     /// open files (their watchers), agent completion/remote pull, rescan.

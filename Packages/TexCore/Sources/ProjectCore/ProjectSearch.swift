@@ -1,4 +1,5 @@
 import Foundation
+import TexDomain
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -62,9 +63,14 @@ public struct SearchHits: Hashable, Sendable {
 
 public enum ProjectSearchError: Error, Equatable, Sendable {
     case invalidPattern(String)
+    /// Replacing would leave more than `ProjectSearch.maxTextBytes`; nothing was built past the limit.
+    case resultTooLarge
 }
 
 public enum ProjectSearch {
+    /// The most UTF-8 bytes a project source may hold and still open (the reader's limit).
+    public static let maxTextBytes = 32 * 1024 * 1024
+
     /// Project search's file fields, compiled once per search. Each field is
     /// a comma-separated list of globs over the project-relative path,
     /// compared case-insensitively: `*` and `?` stay inside one folder and
@@ -222,21 +228,38 @@ public enum ProjectSearch {
     }
 
     /// Regex mode expands the template with `expand`; literal mode inserts `replacement` verbatim.
-    public static func replaceAll(_ text: String, options: SearchOptions, with replacement: String) throws -> (text: String, count: Int) {
+    /// Throws `resultTooLarge` as soon as the output would pass `maxBytes`
+    /// UTF-8 bytes, so a file that could no longer be opened is never built.
+    public static func replaceAll(
+        _ text: String, options: SearchOptions, with replacement: String, maxBytes: Int = maxTextBytes
+    ) throws -> (text: String, count: Int) {
         guard let regex = try compileRegex(options) else { return (text, 0) }
         let ns = text as NSString
         // A Swift string: appending to NSMutableString grows quadratically with non-ASCII text on Linux.
         var output = ""
-        output.reserveCapacity(text.utf8.count)
-        var last = 0, count = 0
+        output.reserveCapacity(min(text.utf8.count, maxBytes))
+        var last = 0, count = 0, bytes = 0, fits = true
+        func append(_ piece: String) -> Bool {
+            bytes += piece.utf8.count
+            guard bytes <= maxBytes else { return false }
+            output += piece
+            return true
+        }
         forEachReportable(regex, text, ns, wholeWord: options.wholeWord) { result in
-            output += ns.substring(with: NSRange(location: last, length: result.range.location - last))
-            output += options.regex ? expand(replacement, result, ns) : replacement
+            guard append(ns.substring(with: NSRange(location: last, length: result.range.location - last))) else {
+                fits = false
+                return false
+            }
+            let inserted = options.regex ? expand(replacement, result, ns, limit: maxBytes - bytes) : (text: replacement, complete: true)
+            guard inserted.complete, append(inserted.text) else {
+                fits = false
+                return false
+            }
             last = NSMaxRange(result.range)
             count += 1
             return true
         }
-        output += ns.substring(from: last)
+        guard fits, append(ns.substring(from: last)) else { throw ProjectSearchError.resultTooLarge }
         return (output, count)
     }
 
@@ -263,16 +286,16 @@ public enum ProjectSearch {
     /// cut text `…`.
     private static func excerpt(_ before: Substring.UnicodeScalarView, _ shown: String, _ rest: Substring.UnicodeScalarView) -> String {
         let leadLimit = 26, bodyLimit = 200
-        let lead = before.suffix(leadLimit + 1).reversed().prefix { $0 != "\n" }
-        let body = Array(shown.unicodeScalars.prefix(bodyLimit + 1)) + rest.prefix(bodyLimit + 1).prefix { $0 != "\n" }
+        func isBreak(_ scalar: Unicode.Scalar) -> Bool { scalar == "\n" || scalar == "\r" }
+        let lead = before.suffix(leadLimit + 1).reversed().prefix { !isBreak($0) }
+        let body = Array(shown.unicodeScalars.prefix(bodyLimit + 1)) + rest.prefix(bodyLimit + 1).prefix { !isBreak($0) }
         var out = String.UnicodeScalarView()
         if lead.count > leadLimit { out.append("…") }
+        var afterCR = false
         for scalar in lead.prefix(leadLimit).reversed().drop(while: \.properties.isWhitespace) + body.prefix(bodyLimit) {
-            switch scalar {
-            case "\n": out.append("↵")
-            case "\r": break
-            default: out.append(scalar)
-            }
+            // One ↵ per line break, a CRLF included.
+            if !isBreak(scalar) { out.append(scalar) } else if !(afterCR && scalar == "\n") { out.append("↵") }
+            afterCR = scalar == "\r"
         }
         if body.count > bodyLimit { out.append("…") }
         return String(out)
@@ -301,23 +324,31 @@ public enum ProjectSearch {
     /// is literal. `$N` takes the longest digit run naming an existing group, like
     /// ICU; a missing group inserts nothing. Hand-written rather than an ICU
     /// template, where `\` escapes, to match the Rust port.
-    private static func expand(_ template: String, _ result: NSTextCheckingResult, _ ns: NSString) -> String {
+    /// `template` with its `$n`, `${n}` and `$$` filled in from `result`.
+    /// Stops once the text passes `limit` UTF-8 bytes; `complete` is false then.
+    private static func expand(
+        _ template: String, _ result: NSTextCheckingResult, _ ns: NSString, limit: Int
+    ) -> (text: String, complete: Bool) {
         let t = Array(template.utf16)
         func digit(_ i: Int) -> Int? { i < t.count && (0x30...0x39).contains(t[i]) ? Int(t[i] - 0x30) : nil }
         func group(_ n: Int) -> String {
             guard n < result.numberOfRanges, result.range(at: n).location != NSNotFound else { return "" }
             return ns.substring(with: result.range(at: n))
         }
-        var out = "", literal = 0, i = 0
-        while i < t.count {
+        var out = "", bytes = 0, literal = 0, i = 0
+        func add(_ piece: String) {
+            bytes += piece.utf8.count
+            out += piece
+        }
+        while i < t.count, bytes <= limit {
             guard t[i] == 0x24 else {
                 i += 1
                 continue
             }
-            out += String(decoding: t[literal..<i], as: UTF16.self)
+            add(String(decoding: t[literal..<i], as: UTF16.self))
             i += 1
             if i < t.count, t[i] == 0x24 {
-                out += "$"
+                add("$")
                 i += 1
             } else if i < t.count, t[i] == 0x7B, digit(i + 1) != nil {
                 var j = i + 1, n = 0
@@ -326,10 +357,10 @@ public enum ProjectSearch {
                     j += 1
                 }
                 if j < t.count, t[j] == 0x7D {
-                    out += group(n)
+                    add(group(n))
                     i = j + 1
                 } else {
-                    out += "$"
+                    add("$")
                 }
             } else if let first = digit(i) {
                 var n = first
@@ -338,13 +369,14 @@ public enum ProjectSearch {
                     n = n * 10 + d
                     i += 1
                 }
-                out += group(n)
+                add(group(n))
             } else {
-                out += "$"
+                add("$")
             }
             literal = i
         }
-        return out + String(decoding: t[literal...], as: UTF16.self)
+        if bytes <= limit { add(String(decoding: t[literal...], as: UTF16.self)) }
+        return (out, bytes <= limit)
     }
 
     /// `nil` for an empty query, which finds nothing.
@@ -367,7 +399,7 @@ public enum ProjectSearch {
             var line = 1, lineStart = 0, scanned = 0
             var cachedLineStart = -1, cachedPreview = ""
             return collectRegex(text, ns, query: query, limit: limit, replacement: replacement) { location in
-                advanceASCIILines(base: base, from: &scanned, to: location, line: &line, lineStart: &lineStart)
+                advanceASCIILines(base: base, count: bytes.count, from: &scanned, to: location, line: &line, lineStart: &lineStart)
                 let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStart,
                                                cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
                 return (line, lineStart, preview)
@@ -377,26 +409,25 @@ public enum ProjectSearch {
 
         var line = 1, lineStart = 0, scanned = 0
         var cachedLineStart = -1, cachedPreview = ""
+        let breaks = CharacterSet(charactersIn: "\r\n")
+        func nextBreak(from start: Int, to end: Int) -> Int? {
+            let found = ns.rangeOfCharacter(from: breaks, options: .literal, range: NSRange(location: start, length: end - start))
+            return found.location == NSNotFound ? nil : found.location
+        }
         return collectRegex(text, ns, query: query, limit: limit, replacement: replacement) { location in
-            while scanned < location {
-                let nl = ns.range(of: "\n", options: .literal, range: NSRange(location: scanned, length: location - scanned))
-                if nl.location == NSNotFound {
-                    scanned = location
-                    break
+            while scanned < location, let at = nextBreak(from: scanned, to: location) {
+                let next = at + 1 < ns.length ? ns.character(at: at + 1) : nil
+                if TeXLineEnd.isLast(ns.character(at: at), next: next) {
+                    line += 1
+                    lineStart = at + 1
                 }
-                line += 1
-                lineStart = nl.location + 1
-                scanned = lineStart
+                scanned = at + 1
             }
+            scanned = max(scanned, location)
             if lineStart != cachedLineStart {
-                let newline = ns.range(of: "\n", options: .literal, range: NSRange(location: lineStart, length: ns.length - lineStart))
-                var extracted = ns.substring(with: NSRange(
-                    location: lineStart,
-                    length: (newline.location == NSNotFound ? ns.length : newline.location) - lineStart
-                ))
-                while extracted.hasSuffix("\r") { extracted.removeLast() }
+                let end = nextBreak(from: lineStart, to: ns.length) ?? ns.length
                 cachedLineStart = lineStart
-                cachedPreview = extracted
+                cachedPreview = ns.substring(with: NSRange(location: lineStart, length: end - lineStart))
             }
             return (line, lineStart, cachedPreview)
         }
@@ -428,7 +459,8 @@ public enum ProjectSearch {
                 preview: preview
             ))
             if let replacement {
-                let inserted = query.options.regex ? expand(replacement, result, ns) : replacement
+                // The preview shows a short excerpt: expand only that much of a huge capture.
+                let inserted = query.options.regex ? expand(replacement, result, ns, limit: 4096).text : replacement
                 replacements.append(self.preview(text, found[found.count - 1].range, inserted: inserted))
             }
             return true
@@ -472,7 +504,7 @@ public enum ProjectSearch {
                                 let b = base[i]
                                 if b < 0x80 {
                                     scannedUTF16 += 1
-                                    if b == 0x0A {
+                                    if TeXLineEnd.isLast(UInt16(b), next: i + 1 < n ? UInt16(base[i + 1]) : nil) {
                                         line += 1
                                         lineStartByte = i + 1
                                         lineStartUTF16 = scannedUTF16
@@ -552,7 +584,7 @@ public enum ProjectSearch {
                         if count & 0x3FF == 0, Task.isCancelled { break }
                         count += 1
                         if found.count < limit {
-                            advanceASCIILines(base: base, from: &scanned, to: pos, line: &line, lineStart: &lineStart)
+                            advanceASCIILines(base: base, count: n, from: &scanned, to: pos, line: &line, lineStart: &lineStart)
                             let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStart,
                                                            cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
                             found.append(SearchMatch(
@@ -572,23 +604,22 @@ public enum ProjectSearch {
         return (count, found)
     }
 
+    /// Counts the lines TeX ends (`TeXLineEnd`) between `scanned` and `target`.
     @inline(__always)
     private static func advanceASCIILines(
         base: UnsafePointer<UInt8>,
+        count: Int,
         from scanned: inout Int,
         to target: Int,
         line: inout Int,
         lineStart: inout Int
     ) {
         while scanned < target {
-            guard let nl = memchr(base + scanned, 0x0A, target - scanned) else {
-                scanned = target
-                return
+            if TeXLineEnd.isLast(UInt16(base[scanned]), next: scanned + 1 < count ? UInt16(base[scanned + 1]) : nil) {
+                line += 1
+                lineStart = scanned + 1
             }
-            let next = (UnsafeRawPointer(nl) - UnsafeRawPointer(base)) + 1
-            line += 1
-            lineStart = next
-            scanned = next
+            scanned += 1
         }
     }
 
@@ -601,17 +632,9 @@ public enum ProjectSearch {
         cachedPreview: inout String
     ) -> String {
         if lineStart == cachedLineStart { return cachedPreview }
-        let lineEnd: Int
-        if lineStart < bytes.count, let nl = memchr(base + lineStart, 0x0A, bytes.count - lineStart) {
-            lineEnd = UnsafeRawPointer(nl) - UnsafeRawPointer(base)
-        } else {
-            lineEnd = bytes.count
-        }
-        var trimmedEnd = lineEnd
-        while trimmedEnd > lineStart && base[trimmedEnd - 1] == 0x0D {
-            trimmedEnd -= 1
-        }
-        let preview = String(decoding: bytes[lineStart..<trimmedEnd], as: UTF8.self)
+        var lineEnd = lineStart
+        while lineEnd < bytes.count, !TeXLineEnd.isBreak(UInt16(base[lineEnd])) { lineEnd += 1 }
+        let preview = String(decoding: bytes[lineStart..<lineEnd], as: UTF8.self)
         cachedLineStart = lineStart
         cachedPreview = preview
         return preview

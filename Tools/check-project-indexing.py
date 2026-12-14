@@ -20,6 +20,7 @@ products = Path(sys.argv[1]).resolve()
 check = r'''
 import AppKit
 import AppPorts
+import BuildCore
 import Darwin
 import Foundation
 import LanguageCore
@@ -480,6 +481,88 @@ import ProjectCore
                 "Read-only Save wrote main.tex or gave no reason: \(String(describing: saveProblem))")
         // The edit stays unsaved, so the model is not closed: closing would ask about it.
         print("PASS a mode-0444 main.tex opens read-only and refuses Save, Replace All, TODO edits and Rename Label")
+
+        // R5M-05: the Apple Foundation Models tools never wait on a pipe or a
+        // child left holding the output, and never replace text they did not see.
+        let fmRoot = root.appendingPathComponent("applefm", isDirectory: true)
+        try fm.createDirectory(at: fmRoot, withIntermediateDirectories: true)
+        let fmTools = AppleFMProjectTools(root: fmRoot)
+        require(mkfifo(fmRoot.appendingPathComponent("pipe.tex").path, 0o644) == 0, "mkfifo failed")
+        require(fmTools.read("pipe.tex").1, "Reading a FIFO must fail at once")
+        require(!fmTools.write("new.tex", contents: "a").1 && disk(fmRoot.appendingPathComponent("new.tex")) == "a", "A new file is written")
+        let fmOld = fmRoot.appendingPathComponent("old.tex")
+        try "disk".write(to: fmOld, atomically: true, encoding: .utf8)
+        require(fmTools.write("old.tex", contents: "x").1 && disk(fmOld) == "disk", "A file never read is not replaced")
+        require(fmTools.read("old.tex") == ("disk", false) && !fmTools.write("old.tex", contents: "x").1 && disk(fmOld) == "x",
+                "A file read first is replaced")
+        try "edited".write(to: fmOld, atomically: true, encoding: .utf8)
+        require(fmTools.write("old.tex", contents: "y").1 && disk(fmOld) == "edited", "An edit made since the read is kept")
+        let fmStart = Date()
+        let big = await fmTools.command("head -c 200000 /dev/zero | tr '\\0' a") { _ in }
+        require(!big.1 && big.0 == String(repeating: "a", count: AppleFMProjectTools.outputLimit), "Large output is cut, not deadlocked: \(big.0.count)")
+        let lingering = await fmTools.command("sleep 60 & echo started") { _ in }
+        require(lingering == ("started\n", false), "A backgrounded child does not hold the result: \(lingering)")
+        require(Date().timeIntervalSince(fmStart) < 15, "The commands took \(Date().timeIntervalSince(fmStart)) s")
+        final class RunBox: @unchecked Sendable { var run: Task<BuildCore.ProcessResult, Error>? }
+        let box = RunBox()
+        let slow = Task { await fmTools.command("sleep 20") { if let run = $0 { box.run = run } } }
+        try await waitUntil("command tracked") { box.run != nil }
+        box.run?.cancel()
+        let cancelled = await slow.value
+        require(cancelled == ("The turn was cancelled.", true), "Aborting the turn stops the command: \(cancelled)")
+        print("PASS Apple Foundation Models tools: no FIFO wait, no unseen overwrite, bounded output, lingering child and abort")
+
+        // R5M-10: a same-size rewrite of a closed chapter that puts its old
+        // modification time back is scanned again for TODOs.
+        let stampRoot = realRoot.appendingPathComponent("stamps", isDirectory: true)
+        try fm.createDirectory(at: stampRoot, withIntermediateDirectories: true)
+        let stampMain = stampRoot.appendingPathComponent("main.tex")
+        let stampChapter = stampRoot.appendingPathComponent("chapter.tex")
+        try "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n".write(to: stampMain, atomically: true, encoding: .utf8)
+        try "% TODO: aaaa\n".write(to: stampChapter, atomically: true, encoding: .utf8)
+        let oldDate = Date(timeIntervalSince1970: 1_600_000_000)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: stampChapter.path)
+        // Past the clock tick the stamps settle in, so the scan is kept.
+        try await Task.sleep(for: .milliseconds(2_500))
+        let stamped = WorkspaceModel()
+        await stamped.open(stampMain)
+        func stampedTodos() -> [String] { stamped.todoItems.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) } }
+        waitState = { "todos=\(stampedTodos())" }
+        try await waitUntil("first TODO scan") { stampedTodos() == ["aaaa"] }
+        await stamped.rescanProjectNow()
+        try await Task.sleep(for: .milliseconds(300))
+        let handle = try FileHandle(forWritingTo: stampChapter)
+        try handle.write(contentsOf: Data("% TODO: bbbb\n".utf8))
+        try handle.close()
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: stampChapter.path)
+        await stamped.rescanProjectNow()
+        try await waitUntil("TODO rescan after a same-size, same-mtime rewrite") { stampedTodos() == ["bbbb"] }
+        await stamped.close()
+        print("PASS a same-size rewrite with its old modification time is scanned again")
+
+        // Replace All whose result would pass the reader's limit names the
+        // closed file as too large and leaves its bytes as they were.
+        let largeRoot = realRoot.appendingPathComponent("large", isDirectory: true)
+        try fm.createDirectory(at: largeRoot, withIntermediateDirectories: true)
+        let largeMain = largeRoot.appendingPathComponent("main.tex")
+        try "\\documentclass{article}\n\\begin{document}\nsmall\n\\end{document}\n".write(to: largeMain, atomically: true, encoding: .utf8)
+        let largeFile = largeRoot.appendingPathComponent("big.tex")
+        try (Data(repeating: 0x61, count: 17 * 1024 * 1024) + Data("\nBIGMARK\n".utf8)).write(to: largeFile)
+        let largeBefore = try Data(contentsOf: largeFile)
+        let large = WorkspaceModel()
+        await large.open(largeMain)
+        await large.previewProjectReplace(SearchOptions(query: "BIGMARK", caseSensitive: true),
+                                          with: String(repeating: "b", count: 16 * 1024 * 1024))
+        require(large.projectReplacePreview?.approved.map(\.lastPathComponent) == ["big.tex"],
+                "Replace All preview must list big.tex: \(String(describing: large.projectReplacePreview?.approved))")
+        await large.confirmProjectReplace()
+        // No strings bundle here: the key comes back, so compare the formatted text the app builds.
+        let tooLargeNote = String(format: String(localized: "project.write_too_large"), "big.tex")
+        require(large.projectSearchNote?.contains(tooLargeNote) == true,
+                "Replace All past the limit gave no too-large reason: \(String(describing: large.projectSearchNote))")
+        require((try Data(contentsOf: largeFile)) == largeBefore, "Replace All past the limit changed big.tex")
+        await large.close()
+        print("PASS Replace All past the reader's limit names the file and leaves it unchanged")
 
         print(String(format: "PASS parseTodos (%.2f ms), warm 250-file resolver (%.2f ms), and off-actor workspace settle", todoMs, warmMs))
         fflush(nil)

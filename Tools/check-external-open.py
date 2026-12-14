@@ -8,7 +8,9 @@ then runs LaunchServices launches with configuration only through
 (running app gets `/usr/bin/open -a` requests), cold (the file rides in
 with the launch), cold-restore (explicit file must beat a seeded recent),
 welcome (a bare launch stays empty despite saved restore preferences),
-and an actual quit/relaunch after opening two projects. It
+an actual quit/relaunch after opening two projects, batch (two projects
+routed together) and batch-cold (a launch with both), and update-cancel /
+update-relaunch (an update's relaunch follows only a quit that goes through). It
 asserts workspace count, the requested document, window visibility/key
 and app activation without any Dock click or mocked activation APIs.
 
@@ -29,6 +31,7 @@ products = Path(sys.argv[1]).resolve()
 
 check = r'''
 import AppKit
+import DocumentSessionCore
 import SwiftUI
 
 /// Set by the injected applicationDidFinishLaunching hook — plain
@@ -45,6 +48,8 @@ enum LaunchFlag {
     static let mode = ProcessInfo.processInfo.environment["PITEX_CHECK_MODE"] ?? "warm"
 
     static func run() async {
+        // An update relaunch opens the bundle with no check environment: stay idle.
+        guard !root.isEmpty else { return }
         func require(_ condition: Bool, _ message: String) {
             guard condition else { print("FAIL", message); fflush(nil); exit(1) }
         }
@@ -112,6 +117,70 @@ enum LaunchFlag {
             fflush(nil)
             NSApp.quitFromRunLoop()
             return
+        }
+
+        // MAC-35: the relaunch an update asks for belongs to its quit. A
+        // cancelled quit drops it (the Python side sees no reopen after the
+        // later ordinary quit); a quit that goes through reopens the bundle.
+        if mode.starts(with: "update-") {
+            require(await until { WorkspaceWindows.live.contains { $0.window != nil } },
+                    "\(mode): app must produce its initial window — \(diagnostics())")
+            let workspace = WorkspaceWindows.live[0]
+            if mode == "update-cancel" {
+                WorkspaceWindows.route(URL(fileURLWithPath: "\(root)/A/main.tex"))
+                require(await until { ready(workspace) && workspace.activeDocumentURL?.lastPathComponent == "main.tex" },
+                        "update-cancel: A must open — \(diagnostics())")
+                guard let textView = workspace.environment?.editor.textView else {
+                    require(false, "update-cancel: no editor")
+                    return
+                }
+                let start = NSRange(location: 0, length: 0)
+                require(textView.shouldChangeText(in: start, replacementString: "% unsaved\n"), "update-cancel: edit refused")
+                textView.replaceCharacters(in: start, with: "% unsaved\n")
+                textView.didChangeText()
+                require(await until { workspace.documentSaveState == .dirty }, "update-cancel: the edit must stay unsaved")
+                workspace.saveChangesChoice = { _ in .cancel }
+                UpdateRelaunch.requested = true
+                NSApp.quitFromRunLoop()
+                require(await until { !UpdateRelaunch.requested && !PitexAppDelegate.terminationIsInFlight },
+                        "update-cancel: Cancel in the unsaved-changes prompt must drop the relaunch")
+                workspace.saveChangesChoice = { _ in .discard }
+            } else {
+                UpdateRelaunch.requested = true
+            }
+            print("PASS \(mode): the relaunch follows the quit that goes through")
+            print("CHECK_COMPLETE")
+            fflush(nil)
+            NSApp.quitFromRunLoop()
+            return
+        }
+
+        // MAC-34: two unrelated projects delivered together. `batch` routes
+        // them in one main-actor turn as the delegate does, while one empty
+        // window is live; `batch-cold` launches with both files, before any
+        // window exists. Each project opens once, in its own window.
+        if mode.starts(with: "batch") {
+            let projects = ["\(root)/A", "\(root)/B"]
+            if mode == "batch" {
+                require(await until { WorkspaceWindows.live.contains { $0.window != nil } },
+                        "batch: app must produce its initial window — \(diagnostics())")
+                require(WorkspaceWindows.live.count == 1 && WorkspaceWindows.live[0].acceptsNewProject,
+                        "batch: the initial window must be empty — \(diagnostics())")
+                projects.forEach { WorkspaceWindows.route(URL(fileURLWithPath: $0 + "/main.tex")) }
+            }
+            for project in projects {
+                require(await until { owning(project).map { ready($0) && $0.activeDocumentURL?.lastPathComponent == "main.tex" } == true },
+                        "\(mode): \(project) never opened — \(diagnostics())")
+            }
+            // Let a losing open, if any, finish replacing a window.
+            try? await Task.sleep(for: .milliseconds(1500))
+            let owners = projects.map(owning)
+            require(owners.allSatisfy { $0.map(ready) == true } && owners[0] !== owners[1] && WorkspaceWindows.live.count == 2,
+                    "\(mode): each project must stay open in its own window — \(diagnostics())")
+            print("PASS \(mode): two projects delivered together open once each, in two windows")
+            print("CHECK_COMPLETE")
+            fflush(nil)
+            exit(0)
         }
 
         // Cold modes launch WITH A/main.tex — the ONLY delivery is the
@@ -516,9 +585,9 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
             "        fflush(nil)")
         .replace("            owner.reveal(url)",
             "            print(\"TRACE route->owner\")\n            fflush(nil)\n            owner.reveal(url)")
-        .replace("            empty.present()\n            Task { await empty.open(url) }",
+        .replace("            empty.present()\n            empty.claimAndOpen(url)",
             "            print(\"TRACE route->empty\")\n            fflush(nil)\n"
-            "            empty.present()\n            Task { await empty.open(url) }")
+            "            empty.present()\n            empty.claimAndOpen(url)")
         .replace("            openWindow(value: WindowOpenRequest(url: url))",
             "            print(\"TRACE route->openWindow\")\n            fflush(nil)\n"
             "            openWindow(value: WindowOpenRequest(url: url))")
@@ -555,7 +624,7 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
             "        return byWindow\n"
             "            ?? focusedWorkspace\n"
             "            ?? WorkspaceWindows.unfocused"))
-    for marker in ("TRACE delegate-open", "TRACE onOpenURL", "TRACE untitled", "TRACE route",
+    for marker in ("TRACE delegate-open", "TRACE onOpenURL", "TRACE untitled", "TRACE route", "TRACE route->empty",
                    "TRACE onAppear", "TRACE performClose", "TRACE cmd-resolve", "TRACE close-button"):
         assert marker in patched, f"trace injection missed: {marker}"
 
@@ -636,7 +705,7 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
         assert signed and signed.group(1) == identifier
         return app
 
-    def run_mode(mode, app=None, identifier=None):
+    def run_mode(mode, app=None, identifier=None, kill_after=True):
         identifier = identifier or f"test.pitex.external-open.{os.getpid()}.{mode}"
         app = app or make_bundle(mode, identifier)
         # No CheckMain — pin the isolation keys into this bundle's fresh
@@ -668,6 +737,8 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
                    "--env", f"PITEX_CHECK_MODE={mode}"]
         if mode.startswith("cold"):
             command += ["-a", str(app), str(fixture / "A/main.tex")]
+        elif mode == "batch-cold":
+            command += ["-a", str(app), str(fixture / "A/main.tex"), str(fixture / "B/main.tex")]
         else:
             command += [str(app)]
         # Every mode ends by itself (exit or a native quit): the app must be
@@ -686,7 +757,9 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
                 print(f"FAIL: {mode} was still running {'20 s after CHECK_COMPLETE' if completed else 'after 180 s'}")
                 launcher.kill()
         finally:
-            subprocess.run(["/usr/bin/pkill", "-f", str(app)], check=False)
+            # An update mode leaves a relaunch for the caller to observe.
+            if kill_after or launcher.poll() is None:
+                subprocess.run(["/usr/bin/pkill", "-f", str(app)], check=False)
             for log in (out_log, err_log):
                 if log.exists():
                     print(f"--- {mode}: {log.name} ---")
@@ -697,7 +770,7 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
 
     # warm first (running-app open -a), then the launch-time deliveries —
     # a mode that fails must not hide the evidence from the others.
-    modes = ("warm", "cold", "cold-restore", "welcome")
+    modes = ("warm", "cold", "cold-restore", "welcome", "batch", "batch-cold")
     failures = [mode for mode in modes if not run_mode(mode)]
     # Reuse the exact app bundle and defaults domain across a native quit.
     # No preferences or saved window state are cleared between launches.
@@ -705,6 +778,22 @@ with tempfile.TemporaryDirectory(prefix="pitex-open-", dir="/tmp") as directory:
     app = make_bundle("relaunch", identifier)
     for mode in ("relaunch-seed", "relaunch"):
         if not run_mode(mode, app, identifier):
+            failures.append(mode)
+    # MAC-35: after the cancelled quit, the ordinary quit must not reopen
+    # the app; the update quit that goes through must, exactly then.
+    for mode, expect_reopen in (("update-cancel", False), ("update-relaunch", True)):
+        identifier = f"test.pitex.external-open.{os.getpid()}.{mode}"
+        app = make_bundle(mode, identifier)
+        completed = run_mode(mode, app, identifier, kill_after=False)
+        executable = str(app / "Contents/MacOS/check")
+        reopened = False
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not reopened:
+            reopened = subprocess.run(["/usr/bin/pgrep", "-f", executable], capture_output=True).returncode == 0
+            time.sleep(0.5)
+        subprocess.run(["/usr/bin/pkill", "-f", str(app)], check=False)
+        print(f"[diag] {mode}: reopened={reopened}")
+        if not completed or reopened != expect_reopen:
             failures.append(mode)
     if failures:
         sys.exit("FAIL: no CHECK_COMPLETE or no exit from: " + ", ".join(failures))

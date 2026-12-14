@@ -126,6 +126,7 @@ import BuildFeature
 import Combine
 import Darwin
 import PDFKit
+import ProjectCore
 import SwiftUI
 import SyncTeXCore
 import TexDomain
@@ -477,8 +478,16 @@ enum LaunchFlag {
         // C30-force-unopened(agent): refreshAfterAgentActivity() runs processDiskChange for EVERY open session (a mapped read of main.tex), so it is a loop
         // trigger on OLD: it runs here, after C30-loop (rule v1.4).
         let agentQ0 = checkQCount
-        c30Write("\\section{Omega}\nTailBaseMarker C30TailB\\par\\newpage\nLastPageText\\par\n", to: tail)
+        // RF-03: a turn that wrote nothing counts no edit, so it never lifts a
+        // live preview over a final build; one whose tools wrote tail.tex does.
+        let agentRevision0 = workspace.embeddedPreview.ledger.editRevision
         await workspace.refreshAfterAgentActivity()
+        c30Expect(workspace.embeddedPreview.ledger.editRevision == agentRevision0,
+                  "RF-03: a read-only agent turn counts no edit", applies: ["b", "c"])
+        c30Write("\\section{Omega}\nTailBaseMarker C30TailB\\par\\newpage\nLastPageText\\par\n", to: tail)
+        await workspace.refreshAfterAgentActivity(changed: ["tail.tex"])
+        c30Expect(workspace.embeddedPreview.ledger.editRevision > agentRevision0,
+                  "RF-03: an agent write to the unopened tail.tex counts as an edit", applies: ["b", "c"])
         c30Expect(await until(30) { c30PDFHas("C30TailB") }, "C30-force-unopened(agent): refreshAfterAgentActivity() sent the changed UNOPENED tail.tex (C30TailB <= 30 s)")
         c30Expect(checkQCount - agentQ0 >= 1, "C30-force-unopened(agent): Q grew by \(checkQCount - agentQ0) (>= 1: a forced flush)")
         await c30Settle("after-agent")
@@ -1061,6 +1070,55 @@ enum LaunchFlag {
                 && pdfText(workspace.retainedPDF!.data).contains("DuringBuildEdit")
         }, "during-build edit never produced an eligible complete preview")
         stage("S3c ok: edit during manual build resolved per floor")
+
+        // --- S3d (MAC-27): after a final build, a Replace All that changes
+        // only the included tail.tex counts as an edit, so its preview rises
+        // above the final floor: first with tail.tex closed, then with it
+        // open in a background tab.
+        await workspace.startBuild()
+        require(await until(15) {
+            if case .building = workspace.buildState { return true }; return false
+        }, "third manual build never entered its actual build phase")
+        require(await until(120) {
+            if case .succeeded = workspace.buildState { return workspace.retainedPDF?.isFinalOutput == true }; return false
+        }, "third manual build did not show its final PDF: \(workspace.buildState)")
+        let tailFile = project.appendingPathComponent("tail.tex")
+        func tailEntry() -> URL? {
+            workspace.projectFiles.first { $0.resolvingSymlinksInPath().standardizedFileURL.path
+                == tailFile.resolvingSymlinksInPath().standardizedFileURL.path }
+        }
+        func replaceInTail(_ old: String, _ new: String, _ label: String) async {
+            let floor = workspace.embeddedPreview.ledger.finalFloor ?? 0
+            await workspace.previewProjectReplace(SearchOptions(query: old, caseSensitive: true), with: new)
+            require(workspace.projectReplacePreview?.approved.map(\.lastPathComponent) == ["tail.tex"],
+                    "\(label): Replace All must touch only tail.tex, got \(String(describing: workspace.projectReplacePreview?.approved))")
+            await workspace.confirmProjectReplace()
+            require(diskText("tail.tex").contains(new), "\(label): Replace All did not write tail.tex")
+            require(workspace.embeddedPreview.ledger.editRevision > floor,
+                    "\(label): the tail.tex change is not above the final floor \(floor)")
+            require(await until(60) {
+                workspace.retainedPDF?.isEmbeddedPreview == true && pdfText(workspace.retainedPDF!.data).contains(new)
+            }, "\(label): the preview never showed the Replace All in tail.tex")
+        }
+        require(!workspace.registeredSessions.contains { $0.path.rawValue == "tail.tex" }, "S3d: tail.tex must start closed")
+        await replaceInTail("TailBaseMarker", "TailClosedReplaced", "closed tail.tex")
+        stage("S3d-closed ok: Replace All in a closed input previews over the final PDF")
+        await workspace.startBuild()
+        require(await until(15) {
+            if case .building = workspace.buildState { return true }; return false
+        }, "fourth manual build never entered its actual build phase")
+        require(await until(120) {
+            if case .succeeded = workspace.buildState { return workspace.retainedPDF?.isFinalOutput == true }; return false
+        }, "fourth manual build did not show its final PDF: \(workspace.buildState)")
+        guard let tailListed = tailEntry(), let mainListed = workspace.activeDocumentURL else {
+            require(false, "S3d: tail.tex is not a project file"); return
+        }
+        await workspace.activateDocument(tailListed)
+        await workspace.activateDocument(mainListed)
+        require(workspace.activeDocumentURL == mainListed && workspace.registeredSessions.contains { $0.path.rawValue == "tail.tex" },
+                "S3d: tail.tex must be open in a background tab")
+        await replaceInTail("TailClosedReplaced", "TailOpenReplaced", "background tail.tex")
+        stage("S3d-open ok: Replace All in a background tab previews over the final PDF")
 
         // --- S4: SyncTeX on the coherent preview -----------------------
         insert("\nSyncProbeEdit\\par\n")

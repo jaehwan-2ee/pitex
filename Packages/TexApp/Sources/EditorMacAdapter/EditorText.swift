@@ -1,3 +1,4 @@
+import EditorFeature
 import Foundation
 
 public struct LineCommentEdit: Equatable {
@@ -134,7 +135,7 @@ enum EditorText {
         let markerEnd = markerStart + 5
         guard markerEnd <= caret, nsText.substring(with: NSRange(location: markerStart, length: 5)) == "\\item",
               markerEnd == lineEnd || !(0x41...0x5A ~= nsText.character(at: markerEnd) || 0x61...0x7A ~= nsText.character(at: markerEnd)),
-              let environment = innermostEnvironment(nsText, before: caret), listEnvironments.contains(environment)
+              let environment = TeXCode.innermostEnvironment(nsText.substring(to: caret)), listEnvironments.contains(environment)
         else { return nil }
         let rest = nsText.substring(with: NSRange(location: markerEnd, length: lineEnd - markerEnd))
         if rest.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -147,64 +148,12 @@ enum EditorText {
                              selection: NSRange(location: caretAfter, length: 0))
     }
 
-    /// The innermost `\begin{…}` still open before `end`, skipping `%`
-    /// comments; an `\end` closes its matching `\begin` and anything left open inside it.
-    private static func innermostEnvironment(_ text: NSString, before end: Int) -> String? {
-        var open: [String] = []
-        var index = 0
-        while index < end {
-            switch text.character(at: index) {
-            case 0x25: // %
-                while index < end, text.character(at: index) != 0x0A { index += 1 }
-            case 0x5C: // backslash
-                let tail = NSRange(location: index + 1, length: end - index - 1)
-                let begin = text.range(of: "begin{", options: .anchored, range: tail)
-                let group = begin.location != NSNotFound ? begin : text.range(of: "end{", options: .anchored, range: tail)
-                if group.location != NSNotFound {
-                    let nameRange = NSRange(location: NSMaxRange(group), length: end - NSMaxRange(group))
-                    let close = text.rangeOfCharacter(from: CharacterSet(charactersIn: "}\n"), options: [], range: nameRange)
-                    if close.location != NSNotFound, text.character(at: close.location) == 0x7D {
-                        let name = text.substring(with: NSRange(location: nameRange.location, length: close.location - nameRange.location))
-                        if begin.location != NSNotFound {
-                            open.append(name)
-                        } else if let match = open.lastIndex(of: name) {
-                            open.removeSubrange(match...)
-                        }
-                        index = close.location + 1
-                        continue
-                    }
-                }
-                // Skips the escaped character, so `\%` starts no comment.
-                index += 2
-            default:
-                index += 1
-            }
-        }
-        return open.last
-    }
-
     static func lineCommentEdit(text: String, selection: NSRange) -> LineCommentEdit {
         let nsText = text as NSString
         let location = min(max(selection.location, 0), nsText.length)
         let length = min(max(selection.length, 0), nsText.length - location)
         let lineRange = nsText.lineRange(for: NSRange(location: location, length: length))
-        let block = nsText.substring(with: lineRange)
-        let lines = block.components(separatedBy: "\n")
-        let contentLines = lines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        let allCommented = !contentLines.isEmpty && contentLines.allSatisfy {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("%")
-        }
-        let transformed = lines.map { line -> String in
-            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { return line }
-            if allCommented {
-                guard let percentIndex = line.firstIndex(of: "%") else { return line }
-                var result = line
-                result.remove(at: percentIndex)
-                if result.first == " " { result.removeFirst() }
-                return result
-            }
-            return "%" + line
-        }.joined(separator: "\n")
+        let transformed = LineBlock.toggledComment(nsText.substring(with: lineRange))
         return LineCommentEdit(range: lineRange, replacement: transformed)
     }
 
@@ -237,12 +186,7 @@ enum EditorText {
         let length = min(max(selection.length, 0), nsText.length - location)
         let clamped = NSRange(location: location, length: length)
         let lineRange = nsText.lineRange(for: clamped)
-        let replacement = nsText.substring(with: lineRange).components(separatedBy: "\n").map { line -> String in
-            guard !line.trimmingCharacters(in: .newlines).isEmpty else { return line }
-            guard outdent else { return unit + line }
-            if line.hasPrefix("\t") { return String(line.dropFirst()) }
-            return String(line.dropFirst(line.prefix(max(tabWidth, 1)).prefix { $0 == " " }.count))
-        }.joined(separator: "\n")
+        let replacement = LineBlock.shifted(nsText.substring(with: lineRange), outdent: outdent, unit: unit, tabWidth: tabWidth)
         let newLength = (replacement as NSString).length
         // A multi-line selection becomes the whole shifted block so Tab can repeat.
         if nsText.rangeOfCharacter(from: .newlines, options: [], range: clamped).location != NSNotFound {

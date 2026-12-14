@@ -1,5 +1,10 @@
 import DocumentSessionCore
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import ProjectCore
 import TexDomain
 import XCTest
@@ -52,6 +57,50 @@ final class DocumentSessionPersistenceTests: XCTestCase {
             path: canonicalFile.path
         )
         XCTAssertTrue(registered === reopened)
+    }
+
+    /// MAC-30: a superseded activation can leave a session in the registry
+    /// that no tab claimed. Opening the file again after it changed on disk
+    /// must show the current bytes, never the stale load as clean.
+    func testReopeningARegisteredSessionTakesTheCurrentDiskText() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let registry = DocumentSessionRegistry()
+        let file = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "main"),
+            path: try NormalizedRelativePath(rawValue: "main.tex")
+        )
+        let stale = try await registry.open(projectRoot: root, file: file, diskText: "stale load")
+        let reopened = try await registry.open(projectRoot: root, file: file, diskText: "current disk")
+        XCTAssertTrue(stale === reopened)
+        var snapshot = await reopened.snapshot()
+        XCTAssertEqual(snapshot.text, "current disk")
+        XCTAssertEqual(snapshot.diskBaselineHash, .hashing("current disk"))
+        XCTAssertEqual(snapshot.saveState, .clean)
+
+        // Unchanged disk: nothing moves.
+        let revision = snapshot.revision
+        _ = try await registry.open(projectRoot: root, file: file, diskText: "current disk")
+        snapshot = await reopened.snapshot()
+        XCTAssertEqual(snapshot.revision, revision)
+
+        // An edit is never replaced: the disk change becomes a conflict.
+        try await reopened.apply(.replaceText("typed"), expectedRevision: snapshot.revision)
+        _ = try await registry.open(projectRoot: root, file: file, diskText: "newer disk")
+        snapshot = await reopened.snapshot()
+        XCTAssertEqual(snapshot.text, "typed")
+        XCTAssertEqual(snapshot.saveState, .conflicted)
+        XCTAssertEqual(snapshot.conflict?.observedDisk, .hashing("newer disk"))
+
+        // Normalization-only disk change on a clean session is a change.
+        let other = ProjectFile(
+            documentID: try StableDocumentID(rawValue: "other"),
+            path: try NormalizedRelativePath(rawValue: "other.tex")
+        )
+        let composed = try await registry.open(projectRoot: root, file: other, diskText: "caf\u{E9}")
+        _ = try await registry.open(projectRoot: root, file: other, diskText: "cafe\u{301}")
+        let otherText = await composed.snapshot().text
+        XCTAssertTrue(otherText.sameUTF8("cafe\u{301}"))
     }
 
     func testNonNativeMutationRequiresAndChecksExpectedRevision() async throws {
@@ -668,6 +717,98 @@ final class DocumentSessionPersistenceTests: XCTestCase {
         XCTAssertEqual(Set(remaining), Set(names + [longest, link.lastPathComponent]))
     }
 
+    /// MAC-09: a pipe put where a document was must fail Save and reload
+    /// at once and stay a pipe; a blocking open would hold the mirror's
+    /// write gate until something wrote to it.
+    func testSaveAndLoadRefuseAPipeWithoutWaitingForAWriter() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fifo = root.appendingPathComponent("main.tex")
+        XCTAssertEqual(mkfifo(fifo.path, 0o644), 0)
+        let store = FoundationAtomicDocumentStore()
+
+        XCTAssertEqual(
+            finishesPromptly(unblocking: fifo) { store.save(text: "draft", to: fifo, expectedBaselineHash: .hashing("original")) },
+            .interruptedWrite(path: fifo.path)
+        )
+        XCTAssertEqual(
+            finishesPromptly(unblocking: fifo) { store.save(text: "draft", to: fifo, expectedBaselineHash: .hashing("original"), inside: root) },
+            .interruptedWrite(path: fifo.path)
+        )
+        XCTAssertEqual(
+            finishesPromptly(unblocking: fifo) { store.load(from: fifo, expectedBaselineHash: nil) },
+            .interruptedWrite(path: fifo.path)
+        )
+        let link = root.appendingPathComponent("link.tex")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: fifo)
+        XCTAssertEqual(
+            finishesPromptly(unblocking: fifo) { store.save(text: "draft", to: link, expectedBaselineHash: .hashing("original")) },
+            .interruptedWrite(path: link.path)
+        )
+        var info = stat()
+        XCTAssertEqual(lstat(fifo.path, &info), 0)
+        XCTAssertEqual(info.st_mode & S_IFMT, S_IFIFO)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["link.tex", "main.tex"])
+    }
+
+    func testRegularFileReadRefusesEverythingButARegularFile() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("refs.bib")
+        try Data("@misc{a}".utf8).write(to: file)
+        let fifo = root.appendingPathComponent("pipe.bib")
+        XCTAssertEqual(mkfifo(fifo.path, 0o644), 0)
+        let linkToFifo = root.appendingPathComponent("link.bib")
+        try FileManager.default.createSymbolicLink(at: linkToFifo, withDestinationURL: fifo)
+        let linkToFile = root.appendingPathComponent("alias.bib")
+        try FileManager.default.createSymbolicLink(at: linkToFile, withDestinationURL: file)
+
+        XCTAssertEqual(try RegularFile.read(file), Data("@misc{a}".utf8))
+        XCTAssertEqual(try RegularFile.read(linkToFile), Data("@misc{a}".utf8))
+        for refused in [fifo, linkToFifo, root] {
+            XCTAssertThrowsError(try finishesPromptly(unblocking: fifo) { Result { try RegularFile.read(refused) } }?.get()) {
+                XCTAssertEqual($0 as? RegularFile.ReadError, .notRegularFile, refused.lastPathComponent)
+            }
+        }
+        XCTAssertThrowsError(try RegularFile.read(file, maxBytes: 7)) {
+            XCTAssertEqual($0 as? RegularFile.ReadError, .tooLarge)
+        }
+        XCTAssertEqual(try RegularFile.read(file, maxBytes: 8).count, 8)
+        XCTAssertThrowsError(try RegularFile.read(root.appendingPathComponent("missing.bib"))) {
+            XCTAssertEqual($0 as? RegularFile.ReadError, .system(ENOENT))
+        }
+
+        let folder = open(root.path, O_RDONLY | O_DIRECTORY)
+        defer { close(folder) }
+        XCTAssertEqual(try RegularFile.read(named: "refs.bib", in: folder), Data("@misc{a}".utf8))
+        XCTAssertNil(try RegularFile.read(named: "missing.bib", in: folder))
+        // A link is never followed by name, even to a regular file.
+        XCTAssertThrowsError(try RegularFile.read(named: "alias.bib", in: folder)) {
+            XCTAssertEqual($0 as? RegularFile.ReadError, .notRegularFile)
+        }
+        XCTAssertThrowsError(try finishesPromptly(unblocking: fifo) { Result { try RegularFile.read(named: "pipe.bib", in: folder) } }?.get()) {
+            XCTAssertEqual($0 as? RegularFile.ReadError, .notRegularFile)
+        }
+    }
+
+    /// Runs `body` on a thread and fails the test if it takes over two
+    /// seconds, then opens `fifo` for writing so a blocked reader returns.
+    private func finishesPromptly<T>(unblocking fifo: URL, _ body: @escaping @Sendable () -> T) -> T? {
+        let box = ResultBox<T>()
+        let done = DispatchSemaphore(value: 0)
+        Thread {
+            box.value = body()
+            done.signal()
+        }.start()
+        if done.wait(timeout: .now() + 2) == .timedOut {
+            XCTFail("Blocked on \(fifo.lastPathComponent)")
+            let writer = open(fifo.path, O_WRONLY | O_NONBLOCK)
+            if writer >= 0 { close(writer) }
+            done.wait()
+        }
+        return box.value
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("texspark-tests-\(UUID().uuidString)", isDirectory: true)
@@ -684,4 +825,8 @@ final class DocumentSessionPersistenceTests: XCTestCase {
             initialText: initialText
         )
     }
+}
+
+private final class ResultBox<T>: @unchecked Sendable {
+    var value: T?
 }

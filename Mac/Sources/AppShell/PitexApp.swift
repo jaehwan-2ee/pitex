@@ -523,9 +523,11 @@ final class WorkspaceModel: ObservableObject {
     /// Chapters sharing the same main keep it.
     @Published internal(set) var retainedPDF: RetainedPDF?
     var activeBuildID: BuildID?
-    /// Name (relative to the project root) of the PDF produced by the most
-    /// recent successful build; surfaced to the agent as preview context.
-    internal(set) var latestBuiltPDFName: String?
+    /// The PDF the most recent successful build produced, with its main.
+    internal(set) var latestBuiltPDF: BuiltPDF?
+    /// `latestBuiltPDF`'s project-relative path while its main is the
+    /// current build target; surfaced to the agent as preview context.
+    var latestBuiltPDFName: String? { latestBuiltPDF?.path(for: buildSourceRelativePath()) }
     /// Bottom console tab (Assistant / Terminal / Issues / Build Log).
     @Published var consoleSection: ConsoleSection = .assistant
     /// Left sidebar tab (Outline / Labels / BibTeX).
@@ -577,7 +579,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
     /// document activation doesn't re-read and re-parse every project
-    /// .tex file. Stat-keyed (mtime + size); cleared with the workspace.
+    /// .tex file. Keyed on FileStamp; cleared with the workspace.
     private var resolverDiskCache: [URL: TeXProjectResolver.DiskEntry] = [:]
     /// Recently opened documents/projects, shown in the tab bar's + menu.
     @Published private(set) var recentDocuments: [URL] = []
@@ -630,7 +632,7 @@ final class WorkspaceModel: ObservableObject {
     @Published internal(set) var activeGitHeadText: String?
     /// Project-wide \label keys and .bib citation keys feeding the editor's
     /// native completion. Rebuilt on the structure-refresh cadence through
-    /// mtime-keyed caches — never reparsed per keystroke.
+    /// stat-keyed caches — never reparsed per keystroke.
     @Published private(set) var projectLabels: Set<String> = []
     @Published private(set) var citationKeys: Set<String> = []
     /// Undefined references and citations, duplicate labels and bib keys,
@@ -644,7 +646,7 @@ final class WorkspaceModel: ObservableObject {
     /// Optional LanguageTool grammar matches; replaced on each grammar check.
     @Published private(set) var grammarIssues: [BuildIssueRecord] = []
     private var grammarTask: Task<Void, Never>?
-    private var bibtexSnapshotCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)] = [:]
+    private var bibtexSnapshotCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)] = [:]
     /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
     private var structureGeneration: UInt64 = 0
     private var todoGeneration: UInt64 = 0
@@ -686,12 +688,17 @@ final class WorkspaceModel: ObservableObject {
     var fileOperationProbe: ((String) async -> Void)?
     /// Tools/check-multifile-project.py holds a watcher's disk read here, after it read `url`.
     var diskReadProbe: ((URL) async -> Void)?
+    /// Tools/check-multifile-project.py holds a build here, just before it saves open documents.
+    var buildSaveProbe: (() async -> Void)?
     /// Tools/check-multifile-project.py receives save and document failures here; nil shows the alert.
     var failureAlertProbe: ((String) -> Void)?
     private var fileWatchers: [URL: DispatchSourceFileSystemObject] = [:]
     /// The file state at the last PROCESSED event (and at watcher start) per watched URL — see `fileChangedOnDisk`.
     private var watchedFileStates: [URL: WatchedFileState] = [:]
     private var pendingDiskChecks: [URL: Task<Void, Never>] = [:]
+    /// The newest disk check of each file; an older one whose read finishes
+    /// later applies nothing (MAC-10).
+    private var diskReads: [URL: UUID] = [:]
     /// Newest queued write per document; the next write chains onto it so
     /// a file's saves can never overlap or reorder. A finished write leaves
     /// unless a newer one replaced it, so its snapshot text is not retained.
@@ -803,10 +810,22 @@ final class WorkspaceModel: ObservableObject {
         return path == root || path.hasPrefix(root.hasSuffix("/") ? root : root + "/")
     }
 
-    /// An empty window (nothing open, nothing loading) takes the next open.
+    /// An empty window (nothing open, nothing loading, not claimed by an
+    /// open that has not started loading) takes the next open.
     var acceptsNewProject: Bool {
         if case .loading = phase { return false }
-        return !hasProject
+        return !hasProject && !openClaimed
+    }
+
+    /// Set by `claimAndOpen` until its open reaches `.loading`.
+    private var openClaimed = false
+
+    /// Opens `url` here, claiming the window at once: a batch of routed
+    /// opens delivered together cannot pick this window again before its
+    /// open has begun loading.
+    func claimAndOpen(_ url: URL) {
+        openClaimed = true
+        Task { await open(url) }
     }
 
     /// This window's unsaved buffers, for the crash-recovery copies.
@@ -814,7 +833,7 @@ final class WorkspaceModel: ObservableObject {
         guard let root = projectURL else { return [] }
         var buffers: [RecoveredBuffer] = []
         for session in registeredSessions {
-            if let buffer = RecoveredBuffer(root: root, snapshot: await session.snapshot()) {
+            if let buffer = await RecoveredBuffer(root: root, session: session) {
                 buffers.append(buffer)
             }
         }
@@ -841,7 +860,8 @@ final class WorkspaceModel: ObservableObject {
             guard activeDocumentURL == url, projectURL == root,
                   let session = registeredSessions.first(where: { $0.path.rawValue == buffer.path }) else { continue }
             let current = await session.snapshot()
-            guard current.text != buffer.text else {
+            // Bytes, not `==`: a draft that only changed Unicode normalization is still unsaved.
+            guard !current.text.sameUTF8(buffer.text) else {
                 restored.append(buffer) // the disk already holds it
                 continue
             }
@@ -1086,8 +1106,10 @@ final class WorkspaceModel: ObservableObject {
         // Name choice and write as one step against a remote sync commit.
         await MirrorWrites.shared.enter()
         let url = ProjectTemplate.untitledURL(in: root, fileExtension: format.fileExtension)
+        // Expects no file: one that appeared at the chosen name since is never replaced.
+        let saved = FoundationAtomicDocumentStore().save(text: format.initialText, to: url, expectedBaselineHash: nil, inside: root)
         let written = Result {
-            try format.initialText.write(to: url, atomically: true, encoding: .utf8)
+            guard case .saved? = saved else { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path]) }
         }
         MirrorWrites.shared.leave()
         do {
@@ -1147,16 +1169,18 @@ final class WorkspaceModel: ObservableObject {
     func saveAs() async {
         guard !isClosing, documentSnapshot != nil else { return }
         let context = projectGeneration
+        // Save As copies the document it was chosen for, even if another tab is shown by the time the panel closes.
+        let origin = RequestOrigin(generation: context, snapshot: documentSnapshot)
         let editor = environment?.editor
         await editor?.flushPendingChanges()
-        guard projectGeneration == context, !isClosing else { return }
+        guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = activeDocumentURL?.lastPathComponent ?? "document.tex"
         panel.allowedContentTypes = ["tex", "bib", "md", "markdown"]
             .compactMap { UTType(filenameExtension: $0) }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         await editor?.flushPendingChanges()
-        guard projectGeneration == context, !isClosing,
+        guard origin.matches(generation: projectGeneration, snapshot: documentSnapshot), !isClosing,
               let snapshot = documentSnapshot else { return }
         do {
             await MirrorWrites.shared.enter()
@@ -1486,7 +1510,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func open(_ selectedURL: URL) async {
-        guard let generation = await close(), documentLoadGeneration == generation else { return }
+        let closed = await close()
+        // `.loading` holds the window from here on; no suspension in between.
+        openClaimed = false
+        guard let generation = closed, documentLoadGeneration == generation else { return }
         phase = .loading(selectedURL)
         // A remote project's mirror is refreshed from the device before any
         // file is read; an unreachable device with nothing cached fails here.
@@ -1521,12 +1548,7 @@ final class WorkspaceModel: ObservableObject {
                 documentID: try StableDocumentID(rawValue: Self.documentID(for: relativePath.rawValue)),
                 path: relativePath
             )
-            let session = try await registry.open(
-                projectRoot: root,
-                file: file,
-                initialText: initialText,
-                diskBaselineHash: .hashing(initialText)
-            )
+            let session = try await registry.open(projectRoot: root, file: file, diskText: initialText)
             guard documentLoadGeneration == generation else { return }
             projectURL = root
             projectScanLimited = scanLimited
@@ -1562,7 +1584,7 @@ final class WorkspaceModel: ObservableObject {
             }.value
             let snapshot = await session.snapshot()
             guard documentLoadGeneration == generation else { return }
-            guard verifiedText == initialText else {
+            guard verifiedText.sameUTF8(initialText) else {
                 throw WorkspaceOpenError.changedWhileOpening
             }
 
@@ -1619,8 +1641,9 @@ final class WorkspaceModel: ObservableObject {
                 guard let self else { return "The workspace is not available." }
                 return await self.persistDirtySessions()
             }
-            coordinator.agentActivityDidFinish = { [weak self] in
-                await self?.refreshAfterAgentActivity()
+            coordinator.agentActivityDidFinish = { [weak self] written in
+                guard let self, let root = self.projectURL else { return }
+                await self.refreshAfterAgentActivity(changed: written.compactMap { Self.projectRelativePath(agentPath: $0, root: root) })
             }
             coordinator.attachActiveDocument = settings.aiAttachDefault
             coordinator.preferredModelID = settings.aiDefaultModel
@@ -1678,12 +1701,9 @@ final class WorkspaceModel: ObservableObject {
                     documentID: try StableDocumentID(rawValue: Self.documentID(for: relativePath.rawValue)),
                     path: relativePath
                 )
-                session = try await registry.open(
-                    projectRoot: root,
-                    file: file,
-                    initialText: text,
-                    diskBaselineHash: .hashing(text)
-                )
+                // A session an earlier, superseded activation registered is
+                // brought up to this disk text instead of showing what it read.
+                session = try await registry.open(projectRoot: root, file: file, diskText: text)
             }
             guard documentLoadGeneration == generation, projectURL == root else { return }
             let newlyRegistered = !registeredSessions.contains(where: { $0 === session })
@@ -1860,20 +1880,26 @@ final class WorkspaceModel: ObservableObject {
 
     /// Debounced auto-save: when enabled in Settings → Editor, a dirty
     /// document is written to disk after the configured idle delay. Each new
-    /// snapshot resets the timer so saves never interrupt typing.
-    private var autosaveTask: Task<Void, Never>?
+    /// snapshot resets its own document's timer so saves never interrupt
+    /// typing; switching tabs leaves the other tabs' timers running (MAC-32).
+    private var autosaveTasks: [UUID: Task<Void, Never>] = [:]
 
     private func scheduleAutosave() {
-        autosaveTask?.cancel()
-        autosaveTask = nil
+        guard let snapshot = documentSnapshot,
+              let session = registeredSessions.first(where: { $0.path == snapshot.path }) else { return }
+        let key = session.instanceID
+        autosaveTasks.removeValue(forKey: key)?.cancel()
         guard remote == nil, settings.autoSave,
-              documentSnapshot?.saveState == .dirty,
+              snapshot.saveState == .dirty,
               capabilityLease?.access == .readWrite else { return }
         let delay = max(settings.autoSaveDelay, 1)
-        autosaveTask = Task { @MainActor [weak self] in
+        let project = projectGeneration
+        autosaveTasks[key] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            await self?.saveLocalDocument()
+            guard !Task.isCancelled, let self else { return }
+            self.autosaveTasks[key] = nil
+            guard self.remote == nil, self.settings.autoSave else { return }
+            await self.saveLocalDocument(session, project: project)
         }
     }
 
@@ -2008,8 +2034,11 @@ final class WorkspaceModel: ObservableObject {
             if let problem = await saveRemoteSources(build: await saveStartsBuild()) {
                 showRemoteSaveFailure(problem)
             }
-        } else {
-            await saveLocalDocument()
+        } else if let snapshot = documentSnapshot,
+                  let session = registeredSessions.first(where: { $0.path == snapshot.path }) {
+            // Taken before any wait: a tab switch while a file operation
+            // runs must not turn Save of this tab into a save of another.
+            await saveLocalDocument(session, project: projectGeneration)
         }
     }
 
@@ -2062,12 +2091,16 @@ final class WorkspaceModel: ObservableObject {
         return BuildInputs.saveStartsBuild(activePath: documentSnapshot?.path.rawValue, dirtyPaths: dirty)
     }
 
-    private func saveLocalDocument() async {
+    /// Writes `session` of the project `project`, both taken before the
+    /// wait for a running file operation; afterwards the file is wherever
+    /// that session now is, whichever tab is shown. A session the operation
+    /// replaced or closed, or a closed project, saves nothing.
+    private func saveLocalDocument(_ session: DocumentSessionCore.DocumentSession, project: UUID) async {
         await waitForFileOperations()
-        guard canSave,
-              let url = activeDocumentURL,
-              let snapshot = documentSnapshot,
-              let session = registeredSessions.first(where: { $0.path == snapshot.path }) else { return }
+        guard projectGeneration == project, !isClosing, capabilityLease?.access == .readWrite,
+              let root = projectURL,
+              registeredSessions.contains(where: { $0 === session }) else { return }
+        let url = root.appendingPathComponent(session.path.rawValue)
         let generation = projectGeneration
         let result = await enqueueSessionWrite(
             url: url,
@@ -2306,6 +2339,7 @@ final class WorkspaceModel: ObservableObject {
             return session.path == path
         }) {
             let session = registeredSessions.remove(at: index)
+            autosaveTasks.removeValue(forKey: session.instanceID)?.cancel()
             _ = try? await registry.close(projectRoot: root, session: session)
             BufferRecovery.record()
         }
@@ -2396,8 +2430,8 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func tearDownWorkspace() async -> UUID {
-        autosaveTask?.cancel()
-        autosaveTask = nil
+        autosaveTasks.values.forEach { $0.cancel() }
+        autosaveTasks.removeAll()
         let generation = UUID()
         documentLoadGeneration = generation
         projectGeneration = UUID()
@@ -2416,6 +2450,7 @@ final class WorkspaceModel: ObservableObject {
         watchedFileStates.removeAll()
         for task in pendingDiskChecks.values { task.cancel() }
         pendingDiskChecks.removeAll()
+        diskReads.removeAll()
         // In-flight saves finish before their sessions are torn down, and a
         // remote project uploads them before its mirror is let go.
         await waitForPendingWrites()
@@ -2453,7 +2488,7 @@ final class WorkspaceModel: ObservableObject {
         documentSnapshot = nil
         agent = nil
         completion = nil
-        latestBuiltPDFName = nil
+        latestBuiltPDF = nil
         retainedPDF = nil
         syncTeXBinding = nil
         // Retire in-flight SyncTeX refreshes/queries with the workspace.
@@ -2664,9 +2699,10 @@ final class WorkspaceModel: ObservableObject {
                 try? Self.relativePath(for: $0, root: root).rawValue
             }
         }
-        if case let .succeeded(pdf, _) = buildState {
+        // A success of the previous target is not this target's PDF.
+        if case let .succeeded(pdf, _) = buildState, let path = latestBuiltPDFName {
             context.pdfData = pdf
-            context.pdfPath = latestBuiltPDFName
+            context.pdfPath = path
         }
         return context
     }
@@ -2735,12 +2771,8 @@ final class WorkspaceModel: ObservableObject {
         if keepRetained, let retained = retainedPDF {
             names = [retained.artifactPath]
         } else {
-            var candidates: [String] = []
-            if let latest = latestBuiltPDFName { candidates.append(latest) }
-            let live = Self.livePDFPath(forSourcePath: relative)
-            if !candidates.contains(live) { candidates.append(live) }
-            let sibling = (relative as NSString).deletingPathExtension + ".pdf"
-            if !candidates.contains(sibling) { candidates.append(sibling) }
+            let candidates = BuiltPDF.previewCandidates(
+                for: relative, latest: latestBuiltPDF, livePath: Self.livePDFPath(forSourcePath: relative))
             usableNames = candidates.filter {
                 synctexCompanionUsable(pdfURL: root.appendingPathComponent($0))
             }
@@ -2749,10 +2781,8 @@ final class WorkspaceModel: ObservableObject {
         var chosen: (name: String, data: Data)?
         for candidate in names {
             let url = root.appendingPathComponent(candidate)
-            var info = stat()
-            guard stat(url.path, &info) == 0, info.st_size <= off_t(Self.maxPreviewPDFBytes),
-                  let bytes = try? Data(contentsOf: url),
-                  bytes.count <= Self.maxPreviewPDFBytes,
+            // A FIFO or device swapped in at the path is refused, never waited on.
+            guard let bytes = try? RegularFile.read(url, maxBytes: Self.maxPreviewPDFBytes),
                   bytes.starts(with: Data("%PDF".utf8)) else { continue }
             chosen = (candidate, bytes)
             break
@@ -2778,7 +2808,7 @@ final class WorkspaceModel: ObservableObject {
             if syncTeXBinding != nil { return }
         } else {
             retainedPDF = RetainedPDF(data: data, artifactPath: name, sourceTarget: relative)
-            latestBuiltPDFName = name
+            latestBuiltPDF = BuiltPDF(path: name, source: relative)
             buildState = .succeeded(pdf: data, log: buildLogText)
         }
         let usable = usableNames.contains(name)
@@ -2817,23 +2847,40 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let cursor = min(editor.selectedRange.location, (text as NSString).length)
-        let nsText = text as NSString
-        let line = nsText.substring(to: cursor).components(separatedBy: "\n").count
-        let lineStart = nsText.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: cursor))
-        let column = lineStart.location == NSNotFound ? cursor : cursor - lineStart.location - 1
-        await syncForward(line: line, column: max(column, 0))
+        let position = Self.lineAndColumn(in: text, at: cursor)
+        await syncForward(line: position.line, column: position.column)
+    }
+
+    /// The 1-based line and the UTF-16 column of `offset` in `text`, with
+    /// lines ending at LF, CRLF or a lone CR, as TeX ends them.
+    /// 1-based line and UTF-16 column of `utf8Offset` in `source`, whose `lines` count UTF-8.
+    nonisolated static func lineAndColumn(in source: String, utf8Offset: Int, lines: TeXLines) -> (line: Int, column: Int) {
+        let line = lines.line(at: utf8Offset)
+        let start = lines.start(ofLine: line)
+        let prefix = source.utf8.dropFirst(start).prefix(max(0, utf8Offset - start))
+        return (line, String(decoding: prefix, as: UTF8.self).utf16.count)
+    }
+
+    nonisolated static func lineAndColumn(in text: String, at offset: Int) -> (line: Int, column: Int) {
+        let lines = LineBlock.lines((text as NSString).substring(to: offset))
+        let current = lines.last.flatMap { $0.terminator.isEmpty ? $0.body : nil }
+        return (lines.count + (current == nil ? 1 : 0), current.map { (String($0) as NSString).length } ?? 0)
     }
 
     /// Forward sync at an explicit position — used by the editor's
     /// Cmd-click gesture (the reference editor's Ctrl-click equivalent).
     func syncForward(line: Int, column: Int) async {
+        // The position is in this document: a tab switch while the binding
+        // loads must not look it up in another file.
+        let requested = activeDocumentURL
         await ensureSyncTeXBinding()
         if let refusal = await embeddedPreviewSyncTeXRefusal() {
             syncTeXState = .stale(refusal)
             return
         }
+        guard activeDocumentURL == requested else { return }
         guard let binding = syncTeXBinding,
-              let url = activeDocumentURL else {
+              let url = requested else {
             syncTeXState = .unavailable("SyncTeX requires a completed build.")
             return
         }
@@ -2954,20 +3001,18 @@ final class WorkspaceModel: ObservableObject {
         guard let editor = environment?.editor else { return }
         // The live text view is authoritative — documentSnapshot trails edits
         // made since the last flush, which would misplace the caret.
-        let nsText = editor.textView.string as NSString
-        var location = 0
-        var currentLine = 1
-        while currentLine < line {
-            let nextRange = nsText.range(of: "\n", options: [], range: NSRange(location: location, length: nsText.length - location))
-            guard nextRange.location != NSNotFound else { break }
-            location = nextRange.location + 1
-            currentLine += 1
-        }
+        guard let storage = editor.textView.textStorage else { return }
+        let nsText = storage.string as NSString
+        // Every line number (search hits, issues, Go to Line, SyncTeX, the
+        // gutter and folds) counts TeX lines (`TeXLineEnd`): LF, CRLF, lone CR.
+        let starts = EditorAnalysis.shared(for: storage).lineStarts
+        let lineIndex = min(max(line, 1), starts.count) - 1
+        let location = starts[lineIndex]
         var contentsEnd = location
-        nsText.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+        while contentsEnd < nsText.length, !TeXLineEnd.isBreak(nsText.character(at: contentsEnd)) { contentsEnd += 1 }
         let target = location + min(max(column, 0), contentsEnd - location)
         if let folds = editor.textView.layoutManager?.delegate as? FoldEngine {
-            for region in folds.regions where region.folded && region.hiddenLineRange.contains(currentLine - 1) {
+            for region in folds.regions where region.folded && region.hiddenLineRange.contains(lineIndex) {
                 folds.unfold(atLine: region.headerLine)
             }
         }
@@ -3065,38 +3110,46 @@ final class WorkspaceModel: ObservableObject {
         // hash, so its change shows there; any other open file TeX may read
         // (a .md) is not, so its event forces the flush.
         requestEmbeddedPreviewFlush(force: !BuildInputs.contains(url.path))
+        let read = UUID()
+        diskReads[url] = read
+        // A newer check of this file, a close or a replaced session took over
+        // while this one waited: what it read is not the file's state now.
+        func stillOwns() -> Bool {
+            projectGeneration == generation && diskReads[url] == read && registeredSessions.contains { $0 === session }
+        }
+        let before = await session.snapshot()
         // Hoisted: a trailing closure can't sit inside a guard condition.
         let disk = try? await Task.detached(priority: .userInitiated) {
             let text = try Self.readExactUTF8(url)
             return (text, DiskContentHash.hashing(text))
         }.value
         await diskReadProbe?(url)
+        guard stillOwns() else { return }
+        let snapshot = await session.snapshot()
+        guard stillOwns() else { return }
+        // An edit or a save landed while the file was read: read it again
+        // against that state rather than apply an older read over it.
+        guard snapshot.revision == before.revision else { return await processDiskChange(url) }
         guard let (diskText, observedHash) = disk else {
             // Deleted or unreadable: never replace content with nothing. Flag
             // a conflict only when unsaved in-memory edits are at stake. A
             // deletion is recorded as absent so Keep Mine can recreate the file.
-            guard projectGeneration == generation else { return }
-            let snapshot = await session.snapshot()
             let observed: DiskContentHash? = FileManager.default.fileExists(atPath: url.path) ? .hashing("") : nil
-            if snapshot.saveState != .clean, snapshot.conflict == nil, projectGeneration == generation,
+            if snapshot.saveState != .clean, snapshot.conflict == nil,
                let updated = try? await session.applyTextNeutral(
                    .recordExternalChange(observedDiskHash: observed)
-               ) {
+               ), stillOwns() {
                 publishSessionSnapshot(updated, from: generation)
             }
             return
         }
-        // The project closed while the read ran: its session is not shown.
-        guard projectGeneration == generation else { return }
         // Our own write put exactly this on disk — its session commit owns
         // the baseline, so it is not an external change. Anything else means
         // the disk moved past that write: drop the record so a later file
         // matching it byte-for-byte registers as external again.
         guard observedHash != lastOwnWrite[url.standardizedFileURL] else { return }
         lastOwnWrite[url.standardizedFileURL] = nil
-        let snapshot = await session.snapshot()
-        guard projectGeneration == generation,
-              observedHash != snapshot.diskBaselineHash, snapshot.conflict == nil else { return }
+        guard observedHash != snapshot.diskBaselineHash, snapshot.conflict == nil else { return }
         // "Confirm before overwriting external changes" off → adopt the disk
         // version even over unsaved in-memory edits; on → flag a conflict.
         let adoptDisk = snapshot.saveState == .clean || !settings.confirmOverwrite
@@ -3104,23 +3157,25 @@ final class WorkspaceModel: ObservableObject {
             if let updated = try? await session.apply(
                 .resolveConflict(text: diskText, diskBaselineHash: observedHash),
                 expectedRevision: snapshot.revision
-            ), projectGeneration == generation {
+            ), stillOwns() {
                 // Background tabs have no documentSnapshot; their dot follows here.
                 publishSessionSnapshot(updated, from: generation)
+                if updated.contentHash != snapshot.contentHash { noteBackgroundInputEdit(session.path.rawValue) }
                 await refreshEditors(showing: url)
             }
         } else if let updated = try? await session.applyTextNeutral(
             .recordExternalChange(observedDiskHash: observedHash)
-        ) {
+        ), stillOwns() {
             publishSessionSnapshot(updated, from: generation)
         }
-        guard projectGeneration == generation else { return }
+        guard stillOwns() else { return }
+        diskReads[url] = nil
         // The flush requested at entry may have run before the adoption above
         // changed this session's hash (a non-active source raises no edit): ask
         // again so a changed hash reaches the helper. Unchanged — it is skipped.
         requestEmbeddedPreviewFlush()
         // A watched non-active file's labels/citations changed on disk too —
-        // the mtime key in the structure caches picks it up on this pass.
+        // the stat key in the structure caches picks it up on this pass.
         scheduleStructureRefresh()
     }
 
@@ -3209,13 +3264,19 @@ final class WorkspaceModel: ObservableObject {
 
     /// After an agent run completes: adopt its edits into any session whose
     /// disk file changed while clean, and pick up source files the agent
-    /// created so they appear in the project outline.
-    func refreshAfterAgentActivity() async {
+    /// created so they appear in the project outline. `changed` names the
+    /// project files the agent's edit and write tools or a pull changed.
+    func refreshAfterAgentActivity(changed: [String] = []) async {
         guard let root = projectURL else { return }
         for session in registeredSessions {
             let url = root.appendingPathComponent(session.path.rawValue)
             await processDiskChange(url)
         }
+        // A changed file no tab holds counts as an edit (open ones were
+        // counted above), so the preview carrying it rises above a final
+        // build's floor. Only these: a read-only turn keeps the final PDF.
+        let open = Set(registeredSessions.map(\.path.rawValue))
+        for path in Set(changed) where !open.contains(path) { noteBackgroundInputEdit(path) }
         // The walk leaves the main actor: it runs after every agent turn and pull.
         let discovered = await Task.detached(priority: .utility) {
             try? Self.discoverTexFiles(root: root, selected: root, isDirectory: true)
@@ -3371,7 +3432,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private struct ProjectLabelCacheEntry: Sendable {
-        let key: Double
+        let key: FileStamp
         let labels: Set<String>
         let vocabulary: CompletionVocabulary
     }
@@ -3391,10 +3452,10 @@ final class WorkspaceModel: ObservableObject {
         var bibliographyKey: [String]
         /// nil when `bibliographyKey` matches the cached parse.
         var bibliography: [BibliographyItem]?
-        /// Modification time of every project .tex file.
-        var mtimes: [URL: Double]
+        /// The settled disk version of every project .tex file.
+        var stamps: [URL: FileStamp]
         var indexedStructure: IndexedStructure?
-        var bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)]
+        var bibtexCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)]
         var todos: TodoScanResult
         var projectLabels: ProjectLabelScanResult
     }
@@ -3403,7 +3464,7 @@ final class WorkspaceModel: ObservableObject {
         active: URL?, activeText: String?, activeRevision: UInt64, activeTodoItems: [DocumentTodoItem]?,
         bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
         files: [URL], diskCache: [URL: TeXProjectResolver.DiskEntry],
-        bufferTexts: [URL: String], bibtexCache: [URL: (mtime: Double, size: Int, snapshot: LanguageFileSnapshot)],
+        bufferTexts: [URL: String], bibtexCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)],
         cachedBibliographyKey: [String]?,
         todoCache: [URL: TodoCacheEntry],
         labelCache: [URL: ProjectLabelCacheEntry]
@@ -3418,46 +3479,61 @@ final class WorkspaceModel: ObservableObject {
         let indexed = resolver.languageIndex(main: indexMain, active: active, bibliographies: bibFiles,
                                              bibtexCache: &bibtexCache)
         let indexedStructure = buildIndexedStructure(indexed, projectURL: root)
-        let key = bibFiles.map { "\($0.path)#\(modificationTime($0))" }
+        // An unsettled .bib gets a key of its own, so it is parsed again.
+        let key = bibFiles.map { "\($0.path)#\(modificationTime($0).map { "\($0)" } ?? UUID().uuidString)" }
         let tex = files.filter { $0.pathExtension.lowercased() == "tex" }
-        let mtimes = Dictionary(tex.map { ($0, modificationTime($0)) }, uniquingKeysWith: { first, _ in first })
+        let stamps = settledStamps(tex)
         let todos = scanTodos(
             texFiles: tex, active: active, activeText: activeText, activeRevision: activeRevision,
-            activeItems: activeTodoItems, mtimes: mtimes, root: root,
+            activeItems: activeTodoItems, stamps: stamps, root: root,
             resolver: &resolver, existingCache: todoCache
         )
         let labels = scanProjectLabels(
-            texFiles: tex, active: active, activeText: activeText, mtimes: mtimes,
+            texFiles: tex, active: active, activeText: activeText, stamps: stamps,
             resolver: &resolver, existingCache: labelCache
         )
         let projectWordCount = resolver.projectWordCount(main: indexMain, active: active)
         return ProjectDisk(
             project: project, projectWordCount: projectWordCount, diskCache: resolver.diskCache, bibliographyKey: key,
             bibliography: key == cachedBibliographyKey ? nil : parseBibliography(files: bibFiles, root: root),
-            mtimes: mtimes, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
+            stamps: stamps, indexedStructure: indexedStructure, bibtexCache: bibtexCache,
             todos: todos, projectLabels: labels
         )
     }
 
-    nonisolated private static func modificationTime(_ file: URL) -> Double {
-        // A fresh URL: the long-lived projectFiles instances keep their cached
-        // date off the main run loop, so a file edited outside the editor kept
-        // its old TODO and label cache entries.
-        (try? URL(fileURLWithPath: file.path).resourceValues(forKeys: [.contentModificationDateKey])
-            .contentModificationDate?.timeIntervalSince1970) ?? 0
+    /// The file's modification as `stat` tells it (device, inode, size, both
+    /// times: a `FileStamp`), or nil while it is so recent that a write in the same clock
+    /// tick could leave it as it is: nothing keyed on it is kept (MAC-28).
+    nonisolated private static func modificationTime(_ file: URL) -> FileStamp? {
+        guard let stamp = FileStamp.regularFile(file), !stamp.isRecent(Date()) else { return nil }
+        return stamp
+    }
+
+    nonisolated private static func settledStamps(_ files: [URL]) -> [URL: FileStamp] {
+        Dictionary(files.compactMap { file in modificationTime(file).map { (file, $0) } }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// A resolver parse of `file` still true of the disk version `stamp`.
+    nonisolated private static func settledParse(
+        _ file: URL, stamp: FileStamp?, resolver: inout TeXProjectResolver
+    ) -> LanguageFileSnapshot? {
+        guard let stamp, let entry = resolver.diskCache[resolver.canonical(file)],
+              entry.source == nil, entry.unsettled == nil, entry.stamp == stamp else { return nil }
+        return entry.info.snapshot
     }
 
     nonisolated private static func scanTodos(
         texFiles: [URL], active: URL?, activeText: String?, activeRevision: UInt64,
-        activeItems: [DocumentTodoItem]?, mtimes: [URL: Double], root: URL?,
+        activeItems: [DocumentTodoItem]?, stamps: [URL: FileStamp], root: URL?,
         resolver: inout TeXProjectResolver, existingCache: [URL: TodoCacheEntry]
     ) -> TodoScanResult {
         var cache = existingCache
         var items: [DocumentTodoItem] = []
         for file in texFiles {
             let isActive = file == active
-            let modified = isActive ? 0 : (mtimes[file] ?? modificationTime(file))
-            let key = isActive ? "r\(activeRevision)" : "m\(modified)"
+            // Taken before the read below; an unsettled file is read and not kept.
+            let stamp = stamps[file]
+            let key = isActive ? "r\(activeRevision)" : stamp.map { "s\($0)" }
             if let entry = cache[file], entry.key == key {
                 items.append(contentsOf: entry.items)
                 continue
@@ -3468,12 +3544,10 @@ final class WorkspaceModel: ObservableObject {
             if isActive {
                 parsed = activeItems ?? activeText.map { parseTodos($0, file: name, url: file) } ?? []
             } else {
-                let canonical = resolver.canonical(file)
-                let cachedSource = resolver.diskCache[canonical].flatMap { $0.mtime == modified ? $0.info.snapshot.source : nil }
-                let text = cachedSource ?? (try? readExactUTF8(file))
+                let text = settledParse(file, stamp: stamp, resolver: &resolver)?.source ?? (try? readExactUTF8(file))
                 parsed = text.map { parseTodos($0, file: name, url: file) } ?? []
             }
-            cache[file] = TodoCacheEntry(key: key, items: parsed)
+            cache[file] = key.map { TodoCacheEntry(key: $0, items: parsed) }
             items.append(contentsOf: parsed)
         }
         let alive = Set(texFiles)
@@ -3482,7 +3556,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated private static func scanProjectLabels(
-        texFiles: [URL], active: URL?, activeText: String?, mtimes: [URL: Double],
+        texFiles: [URL], active: URL?, activeText: String?, stamps: [URL: FileStamp],
         resolver: inout TeXProjectResolver, existingCache: [URL: ProjectLabelCacheEntry]
     ) -> ProjectLabelScanResult {
         let activePath = active?.standardizedFileURL.path
@@ -3491,17 +3565,15 @@ final class WorkspaceModel: ObservableObject {
         var labels = Set<String>()
         var vocabulary = CompletionVocabulary()
         for file in files {
-            let modified = mtimes[file] ?? modificationTime(file)
-            if let entry = cache[file], entry.key == modified {
+            let stamp = stamps[file]
+            if let entry = cache[file], stamp != nil, entry.key == stamp {
                 labels.formUnion(entry.labels)
                 vocabulary.formUnion(entry.vocabulary)
                 continue
             }
-            let canonical = resolver.canonical(file)
             let parsedLabels: Set<String>
             let sourceText: String?
-            if let entry = resolver.diskCache[canonical], entry.mtime == modified {
-                let cached = entry.info.snapshot
+            if let cached = settledParse(file, stamp: stamp, resolver: &resolver) {
                 parsedLabels = Set(cached.references.filter { $0.kind == .label }.map(\.key))
                 sourceText = cached.source
             } else if let text = try? readExactUTF8(file) {
@@ -3514,7 +3586,7 @@ final class WorkspaceModel: ObservableObject {
                 sourceText = nil
             }
             let scanned = sourceText.map(CompletionVocabulary.scan) ?? CompletionVocabulary()
-            cache[file] = ProjectLabelCacheEntry(key: modified, labels: parsedLabels, vocabulary: scanned)
+            cache[file] = stamp.map { ProjectLabelCacheEntry(key: $0, labels: parsedLabels, vocabulary: scanned) }
             labels.formUnion(parsedLabels)
             vocabulary.formUnion(scanned)
         }
@@ -3528,7 +3600,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Completion key sets: labels are the index's (the build root's tree,
     /// unsaved buffers included); with the active file indexed alone, the
-    /// lexed labels of every other project .tex (mtime-cached) join them.
+    /// lexed labels of every other project .tex (stat-cached) join them.
     /// Citations are the keys of `bibliographyItems`, which already read an
     /// open .bib from its buffer, plus `\bibitem` keys.
     private func refreshCompletionKeys(disk: ProjectDisk) {
@@ -3619,26 +3691,11 @@ final class WorkspaceModel: ObservableObject {
         func relative(_ id: String) -> String? { id.hasPrefix(rootPrefix) ? String(id.dropFirst(rootPrefix.count)) : nil }
         func url(_ id: String) -> URL { relative(id).map { projectURL.appendingPathComponent($0) } ?? URL(fileURLWithPath: id) }
         // UTF-8 offsets of line starts per indexed file, built once off the main actor.
-        let lineStarts: [String: [Int]] = index.snapshots.mapValues { snapshot in
-            var starts = [0]
-            func scan(_ buf: UnsafeBufferPointer<UInt8>) {
-                for offset in 0..<buf.count where buf[offset] == 10 { starts.append(offset + 1) }
-            }
-            if snapshot.source.utf8.withContiguousStorageIfAvailable(scan) == nil {
-                for (offset, byte) in snapshot.source.utf8.enumerated() where byte == 10 { starts.append(offset + 1) }
-            }
-            return starts
-        }
+        let lineStarts: [String: TeXLines] = index.snapshots.mapValues { TeXLines($0.source.utf8) }
         // 1-based line and UTF-16 column of a UTF-8 offset in an indexed file.
         func position(_ id: String, _ utf8Offset: Int) -> (line: Int, column: Int) {
-            guard let source = index.snapshots[id]?.source, let starts = lineStarts[id] else { return (1, 0) }
-            var lo = 0, hi = starts.count - 1
-            while lo < hi {
-                let mid = (lo + hi + 1) / 2
-                if starts[mid] <= utf8Offset { lo = mid } else { hi = mid - 1 }
-            }
-            let prefix = source.utf8.dropFirst(starts[lo]).prefix(max(0, utf8Offset - starts[lo]))
-            return (lo + 1, String(decoding: prefix, as: UTF8.self).utf16.count)
+            guard let source = index.snapshots[id]?.source, let lines = lineStarts[id] else { return (1, 0) }
+            return Self.lineAndColumn(in: source, utf8Offset: utf8Offset, lines: lines)
         }
 
         let outline = index.recursiveOutline(from: indexed.root).map { item in
@@ -3748,12 +3805,8 @@ final class WorkspaceModel: ObservableObject {
         let active = activeDocumentURL.flatMap { url in projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } }
         var caret = (0, 0)
         if let textView = environment?.editor.textView {
-            let text = textView.string as NSString
-            let location = min(textView.selectedRange().location, text.length)
-            let newline = text.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: location))
-            let lineStart = newline.location == NSNotFound ? 0 : NSMaxRange(newline)
-            let line = text.substring(to: location).utf16.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
-            caret = (line, location - lineStart)
+            let text = textView.string
+            caret = Self.lineAndColumn(in: text, at: min(textView.selectedRange().location, (text as NSString).length))
         }
         if let target = Self.issueStep(issues, active: active, caret: caret, forward: forward) {
             await open(target)
@@ -3843,10 +3896,9 @@ final class WorkspaceModel: ObservableObject {
         let scanned = await Task.detached(priority: .userInitiated) {
             var resolver = TeXProjectResolver()
             resolver.diskCache = diskCache
-            let mtimes = Dictionary(texFiles.map { ($0, Self.modificationTime($0)) }, uniquingKeysWith: { first, _ in first })
             return Self.scanTodos(
                 texFiles: texFiles, active: active, activeText: activeText, activeRevision: revision,
-                activeItems: nil, mtimes: mtimes, root: root, resolver: &resolver, existingCache: existingCache
+                activeItems: nil, stamps: Self.settledStamps(texFiles), root: root, resolver: &resolver, existingCache: existingCache
             )
         }.value
         guard projectGeneration == myProjectGen,
@@ -4203,6 +4255,8 @@ final class WorkspaceModel: ObservableObject {
                 guard snapshot.saveState == .dirty, (try? await session.apply(
                     .replaceText(BibliographyImport.appending(entries, to: snapshot.text)), expectedRevision: snapshot.revision
                 )) != nil else { throw failure }
+                // A background tab: its later save is an own write, which counts no edit (MAC-27).
+                noteBackgroundInputEdit(session.path.rawValue)
                 scheduleStructureRefresh()
                 return nil
             }
@@ -4220,27 +4274,35 @@ final class WorkspaceModel: ObservableObject {
         if root != nil, !ensureWritableProject() {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
         }
-        let text = try BibliographyImport.appending(entries, to: exists ? Self.readExactUTF8(url) : "")
         await MirrorWrites.shared.enter()
         guard owns(origin) else {
             MirrorWrites.shared.leave()
             throw CancellationError()
         }
-        let written: Result<Void, any Error>
-        if let root {
-            // Created only where it stays inside the project, and only if still missing.
-            switch FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: nil, inside: root) {
-            case .saved?: written = .success(())
-            default: written = .failure(failure)
+        // Read under the gate, with no suspension before the write, and write
+        // against the bytes read: another import into the same shared .bib,
+        // or any other change since, fails this one instead of being lost (MAC-11).
+        let disk = Result { FileManager.default.fileExists(atPath: url.path) ? try Self.readExactUTF8(url) : nil }
+        let written: DocumentSaveOutcome?
+        switch disk {
+        case let .success(diskText):
+            let text = BibliographyImport.appending(entries, to: diskText ?? "")
+            let baseline = diskText.map(DiskContentHash.hashing)
+            if let root {
+                // Written only where it stays inside the project.
+                written = FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: baseline, inside: root)
+            } else {
+                written = FoundationAtomicDocumentStore().save(text: text, to: url, expectedBaselineHash: baseline)
             }
-        } else {
-            written = Result { try text.write(to: url, atomically: true, encoding: .utf8) }
+        case .failure:
+            written = nil
         }
         MirrorWrites.shared.leave()
-        try written.get()
+        guard case .saved? = written, case let .success(diskText) = disk else { throw failure }
+        if let root, let path = try? Self.relativePath(for: url, root: root) { noteBackgroundInputEdit(path.rawValue) }
         Task { await uploadDiskEdits([url]) }
-        if exists { scheduleStructureRefresh() } else { await rescanProjectNow() }
-        return exists ? nil : url
+        if diskText != nil { scheduleStructureRefresh() } else { await rescanProjectNow() }
+        return diskText != nil ? nil : url
     }
 
     /// GETs `address` for a reference import like the Linux `curl -f
@@ -4343,6 +4405,8 @@ final class WorkspaceModel: ObservableObject {
         case outsideProject
         /// The file could not be read, or the save did not land.
         case failed
+        /// The result would pass the reader's limit and could not be opened again: never written.
+        case tooLarge
         /// The project was opened without write access: never written.
         case readOnly
     }
@@ -4356,7 +4420,7 @@ final class WorkspaceModel: ObservableObject {
     /// the write rather than clobbering unsaved work.
     private func transformFileOnDisk(
         _ url: URL, expected: DiskContentHash? = nil,
-        _ transform: @escaping @Sendable (String) -> (text: String, count: Int)?
+        _ transform: @escaping @Sendable (String) throws -> (text: String, count: Int)?
     ) async -> DiskTransform {
         guard let root = projectURL, (try? Self.relativePath(for: url, root: root)) != nil else { return .failed }
         guard capabilityLease?.access == .readWrite else { return .readOnly }
@@ -4373,7 +4437,11 @@ final class WorkspaceModel: ObservableObject {
             guard let diskText = try? WorkspaceModel.readExactUTF8(url) else { return .failed }
             let baseline = DiskContentHash.hashing(diskText)
             if let expected, baseline != expected { return .changed }
-            guard let updated = transform(diskText) else { return .unchanged }
+            let transformed: (text: String, count: Int)?
+            do { transformed = try transform(diskText) } catch ProjectSearchError.resultTooLarge { return .tooLarge } catch { return .failed }
+            guard let updated = transformed else { return .unchanged }
+            // Past the reader's limit the file could not be opened again: keep the original.
+            guard updated.text.utf8.count <= WorkspaceModel.maxTextBytes else { return .tooLarge }
             switch FoundationAtomicDocumentStore().save(text: updated.text, to: url, expectedBaselineHash: baseline, inside: root) {
             case .saved?: return .saved(count: updated.count)
             case .staleBaseline?: return .changed
@@ -4381,7 +4449,14 @@ final class WorkspaceModel: ObservableObject {
             case .permissionFailure?, .interruptedWrite?: return .failed
             }
         }.value
-        if case .saved = result, projectGeneration == generation { await processDiskChange(url) }
+        if case .saved = result, projectGeneration == generation {
+            // A tab holding the file adopts the write below, which counts it;
+            // a file no tab holds is counted here.
+            if let path = try? Self.relativePath(for: url, root: root), !registeredSessions.contains(where: { $0.path == path }) {
+                noteBackgroundInputEdit(path.rawValue)
+            }
+            await processDiskChange(url)
+        }
         return result
     }
 
@@ -4389,7 +4464,7 @@ final class WorkspaceModel: ObservableObject {
     /// change, by project-relative path: unreadable or unsaved, changed
     /// since they were read (`changedFormat` says when), or leading outside
     /// the project.
-    private func writeProblemNote(failed: [URL], changed: [URL], changedFormat: String, outside: [URL]) -> String? {
+    private func writeProblemNote(failed: [URL], changed: [URL], changedFormat: String, outside: [URL], tooLarge: [URL] = []) -> String? {
         func names(_ urls: [URL]) -> String {
             urls.map { url in
                 projectURL.flatMap { try? Self.relativePath(for: url, root: $0).rawValue } ?? url.path
@@ -4399,6 +4474,7 @@ final class WorkspaceModel: ObservableObject {
             failed.isEmpty ? nil : String(format: String(localized: "project.write_failed"), names(failed)),
             changed.isEmpty ? nil : String(format: changedFormat, names(changed)),
             outside.isEmpty ? nil : String(format: String(localized: "project.write_outside"), names(outside)),
+            tooLarge.isEmpty ? nil : String(format: String(localized: "project.write_too_large"), names(tooLarge)),
         ].compactMap { $0 }
         return notes.isEmpty ? nil : notes.joined(separator: "\n")
     }
@@ -4411,6 +4487,7 @@ final class WorkspaceModel: ObservableObject {
         case .dirty: String(format: String(localized: "todos.dirty"), file)
         case .outsideProject: String(format: String(localized: "project.write_outside"), file)
         case .failed: String(format: String(localized: "project.write_failed"), file)
+        case .tooLarge: String(format: String(localized: "project.write_too_large"), file)
         case .readOnly: String(localized: "project.read_only")
         }
     }
@@ -4559,9 +4636,8 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         let source = indexed.index.snapshots[location.sourceID]?.source ?? ""
-        let lines = source.utf8.prefix(location.range.utf8Offset).split(separator: 10, omittingEmptySubsequences: false)
-        await reveal(file: isActiveDocument(url) ? nil : url, line: lines.count,
-                     column: lines.last.map { String(decoding: $0, as: UTF8.self).utf16.count } ?? 0)
+        let place = Self.lineAndColumn(in: source, utf8Offset: location.range.utf8Offset, lines: TeXLines(source.utf8))
+        await reveal(file: isActiveDocument(url) ? nil : url, line: place.line, column: place.column)
     }
 
     /// F2 and F12 belong to the focused view: the editor runs `command`;
@@ -4655,7 +4731,7 @@ final class WorkspaceModel: ObservableObject {
             }
         }
         // A file that changed or became unsaved since the scan is skipped and named.
-        var written: [URL] = [], failed: [URL] = [], changed: [URL] = [], outside: [URL] = []
+        var written: [URL] = [], failed: [URL] = [], changed: [URL] = [], outside: [URL] = [], tooLarge: [URL] = []
         let generation = projectGeneration
         for file in affected {
             guard projectGeneration == generation else { return nil }
@@ -4669,6 +4745,8 @@ final class WorkspaceModel: ObservableObject {
                 written.append(file.url)
             case .failed, .readOnly:
                 failed.append(file.url)
+            case .tooLarge:
+                tooLarge.append(file.url)
             case .dirty, .changed, .unchanged:
                 changed.append(file.url)
             case .outsideProject:
@@ -4678,7 +4756,8 @@ final class WorkspaceModel: ObservableObject {
         guard projectGeneration == generation else { return nil }
         var note = String(format: String(localized: "navigation.renamed"), "\(count)", "\(files)")
         if let problem = writeProblemNote(
-            failed: failed, changed: changed, changedFormat: String(localized: "navigation.rename_changed"), outside: outside
+            failed: failed, changed: changed, changedFormat: String(localized: "navigation.rename_changed"), outside: outside,
+            tooLarge: tooLarge
         ) {
             note += "\n" + problem
         }
@@ -4964,7 +5043,7 @@ final class WorkspaceModel: ObservableObject {
             return
         }
         var files = 0, matches = 0, skipped = preview.skipped.count, written: [URL] = []
-        var failed: [URL] = [], changed: [URL] = [], outside = Array(preview.outside)
+        var failed: [URL] = [], changed: [URL] = [], tooLarge: [URL] = [], outside = Array(preview.outside)
         var destinations: Set<String> = []
         let generation = projectGeneration
         for url in preview.approved {
@@ -4983,11 +5062,17 @@ final class WorkspaceModel: ObservableObject {
                     continue
                 }
                 // Off the main actor: a large file's rewrite and diff would stall typing.
-                let edit = await Task.detached(priority: .userInitiated) { () -> (span: (range: Range<Int>, replacement: String), count: Int)? in
-                    guard let replaced = try? ProjectSearch.replaceAll(text, options: options, with: replacement),
-                          replaced.count > 0 else { return nil }
+                let job = Task.detached(priority: .userInitiated) { () throws -> (span: (range: Range<Int>, replacement: String), count: Int)? in
+                    let replaced = try ProjectSearch.replaceAll(text, options: options, with: replacement)
+                    guard replaced.count > 0 else { return nil }
                     return (ProjectSearch.changedSpan(text, replaced.text), replaced.count)
-                }.value
+                }
+                let edit: (span: (range: Range<Int>, replacement: String), count: Int)?
+                do { edit = try await job.value } catch {
+                    // Too large to open again once saved: the document stays as it was.
+                    failed.append(url)
+                    continue
+                }
                 guard projectGeneration == generation else { return }
                 guard let edit else { continue }
                 // An edit typed meanwhile, or a tab switch, invalidates the span.
@@ -5005,9 +5090,9 @@ final class WorkspaceModel: ObservableObject {
             }
             guard let baseline = preview.baselines[url] else { changed.append(url); continue }
             switch await transformFileOnDisk(url, expected: baseline, { diskText in
-                guard let replaced = try? ProjectSearch.replaceAll(diskText, options: options, with: replacement),
-                      replaced.count > 0 else { return nil }
-                return (replaced.text, replaced.count)
+                // Throws past the reader's limit: the file is named as not changed.
+                let replaced = try ProjectSearch.replaceAll(diskText, options: options, with: replacement)
+                return replaced.count > 0 ? (replaced.text, replaced.count) : nil
             }) {
             case .saved(let count):
                 files += 1
@@ -5021,6 +5106,8 @@ final class WorkspaceModel: ObservableObject {
                 outside.append(url)
             case .failed, .readOnly:
                 failed.append(url)
+            case .tooLarge:
+                tooLarge.append(url)
             case .unchanged:
                 break
             }
@@ -5031,7 +5118,8 @@ final class WorkspaceModel: ObservableObject {
             note += "\n" + String(format: String(localized: "search.project.skipped"), skipped)
         }
         if let problem = writeProblemNote(
-            failed: failed, changed: changed, changedFormat: String(localized: "search.project.changed"), outside: outside
+            failed: failed, changed: changed, changedFormat: String(localized: "search.project.changed"), outside: outside,
+            tooLarge: tooLarge
         ) {
             note += "\n" + problem
         }
@@ -5121,11 +5209,9 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
         var items: [BibliographyItem] = []
         for file in files {
-            var bibInfo = stat()
-            guard stat(file.path, &bibInfo) == 0, bibInfo.st_size <= off_t(Self.maxTextBytes),
+            guard let data = try? RegularFile.read(file, maxBytes: Self.maxTextBytes),
                   // Latin-1 decodes any bytes, so a non-UTF-8 .bib still yields its ASCII keys.
-                  let text = (try? String(contentsOf: file, encoding: .utf8))
-                    ?? (try? String(contentsOf: file, encoding: .isoLatin1)) else { continue }
+                  let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { continue }
             items += parseBibliographyItems(in: text, url: file, root: root)
         }
         return items
@@ -5133,14 +5219,10 @@ final class WorkspaceModel: ObservableObject {
 
     nonisolated static func parseBibliographyItems(in text: String, url: URL, root: URL?) -> [BibliographyItem] {
         let name = (try? relativePath(for: url, root: root ?? url.deletingLastPathComponent()).rawValue) ?? url.lastPathComponent
-        let bytes = Array(text.utf8)
-        var line = 1
-        var counted = 0
+        let lines = TeXLines(text.utf8)
         return LanguageIndex.bibliographyEntries(in: text).map { entry in
             let offset = entry.range.utf8Offset
-            line += bytes[counted..<offset].reduce(0) { $1 == 10 ? $0 + 1 : $0 }
-            counted = offset
-            return BibliographyItem(id: "\(url.path)#\(offset)", entry: entry, file: name, url: url, line: line)
+            return BibliographyItem(id: "\(url.path)#\(offset)", entry: entry, file: name, url: url, line: lines.line(at: offset))
         }
     }
 
@@ -5299,10 +5381,14 @@ final class WorkspaceModel: ObservableObject {
             } else {
                 pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
             }
+            // The live preview's recorder, beside the final build's that the resolver reads.
+            let liveRecorder = (try? Self.relativePath(for: main, root: root)).map {
+                root.appendingPathComponent(Self.livePDFPath(forSourcePath: $0.rawValue)).deletingPathExtension().appendingPathExtension("fls")
+            }
             do {
                 let report = try await Task.detached(priority: .userInitiated) {
                     var resolver = TeXProjectResolver()
-                    let (files, missing) = resolver.submissionInputs(for: main)
+                    let (files, missing) = resolver.submissionInputs(for: main, recorders: liveRecorder.map { [$0] } ?? [])
                     return try SubmissionBundle.export(
                         root: root,
                         main: main,
@@ -5410,7 +5496,7 @@ final class WorkspaceModel: ObservableObject {
         }
         // A PDF that could not be removed is still the latest build.
         if !failed.contains("\(stem).pdf") {
-            latestBuiltPDFName = nil
+            if latestBuiltPDF?.path(for: relative) != nil { latestBuiltPDF = nil }
             // The binding's PDF and .synctex are gone; an editing preview's live in its session.
             if retainedPDF?.isEmbeddedPreview != true {
                 invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
@@ -5463,7 +5549,8 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static let maxScanDirectories = FolderScanLimits.maxScanDirectories
     nonisolated static let maxListedSources = FolderScanLimits.maxListedSources
     nonisolated static let maxListedFigures = FolderScanLimits.maxListedFigures
-    nonisolated static let maxTextBytes = 32 * 1024 * 1024
+    /// One limit for what the editor reads and what Replace All may write.
+    nonisolated static let maxTextBytes = ProjectSearch.maxTextBytes
     nonisolated static let maxPreviewPDFBytes = BuildOrchestrator.maxBuildPDFBytes  // the size note names this cap
     nonisolated static let prunedDirectoryNames: Set<String> = ["node_modules", "__pycache__", "venv", ".venv"]
 
@@ -5600,6 +5687,16 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    /// A project file as the agent names it (absolute, maybe through
+    /// /private for a project opened as /tmp, or relative to the project),
+    /// relative to `root`; nil outside it.
+    nonisolated static func projectRelativePath(agentPath path: String, root: URL) -> String? {
+        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        let relative = (try? relativePath(for: url, root: root))
+            ?? (try? relativePath(for: url.resolvingSymlinksInPath(), root: root.resolvingSymlinksInPath()))
+        return relative?.rawValue
+    }
+
     nonisolated static func relativePath(for url: URL, root: URL) throws -> NormalizedRelativePath {
         let rootPath = root.standardizedFileURL.path
         let filePath = url.standardizedFileURL.path
@@ -5609,11 +5706,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated static func readExactUTF8(_ url: URL) throws -> String {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { throw WorkspaceOpenError.unreadableProject }
-        guard info.st_size <= off_t(Self.maxTextBytes) else { throw WorkspaceOpenError.unreadableProject }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= Self.maxTextBytes else { throw WorkspaceOpenError.unreadableProject }
+        // A pipe or device put at the path fails here instead of blocking the read.
+        guard let data = try? RegularFile.read(url, maxBytes: Self.maxTextBytes) else {
+            throw WorkspaceOpenError.unreadableProject
+        }
         guard let text = String(data: data, encoding: .utf8) else {
             throw WorkspaceOpenError.invalidUTF8
         }
@@ -5999,6 +6095,8 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
             for workspace in WorkspaceWindows.live {
                 if await workspace.prepareForTermination(keepFrozen: true) == false {
                     prepared.forEach { $0.cancelTerminationPreparation() }
+                    // The update's relaunch belonged to this quit.
+                    UpdateRelaunch.requested = false
                     NSApp.reply(toApplicationShouldTerminate: false)
                     return
                 }
@@ -6019,6 +6117,7 @@ final class PitexAppDelegate: NSObject, NSApplicationDelegate {
                 workspace.terminateEmbeddedPreviewNow()
                 workspace.agent?.shutdown()
             }
+            UpdateRelaunch.startIfRequested()
         }
     }
 }
@@ -6210,10 +6309,13 @@ private struct WorkspaceWindow: View {
                 // even if the app was backgrounded when the event arrived.
                 if initialURL != nil { workspace.present() }
                 if let url = initialURL ?? WorkspaceWindows.takePending() {
-                    Task { await workspace.open(url) }
+                    workspace.claimAndOpen(url)
                 } else {
                     BufferRecovery.offer(in: workspace)
                 }
+                // Opens that arrived together before any window existed each
+                // get their own window now that one can be created.
+                WorkspaceWindows.routePending()
             }
             .onDisappear { Task { await workspace.close() } }
     }
@@ -6264,6 +6366,14 @@ enum WorkspaceWindows {
         pending.isEmpty ? nil : pending.removeFirst()
     }
 
+    /// Routes every open still waiting for a window.
+    static func routePending() {
+        guard openWindow != nil else { return }
+        let waiting = pending
+        pending.removeAll()
+        waiting.forEach { route($0) }
+    }
+
     /// The window whose project contains `url` shows it; otherwise the
     /// requesting window if it is empty, then any empty window, then a new
     /// window.
@@ -6280,7 +6390,7 @@ enum WorkspaceWindows {
             // The event can arrive while the app is inactive — present()
             // activates it and fronts the window.
             empty.present()
-            Task { await empty.open(url) }
+            empty.claimAndOpen(url)
         } else if let openWindow {
             NSApp.activate()
             openWindow(value: WindowOpenRequest(url: url))

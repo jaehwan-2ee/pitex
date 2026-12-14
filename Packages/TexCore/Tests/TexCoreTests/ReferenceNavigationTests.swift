@@ -87,6 +87,32 @@ final class ReferenceNavigationTests: XCTestCase {
         XCTAssertNil(token("\\\\ref{a|}"))
     }
 
+    func testAPercentPrintedByALiteralIsNotAComment() {
+        XCTAssertEqual(token("\\verb+%+ \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\verb*!50%! \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\lstinline{%} \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\lstinline[x]!%! \\ref{a|}")?.key, "a")
+        XCTAssertNil(token("\\verb+%+ % \\ref{a|}"))
+        // A comment on an earlier line, ended by a lone CR, does not reach the caret.
+        XCTAssertEqual(token("% note\r\\ref{a|}")?.key, "a")
+    }
+
+    /// `|` marks the caret, so these literals use other delimiters.
+    func testACommandPrintedByALiteralIsNotAToken() {
+        XCTAssertNil(token("\\verb+\\ref{a|}+"))
+        XCTAssertNil(token("\\verb*+\\re|f{a}+"))
+        XCTAssertNil(token("\\lstinline{\\cite[p]{k|}"))
+        XCTAssertNil(token("\\lstinline[x]!\\input{ch|}!"))
+        // A key group opened inside the literal is not the caret's group.
+        XCTAssertNil(token("\\verb+\\ref{+ a|}"))
+        XCTAssertNil(token("\\verb§\\ref{°a|§"))
+        // The text around a literal still navigates.
+        XCTAssertEqual(token("\\verb+\\ref{x}+ \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\ref{a|} \\verb+\\ref{x}+")?.key, "a")
+        XCTAssertEqual(token("\\\\verb+x+ \\ref{a|}")?.key, "a")
+        XCTAssertEqual(token("\\verb+x\n\\ref{a|}+")?.key, "a")
+    }
+
     func testScanWindowStopsAtBlankLinesAndAfter1024Bytes() {
         XCTAssertNil(token("\\cite{a,\n\nb|}"))
         XCTAssertNil(token("\\cite{a,\n  \nb|}"))

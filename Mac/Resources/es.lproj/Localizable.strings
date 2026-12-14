@@ -242,6 +242,7 @@
 "search.project.skipped" = "Omitidos (cambios sin guardar): %ld";
 "search.project.outside" = "Omitidos (apuntan fuera del proyecto): %ld";
 "project.write_failed" = "No se modificó porque no se pudo leer ni guardar: %@";
+"project.write_too_large" = "No se modificó porque el resultado sería demasiado grande para volver a abrirlo: %@";
 "project.write_outside" = "No se modificó porque apunta fuera del proyecto: %@";
 "search.project.changed" = "No se modificó porque cambió después de la vista previa: %@";
 "project.read_only" = "Este proyecto se abrió en modo de solo lectura, así que no se modificó ningún archivo.";
@@ -945,7 +946,7 @@
 "command.export_submission_bundle" = "Exportar paquete de envío…";
 "submission.exported" = "Se exportaron %@ archivos a %@.";
 "submission.exported_flattened" = "Se exportaron %@ archivos a %@ (aplanado con latexpand).";
-"submission.missing_figures" = "Figuras faltantes: %@";
+"submission.missing_figures" = "Archivos faltantes: %@";
 "submission.failed" = "Error al exportar: %@";
 "submission.stale_bibliography" = "%@ es anterior a la bibliografía y no se pudo actualizar. Elige «Limpiar archivos generados», compila el proyecto y vuelve a exportar.";
 "submission.unreadable_input" = "No se pudo leer %@. Comprueba que todavía existe y vuelve a exportar.";

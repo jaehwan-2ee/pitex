@@ -1,3 +1,4 @@
+import DocumentSessionCore
 import Foundation
 import LanguageCore
 import XCTest
@@ -555,5 +556,34 @@ final class BibliographyImportTests: XCTestCase {
         let fallback = BibliographyImport.importTarget(main: main, linked: [], declared: nil)
         XCTAssertEqual(fallback.url.path, "/p/references.bib")
         XCTAssertFalse(fallback.declared)
+    }
+}
+
+extension BibliographyImportTests {
+    /// MAC-11: two imports into one shared .bib outside the project. Each
+    /// writes against the bytes it read, so the one that read first and
+    /// wrote second fails instead of dropping the other's entry, and a
+    /// retry from the current bytes keeps both.
+    func testAnImportWrittenAgainstOlderBytesNeverDropsAnotherImport() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pitex-bib-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let shared = folder.appendingPathComponent("library.bib")
+        let original = "@misc{old, title={Old}}\n"
+        try Data(original.utf8).write(to: shared)
+        let store = FoundationAtomicDocumentStore()
+        let first = BibliographyImport.appending(["@misc{first, title={First}}"], to: original)
+        let second = BibliographyImport.appending(["@misc{second, title={Second}}"], to: original)
+
+        XCTAssertEqual(store.save(text: first, to: shared, expectedBaselineHash: .hashing(original)), .saved(PersistedDocument(text: first)))
+        guard case .staleBaseline = store.save(text: second, to: shared, expectedBaselineHash: .hashing(original)) else {
+            return XCTFail("The second import must not replace the first")
+        }
+        let current = try XCTUnwrap(String(data: try RegularFile.read(shared), encoding: .utf8))
+        XCTAssertEqual(current, first)
+        let retried = BibliographyImport.appending(["@misc{second, title={Second}}"], to: current)
+        XCTAssertEqual(store.save(text: retried, to: shared, expectedBaselineHash: .hashing(current)), .saved(PersistedDocument(text: retried)))
+        let keys = LanguageIndex.bibliographyEntries(in: try String(contentsOf: shared, encoding: .utf8)).map(\.key)
+        XCTAssertEqual(keys, ["old", "first", "second"])
     }
 }

@@ -40,12 +40,14 @@ let package = Package(
             dependencies: [
                 .product(name: "ProjectCore", package: "TexCore"),
                 .product(name: "DocumentSessionCore", package: "TexCore"),
+                .product(name: "LanguageCore", package: "TexCore"),
                 "AppPorts"
             ]
         ),
         .target(
             name: "EditorFeature",
             dependencies: [
+                .product(name: "TexDomain", package: "TexCore"),
                 .product(name: "DocumentSessionCore", package: "TexCore"),
                 .product(name: "LanguageCore", package: "TexCore"),
                 "AppPorts"

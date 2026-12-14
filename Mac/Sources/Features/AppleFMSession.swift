@@ -1,4 +1,6 @@
 import AppPorts
+import BuildCore
+import DocumentSessionCore
 import Foundation
 
 #if canImport(FoundationModels)
@@ -31,7 +33,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
     private var cursor = AppleFMStreamCursor()
     private var remembered: Set<String> = []
     private var waiters: [String: CheckedContinuation<AppleFMApprovalDecision, Never>] = [:]
-    private var command: Process?
+    private var command: Task<BuildCore.ProcessResult, Error>?
     private var estimatedTokens = 0
     private var latestSnapshotBytes = 0
     private let models = AppleFMModelStore()
@@ -257,9 +259,9 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         }
     }
 
-    fileprivate func track(command process: Process?) {
+    func track(command run: Task<BuildCore.ProcessResult, Error>?) {
         lock.lock()
-        command = process
+        command = run
         lock.unlock()
     }
 
@@ -283,7 +285,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
             : []
         lock.unlock()
         task?.cancel()
-        process?.terminate()
+        process?.cancel()
         for waiter in pending.values {
             waiter.resume(returning: .deny)
         }
@@ -375,6 +377,110 @@ enum AppleFMPayload {
     }
 }
 
+/// The project tools Apple Foundation Models calls once approved: a read
+/// that never waits on a pipe, a write against what the model last read
+/// there, and a shell command whose run time and output are bounded.
+final class AppleFMProjectTools: @unchecked Sendable {
+    static let outputLimit = 4_000
+    let root: URL
+    private let lock = NSLock()
+    /// Path → hash of the text the model last read or wrote there.
+    private var seen: [String: DiskContentHash] = [:]
+
+    init(root: URL) {
+        self.root = root
+    }
+
+    private func seen(_ relative: String, _ hash: DiskContentHash?) -> DiskContentHash? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hash { seen[relative] = hash }
+        return seen[relative]
+    }
+
+    func read(_ path: String) -> (String, Bool) {
+        guard let relative = AppleFMPaths.relative(path) else {
+            return ("The path must stay inside the project.", true)
+        }
+        // A pipe or device at the path is refused, never waited on.
+        guard let data = try? RegularFile.read(root.appendingPathComponent(relative), maxBytes: WorkspaceModel.maxTextBytes),
+              let text = String(data: data, encoding: .utf8) else {
+            return ("Could not read \(relative) as UTF-8 text.", true)
+        }
+        _ = seen(relative, .hashing(text))
+        let limit = 8_000
+        if text.utf8.count <= limit { return (text, false) }
+        let prefix = String(decoding: text.utf8.prefix(limit), as: UTF8.self)
+        return (prefix + "\n…(truncated)", false)
+    }
+
+    /// Replaces the file only while it still holds what the model last read
+    /// there (or, for one it never read, while there is none), so an edit
+    /// made meanwhile in the editor or by another program is never lost.
+    func write(_ path: String, contents: String) -> (String, Bool) {
+        guard let relative = AppleFMPaths.relative(path) else {
+            return ("The path must stay inside the project.", true)
+        }
+        if contents.utf8.count > 256_000 {
+            return ("The file is larger than Apple Foundation Models will write in one call.", true)
+        }
+        let url = root.appendingPathComponent(relative)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        switch FoundationAtomicDocumentStore().save(text: contents, to: url, expectedBaselineHash: seen(relative, nil), inside: root) {
+        case .saved?:
+            _ = seen(relative, .hashing(contents))
+            return ("Wrote \(relative).", false)
+        case .staleBaseline?:
+            return ("\(relative) changed since it was last read, or was never read. Read it again before writing.", true)
+        case .permissionFailure?, .interruptedWrite?, nil:
+            return ("Could not write \(relative).", true)
+        }
+    }
+
+    /// Runs `line` with zsh in the project for up to 30 seconds and returns
+    /// the first `outputLimit` bytes it printed. `track` holds the run while
+    /// it lasts, so aborting the turn cancels it.
+    func command(_ line: String, track: @Sendable (Task<BuildCore.ProcessResult, Error>?) -> Void) async -> (String, Bool) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return ("The command was empty.", true) }
+        let output = OutputPrefix()
+        let root = self.root
+        let run = Task {
+            try await ProcessRunner().run(
+                DirectCommandPlan(executable: "/bin/zsh", arguments: ["-c", trimmed]),
+                projectRoot: root, timeout: .seconds(30), outputHandler: { await output.append($0.bytes) }
+            )
+        }
+        track(run)
+        defer { track(nil) }
+        let result: BuildCore.ProcessResult
+        do {
+            result = try await withTaskCancellationHandler { try await run.value } onCancel: { run.cancel() }
+        } catch {
+            return ("Could not run the command.", true)
+        }
+        switch result.stopReason {
+        case .cancelled: return ("The turn was cancelled.", true)
+        case .timedOut: return ("The command ran longer than 30 seconds and was stopped.", true)
+        case .completed: break
+        }
+        let text = String(decoding: await output.data, as: UTF8.self)
+        switch result.termination {
+        case .exited(code: 0): return (text.isEmpty ? "The command finished." : text, false)
+        case let .exited(code): return (text.isEmpty ? "The command exited with status \(code)." : text, true)
+        case let .signaled(signal): return (text.isEmpty ? "The command was stopped by signal \(signal)." : text, true)
+        }
+    }
+
+    /// The first `outputLimit` bytes of stdout and stderr, in the order printed.
+    private actor OutputPrefix {
+        private(set) var data = Data()
+        func append(_ bytes: Data) {
+            if data.count < AppleFMProjectTools.outputLimit { data.append(bytes.prefix(AppleFMProjectTools.outputLimit - data.count)) }
+        }
+    }
+}
+
 #if canImport(FoundationModels)
 @available(macOS 26.0, *)
 enum AppleFMFoundationProbe {
@@ -452,10 +558,12 @@ private final class AppleFMModelBox: @unchecked Sendable {
 @available(macOS 26.0, *)
 final class AppleFMWork: @unchecked Sendable {
     let root: URL
+    private let tools: AppleFMProjectTools
     private weak var host: AppleFMSession?
 
     init(root: URL, host: AppleFMSession) {
         self.root = root
+        tools = AppleFMProjectTools(root: root)
         self.host = host
     }
 
@@ -471,7 +579,7 @@ final class AppleFMWork: @unchecked Sendable {
             host.emitDuringTurn(AppleFMEvents.toolEnd(id: callID, text: text, isError: true), token: token)
             return text
         case .allow:
-            return perform(name: name, arguments: arguments, callID: callID, host: host, token: token)
+            return await perform(name: name, arguments: arguments, callID: callID, host: host, token: token)
         case .ask(let kind, let title):
             let detail = arguments["command"] ?? arguments["path"] ?? ""
             host.emitDuringTurn(AppleFMEvents.approval(id: callID, kind: kind, title: title, detail: detail), token: token)
@@ -484,7 +592,7 @@ final class AppleFMWork: @unchecked Sendable {
             if decision == .alwaysAllow {
                 host.remember(kind: kind)
             }
-            return perform(name: name, arguments: arguments, callID: callID, host: host, token: token)
+            return await perform(name: name, arguments: arguments, callID: callID, host: host, token: token)
         }
     }
 
@@ -494,90 +602,20 @@ final class AppleFMWork: @unchecked Sendable {
         callID: String,
         host: AppleFMSession,
         token: Int
-    ) -> String {
+    ) async -> String {
         let outcome: (String, Bool)
         switch name {
         case AppleFMTools.read:
-            outcome = read(arguments["path"] ?? "")
+            outcome = tools.read(arguments["path"] ?? "")
         case AppleFMTools.write:
-            outcome = write(arguments["path"] ?? "", contents: arguments["contents"] ?? "")
+            outcome = tools.write(arguments["path"] ?? "", contents: arguments["contents"] ?? "")
         case AppleFMTools.run:
-            outcome = command(arguments["command"] ?? "", host: host)
+            outcome = await tools.command(arguments["command"] ?? "") { host.track(command: $0) }
         default:
             outcome = ("That tool is not available in Apple Foundation Models.", true)
         }
         host.emitDuringTurn(AppleFMEvents.toolEnd(id: callID, text: outcome.0, isError: outcome.1), token: token)
         return outcome.0
-    }
-
-    private func read(_ path: String) -> (String, Bool) {
-        guard let relative = AppleFMPaths.relative(path) else {
-            return ("The path must stay inside the project.", true)
-        }
-        let url = root.appendingPathComponent(relative)
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return ("Could not read \(relative) as UTF-8 text.", true)
-        }
-        let limit = 8_000
-        if text.utf8.count <= limit { return (text, false) }
-        let prefix = String(decoding: text.utf8.prefix(limit), as: UTF8.self)
-        return (prefix + "\n…(truncated)", false)
-    }
-
-    private func write(_ path: String, contents: String) -> (String, Bool) {
-        guard let relative = AppleFMPaths.relative(path) else {
-            return ("The path must stay inside the project.", true)
-        }
-        if contents.utf8.count > 256_000 {
-            return ("The file is larger than Apple Foundation Models will write in one call.", true)
-        }
-        let url = root.appendingPathComponent(relative)
-        do {
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            try contents.write(to: url, atomically: true, encoding: .utf8)
-            return ("Wrote \(relative).", false)
-        } catch {
-            return ("Could not write \(relative).", true)
-        }
-    }
-
-    private func command(_ line: String, host: AppleFMSession) -> (String, Bool) {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return ("The command was empty.", true) }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-c", trimmed]
-        process.currentDirectoryURL = root
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = output
-        host.track(command: process)
-        defer { host.track(command: nil) }
-        do {
-            try process.run()
-        } catch {
-            return ("Could not run the command.", true)
-        }
-        let deadline = Date().addingTimeInterval(30)
-        while process.isRunning, Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-            if Task.isCancelled {
-                process.terminate()
-                return ("The turn was cancelled.", true)
-            }
-        }
-        if process.isRunning {
-            process.terminate()
-            return ("The command ran longer than 30 seconds and was stopped.", true)
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        let text = String(decoding: data.prefix(4_000), as: UTF8.self)
-        let status = process.terminationStatus
-        if status == 0 { return (text.isEmpty ? "The command finished." : text, false) }
-        return (text.isEmpty ? "The command exited with status \(status)." : text, true)
     }
 }
 
