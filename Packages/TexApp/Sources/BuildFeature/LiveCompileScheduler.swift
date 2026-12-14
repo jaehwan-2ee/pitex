@@ -1,3 +1,5 @@
+import Foundation
+
 /// `LiveCompileScheduler` — the pure, deterministic state machine behind
 /// live auto compile. No threads, timers or sleeps: the caller owns the
 /// clock and feeds millisecond timestamps in. Every event returns the
@@ -11,7 +13,9 @@
 /// - `poll(nowMs:composing:)` when the caller's debounce timer fires (arm it
 ///   for `pendingDeadline`) and whenever work may have been freed (it is
 ///   idempotent).
-/// - `requestManual()` when the user starts a manual build.
+/// - `requestManual(target:)` when the user starts a manual build, with
+///   the main it was asked for: the run builds that main, whatever the
+///   target is by the time it launches.
 /// - `completed(token:nowMs:composing:)` exactly once for every started
 ///   run — including runs that never launched a process — so the slot is
 ///   released and queued work can dispatch.
@@ -50,6 +54,8 @@ public struct LiveCompileScheduler: Equatable, Sendable {
     private var activeRun: ActiveRun?
     /// A manual build asked for while a live run still holds the slot.
     private var queuedManual: Bool
+    /// The main the queued manual build was asked for.
+    private var queuedManualTarget: URL?
 
     private struct ActiveRun: Equatable, Sendable {
         var token: LiveRunToken
@@ -65,6 +71,7 @@ public struct LiveCompileScheduler: Equatable, Sendable {
         pending = nil
         activeRun = nil
         queuedManual = false
+        queuedManualTarget = nil
     }
 
     /// Coalescing deadline, one delay from the first pending edit.
@@ -136,6 +143,7 @@ public struct LiveCompileScheduler: Equatable, Sendable {
     public mutating func invalidate() -> [LiveRequest] {
         let requests = retireLiveWork()
         queuedManual = false
+        queuedManualTarget = nil
         return requests
     }
 
@@ -150,13 +158,16 @@ public struct LiveCompileScheduler: Equatable, Sendable {
         return []
     }
 
-    /// The user asked for a manual build. Manual work covers the current
+    /// The user asked for a manual build of `target` (nil: none resolved,
+    /// the run resolves it at launch). Manual work covers the current
     /// source, so any pending live edit is consumed; a running live build
     /// is cancelled and the manual run queues behind it — never overlaps.
+    /// A newer request replaces a queued one, target included.
     @discardableResult
-    public mutating func requestManual() -> [LiveRequest] {
+    public mutating func requestManual(target: URL?) -> [LiveRequest] {
         pending = nil
         queuedManual = true
+        queuedManualTarget = target
         var requests: [LiveRequest] = []
         cancelActiveLive(&requests)
         dispatchManual(&requests)
@@ -221,9 +232,9 @@ public struct LiveCompileScheduler: Equatable, Sendable {
         return requests
     }
 
-    private mutating func mint(kind: LiveRunKind) -> LiveRunToken {
+    private mutating func mint(kind: LiveRunKind, target: URL? = nil) -> LiveRunToken {
         nextId += 1
-        return LiveRunToken(id: nextId, kind: kind, generation: generation)
+        return LiveRunToken(id: nextId, kind: kind, generation: generation, target: target)
     }
 
     private mutating func cancelActiveLive(_ requests: inout [LiveRequest]) {
@@ -238,7 +249,8 @@ public struct LiveCompileScheduler: Equatable, Sendable {
     private mutating func dispatchManual(_ requests: inout [LiveRequest]) {
         guard activeRun == nil, queuedManual else { return }
         queuedManual = false
-        let token = mint(kind: .manual)
+        let token = mint(kind: .manual, target: queuedManualTarget)
+        queuedManualTarget = nil
         activeRun = ActiveRun(token: token, cancelRequested: false)
         requests.append(.startManual(token: token))
     }
@@ -278,11 +290,15 @@ public struct LiveRunToken: Hashable, Sendable, CustomStringConvertible {
     public let kind: LiveRunKind
     /// `invalidate()` generation at start; a lower one is obsolete.
     public let generation: UInt64
+    /// The main a manual run was asked for; nil for live runs, which build
+    /// the current target and are retired when it changes.
+    public let target: URL?
 
-    public init(id: UInt64, kind: LiveRunKind, generation: UInt64) {
+    public init(id: UInt64, kind: LiveRunKind, generation: UInt64, target: URL? = nil) {
         self.id = id
         self.kind = kind
         self.generation = generation
+        self.target = target
     }
 
     public var description: String {

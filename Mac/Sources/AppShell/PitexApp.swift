@@ -523,9 +523,11 @@ final class WorkspaceModel: ObservableObject {
     /// Chapters sharing the same main keep it.
     @Published internal(set) var retainedPDF: RetainedPDF?
     var activeBuildID: BuildID?
-    /// Name (relative to the project root) of the PDF produced by the most
-    /// recent successful build; surfaced to the agent as preview context.
-    internal(set) var latestBuiltPDFName: String?
+    /// The PDF the most recent successful build produced, with its main.
+    internal(set) var latestBuiltPDF: BuiltPDF?
+    /// `latestBuiltPDF`'s project-relative path while its main is the
+    /// current build target; surfaced to the agent as preview context.
+    var latestBuiltPDFName: String? { latestBuiltPDF?.path(for: buildSourceRelativePath()) }
     /// Bottom console tab (Assistant / Terminal / Issues / Build Log).
     @Published var consoleSection: ConsoleSection = .assistant
     /// Left sidebar tab (Outline / Labels / BibTeX).
@@ -686,6 +688,8 @@ final class WorkspaceModel: ObservableObject {
     var fileOperationProbe: ((String) async -> Void)?
     /// Tools/check-multifile-project.py holds a watcher's disk read here, after it read `url`.
     var diskReadProbe: ((URL) async -> Void)?
+    /// Tools/check-multifile-project.py holds a build here, just before it saves open documents.
+    var buildSaveProbe: (() async -> Void)?
     /// Tools/check-multifile-project.py receives save and document failures here; nil shows the alert.
     var failureAlertProbe: ((String) -> Void)?
     private var fileWatchers: [URL: DispatchSourceFileSystemObject] = [:]
@@ -2468,7 +2472,7 @@ final class WorkspaceModel: ObservableObject {
         documentSnapshot = nil
         agent = nil
         completion = nil
-        latestBuiltPDFName = nil
+        latestBuiltPDF = nil
         retainedPDF = nil
         syncTeXBinding = nil
         // Retire in-flight SyncTeX refreshes/queries with the workspace.
@@ -2679,9 +2683,10 @@ final class WorkspaceModel: ObservableObject {
                 try? Self.relativePath(for: $0, root: root).rawValue
             }
         }
-        if case let .succeeded(pdf, _) = buildState {
+        // A success of the previous target is not this target's PDF.
+        if case let .succeeded(pdf, _) = buildState, let path = latestBuiltPDFName {
             context.pdfData = pdf
-            context.pdfPath = latestBuiltPDFName
+            context.pdfPath = path
         }
         return context
     }
@@ -2750,12 +2755,8 @@ final class WorkspaceModel: ObservableObject {
         if keepRetained, let retained = retainedPDF {
             names = [retained.artifactPath]
         } else {
-            var candidates: [String] = []
-            if let latest = latestBuiltPDFName { candidates.append(latest) }
-            let live = Self.livePDFPath(forSourcePath: relative)
-            if !candidates.contains(live) { candidates.append(live) }
-            let sibling = (relative as NSString).deletingPathExtension + ".pdf"
-            if !candidates.contains(sibling) { candidates.append(sibling) }
+            let candidates = BuiltPDF.previewCandidates(
+                for: relative, latest: latestBuiltPDF, livePath: Self.livePDFPath(forSourcePath: relative))
             usableNames = candidates.filter {
                 synctexCompanionUsable(pdfURL: root.appendingPathComponent($0))
             }
@@ -2764,10 +2765,8 @@ final class WorkspaceModel: ObservableObject {
         var chosen: (name: String, data: Data)?
         for candidate in names {
             let url = root.appendingPathComponent(candidate)
-            var info = stat()
-            guard stat(url.path, &info) == 0, info.st_size <= off_t(Self.maxPreviewPDFBytes),
-                  let bytes = try? Data(contentsOf: url),
-                  bytes.count <= Self.maxPreviewPDFBytes,
+            // A FIFO or device swapped in at the path is refused, never waited on.
+            guard let bytes = try? RegularFile.read(url, maxBytes: Self.maxPreviewPDFBytes),
                   bytes.starts(with: Data("%PDF".utf8)) else { continue }
             chosen = (candidate, bytes)
             break
@@ -2793,7 +2792,7 @@ final class WorkspaceModel: ObservableObject {
             if syncTeXBinding != nil { return }
         } else {
             retainedPDF = RetainedPDF(data: data, artifactPath: name, sourceTarget: relative)
-            latestBuiltPDFName = name
+            latestBuiltPDF = BuiltPDF(path: name, source: relative)
             buildState = .succeeded(pdf: data, log: buildLogText)
         }
         let usable = usableNames.contains(name)
@@ -2847,13 +2846,17 @@ final class WorkspaceModel: ObservableObject {
     /// Forward sync at an explicit position — used by the editor's
     /// Cmd-click gesture (the reference editor's Ctrl-click equivalent).
     func syncForward(line: Int, column: Int) async {
+        // The position is in this document: a tab switch while the binding
+        // loads must not look it up in another file.
+        let requested = activeDocumentURL
         await ensureSyncTeXBinding()
         if let refusal = await embeddedPreviewSyncTeXRefusal() {
             syncTeXState = .stale(refusal)
             return
         }
+        guard activeDocumentURL == requested else { return }
         guard let binding = syncTeXBinding,
-              let url = activeDocumentURL else {
+              let url = requested else {
             syncTeXState = .unavailable("SyncTeX requires a completed build.")
             return
         }
@@ -5454,7 +5457,7 @@ final class WorkspaceModel: ObservableObject {
         }
         // A PDF that could not be removed is still the latest build.
         if !failed.contains("\(stem).pdf") {
-            latestBuiltPDFName = nil
+            if latestBuiltPDF?.path(for: relative) != nil { latestBuiltPDF = nil }
             // The binding's PDF and .synctex are gone; an editing preview's live in its session.
             if retainedPDF?.isEmbeddedPreview != true {
                 invalidateSyncTeX(reason: "SyncTeX requires a completed build of the main document.")
