@@ -156,15 +156,54 @@ struct TeXProjectResolver {
         let graphics: [SubmissionBundle.Graphic]
         /// Every `\graphicspath` list the file sets, in source order.
         let graphicsPaths: [[String]]
+        /// The list in force where the file ends, outside its groups.
+        var graphicsPathAtEnd: SubmissionBundle.GraphicsPathInForce = .unknown
+    }
+
+    /// One version of a file on disk as `stat` tells it. A rewrite that
+    /// keeps the size and puts the modification time back still moves the
+    /// change time, and a file put in its place has another inode.
+    struct DiskStamp: Equatable, Sendable {
+        let device: Int64
+        let inode: UInt64
+        let size: Int64
+        let modified: Int64
+        let changed: Int64
+
+        /// Nil unless `file` is a regular file, links followed.
+        init?(_ file: URL) {
+            var info = stat()
+            guard stat(file.path, &info) == 0, info.st_mode & 0o170000 == 0o100000 else { return nil }
+            device = Int64(info.st_dev)
+            inode = UInt64(info.st_ino)
+            size = Int64(info.st_size)
+            #if canImport(Darwin)
+            modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+            changed = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
+            #else
+            modified = Int64(info.st_mtim.tv_sec) * 1_000_000_000 + Int64(info.st_mtim.tv_nsec)
+            changed = Int64(info.st_ctim.tv_sec) * 1_000_000_000 + Int64(info.st_ctim.tv_nsec)
+            #endif
+        }
+
+        /// Changed so shortly before `now` that a write in the same clock
+        /// tick (a second on HFS+ or a network volume) leaves it as it is.
+        func isRecent(_ now: Date) -> Bool {
+            max(modified, changed) > Int64((now.timeIntervalSince1970 - 2) * 1_000_000_000)
+        }
     }
 
     /// A parse of a file on disk, or, with `source`, of an open tab's
     /// unsaved text (its `mtime` is NaN, so it never matches a disk date).
+    /// A disk parse is reused while the file keeps its `stamp`; one read
+    /// while the stamp was recent also needs its text to hash to `unsettled`.
     struct DiskEntry: Sendable {
         let mtime: Double
         let size: Int
         let info: FileInfo
         var source: String? = nil
+        var stamp: DiskStamp? = nil
+        var unsettled: DiskContentHash? = nil
     }
 
     private var infos: [URL: FileInfo] = [:]
@@ -227,8 +266,15 @@ struct TeXProjectResolver {
             rootHint: rootHint,
             rawLinks: rawLinks,
             graphics: graphics.references,
-            graphicsPaths: graphics.graphicsPaths
+            graphicsPaths: graphics.graphicsPaths,
+            graphicsPathAtEnd: graphics.atEnd
         )
+    }
+
+    /// The UTF-8 text of a regular file of at most `maxTextBytes`; a pipe
+    /// or device put at the path is refused instead of read.
+    private static func readUTF8(_ file: URL) -> String? {
+        (try? RegularFile.read(file, maxBytes: WorkspaceModel.maxTextBytes)).flatMap { String(data: $0, encoding: .utf8) }
     }
 
     private mutating func fileInfo(_ url: URL) -> FileInfo? {
@@ -241,7 +287,7 @@ struct TeXProjectResolver {
         }
         if let text = bufferTexts[file] {
             // An unchanged draft is not parsed again on the next refresh.
-            if let entry = diskCache[file], entry.source == text {
+            if let entry = diskCache[file], entry.source?.sameUTF8(text) == true {
                 infos[file] = entry.info
                 return entry.info
             }
@@ -250,18 +296,48 @@ struct TeXProjectResolver {
             diskCache[file] = DiskEntry(mtime: .nan, size: text.utf8.count, info: info, source: text)
             return info
         }
-        let key = Self.diskKey(file)
-        if let key, key.size > WorkspaceModel.maxTextBytes { return nil }
-        if let key, let entry = diskCache[file], entry.source == nil, entry.mtime == key.mtime, entry.size == key.size {
-            infos[file] = entry.info
-            return entry.info
+        let now = Date()
+        guard let stamp = DiskStamp(file), stamp.size <= WorkspaceModel.maxTextBytes else { return nil }
+        var read: String?
+        if let entry = diskCache[file], entry.source == nil, entry.stamp == stamp {
+            guard let expected = entry.unsettled else {
+                infos[file] = entry.info
+                return entry.info
+            }
+            read = Self.readUTF8(file)
+            if let read, DiskContentHash.hashing(read) == expected {
+                if !stamp.isRecent(now) { diskCache[file]?.unsettled = nil }
+                infos[file] = entry.info
+                return entry.info
+            }
         }
-        guard let text = try? String(contentsOf: file, encoding: .utf8),
-              let info = Self.parseFileInfo(file: file, text: text)
-        else { return nil }
+        guard let text = read ?? Self.readUTF8(file), let info = Self.parseFileInfo(file: file, text: text) else { return nil }
         infos[file] = info
-        if let key { diskCache[file] = DiskEntry(mtime: key.mtime, size: key.size, info: info) }
+        // The stamp was taken before the read: a write since then changes it.
+        diskCache[file] = DiskEntry(
+            mtime: Self.diskKey(file)?.mtime ?? .nan, size: Int(stamp.size), info: info, stamp: stamp,
+            unsettled: stamp.isRecent(now) ? DiskContentHash.hashing(text) : nil
+        )
         return info
+    }
+
+    /// A source the paper reads, also when it is not UTF-8: its commands
+    /// are ASCII, and the file itself ships byte for byte.
+    private mutating func sourceInfo(_ url: URL) -> FileInfo? {
+        if let info = fileInfo(url) { return info }
+        guard let data = try? RegularFile.read(canonical(url), maxBytes: WorkspaceModel.maxTextBytes) else { return nil }
+        return Self.parseFileInfo(file: canonical(url), text: String(decoding: data, as: UTF8.self))
+    }
+
+    /// The main file's `\graphicspath` where it ends, which the files it
+    /// reads see unless they set their own.
+    private mutating func mainGraphicsPath(_ main: URL) -> [String] {
+        guard let info = fileInfo(main) else { return [] }
+        return switch info.graphicsPathAtEnd {
+        case let .declared(list): list
+        case .inherited: []
+        case .unknown: info.graphicsPaths.last ?? []
+        }
     }
 
     private mutating func snapshot(_ url: URL) -> LanguageFileSnapshot? {
@@ -380,7 +456,10 @@ struct TeXProjectResolver {
     /// included `.tex` files, `\includegraphics` figures (resolving
     /// `\graphicspath`), `.bib` files, and local `.sty`/`.cls`/`.bst` files
     /// referenced by the sources. Local styles and classes are sources too:
-    /// their own dependencies are followed.
+    /// their own dependencies are followed. A file a conditional input tests
+    /// ships too, or the paper takes its other branch. A required source
+    /// found neither in the project nor by TeX's own search is listed where
+    /// TeX looks for it first, so reading it fails the export by name.
     mutating func submissionInputs(for main: URL) -> (files: [URL], missingFigures: [String]) {
         struct Visit: Hashable { let file: URL, path: URL }
         let main = canonical(main)
@@ -393,6 +472,17 @@ struct TeXProjectResolver {
         var seen: Set<Visit> = [Visit(file: main, path: base)]
         var sources: [(file: URL, directories: [URL])] = []
         var bibStyles: [URL] = []
+        var tested: [URL] = []
+        var absent: [URL] = []
+        func require(_ name: String, in directory: URL) {
+            guard !name.contains("#"), !name.contains("\\") else { return }
+            let named = (name as NSString).pathExtension.isEmpty ? name + ".tex" : name
+            let file = directory.appendingPathComponent(named).standardizedFileURL
+            // A file of the TeX installation (`glyphtounicode`) is not the project's.
+            guard !absent.contains(file), Self.kpsewhichLine(name.hasPrefix("-") ? "./" + name : name, from: base) == nil
+            else { return }
+            absent.append(file)
+        }
         // Every list a file sets, and none: where a figure's own file does
         // not tell, any of them may be the one set last.
         var graphicsPaths: [[String]] = [[]]
@@ -401,24 +491,42 @@ struct TeXProjectResolver {
             // The folder the file really lies in: a linked folder cannot nest names without end.
             let lookup = directories + [canonical(file).deletingLastPathComponent()]
             sources.append((file, lookup))
-            guard let info = fileInfo(file) else { continue }
+            guard let info = sourceInfo(file) else { continue }
             for gp in info.graphicsPaths where !graphicsPaths.contains(gp) {
                 graphicsPaths.append(gp)
             }
             func push(_ target: URL, _ directories: [URL]) {
                 if seen.insert(Visit(file: target, path: directories[0])).inserted { queue.append((target, directories)) }
             }
+            // The text just parsed: the file may have changed on disk since.
+            let references = SubmissionBundle.references(in: info.snapshot.source)
+            // `\IfFileExists{x}{\input{x}}{...}` reads `x` only when it exists.
+            func stem(_ name: String) -> String { name.lowercased().hasSuffix(".tex") ? String(name.dropLast(4)) : name }
+            let optional = Set(references.conditionals.map(stem))
             for link in info.rawLinks where link.ext == "tex" {
-                if let target = namedTarget(link.name, ext: "tex", in: lookup) { push(target, directories) }
+                if let target = namedTarget(link.name, ext: "tex", in: lookup) {
+                    push(target, directories)
+                } else if !optional.contains(stem(link.name)) {
+                    require(link.name, in: directories[0])
+                }
             }
-            guard let raw = try? String(contentsOf: file, encoding: .utf8) else { continue }
-            let references = SubmissionBundle.references(in: raw)
             for imported in references.imports {
-                guard let target = namedTarget(imported.name, ext: "tex", in: lookup) else { continue }
+                let path = (imported.isRelative ? directories[0] : base).appendingPathComponent(imported.path, isDirectory: true)
+                guard let target = namedTarget(imported.name, ext: "tex", in: lookup) else {
+                    if !optional.contains(stem(imported.name)) { require(imported.name, in: imported.isRelative ? directories[0] : base) }
+                    continue
+                }
                 // TeX itself stops at 15 nested files.
                 if directories.count < 15 {
-                    let path = (imported.isRelative ? directories[0] : base).appendingPathComponent(imported.path, isDirectory: true)
                     push(target, [canonical(path)] + directories)
+                }
+            }
+            for name in references.conditionals {
+                guard let target = namedTarget(name, ext: "tex", in: lookup) else { continue }
+                if BuildInputs.contains(target.path) || Self.texSuffixes.contains(target.pathExtension.lowercased()) {
+                    push(target, directories)
+                } else {
+                    tested.append(target)
                 }
             }
             for style in references.styles {
@@ -436,9 +544,11 @@ struct TeXProjectResolver {
         }
         for source in sources { push(source.file) }
         bibStyles.forEach(push)
+        tested.forEach(push)
+        absent.forEach(push)
 
         for (file, directories) in sources {
-            guard let info = fileInfo(file) else { continue }
+            guard let info = sourceInfo(file) else { continue }
             for link in info.rawLinks where link.ext != "tex" {
                 if let target = namedTarget(link.name, ext: link.ext, in: [base, canonical(file).deletingLastPathComponent()]) {
                     push(target)
@@ -467,18 +577,18 @@ struct TeXProjectResolver {
 
     /// Where TeX finds `\includegraphics{name}` written in `file` (Go to
     /// Definition): under the `\graphicspath` in force at its first use
-    /// there, else the main document's last one.
+    /// there, else the main document's where it ends.
     mutating func graphic(_ name: String, in file: URL, main: URL) -> URL? {
         let main = canonical(main)
         let file = canonical(file)
         let graphic = fileInfo(file)?.graphics.first { $0.name == name }
             ?? SubmissionBundle.Graphic(name: name, graphicsPath: .unknown)
         return self.graphic(graphic, in: file, base: main.deletingLastPathComponent(),
-                            mainGraphicsPath: fileInfo(main)?.graphicsPaths.last ?? [], isMain: file == main)
+                            mainGraphicsPath: mainGraphicsPath(main), isMain: file == main)
     }
 
     /// The one file a figure opens to: TeX's first candidate under the list
-    /// its file sets, else under `mainGraphicsPath`, the main file's last.
+    /// its file sets, else under `mainGraphicsPath`, the main file's at its end.
     private mutating func graphic(
         _ graphic: SubmissionBundle.Graphic, in file: URL, base: URL, mainGraphicsPath: [String], isMain: Bool
     ) -> URL? {
@@ -532,7 +642,7 @@ struct TeXProjectResolver {
         var links: [String: [String]] = [:]
         var seen = Set<URL>()
         var pending = [main]
-        let graphicsPath = fileInfo(main)?.graphicsPaths.last ?? []
+        let graphicsPath = mainGraphicsPath(main)
         while let file = pending.popLast() {
             guard seen.insert(file).inserted, file.pathExtension.lowercased() == "tex",
                   let path = relative(file) else { continue }
@@ -584,7 +694,8 @@ struct TeXProjectResolver {
     /// What TeX's search from `directory` says about `name`. `.missing` also
     /// without a TeX installation or an answer within two seconds.
     static func kpsewhich(_ name: String, from directory: URL) -> TeXLibrary {
-        guard let hit = kpsewhichLine(name, from: directory) else { return .missing }
+        // A name from the document is never read as an option.
+        guard let hit = kpsewhichLine(name.hasPrefix("-") ? "./" + name : name, from: directory) else { return .missing }
         let found = URL(fileURLWithPath: hit, relativeTo: directory).standardizedFileURL
         let resolved = found.resolvingSymlinksInPath()
         guard FileManager.default.isReadableFile(atPath: resolved.path) else { return .missing }
@@ -685,7 +796,7 @@ struct TeXProjectResolver {
                 snapshots.append(entry.snapshot)
                 continue
             }
-            guard let text = try? String(contentsOf: bib, encoding: .utf8),
+            guard let text = Self.readUTF8(bib),
                   let parsed = try? LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: text, dialect: .bibtex, includeTokens: false)
             else { continue }
             bibtexCache[bib] = (key.mtime, key.size, parsed)

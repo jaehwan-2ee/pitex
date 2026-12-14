@@ -4,9 +4,10 @@
 Runs the Mac app's TeXProjectResolver (Mac/Sources/Features/BuildSupport.swift)
 on Linux or macOS against the TexApp and TexCore packages, without AppKit:
 the struct is copied out of the source file into a throwaway SwiftPM package.
-It checks which files a submission takes for figures, linked sources and
-bibliographies, Go to Definition's figure, and that an unchanged unsaved tab
-is not parsed again. Pass a scratch directory to reuse the package build.
+It checks which files a submission takes for figures, linked sources,
+bibliographies, conditional and absent inputs and non-UTF-8 sources, Go to
+Definition's figure, that an unchanged unsaved tab is not parsed again, and
+that a same-size rewrite with its old timestamp is parsed again. Pass a scratch directory to reuse the package build.
 """
 import re
 import subprocess
@@ -22,6 +23,7 @@ end = source.index('\n}\n', start) + 3
 resolver = imports + source[start:end]
 
 check = r'''
+import DocumentSessionCore
 import Foundation
 import ProjectFeature
 
@@ -159,8 +161,84 @@ enum WorkspaceModel {
         let savedProject = saved.documentProject(active: savedMain, main: savedMain, root: dirty, files: ["main.tex", "chapter.tex", "two.tex"].map { dirty.appendingPathComponent($0) })
         require(dependencies(of: "chapter.tex", in: savedProject) == ["two.tex"], "after save and close the file on disk is read")
 
+        // MAC-13: a conditional chapter and a tested data file ship; a guarded input may be absent.
+        let conditional = try project("conditional", [
+            "main.tex": head + "\\begin{document}\n\\InputIfFileExists{chap.tex}{}{FALLBACK}\n"
+                + "\\IfFileExists{data.csv}{DATA}{}\n\\IfFileExists{opt}{\\input{opt}}{}\n\\end{document}\n",
+            "chap.tex": "REAL\n\\input{inner}\n", "inner.tex": "Inner\n", "data.csv": "1,2\n",
+        ])
+        require(inputs(conditional).files == ["chap.tex", "data.csv", "inner.tex", "main.tex"], "MAC-13 conditional inputs: \(inputs(conditional))")
+
+        // MAC-14: a required source the project lacks is listed where TeX
+        // looks first, so the export fails naming it; from a chapter too.
+        let absent = try project("absent", [
+            "main.tex": head + "\\begin{document}\n\\input{chap}\n\\input{missing}\n\\subimport{parts/}{gone}\n\\end{document}\n",
+            "chap.tex": "\\include{lost}\n\\input{\\jobname-macros}\n", "parts/.keep": "",
+        ])
+        require(inputs(absent).files == ["chap.tex", "lost.tex", "main.tex", "missing.tex", "parts/gone.tex"],
+                "MAC-14 absent required sources: \(inputs(absent))")
+
+        // MAC-15: a list set inside a group ends with it; both plot files ship.
+        let grouped = try project("grouped", [
+            "main.tex": head + "\\graphicspath{{A/}}\n\\begin{document}\n{\\graphicspath{{B/}}\\includegraphics{plot}}\n"
+                + "\\includegraphics{plot}\n\\end{document}\n",
+            "A/plot.pdf": "A", "B/plot.pdf": "B",
+        ])
+        require(inputs(grouped).files == ["A/plot.pdf", "B/plot.pdf", "main.tex"] && inputs(grouped).missing.isEmpty,
+                "MAC-15 group-local graphicspath: \(inputs(grouped))")
+        var groupNavigation = TeXProjectResolver()
+        let groupedMain = grouped.appendingPathComponent("main.tex")
+        require(groupNavigation.graphic("plot", in: groupedMain, main: groupedMain)?.deletingLastPathComponent().lastPathComponent == "B",
+                "Go to Definition takes the list in force at the first use")
+
+        // MAC-16: a Latin-1 chapter is still followed for its own inputs and figures.
+        let latin = try project("latin", [
+            "main.tex": head + "\\begin{document}\n\\input{legacy}\n\\end{document}\n",
+            "nested.tex": "Nested\n", "fig.pdf": "pdf",
+        ])
+        try Data([0x63, 0x61, 0x66, 0xE9, 0x0A] + Array("\\input{nested}\n\\includegraphics{fig}\n".utf8))
+            .write(to: latin.appendingPathComponent("legacy.tex"))
+        require(inputs(latin).files == ["fig.pdf", "legacy.tex", "main.tex", "nested.tex"], "MAC-16 Latin-1 source followed: \(inputs(latin))")
+
+        // MAC-28: a same-size rewrite that puts the modification time back is
+        // seen; a warm cache answers as a cold resolver does.
+        let stale = try project("stale", [
+            "a.tex": "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n",
+            "chapter.tex": "Chapter\n",
+        ])
+        let a = stale.appendingPathComponent("a.tex")
+        let chapterFile = stale.appendingPathComponent("chapter.tex")
+        let staleFiles = [a, chapterFile]
+        var warm = TeXProjectResolver()
+        require((try? warm.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex", "MAC-28 warm resolution finds a.tex")
+        let modified = try fm.attributesOfItem(atPath: a.path)[.modificationDate] as! Date
+        try String(repeating: " ", count: "\\documentclass{article}".utf8.count).appending("\n\\begin{document}\n\\input{chapter}\n\\end{document}\n")
+            .write(to: a, atomically: false, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: modified], ofItemAtPath: a.path)
+        // Even a parse trusted on its stamp alone is read again.
+        var rewarmed = TeXProjectResolver()
+        rewarmed.diskCache = warm.diskCache
+        rewarmed.diskCache[a.resolvingSymlinksInPath().standardizedFileURL]?.unsettled = nil
+        var cold = TeXProjectResolver()
+        let coldAnswer = try? cold.resolve(active: chapterFile, files: staleFiles)
+        require(coldAnswer == nil, "MAC-28 cold resolution finds no main: \(String(describing: coldAnswer))")
+        require((try? rewarmed.resolve(active: chapterFile, files: staleFiles)) == nil, "MAC-28 a warm cache answers as a cold one")
+        // A parse read while its stamp was recent is checked against the text,
+        // a settled one is trusted: plant the old main parse to see which.
+        let aKey = a.resolvingSymlinksInPath().standardizedFileURL
+        let oldParse = warm.diskCache[aKey]!.info
+        var checked = TeXProjectResolver()
+        checked.diskCache = [aKey: TeXProjectResolver.DiskEntry(
+            mtime: 0, size: 0, info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey), unsettled: DiskContentHash.hashing("other text"))]
+        require((try? checked.resolve(active: chapterFile, files: staleFiles)) == nil, "MAC-28 a recent stamp is checked against the text")
+        var trusted = TeXProjectResolver()
+        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(mtime: 0, size: 0, info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey))]
+        require((try? trusted.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex",
+                "MAC-28 a settled stamp reuses the parse")
+
         if failed { exit(1) }
-        print("PASS submission resolver: lookup order, graphicspath per figure, linked names, draft parse cache")
+        print("PASS submission resolver: lookup order, graphicspath per figure and group, linked names, draft parse cache, "
+              + "conditional and absent inputs, non-UTF-8 sources, stamped disk cache")
     }
 }
 '''
