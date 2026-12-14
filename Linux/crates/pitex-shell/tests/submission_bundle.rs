@@ -1617,6 +1617,32 @@ fn submission_inputs_skip_printed_commands_and_see_past_printed_percents() {
     assert_eq!(relative(&dir.0, &inputs.files), ["fig.png", "main.tex", "refs.bib", "sub.tex"]);
 }
 
+/// LX-12/LX-29: TikZ's `\path` is not url's. A comment after it is still
+/// stripped from the export, and a figure it draws is still found.
+#[test]
+fn a_tikz_path_keeps_its_comments_and_figures_visible() {
+    let (dir, main) = project(
+        "tikz-path",
+        &[
+            (
+                "main.tex",
+                "\\documentclass{article}\n\\usepackage{tikz,graphicx}\n\\begin{document}\n\\begin{tikzpicture}\n\\path[draw,->] (a) -- (b); % reviewer 2 is wrong\n\\path[draw] (0,0) node {\\includegraphics{logo}};\n\\end{tikzpicture}\n\\end{document}\n",
+            ),
+            ("logo.png", "PNG"),
+        ],
+    );
+    let inputs = TeXProjectResolver::new().submission_inputs(&main);
+    assert!(inputs.missing_figures.is_empty(), "{:?}", inputs.missing_figures);
+    assert_eq!(relative(&dir.0, &inputs.files), ["logo.png", "main.tex"]);
+    let zip = dir.0.join("out.zip");
+    export(&dir.0, &main, &zip).unwrap();
+    let Some(read) = read_zip(&zip) else { return };
+    let main_member = String::from_utf8(read["main.tex"].clone()).unwrap();
+    assert!(!main_member.contains("reviewer 2"), "{main_member}");
+    assert!(main_member.contains("\\path[draw,->] (a) -- (b);"), "{main_member}");
+    assert!(read.contains_key("logo.png"));
+}
+
 /// LX-13: a `.tex` file the paper prints with `\verbatiminput` or
 /// `\lstinputlisting` ships byte for byte, flattened or not, and the
 /// unpacked archive prints it.
@@ -1626,6 +1652,8 @@ fn export_ships_printed_listings_as_their_exact_bytes() {
     for (tag, package, command) in [
         ("verbatiminput", "verbatim", "\\verbatiminput{sample.tex}"),
         ("lstinputlisting", "listings", "\\lstinputlisting{sample.tex}"),
+        ("BVerbatimInput", "fancyvrb", "\\BVerbatimInput{sample.tex}"),
+        ("LVerbatimInput", "fancyvrb", "\\LVerbatimInput{sample.tex}"),
     ] {
         let main_text = format!(
             "\\documentclass{{article}}\n\\usepackage{{{package}}}\n\\begin{{document}}\n{command}\n\\end{{document}}\n"

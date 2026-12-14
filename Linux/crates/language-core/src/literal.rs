@@ -46,9 +46,13 @@ enum Brace {
 /// TeX skips them. An argument that does not close on its line runs to the
 /// line's end.
 ///
-/// shortcut: TikZ's `\path` is not url's; its line then counts as printed,
-/// which only keeps a comment on it. A `\verb` whose delimiter is on the
-/// next line is not followed there.
+/// TikZ's `\path` is not url's: a `\path` whose argument starts like a TikZ
+/// path (`[` options, a `(` coordinate, a `-`/`+` step or a keyword such as
+/// `node`) is not a literal, so a comment after it stays a comment and a
+/// command in it is still read.
+///
+/// shortcut: a `\verb` whose delimiter is on the next line is not followed
+/// there.
 pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     if bytes.get(at) != Some(&b'\\') {
@@ -101,6 +105,11 @@ pub fn inline_literal_end(text: &str, at: usize) -> Option<usize> {
         return (brace != Brace::Only).then_some(line_end);
     }
     let delimiter = bytes[p];
+    if &text[at + 1..name_end] == "path"
+        && (matches!(delimiter, b'[' | b'(' | b'-' | b'+') || delimiter.is_ascii_alphanumeric())
+    {
+        return None;
+    }
     if delimiter == b'{' && matches!(brace, Brace::Nested | Brace::Only) {
         let mut depth = 0usize;
         while p < line_end {
@@ -328,6 +337,11 @@ mod tests {
             ("\\verbatim", None),
             ("\\urlx{a}", None),
             ("\\input{a%b}", None),
+            // TikZ's \path, not url's.
+            ("\\path[draw,->] (a) -- (b); % c", None),
+            ("\\path (0,0) node {x}; % c", None),
+            ("\\path node {x};", None),
+            ("\\path -- (1,1);", None),
         ] {
             assert_eq!(literal(text), span, "{text:?}");
         }
@@ -353,5 +367,10 @@ mod tests {
             );
         }
         assert_eq!(blank.find("\\input{b}"), text.find("\\input{b}"));
+        // A command inside a TikZ \path stays visible; url's \path hides it.
+        let tikz = "\\path[draw] (0,0) node {\\includegraphics{logo}}; \\path|\\input{x}|\n";
+        let blank = blank_inert(tikz);
+        assert!(blank.contains("\\includegraphics{logo}"), "{blank:?}");
+        assert!(!blank.contains("\\input{x}"), "{blank:?}");
     }
 }
