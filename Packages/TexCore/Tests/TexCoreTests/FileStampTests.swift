@@ -27,6 +27,40 @@ final class FileStampTests: XCTestCase {
         XCTAssertNil(try FileStamp.of(directory.appendingPathComponent("missing")))
     }
 
+    /// Following links, the read gives the target's stamp and bytes; a
+    /// pipe, a folder or a file past the cap keeps its stamp but is not read,
+    /// so it never blocks.
+    func testReadFollowingLinksStampsWhateverIsThereAndReadsOnlyBoundedFiles() throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appendingPathComponent("pitex-stamp-\(UUID().uuidString)")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("chapter.tex")
+        try Data("\\newcommand{\\R}{x}".utf8).write(to: file)
+        let link = directory.appendingPathComponent("link.tex")
+        try manager.createSymbolicLink(at: link, withDestinationURL: file)
+        let read = try XCTUnwrap(FileStamp.readFollowingLinks(link, maxBytes: 1 << 20))
+        XCTAssertEqual(read.data, try Data(contentsOf: file))
+        XCTAssertEqual(read.stamp, try FileStamp.of(file))
+        XCTAssertEqual(try FileStamp.of(link, followingLinks: true), try FileStamp.of(file))
+
+        let fifo = directory.appendingPathComponent("pipe.tex")
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        for unread in [fifo, directory] {
+            let stamped = try XCTUnwrap(FileStamp.readFollowingLinks(unread, maxBytes: 1 << 20), unread.lastPathComponent)
+            XCTAssertNil(stamped.data, unread.lastPathComponent)
+        }
+        XCTAssertNil(try XCTUnwrap(FileStamp.readFollowingLinks(file, maxBytes: 3)).data)
+        XCTAssertEqual(FileStamp.regularFile(link), try FileStamp.of(file))
+        XCTAssertNil(FileStamp.regularFile(fifo))
+        XCTAssertNil(FileStamp.regularFile(directory))
+        // Just written: recent now, settled a few seconds on.
+        let fresh = try XCTUnwrap(FileStamp.regularFile(file))
+        XCTAssertTrue(fresh.isRecent(Date()))
+        XCTAssertFalse(fresh.isRecent(Date().addingTimeInterval(3)))
+        XCTAssertNil(FileStamp.readFollowingLinks(directory.appendingPathComponent("missing.tex"), maxBytes: 1 << 20))
+    }
+
     /// A rewrite that keeps the size and puts the modification time back
     /// still changes the stamp; a file renamed over the path changes the
     /// identity.

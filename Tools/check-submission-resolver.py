@@ -23,6 +23,7 @@ end = source.index('\n}\n', start) + 3
 resolver = imports + source[start:end]
 
 check = r'''
+import BuildCore
 import DocumentSessionCore
 import Foundation
 import LanguageCore
@@ -273,10 +274,10 @@ enum WorkspaceModel {
         let oldParse = warm.diskCache[aKey]!.info
         var checked = TeXProjectResolver()
         checked.diskCache = [aKey: TeXProjectResolver.DiskEntry(
-            info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey), unsettled: DiskContentHash.hashing("other text"))]
+            info: oldParse, stamp: FileStamp.regularFile(aKey), unsettled: DiskContentHash.hashing("other text"))]
         require((try? checked.resolve(active: chapterFile, files: staleFiles)) == nil, "MAC-28 a recent stamp is checked against the text")
         var trusted = TeXProjectResolver()
-        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(info: oldParse, stamp: TeXProjectResolver.DiskStamp(aKey))]
+        trusted.diskCache = [aKey: TeXProjectResolver.DiskEntry(info: oldParse, stamp: FileStamp.regularFile(aKey))]
         require((try? trusted.resolve(active: chapterFile, files: staleFiles))?.lastPathComponent == "a.tex",
                 "MAC-28 a settled stamp reuses the parse")
 
@@ -290,15 +291,17 @@ enum WorkspaceModel {
         let bib = bibProject.appendingPathComponent("refs.bib").resolvingSymlinksInPath().standardizedFileURL
         let bibDate = Date(timeIntervalSince1970: 1_600_000_000)
         try fm.setAttributes([.modificationDate: bibDate], ofItemAtPath: bib.path)
-        func bibKeys(_ cache: inout [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)]) -> [String] {
+        func bibKeys(_ cache: inout [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)]) -> [String] {
             var resolver = TeXProjectResolver()
             let indexed = resolver.languageIndex(main: bibMain, active: bibMain, bibliographies: [bib], bibtexCache: &cache)
             return (indexed?.index.bibliography ?? []).map(\.entry.key).sorted()
         }
         let plantedBib = try LanguageFileSnapshot(sourceID: bib.path, revision: 0, source: "@misc{zzzz,}\n", dialect: .bibtex, includeTokens: false)
-        var bibCache = [bib: (stamp: TeXProjectResolver.DiskStamp(bib)!, snapshot: plantedBib)]
+        var bibCache = [bib: (stamp: FileStamp.regularFile(bib)!, snapshot: plantedBib)]
         let cachedKeys = bibKeys(&bibCache)
         require(cachedKeys == ["zzzz"], "R5M-10 an unchanged .bib is taken from the cache: \(cachedKeys)")
+        // Linux stamps change times at the kernel's coarse clock tick: let one pass.
+        Thread.sleep(forTimeInterval: 0.02)
         let bibHandle = try FileHandle(forWritingTo: bib)
         try bibHandle.write(contentsOf: Data("@misc{bbbb,}\n".utf8))
         try bibHandle.close()

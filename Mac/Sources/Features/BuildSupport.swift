@@ -160,39 +160,6 @@ struct TeXProjectResolver {
         var graphicsPathAtEnd: SubmissionBundle.GraphicsPathInForce = .unknown
     }
 
-    /// One version of a file on disk as `stat` tells it. A rewrite that
-    /// keeps the size and puts the modification time back still moves the
-    /// change time, and a file put in its place has another inode.
-    struct DiskStamp: Equatable, Sendable {
-        let device: Int64
-        let inode: UInt64
-        let size: Int64
-        let modified: Int64
-        let changed: Int64
-
-        /// Nil unless `file` is a regular file, links followed.
-        init?(_ file: URL) {
-            var info = stat()
-            guard stat(file.path, &info) == 0, info.st_mode & 0o170000 == 0o100000 else { return nil }
-            device = Int64(info.st_dev)
-            inode = UInt64(info.st_ino)
-            size = Int64(info.st_size)
-            #if canImport(Darwin)
-            modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
-            changed = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
-            #else
-            modified = Int64(info.st_mtim.tv_sec) * 1_000_000_000 + Int64(info.st_mtim.tv_nsec)
-            changed = Int64(info.st_ctim.tv_sec) * 1_000_000_000 + Int64(info.st_ctim.tv_nsec)
-            #endif
-        }
-
-        /// Changed so shortly before `now` that a write in the same clock
-        /// tick (a second on HFS+ or a network volume) leaves it as it is.
-        func isRecent(_ now: Date) -> Bool {
-            max(modified, changed) > Int64((now.timeIntervalSince1970 - 2) * 1_000_000_000)
-        }
-    }
-
     /// A parse of a file on disk, or, with `source`, of an open tab's
     /// unsaved text (it has no `stamp`, so it never matches a disk version).
     /// A disk parse is reused while the file keeps its `stamp`, taken before
@@ -201,7 +168,7 @@ struct TeXProjectResolver {
     struct DiskEntry: Sendable {
         let info: FileInfo
         var source: String? = nil
-        var stamp: DiskStamp? = nil
+        var stamp: FileStamp? = nil
         var unsettled: DiskContentHash? = nil
     }
 
@@ -289,7 +256,7 @@ struct TeXProjectResolver {
             return info
         }
         let now = Date()
-        guard let stamp = DiskStamp(file), stamp.size <= WorkspaceModel.maxTextBytes else { return nil }
+        guard let stamp = FileStamp.regularFile(file), stamp.size <= WorkspaceModel.maxTextBytes else { return nil }
         var read: String?
         if let entry = diskCache[file], entry.source == nil, entry.stamp == stamp {
             guard let expected = entry.unsettled else {
@@ -785,7 +752,7 @@ struct TeXProjectResolver {
         main: URL?,
         active: URL?,
         bibliographies: [URL],
-        bibtexCache: inout [URL: (stamp: DiskStamp, snapshot: LanguageFileSnapshot)]
+        bibtexCache: inout [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)]
     ) -> (index: ProjectLanguageIndex, root: String, isProject: Bool)? {
         let activeFile = active.map { canonical($0) }.flatMap { $0.pathExtension.lowercased() == "tex" ? $0 : nil }
         var root = main.map { canonical($0) }
@@ -806,7 +773,7 @@ struct TeXProjectResolver {
                 continue
             }
             // Taken before the read, so a write during it changes the stamp.
-            guard let stamp = DiskStamp(bib), stamp.size <= WorkspaceModel.maxTextBytes else { continue }
+            guard let stamp = FileStamp.regularFile(bib), stamp.size <= WorkspaceModel.maxTextBytes else { continue }
             if let entry = bibtexCache[bib], entry.stamp == stamp {
                 snapshots.append(entry.snapshot)
                 continue
@@ -1625,3 +1592,4 @@ extension WorkspaceModel {
         }
     }
 }
+

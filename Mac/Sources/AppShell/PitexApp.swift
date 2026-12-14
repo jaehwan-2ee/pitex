@@ -579,7 +579,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
     /// document activation doesn't re-read and re-parse every project
-    /// .tex file. Keyed on DiskStamp; cleared with the workspace.
+    /// .tex file. Keyed on FileStamp; cleared with the workspace.
     private var resolverDiskCache: [URL: TeXProjectResolver.DiskEntry] = [:]
     /// Recently opened documents/projects, shown in the tab bar's + menu.
     @Published private(set) var recentDocuments: [URL] = []
@@ -646,7 +646,7 @@ final class WorkspaceModel: ObservableObject {
     /// Optional LanguageTool grammar matches; replaced on each grammar check.
     @Published private(set) var grammarIssues: [BuildIssueRecord] = []
     private var grammarTask: Task<Void, Never>?
-    private var bibtexSnapshotCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)] = [:]
+    private var bibtexSnapshotCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)] = [:]
     /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
     private var structureGeneration: UInt64 = 0
     private var todoGeneration: UInt64 = 0
@@ -3425,7 +3425,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private struct ProjectLabelCacheEntry: Sendable {
-        let key: TeXProjectResolver.DiskStamp
+        let key: FileStamp
         let labels: Set<String>
         let vocabulary: CompletionVocabulary
     }
@@ -3446,9 +3446,9 @@ final class WorkspaceModel: ObservableObject {
         /// nil when `bibliographyKey` matches the cached parse.
         var bibliography: [BibliographyItem]?
         /// The settled disk version of every project .tex file.
-        var stamps: [URL: TeXProjectResolver.DiskStamp]
+        var stamps: [URL: FileStamp]
         var indexedStructure: IndexedStructure?
-        var bibtexCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)]
+        var bibtexCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)]
         var todos: TodoScanResult
         var projectLabels: ProjectLabelScanResult
     }
@@ -3457,7 +3457,7 @@ final class WorkspaceModel: ObservableObject {
         active: URL?, activeText: String?, activeRevision: UInt64, activeTodoItems: [DocumentTodoItem]?,
         bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
         files: [URL], diskCache: [URL: TeXProjectResolver.DiskEntry],
-        bufferTexts: [URL: String], bibtexCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)],
+        bufferTexts: [URL: String], bibtexCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)],
         cachedBibliographyKey: [String]?,
         todoCache: [URL: TodoCacheEntry],
         labelCache: [URL: ProjectLabelCacheEntry]
@@ -3495,20 +3495,20 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// The file's modification as `stat` tells it (device, inode, size, both
-    /// times: a `DiskStamp`), or nil while it is so recent that a write in the same clock
+    /// times: a `FileStamp`), or nil while it is so recent that a write in the same clock
     /// tick could leave it as it is: nothing keyed on it is kept (MAC-28).
-    nonisolated private static func modificationTime(_ file: URL) -> TeXProjectResolver.DiskStamp? {
-        guard let stamp = TeXProjectResolver.DiskStamp(file), !stamp.isRecent(Date()) else { return nil }
+    nonisolated private static func modificationTime(_ file: URL) -> FileStamp? {
+        guard let stamp = FileStamp.regularFile(file), !stamp.isRecent(Date()) else { return nil }
         return stamp
     }
 
-    nonisolated private static func settledStamps(_ files: [URL]) -> [URL: TeXProjectResolver.DiskStamp] {
+    nonisolated private static func settledStamps(_ files: [URL]) -> [URL: FileStamp] {
         Dictionary(files.compactMap { file in modificationTime(file).map { (file, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 
     /// A resolver parse of `file` still true of the disk version `stamp`.
     nonisolated private static func settledParse(
-        _ file: URL, stamp: TeXProjectResolver.DiskStamp?, resolver: inout TeXProjectResolver
+        _ file: URL, stamp: FileStamp?, resolver: inout TeXProjectResolver
     ) -> LanguageFileSnapshot? {
         guard let stamp, let entry = resolver.diskCache[resolver.canonical(file)],
               entry.source == nil, entry.unsettled == nil, entry.stamp == stamp else { return nil }
@@ -3517,7 +3517,7 @@ final class WorkspaceModel: ObservableObject {
 
     nonisolated private static func scanTodos(
         texFiles: [URL], active: URL?, activeText: String?, activeRevision: UInt64,
-        activeItems: [DocumentTodoItem]?, stamps: [URL: TeXProjectResolver.DiskStamp], root: URL?,
+        activeItems: [DocumentTodoItem]?, stamps: [URL: FileStamp], root: URL?,
         resolver: inout TeXProjectResolver, existingCache: [URL: TodoCacheEntry]
     ) -> TodoScanResult {
         var cache = existingCache
@@ -3549,7 +3549,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated private static func scanProjectLabels(
-        texFiles: [URL], active: URL?, activeText: String?, stamps: [URL: TeXProjectResolver.DiskStamp],
+        texFiles: [URL], active: URL?, activeText: String?, stamps: [URL: FileStamp],
         resolver: inout TeXProjectResolver, existingCache: [URL: ProjectLabelCacheEntry]
     ) -> ProjectLabelScanResult {
         let activePath = active?.standardizedFileURL.path
