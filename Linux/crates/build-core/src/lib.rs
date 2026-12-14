@@ -10,7 +10,7 @@
 pub mod language_tool;
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -26,6 +26,8 @@ pub mod equation_exact;
 pub mod writing_tools;
 #[cfg(windows)]
 mod windows_job;
+mod file_identity;
+pub use file_identity::{file_identity, FileIdentity};
 /// A child owned by a kill-on-close job: it dies with the app.
 #[cfg(windows)]
 pub use windows_job::WindowsJob;
@@ -2039,13 +2041,25 @@ pub enum BuildOrchestratorError {
     ProcessError(String),
     MissingPDF,
     ArtifactRestorationFailed,
+    /// Another program put something else at the output while the build
+    /// ran. It stays; `kept_as` names the PDF from before the build.
+    OutputReplacedDuringBuild { path: String, kept_as: Option<String> },
     Cancelled,
     NoBuildRunning,
 }
 
 impl fmt::Display for BuildOrchestratorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::OutputReplacedDuringBuild { path, kept_as } => {
+                write!(f, "The build did not finish, and another program replaced {path} meanwhile. It was left as found")?;
+                match kept_as {
+                    Some(kept) => write!(f, "; the PDF from before the build is now {kept}."),
+                    None => write!(f, "."),
+                }
+            }
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for BuildOrchestratorError {}
@@ -2197,6 +2211,18 @@ pub struct BuildProcessOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BuildProcessResult {
     pub exit_code: i32,
+    /// The files an executor renamed into place at the build's outputs (a
+    /// remote build's fetch), or None when the commands themselves wrote
+    /// the outputs here. After a failed build only these, or the file the
+    /// build found, count as the build's own (MAC-04).
+    pub placed_outputs: Option<BTreeSet<FileIdentity>>,
+}
+
+impl BuildProcessResult {
+    /// A command that wrote its outputs here itself.
+    pub fn exited(exit_code: i32) -> Self {
+        Self { exit_code, placed_outputs: None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2496,6 +2522,11 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
             ));
         }
 
+        // A configured command may install its PDF by rename (MAC-04).
+        let mut ownership = match &pipeline {
+            BuildPipeline::Custom(_) => OutputOwnership::AnyFile,
+            BuildPipeline::Stages(_) => OutputOwnership::FoundFile,
+        };
         let run_result = (|| -> Result<(), BuildOrchestratorError> {
             prepare_build_directory(&target)?;
             match &pipeline {
@@ -2517,6 +2548,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                             source_directory: source_directory_for(&target)?,
                         };
                         let result = self.execute_with_receive(&request, &id)?;
+                        ownership.add(result.placed_outputs);
                         self.ensure_not_cancelled(&id)?;
                         if result.exit_code != 0 {
                             return Err(BuildOrchestratorError::ProcessFailed {
@@ -2542,6 +2574,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                         source_directory: source_directory_for(&target)?,
                     };
                     let result = self.execute_with_receive(&request, &id)?;
+                    ownership.add(result.placed_outputs);
                     self.ensure_not_cancelled(&id)?;
                     if result.exit_code != 0 {
                         return Err(BuildOrchestratorError::ProcessFailed {
@@ -2557,7 +2590,6 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         let mut stage_failure = run_result.err();
 
         self.flush_parser(&id);
-        let partial = output_changed(&output_url, &preexisting);
         let cancelled = self
             .state
             .lock()
@@ -2572,7 +2604,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 &id,
                 &mut preexisting,
                 &output_url,
-                partial,
+                &ownership,
             )?;
             let lifecycle = BuildLifecycle::Cancelled {
                 finished_at_milliseconds: now_milliseconds(),
@@ -2584,7 +2616,7 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                 &id,
                 &mut preexisting,
                 &output_url,
-                partial,
+                &ownership,
             )?;
             let lifecycle = BuildLifecycle::Failed {
                 exit_code: failure_exit_code(&failure),
@@ -2600,12 +2632,13 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         };
         // TeX's "no pages" with the old file still in place is the old
         // paper, not this run's; a no-op rerun (no TeX pass) keeps its PDF.
-        let stale = !partial && self.state.lock().unwrap().active.as_ref().is_some_and(|a| a.no_pages);
+        let no_pages = self.state.lock().unwrap().active.as_ref().is_some_and(|a| a.no_pages);
+        let stale = no_pages && unchanged(&preexisting, &output_url);
         let successful = match read {
             Ok(Some(data)) if !data.is_empty() && !stale => Some(data),
             Ok(None) if output_url.exists() && !stale => None,
             Ok(_) | Err(()) => {
-                let disposition = self.restore_for_build(&id, &mut preexisting, &output_url, partial)?;
+                let disposition = self.restore_for_build(&id, &mut preexisting, &output_url, &ownership)?;
                 let lifecycle = BuildLifecycle::Failed {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),
@@ -2877,38 +2910,40 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         Ok(())
     }
 
-    fn restore(
+    /// What a failed or cancelled build leaves at its output (MAC-01,
+    /// MAC-04, MAC-22). The build owns the file it found and what
+    /// `ownership` adds. A folder, a link or a file another program saved
+    /// over the output while the build ran is left as found and never
+    /// deleted; the PDF from before the build is kept beside it.
+    fn roll_back(
         &self,
-        previous: &PdfSnapshot,
+        previous: &mut PdfSnapshot,
         output_url: &Path,
-        partial: bool,
+        ownership: &OutputOwnership,
     ) -> Result<BuildArtifactDisposition, BuildOrchestratorError> {
-        if partial {
-            let result = if previous.kept_on_disk {
-                restore_kept_pdf(output_url, previous)
-            } else if let Some(previous) = previous.bytes.as_deref() {
-                atomic_write(output_url, previous)
-            } else if output_url.exists() {
-                remove_item(output_url)
+        let had_last = self.state.lock().unwrap().last_successful_pdf_path.as_deref() == Some(output_url);
+        let disposition = |exists: bool, discarded: bool| {
+            if exists || had_last {
+                BuildArtifactDisposition::PreservedLastSuccessfulPDF { partial_output_was_discarded: discarded }
             } else {
-                Ok(())
-            };
-            if result.is_err() {
-                return Err(BuildOrchestratorError::ArtifactRestorationFailed);
+                BuildArtifactDisposition::NoPDF { partial_output_was_discarded: discarded }
             }
-        }
-        let had_last = {
-            let state = self.state.lock().unwrap();
-            state.last_successful_pdf_path.as_deref() == Some(output_url)
         };
-        if previous.bytes.is_some() || previous.kept_on_disk || had_last {
-            return Ok(BuildArtifactDisposition::PreservedLastSuccessfulPDF {
-                partial_output_was_discarded: partial,
-            });
+        let current = file_identity(output_url).map_err(|_| BuildOrchestratorError::ArtifactRestorationFailed)?;
+        let Some((identity, regular)) = current else {
+            if previous.exists() {
+                put_back(previous, output_url)?;
+            }
+            return Ok(disposition(previous.exists(), previous.exists()));
+        };
+        if !regular || !ownership.owns(identity, previous.identity) {
+            return Err(keep_beside(previous, output_url));
         }
-        Ok(BuildArtifactDisposition::NoPDF {
-            partial_output_was_discarded: partial,
-        })
+        if unchanged(previous, output_url) {
+            return Ok(disposition(previous.exists(), false));
+        }
+        put_back(previous, output_url)?;
+        Ok(disposition(previous.exists(), true))
     }
 
     fn restore_for_build(
@@ -2916,9 +2951,9 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
         id: &BuildID,
         previous: &mut PdfSnapshot,
         output_url: &Path,
-        partial: bool,
+        ownership: &OutputOwnership,
     ) -> Result<BuildArtifactDisposition, BuildOrchestratorError> {
-        match self.restore(previous, output_url, partial) {
+        match self.roll_back(previous, output_url, ownership) {
             Ok(disposition) => Ok(disposition),
             Err(error) => {
                 // The restore failed: the backup may be the only copy left, so it stays.
@@ -2929,13 +2964,14 @@ impl<E: BuildProcessExecuting> BuildOrchestrator<E> {
                     exit_code: None,
                     finished_at_milliseconds: now_milliseconds(),
                 };
-                let disposition = if previous.bytes.is_none() && !previous.kept_on_disk {
-                    BuildArtifactDisposition::NoPDF {
-                        partial_output_was_discarded: partial,
+                let discarded = error == BuildOrchestratorError::ArtifactRestorationFailed;
+                let disposition = if previous.exists() {
+                    BuildArtifactDisposition::PreservedLastSuccessfulPDF {
+                        partial_output_was_discarded: discarded,
                     }
                 } else {
-                    BuildArtifactDisposition::PreservedLastSuccessfulPDF {
-                        partial_output_was_discarded: partial,
+                    BuildArtifactDisposition::NoPDF {
+                        partial_output_was_discarded: discarded,
                     }
                 };
                 let _ = self.finish(id, lifecycle, disposition);
@@ -3262,8 +3298,14 @@ struct PdfSnapshot {
     bytes: Option<Vec<u8>>,
     kept_on_disk: bool,
     backup: Option<PathBuf>,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
+    /// The file the build found, which is the one it may write in place.
+    identity: Option<FileIdentity>,
+}
+
+impl PdfSnapshot {
+    fn exists(&self) -> bool {
+        self.bytes.is_some() || self.kept_on_disk
+    }
 }
 
 impl Drop for PdfSnapshot {
@@ -3275,47 +3317,22 @@ impl Drop for PdfSnapshot {
 }
 
 fn read_build_pdf(path: &Path) -> std::io::Result<PdfSnapshot> {
+    let identity = file_identity(path)?.map(|(identity, _)| identity);
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PdfSnapshot {
-                bytes: None,
-                kept_on_disk: false,
-                backup: None,
-                len: 0,
-                modified: None,
-            });
+            return Ok(PdfSnapshot { bytes: None, kept_on_disk: false, backup: None, identity });
         }
         Err(error) => return Err(error),
     };
-    let modified = meta.modified().ok();
-    let len = meta.len();
-    if len > MAX_BUILD_PDF_BYTES {
-        return Ok(PdfSnapshot {
-            bytes: None,
-            kept_on_disk: true,
-            backup: None,
-            len,
-            modified,
-        });
+    if meta.len() > MAX_BUILD_PDF_BYTES {
+        return Ok(PdfSnapshot { bytes: None, kept_on_disk: true, backup: None, identity });
     }
     let data = std::fs::read(path)?;
     if data.len() as u64 > MAX_BUILD_PDF_BYTES {
-        return Ok(PdfSnapshot {
-            bytes: None,
-            kept_on_disk: true,
-            backup: None,
-            len: data.len() as u64,
-            modified,
-        });
+        return Ok(PdfSnapshot { bytes: None, kept_on_disk: true, backup: None, identity });
     }
-    Ok(PdfSnapshot {
-        bytes: Some(data),
-        kept_on_disk: false,
-        backup: None,
-        len,
-        modified,
-    })
+    Ok(PdfSnapshot { bytes: Some(data), kept_on_disk: false, backup: None, identity })
 }
 
 /// A build that died with its process left its backup behind: remove the ones
@@ -3433,28 +3450,129 @@ fn copy_to_new_file(from: &Path, to: &Path) -> std::io::Result<()> {
     target.set_permissions(source.metadata()?.permissions())
 }
 
-fn restore_kept_pdf(output: &Path, previous: &PdfSnapshot) -> std::io::Result<()> {
-    let Some(backup) = &previous.backup else {
-        return Err(std::io::Error::other("missing pdf backup"));
-    };
-    std::fs::rename(backup, output).or_else(|_| {
-        std::fs::copy(backup, output)?;
-        std::fs::remove_file(backup)
-    })
+/// Which file at the output after a failed build is the build's own,
+/// besides the one it found.
+enum OutputOwnership {
+    /// TeX engines and latexmk rewrite the file they found in place, so
+    /// only a file where there was none is new and theirs.
+    FoundFile,
+    /// A configured command may install its output by rename: any file.
+    AnyFile,
+    /// What the executor renamed into place, and nothing else.
+    Placed(BTreeSet<FileIdentity>),
 }
 
-fn output_changed(url: &Path, previous: &PdfSnapshot) -> bool {
-    let current = match read_build_pdf(url) {
-        Ok(snapshot) => snapshot,
-        Err(_) => return previous.bytes.is_some() || previous.kept_on_disk,
+impl OutputOwnership {
+    fn add(&mut self, placed: Option<BTreeSet<FileIdentity>>) {
+        let Some(placed) = placed else { return };
+        match self {
+            Self::Placed(earlier) => earlier.extend(placed),
+            _ => *self = Self::Placed(placed),
+        }
+    }
+
+    fn owns(&self, current: FileIdentity, found: Option<FileIdentity>) -> bool {
+        if Some(current) == found {
+            return true;
+        }
+        match self {
+            Self::FoundFile => found.is_none(),
+            Self::AnyFile => true,
+            Self::Placed(placed) => placed.contains(&current),
+        }
+    }
+}
+
+/// Puts the PDF from before the build back over the build's own file, by
+/// rename, atomic write or unlink only.
+/// shortcut: the identity check just before is not atomic with the rename;
+/// a save that lands in between is replaced. Use renameat2(RENAME_EXCHANGE)
+/// and check what was swapped out if that ever matters.
+fn put_back(previous: &mut PdfSnapshot, output: &Path) -> Result<(), BuildOrchestratorError> {
+    let restored = if previous.kept_on_disk {
+        match &previous.backup {
+            Some(backup) => std::fs::rename(backup, output).map(|()| previous.backup = None),
+            None => Err(std::io::Error::other("missing pdf backup")),
+        }
+    } else if let Some(bytes) = previous.bytes.as_deref() {
+        atomic_write(output, bytes)
+    } else {
+        // remove_file never removes a folder that appeared meanwhile.
+        match std::fs::remove_file(output) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
     };
-    if previous.kept_on_disk && current.kept_on_disk {
-        return current.len != previous.len || current.modified != previous.modified;
+    restored.map_err(|_| BuildOrchestratorError::ArtifactRestorationFailed)
+}
+
+/// The conflict: the output now holds something this build did not write.
+/// The PDF from before the build moves to a new name beside it.
+fn keep_beside(previous: &mut PdfSnapshot, output: &Path) -> BuildOrchestratorError {
+    let path = output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    if !previous.exists() {
+        return BuildOrchestratorError::OutputReplacedDuringBuild { path, kept_as: None };
     }
-    if current.kept_on_disk || previous.kept_on_disk {
-        return true;
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let extension = output.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let Some(copy) = (1..=99)
+        .map(|n| {
+            let number = if n == 1 { String::new() } else { format!(" {n}") };
+            output.with_file_name(format!("{stem} (before failed build{number}){extension}"))
+        })
+        .find(|candidate| std::fs::symlink_metadata(candidate).is_err())
+    else {
+        return BuildOrchestratorError::ArtifactRestorationFailed;
+    };
+    let moved = match (&previous.backup, previous.bytes.as_deref()) {
+        (Some(backup), _) => std::fs::rename(backup, &copy),
+        (None, Some(bytes)) => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&copy)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes)),
+        (None, None) => Err(std::io::Error::other("missing pdf backup")),
+    };
+    // shortcut: when the move fails the hidden backup stays only until this
+    // output's next build; a rename inside one folder failing is not expected.
+    previous.backup = None;
+    match moved {
+        Ok(()) => BuildOrchestratorError::OutputReplacedDuringBuild {
+            path,
+            kept_as: Some(copy.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+        },
+        Err(_) => BuildOrchestratorError::ArtifactRestorationFailed,
     }
-    current.bytes.as_deref() != previous.bytes.as_deref()
+}
+
+/// Whether the output still holds what the build found: the same bytes, or
+/// still nothing. A PDF over the cap is compared with its backup in bounded
+/// chunks, since size and date survive an in-place rewrite (MAC-22).
+fn unchanged(previous: &PdfSnapshot, output: &Path) -> bool {
+    if let Some(bytes) = previous.bytes.as_deref() {
+        return read_build_pdf(output).is_ok_and(|current| current.bytes.as_deref() == Some(bytes));
+    }
+    let Some(backup) = &previous.backup else {
+        return !previous.kept_on_disk && std::fs::symlink_metadata(output).is_err();
+    };
+    let (Ok(original), Ok(current)) = (std::fs::File::open(backup), std::fs::File::open(output)) else {
+        return false;
+    };
+    let (mut original, mut current) = (std::io::BufReader::with_capacity(1 << 20, original), std::io::BufReader::with_capacity(1 << 20, current));
+    loop {
+        let (Ok(left), Ok(right)) = (std::io::BufRead::fill_buf(&mut original), std::io::BufRead::fill_buf(&mut current)) else {
+            return false;
+        };
+        let length = left.len().min(right.len());
+        if length == 0 {
+            return left.is_empty() && right.is_empty();
+        }
+        if left[..length] != right[..length] {
+            return false;
+        }
+        std::io::BufRead::consume(&mut original, length);
+        std::io::BufRead::consume(&mut current, length);
+    }
 }
 
 // ===========================================================================
@@ -3654,12 +3772,10 @@ impl BuildProcessExecuting for StreamingBuildExecutor {
             .unwrap()
             .remove(&request.build_id.raw_value);
         let result = result.map_err(|e| BuildProcessExecutorError::LaunchFailed(format!("{e}")))?;
-        Ok(BuildProcessResult {
-            exit_code: match result.termination {
-                ProcessTermination::Exited { code } => code,
-                ProcessTermination::Signaled { signal } => 128 + signal,
-            },
-        })
+        Ok(BuildProcessResult::exited(match result.termination {
+            ProcessTermination::Exited { code } => code,
+            ProcessTermination::Signaled { signal } => 128 + signal,
+        }))
     }
 
     fn cancel(&self, build_id: &BuildID) {

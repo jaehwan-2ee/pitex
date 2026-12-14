@@ -20,7 +20,7 @@ use app_ports::identity;
 use build_core::{
     BuildID, BuildLogChannel, BuildProcessCommand, BuildProcessExecutorError,
     BuildProcessExecuting, BuildProcessOutput, BuildProcessRequest, BuildProcessResult,
-    EnvironmentPolicy, WorkingDirectoryPolicy,
+    EnvironmentPolicy, FileIdentity, WorkingDirectoryPolicy, file_identity,
 };
 
 fn home_dir() -> PathBuf {
@@ -2489,7 +2489,9 @@ impl RemoteSync {
     /// Build outputs (PDF, SyncTeX, log…) from the remote, overwriting the
     /// local copies: they are generated, never edited, so no conflict rule.
     /// Missing paths are skipped. Returns the paths fetched.
-    pub fn fetch(&self, paths: &[String]) -> Result<Vec<String>, SshError> {
+    /// Downloads `paths` into the mirror: the ones fetched, and the files
+    /// placed for them, by identity.
+    pub fn fetch(&self, paths: &[String]) -> Result<(Vec<String>, BTreeSet<FileIdentity>), SshError> {
         let mut inner = lock(&self.inner);
         let safe: Vec<String> = paths
             .iter()
@@ -2507,14 +2509,19 @@ impl RemoteSync {
             })
             .collect();
         if safe.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BTreeSet::new()));
         }
         let _staging_cleanup = RemoveOnDrop(self.mirror.staging_dir());
         let staged = self.download(&safe)?;
         let mut fetched = Vec::new();
+        let mut placed = BTreeSet::new();
         self.commit_locally(&mut inner, |sync, inner| {
             for path in &safe {
                 let Some(file) = staged.get(path) else { continue };
+                // A rename keeps the file's identity: what the build placed.
+                if let Ok(Some((identity, _))) = file_identity(&file.url) {
+                    placed.insert(identity);
+                }
                 sync.place(&file.url, path)?;
                 // Excluded outputs (`.pitex-live/…`) are mirrored and
                 // returned but never recorded — ordinary sync must not
@@ -2527,7 +2534,7 @@ impl RemoteSync {
             }
             sync.save_manifest(inner)
         })?;
-        Ok(fetched)
+        Ok((fetched, placed))
     }
 
     /// Settles a conflict: `keep_local` uploads this computer's copy over
@@ -3932,7 +3939,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         }
         if scope.is_cancelled() {
             lock(&self.running).remove(&request.build_id.raw_value);
-            return Ok(BuildProcessResult { exit_code: 130 });
+            return Ok(BuildProcessResult::exited(130));
         }
         let client = self.sync.client.clone();
         // The isolated output tree (never files) is created on the device
@@ -3955,7 +3962,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             );
             if scope.is_cancelled() || matches!(prepared, Err(SshError::Cancelled)) {
                 lock(&self.running).remove(&request.build_id.raw_value);
-                return Ok(BuildProcessResult { exit_code: 130 });
+                return Ok(BuildProcessResult::exited(130));
             }
             match prepared {
                 Ok(0) => {}
@@ -3977,7 +3984,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
             }
         } else if scope.is_cancelled() {
             lock(&self.running).remove(&request.build_id.raw_value);
-            return Ok(BuildProcessResult { exit_code: 130 });
+            return Ok(BuildProcessResult::exited(130));
         }
         let mut arguments = vec![directory];
         arguments.extend(words);
@@ -4000,7 +4007,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         );
         lock(&self.running).remove(&request.build_id.raw_value);
         let status = match streamed {
-            Err(SshError::Cancelled) => return Ok(BuildProcessResult { exit_code: 130 }),
+            Err(SshError::Cancelled) => return Ok(BuildProcessResult::exited(130)),
             Err(error) => {
                 return Err(BuildProcessExecutorError::LaunchFailed(error.to_string()))
             }
@@ -4015,9 +4022,13 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
         // what the user needs to see why.
         let outputs = lock(&self.outputs).clone();
         let mut fetched: Vec<String> = Vec::new();
+        let mut placed = BTreeSet::new();
         let mut failure: Option<String> = None;
+        // shortcut: when fetch fails after placing the PDF its identity is
+        // not reported; a failed build then keeps it beside the previous one
+        // as another program's file and never deletes it.
         match self.sync.fetch(&outputs) {
-            Ok(done) => fetched = done,
+            Ok((done, files)) => (fetched, placed) = (done, files),
             Err(error) => {
                 failure = Some(format!("Could not download the build outputs: {error}"));
             }
@@ -4042,7 +4053,7 @@ impl BuildProcessExecuting for RemoteBuildExecutor {
                 bytes: format!("{failure}\n").into_bytes(),
             });
         }
-        Ok(BuildProcessResult { exit_code: status })
+        Ok(BuildProcessResult { exit_code: status, placed_outputs: Some(placed) })
     }
 
     fn cancel(&self, build_id: &BuildID) {
