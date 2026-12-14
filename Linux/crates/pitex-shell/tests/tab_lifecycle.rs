@@ -949,3 +949,172 @@ fn a_hard_link_never_folds_two_drafts_into_one() {
         ]
     );
 }
+
+/// LX-09: a mode 0444 main.tex opened directly gets no write lease, and
+/// Clean then leaves its outputs. The writable folder opened as the
+/// project cleans them.
+#[test]
+fn clean_follows_the_write_lease_of_the_real_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tex_project("clean-lease");
+    let main = dir.0.join("main.tex");
+    let outputs = ["main.pdf", "main.aux"].map(|name| dir.0.join(name));
+    for output in &outputs {
+        std::fs::write(output, "built").unwrap();
+    }
+    std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let mut model = WorkspaceModel::new();
+    let reply = open_reply(&mut model, &main);
+    assert!(deliver_open(&mut model, reply));
+    if model.read_write {
+        // Running as root ignores the file's mode: nothing to check.
+        return;
+    }
+    assert!(model.clean_build_artifacts().is_err());
+    for output in &outputs {
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "built");
+    }
+    let mut model = WorkspaceModel::new();
+    let reply = open_reply(&mut model, &dir.0);
+    assert!(deliver_open(&mut model, reply));
+    assert!(model.read_write);
+    assert_eq!(model.clean_build_artifacts(), Ok(()));
+    assert!(outputs.iter().all(|output| !output.exists()));
+}
+
+/// Lets a reader stuck on the FIFO at `path` go after 5 s, so a regression
+/// fails on its timing instead of hanging the run.
+fn release_fifo_later(path: PathBuf) {
+    std::thread::spawn(move || {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::thread::sleep(Duration::from_secs(5));
+        for _ in 0..50 {
+            let writer = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path);
+            if writer.is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+}
+
+/// LX-17: a source replaced by a FIFO. The disk monitor's reload and a
+/// Save both fail at once instead of waiting for a writer; the draft and
+/// the FIFO stay.
+#[test]
+fn a_source_replaced_by_a_fifo_never_blocks_reload_or_save() {
+    let (mut model, _dir, a) = dirty_a("fifo");
+    std::fs::remove_file(&a).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&a).status().unwrap().success());
+    release_fifo_later(a.clone());
+    let started = std::time::Instant::now();
+    model.process_disk_change(&a, true);
+    let failure = model.persist_dirty_sessions();
+    assert!(started.elapsed() < Duration::from_secs(4), "reload or save waited on the FIFO");
+    assert!(failure.is_some_and(|problem| problem.contains("could not be saved")));
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "mine\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::symlink_metadata(&a).unwrap().file_type().is_fifo());
+}
+
+/// LX-20: Save As onto the active file's own name is a Save. The session
+/// takes the new baseline, so the next Save All and the watcher's echo of
+/// the write find nothing to report.
+#[test]
+fn save_as_onto_its_own_name_commits_the_session() {
+    let (mut model, _dir, a) = dirty_a("save-as-self");
+    model.phase = WorkspacePhase::Ready;
+    let (tx, _rx) = channel();
+    assert_eq!(model.save_as(a.clone(), tx), None);
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine\n");
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+    assert_eq!(snapshot.disk_baseline_hash, DiskContentHash::hashing("mine\n"));
+    assert_eq!(model.persist_dirty_sessions(), None);
+    model.process_disk_change(&a, true);
+    assert_eq!(save_state(&model), DocumentSaveState::Clean);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "mine\n");
+}
+
+/// LX-20: a change made on disk since the file was read still wins a
+/// conflict, not a silent overwrite, when Save As names the same file.
+#[test]
+fn save_as_onto_its_own_changed_name_keeps_the_external_version() {
+    let (mut model, _dir, a) = dirty_a("save-as-self-changed");
+    std::fs::write(&a, "external\n").unwrap();
+    let (tx, _rx) = channel();
+    assert!(model.save_as(a.clone(), tx).is_some());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "external\n");
+    assert_eq!(save_state(&model), DocumentSaveState::Conflicted);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "mine\n");
+}
+
+/// LX-26: a draft over the 32 MB the editor opens is never written, by
+/// Save All or Save As, and stays in the editor; one at the cap saves and
+/// opens again. The byte past the cap is half of a two-byte character.
+#[test]
+fn a_draft_beyond_the_open_cap_is_kept_and_not_saved() {
+    use pitex_shell::model::MAX_TEXT_BYTES;
+    let limit = MAX_TEXT_BYTES as usize;
+    let over = format!("{}é", "x".repeat(limit - 1));
+    assert_eq!(over.len(), limit + 1);
+    let (mut model, dir, [a, _, _]) = project("too-large");
+    activate(&mut model, &a);
+    edit(&mut model, &a, &over);
+    model.phase = WorkspacePhase::Ready;
+    let problem = model.persist_dirty_sessions().expect("an oversized save is refused");
+    assert!(problem.contains("32 MB"), "{problem}");
+    let copy = dir.0.join("copy.tex");
+    let (tx, _rx) = channel();
+    assert!(model.save_as(copy.clone(), tx).is_some_and(|problem| problem.contains("32 MB")));
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a on disk\n");
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    assert_eq!(snapshot.text.len(), limit + 1);
+
+    edit(&mut model, &a, &"x".repeat(limit));
+    assert_eq!(model.persist_dirty_sessions(), None);
+    assert_eq!(WorkspaceModel::read_exact_utf8(&a).ok().map(|text| text.len()), Some(limit));
+}
+
+/// LX-21: the record of an own write belongs to the session that wrote it.
+/// Save "One", close the tab, reopen it after the disk became "Two", then
+/// put "One" back on disk: the reopened tab takes it, as any external edit.
+#[test]
+fn an_own_write_of_a_closed_tab_never_hides_a_later_disk_change() {
+    let (mut model, _dir, [a, _, _]) = project("own-write-closed");
+    activate(&mut model, &a);
+    edit(&mut model, &a, "One\n");
+    model.phase = WorkspacePhase::Ready;
+    assert_eq!(model.persist_dirty_sessions(), None);
+    model.close_document(&a);
+    std::fs::write(&a, "Two\n").unwrap();
+    activate(&mut model, &a);
+    assert_eq!(model.document_snapshot.as_ref().unwrap().text, "Two\n");
+    std::fs::write(&a, "One\n").unwrap();
+    model.process_disk_change(&a, true);
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "One\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Clean);
+    assert_eq!(snapshot.disk_baseline_hash, DiskContentHash::hashing("One\n"));
+}
+
+/// LX-21: the same session still takes its own write's echo for its own,
+/// even after typing past it.
+#[test]
+fn an_own_write_echo_leaves_its_session_alone() {
+    let (mut model, _dir, [a, _, _]) = project("own-write-echo");
+    activate(&mut model, &a);
+    edit(&mut model, &a, "One\n");
+    model.phase = WorkspacePhase::Ready;
+    assert_eq!(model.persist_dirty_sessions(), None);
+    edit(&mut model, &a, "One and more\n");
+    model.process_disk_change(&a, true);
+    let snapshot = model.document_snapshot.clone().unwrap();
+    assert_eq!(snapshot.text, "One and more\n");
+    assert_eq!(snapshot.save_state, DocumentSaveState::Dirty);
+    assert_eq!(snapshot.conflict, None);
+}

@@ -318,6 +318,17 @@ pub struct DocumentSession {
     inner: Arc<Mutex<SessionInner>>,
 }
 
+/// A session's identity that outlives it: a closed or rekeyed session is
+/// never mistaken for the one that replaced it.
+#[derive(Clone)]
+pub struct SessionRef(std::sync::Weak<Mutex<SessionInner>>);
+
+impl SessionRef {
+    pub fn is(&self, session: &DocumentSession) -> bool {
+        std::sync::Weak::as_ptr(&self.0) == Arc::as_ptr(&session.inner)
+    }
+}
+
 impl DocumentSession {
     pub fn new(
         file: &project_core::ProjectFile,
@@ -359,6 +370,11 @@ impl DocumentSession {
     /// Identity comparison — equivalent to Swift's `===` on the actor.
     pub fn same_session(&self, other: &DocumentSession) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Names this session without keeping its text alive.
+    pub fn downgrade(&self) -> SessionRef {
+        SessionRef(Arc::downgrade(&self.inner))
     }
 
     pub fn snapshot(&self) -> DocumentSnapshot {
@@ -863,6 +879,61 @@ pub enum DocumentSaveOutcome {
     StaleBaseline(DocumentPersistenceConflict),
     PermissionFailure { path: String },
     InterruptedWrite { path: String },
+    /// Over `MAX_DOCUMENT_BYTES`: nothing was written, since the store
+    /// could not read the file back.
+    TooLarge { path: String },
+}
+
+/// The largest document the store reads, so also the largest it writes.
+pub const MAX_DOCUMENT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Opens `path` for reading only if it is a regular file, so a FIFO or a
+/// device cannot block the caller: on Unix the open does not wait for a
+/// FIFO writer, and the opened file is checked again in case the entry was
+/// replaced meanwhile.
+pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let not_regular = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        )
+    };
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+/// The bytes of the regular file at `path`, refused when over `limit`.
+pub fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is larger than {limit} bytes", path.display()),
+        )
+    };
+    let file = open_regular_file(path)?;
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
 }
 
 /// Read/write of exact UTF-8 with atomic-rename saves and disk-baseline
@@ -916,6 +987,11 @@ impl AtomicDocumentStore {
             .then(|| std::fs::canonicalize(url).ok())
             .flatten();
         let url = resolved.as_deref().unwrap_or(url);
+        if text.len() as u64 > MAX_DOCUMENT_BYTES {
+            return DocumentSaveOutcome::TooLarge {
+                path: shown.to_string_lossy().into_owned(),
+            };
+        }
         let local = PersistedDocument::new(text.to_string(), None);
         match replace(
             text.as_bytes(),
@@ -1106,7 +1182,7 @@ fn synchronize_directory(_directory: &Path) -> Result<(), StoreError> {
 }
 
 fn read_document(url: &Path) -> Result<PersistedDocument, StoreError> {
-    let data = std::fs::read(url).map_err(classify_io)?;
+    let data = read_regular_file(url, MAX_DOCUMENT_BYTES).map_err(classify_io)?;
     let text = String::from_utf8(data).map_err(|_| StoreError::InvalidUtf8)?;
     Ok(PersistedDocument::new(text, None))
 }

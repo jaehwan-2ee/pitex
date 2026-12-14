@@ -151,6 +151,8 @@ pub struct UiHandles {
     pub save_action: RefCell<Option<gio::SimpleAction>>,
     pub save_as_action: RefCell<Option<gio::SimpleAction>>,
     pub save_all_action: RefCell<Option<gio::SimpleAction>>,
+    /// `win.clean` — off while the project holds no write lease.
+    pub clean_action: RefCell<Option<gio::SimpleAction>>,
     pub build_button: RefCell<Option<gtk4::Button>>,
     pub build_status: RefCell<Option<gtk4::Label>>,
     pub header_build_button: RefCell<Option<gtk4::Button>>,
@@ -1529,7 +1531,7 @@ impl AppState {
             header.set_text(&name);
             let text = self
                 .open_document_text(&split.other)
-                .or_else(|| std::fs::read_to_string(&split.other).ok().map(DocumentText::from))
+                .or_else(|| WorkspaceModel::read_exact_utf8(&split.other).ok().map(DocumentText::from))
                 .unwrap_or_default();
             let buf = view.buffer();
             let (shown_path, shown) = ui.split_shown.replace((split.other.clone(), text.clone()));
@@ -1837,6 +1839,10 @@ impl AppState {
         if self.closing_remote_workspace() { return; }
         if let Some(session) = self.active_session.clone() {
             self.model.document_snapshot = Some(session.snapshot());
+        }
+        // Lint and grammar lines name the text they checked (LX-25).
+        if self.model.retire_stale_checker_issues() {
+            self.refresh_issues();
         }
         // Live compile — real text changes queue a build; saves and
         // snapshot republishes carry the same text revision and skip it.
@@ -3284,6 +3290,9 @@ impl AppState {
 
     /// Next/Previous Issue from the caret — the rule is `WorkspaceModel::step_issue`.
     pub fn step_issue_action(&mut self, forward: bool) {
+        if self.model.retire_stale_checker_issues() {
+            self.refresh_issues();
+        }
         let caret = self.editor.as_ref().map_or((0, 0), |editor| {
             let buffer = editor.buffer();
             let at = buffer.iter_at_mark(&buffer.get_insert());
@@ -3663,8 +3672,10 @@ impl AppState {
     }
 
     pub fn clean_artifacts_action(&mut self) {
-        self.model.clean_build_artifacts();
-        self.toast(&tr(self.language, "command.clean"));
+        match self.model.clean_build_artifacts() {
+            Ok(()) => self.toast(&tr(self.language, "command.clean")),
+            Err(problem) => self.toast(problem),
+        }
     }
 
     /// `openTodo(_:)` — the model parks cross-file jumps in `pending_jump`
@@ -6281,6 +6292,9 @@ impl AppState {
             if let Some(action) = ui.save_all_action.borrow().as_ref() {
                 action.set_enabled(self.model.project_url.is_some());
             }
+            if let Some(action) = ui.clean_action.borrow().as_ref() {
+                action.set_enabled(self.model.project_url.is_some() && self.model.read_write);
+            }
         });
     }
 
@@ -6928,6 +6942,7 @@ impl AppState {
     // ── refresh: issues / log / build ──────────────────────────────────────
 
     pub fn refresh_issues(&mut self) {
+        self.model.retire_stale_checker_issues();
         let key = view_key(&(
             self.language,
             issue_filter_mode(),
@@ -12551,6 +12566,7 @@ fn build_chrome(
         clean_action.connect_activate(move |_, _| state.borrow_mut().clean_artifacts_action());
     }
     window.add_action(&clean_action);
+    UI.with(|ui| ui.clean_action.replace(Some(clean_action.clone())));
     let comment_action = gio::SimpleAction::new("comment", None);
     {
         let state = state.clone();
@@ -18155,7 +18171,14 @@ mod project_search_tests {
         state.borrow_mut().confirm_project_replace();
         assert_eq!(texts(), ["GREEN a\n", "red b\n", "GREEN c\n"]);
         assert_eq!(state.borrow().project_search.note.as_deref(), Some(READ_ONLY_PROJECT));
+        // LX-09: nor a Clean (the model refuses it; see clean_outputs).
+        UI.with(|ui| ui.clean_action.replace(Some(gio::SimpleAction::new("clean", None))));
+        let clean_enabled = || UI.with(|ui| ui.clean_action.borrow().as_ref().map(|a| a.is_enabled()));
+        state.borrow().refresh_save_sensitivity();
+        assert_eq!(clean_enabled(), Some(false), "Clean is offered in a read-only project");
         state.borrow_mut().model.read_write = true;
+        state.borrow().refresh_save_sensitivity();
+        assert_eq!(clean_enabled(), Some(true));
 
         // LW-33: Replace all reads, hashes and syncs closed files on a
         // worker, so the main loop keeps running. Each file is checked as
