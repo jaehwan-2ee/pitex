@@ -164,6 +164,22 @@ impl GitDiffFileSection {
 pub fn top_level_args() -> [&'static str; 2] {
     ["rev-parse", "--show-toplevel"]
 }
+
+/// The repository root printed by `top_level_args`. Only the one protocol
+/// newline is removed: a folder name may itself end in a space. A root that
+/// is not UTF-8 is refused, since every later command would run in a
+/// lossily converted (possibly sibling) folder.
+pub fn parse_top_level(stdout: &[u8]) -> Result<String, String> {
+    let line = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    match std::str::from_utf8(line) {
+        Ok(root) if !root.is_empty() => Ok(root.to_owned()),
+        Ok(_) => Err("Git did not report a repository folder.".into()),
+        Err(_) => Err(format!(
+            "Pitex cannot use the repository folder {} because its name is not valid UTF-8.",
+            String::from_utf8_lossy(line)
+        )),
+    }
+}
 /// Porcelain status. `--untracked-files=normal` (git's own default) lists a
 /// wholly untracked directory as one line. `-uall` walks every file inside
 /// it, which hangs a machine when a repository root is `$HOME` and Downloads
@@ -1822,6 +1838,17 @@ pub fn resolve_conflict_at_line(text: &str, caret_line: usize, choice: GitConfli
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_level_keeps_the_exact_folder_name_and_refuses_non_utf8() {
+        assert_eq!(parse_top_level(b"/w/paper \n").unwrap(), "/w/paper ");
+        assert_eq!(parse_top_level(b"/w/paper\t\n").unwrap(), "/w/paper\t");
+        assert_eq!(parse_top_level("/w/a\u{FFFD}b\n".as_bytes()).unwrap(), "/w/a\u{FFFD}b");
+        // Only the one protocol newline goes; a trailing newline in the name stays.
+        assert_eq!(parse_top_level(b"/w/x\n\n").unwrap(), "/w/x\n");
+        assert!(parse_top_level(b"/w/a\xFFb\n").is_err());
+        assert!(parse_top_level(b"\n").is_err());
+    }
 
     #[test]
     fn commit_with_nothing_staged_commits_tracked_changes_only() {

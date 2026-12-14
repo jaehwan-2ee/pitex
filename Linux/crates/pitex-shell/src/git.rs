@@ -315,7 +315,7 @@ impl GitRunner {
         if top.code != 0 {
             return Ok((top, None));
         }
-        let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+        let root = git_core::parse_top_level(&top.stdout)?;
         let args: Vec<String> = git_core::status_args().map(String::from).to_vec();
         #[cfg(test)]
         if let Self::CountingLocal(calls) = self { calls.lock().unwrap().push(args.clone()); }
@@ -443,6 +443,12 @@ fn report_pull(tx: &Sender<WorkspaceMessage>, runner: &GitRunner) {
     });
 }
 
+/// `path`'s folder and file name as text for a Git argument, or `None`
+/// when either is not UTF-8: a lossy name could name a sibling file.
+fn native_parent_and_name(path: &Path) -> Option<(&str, &str)> {
+    Some((path.parent()?.to_str()?, path.file_name()?.to_str()?))
+}
+
 /// `refreshGit()`'s off-thread half — detect the repo, then read status,
 /// branches, and the commit log. A non-zero `rev-parse` is `Ok(None)`
 /// ("not a repository"); a transport failure — SSH down for `Remote`,
@@ -471,7 +477,7 @@ fn collect_git(
         *cache.lock().unwrap() = GitCache::default();
         return Ok(None);
     }
-    let root = String::from_utf8_lossy(&top.stdout).trim().to_string();
+    let root = git_core::parse_top_level(&top.stdout)?;
     let (status_output, refs_output) = rest.ok_or("The Git read ended early.")?;
     if status_output.code != 0 {
         return Err(status_output.error_text());
@@ -571,17 +577,17 @@ impl WorkspaceModel {
                 self.git_head_text = None;
                 return;
             };
-            let Ok(rel) = doc.strip_prefix(local_root) else {
+            let Some(rel) = doc.strip_prefix(local_root).ok().and_then(Path::to_str) else {
                 self.git_head_text = None;
                 return;
             };
-            (remote.project.remote_root.clone(), format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+            (remote.project.remote_root.clone(), format!("./{}", rel.replace('\\', "/")))
         } else {
-            let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else {
+            let Some((parent, name)) = native_parent_and_name(&doc) else {
                 self.git_head_text = None;
                 return;
             };
-            (parent.to_string_lossy().into_owned(), format!("./{}", name.to_string_lossy()))
+            (parent.to_owned(), format!("./{name}"))
         };
         let runner = GitRunner::for_workspace(self.remote.as_ref());
         std::thread::spawn(move || {
@@ -822,11 +828,11 @@ impl WorkspaceModel {
         let Some(tx) = self.sink() else { return };
         let (dir, rel_path) = if let Some(remote) = self.remote.as_ref() {
             let Some(local_root) = self.project_url.as_ref() else { return };
-            let Ok(rel) = doc.strip_prefix(local_root) else { return };
-            (remote.project.remote_root.clone(), format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+            let Some(rel) = doc.strip_prefix(local_root).ok().and_then(Path::to_str) else { return };
+            (remote.project.remote_root.clone(), format!("./{}", rel.replace('\\', "/")))
         } else {
-            let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else { return };
-            (parent.to_string_lossy().into_owned(), format!("./{}", name.to_string_lossy()))
+            let Some((parent, name)) = native_parent_and_name(&doc) else { return };
+            (parent.to_owned(), format!("./{name}"))
         };
         let lang = self.language;
         let runner = GitRunner::for_workspace(self.remote.as_ref());
@@ -1008,14 +1014,15 @@ impl WorkspaceModel {
         if self.git_busy { return Ok(()); }
         if self.remote.is_some() { return Err("git.latexdiff_remote"); }
         let Some(main) = self.build_source_url() else { return Err("git.latexdiff_no_main") };
-        let (Some(dir), Some(name)) = (main.parent().map(Path::to_path_buf), main.file_name()) else {
+        let Some((dir, name)) = native_parent_and_name(&main) else {
             return Err("git.latexdiff_no_main");
         };
+        let (dir, name) = (PathBuf::from(dir), name.to_owned());
         let Some(tx) = self.sink() else { return Ok(()) };
         self.git_busy = true;
         self.git_error = None;
         let context = self.git_context();
-        let (name, rev) = (name.to_string_lossy().into_owned(), commit.hash.clone());
+        let rev = commit.hash.clone();
         let build_command = self.build_command_text.clone();
         std::thread::spawn(move || {
             let result = run_latexdiff(&dir, &name, &rev, &build_command);
@@ -1364,7 +1371,10 @@ pub enum LatexdiffError {
 pub(crate) fn run_latexdiff(dir: &Path, main: &str, rev: &str, build_command: &str) -> Result<PathBuf, LatexdiffError> {
     git_core::validate_latexdiff_inputs(rev, main).map_err(LatexdiffError::Failed)?;
     let outdir = create_private_latexdiff_dir(rev)?;
-    let outdir_str = outdir.to_string_lossy().into_owned();
+    let Some(outdir_str) = outdir.to_str().map(str::to_owned) else {
+        let _ = std::fs::remove_dir(&outdir);
+        return Err(LatexdiffError::Failed("The temporary folder path is not valid UTF-8.".into()));
+    };
     let diff_file = git_core::latexdiff_output(main, rev);
     let generated = outdir.join(main);
     let diff_path = outdir.join(&diff_file);
@@ -1421,7 +1431,8 @@ fn run_tex_tool(dir: &Path, tool: &'static str, args: Vec<String>) -> Result<(),
     let failed = |e: String| LatexdiffError::Failed(e);
     let plan = build_core::DirectCommandPlan::new(
         tool, args,
-        build_core::WorkingDirectoryPolicy::Explicit(dir.to_string_lossy().into_owned()),
+        // `ProjectRoot` is `dir` itself, passed natively below.
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
         build_core::EnvironmentPolicy::Inherit {
             overrides: build_core::augmented_environment(&Default::default()),
         },
@@ -1491,9 +1502,10 @@ fn suggest_commit_message(
     let (executable, arguments) = tools.launch(&executable, &arguments)?;
     let environment = AgentCoordinator::child_environment(&executable, &tools.environment);
     let plan = build_core::DirectCommandPlan::new(
-        executable.to_string_lossy().into_owned(),
+        executable.to_str().ok_or("The pi executable path is not valid UTF-8.")?.to_owned(),
         arguments,
-        build_core::WorkingDirectoryPolicy::Explicit(root.to_string_lossy().into_owned()),
+        // `ProjectRoot` is `root` itself, passed natively below.
+        build_core::WorkingDirectoryPolicy::ProjectRoot,
         build_core::EnvironmentPolicy::Inherit {
             overrides: environment,
         },
@@ -2393,6 +2405,45 @@ mod tests {
                 let _ = std::fs::remove_dir_all(pdf.parent().unwrap());
             }
             Err(other) => panic!("expected latexdiff to inherit TEXINPUTS, got: {other:?}"),
+        }
+    }
+
+    /// LX-04: the root read back from `rev-parse` must name this repository,
+    /// not a sibling whose name differs by a trailing space or byte FF.
+    #[test]
+    fn refresh_keeps_the_exact_repository_root_and_refuses_an_unrepresentable_one() {
+        let base = TestProject::new();
+        let repo = |name: &std::ffi::OsStr, text: &str| {
+            let dir = base.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let project = TestProject(dir.clone());
+            project.init();
+            std::fs::write(dir.join("paper.tex"), "base\n").unwrap();
+            project.commit("base");
+            std::fs::write(dir.join("paper.tex"), text).unwrap();
+            std::mem::forget(project);
+            dir
+        };
+        let plain = repo("paper".as_ref(), "P\n");
+        let spaced = repo("paper ".as_ref(), "Q\n");
+        let replacement = repo("a\u{FFFD}.d".as_ref(), "R\n");
+        let cache = Mutex::new(GitCache::default());
+        for dir in [&plain, &spaced, &replacement] {
+            let found = collect_git(dir, &GitRunner::Local, &context(dir), &cache).unwrap().unwrap();
+            assert_eq!(Path::new(&found.status.root).canonicalize().unwrap(), dir.canonicalize().unwrap());
+        }
+        // Discard in the spaced repository reverts its own file only.
+        let root = collect_git(&spaced, &GitRunner::Local, &context(&spaced), &cache).unwrap().unwrap().status.root.clone();
+        GitRunner::Local.run(&root, &["checkout".into(), "--".into(), "paper.tex".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(spaced.join("paper.tex")).unwrap(), "base\n");
+        assert_eq!(std::fs::read_to_string(plain.join("paper.tex")).unwrap(), "P\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = repo(std::ffi::OsStr::from_bytes(b"a\xFF.d"), "F\n");
+            let refused = collect_git(&raw, &GitRunner::Local, &context(&raw), &cache);
+            assert!(refused.as_ref().is_err_and(|e| e.contains("UTF-8")), "{:?}", refused.map(|r| r.map(|r| r.status.root.clone())));
+            assert_eq!(std::fs::read_to_string(replacement.join("paper.tex")).unwrap(), "R\n");
         }
     }
 
