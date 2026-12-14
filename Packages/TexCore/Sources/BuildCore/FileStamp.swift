@@ -42,15 +42,30 @@ public struct FileStamp: Hashable, Sendable {
         #endif
     }
 
-    /// The entry at `url` itself, a link not followed; nil when nothing is
-    /// there. Throws the `errno` of any other failure.
-    public static func of(_ url: URL) throws -> FileStamp? {
+    /// The entry at `url` itself, a link not followed unless
+    /// `followingLinks`; nil when nothing is there. Throws the `errno` of
+    /// any other failure.
+    public static func of(_ url: URL, followingLinks: Bool = false) throws -> FileStamp? {
         var info = stat()
-        guard lstat(url.path, &info) == 0 else {
+        guard (followingLinks ? stat(url.path, &info) : lstat(url.path, &info)) == 0 else {
             if errno == ENOENT || errno == ENOTDIR { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         return FileStamp(info)
+    }
+
+    /// The stamp of the regular file `url` names, links followed; nil for
+    /// anything else.
+    public static func regularFile(_ url: URL) -> FileStamp? {
+        guard let stamp = try? of(url, followingLinks: true), stamp.isRegularFile else { return nil }
+        return stamp
+    }
+
+    /// Changed so shortly before `now` that a write in the same clock tick
+    /// (a second on HFS+ or a network volume) can leave the stamp as it is,
+    /// so nothing should be kept on its word yet.
+    public func isRecent(_ now: Date) -> Bool {
+        max(modified, changed) > Int64((now.timeIntervalSince1970 - 2) * 1_000_000_000)
     }
 
     /// The bytes of the regular file at `url` and the stamp of the version
@@ -60,9 +75,29 @@ public struct FileStamp: Hashable, Sendable {
     public static func readRegularFile(_ url: URL) -> (data: Data, stamp: FileStamp)? {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
+        return readOpened(descriptor, maxBytes: .max)
+    }
+
+    /// The stamp of the file `url` names, links followed, taken before
+    /// reading, and its bytes when it is a readable regular file of at most
+    /// `maxBytes`. Never blocks: a pipe or device there is not read. nil
+    /// when nothing is there.
+    public static func readFollowingLinks(_ url: URL, maxBytes: Int) -> (stamp: FileStamp, data: Data?)? {
+        guard let stamp = try? of(url, followingLinks: true) else { return nil }
+        guard stamp.isRegularFile, stamp.size <= maxBytes else { return (stamp, nil) }
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return (stamp, nil) }
+        return (stamp, readOpened(descriptor, maxBytes: maxBytes)?.data)
+    }
+
+    /// Reads and closes `descriptor`; nil unless it is a regular file of at
+    /// most `maxBytes`, also while it is read.
+    private static func readOpened(_ descriptor: Int32, maxBytes: Int) -> (data: Data, stamp: FileStamp)? {
         defer { _ = close(descriptor) }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Int64(info.st_size) <= Int64(maxBytes) else {
+            return nil
+        }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 1 << 16)
         while true {
@@ -72,6 +107,7 @@ public struct FileStamp: Hashable, Sendable {
                 return nil
             }
             if count == 0 { return (data, FileStamp(info)) }
+            guard data.count + count <= maxBytes else { return nil }
             data.append(contentsOf: buffer[0..<count])
         }
     }

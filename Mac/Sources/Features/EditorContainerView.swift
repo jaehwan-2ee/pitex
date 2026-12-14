@@ -6,6 +6,7 @@ import EditorMacAdapter
 import GitCore
 import LanguageCore
 import SwiftUI
+import TexDomain
 
 /// The editor's scroll view. `tile()` is AppKit's one relayout pass for
 /// every chrome change — clip-view resizes, but also find-bar show/hide and
@@ -454,8 +455,8 @@ struct EditorContainerView: NSViewRepresentable {
             let starts = EditorAnalysis.shared(for: storage).lineStarts
             for issue in issues.sorted(by: { $0.severity == .warning && $1.severity == .error }) {
                 guard let line = issue.line, line > 0, line - 1 < starts.count else { continue }
-                var contentsEnd = 0
-                text.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: starts[line - 1], length: 0))
+                var contentsEnd = starts[line - 1]
+                while contentsEnd < text.length, !TeXLineEnd.isBreak(text.character(at: contentsEnd)) { contentsEnd += 1 }
                 let contents = NSRange(location: starts[line - 1], length: contentsEnd - starts[line - 1])
                 guard let range = issue.underlineRange(in: text.substring(with: contents)) else { continue }
                 layoutManager.addTemporaryAttributes([
@@ -683,17 +684,12 @@ struct EditorContainerView: NSViewRepresentable {
         }
 
         /// 1-based (line, column) for a UTF-16 character index — a binary
-        /// search over the analysis's "\n"-only line map rather than a
-        /// rescan from the top on every scroll event.
+        /// search over the analysis's TeX line map rather than a rescan from
+        /// the top on every scroll event.
         static func lineAndColumn(for index: Int, in textView: NSTextView) -> (Int, Int) {
             let bounded = min(index, (textView.string as NSString).length)
             let starts = textView.textStorage.map { EditorAnalysis.shared(for: $0).lineStarts } ?? [0]
-            var lo = 0, hi = starts.count
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if starts[mid] <= bounded { lo = mid + 1 } else { hi = mid }
-            }
-            let line = max(lo - 1, 0)
+            let line = TeXLineEnd.lineIndex(at: bounded, in: starts)
             return (line + 1, max(bounded - starts[line], 0))
         }
     }
@@ -903,18 +899,10 @@ final class LineNumberGutterView: NSView {
         let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
         let text = textView.string as NSString
 
-        // charRange.location can fall mid-line; anchor the walk at the
-        // start of the line containing it so numbers and rows stay paired.
-        let firstLine = text.lineRange(for: NSRange(location: charRange.location, length: 0))
-        // The first visible line's number is its index in the incremental
-        // EditorAnalysis line-start table — a binary search with no full-buffer rebuild.
+        // The walk follows the incremental EditorAnalysis line-start table
+        // (TeX lines), from the line holding the first visible character, so
+        // numbers and rows stay paired with no full-buffer rebuild.
         let starts = lineStarts(for: textView)
-        var lo = 0, hi = starts.count - 1
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2
-            if starts[mid] <= firstLine.location { lo = mid } else { hi = mid - 1 }
-        }
-        var lineNumber = lo + 1
         let length = text.length
 
         let attrs: [NSAttributedString.Key: Any] = [
@@ -925,18 +913,11 @@ final class LineNumberGutterView: NSView {
 
         triangleRects = []
         dotRects = []
-        var cursor = firstLine.location
-        var lastLineStart = -1
-        while cursor <= length {
-            let lineRange = text.lineRange(for: NSRange(location: cursor, length: 0))
-            if lineRange.location == lastLineStart { break }
-            lastLineStart = lineRange.location
-            // An empty range at EOF is a real final line only when the text
-            // ends with a newline; otherwise it is a phantom — stop.
-            if lineRange.length == 0
-                && !(cursor > 0 && text.character(at: cursor - 1) == 0x0A) {
-                break
-            }
+        // An empty text has no numbered line; a text ending in a line break
+        // has an empty last line.
+        for lineIndex in TeXLineEnd.lineIndex(at: charRange.location, in: starts)..<starts.count where length > 0 {
+            let lineStart = starts[lineIndex]
+            let lineRange = NSRange(location: lineStart, length: (lineIndex + 1 < starts.count ? starts[lineIndex + 1] : length) - lineStart)
             let glyph = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
             // A wrapped source line gets its number beside the first visual
             // row, not at the vertical centre of all its continuation rows.
@@ -950,13 +931,12 @@ final class LineNumberGutterView: NSView {
                 from: textView
             ).y
             if yPos > bounds.maxY { break }
-            let lineIndex = lineNumber - 1
             let hidden = foldEngine?.isLineHidden(lineIndex) ?? false
             if yPos + lineRect.height >= bounds.minY, !hidden {
                 // Vertically centre the number on the line fragment so the
                 // first row's 1 sits level with its text (the reference
                 // editor's gutter alignment).
-                let label = "\(lineNumber)" as NSString
+                let label = "\(lineIndex + 1)" as NSString
                 let size = label.size(withAttributes: attrs)
                 let centredY = yPos + (lineRect.height - size.height) / 2
                 label.draw(
@@ -981,10 +961,6 @@ final class LineNumberGutterView: NSView {
                     drawGitMark(mark, y: yPos, height: lineRect.height)
                 }
             }
-            lineNumber += 1
-            let next = NSMaxRange(lineRange)
-            if next <= cursor { break }
-            cursor = next
         }
         // Registering a tooltip restarts AppKit's hover delay and rebuilds its
         // tracking rects, so it happens after display and only when a dot moved.

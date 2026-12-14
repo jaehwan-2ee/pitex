@@ -257,7 +257,19 @@ final class AgentCoordinator: ObservableObject {
     /// Workspace hooks, wired by WorkspaceModel after project open.
     var contextProvider: () -> AgentContextSnapshot = { AgentContextSnapshot() }
     var persistDirtySessions: () async -> String? = { nil }
-    var agentActivityDidFinish: () async -> Void = {}
+    /// After a turn, a rewind or a stop: the files the agent's edit and
+    /// write tools named since the last call (absolute, or relative to the
+    /// project), which the preview counts as edits.
+    var agentActivityDidFinish: ([String]) async -> Void = { _ in }
+    /// shortcut: files a shell command writes are not seen here; the forced
+    /// flush still sends them, below a final build's floor until the next
+    /// edit. Upgrade when the bridge reports a shell call's written files.
+    private var writtenPaths: Set<String> = []
+
+    private func takeWrittenPaths() -> [String] {
+        defer { writtenPaths = [] }
+        return writtenPaths.sorted()
+    }
 
     private var process: (any AgentSession)?
     private var eventTask: Task<Void, Never>?
@@ -1153,7 +1165,7 @@ final class AgentCoordinator: ObservableObject {
         }
         // agent_end normally schedules this too; perform it here before
         // the close snapshot rather than depending on that Task's timing.
-        await agentActivityDidFinish()
+        await agentActivityDidFinish(takeWrittenPaths())
         return nil
     }
 
@@ -1416,7 +1428,7 @@ final class AgentCoordinator: ObservableObject {
         sendModelSettings(.getState)
         composerReplacement = draft
         // Restored files: the workspace reloads them like an agent edit.
-        Task { await agentActivityDidFinish() }
+        Task { await agentActivityDidFinish(files) }
     }
 
     /// A new todo snapshot: one activity row per change, then the checklist follows it.
@@ -1938,7 +1950,8 @@ final class AgentCoordinator: ObservableObject {
             noteTurnEnd(event)
             sendSilently(.getSessionStats)
             SubscriptionUsageStore.shared.refresh(provider: currentModel?.provider)
-            Task { await agentActivityDidFinish() }
+            let written = takeWrittenPaths()
+            Task { await agentActivityDidFinish(written) }
             drainQueue()
         case "message_start":
             handleMessageStart(event)
@@ -2317,6 +2330,9 @@ final class AgentCoordinator: ObservableObject {
         let name = event.string("toolName") ?? "tool"
         var tool = AgentToolDetail(event.nested("detail"))
         tool?.parentCallID = event.string("parentToolCallId")
+        if let path = AgentToolDetail.writtenPath(toolName: name, args: event.nested("args"), detail: tool) {
+            writtenPaths.insert(path)
+        }
         // A typed card shows its fields in the body; untyped (pi, MCP) and
         // sub-agent cards have no such fields, so they keep the args summary.
         let untyped = tool.map { $0.kind == .other || $0.kind == .subAgent } ?? true
@@ -2344,6 +2360,10 @@ final class AgentCoordinator: ObservableObject {
               transcript.indices.contains(index) else { return }
         transcript[index].status = toolStatus(event) ?? (event.bool("isError") ? .failed : .done)
         mergeToolDetail(event, at: index)
+        // A card typed only by its result still names the file it wrote.
+        if let path = AgentToolDetail.writtenPath(toolName: transcript[index].title, args: nil, detail: transcript[index].tool) {
+            writtenPaths.insert(path)
+        }
         if let text = toolResultText(event.nested("result")) {
             transcript[index].detail = bounded(text, limit: 4_000)
         }

@@ -478,8 +478,16 @@ enum LaunchFlag {
         // C30-force-unopened(agent): refreshAfterAgentActivity() runs processDiskChange for EVERY open session (a mapped read of main.tex), so it is a loop
         // trigger on OLD: it runs here, after C30-loop (rule v1.4).
         let agentQ0 = checkQCount
-        c30Write("\\section{Omega}\nTailBaseMarker C30TailB\\par\\newpage\nLastPageText\\par\n", to: tail)
+        // RF-03: a turn that wrote nothing counts no edit, so it never lifts a
+        // live preview over a final build; one whose tools wrote tail.tex does.
+        let agentRevision0 = workspace.embeddedPreview.ledger.editRevision
         await workspace.refreshAfterAgentActivity()
+        c30Expect(workspace.embeddedPreview.ledger.editRevision == agentRevision0,
+                  "RF-03: a read-only agent turn counts no edit", applies: ["b", "c"])
+        c30Write("\\section{Omega}\nTailBaseMarker C30TailB\\par\\newpage\nLastPageText\\par\n", to: tail)
+        await workspace.refreshAfterAgentActivity(changed: ["tail.tex"])
+        c30Expect(workspace.embeddedPreview.ledger.editRevision > agentRevision0,
+                  "RF-03: an agent write to the unopened tail.tex counts as an edit", applies: ["b", "c"])
         c30Expect(await until(30) { c30PDFHas("C30TailB") }, "C30-force-unopened(agent): refreshAfterAgentActivity() sent the changed UNOPENED tail.tex (C30TailB <= 30 s)")
         c30Expect(checkQCount - agentQ0 >= 1, "C30-force-unopened(agent): Q grew by \(checkQCount - agentQ0) (>= 1: a forced flush)")
         await c30Settle("after-agent")

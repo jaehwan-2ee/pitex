@@ -21,12 +21,24 @@ final class WritingToolsTests: XCTestCase {
         ])
     }
 
+    /// chktex and lacheck count LF-ended lines; issues name the TeX line
+    /// (LF, CRLF and a lone CR each end one) that jumps and the gutter use.
+    func testToolLinesBecomeTeXLinesInFilesWithLoneCarriageReturns() {
+        let text = "a\rb\nc é x\r\nd\re f\n"
+        let output = "2:5:Warning:1:x\n1:3:Warning:1:b\n3:1:Warning:1:d\n3:4:Warning:1:f\n9:1:Warning:1:past\n"
+        XCTAssertEqual(WritingTools.parseChkTeX(output, file: "a.tex", text: text).map { [$0.line, $0.column] }, [
+            [3, 3], [2, 0], [4, 0], [5, 1], [9, 0],
+        ])
+        let lacheck = "\"t.tex\", line 2: c\n\"t.tex\", line 3: d\n"
+        XCTAssertEqual(WritingTools.parseLacheck(lacheck, file: "a.tex", checked: "t.tex", text: text).map(\.line), [3, 4])
+    }
+
     func testLacheckKeepsOnlyTheCheckedFileIncludingWindowsPaths() {
         let checked = #"C:\Users\me\AppData\Local\Temp\pitex-tool-1\main.tex"#
         let output = "\"\(checked)\", line 3: perhaps you should insert a `~' before \"\\ref\"\r\n"
             + "\"chapter.tex\", line 5: Dots should be ellipsis \"...\"\r\n"
             + "\"\(checked)\", line 12: <- unmatched \"\\end{itemize}\": here\r\n"
-        XCTAssertEqual(WritingTools.parseLacheck(output, file: "main.tex", checked: checked), [
+        XCTAssertEqual(WritingTools.parseLacheck(output, file: "main.tex", checked: checked, text: String(repeating: "x\n", count: 20)), [
             BuildIssueRecord(sequence: 0, severity: .warning, message: "lacheck: perhaps you should insert a `~' before \"\\ref\"",
                              file: "main.tex", line: 3),
             BuildIssueRecord(sequence: 2, severity: .warning, message: "lacheck: <- unmatched \"\\end{itemize}\": here",
@@ -121,6 +133,9 @@ final class WritingToolsTests: XCTestCase {
         XCTAssertEqual(WritingTools.caretLocation(caret, in: original, formatted: formatted), (formatted as NSString).range(of: "\nend").location)
         XCTAssertEqual(WritingTools.caretLocation(3, in: original, formatted: formatted), 3)
         XCTAssertEqual(WritingTools.caretLocation(original.utf16.count, in: original, formatted: "a"), 1)
+        // A lone CR ends a line in either text, and a CRLF is one break.
+        XCTAssertEqual(WritingTools.caretLocation(3, in: "a\rbc\rd", formatted: "a\r\nbc\nd"), 4)
+        XCTAssertEqual(WritingTools.caretLocation(6, in: "a\rbc\rde", formatted: "a\nb\rd"), 5)
     }
 }
 

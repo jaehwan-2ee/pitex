@@ -579,7 +579,7 @@ final class WorkspaceModel: ObservableObject {
 
     /// Parsed-file cache handed to each refreshBuildTarget resolver so a
     /// document activation doesn't re-read and re-parse every project
-    /// .tex file. Keyed on DiskStamp; cleared with the workspace.
+    /// .tex file. Keyed on FileStamp; cleared with the workspace.
     private var resolverDiskCache: [URL: TeXProjectResolver.DiskEntry] = [:]
     /// Recently opened documents/projects, shown in the tab bar's + menu.
     @Published private(set) var recentDocuments: [URL] = []
@@ -646,7 +646,7 @@ final class WorkspaceModel: ObservableObject {
     /// Optional LanguageTool grammar matches; replaced on each grammar check.
     @Published private(set) var grammarIssues: [BuildIssueRecord] = []
     private var grammarTask: Task<Void, Never>?
-    private var bibtexSnapshotCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)] = [:]
+    private var bibtexSnapshotCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)] = [:]
     /// Monotonic counters so late off-actor structure or TODO scans never overwrite newer state.
     private var structureGeneration: UInt64 = 0
     private var todoGeneration: UInt64 = 0
@@ -1641,8 +1641,9 @@ final class WorkspaceModel: ObservableObject {
                 guard let self else { return "The workspace is not available." }
                 return await self.persistDirtySessions()
             }
-            coordinator.agentActivityDidFinish = { [weak self] in
-                await self?.refreshAfterAgentActivity()
+            coordinator.agentActivityDidFinish = { [weak self] written in
+                guard let self, let root = self.projectURL else { return }
+                await self.refreshAfterAgentActivity(changed: written.compactMap { Self.projectRelativePath(agentPath: $0, root: root) })
             }
             coordinator.attachActiveDocument = settings.aiAttachDefault
             coordinator.preferredModelID = settings.aiDefaultModel
@@ -3000,16 +3001,18 @@ final class WorkspaceModel: ObservableObject {
         guard let editor = environment?.editor else { return }
         // The live text view is authoritative — documentSnapshot trails edits
         // made since the last flush, which would misplace the caret.
-        let nsText = editor.textView.string as NSString
-        // Lines as TeX, SyncTeX, the index and TODOs count them (LF, CRLF, CR).
-        let location = TeXLines(editor.textView.string.utf16).start(ofLine: line)
+        guard let storage = editor.textView.textStorage else { return }
+        let nsText = storage.string as NSString
+        // Every line number (search hits, issues, Go to Line, SyncTeX, the
+        // gutter and folds) counts TeX lines (`TeXLineEnd`): LF, CRLF, lone CR.
+        let starts = EditorAnalysis.shared(for: storage).lineStarts
+        let lineIndex = min(max(line, 1), starts.count) - 1
+        let location = starts[lineIndex]
         var contentsEnd = location
-        nsText.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+        while contentsEnd < nsText.length, !TeXLineEnd.isBreak(nsText.character(at: contentsEnd)) { contentsEnd += 1 }
         let target = location + min(max(column, 0), contentsEnd - location)
         if let folds = editor.textView.layoutManager?.delegate as? FoldEngine {
-            // Fold regions number lines the editor's way.
-            let foldLine = EditorContainerView.Coordinator.lineAndColumn(for: target, in: editor.textView).0 - 1
-            for region in folds.regions where region.folded && region.hiddenLineRange.contains(foldLine) {
+            for region in folds.regions where region.folded && region.hiddenLineRange.contains(lineIndex) {
                 folds.unfold(atLine: region.headerLine)
             }
         }
@@ -3261,13 +3264,19 @@ final class WorkspaceModel: ObservableObject {
 
     /// After an agent run completes: adopt its edits into any session whose
     /// disk file changed while clean, and pick up source files the agent
-    /// created so they appear in the project outline.
-    func refreshAfterAgentActivity() async {
+    /// created so they appear in the project outline. `changed` names the
+    /// project files the agent's edit and write tools or a pull changed.
+    func refreshAfterAgentActivity(changed: [String] = []) async {
         guard let root = projectURL else { return }
         for session in registeredSessions {
             let url = root.appendingPathComponent(session.path.rawValue)
             await processDiskChange(url)
         }
+        // A changed file no tab holds counts as an edit (open ones were
+        // counted above), so the preview carrying it rises above a final
+        // build's floor. Only these: a read-only turn keeps the final PDF.
+        let open = Set(registeredSessions.map(\.path.rawValue))
+        for path in Set(changed) where !open.contains(path) { noteBackgroundInputEdit(path) }
         // The walk leaves the main actor: it runs after every agent turn and pull.
         let discovered = await Task.detached(priority: .utility) {
             try? Self.discoverTexFiles(root: root, selected: root, isDirectory: true)
@@ -3423,7 +3432,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private struct ProjectLabelCacheEntry: Sendable {
-        let key: TeXProjectResolver.DiskStamp
+        let key: FileStamp
         let labels: Set<String>
         let vocabulary: CompletionVocabulary
     }
@@ -3444,9 +3453,9 @@ final class WorkspaceModel: ObservableObject {
         /// nil when `bibliographyKey` matches the cached parse.
         var bibliography: [BibliographyItem]?
         /// The settled disk version of every project .tex file.
-        var stamps: [URL: TeXProjectResolver.DiskStamp]
+        var stamps: [URL: FileStamp]
         var indexedStructure: IndexedStructure?
-        var bibtexCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)]
+        var bibtexCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)]
         var todos: TodoScanResult
         var projectLabels: ProjectLabelScanResult
     }
@@ -3455,7 +3464,7 @@ final class WorkspaceModel: ObservableObject {
         active: URL?, activeText: String?, activeRevision: UInt64, activeTodoItems: [DocumentTodoItem]?,
         bibliographyMain: URL?, indexMain: URL?, buildMain: URL?, root: URL?,
         files: [URL], diskCache: [URL: TeXProjectResolver.DiskEntry],
-        bufferTexts: [URL: String], bibtexCache: [URL: (stamp: TeXProjectResolver.DiskStamp, snapshot: LanguageFileSnapshot)],
+        bufferTexts: [URL: String], bibtexCache: [URL: (stamp: FileStamp, snapshot: LanguageFileSnapshot)],
         cachedBibliographyKey: [String]?,
         todoCache: [URL: TodoCacheEntry],
         labelCache: [URL: ProjectLabelCacheEntry]
@@ -3493,20 +3502,20 @@ final class WorkspaceModel: ObservableObject {
     }
 
     /// The file's modification as `stat` tells it (device, inode, size, both
-    /// times: a `DiskStamp`), or nil while it is so recent that a write in the same clock
+    /// times: a `FileStamp`), or nil while it is so recent that a write in the same clock
     /// tick could leave it as it is: nothing keyed on it is kept (MAC-28).
-    nonisolated private static func modificationTime(_ file: URL) -> TeXProjectResolver.DiskStamp? {
-        guard let stamp = TeXProjectResolver.DiskStamp(file), !stamp.isRecent(Date()) else { return nil }
+    nonisolated private static func modificationTime(_ file: URL) -> FileStamp? {
+        guard let stamp = FileStamp.regularFile(file), !stamp.isRecent(Date()) else { return nil }
         return stamp
     }
 
-    nonisolated private static func settledStamps(_ files: [URL]) -> [URL: TeXProjectResolver.DiskStamp] {
+    nonisolated private static func settledStamps(_ files: [URL]) -> [URL: FileStamp] {
         Dictionary(files.compactMap { file in modificationTime(file).map { (file, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 
     /// A resolver parse of `file` still true of the disk version `stamp`.
     nonisolated private static func settledParse(
-        _ file: URL, stamp: TeXProjectResolver.DiskStamp?, resolver: inout TeXProjectResolver
+        _ file: URL, stamp: FileStamp?, resolver: inout TeXProjectResolver
     ) -> LanguageFileSnapshot? {
         guard let stamp, let entry = resolver.diskCache[resolver.canonical(file)],
               entry.source == nil, entry.unsettled == nil, entry.stamp == stamp else { return nil }
@@ -3515,7 +3524,7 @@ final class WorkspaceModel: ObservableObject {
 
     nonisolated private static func scanTodos(
         texFiles: [URL], active: URL?, activeText: String?, activeRevision: UInt64,
-        activeItems: [DocumentTodoItem]?, stamps: [URL: TeXProjectResolver.DiskStamp], root: URL?,
+        activeItems: [DocumentTodoItem]?, stamps: [URL: FileStamp], root: URL?,
         resolver: inout TeXProjectResolver, existingCache: [URL: TodoCacheEntry]
     ) -> TodoScanResult {
         var cache = existingCache
@@ -3547,7 +3556,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated private static func scanProjectLabels(
-        texFiles: [URL], active: URL?, activeText: String?, stamps: [URL: TeXProjectResolver.DiskStamp],
+        texFiles: [URL], active: URL?, activeText: String?, stamps: [URL: FileStamp],
         resolver: inout TeXProjectResolver, existingCache: [URL: ProjectLabelCacheEntry]
     ) -> ProjectLabelScanResult {
         let activePath = active?.standardizedFileURL.path
@@ -5676,6 +5685,16 @@ final class WorkspaceModel: ObservableObject {
             files.append(standardized)
             if source { sources += 1 } else { figures += 1 }
         }
+    }
+
+    /// A project file as the agent names it (absolute, maybe through
+    /// /private for a project opened as /tmp, or relative to the project),
+    /// relative to `root`; nil outside it.
+    nonisolated static func projectRelativePath(agentPath path: String, root: URL) -> String? {
+        let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : root.appendingPathComponent(path)
+        let relative = (try? relativePath(for: url, root: root))
+            ?? (try? relativePath(for: url.resolvingSymlinksInPath(), root: root.resolvingSymlinksInPath()))
+        return relative?.rawValue
     }
 
     nonisolated static func relativePath(for url: URL, root: URL) throws -> NormalizedRelativePath {

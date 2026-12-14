@@ -60,6 +60,26 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(crlf[0].preview, "b")
     }
 
+    /// Hits number lines as TeX and the editor's jump do: LF, CRLF and a
+    /// lone CR each end one line, on the ASCII, mixed UTF-8 and regex paths.
+    func testHitLinesCountLoneCarriageReturns() throws {
+        func places(_ text: String, _ options: SearchOptions) throws -> [[Int]] {
+            try ProjectSearch.search(text, options: options).map { [$0.line, $0.column] }
+        }
+        for options in [opts("c"), opts("c", caseSensitive: true), opts("c", regex: true)] {
+            XCTAssertEqual(try places("a\rb\nc\n", options), [[3, 0]])
+            XCTAssertEqual(try places("é\rb\nc\n", options), [[3, 0]])
+            XCTAssertEqual(try places("a\rb\rxc\r", options), [[3, 1]])
+            XCTAssertEqual(try places("a\r\n\r\nc", options), [[3, 0]])
+            XCTAssertEqual(try places("é\n\r\rc", options), [[4, 0]])
+        }
+        let hit = try XCTUnwrap(ProjectSearch.search("a\rb c\rd", options: opts("c")).first)
+        XCTAssertEqual(hit.preview, "b c")
+        // A match on the LF of a CRLF belongs to the line that CRLF ends.
+        let lf = try XCTUnwrap(ProjectSearch.search("ab\r\nc", options: opts("\\n", regex: true)).first)
+        XCTAssertEqual([lf.line, lf.column], [1, 3])
+    }
+
     func testRegexModeMatchesAndExpandsCaptureGroups() throws {
         let re = opts("[a-z](\\d+)", regex: true)
         XCTAssertEqual(try ranges("x1 y22 z333", re), [[1, 0, 2], [1, 3, 6], [1, 7, 11]])
@@ -196,6 +216,9 @@ final class ProjectSearchTests: XCTestCase {
             [["a red↵blue b", "a blue red b"]]
         )
         XCTAssertEqual(try previews("end\nnext\n", opts("end\\n", regex: true), ""), [["end↵next", "next"]])
+        // A lone CR ends the excerpt's lines too, and a CRLF shows one ↵.
+        XCTAssertEqual(try previews("x\ra red\r\nblue\rb", opts("red\\s+blue", regex: true), "g"), [["a red↵blue", "a g"]])
+        XCTAssertEqual(try previews("x\rred\rblue\ry", opts("red\\s+blue", regex: true), "g"), [["red↵blue", "g"]])
         XCTAssertEqual(try previews("  é😀 한글 foo\r\n", opts("foo"), "bar"), [["é😀 한글 foo", "é😀 한글 bar"]])
         // Each row replaces its own match only; the literal `$1` stays.
         XCTAssertEqual(try previews("  a b a", opts("a"), "$1"), [["a b a", "$1 b a"], ["a b a", "a b $1"]])
@@ -268,14 +291,18 @@ final class ProjectSearchTests: XCTestCase {
                         continue
                     }
                 }
-                for i in scanned..<r.location where ns.character(at: i) == 0x0A {
-                    line += 1
-                    lineStart = i + 1
+                // TeX lines: LF, CRLF and a lone CR each end one.
+                for i in scanned..<r.location {
+                    let unit = ns.character(at: i)
+                    if unit == 0x0A || (unit == 0x0D && (i + 1 == ns.length || ns.character(at: i + 1) != 0x0A)) {
+                        line += 1
+                        lineStart = i + 1
+                    }
                 }
                 scanned = r.location
-                let nl = ns.range(of: "\n", range: NSRange(location: lineStart, length: ns.length - lineStart))
-                var preview = ns.substring(with: NSRange(location: lineStart, length: (nl.location == NSNotFound ? ns.length : nl.location) - lineStart))
-                while preview.hasSuffix("\r") { preview.removeLast() }
+                var end = lineStart
+                while end < ns.length, ns.character(at: end) != 0x0A, ns.character(at: end) != 0x0D { end += 1 }
+                let preview = ns.substring(with: NSRange(location: lineStart, length: end - lineStart))
                 found.append(ExpectedMatch(line: line, column: r.location - lineStart, range: r.location..<NSMaxRange(r), preview: preview))
             }
             return found
@@ -287,6 +314,9 @@ final class ProjectSearchTests: XCTestCase {
             "Kelvin \u{212A} and long \u{017F} and ÄRGER ärger",
             "single_line_no_newline_match_at_end_foo",
             "a\nb\na\nb\n",
+            "foo\rbar foo\r\rfoo\r",
+            "é foo\rfoo\r\nfoo\n\rfoo\r\n\r\nfoo",
+            "a\r\nb\ra\nb\r\n",
         ]
         let queries: [SearchOptions] = [
             opts("foo"),
@@ -304,6 +334,9 @@ final class ProjectSearchTests: XCTestCase {
             opts("s"),
             opts("a\nb"),
             opts("a\nb", caseSensitive: true),
+            opts("\\n", regex: true),
+            opts("\\r", regex: true),
+            opts("^foo", regex: true),
             opts("section", caseSensitive: false),
             opts("\\\\section\\{[^}]+\\}", regex: true),
             opts("foo|bar", regex: true),

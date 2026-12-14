@@ -578,7 +578,9 @@ final class EquationPreviewController {
     /// key → job id: rejects a canceled job's completion that would erase
     /// the replacement under the same key.
     private var exactTaskIDs: [String: UUID] = [:]
-    private var externalStamps: [String: Date] = [:]
+    /// The disk version of each file the context scanned: a rewrite that
+    /// keeps the size and restores the modification time still changes it.
+    private var externalStamps: [String: FileStamp] = [:]
     private let epoch = ContinuousClock.now
 
     init() {
@@ -682,16 +684,12 @@ final class EquationPreviewController {
         guard !ids.isEmpty else { return }
         let stamps = externalStamps
         Task { @MainActor [weak self] in
-            let changed: [(String, Date?, MathSourceScan?)] = await Task.detached(priority: .utility) {
+            let changed: [(String, FileStamp?, MathSourceScan?)] = await Task.detached(priority: .utility) {
                 ids.compactMap { id in
-                    let stamp = (try? FileManager.default.attributesOfItem(atPath: id))?[.modificationDate] as? Date
+                    let stamp = try? FileStamp.of(URL(fileURLWithPath: id), followingLinks: true)
                     guard stamp != stamps[id] else { return nil }
-                    // Same 4MiB ceiling as `scanFile` — a giant generated
-                    // include must not stall the main actor's scan.
-                    let size = (try? FileManager.default.attributesOfItem(atPath: id))?[.size] as? NSNumber
-                    let text = (stamp == nil || (size?.intValue ?? .max) > 4 * 1024 * 1024)
-                        ? nil : try? String(contentsOfFile: id, encoding: .utf8)
-                    return (id, stamp, text.map { MathSourceScanner.scan($0) })
+                    let (read, scan) = EquationPreviewController.diskScan(id)
+                    return (id, read, scan)
                 }
             }.value
             guard let self else { return }
@@ -996,14 +994,19 @@ final class EquationPreviewController {
     private func scanFile(_ url: URL) async -> MathSourceScan? {
         if let text = await workspace.openText(url) { return MathSourceScanner.scan(text) }
         let path = url.path
-        let (stamp, scan) = await Task.detached(priority: .utility) { () -> (Date?, MathSourceScan?) in
-            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
-            guard let size = (attributes?[.size] as? NSNumber)?.intValue, size <= 4 * 1024 * 1024,
-                  let text = try? String(contentsOfFile: path, encoding: .utf8) else { return (nil, nil) }
-            return (attributes?[.modificationDate] as? Date, MathSourceScanner.scan(text))
-        }.value
+        let (stamp, scan) = await Task.detached(priority: .utility) { EquationPreviewController.diskScan(path) }.value
         externalStamps[path] = stamp
         return scan
+    }
+
+    /// The stamp of the file at `path`, taken before it is read, and the
+    /// macro scan of its UTF-8 text. Only a regular file of at most 4 MiB is
+    /// read, so a giant generated include cannot stall the scan and a pipe
+    /// or device at the path cannot block the thread.
+    nonisolated private static func diskScan(_ path: String) -> (FileStamp?, MathSourceScan?) {
+        let read = FileStamp.readFollowingLinks(URL(fileURLWithPath: path), maxBytes: 4 * 1024 * 1024)
+        let text = read?.data.flatMap { String(data: $0, encoding: .utf8) }
+        return (read?.stamp, text.map { MathSourceScanner.scan($0) })
     }
 
     // MARK: Presentation
