@@ -793,6 +793,32 @@ impl LiveRunContext {
     }
 }
 
+/// One checker's runs (ChkTeX or LanguageTool). A reply counts only for
+/// the text it checked, and its issues only while that text stands (LX-25).
+#[derive(Default)]
+struct CheckerRuns {
+    generation: u64,
+    /// The newest run: the file and the hash of the text it was sent.
+    pending: Option<(NormalizedRelativePath, DiskContentHash)>,
+    /// The file and text revision the shown issues were checked against.
+    shown: Option<(NormalizedRelativePath, u64)>,
+}
+
+impl CheckerRuns {
+    fn start(&mut self, path: &NormalizedRelativePath, text: &str) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some((path.clone(), DiskContentHash::hashing(text)));
+        self.generation
+    }
+
+    /// A late reply of any run so far is dropped.
+    fn retire(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.shown = None;
+    }
+}
+
 /// Per-file write serialization for off-main saves, plus own-write
 /// recognition for the file watcher — the macOS `pendingWrites` chain and
 /// `lastOwnWrite`. Shared between the model and its save workers.
@@ -2298,10 +2324,10 @@ pub struct WorkspaceModel {
     pub static_issues: Vec<BuildIssueRecord>,
     /// ChkTeX/lacheck results, listed last; the next lint run replaces them.
     pub lint_issues: Vec<BuildIssueRecord>,
-    lint_generation: u64,
+    lint_runs: CheckerRuns,
     /// Optional LanguageTool grammar matches, listed last; replaced on each run.
     pub grammar_issues: Vec<BuildIssueRecord>,
-    grammar_generation: u64,
+    grammar_runs: CheckerRuns,
     pub build_state: WorkspaceBuildState,
     pub synctex_state: WorkspaceSyncTeXState,
     pub showing_settings: bool,
@@ -2546,9 +2572,9 @@ impl WorkspaceModel {
             build_issues: Vec::new(),
             static_issues: Vec::new(),
             lint_issues: Vec::new(),
-            lint_generation: 0,
+            lint_runs: CheckerRuns::default(),
             grammar_issues: Vec::new(),
-            grammar_generation: 0,
+            grammar_runs: CheckerRuns::default(),
             build_state: WorkspaceBuildState::Unavailable(
                 WorkspaceBuildError::NoActiveDocument.to_string(),
             ),
@@ -3753,9 +3779,9 @@ impl WorkspaceModel {
         self.build_log_text.clear();
         self.static_issues.clear();
         self.lint_issues.clear();
-        self.lint_generation = self.lint_generation.wrapping_add(1);
+        self.lint_runs.retire();
         self.grammar_issues.clear();
-        self.grammar_generation = self.grammar_generation.wrapping_add(1);
+        self.grammar_runs.retire();
         self.project_resolver = TeXProjectResolver::new();
         self.bibliography_items.clear();
         self.bibliography_disk.clear();
@@ -4449,8 +4475,7 @@ impl WorkspaceModel {
     pub fn lint_active_document(&mut self, text: String, tx: Sender<WorkspaceMessage>) {
         let (Some(url), Some(root)) = (self.active_document_url.clone(), self.project_url.clone()) else { return };
         let Ok(relative) = Self::relative_path(&url, &root) else { return };
-        self.lint_generation = self.lint_generation.wrapping_add(1);
-        let generation = self.lint_generation;
+        let generation = self.lint_runs.start(&relative, &text);
         std::thread::spawn(move || {
             let environment = build_core::EnvironmentPolicy::Inherit {
                 overrides: build_core::augmented_environment(&HashMap::new()),
@@ -4468,10 +4493,11 @@ impl WorkspaceModel {
         generation: u64,
         result: Result<Vec<BuildIssueRecord>, WritingToolFailure>,
     ) -> Result<bool, WritingToolFailure> {
-        if self.project_url.as_ref() != Some(&root) || self.lint_generation != generation {
+        let Some(checked) = self.checked_text(&self.lint_runs, &root, generation) else {
             return Ok(false);
-        }
+        };
         self.lint_issues = result?;
+        self.lint_runs.shown = Some(checked);
         self.console_section = ConsoleSection::Issues;
         self.bottom_panel_visible = true;
         Ok(true)
@@ -4505,8 +4531,7 @@ impl WorkspaceModel {
     ) {
         let (Some(url), Some(root)) = (self.active_document_url.clone(), self.project_url.clone()) else { return };
         let Ok(relative) = Self::relative_path(&url, &root) else { return };
-        self.grammar_generation = self.grammar_generation.wrapping_add(1);
-        let generation = self.grammar_generation;
+        let generation = self.grammar_runs.start(&relative, &text);
         std::thread::spawn(move || {
             let tokens = language_core::DeterministicTeXLexer::tokenize(&text, language_core::TeXDialect::Latex);
             let ranges: Vec<std::ops::Range<usize>> = language_core::ProseText::ranges(&tokens, &text)
@@ -4527,13 +4552,48 @@ impl WorkspaceModel {
         generation: u64,
         result: Result<Vec<BuildIssueRecord>, build_core::language_tool::LanguageToolFailure>,
     ) -> Result<bool, build_core::language_tool::LanguageToolFailure> {
-        if self.project_url.as_ref() != Some(&root) || self.grammar_generation != generation {
+        let Some(checked) = self.checked_text(&self.grammar_runs, &root, generation) else {
             return Ok(false);
-        }
+        };
         self.grammar_issues = result?;
+        self.grammar_runs.shown = Some(checked);
         self.console_section = ConsoleSection::Issues;
         self.bottom_panel_visible = true;
         Ok(true)
+    }
+
+    /// The file and text revision a checker reply belongs to, `None` when
+    /// it is stale: a later run, another project, or a file whose session
+    /// no longer holds the text that was checked.
+    fn checked_text(&self, runs: &CheckerRuns, root: &Path, generation: u64) -> Option<(NormalizedRelativePath, u64)> {
+        if self.project_url.as_deref() != Some(root) || runs.generation != generation {
+            return None;
+        }
+        let (path, text_hash) = runs.pending.as_ref()?;
+        let snapshot = self.registered_sessions.iter().find(|s| s.path() == path)?.snapshot();
+        (snapshot.content_hash() == *text_hash).then(|| (path.clone(), snapshot.text_revision))
+    }
+
+    /// Drops lint and grammar issues whose file was edited, reloaded or
+    /// closed since they were checked: their lines no longer point at the
+    /// text they name. True when any went.
+    pub fn retire_stale_checker_issues(&mut self) -> bool {
+        let sessions = &self.registered_sessions;
+        let current = |runs: &CheckerRuns| {
+            runs.shown.as_ref().is_none_or(|(path, revision)| {
+                sessions.iter().find(|s| s.path() == path).is_some_and(|s| s.snapshot().text_revision == *revision)
+            })
+        };
+        let (lint, grammar) = (current(&self.lint_runs), current(&self.grammar_runs));
+        if !lint {
+            self.lint_issues.clear();
+            self.lint_runs.shown = None;
+        }
+        if !grammar {
+            self.grammar_issues.clear();
+            self.grammar_runs.shown = None;
+        }
+        !(lint && grammar)
     }
 
     /// The file an issue opens: its path under the project root.

@@ -1840,6 +1840,10 @@ impl AppState {
         if let Some(session) = self.active_session.clone() {
             self.model.document_snapshot = Some(session.snapshot());
         }
+        // Lint and grammar lines name the text they checked (LX-25).
+        if self.model.retire_stale_checker_issues() {
+            self.refresh_issues();
+        }
         // Live compile — real text changes queue a build; saves and
         // snapshot republishes carry the same text revision and skip it.
         let requests = self.model.note_source_edit(&self.store);
@@ -3286,6 +3290,9 @@ impl AppState {
 
     /// Next/Previous Issue from the caret — the rule is `WorkspaceModel::step_issue`.
     pub fn step_issue_action(&mut self, forward: bool) {
+        if self.model.retire_stale_checker_issues() {
+            self.refresh_issues();
+        }
         let caret = self.editor.as_ref().map_or((0, 0), |editor| {
             let buffer = editor.buffer();
             let at = buffer.iter_at_mark(&buffer.get_insert());
@@ -6935,6 +6942,7 @@ impl AppState {
     // ── refresh: issues / log / build ──────────────────────────────────────
 
     pub fn refresh_issues(&mut self) {
+        self.model.retire_stale_checker_issues();
         let key = view_key(&(
             self.language,
             issue_filter_mode(),
