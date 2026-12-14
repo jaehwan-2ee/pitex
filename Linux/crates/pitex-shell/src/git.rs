@@ -2709,20 +2709,23 @@ mod tests {
             dir
         };
         let plain = repo("paper".as_ref(), "P\n");
-        let spaced = repo("paper ".as_ref(), "Q\n");
         let replacement = repo("a\u{FFFD}.d".as_ref(), "R\n");
         let cache = Mutex::new(GitCache::default());
-        for dir in [&plain, &spaced, &replacement] {
+        for dir in [&plain, &replacement] {
             let found = collect_git(dir, &GitRunner::Local, &context(dir), &cache).unwrap().unwrap();
             assert_eq!(Path::new(&found.status.root).canonicalize().unwrap(), dir.canonicalize().unwrap());
         }
-        // Discard in the spaced repository reverts its own file only.
-        let root = collect_git(&spaced, &GitRunner::Local, &context(&spaced), &cache).unwrap().unwrap().status.root.clone();
-        GitRunner::Local.run(&root, &["checkout".into(), "--".into(), "paper.tex".into()]).unwrap();
-        assert_eq!(std::fs::read_to_string(spaced.join("paper.tex")).unwrap(), "base\n");
-        assert_eq!(std::fs::read_to_string(plain.join("paper.tex")).unwrap(), "P\n");
+        // Windows drops a trailing space from a folder name, so the spaced
+        // sibling and the byte-FF name exist only on Unix.
         #[cfg(unix)]
         {
+            let spaced = repo("paper ".as_ref(), "Q\n");
+            let found = collect_git(&spaced, &GitRunner::Local, &context(&spaced), &cache).unwrap().unwrap();
+            assert_eq!(Path::new(&found.status.root).canonicalize().unwrap(), spaced.canonicalize().unwrap());
+            // Discard in the spaced repository reverts its own file only.
+            GitRunner::Local.run(&found.status.root, &["checkout".into(), "--".into(), "paper.tex".into()]).unwrap();
+            assert_eq!(std::fs::read_to_string(spaced.join("paper.tex")).unwrap(), "base\n");
+            assert_eq!(std::fs::read_to_string(plain.join("paper.tex")).unwrap(), "P\n");
             use std::os::unix::ffi::OsStrExt;
             let raw = repo(std::ffi::OsStr::from_bytes(b"a\xFF.d"), "F\n");
             let refused = collect_git(&raw, &GitRunner::Local, &context(&raw), &cache);
