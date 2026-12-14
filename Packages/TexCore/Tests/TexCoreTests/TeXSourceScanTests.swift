@@ -54,4 +54,23 @@ final class TeXSourceScanTests: XCTestCase {
         XCTAssertEqual(end("\\lstinline[x\n]{a}"), nil)
         XCTAssertEqual(end("\\ref|a|"), nil)
     }
+
+    /// A non-ASCII delimiter closes only at the same scalar, on both
+    /// encodings: not at another scalar that shares its first byte (`°`
+    /// after `§`) or its high surrogate (`😁` after `😀`).
+    func testANonASCIIDelimiterClosesAtTheSameScalarOnly() {
+        func literal(_ text: String) -> String? {
+            let name = 1..<(1 + text.dropFirst().prefix { $0.isASCII && $0.isLetter }.count)
+            let utf8 = Array(text.utf8), utf16 = Array(text.utf16)
+            let bytes = TeXSourceScan.literalEnd(utf8, name: name).map { String(decoding: utf8[..<$0], as: UTF8.self) }
+            let units = TeXSourceScan.literalEnd(utf16, name: name).map { String(decoding: utf16[..<$0], as: UTF16.self) }
+            XCTAssertEqual(bytes, units, text)
+            return bytes
+        }
+        XCTAssertEqual(literal("\\verb§a°b§c"), "\\verb§a°b§")
+        XCTAssertEqual(literal("\\verb😀a😁b😀c"), "\\verb😀a😁b😀")
+        XCTAssertEqual(literal("\\lstinline é%xé %c"), "\\lstinline é%xé")
+        XCTAssertEqual(literal("\\verb*한x"), "\\verb*한x")
+        XCTAssertEqual(literal("\\verb§a°\nb§"), "\\verb§a°")
+    }
 }

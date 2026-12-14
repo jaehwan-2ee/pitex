@@ -142,7 +142,7 @@ final class TeXSyntaxIndexTests: XCTestCase {
         let snippets = ["x", "한", "👩🏽‍💻", "e\u{301}", "\\cmd", "{", "}", "$", "$$", "\\(", "\\)", "\\[", "\\]",
                         "%", "% note\n", "\n", "\r\n", "\n\n  ", "\t", "\\begin{itemize}", "\\end{x}", "\\begin  {a b}\n",
                         "\\", "\\$", "\\\\", "@article{k,", "=", "\"", "(", ")", "#", ",\n", "\\section{T}\n", "",
-                        "\\verb|x|", "\\verb", "|", "\\verb*!a", "\\lstinline|y", "\\lstinline[k]{z}", "\r", "\\begin{verbatim}", "\\end{verbatim}", "\\begin{document}",
+                        "\\verb|x|", "\\verb", "|", "\\verb*!a", "\\verb§a°%§", "\\verb😀%😁", "😀", "\\lstinline|y", "\\lstinline[k]{z}", "\r", "\\begin{verbatim}", "\\end{verbatim}", "\\begin{document}",
                         "\\end{document}", "\\label{", "\\cite[p]{k}", "*", "\\\\[2pt]", "\\begin{table}[h]", "\\subsection{S}"]
         var rng = SeededRNG(state: 0x5EED)
         var checkedRounds = 0
@@ -247,6 +247,17 @@ final class TeXSyntaxIndexTests: XCTestCase {
             _ = runs.update(editStart: 1, unchangedTail: text.count - 2, newLength: text.count) { Array(text[$0]) }
             XCTAssertEqual(runs, lexed(text, .latex), literal + close)
             XCTAssertEqual(runs.proseRanges, stringProse(String(decoding: text, as: UTF16.self)), literal + close)
+        }
+    }
+
+    /// The UTF-16 index colors literals as the UTF-8 lexer does, also when
+    /// a delimiter is one scalar of several units.
+    func testLiteralsColorAsTheStringLexerOnBothEncodings() {
+        for text in ["\\verb|50%| of $x$ \\cite{k}", "\\verb§a°%§ $x$ %c", "\\verb😀%😁$😀 $x$ %c",
+                     "\\lstinline[k]{%}{x}", "\\verb*+%\r$x$", "\\verb😀%😁\n%c"] {
+            let runs = lexed(Array(text.utf16), .latex)
+            XCTAssertTrue(roles(runs) == stringLexerRoles(text, .latex), text)
+            XCTAssertEqual(runs.proseRanges, stringProse(text), text)
         }
     }
 

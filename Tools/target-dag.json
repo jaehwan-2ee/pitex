@@ -89,6 +89,7 @@
    "dependencies": [
     "ProjectCore",
     "DocumentSessionCore",
+    "LanguageCore",
     "AppPorts"
    ]
   },

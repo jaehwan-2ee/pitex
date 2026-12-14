@@ -45,10 +45,14 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
         var lineStart = offset
         while lineStart > window.lowerBound, !isNewline(bytes[lineStart - 1]) { lineStart -= 1 }
         if TeXSourceScan.commentStart(bytes, from: lineStart) < offset { return nil }
+        // Text TeX reads as characters (`\verb|\ref{x}|`) holds no command.
+        let literals = literalSpans(bytes, from: window.lowerBound, to: offset)
+        if literals.contains(where: { $0.lowerBound < offset && offset < $0.upperBound }) { return nil }
         var start = min(offset, bytes.count - 1)
         while start >= window.lowerBound {
             defer { start -= 1 }
             guard bytes[start] == 92, !isEscaped(bytes, start),
+                  !literals.contains(where: { $0.contains(start) }),
                   let command = Command(bytes, at: start, limit: window.upperBound) else { continue }
             if offset <= command.nameEnd { return command.token(command.spans.first) }
             for (open, close) in command.groups where offset >= open && offset <= close + 1 {
@@ -105,6 +109,26 @@ public struct ReferenceToken: Hashable, Codable, Sendable {
             high += 1
         }
         return low..<high
+    }
+
+    /// The literal text of each `\verb` or `\lstinline` that starts in
+    /// `from..<to`, from just after its name to its end.
+    private static func literalSpans(_ bytes: [UInt8], from: Int, to: Int) -> [Range<Int>] {
+        var spans: [Range<Int>] = []
+        var i = from
+        while i < to {
+            guard bytes[i] == 92 else { i += 1; continue }
+            var nameEnd = i + 1
+            while nameEnd < bytes.count, TeXSourceScan.isLetter(bytes[nameEnd]) { nameEnd += 1 }
+            if let end = TeXSourceScan.literalEnd(bytes, name: (i + 1)..<nameEnd) {
+                spans.append(nameEnd..<end)
+                i = end
+            } else {
+                // A control symbol (`\\`, `\%`) skips the character it escapes.
+                i = max(nameEnd, i + 2)
+            }
+        }
+        return spans
     }
 
     /// An odd run of backslashes before `index` escapes it.

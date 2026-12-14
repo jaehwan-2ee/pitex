@@ -1,5 +1,6 @@
 import DocumentSessionCore
 import Foundation
+import LanguageCore
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)

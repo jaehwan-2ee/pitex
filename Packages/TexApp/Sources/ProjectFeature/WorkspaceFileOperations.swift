@@ -1,4 +1,5 @@
 import Foundation
+import LanguageCore
 
 public enum WorkspacePathRules {
     public static func validateItemName(_ name: String) -> String? {

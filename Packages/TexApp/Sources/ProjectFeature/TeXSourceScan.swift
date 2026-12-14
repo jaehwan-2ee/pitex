@@ -1,1 +1,0 @@
-../../../TexCore/Sources/LanguageCore/TeXSourceScan.swift
