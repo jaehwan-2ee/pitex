@@ -2926,7 +2926,7 @@ mod tests {
         assert!(partial.is_some_and(|e| e.to_string().contains("pictures")));
 
         // A pipe dropped on its own is left out whole: nothing is created.
-        let plan = plan_copy_in(&[fifo.clone()], &root, &root).unwrap();
+        let plan = plan_copy_in(std::slice::from_ref(&fifo), &root, &root).unwrap();
         let (created, error) = execute_copy_in(&plan, ConflictChoice::KeepBoth, &mut |_| unreachable!());
         assert!(created.is_empty() && error.is_some());
         assert!(std::fs::symlink_metadata(root.join("pipe")).is_err());
