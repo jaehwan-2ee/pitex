@@ -1753,6 +1753,16 @@ pub mod remote_scripts {
         format!("cd -- \"$1\" || exit 3; {HASH_COMMAND}; while IFS= read -r p; do [ -f \"$p\" ] && printf '%s\\n' \"$p\"; done | tr '\\n' '\\0' | xargs -0 $h")
     }
 
+    /// `D` when $2 is a real directory below real directories, then
+    /// `./path` for every entry under it that is not a directory (files of
+    /// any size, links, pipes), excluded names left out.
+    pub fn folder_entries() -> String {
+        format!(
+            "cd -- \"$1\" || exit 3; {ANCESTRY}; p=$2; a \"$p\" && [ -d \"$p\" ] && [ ! -L \"$p\" ] || exit 0; echo D; find \"./$p\" {} -o ! -type d -print",
+            prune()
+        )
+    }
+
     /// For each newline-separated relative path on stdin: `H<hash>/path`,
     /// `A/path` (confirmed absent) or `E/path` (not a plain file below real
     /// directories, unreadable, or absence not confirmable).
@@ -3093,11 +3103,27 @@ impl RemoteSync {
             paths.push(path.to_string());
         }
         let states = self.probe(&paths)?;
-        let changed = paths.iter().any(|p| match (inner.manifest.get(p), states.get(p)) {
-            (Some(recorded), Some(RemoteFileState::File(hash))) => recorded != hash,
-            (Some(_), _) => true,
-            (None, state) => matches!(state, Some(RemoteFileState::File(_))),
-        });
+        // A folder target: every file the device holds under it must be one
+        // the mirror recorded (a collaborator's new file is not).
+        let listing = self.client.run_checked(
+            &remote_scripts::folder_entries(),
+            &[self.remote_root().to_string(), path.to_string()],
+            None,
+            None,
+        )?;
+        let listing = listing.stdout_text();
+        let mut lines = listing.lines();
+        let is_folder = lines.next() == Some("D");
+        let unrecorded = lines.any(|line| !line.strip_prefix("./").is_some_and(|p| inner.manifest.contains_key(p)));
+        let changed = unrecorded
+            || paths.iter().any(|p| match (inner.manifest.get(p), states.get(p)) {
+                (Some(recorded), Some(RemoteFileState::File(hash))) => recorded != hash,
+                (Some(_), _) => true,
+                // Only the target itself is unrecorded: it may be gone or
+                // a folder, never a file, link or unreadable entry.
+                (None, Some(RemoteFileState::Absent)) => false,
+                (None, _) => !is_folder,
+            });
         if changed {
             return Err(SshError::Remote {
                 status: -1,

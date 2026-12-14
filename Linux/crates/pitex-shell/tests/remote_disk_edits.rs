@@ -521,6 +521,41 @@ fn a_device_only_edit_is_never_displaced_by_replace() {
     assert_eq!(fx.device("dst/p.tex"), "orig A\n");
 }
 
+/// LX-11 for a folder target: a file a collaborator added inside it on the
+/// device, which the mirror never recorded, keeps the folder out of the
+/// Trash; so does an unrecorded target that is now a link. An unchanged
+/// folder is still replaced.
+#[test]
+fn a_device_only_file_in_a_replaced_folder_is_never_displaced() {
+    let fx = Fixture::new(
+        "device-only-folder",
+        &[("src/fig/a.tex", "mine\n"), ("dst/fig/a.tex", "theirs\n"), ("other/fig/a.tex", "o\n")],
+    );
+    let root = fx.root();
+    let ops = workspace_ops::plan_move(&[fx.mirror("src/fig")], &fx.mirror("dst"), &root).unwrap();
+    assert!(ops[0].conflict);
+    write(&fx.device.join("dst/fig/new.tex"), "collaborator file\n");
+
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert!(moved.is_empty() && error.is_some(), "{moved:?} {error:?}");
+    assert!(fx.sync().trash_replaced_entry("dst/fig").is_err());
+    assert_eq!(fx.device("dst/fig/new.tex"), "collaborator file\n");
+    assert_eq!(fx.device("dst/fig/a.tex"), "theirs\n");
+    assert_eq!(fx.device("src/fig/a.tex"), "mine\n");
+
+    // An unrecorded target the device now holds as a link.
+    std::os::unix::fs::symlink(fx.device.join("other"), fx.device.join("linked")).unwrap();
+    assert!(fx.sync().trash_replaced_entry("linked").is_err());
+    assert!(fx.device.join("linked").exists());
+
+    // Gone again, the recorded folder is replaced as shown.
+    std::fs::remove_file(fx.device.join("dst/fig/new.tex")).unwrap();
+    let (moved, error) = workspace_ops::execute_remote_move(&fx.sync(), &root, &ops, ConflictChoice::Replace);
+    assert_eq!((moved.len(), error), (1, None));
+    assert_eq!(fx.device("dst/fig/a.tex"), "mine\n");
+    assert!(fx.sync().trash_replaced_entry("other/fig").is_ok());
+}
+
 /// LX-28 on an SSH project: an import that leaves a linked folder out says
 /// so, and uploads what it did copy.
 #[test]
