@@ -3116,10 +3116,19 @@ mod gtk_tests {
         assert!(!open.contains(&standardize(project.join("appendix/proof.tex"))), "{open:?}");
 
         // 11. A copy still running for a project that was closed does not
-        // block file operations in the next project.
-        let late = external.join("late.fifo");
-        assert!(std::process::Command::new("mkfifo").arg(&late).status().unwrap().success());
-        state.borrow_mut().handle_workspace_drop(vec![late.clone()], project.join("figures"));
+        // block file operations in the next project. A dropped FIFO no longer
+        // holds a copy open (LX-28), so a worker waiting on a channel stands
+        // in for the long copy.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        state
+            .borrow_mut()
+            .run_file_op(
+                true,
+                move || held.recv().map_err(|e| e.to_string()),
+                |_, ()| Ok(()),
+            )
+            .unwrap();
+        assert!(file_op_running());
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("main.tex"), "\\documentclass{article}\n").unwrap();
@@ -3135,7 +3144,7 @@ mod gtk_tests {
         });
         let created = state.borrow_mut().workspace_create_folder("", "notes");
         assert!(created.is_ok() && other.join("notes").is_dir(), "{created:?}");
-        drop(std::fs::OpenOptions::new().write(true).open(&late));
+        release.send(()).unwrap();
         drive("closed project's copy finished", Duration::from_secs(10), &|| !file_op_running());
 
         state.borrow_mut().shutdown_agent();
