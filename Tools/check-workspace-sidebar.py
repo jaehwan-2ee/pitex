@@ -612,6 +612,100 @@ import SwiftUI
             print("PASS redo of a replacing move stops when the save prompt is cancelled")
         }
 
+        // 5d. MAC-06: Replace never trashes the folder that holds a dragged item, by move or Finder drop.
+        if !skipSteps.contains("5d") {
+            try fm.createDirectory(at: projectDir.appendingPathComponent("nest/docs/docs"), withIntermediateDirectories: true)
+            try "inner\n".write(to: projectDir.appendingPathComponent("nest/docs/docs/inner.tex"), atomically: true, encoding: .utf8)
+            try "sibling\n".write(to: projectDir.appendingPathComponent("nest/docs/sibling.tex"), atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            let movedUp = await workspace.moveWorkspaceItems(
+                ["nest/docs/docs"], intoDirectory: "nest",
+                resolveConflict: { _, _ in (.replace, false) },
+                confirmReferenceUpdates: { _ in .skip }
+            )
+            let droppedUp = await workspace.copyExternalItems(
+                [projectDir.appendingPathComponent("nest/docs/docs")], intoDirectory: "nest",
+                resolveConflict: { _, _ in (.replace, false) }
+            )
+            require(!movedUp && !droppedUp, "Replace of the folder holding the source went ahead")
+            let inner = try String(contentsOf: projectDir.appendingPathComponent("nest/docs/docs/inner.tex"), encoding: .utf8)
+            let sibling = try String(contentsOf: projectDir.appendingPathComponent("nest/docs/sibling.tex"), encoding: .utf8)
+            require(inner == "inner\n" && sibling == "sibling\n", "Moving docs/docs onto docs lost files: \(inner) \(sibling)")
+            print("PASS replace never trashes the folder holding the dragged item")
+        }
+
+        // 5e. MAC-20: a source gone by the time Replace runs leaves the destination in place.
+        if !skipSteps.contains("5e") {
+            try fm.createDirectory(at: projectDir.appendingPathComponent("mv20/sub"), withIntermediateDirectories: true)
+            try "incoming\n".write(to: projectDir.appendingPathComponent("mv20/sub/a.tex"), atomically: true, encoding: .utf8)
+            try "old destination\n".write(to: projectDir.appendingPathComponent("mv20/a.tex"), atomically: true, encoding: .utf8)
+            try "\\input{mv20/sub/a}\n".write(to: projectDir.appendingPathComponent("mv20/doc.tex"), atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            let movedGone = await workspace.moveWorkspaceItems(
+                ["mv20/sub/a.tex"], intoDirectory: "mv20",
+                resolveConflict: { _, _ in (.replace, false) },
+                confirmReferenceUpdates: { _ in
+                    try? fm.removeItem(at: projectDir.appendingPathComponent("mv20/sub/a.tex"))
+                    return .update
+                }
+            )
+            require(!movedGone, "A move whose source vanished reported success")
+            let destination = try String(contentsOf: projectDir.appendingPathComponent("mv20/a.tex"), encoding: .utf8)
+            require(destination == "old destination\n", "Replace trashed the destination with no incoming file: \(destination)")
+            let doc = try String(contentsOf: projectDir.appendingPathComponent("mv20/doc.tex"), encoding: .utf8)
+            require(doc == "\\input{mv20/sub/a}\n", "A failed move rewrote a reference: \(doc)")
+            let external = externalDir.appendingPathComponent("gone.tex")
+            try "keep me\n".write(to: projectDir.appendingPathComponent("mv20/gone.tex"), atomically: true, encoding: .utf8)
+            try "external\n".write(to: external, atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            let copiedVanished = await workspace.copyExternalItems(
+                [external], intoDirectory: "mv20",
+                resolveConflict: { _, _ in
+                    try? fm.removeItem(at: external)
+                    return (.replace, false)
+                }
+            )
+            let kept = try String(contentsOf: projectDir.appendingPathComponent("mv20/gone.tex"), encoding: .utf8)
+            require(!copiedVanished && kept == "keep me\n", "Replace by a vanished Finder item trashed the destination: \(kept)")
+            print("PASS a failed Replace leaves the destination in place")
+        }
+
+        // 5f. MAC-05: a partial Undo reverts only the references of the moves that happened, and Redo redoes only those.
+        if !skipSteps.contains("5f") {
+            try fm.createDirectory(at: projectDir.appendingPathComponent("mv05/sub"), withIntermediateDirectories: true)
+            try "A\n".write(to: projectDir.appendingPathComponent("mv05/a.tex"), atomically: true, encoding: .utf8)
+            try "B\n".write(to: projectDir.appendingPathComponent("mv05/b.tex"), atomically: true, encoding: .utf8)
+            let docURL = projectDir.appendingPathComponent("mv05/doc.tex")
+            try "\\input{mv05/a} \\input{mv05/b}\n".write(to: docURL, atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            workspace.workspaceUndoManager.removeAllActions()
+            let movedBoth = await workspace.moveWorkspaceItems(
+                ["mv05/a.tex", "mv05/b.tex"], intoDirectory: "mv05/sub",
+                confirmReferenceUpdates: { _ in .update }
+            )
+            require(movedBoth, "Moving a and b into sub failed")
+            var doc = try String(contentsOf: docURL, encoding: .utf8)
+            require(doc == "\\input{mv05/sub/a} \\input{mv05/sub/b}\n", "Move did not update references: \(doc)")
+            try "new b\n".write(to: projectDir.appendingPathComponent("mv05/b.tex"), atomically: true, encoding: .utf8)
+            await workspace.rescanProjectNow()
+            workspace.workspaceUndoManager.undo()
+            await workspace.waitForWorkspaceUndo()
+            doc = try String(contentsOf: docURL, encoding: .utf8)
+            require(doc == "\\input{mv05/a} \\input{mv05/sub/b}\n", "Partial Undo retargeted the skipped move's reference: \(doc)")
+            require(fm.fileExists(atPath: projectDir.appendingPathComponent("mv05/a.tex").path)
+                        && fm.fileExists(atPath: projectDir.appendingPathComponent("mv05/sub/b.tex").path),
+                    "Partial Undo moved the wrong items")
+            workspace.workspaceUndoManager.redo()
+            await workspace.waitForWorkspaceUndo()
+            doc = try String(contentsOf: docURL, encoding: .utf8)
+            let newB = try String(contentsOf: projectDir.appendingPathComponent("mv05/b.tex"), encoding: .utf8)
+            require(doc == "\\input{mv05/sub/a} \\input{mv05/sub/b}\n" && newB == "new b\n"
+                        && fm.fileExists(atPath: projectDir.appendingPathComponent("mv05/sub/a.tex").path),
+                    "Redo after a partial Undo must redo only the step that was undone: \(doc) \(newB)")
+            workspace.workspaceUndoManager.removeAllActions()
+            print("PASS partial Undo and Redo of a move touch only the steps that happened")
+        }
+
         // 6. Copy from Finder with conflict prompt (Keep Both preserves existing refs.bib).
         var conflictSeen = ""
         let copied = await workspace.copyExternalItems(

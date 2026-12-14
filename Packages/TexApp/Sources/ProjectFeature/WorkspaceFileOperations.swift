@@ -71,6 +71,20 @@ public enum WorkspacePathRules {
         return true
     }
 
+    /// Whether replacing `destinationPath` would take one of `sourcePaths` with it: the
+    /// destination is a source, or a folder holding one. Names compare as APFS does by
+    /// default: Unicode normalization always folded, case folded when `caseInsensitive`.
+    public static func replacingEndangersSource(
+        _ destinationPath: String, sourcePaths: [String], caseInsensitive: Bool = true
+    ) -> Bool {
+        func fold(_ path: String) -> String {
+            let normalized = path.precomposedStringWithCanonicalMapping
+            return caseInsensitive ? normalized.lowercased() : normalized
+        }
+        let destination = fold(destinationPath)
+        return sourcePaths.map(fold).contains { $0 == destination || $0.hasPrefix(destination + "/") }
+    }
+
     public static func topLevelPaths(_ paths: [String]) -> [String] {
         let sorted = Array(Set(paths)).sorted()
         var result: [String] = []
@@ -635,8 +649,13 @@ public enum WorkspaceTransferPlanner {
         destinationDirectory: String,
         existingDestinationNames: Set<String>,
         caseInsensitive: Bool = true,
+        protectedPaths: [String]? = nil,
         resolveConflict: (String) -> WorkspaceConflictChoice
     ) -> WorkspaceTransferPlan {
+        // Replace never takes a source with it (`docs/docs` dropped on the folder `docs`
+        // holding it): such a conflict is skipped. `protectedPaths` are the sources in the
+        // destination's terms when `sourcePath` is not (a Finder drop from inside the project).
+        let protected = protectedPaths ?? sources.map(\.sourcePath)
         var taken = existingDestinationNames
         var takenNormalized = Set(caseInsensitive ? taken.map { $0.lowercased() } : Array(taken))
         var planned: [WorkspaceTransferPlan.Item] = []
@@ -661,9 +680,13 @@ public enum WorkspaceTransferPlanner {
                         replacesExisting: false
                     ))
                 case .replace:
+                    let destination = WorkspacePathRules.join(directory: destinationDirectory, name: source.name)
+                    if WorkspacePathRules.replacingEndangersSource(
+                        destination, sourcePaths: protected, caseInsensitive: caseInsensitive
+                    ) { continue }
                     planned.append(.init(
                         sourcePath: source.sourcePath,
-                        destinationPath: WorkspacePathRules.join(directory: destinationDirectory, name: source.name),
+                        destinationPath: destination,
                         isDirectory: source.isDirectory,
                         replacesExisting: true
                     ))
