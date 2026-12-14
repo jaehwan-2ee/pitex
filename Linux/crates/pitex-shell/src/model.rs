@@ -1741,7 +1741,7 @@ impl TeXProjectResolver {
             // hands the name to Pygments as written.
             for (pattern, ext) in [
                 (r"\\lstinputlisting\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
-                (r"\\(?:verbatiminput|VerbatimInput)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
+                (r"\\(?:verbatiminput|[BL]?VerbatimInput)\*?\s*(?:\[[^\]]*\])?\s*\{([^}]+)\}", "tex"),
                 (r"\\inputminted\s*(?:\[[^\]]*\])?\s*\{[^}]*\}\s*\{([^}]+)\}", ""),
             ] {
                 for (at, name) in Self::captures_at(pattern, &stripped) {
