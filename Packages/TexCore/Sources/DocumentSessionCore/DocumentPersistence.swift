@@ -141,6 +141,10 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         if exists, faccessat(folder, name, W_OK, 0) != 0 {
             return .permissionFailure(path: reportedPath)
         }
+        // A pipe, device or folder put in the file's place is not a document to replace.
+        if exists, existing.st_mode & S_IFMT != S_IFREG {
+            return .interruptedWrite(path: reportedPath)
+        }
         var ownsTemporaryFile = false
 
         defer {
@@ -194,13 +198,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
 
     /// The document at `name` in `folder`, or nil when there is none.
     private func readDocument(named name: String, in folder: Int32) throws -> PersistedDocument? {
-        let descriptor = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else {
-            if errno == ENOENT { return nil }
-            throw POSIXPersistenceError(code: errno)
-        }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        let data = try handle.readToEnd() ?? Data()
+        guard let data = try RegularFile.read(named: name, in: folder) else { return nil }
         guard let text = String(data: data, encoding: .utf8) else {
             throw PersistenceInternalError.invalidUTF8
         }
@@ -208,7 +206,7 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
     }
 
     private func readDocument(at url: URL) throws -> PersistedDocument {
-        let data = try Data(contentsOf: url)
+        let data = try RegularFile.read(url)
         guard let text = String(data: data, encoding: .utf8) else {
             throw PersistenceInternalError.invalidUTF8
         }
@@ -245,6 +243,8 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         let code: Int32
         if let posixError = error as? POSIXPersistenceError {
             code = posixError.code
+        } else if case let .system(readCode)? = error as? RegularFile.ReadError {
+            code = readCode
         } else {
             let cocoaError = error as NSError
             if cocoaError.domain == NSPOSIXErrorDomain {
@@ -259,6 +259,71 @@ public struct FoundationAtomicDocumentStore: DocumentPersistenceStore, Sendable 
         }
         return code == EACCES || code == EPERM || code == EROFS
     }
+}
+
+/// Reads a file the user can replace at any time without ever blocking:
+/// a pipe, socket, device or folder put at the path is refused before it is
+/// opened, and the descriptor is opened nonblocking and checked again, so a
+/// swap between the check and the open cannot stall a save or a reload.
+public enum RegularFile {
+    public enum ReadError: Error, Equatable, Sendable {
+        case notRegularFile
+        case tooLarge
+        case system(Int32)
+    }
+
+    /// The bytes at `url`, following links. Throws `.tooLarge` past `maxBytes`.
+    public static func read(_ url: URL, maxBytes: Int = .max) throws -> Data {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { throw ReadError.system(errno) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw ReadError.notRegularFile }
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw ReadError.system(errno) }
+        return try readOpened(descriptor, maxBytes: maxBytes)
+    }
+
+    /// The bytes of `name` in the open folder `folder`, never following a
+    /// link at `name`; nil when nothing is there.
+    public static func read(named name: String, in folder: Int32, maxBytes: Int = .max) throws -> Data? {
+        var info = stat()
+        guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return nil }
+            throw ReadError.system(errno)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw ReadError.notRegularFile }
+        let descriptor = openat(folder, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw ReadError.system(errno)
+        }
+        return try readOpened(descriptor, maxBytes: maxBytes)
+    }
+
+    private static func readOpened(_ descriptor: Int32, maxBytes: Int) throws -> Data {
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw ReadError.system(errno) }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw ReadError.notRegularFile }
+        guard Int64(info.st_size) <= Int64(maxBytes) else { throw ReadError.tooLarge }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { systemRead(descriptor, $0.baseAddress, $0.count) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw ReadError.system(errno)
+            }
+            if count == 0 { return data }
+            // The file can grow after the fstat above.
+            guard data.count + count <= maxBytes else { throw ReadError.tooLarge }
+            data.append(contentsOf: buffer[0..<count])
+        }
+    }
+}
+
+/// `read(2)`, which `RegularFile.read` hides inside the enum.
+private func systemRead(_ descriptor: Int32, _ buffer: UnsafeMutableRawPointer?, _ count: Int) -> Int {
+    read(descriptor, buffer, count)
 }
 
 private struct POSIXPersistenceError: Error, Sendable {

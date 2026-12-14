@@ -5131,11 +5131,9 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static func parseBibliography(files: [URL], root: URL?) -> [BibliographyItem] {
         var items: [BibliographyItem] = []
         for file in files {
-            var bibInfo = stat()
-            guard stat(file.path, &bibInfo) == 0, bibInfo.st_size <= off_t(Self.maxTextBytes),
+            guard let data = try? RegularFile.read(file, maxBytes: Self.maxTextBytes),
                   // Latin-1 decodes any bytes, so a non-UTF-8 .bib still yields its ASCII keys.
-                  let text = (try? String(contentsOf: file, encoding: .utf8))
-                    ?? (try? String(contentsOf: file, encoding: .isoLatin1)) else { continue }
+                  let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { continue }
             items += parseBibliographyItems(in: text, url: file, root: root)
         }
         return items
@@ -5619,11 +5617,10 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated static func readExactUTF8(_ url: URL) throws -> String {
-        var info = stat()
-        guard stat(url.path, &info) == 0 else { throw WorkspaceOpenError.unreadableProject }
-        guard info.st_size <= off_t(Self.maxTextBytes) else { throw WorkspaceOpenError.unreadableProject }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard data.count <= Self.maxTextBytes else { throw WorkspaceOpenError.unreadableProject }
+        // A pipe or device put at the path fails here instead of blocking the read.
+        guard let data = try? RegularFile.read(url, maxBytes: Self.maxTextBytes) else {
+            throw WorkspaceOpenError.unreadableProject
+        }
         guard let text = String(data: data, encoding: .utf8) else {
             throw WorkspaceOpenError.invalidUTF8
         }
