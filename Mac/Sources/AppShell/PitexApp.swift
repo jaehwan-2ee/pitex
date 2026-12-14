@@ -4236,6 +4236,8 @@ final class WorkspaceModel: ObservableObject {
                 guard snapshot.saveState == .dirty, (try? await session.apply(
                     .replaceText(BibliographyImport.appending(entries, to: snapshot.text)), expectedRevision: snapshot.revision
                 )) != nil else { throw failure }
+                // A background tab: its later save is an own write, which counts no edit (MAC-27).
+                noteBackgroundInputEdit(session.path.rawValue)
                 scheduleStructureRefresh()
                 return nil
             }
@@ -4278,6 +4280,7 @@ final class WorkspaceModel: ObservableObject {
         }
         MirrorWrites.shared.leave()
         guard case .saved? = written, case let .success(diskText) = disk else { throw failure }
+        if let root, let path = try? Self.relativePath(for: url, root: root) { noteBackgroundInputEdit(path.rawValue) }
         Task { await uploadDiskEdits([url]) }
         if diskText != nil { scheduleStructureRefresh() } else { await rescanProjectNow() }
         return diskText != nil ? nil : url
