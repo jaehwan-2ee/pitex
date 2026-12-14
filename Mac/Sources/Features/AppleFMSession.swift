@@ -33,7 +33,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
     private var cursor = AppleFMStreamCursor()
     private var remembered: Set<String> = []
     private var waiters: [String: CheckedContinuation<AppleFMApprovalDecision, Never>] = [:]
-    private var command: Task<ProcessResult, Error>?
+    private var command: Task<BuildCore.ProcessResult, Error>?
     private var estimatedTokens = 0
     private var latestSnapshotBytes = 0
     private let models = AppleFMModelStore()
@@ -259,7 +259,7 @@ final class AppleFMSession: AgentSession, @unchecked Sendable {
         }
     }
 
-    func track(command run: Task<ProcessResult, Error>?) {
+    func track(command run: Task<BuildCore.ProcessResult, Error>?) {
         lock.lock()
         command = run
         lock.unlock()
@@ -440,7 +440,7 @@ final class AppleFMProjectTools: @unchecked Sendable {
     /// Runs `line` with zsh in the project for up to 30 seconds and returns
     /// the first `outputLimit` bytes it printed. `track` holds the run while
     /// it lasts, so aborting the turn cancels it.
-    func command(_ line: String, track: (Task<ProcessResult, Error>?) -> Void) async -> (String, Bool) {
+    func command(_ line: String, track: @Sendable (Task<BuildCore.ProcessResult, Error>?) -> Void) async -> (String, Bool) {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return ("The command was empty.", true) }
         let output = OutputPrefix()
@@ -453,7 +453,7 @@ final class AppleFMProjectTools: @unchecked Sendable {
         }
         track(run)
         defer { track(nil) }
-        let result: ProcessResult
+        let result: BuildCore.ProcessResult
         do {
             result = try await withTaskCancellationHandler { try await run.value } onCancel: { run.cancel() }
         } catch {

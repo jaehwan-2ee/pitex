@@ -503,7 +503,7 @@ import ProjectCore
         let lingering = await fmTools.command("sleep 60 & echo started") { _ in }
         require(lingering == ("started\n", false), "A backgrounded child does not hold the result: \(lingering)")
         require(Date().timeIntervalSince(fmStart) < 15, "The commands took \(Date().timeIntervalSince(fmStart)) s")
-        final class RunBox: @unchecked Sendable { var run: Task<ProcessResult, Error>? }
+        final class RunBox: @unchecked Sendable { var run: Task<BuildCore.ProcessResult, Error>? }
         let box = RunBox()
         let slow = Task { await fmTools.command("sleep 20") { if let run = $0 { box.run = run } } }
         try await waitUntil("command tracked") { box.run != nil }
