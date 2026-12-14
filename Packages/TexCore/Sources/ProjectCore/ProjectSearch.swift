@@ -1,4 +1,5 @@
 import Foundation
+import TexDomain
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -285,16 +286,16 @@ public enum ProjectSearch {
     /// cut text `…`.
     private static func excerpt(_ before: Substring.UnicodeScalarView, _ shown: String, _ rest: Substring.UnicodeScalarView) -> String {
         let leadLimit = 26, bodyLimit = 200
-        let lead = before.suffix(leadLimit + 1).reversed().prefix { $0 != "\n" }
-        let body = Array(shown.unicodeScalars.prefix(bodyLimit + 1)) + rest.prefix(bodyLimit + 1).prefix { $0 != "\n" }
+        func isBreak(_ scalar: Unicode.Scalar) -> Bool { scalar == "\n" || scalar == "\r" }
+        let lead = before.suffix(leadLimit + 1).reversed().prefix { !isBreak($0) }
+        let body = Array(shown.unicodeScalars.prefix(bodyLimit + 1)) + rest.prefix(bodyLimit + 1).prefix { !isBreak($0) }
         var out = String.UnicodeScalarView()
         if lead.count > leadLimit { out.append("…") }
+        var afterCR = false
         for scalar in lead.prefix(leadLimit).reversed().drop(while: \.properties.isWhitespace) + body.prefix(bodyLimit) {
-            switch scalar {
-            case "\n": out.append("↵")
-            case "\r": break
-            default: out.append(scalar)
-            }
+            // One ↵ per line break, a CRLF included.
+            if !isBreak(scalar) { out.append(scalar) } else if !(afterCR && scalar == "\n") { out.append("↵") }
+            afterCR = scalar == "\r"
         }
         if body.count > bodyLimit { out.append("…") }
         return String(out)
@@ -398,7 +399,7 @@ public enum ProjectSearch {
             var line = 1, lineStart = 0, scanned = 0
             var cachedLineStart = -1, cachedPreview = ""
             return collectRegex(text, ns, query: query, limit: limit, replacement: replacement) { location in
-                advanceASCIILines(base: base, from: &scanned, to: location, line: &line, lineStart: &lineStart)
+                advanceASCIILines(base: base, count: bytes.count, from: &scanned, to: location, line: &line, lineStart: &lineStart)
                 let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStart,
                                                cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
                 return (line, lineStart, preview)
@@ -408,26 +409,25 @@ public enum ProjectSearch {
 
         var line = 1, lineStart = 0, scanned = 0
         var cachedLineStart = -1, cachedPreview = ""
+        let breaks = CharacterSet(charactersIn: "\r\n")
+        func nextBreak(from start: Int, to end: Int) -> Int? {
+            let found = ns.rangeOfCharacter(from: breaks, options: .literal, range: NSRange(location: start, length: end - start))
+            return found.location == NSNotFound ? nil : found.location
+        }
         return collectRegex(text, ns, query: query, limit: limit, replacement: replacement) { location in
-            while scanned < location {
-                let nl = ns.range(of: "\n", options: .literal, range: NSRange(location: scanned, length: location - scanned))
-                if nl.location == NSNotFound {
-                    scanned = location
-                    break
+            while scanned < location, let at = nextBreak(from: scanned, to: location) {
+                let next = at + 1 < ns.length ? ns.character(at: at + 1) : nil
+                if TeXLineEnd.isLast(ns.character(at: at), next: next) {
+                    line += 1
+                    lineStart = at + 1
                 }
-                line += 1
-                lineStart = nl.location + 1
-                scanned = lineStart
+                scanned = at + 1
             }
+            scanned = max(scanned, location)
             if lineStart != cachedLineStart {
-                let newline = ns.range(of: "\n", options: .literal, range: NSRange(location: lineStart, length: ns.length - lineStart))
-                var extracted = ns.substring(with: NSRange(
-                    location: lineStart,
-                    length: (newline.location == NSNotFound ? ns.length : newline.location) - lineStart
-                ))
-                while extracted.hasSuffix("\r") { extracted.removeLast() }
+                let end = nextBreak(from: lineStart, to: ns.length) ?? ns.length
                 cachedLineStart = lineStart
-                cachedPreview = extracted
+                cachedPreview = ns.substring(with: NSRange(location: lineStart, length: end - lineStart))
             }
             return (line, lineStart, cachedPreview)
         }
@@ -504,7 +504,7 @@ public enum ProjectSearch {
                                 let b = base[i]
                                 if b < 0x80 {
                                     scannedUTF16 += 1
-                                    if b == 0x0A {
+                                    if TeXLineEnd.isLast(UInt16(b), next: i + 1 < n ? UInt16(base[i + 1]) : nil) {
                                         line += 1
                                         lineStartByte = i + 1
                                         lineStartUTF16 = scannedUTF16
@@ -584,7 +584,7 @@ public enum ProjectSearch {
                         if count & 0x3FF == 0, Task.isCancelled { break }
                         count += 1
                         if found.count < limit {
-                            advanceASCIILines(base: base, from: &scanned, to: pos, line: &line, lineStart: &lineStart)
+                            advanceASCIILines(base: base, count: n, from: &scanned, to: pos, line: &line, lineStart: &lineStart)
                             let preview = asciiLinePreview(bytes: bytes, base: base, lineStart: lineStart,
                                                            cachedLineStart: &cachedLineStart, cachedPreview: &cachedPreview)
                             found.append(SearchMatch(
@@ -604,23 +604,22 @@ public enum ProjectSearch {
         return (count, found)
     }
 
+    /// Counts the lines TeX ends (`TeXLineEnd`) between `scanned` and `target`.
     @inline(__always)
     private static func advanceASCIILines(
         base: UnsafePointer<UInt8>,
+        count: Int,
         from scanned: inout Int,
         to target: Int,
         line: inout Int,
         lineStart: inout Int
     ) {
         while scanned < target {
-            guard let nl = memchr(base + scanned, 0x0A, target - scanned) else {
-                scanned = target
-                return
+            if TeXLineEnd.isLast(UInt16(base[scanned]), next: scanned + 1 < count ? UInt16(base[scanned + 1]) : nil) {
+                line += 1
+                lineStart = scanned + 1
             }
-            let next = (UnsafeRawPointer(nl) - UnsafeRawPointer(base)) + 1
-            line += 1
-            lineStart = next
-            scanned = next
+            scanned += 1
         }
     }
 
@@ -633,17 +632,9 @@ public enum ProjectSearch {
         cachedPreview: inout String
     ) -> String {
         if lineStart == cachedLineStart { return cachedPreview }
-        let lineEnd: Int
-        if lineStart < bytes.count, let nl = memchr(base + lineStart, 0x0A, bytes.count - lineStart) {
-            lineEnd = UnsafeRawPointer(nl) - UnsafeRawPointer(base)
-        } else {
-            lineEnd = bytes.count
-        }
-        var trimmedEnd = lineEnd
-        while trimmedEnd > lineStart && base[trimmedEnd - 1] == 0x0D {
-            trimmedEnd -= 1
-        }
-        let preview = String(decoding: bytes[lineStart..<trimmedEnd], as: UTF8.self)
+        var lineEnd = lineStart
+        while lineEnd < bytes.count, !TeXLineEnd.isBreak(UInt16(base[lineEnd])) { lineEnd += 1 }
+        let preview = String(decoding: bytes[lineStart..<lineEnd], as: UTF8.self)
         cachedLineStart = lineStart
         cachedPreview = preview
         return preview

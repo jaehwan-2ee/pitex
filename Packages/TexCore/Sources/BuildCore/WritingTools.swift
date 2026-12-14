@@ -1,4 +1,5 @@
 import Foundation
+import TexDomain
 
 /// External writing tools: ChkTeX/lacheck lint and tex-fmt/latexindent
 /// formatting. They run only when installed on the build PATH, never
@@ -43,7 +44,7 @@ public enum WritingTools {
             return parseChkTeX(run.output, file: relativePath, text: text)
         } catch Failure.notInstalled {
             let run = try await self.run([lacheck], text: text, document: document, environment: environment)
-            return parseLacheck(run.output, file: relativePath, checked: run.file)
+            return parseLacheck(run.output, file: relativePath, checked: run.file, text: text)
         }
     }
 
@@ -53,52 +54,69 @@ public enum WritingTools {
     }
 
     /// The caret offset in `formatted` on the same line as `location` in
-    /// `original`, column clamped to that line.
+    /// `original`, column clamped to that line. Lines are TeX's (`TeXLineEnd`).
     public static func caretLocation(_ location: Int, in original: String, formatted: String) -> Int {
-        let old = original as NSString, new = formatted as NSString
-        let location = min(max(location, 0), old.length)
-        let oldStart = old.lineRange(for: NSRange(location: location, length: 0)).location
-        let line = old.substring(to: oldStart).utf16.count(where: { $0 == 10 })
-        var start = 0
-        for _ in 0..<line {
-            let newline = new.range(of: "\n", range: NSRange(location: start, length: new.length - start))
-            guard newline.location != NSNotFound else { return new.length }
-            start = NSMaxRange(newline)
-        }
+        let new = Array(formatted.utf16)
+        let oldStarts = TeXLineEnd.lineStarts(original.utf16), newStarts = TeXLineEnd.lineStarts(new)
+        let location = min(max(location, 0), original.utf16.count)
+        let line = TeXLineEnd.lineIndex(at: location, in: oldStarts)
+        guard line < newStarts.count else { return new.count }
+        let start = newStarts[line]
         var end = start
-        new.getLineStart(nil, end: nil, contentsEnd: &end, for: NSRange(location: start, length: 0))
-        var offset = start + min(location - oldStart, end - start)
-        if offset > start, offset < new.length, (0xDC00...0xDFFF).contains(new.character(at: offset)) {
-            offset -= 1
-        }
+        while end < new.count, !TeXLineEnd.isBreak(new[end]) { end += 1 }
+        var offset = start + min(location - oldStarts[line], end - start)
+        if offset > start, offset < new.count, UTF16.isTrailSurrogate(new[offset]) { offset -= 1 }
         return offset
     }
 
+    /// chktex and lacheck read lines with fgets, so their line N ends at the
+    /// Nth LF, while issues name TeX lines (`TeXLineEnd`) as every jump does.
+    struct ToolLines {
+        let text: String
+        /// Where each LF-ended line starts, in UTF-16 units.
+        let feedStarts: [Int]
+        let texStarts: [Int]
+
+        init(_ text: String) {
+            self.text = text
+            feedStarts = [0] + text.utf16.enumerated().compactMap { $1 == 10 ? $0 + 1 : nil }
+            texStarts = TeXLineEnd.lineStarts(text.utf16)
+        }
+
+        /// The TeX line and UTF-16 column of a tool's 1-based `line` and
+        /// 1-based byte `column`; a line past the text stays as the tool gave it.
+        func place(line: Int, byteColumn column: Int) -> (line: Int, column: Int) {
+            guard feedStarts.indices.contains(line - 1) else { return (line, 0) }
+            var offset = feedStarts[line - 1], bytes = 0
+            for scalar in text.unicodeScalars[String.Index(utf16Offset: offset, in: text)...] {
+                guard scalar != "\n" else { break }
+                bytes += UTF8.width(scalar)
+                guard bytes < column else { break }
+                offset += UTF16.width(scalar)
+            }
+            let texLine = TeXLineEnd.lineIndex(at: offset, in: texStarts)
+            return (texLine + 1, offset - texStarts[texLine])
+        }
+    }
+
     /// chktex `-f "%l:%c:%k:%n:%m\n"` lines; the message may hold colons. Its
-    /// one-based byte columns become UTF-16 offsets in the lines of `text`.
+    /// line and one-based byte column become a TeX line and UTF-16 column of `text`.
     static func parseChkTeX(_ output: String, file: String, text: String) -> [BuildIssueRecord] {
-        // Scalars, not Characters: "\r\n" is one Character.
-        let lines = text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = ToolLines(text)
         return output.split(whereSeparator: \.isNewline).enumerated().compactMap { index, line in
             let fields = line.split(separator: ":", maxSplits: 4, omittingEmptySubsequences: false)
             guard fields.count == 5, let number = Int(fields[0]), let column = Int(fields[1]) else { return nil }
-            var bytes = 0, offset = 0
-            if lines.indices.contains(number - 1) {
-                for scalar in lines[number - 1] {
-                    bytes += UTF8.width(scalar)
-                    guard bytes < column else { break }
-                    offset += UTF16.width(scalar)
-                }
-            }
+            let place = lines.place(line: number, byteColumn: column)
             return BuildIssueRecord(sequence: UInt64(index), severity: fields[2] == "Error" ? .error : .warning,
                                     message: "ChkTeX \(fields[3]): \(fields[4])", file: file,
-                                    line: number, column: offset)
+                                    line: place.line, column: place.column)
         }
     }
 
     /// lacheck `"file", line N: message` lines about `checked`; lines about
-    /// files it followed through `\input` are dropped.
-    static func parseLacheck(_ output: String, file: String, checked: String) -> [BuildIssueRecord] {
+    /// files it followed through `\input` are dropped. Lines become TeX lines of `text`.
+    static func parseLacheck(_ output: String, file: String, checked: String, text: String) -> [BuildIssueRecord] {
+        let lines = ToolLines(text)
         let prefix = "\"\(checked)\", line "
         return output.split(whereSeparator: \.isNewline).enumerated().compactMap { index, line in
             guard line.hasPrefix(prefix) else { return nil }
@@ -106,7 +124,7 @@ public enum WritingTools {
             guard let colon = rest.firstIndex(of: ":"), let number = Int(rest[..<colon]) else { return nil }
             let message = rest[rest.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             return BuildIssueRecord(sequence: UInt64(index), severity: .warning, message: "lacheck: \(message)",
-                                    file: file, line: number)
+                                    file: file, line: lines.place(line: number, byteColumn: 1).line)
         }
     }
 

@@ -25,6 +25,7 @@ import Combine
 import EditorMacAdapter
 import ObjectiveC
 import PDFKit
+import ProjectCore
 import SwiftUI
 import SyncTeXCore
 
@@ -681,6 +682,22 @@ import SyncTeXCore
         workspace.jumpTo(line: mixedTodo[0].line)
         try await settle()
         require(editor.selectedRange().location == 4, "a TODO jump in a CR/LF file landed at \(editor.selectedRange())")
+        // RF-01: a search hit, Go to Line and the gutter's caret line count a
+        // lone CR as one break, as the jump does; a CRLF is one break too.
+        for (text, target) in [("a\rb\nc\n", 4), ("a\r\nb\r\nc", 6), ("a\r\rc", 3)] {
+            try await setEditorText(text)
+            let hit = try ProjectSearch.search(editor.string, options: SearchOptions(query: "c"))[0]
+            require(hit.line == 3, "the search hit for c in \(text.debugDescription) is on line \(hit.line)")
+            workspace.jumpTo(line: hit.line, column: hit.column)
+            try await settle()
+            require(editor.selectedRange().location == target, "a search hit jump in \(text.debugDescription) landed at \(editor.selectedRange())")
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            require(workspace.goToLine("3"), "Go to Line refused 3")
+            try await settle()
+            require(editor.selectedRange().location == target, "Go to Line 3 in \(text.debugDescription) landed at \(editor.selectedRange())")
+            require(EditorContainerView.Coordinator.lineAndColumn(for: target, in: editor) == (3, 0),
+                    "the gutter puts c of \(text.debugDescription) on \(EditorContainerView.Coordinator.lineAndColumn(for: target, in: editor))")
+        }
         try await setEditorText("alpha alpha\nbody")
         editor.setSelectedRange(NSRange(location: 0, length: 5))
         try await occurrenceCommand(.pitexAddNextOccurrence)

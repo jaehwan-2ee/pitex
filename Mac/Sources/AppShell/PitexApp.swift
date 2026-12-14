@@ -3000,16 +3000,18 @@ final class WorkspaceModel: ObservableObject {
         guard let editor = environment?.editor else { return }
         // The live text view is authoritative — documentSnapshot trails edits
         // made since the last flush, which would misplace the caret.
-        let nsText = editor.textView.string as NSString
-        // Lines as TeX, SyncTeX, the index and TODOs count them (LF, CRLF, CR).
-        let location = TeXLines(editor.textView.string.utf16).start(ofLine: line)
+        guard let storage = editor.textView.textStorage else { return }
+        let nsText = storage.string as NSString
+        // Every line number (search hits, issues, Go to Line, SyncTeX, the
+        // gutter and folds) counts TeX lines (`TeXLineEnd`): LF, CRLF, lone CR.
+        let starts = EditorAnalysis.shared(for: storage).lineStarts
+        let lineIndex = min(max(line, 1), starts.count) - 1
+        let location = starts[lineIndex]
         var contentsEnd = location
-        nsText.getLineStart(nil, end: nil, contentsEnd: &contentsEnd, for: NSRange(location: location, length: 0))
+        while contentsEnd < nsText.length, !TeXLineEnd.isBreak(nsText.character(at: contentsEnd)) { contentsEnd += 1 }
         let target = location + min(max(column, 0), contentsEnd - location)
         if let folds = editor.textView.layoutManager?.delegate as? FoldEngine {
-            // Fold regions number lines the editor's way.
-            let foldLine = EditorContainerView.Coordinator.lineAndColumn(for: target, in: editor.textView).0 - 1
-            for region in folds.regions where region.folded && region.hiddenLineRange.contains(foldLine) {
+            for region in folds.regions where region.folded && region.hiddenLineRange.contains(lineIndex) {
                 folds.unfold(atLine: region.headerLine)
             }
         }
